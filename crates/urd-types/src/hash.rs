@@ -10,11 +10,6 @@
 //!
 //! The text form of a hash is exactly 64 lowercase hexadecimal characters.
 
-#![expect(
-    unused_variables,
-    reason = "skeleton: the compiler reports this once the todo!() bodies are implemented; then delete this line"
-)]
-
 use std::fmt;
 use std::str::FromStr;
 
@@ -38,21 +33,24 @@ impl Hash {
 
     /// Hashes `bytes` in `domain` (see the [module documentation](self)).
     pub fn of(domain: Domain, bytes: &[u8]) -> Self {
-        todo!("hash `bytes` in `domain`")
+        match domain.context() {
+            Some(context) => Self(blake3::derive_key(context, bytes)),
+            None => Self(*blake3::hash(bytes).as_bytes()),
+        }
     }
 }
 
 /// Formats the hash as 64 lowercase hexadecimal characters.
 impl fmt::Display for Hash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("lowercase hex")
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
     }
 }
 
 /// Formats the hash as `Hash(<64 lowercase hex characters>)`.
 impl fmt::Debug for Hash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("Hash(<hex>)")
+        write!(f, "Hash({self})")
     }
 }
 
@@ -63,7 +61,31 @@ impl FromStr for Hash {
     type Err = ParseHashError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        todo!("parse lowercase hex")
+        if s.len() != 2 * Self::LEN {
+            return Err(Self::Err::WrongLength(s.len()));
+        }
+
+        let mut bytes = [0u8; Self::LEN];
+        let (pairs, _) = s.as_bytes().as_chunks::<2>();
+
+        for (i, (out, &[h, l])) in bytes.iter_mut().zip(pairs).enumerate() {
+            let hi = hex_digit(h).ok_or(ParseHashError::InvalidChar { position: 2 * i })?;
+            let lo = hex_digit(l).ok_or(ParseHashError::InvalidChar {
+                position: 2 * i + 1,
+            })?;
+
+            *out = hi << 4 | lo;
+        }
+
+        Ok(Self(bytes))
+    }
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
     }
 }
 
