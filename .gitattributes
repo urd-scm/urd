@@ -1,0 +1,2 @@
+# Same line endings on every OS, so formatting checks and hashes agree on Windows CI.
+* text=auto eol=lf

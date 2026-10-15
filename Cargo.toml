@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Cackbone/urd"
+publish = false
+
+[workspace.dependencies]
+blake3 = "1.8.7"
+proptest = "1.12.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# Pedantic lints that cost more noise than they are worth.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+# Library code must not panic on bad input; tests may (see clippy.toml).
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
