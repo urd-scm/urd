@@ -1,11 +1,11 @@
-//! Specification of `urd_types::id`. This file compiles once the id types exist.
+//! Specification of `urd_types::id`.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{Debug, Display};
 use std::str::FromStr;
 
 use urd_types::hash::ParseHashError;
-use urd_types::id::{ChangesetId, ChunkId, ContentId, TreeId};
+use urd_types::id::{ChangesetId, ChunkId, ContentId, Id, Kind, TreeId, TreeKind};
 use urd_types::{Domain, Hash};
 
 /// Everything an identifier must be, checked at compile time.
@@ -15,12 +15,23 @@ where
 {
 }
 
+/// What generic code may rely on for any `Id<K>`, knowing only `K: Kind`.
+fn assert_generic_id_traits<K: Kind>() {
+    fn check<T: Copy + Eq + Ord + std::hash::Hash + Debug + Display + FromStr>() {}
+    check::<Id<K>>();
+}
+
 #[test]
 fn ids_have_the_required_traits() {
     assert_id_traits::<ContentId>();
     assert_id_traits::<ChunkId>();
     assert_id_traits::<ChangesetId>();
     assert_id_traits::<TreeId>();
+}
+
+#[test]
+fn generic_code_needs_no_bound_beyond_kind() {
+    assert_generic_id_traits::<TreeKind>();
 }
 
 #[test]
