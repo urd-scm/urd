@@ -149,4 +149,18 @@ impl Domain {
             Self::Tree => Some("urd v1 tree"),
         }
     }
+
+    /// The display name of this domain, such as `Tree` (which a `TreeId`'s `Debug` output
+    /// is built from).
+    ///
+    /// Unlike the [context](Self::context), it is not part of the format: changing it
+    /// changes no identifier.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Content => "Content",
+            Self::Chunk => "Chunk",
+            Self::Changeset => "Changeset",
+            Self::Tree => "Tree",
+        }
+    }
 }
