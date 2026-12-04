@@ -23,6 +23,9 @@
 //! fn wants_tree(_: TreeId) {}
 //! wants_tree(ChangesetId::of(b"a changeset"));
 //! ```
+//!
+//! [`ChangeId`] is the exception: it names a logical change across rebases, and is random,
+//! not a hash.
 
 use std::{cmp::Ordering, fmt, hash::Hasher, marker::PhantomData, str::FromStr};
 
@@ -31,8 +34,8 @@ use crate::{Domain, Hash, hash::ParseHashError};
 /// The identifier of an object of kind `K`: a [`Hash`](struct@Hash) tagged, at the type
 /// level only, with the kind of object it names.
 ///
-/// Prefer the aliases ([`ContentId`], [`ChunkId`], [`ChangesetId`], [`TreeId`]) to naming
-/// `Id<K>` directly.
+/// Prefer the aliases ([`ContentId`], [`ChunkId`], [`ChangesetId`], [`TreeId`],
+/// [`PatchId`]) to naming `Id<K>` directly.
 pub struct Id<K: Kind>(Hash, PhantomData<K>);
 
 impl<K: Kind> Id<K> {
@@ -163,4 +166,104 @@ kinds! {
     Changeset => ChangesetKind, ChangesetId;
     /// Identifies a directory tree.
     Tree => TreeKind, TreeId;
+    /// Identifies what a changeset does: its file changes, apart from its parents and
+    /// metadata. A clean rebase keeps it.
+    Patch => PatchKind, PatchId;
 }
+
+/// The identity of a logical change, kept across rebases and amends: 16 random bytes,
+/// chosen when the change is first created.
+///
+/// Its text form is 32 letters from `z` to `k`: each hex digit `d` of the bytes is written
+/// as the letter `'z' - d`, so a change id can never be mistaken for a hash.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangeId([u8; ChangeId::LEN]);
+
+impl ChangeId {
+    /// Length of a change id in bytes.
+    pub const LEN: usize = 16;
+
+    /// Wraps 16 bytes, which should be random.
+    pub const fn from_bytes(bytes: [u8; Self::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// The raw bytes.
+    pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
+        &self.0
+    }
+}
+
+/// The letter for each hex digit, from `0` to `f`.
+const CHANGE_ID_LETTERS: &[u8; 16] = b"zyxwvutsrqponmlk";
+
+/// Formats the id as 32 letters from `z` to `k`.
+impl fmt::Display for ChangeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let letter = |digit: u8| char::from(CHANGE_ID_LETTERS[usize::from(digit)]);
+        self.0
+            .iter()
+            .try_for_each(|b| write!(f, "{}{}", letter(b >> 4), letter(b & 0x0f)))
+    }
+}
+
+/// Formats the id as `ChangeId(<letters>)`.
+impl fmt::Debug for ChangeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ChangeId({self})")
+    }
+}
+
+/// Parses exactly 32 letters from `z` to `k`.
+///
+/// The length (in bytes) is checked first, then the characters from left to right.
+impl FromStr for ChangeId {
+    type Err = ParseChangeIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.len() != 2 * Self::LEN {
+            return Err(ParseChangeIdError::WrongLength(s.len()));
+        }
+        let digit = |position: usize| {
+            let letter = s.as_bytes()[position];
+            match letter {
+                b'k'..=b'z' => Ok(b'z' - letter),
+                _ => Err(ParseChangeIdError::InvalidChar { position }),
+            }
+        };
+        let mut bytes = [0u8; Self::LEN];
+        for (i, out) in bytes.iter_mut().enumerate() {
+            *out = digit(2 * i)? << 4 | digit(2 * i + 1)?;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+/// Why a string is not a valid [`ChangeId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseChangeIdError {
+    /// The input is not 32 **bytes** long (the length found is given).
+    WrongLength(usize),
+    /// The byte at this position is not a letter from `k` to `z`.
+    InvalidChar {
+        /// Byte offset of the first invalid byte.
+        position: usize,
+    },
+}
+
+impl fmt::Display for ParseChangeIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongLength(len) => write!(
+                f,
+                "a change id is {} letters, got {len} bytes",
+                2 * ChangeId::LEN
+            ),
+            Self::InvalidChar { position } => {
+                write!(f, "invalid change id letter at byte {position}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParseChangeIdError {}
