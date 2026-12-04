@@ -1,5 +1,5 @@
-# Coverage-guided fuzz targets for the decoders of `urd-types`, run with `cargo fuzz`
-# (libFuzzer). See README.md.
+# Coverage-guided fuzz targets for the decoders of `urd-types` and the merge of `urd-text`,
+# run with `cargo fuzz` (libFuzzer). See README.md.
 #
 # This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
 # `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
@@ -20,6 +20,7 @@ cargo-fuzz = true
 # bundles, and is not on the allow-list of the main workspace. That is fine here: this is
 # test tooling, and it is never shipped.
 libfuzzer-sys = "0.4.13"
+urd-text = { path = "../crates/urd-text" }
 urd-types = { path = "../crates/urd-types" }
 
 [workspace]
@@ -69,6 +70,13 @@ bench = false
 [[bin]]
 name = "ids_parse"
 path = "fuzz_targets/ids_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_merge"
+path = "fuzz_targets/text_merge.rs"
 test = false
 doc = false
 bench = false
