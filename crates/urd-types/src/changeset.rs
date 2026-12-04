@@ -1,0 +1,603 @@
+//! Changesets: the unit of history.
+//!
+//! A [`Changeset`] is its parents, its metadata, and the files it changes **relative to its
+//! first parent**. It never names a tree: the tree of a changeset is the tree of its first
+//! parent with the file changes applied, and is derived. That holds for merges too, whose
+//! file changes list every path where the result differs from the first parent.
+//!
+//! # Rules
+//!
+//! Checked by [`Changeset::validate`], and when decoding:
+//!
+//! - parents are distinct;
+//! - a copy's source changeset is one of the parents;
+//! - no changed path is inside another changed path, unless the outer one is deleted (a file
+//!   replaced by a directory: delete `a`, add `a/b`).
+//!
+//! What needs the rest of the repository (parents and contents exist, sizes match, the
+//! paths are portable) is checked by the engine.
+//!
+//! # Encoding
+//!
+//! A map with these keys; each field is omitted when empty (see [`object`]):
+//!
+//! | Key | Field          | Value                                            |
+//! |----:|----------------|--------------------------------------------------|
+//! | 0   | `parents`      | list of 32-byte ids, in order                    |
+//! | 1   | `author`       | person: map {0: name, 1: email}                  |
+//! | 2   | `author_time`  | timestamp: `[milliseconds, offset in minutes]`   |
+//! | 3   | `committer`    | person                                           |
+//! | 4   | `commit_time`  | timestamp                                        |
+//! | 5   | `message`      | text                                             |
+//! | 6   | `file_changes` | list of `[path, change]`, sorted by path         |
+//! | 7   | `change_id`    | 16 bytes                                         |
+//! | 8   | `provenance`   | map (see [`Provenance`])                         |
+//! | 9   | `snapshot`     | `true`                                           |
+//! | 10  | `extra`        | list of `[text key, bytes]`, sorted by key       |
+//! | 11  | `signature`    | map {0: scheme, 1: bytes}                        |
+//!
+//! A file change is a map {0: content id, 1: size, 2: kind, 3: `[path, changeset id]` of a
+//! copy's source}, or the empty map for a deletion. Kinds: 0 regular, 1 executable,
+//! 2 symlink.
+//!
+//! [`object`]: crate::object
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::cbor::Value;
+use crate::id::{ChangeId, ChangesetId, ChangesetKind, ContentId, PatchId};
+use crate::object::{self, Object, ObjectError, ObjectType};
+use crate::path::RepoPath;
+use crate::schema::{self, MapBuilder, MapReader};
+
+/// A changeset. See the [module documentation](self).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Changeset {
+    /// The parents, in order. The first one is *the* first parent, which the file changes
+    /// are relative to. None for the first changeset of a history.
+    pub parents: Vec<ChangesetId>,
+    /// Who wrote the change.
+    pub author: Person,
+    /// When it was written.
+    pub author_time: Timestamp,
+    /// Who made this changeset, if not the author: usually the server, when it rebases or
+    /// lands a change.
+    pub committer: Option<Person>,
+    /// When this changeset was made, if not at the author time.
+    pub commit_time: Option<Timestamp>,
+    /// The description.
+    pub message: String,
+    /// The files changed relative to the first parent, by path.
+    pub file_changes: BTreeMap<RepoPath, FileChange>,
+    /// The logical change this changeset is a version of, kept across rebases.
+    pub change_id: Option<ChangeId>,
+    /// Which agent, model and session produced the change, if one did.
+    pub provenance: Option<Provenance>,
+    /// An automatic snapshot of a working copy, never landed.
+    pub snapshot: bool,
+    /// Namespaced extra data, such as `import.git.sha1`.
+    pub extra: BTreeMap<String, Vec<u8>>,
+    /// A signature over [`signing_bytes`](Self::signing_bytes).
+    pub signature: Option<Signature>,
+}
+
+/// A person: an author or committer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Person {
+    /// The display name.
+    pub name: String,
+    /// The email address.
+    pub email: String,
+}
+
+/// A point in time, with the time zone it was recorded in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Timestamp {
+    /// Milliseconds since the Unix epoch, UTC.
+    pub millis: i64,
+    /// The offset of the local time zone from UTC, in minutes.
+    pub offset_minutes: i16,
+}
+
+/// What a changeset does to one path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileChange {
+    /// The path now holds this file.
+    Change {
+        /// The file's contents.
+        content: ContentId,
+        /// The size of the contents in bytes.
+        size: u64,
+        /// What kind of file it is.
+        kind: FileKind,
+        /// Where the file was copied or moved from, if known: a path in one of the parents.
+        copy_from: Option<(RepoPath, ChangesetId)>,
+    },
+    /// The path no longer holds a file.
+    Delete,
+}
+
+/// The kind of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    /// A regular file.
+    Regular,
+    /// A regular file with the executable bit.
+    Executable,
+    /// A symbolic link; the contents are its target.
+    Symlink,
+}
+
+impl FileKind {
+    /// The number this kind is encoded as.
+    pub(crate) const fn code(self) -> u64 {
+        match self {
+            Self::Regular => 0,
+            Self::Executable => 1,
+            Self::Symlink => 2,
+        }
+    }
+
+    /// The kind encoded as `code`.
+    pub(crate) const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Regular),
+            1 => Some(Self::Executable),
+            2 => Some(Self::Symlink),
+            _ => None,
+        }
+    }
+}
+
+/// Who produced a change, when it was an AI agent.
+///
+/// Encoded as a map: {0: agent, 1: model, 2: session, 3: on-behalf-of person, 4: transcript
+/// content id, 5: extra}.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Provenance {
+    /// The agent and its version, such as `my-agent/3.1`.
+    pub agent: String,
+    /// The model, if known.
+    pub model: Option<String>,
+    /// An opaque session or run id.
+    pub session: Option<String>,
+    /// The person the agent worked for, if any.
+    pub on_behalf_of: Option<Person>,
+    /// A stored transcript or trace of the session.
+    pub transcript: Option<ContentId>,
+    /// Namespaced extra data.
+    pub extra: BTreeMap<String, Vec<u8>>,
+}
+
+/// A signature of a changeset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature {
+    /// How `bytes` were made.
+    pub scheme: SignatureScheme,
+    /// The signature itself.
+    pub bytes: Vec<u8>,
+}
+
+/// A signature scheme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SignatureScheme {
+    /// An SSH signature (`sshsig`), in its binary form.
+    SshSig,
+}
+
+impl SignatureScheme {
+    const fn code(self) -> u64 {
+        match self {
+            Self::SshSig => 0,
+        }
+    }
+
+    const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            0 => Some(Self::SshSig),
+            _ => None,
+        }
+    }
+}
+
+/// A rule of changesets that a changeset breaks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangesetError {
+    /// The same parent is listed twice.
+    DuplicateParent(ChangesetId),
+    /// `path` is changed (not deleted), and so is `descendant`, inside it.
+    PathConflict {
+        /// The outer path.
+        path: RepoPath,
+        /// A changed path inside it.
+        descendant: RepoPath,
+    },
+    /// The change at `path` is copied from a changeset that is not a parent.
+    CopyFromNotParent {
+        /// The path of the copy.
+        path: RepoPath,
+    },
+}
+
+impl fmt::Display for ChangesetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateParent(id) => write!(f, "parent {id} is listed twice"),
+            Self::PathConflict { path, descendant } => write!(
+                f,
+                "`{path}` is changed and so is `{descendant}` inside it; only a deleted path \
+                 can contain changes"
+            ),
+            Self::CopyFromNotParent { path } => {
+                write!(
+                    f,
+                    "`{path}` is copied from a changeset that is not a parent"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ChangesetError {}
+
+// The keys of a changeset's fields.
+const PARENTS: u64 = 0;
+const AUTHOR: u64 = 1;
+const AUTHOR_TIME: u64 = 2;
+const COMMITTER: u64 = 3;
+const COMMIT_TIME: u64 = 4;
+const MESSAGE: u64 = 5;
+const FILE_CHANGES: u64 = 6;
+const CHANGE_ID: u64 = 7;
+const PROVENANCE: u64 = 8;
+const SNAPSHOT: u64 = 9;
+const EXTRA: u64 = 10;
+const SIGNATURE: u64 = 11;
+
+impl Changeset {
+    /// A changeset by `author` at `author_time`, with no parents, no changes, and every
+    /// other field empty.
+    pub fn new(author: Person, author_time: Timestamp) -> Self {
+        Self {
+            parents: Vec::new(),
+            author,
+            author_time,
+            committer: None,
+            commit_time: None,
+            message: String::new(),
+            file_changes: BTreeMap::new(),
+            change_id: None,
+            provenance: None,
+            snapshot: false,
+            extra: BTreeMap::new(),
+            signature: None,
+        }
+    }
+
+    /// Checks the rules of changesets (see the [module documentation](self)).
+    ///
+    /// # Errors
+    ///
+    /// The first rule broken: parents first, then paths in order.
+    pub fn validate(&self) -> Result<(), ChangesetError> {
+        let mut parents = BTreeSet::new();
+        for &parent in &self.parents {
+            if !parents.insert(parent) {
+                return Err(ChangesetError::DuplicateParent(parent));
+            }
+        }
+
+        let mut previous: Option<(&RepoPath, &FileChange)> = None;
+        for (path, change) in &self.file_changes {
+            if let FileChange::Change {
+                copy_from: Some((_, source)),
+                ..
+            } = change
+                && !parents.contains(source)
+            {
+                return Err(ChangesetError::CopyFromNotParent { path: path.clone() });
+            }
+            // Paths sort component by component, so the paths inside a path come right
+            // after it: if it contains any, it contains the next one.
+            if let Some((outer, outer_change)) = previous
+                && *outer_change != FileChange::Delete
+                && outer.is_ancestor_of(path)
+            {
+                return Err(ChangesetError::PathConflict {
+                    path: outer.clone(),
+                    descendant: path.clone(),
+                });
+            }
+            previous = Some((path, change));
+        }
+        Ok(())
+    }
+
+    /// What this changeset does, apart from where it sits in history and its metadata: the
+    /// hash of its encoded file changes.
+    ///
+    /// A clean rebase keeps it; any change to the files, including one made by a merge,
+    /// gives another.
+    pub fn patch_id(&self) -> PatchId {
+        let changes = Value::Array(file_changes_value(&self.file_changes));
+        PatchId::of(&object::encode_value(&changes))
+    }
+
+    /// The bytes a signature covers: the encoding of this changeset without its signature.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        object::encode(Self::TYPE, &self.value(false))
+    }
+
+    fn value(&self, with_signature: bool) -> Value {
+        let parents = self.parents.iter().map(|p| schema::hash_value(p.hash()));
+        let signature = self.signature.as_ref().filter(|_| with_signature);
+        MapBuilder::new()
+            .list(PARENTS, parents.collect())
+            .field(AUTHOR, self.author.value())
+            .field(AUTHOR_TIME, self.author_time.value())
+            .optional(COMMITTER, self.committer.as_ref().map(Person::value))
+            .optional(COMMIT_TIME, self.commit_time.as_ref().map(Timestamp::value))
+            .text(MESSAGE, &self.message)
+            .list(FILE_CHANGES, file_changes_value(&self.file_changes))
+            .optional(
+                CHANGE_ID,
+                self.change_id
+                    .map(|id| Value::Bytes(id.as_bytes().to_vec())),
+            )
+            .optional(PROVENANCE, self.provenance.as_ref().map(Provenance::value))
+            .flag(SNAPSHOT, self.snapshot)
+            .list(EXTRA, schema::extra_value(&self.extra))
+            .optional(SIGNATURE, signature.map(Signature::value))
+            .build()
+    }
+
+    fn from_value(value: Value) -> Result<Self, ObjectError> {
+        let mut map = MapReader::new(value, "changeset")?;
+        let parents = map.list(PARENTS, "changeset parents", |p| {
+            schema::hash(p, "changeset parent").map(ChangesetId::from_hash)
+        })?;
+        let author = Person::from_value(map.required(AUTHOR)?)?;
+        let author_time = Timestamp::from_value(map.required(AUTHOR_TIME)?)?;
+        let committer = map
+            .optional(COMMITTER)?
+            .map(Person::from_value)
+            .transpose()?;
+        let commit_time = map
+            .optional(COMMIT_TIME)?
+            .map(Timestamp::from_value)
+            .transpose()?;
+        let message = map.text(MESSAGE, "changeset message")?;
+        let file_changes = map
+            .list(FILE_CHANGES, "file changes", file_change_entry)?
+            .into_iter()
+            .collect();
+        let change_id = map
+            .optional(CHANGE_ID)?
+            .map(|id| schema::fixed_bytes(id, "change id").map(ChangeId::from_bytes))
+            .transpose()?;
+        let provenance = map
+            .optional(PROVENANCE)?
+            .map(Provenance::from_value)
+            .transpose()?;
+        let snapshot = map.flag(SNAPSHOT, "snapshot flag")?;
+        let extra = map
+            .list(EXTRA, "changeset extra", |e| {
+                schema::extra_entry(e, "changeset extra")
+            })?
+            .into_iter()
+            .collect();
+        let signature = map
+            .optional(SIGNATURE)?
+            .map(Signature::from_value)
+            .transpose()?;
+        map.finish()?;
+        Ok(Self {
+            parents,
+            author,
+            author_time,
+            committer,
+            commit_time,
+            message,
+            file_changes,
+            change_id,
+            provenance,
+            snapshot,
+            extra,
+            signature,
+        })
+    }
+}
+
+impl Object for Changeset {
+    const TYPE: ObjectType = ObjectType::Changeset;
+    type Kind = ChangesetKind;
+
+    fn to_bytes(&self) -> Vec<u8> {
+        object::encode(Self::TYPE, &self.value(true))
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
+        let changeset = object::decode(bytes, Self::from_value)?;
+        changeset.validate()?;
+        Ok(changeset)
+    }
+}
+
+fn file_changes_value(changes: &BTreeMap<RepoPath, FileChange>) -> Vec<Value> {
+    changes
+        .iter()
+        .map(|(path, change)| Value::Array(vec![path_value(path), change.value()]))
+        .collect()
+}
+
+fn file_change_entry(value: Value) -> Result<(RepoPath, FileChange), ObjectError> {
+    let [path, change] = schema::tuple(value, "file change entry")?;
+    Ok((
+        path_from_value(path, "file change path")?,
+        FileChange::from_value(change)?,
+    ))
+}
+
+fn path_value(path: &RepoPath) -> Value {
+    Value::Text(path.as_str().to_owned())
+}
+
+fn path_from_value(value: Value, what: &'static str) -> Result<RepoPath, ObjectError> {
+    Ok(RepoPath::new(schema::text(value, what)?)?)
+}
+
+impl Person {
+    fn value(&self) -> Value {
+        MapBuilder::new()
+            .text(0, &self.name)
+            .text(1, &self.email)
+            .build()
+    }
+
+    fn from_value(value: Value) -> Result<Self, ObjectError> {
+        let mut map = MapReader::new(value, "person")?;
+        let name = map.text(0, "person name")?;
+        let email = map.text(1, "person email")?;
+        map.finish()?;
+        Ok(Self { name, email })
+    }
+}
+
+impl Timestamp {
+    fn value(&self) -> Value {
+        Value::Array(vec![
+            Value::int(self.millis),
+            Value::int(self.offset_minutes.into()),
+        ])
+    }
+
+    fn from_value(value: Value) -> Result<Self, ObjectError> {
+        const WHAT: &str = "timestamp";
+        let [millis, offset] = schema::tuple(value, WHAT)?;
+        Ok(Self {
+            millis: schema::signed(&millis, WHAT)?,
+            offset_minutes: schema::signed(&offset, WHAT)?
+                .try_into()
+                .map_err(|_| ObjectError::Malformed(WHAT))?,
+        })
+    }
+}
+
+impl FileChange {
+    fn value(&self) -> Value {
+        match self {
+            Self::Delete => Value::Map(Vec::new()),
+            Self::Change {
+                content,
+                size,
+                kind,
+                copy_from,
+            } => MapBuilder::new()
+                .field(0, schema::hash_value(content.hash()))
+                .field(1, Value::Unsigned(*size))
+                .field(2, Value::Unsigned(kind.code()))
+                .optional(
+                    3,
+                    copy_from.as_ref().map(|(path, source)| {
+                        Value::Array(vec![path_value(path), schema::hash_value(source.hash())])
+                    }),
+                )
+                .build(),
+        }
+    }
+
+    fn from_value(value: Value) -> Result<Self, ObjectError> {
+        if value == Value::Map(Vec::new()) {
+            return Ok(Self::Delete);
+        }
+        let mut map = MapReader::new(value, "file change")?;
+        let content = schema::hash(map.required(0)?, "file content id")?;
+        let size = schema::unsigned(&map.required(1)?, "file size")?;
+        let kind = schema::unsigned(&map.required(2)?, "file kind")?;
+        let kind = FileKind::from_code(kind).ok_or(ObjectError::Malformed("file kind"))?;
+        let copy_from = map
+            .optional(3)?
+            .map(|value| {
+                let [path, source] = schema::tuple(value, "copy source")?;
+                Ok::<_, ObjectError>((
+                    path_from_value(path, "copy source path")?,
+                    ChangesetId::from_hash(schema::hash(source, "copy source changeset")?),
+                ))
+            })
+            .transpose()?;
+        map.finish()?;
+        Ok(Self::Change {
+            content: ContentId::from_hash(content),
+            size,
+            kind,
+            copy_from,
+        })
+    }
+}
+
+impl Provenance {
+    fn value(&self) -> Value {
+        MapBuilder::new()
+            .text(0, &self.agent)
+            .optional(1, self.model.clone().map(Value::Text))
+            .optional(2, self.session.clone().map(Value::Text))
+            .optional(3, self.on_behalf_of.as_ref().map(Person::value))
+            .optional(4, self.transcript.map(|id| schema::hash_value(id.hash())))
+            .list(5, schema::extra_value(&self.extra))
+            .build()
+    }
+
+    fn from_value(value: Value) -> Result<Self, ObjectError> {
+        let mut map = MapReader::new(value, "provenance")?;
+        let agent = map.text(0, "provenance agent")?;
+        let model = map
+            .optional(1)?
+            .map(|v| schema::text(v, "provenance model"))
+            .transpose()?;
+        let session = map
+            .optional(2)?
+            .map(|v| schema::text(v, "provenance session"))
+            .transpose()?;
+        let on_behalf_of = map.optional(3)?.map(Person::from_value).transpose()?;
+        let transcript = map
+            .optional(4)?
+            .map(|v| schema::hash(v, "provenance transcript").map(ContentId::from_hash))
+            .transpose()?;
+        let extra = map
+            .list(5, "provenance extra", |e| {
+                schema::extra_entry(e, "provenance extra")
+            })?
+            .into_iter()
+            .collect();
+        map.finish()?;
+        Ok(Self {
+            agent,
+            model,
+            session,
+            on_behalf_of,
+            transcript,
+            extra,
+        })
+    }
+}
+
+impl Signature {
+    fn value(&self) -> Value {
+        MapBuilder::new()
+            .field(0, Value::Unsigned(self.scheme.code()))
+            .bytes(1, &self.bytes)
+            .build()
+    }
+
+    fn from_value(value: Value) -> Result<Self, ObjectError> {
+        let mut map = MapReader::new(value, "signature")?;
+        let scheme = schema::unsigned(&map.required(0)?, "signature scheme")?;
+        let scheme =
+            SignatureScheme::from_code(scheme).ok_or(ObjectError::Malformed("signature scheme"))?;
+        let bytes = map.bytes(1, "signature bytes")?;
+        map.finish()?;
+        Ok(Self { scheme, bytes })
+    }
+}
