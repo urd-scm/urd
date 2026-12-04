@@ -1,9 +1,9 @@
-//! Specification of `urd_graph::Graph`: adding changesets, lookups, records and errors, on
-//! small histories drawn by hand.
+//! Specification of `urd_graph::Graph`: adding changesets, lookups, records, queries and
+//! errors, on small histories drawn by hand.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
-use urd_graph::{Graph, GraphError, Record};
+use urd_graph::{Graph, GraphError, Range, Record};
 use urd_types::id::ChangesetId;
 
 fn id(name: &str) -> ChangesetId {
@@ -56,6 +56,14 @@ fn an_empty_graph() {
     assert!(!graph.contains(id("a")));
     assert_eq!(format!("{graph:?}"), "Graph { len: 0, .. }");
     assert_eq!(format!("{:?}", Graph::default()), format!("{graph:?}"));
+}
+
+#[test]
+fn a_graph_can_be_read_from_several_threads() {
+    fn shared<T: Send + Sync + Clone>() {}
+    shared::<Graph>();
+    shared::<Range<'static>>();
+    shared::<GraphError>();
 }
 
 #[test]
