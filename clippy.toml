@@ -1,3 +1,119 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# Code reaches the outside world only through `urd_env::Env`, so that a simulation can run a
+# whole cluster deterministically from one seed (see the documentation of `urd-env`). Only
+# the real implementation in `urd-env` may make these calls, each with a narrow `#[allow]`.
+# A path that names a crate outside a package's dependencies is ignored for that package;
+# `allow-invalid` marks the paths that only exist with some features of their crate.
+disallowed-methods = [
+    # The clock.
+    { path = "std::time::SystemTime::now", reason = "the wall clock comes from `urd_env::Env::now`" },
+    { path = "std::time::SystemTime::elapsed", reason = "reads the wall clock: use `urd_env::Env::now`" },
+    { path = "std::time::Instant::now", reason = "use `tokio::time::Instant::now`, which the simulation drives (see `urd-env`)" },
+    { path = "std::time::Instant::elapsed", reason = "reads the real clock: use `tokio::time::Instant`, which the simulation drives (see `urd-env`)" },
+    { path = "std::thread::sleep", reason = "use `tokio::time::sleep`, which the simulation drives (see `urd-env`)" },
+
+    # Threads and blocking work.
+    { path = "std::thread::spawn", reason = "threads escape the simulation: use `urd_env::Env::blocking`" },
+    { path = "std::thread::scope", reason = "threads escape the simulation: use `urd_env::Env::blocking`" },
+    { path = "std::thread::Builder::spawn", reason = "threads escape the simulation: use `urd_env::Env::blocking`" },
+    { path = "std::thread::Builder::spawn_scoped", reason = "threads escape the simulation: use `urd_env::Env::blocking`" },
+    { path = "tokio::task::spawn_blocking", reason = "use `urd_env::Env::blocking`, which the simulation runs inline", allow-invalid = true },
+    { path = "tokio::runtime::Handle::spawn_blocking", reason = "use `urd_env::Env::blocking`, which the simulation runs inline", allow-invalid = true },
+    { path = "tokio::task::block_in_place", reason = "use `urd_env::Env::blocking`, which the simulation runs inline", allow-invalid = true },
+
+    # Randomness.
+    { path = "getrandom::fill", reason = "randomness comes from `urd_env::Env::fill_random`" },
+    { path = "getrandom::fill_uninit", reason = "randomness comes from `urd_env::Env::fill_random`" },
+    { path = "getrandom::u32", reason = "randomness comes from `urd_env::Env::fill_random`" },
+    { path = "getrandom::u64", reason = "randomness comes from `urd_env::Env::fill_random`" },
+    { path = "rand::rng", reason = "seeded by the system's randomness: randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::thread_rng", reason = "seeded by the system's randomness: randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::random", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::random_iter", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::random_range", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::random_bool", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::random_ratio", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::fill", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::make_rng", reason = "seed generators from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::SeedableRng::from_os_rng", reason = "seed generators from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::SeedableRng::try_from_os_rng", reason = "seed generators from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "std::hash::RandomState::new", reason = "seeded by the system's randomness, so iteration orders differ between runs: use a fixed hasher or an ordered map (see `urd-env`)" },
+
+    # Files.
+    { path = "std::fs::canonicalize", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::copy", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::create_dir", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::create_dir_all", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::exists", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::hard_link", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::metadata", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::read", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::read_dir", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::read_link", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::read_to_string", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::remove_dir", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::remove_dir_all", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::remove_file", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::rename", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::set_permissions", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::symlink_metadata", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::write", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::path::Path::canonicalize", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::path::Path::exists", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::path::Path::is_dir", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::path::Path::is_file", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::path::Path::is_symlink", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::path::Path::metadata", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::path::Path::read_dir", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::path::Path::read_link", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::path::Path::symlink_metadata", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::path::Path::try_exists", reason = "touches the file system: use `urd_env::Env::fs`" },
+    { path = "std::env::current_dir", reason = "the working directory is state outside the simulation: pass paths explicitly" },
+    { path = "std::env::set_current_dir", reason = "the working directory is state outside the simulation: pass paths explicitly" },
+    { path = "tokio::fs::canonicalize", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::copy", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::create_dir", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::create_dir_all", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::hard_link", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::metadata", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::read", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::read_dir", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::read_link", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::read_to_string", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::remove_dir", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::remove_dir_all", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::remove_file", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::rename", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::set_permissions", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::symlink_metadata", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::try_exists", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::write", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+
+    # The network and other processes.
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "name resolution is network access: use `urd_env::Env::net`" },
+    { path = "tokio::net::lookup_host", reason = "name resolution is network access: use `urd_env::Env::net`", allow-invalid = true },
+    { path = "std::process::Command::new", reason = "another process is outside the simulation" },
+    { path = "tokio::process::Command::new", reason = "another process is outside the simulation", allow-invalid = true },
+]
+
+disallowed-types = [
+    { path = "std::fs::DirBuilder", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::File", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "std::fs::OpenOptions", reason = "files are reached through `urd_env::Env::fs`" },
+    { path = "tokio::fs::DirBuilder", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::File", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "tokio::fs::OpenOptions", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+    { path = "std::net::TcpListener", reason = "the network is reached through `urd_env::Env::net`" },
+    { path = "std::net::TcpStream", reason = "the network is reached through `urd_env::Env::net`" },
+    { path = "std::net::UdpSocket", reason = "the network is reached through `urd_env::Env::net`" },
+    { path = "tokio::net::TcpListener", reason = "the network is reached through `urd_env::Env::net`", allow-invalid = true },
+    { path = "tokio::net::TcpSocket", reason = "the network is reached through `urd_env::Env::net`", allow-invalid = true },
+    { path = "tokio::net::TcpStream", reason = "the network is reached through `urd_env::Env::net`", allow-invalid = true },
+    { path = "tokio::net::UdpSocket", reason = "the network is reached through `urd_env::Env::net`", allow-invalid = true },
+    { path = "rand::rngs::OsRng", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::rngs::SysRng", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+    { path = "rand::rngs::ThreadRng", reason = "seeded by the system's randomness: randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
+]

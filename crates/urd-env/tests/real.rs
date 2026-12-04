@@ -1,0 +1,89 @@
+//! Specification of `urd_env::RealEnv`: the shared contract, on the real file system and
+//! network of the machine running the tests, on tokio's multi-threaded runtime.
+
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
+
+mod contract;
+
+use std::fmt::Write as _;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+
+use urd_env::{EntryKind, Env, Fs, RealEnv};
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A new, empty directory under the system's temporary directory, removed by [`remove_tree`].
+fn scratch_dir(env: &RealEnv) -> PathBuf {
+    let mut name = String::from("urd-env-test-");
+    let mut random = [0; 8];
+    env.fill_random(&mut random).unwrap();
+    for byte in random {
+        write!(name, "{byte:02x}").unwrap();
+    }
+    let dir = std::env::temp_dir().join(name);
+    env.fs().create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn remove_tree(env: &RealEnv, dir: &Path) {
+    for entry in env.fs().read_dir(dir).unwrap() {
+        let path = dir.join(&entry.name);
+        match entry.kind {
+            EntryKind::Dir => remove_tree(env, &path),
+            EntryKind::File | EntryKind::Other => env.fs().remove_file(&path).unwrap(),
+        }
+    }
+    env.fs().remove_dir(dir).unwrap();
+}
+
+#[test]
+fn the_file_system_meets_the_contract() {
+    let env = RealEnv::new();
+    let dir = scratch_dir(&env);
+    runtime().block_on(contract::file_system(&env, &dir));
+    remove_tree(&env, &dir);
+}
+
+#[test]
+fn the_network_meets_the_contract() {
+    let env = RealEnv::new().with_listen_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    runtime().block_on(contract::network(&env, "127.0.0.1"));
+}
+
+#[test]
+fn the_clock_randomness_and_blocking_meet_the_contract() {
+    let env = RealEnv::new();
+    runtime().block_on(contract::the_rest(&env));
+}
+
+#[test]
+fn blocking_work_runs_off_the_async_threads() {
+    let env = RealEnv::new();
+    let async_thread = std::thread::current().id();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let blocking_thread = rt.block_on(env.blocking(|| std::thread::current().id()));
+    assert_ne!(blocking_thread, async_thread);
+}
+
+#[test]
+fn a_panic_in_blocking_work_reaches_the_caller() {
+    let env = RealEnv::new();
+    let result = std::panic::catch_unwind(|| {
+        runtime().block_on(env.blocking(|| -> u8 { panic!("inside the blocking work") }));
+    });
+    let payload = result.unwrap_err();
+    assert_eq!(
+        payload.downcast_ref::<&str>(),
+        Some(&"inside the blocking work")
+    );
+}
