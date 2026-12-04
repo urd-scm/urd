@@ -5,6 +5,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-types/**"
 
+"area: graph":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-graph/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:

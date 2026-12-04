@@ -1,0 +1,327 @@
+//! Specification of `urd_graph::Graph`: adding changesets, lookups, records and errors, on
+//! small histories drawn by hand.
+
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
+
+use urd_graph::{Graph, GraphError, Record};
+use urd_types::id::ChangesetId;
+
+fn id(name: &str) -> ChangesetId {
+    ChangesetId::of(name.as_bytes())
+}
+
+fn ids(names: &[&str]) -> Vec<ChangesetId> {
+    names.iter().map(|name| id(name)).collect()
+}
+
+/// A graph of `(name, parents)` pairs, added in order.
+fn graph(nodes: &[(&str, &[&str])]) -> Graph {
+    let mut graph = Graph::new();
+    for (name, parents) in nodes {
+        assert!(graph.add(id(name), &ids(parents)).unwrap(), "{name} is new");
+    }
+    graph
+}
+
+/// The nodes `n0` to `n<len - 1>`, each the parent of the next.
+fn line(len: usize) -> Graph {
+    let mut graph = Graph::new();
+    for i in 0..len {
+        let parents = if i == 0 {
+            vec![]
+        } else {
+            vec![id(&format!("n{}", i - 1))]
+        };
+        graph.add(id(&format!("n{i}")), &parents).unwrap();
+    }
+    graph
+}
+
+/// The skip-tree ancestors of `name`, from its skip parent down.
+fn skip_ancestors(graph: &Graph, name: &str) -> Vec<ChangesetId> {
+    let mut chain = Vec::new();
+    let mut next = graph.record(id(name)).unwrap().skip_parent;
+    while let Some(node) = next {
+        chain.push(node);
+        next = graph.record(node).unwrap().skip_parent;
+    }
+    chain
+}
+
+#[test]
+fn an_empty_graph() {
+    let graph = Graph::new();
+    assert_eq!(graph.len(), 0);
+    assert!(graph.is_empty());
+    assert!(!graph.contains(id("a")));
+    assert_eq!(format!("{graph:?}"), "Graph { len: 0, .. }");
+    assert_eq!(format!("{:?}", Graph::default()), format!("{graph:?}"));
+}
+
+#[test]
+fn adding_a_root_and_a_child() {
+    let mut graph = Graph::new();
+    assert_eq!(graph.add(id("a"), &[]), Ok(true));
+    assert_eq!(graph.add(id("b"), &[id("a")]), Ok(true));
+    assert_eq!(graph.len(), 2);
+    assert!(!graph.is_empty());
+    assert!(graph.contains(id("a")));
+    assert!(graph.contains(id("b")));
+    assert_eq!(graph.parents(id("a")), Ok(vec![]));
+    assert_eq!(graph.parents(id("b")), Ok(vec![id("a")]));
+}
+
+#[test]
+fn adding_the_same_node_again_does_nothing() {
+    let mut graph = graph(&[("a", &[]), ("b", &[]), ("m", &["a", "b"])]);
+    assert_eq!(graph.add(id("a"), &[]), Ok(false));
+    assert_eq!(graph.add(id("m"), &ids(&["a", "b"])), Ok(false));
+    assert_eq!(graph.len(), 3);
+    assert_eq!(graph.parents(id("m")), Ok(ids(&["a", "b"])));
+}
+
+#[test]
+fn adding_a_node_again_with_other_parents_is_an_error() {
+    let mut graph = graph(&[("a", &[]), ("b", &[]), ("c", &["a"]), ("m", &["a", "b"])]);
+    let differ = |name| {
+        Err(GraphError::ParentsDiffer {
+            changeset: id(name),
+        })
+    };
+    assert_eq!(graph.add(id("a"), &[id("b")]), differ("a"));
+    assert_eq!(graph.add(id("c"), &[]), differ("c"));
+    assert_eq!(graph.add(id("c"), &[id("b")]), differ("c"));
+    assert_eq!(graph.add(id("m"), &[id("a")]), differ("m"));
+    // The order of parents is part of a changeset: the first parent is special.
+    assert_eq!(graph.add(id("m"), &ids(&["b", "a"])), differ("m"));
+    // Even a parent that is not in the graph: the node is known, its parents are not these.
+    assert_eq!(graph.add(id("c"), &[id("x")]), differ("c"));
+    assert_eq!(graph.len(), 4);
+}
+
+#[test]
+fn a_missing_parent_is_an_error() {
+    let mut graph = graph(&[("a", &[])]);
+    let missing = |parent| {
+        Err(GraphError::MissingParent {
+            changeset: id("b"),
+            parent: id(parent),
+        })
+    };
+    assert_eq!(graph.add(id("b"), &[id("x")]), missing("x"));
+    assert_eq!(graph.add(id("b"), &ids(&["a", "x"])), missing("x"));
+    // The first missing parent is reported.
+    assert_eq!(graph.add(id("b"), &ids(&["y", "a", "x"])), missing("y"));
+    // A node can't be its own parent: it is not in the graph yet.
+    assert_eq!(graph.add(id("b"), &ids(&["a", "b"])), missing("b"));
+}
+
+#[test]
+fn a_duplicate_parent_is_an_error() {
+    let mut graph = graph(&[("a", &[]), ("b", &[])]);
+    let duplicate = |parent| {
+        Err(GraphError::DuplicateParent {
+            changeset: id("m"),
+            parent: id(parent),
+        })
+    };
+    assert_eq!(graph.add(id("m"), &ids(&["a", "a"])), duplicate("a"));
+    assert_eq!(graph.add(id("m"), &ids(&["a", "b", "a"])), duplicate("a"));
+    assert_eq!(graph.add(id("m"), &ids(&["b", "a", "b"])), duplicate("b"));
+}
+
+#[test]
+fn a_failed_add_changes_nothing() {
+    let mut graph = graph(&[("a", &[]), ("b", &["a"])]);
+    let before = graph.heap_bytes();
+    assert!(graph.add(id("m"), &ids(&["b", "a", "x"])).is_err());
+    assert!(graph.add(id("m"), &ids(&["b", "a", "b"])).is_err());
+    assert!(graph.add(id("b"), &[]).is_err());
+    assert_eq!(graph.len(), 2);
+    assert!(!graph.contains(id("m")));
+    assert_eq!(graph.heap_bytes(), before);
+    // The graph still works: the node can be added with good parents.
+    assert_eq!(graph.add(id("m"), &ids(&["b", "a"])), Ok(true));
+    assert_eq!(graph.parents(id("m")), Ok(ids(&["b", "a"])));
+    assert_eq!(graph.generation(id("m")), Ok(3));
+}
+
+#[test]
+fn unknown_ids_are_errors() {
+    let graph = graph(&[("a", &[])]);
+    let unknown = GraphError::UnknownChangeset(id("x"));
+    assert_eq!(graph.parents(id("x")), Err(unknown));
+    assert_eq!(graph.generation(id("x")), Err(unknown));
+    assert_eq!(graph.record(id("x")), Err(unknown));
+}
+
+#[test]
+fn parents_keep_their_order() {
+    let graph = graph(&[
+        ("a", &[]),
+        ("b", &[]),
+        ("c", &[]),
+        ("abc", &["a", "b", "c"]),
+        ("cab", &["c", "a", "b"]),
+    ]);
+    assert_eq!(graph.parents(id("abc")), Ok(ids(&["a", "b", "c"])));
+    assert_eq!(graph.parents(id("cab")), Ok(ids(&["c", "a", "b"])));
+}
+
+#[test]
+fn generation_is_one_more_than_the_highest_parent() {
+    let graph = graph(&[
+        ("r", &[]),
+        ("a", &["r"]),
+        ("b", &["a"]),
+        ("c", &["r"]),
+        ("m", &["c", "b"]),
+        ("s", &[]),
+        ("t", &["s", "m"]),
+    ]);
+    let generation = |name| graph.generation(id(name)).unwrap();
+    assert_eq!(generation("r"), 1);
+    assert_eq!(generation("s"), 1);
+    assert_eq!(generation("a"), 2);
+    assert_eq!(generation("c"), 2);
+    assert_eq!(generation("b"), 3);
+    assert_eq!(generation("m"), 4);
+    assert_eq!(generation("t"), 5);
+}
+
+#[test]
+fn records_of_a_line() {
+    let graph = line(9);
+    // The depth of each node's jump target, from the rule
+    // skew(n) = skew(skew(p)) if the two previous jumps are as long, else p.
+    let skew_depths = [
+        None,
+        Some(0),
+        Some(1),
+        Some(0),
+        Some(3),
+        Some(4),
+        Some(3),
+        Some(0),
+        Some(7),
+    ];
+    for (depth, skew_depth) in skew_depths.into_iter().enumerate() {
+        let skew = skew_depth.map(|d| id(&format!("n{d}")));
+        let depth = u32::try_from(depth).unwrap();
+        // On a line, the skip tree is the first-parent chain.
+        let expected = Record {
+            generation: depth + 1,
+            p1_depth: depth,
+            p1_skew: skew,
+            skip_parent: depth.checked_sub(1).map(|p| id(&format!("n{p}"))),
+            skip_depth: depth,
+            skip_skew: skew,
+        };
+        assert_eq!(
+            graph.record(id(&format!("n{depth}"))),
+            Ok(expected),
+            "n{depth}"
+        );
+    }
+}
+
+#[test]
+fn the_skip_parent_of_a_merge_is_the_lowest_common_dominator() {
+    //  r ─ a ─ b ─ m ─ n
+    //   ╲         ╱   ╱
+    //    c ──────╯   ╱
+    //     ╲         ╱
+    //      d ──────╯
+    let graph = graph(&[
+        ("r", &[]),
+        ("a", &["r"]),
+        ("b", &["a"]),
+        ("c", &["r"]),
+        ("d", &["c"]),
+        ("m", &["b", "c"]),
+        ("n", &["m", "d"]),
+    ]);
+    assert_eq!(skip_ancestors(&graph, "m"), ids(&["r"]));
+    assert_eq!(skip_ancestors(&graph, "n"), ids(&["r"]));
+    assert_eq!(skip_ancestors(&graph, "d"), ids(&["c", "r"]));
+    let m = graph.record(id("m")).unwrap();
+    assert_eq!(m.skip_depth, 1);
+    assert_eq!(m.p1_depth, 3);
+    // At depth 3, the jump goes down to depth 0, as on a line.
+    assert_eq!(m.p1_skew, Some(id("r")));
+    assert_eq!(m.skip_skew, Some(id("r")));
+}
+
+#[test]
+fn a_merge_with_one_parent_below_the_other_sits_on_that_parent() {
+    let graph = graph(&[("r", &[]), ("a", &["r"]), ("b", &["a"]), ("m", &["b", "a"])]);
+    assert_eq!(skip_ancestors(&graph, "m"), ids(&["a", "r"]));
+}
+
+#[test]
+fn a_merge_of_separate_histories_starts_a_new_skip_tree() {
+    let graph = graph(&[
+        ("r", &[]),
+        ("a", &["r"]),
+        ("s", &[]),
+        ("m", &["a", "s"]),
+        ("n", &["m"]),
+    ]);
+    let m = graph.record(id("m")).unwrap();
+    assert_eq!(m.skip_parent, None);
+    assert_eq!(m.skip_depth, 0);
+    assert_eq!(m.skip_skew, None);
+    assert_eq!(m.p1_depth, 2);
+    assert_eq!(skip_ancestors(&graph, "n"), ids(&["m"]));
+    let r = graph.record(id("r")).unwrap();
+    assert_eq!((r.p1_skew, r.skip_parent, r.skip_skew), (None, None, None));
+}
+
+#[test]
+fn errors_display() {
+    let a = id("a");
+    let b = id("b");
+    let cases = [
+        (
+            GraphError::UnknownChangeset(a),
+            format!("unknown changeset {a}"),
+        ),
+        (
+            GraphError::MissingParent {
+                changeset: a,
+                parent: b,
+            },
+            format!("changeset {a} has parent {b}, which is not in the graph"),
+        ),
+        (
+            GraphError::DuplicateParent {
+                changeset: a,
+                parent: b,
+            },
+            format!("changeset {a} names parent {b} twice"),
+        ),
+        (
+            GraphError::ParentsDiffer { changeset: a },
+            format!("changeset {a} is already in the graph with other parents"),
+        ),
+        (
+            GraphError::Full,
+            "the graph holds as many changesets as it can".to_owned(),
+        ),
+    ];
+    for (error, text) in cases {
+        assert_eq!(error.to_string(), text);
+        let _: &dyn std::error::Error = &error;
+    }
+}
+
+#[test]
+fn heap_bytes_grow_with_the_graph() {
+    let small = line(10).heap_bytes();
+    let large = line(1000).heap_bytes();
+    assert!(small > 0);
+    assert!(
+        large > 10 * small,
+        "{large} bytes for 1000 nodes, {small} for 10"
+    );
+}
