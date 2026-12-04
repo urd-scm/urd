@@ -19,19 +19,20 @@ use crate::path::{Name, RepoPath};
 use crate::tree::{self, Entry, Rollup, TreeBuilder, TreeMap};
 
 /// Small constants for trees: the largest generated entry is 72 bytes, the largest pointer
-/// 81.
+/// 81. A pointer alone may reach the minimum, so that the rule that a node above level 0 holds
+/// two pointers before a natural cut matters.
 const TREE: Params = Params {
     limit: 400,
-    minimum: 100,
+    minimum: 60,
     unit: u64::MAX / 150,
     largest_item: 100,
 };
 
 /// Small constants for file changes: the largest generated change takes 64 bytes, the
-/// largest pointer 59.
+/// largest pointer 59. As for trees, a pointer alone may reach the minimum.
 const FILE_CHANGES: Params = Params {
     limit: 600,
-    minimum: 150,
+    minimum: 45,
     unit: u64::MAX / 200,
     largest_item: 150,
 };
