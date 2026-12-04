@@ -1,31 +1,54 @@
-//! Trees from untrusted bytes.
+//! Trees from untrusted bytes: the object a tree id names, flat or the root of a sharded
+//! tree.
 //!
-//! `Tree::from_bytes` must never panic, and a tree it accepts must be in canonical form: its
-//! bytes are the only encoding of its value. Its rollup, summed from untrusted sizes and
-//! counts, must saturate rather than overflow.
+//! `TreeRoot::from_bytes` must never panic, and a root it accepts must be in canonical form:
+//! its bytes are the only encoding of its value. Its rollup, summed from untrusted sizes and
+//! counts, must saturate rather than overflow. A flat tree it accepts fits in one object, so
+//! building it gives these very bytes.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use urd_types::id::TreeId;
 use urd_types::object::Object;
-use urd_types::tree::{Entry, Rollup, Tree};
+use urd_types::tree::{Entry, Rollup, Tree, TreeRoot};
 
 fuzz_target!(|bytes: &[u8]| {
-    let Ok(tree) = Tree::from_bytes(bytes) else {
+    let Ok(root) = TreeRoot::from_bytes(bytes) else {
         return;
     };
     assert_eq!(
-        tree.to_bytes(),
+        root.to_bytes(),
         bytes,
         "accepted bytes that aren't canonical"
     );
-    assert_eq!(tree.id(), TreeId::of(bytes));
-    assert_eq!(Tree::from_bytes(&tree.to_bytes()).as_ref(), Ok(&tree));
-    for (name, entry) in &tree.entries {
-        assert_eq!(tree.get(name.as_str()), Some(entry));
+    assert_eq!(root.id(), TreeId::of(bytes));
+    assert_eq!(TreeRoot::from_bytes(&root.to_bytes()).as_ref(), Ok(&root));
+    match &root {
+        TreeRoot::Flat(tree) => {
+            assert_eq!(tree.id(), TreeId::of(bytes), "a flat tree built another way");
+            for (name, entry) in &tree.entries {
+                assert_eq!(tree.get(name.as_str()), Some(entry));
+            }
+            assert_eq!(tree.rollup(), exact_rollup(tree));
+            assert_eq!(root.rollup(), tree.rollup());
+            assert_eq!(root.level(), 0);
+        }
+        TreeRoot::Sharded { level, pointers } => {
+            assert!(pointers.len() >= 2);
+            assert_eq!(root.level(), level.get());
+            let clamp = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
+            let sum = |part: fn(&Rollup) -> u64| {
+                clamp(pointers.iter().map(|p| u128::from(part(&p.rollup))).sum())
+            };
+            let expected = Rollup {
+                files: sum(|r| r.files),
+                dirs: sum(|r| r.dirs),
+                bytes: sum(|r| r.bytes),
+            };
+            assert_eq!(root.rollup(), expected);
+        }
     }
-    assert_eq!(tree.rollup(), exact_rollup(&tree));
 });
 
 /// The rollup computed without overflow, then clamped to `u64::MAX`. All the terms are
