@@ -1,0 +1,2 @@
+# Seeds are exact bytes: never convert their line endings.
+seeds/** -text

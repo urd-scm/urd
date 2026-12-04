@@ -1,0 +1,74 @@
+# Coverage-guided fuzz targets for the decoders of `urd-types`, run with `cargo fuzz`
+# (libFuzzer). See README.md.
+#
+# This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
+# `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
+# the main workspace.
+
+[package]
+name = "urd-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+# Licensed `(MIT OR Apache-2.0) AND NCSA`: NCSA is the licence of the libFuzzer sources it
+# bundles, and is not on the allow-list of the main workspace. That is fine here: this is
+# test tooling, and it is never shipped.
+libfuzzer-sys = "0.4.13"
+urd-types = { path = "../crates/urd-types" }
+
+[workspace]
+
+[[bin]]
+name = "cbor_decode"
+path = "fuzz_targets/cbor_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "changeset_decode"
+path = "fuzz_targets/changeset_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree_decode"
+path = "fuzz_targets/tree_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_decode"
+path = "fuzz_targets/frame_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_stream"
+path = "fuzz_targets/frame_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_parse"
+path = "fuzz_targets/path_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ids_parse"
+path = "fuzz_targets/ids_parse.rs"
+test = false
+doc = false
+bench = false
