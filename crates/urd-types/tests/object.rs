@@ -20,7 +20,7 @@ fn tags_are_frozen() {
     for ty in ALL_TYPES {
         assert_eq!(ObjectType::from_tag(ty.tag()), Some(ty));
     }
-    for unknown in [0x00, 0x02, 0x11, 0x21, 0x30, 0xff] {
+    for unknown in [0x00, 0x02, 0x30, 0xff] {
         assert_eq!(ObjectType::from_tag(unknown), None, "{unknown:#04x}");
     }
 }

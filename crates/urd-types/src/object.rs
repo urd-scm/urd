@@ -51,19 +51,25 @@ pub enum ObjectType {
     Changeset,
     /// A [`Tree`](crate::tree::Tree).
     Tree,
+    /// A shard of a large directory: a node of its layout below the root (see
+    /// [`shard`](crate::shard)).
+    TreeShard,
+    /// A node of a long list of file changes (see [`shard`](crate::shard)).
+    FileChangeList,
 }
 
 impl ObjectType {
     /// The tag of this type. Tags are part of Urd's format: never reuse or change one.
     ///
-    /// Reserved: `0x02` (the chunk list of a large file), `0x11` (a shard of a long list of
-    /// file changes), `0x21` (a shard of a large directory), and `0x30` and up (derived data).
+    /// Reserved: `0x02` (the chunk list of a large file), and `0x30` and up (derived data).
     pub const fn tag(self) -> u8 {
         match self {
             Self::Content => 0x01,
             Self::Chunk => 0x03,
             Self::Changeset => 0x10,
+            Self::FileChangeList => 0x11,
             Self::Tree => 0x20,
+            Self::TreeShard => 0x21,
         }
     }
 
@@ -73,7 +79,9 @@ impl ObjectType {
             0x01 => Some(Self::Content),
             0x03 => Some(Self::Chunk),
             0x10 => Some(Self::Changeset),
+            0x11 => Some(Self::FileChangeList),
             0x20 => Some(Self::Tree),
+            0x21 => Some(Self::TreeShard),
             _ => None,
         }
     }
@@ -85,6 +93,8 @@ impl ObjectType {
             Self::Chunk => Domain::Chunk,
             Self::Changeset => Domain::Changeset,
             Self::Tree => Domain::Tree,
+            Self::TreeShard => Domain::TreeShard,
+            Self::FileChangeList => Domain::FileChangeList,
         }
     }
 
@@ -92,7 +102,7 @@ impl ObjectType {
     pub const fn has_envelope(self) -> bool {
         match self {
             Self::Content | Self::Chunk => false,
-            Self::Changeset | Self::Tree => true,
+            Self::Changeset | Self::FileChangeList | Self::Tree | Self::TreeShard => true,
         }
     }
 
