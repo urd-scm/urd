@@ -457,6 +457,37 @@ fn check_merge_bases(case: &Case, graph: &Graph, model: &Model) -> Result<(), Te
     Ok(())
 }
 
+/// Sets of nodes to query ranges for: up to three excluded and three included nodes, from
+/// the picks.
+fn query_sets(case: &Case) -> Vec<(Vec<ChangesetId>, Vec<ChangesetId>)> {
+    (0..16)
+        .map(|k| {
+            let pick = case.picks[k % case.picks.len()];
+            let (excluded, included) = ((pick % 4) as usize, ((pick / 4) % 4) as usize);
+            let exclude = (0..excluded).map(|j| case.pick(k * 8 + j)).collect();
+            let include = (0..included).map(|j| case.pick(k * 8 + 4 + j)).collect();
+            (exclude, include)
+        })
+        .collect()
+}
+
+/// `range(exclude, include)` is every ancestor of `include` that is not an ancestor of
+/// `exclude`, in result order.
+fn check_range(case: &Case, graph: &Graph, model: &Model) -> Result<(), TestCaseError> {
+    for (exclude, include) in query_sets(case) {
+        let excluded = model.ancestors(&exclude);
+        let expected = model.in_result_order(
+            model
+                .ancestors(&include)
+                .into_iter()
+                .filter(|id| !excluded.contains(id)),
+        );
+        let range: Vec<ChangesetId> = graph.range(&exclude, &include).unwrap().collect();
+        prop_assert_eq!(range, expected, "range({:?}, {:?})", exclude, include);
+    }
+    Ok(())
+}
+
 /// The same history added in another valid order gives the same records and answers.
 fn check_order_independence(case: &Case, graph: &Graph) -> Result<(), TestCaseError> {
     let order = case.shuffled_order(&case.picks);
@@ -469,6 +500,11 @@ fn check_order_independence(case: &Case, graph: &Graph) -> Result<(), TestCaseEr
         let (a, b) = (case.pick(k), case.pick(k + 16));
         prop_assert_eq!(graph.is_ancestor(a, b), other.is_ancestor(a, b));
         prop_assert_eq!(graph.merge_bases(a, b), other.merge_bases(a, b));
+        let (excluded, included) = (&[a][..], &[b, case.pick(k + 32)][..]);
+        prop_assert_eq!(
+            graph.range(excluded, included).unwrap().collect::<Vec<_>>(),
+            other.range(excluded, included).unwrap().collect::<Vec<_>>()
+        );
         let n = u64::from(case.picks[k % case.picks.len()] % 64);
         prop_assert_eq!(
             graph.first_parent_ancestor(a, n),
@@ -487,6 +523,7 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
     check_is_ancestor(case, &graph, &model)?;
     check_first_parent_ancestor(case, &graph, &model)?;
     check_merge_bases(case, &graph, &model)?;
+    check_range(case, &graph, &model)?;
     check_order_independence(case, &graph)?;
     Ok(())
 }

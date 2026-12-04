@@ -146,6 +146,15 @@
 //!   search leaves out every node at or below the generation of `L` (the second
 //!   consequence), and stops early once no waiting node carries one of the colours
 //!   without being stale. If it finds nothing, the merge base is `L`, or there is none.
+//! - [`Graph::range`]`(exclude, include)` walks the included side with a queue ordered like
+//!   its result, generation descending then id ascending, and keeps the excluded side as
+//!   a frontier lowered to the generation of each node the queue gives. A node is
+//!   excluded exactly when the lowered frontier holds it; it is then skipped and its
+//!   parents are not queued. Otherwise it is yielded and its parents are queued. The
+//!   [`Range`] is lazy: each step does only the work its node needs.
+//!
+//! All the results are ordered by generation and id, never by the order of a hash map or
+//! of internal numbers, so they are a function of the graph alone too.
 
 mod ancestry;
 mod error;
@@ -153,6 +162,8 @@ mod frontier;
 mod graph;
 mod index;
 mod merge;
+mod range;
 
 pub use error::GraphError;
 pub use graph::{Graph, Record};
+pub use range::Range;
