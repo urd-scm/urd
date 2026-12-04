@@ -404,11 +404,13 @@ pub struct Metadata {
     /// to measure time.
     ///
     /// Writing with [`File::write_all_at`] or [`File::set_len`] moves it forward or leaves
-    /// it equal; it never goes back, except across a crash. After a crash, a file whose
-    /// last changes were not synced may have any time it had since its last
-    /// [`File::sync_data`], the latest one included, whatever survived of those changes:
-    /// it can have the length and the time that a program saw before the crash, and other
-    /// content.
+    /// it equal. It goes back only across a crash, or when the system's clock is set back,
+    /// as it may be to correct it: the time comes from that clock.
+    ///
+    /// After a crash, a file whose last changes were not synced may have any time it had
+    /// since its last [`File::sync_data`], the latest one included, whatever survived of
+    /// those changes: it can have the length and the time that a program saw before the
+    /// crash, and other content.
     pub modified: SystemTime,
     /// Whether the file may be executed, where the system keeps such a bit.
     ///
