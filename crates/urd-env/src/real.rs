@@ -247,10 +247,20 @@ impl Fs for RealFs {
                 Some(dir) => dir.join(target),
                 None => target.to_path_buf(),
             };
-            if std::fs::metadata(&seen).is_ok_and(|found| found.is_dir()) {
+            let made = if std::fs::metadata(&seen).is_ok_and(|found| found.is_dir()) {
                 std::os::windows::fs::symlink_dir(target, link)
             } else {
                 std::os::windows::fs::symlink_file(target, link)
+            };
+            // Where a directory has the name, Windows says that access is denied.
+            match made {
+                Err(denied)
+                    if denied.kind() == io::ErrorKind::PermissionDenied
+                        && std::fs::symlink_metadata(link).is_ok() =>
+                {
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, denied))
+                }
+                made => made,
             }
         }
         #[cfg(not(any(unix, windows)))]
