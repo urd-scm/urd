@@ -1,6 +1,11 @@
-//! Text files as lines: the line diff.
+//! Text files as lines: the line diff and the three-way merge.
 //!
-//! This crate knows only bytes. It reads no file and knows nothing of changesets or trees:
+//! A file changed on both sides of a merge needs a three-way merge: given the common
+//! ancestor (the *base*) and two new versions (*left* and *right*), make the version that
+//! holds both sets of edits, or say exactly where they collide. This crate does that, line
+//! by line.
+//!
+//! It knows only bytes. It reads no file and knows nothing of changesets or trees:
 //! bytes go in, a value comes out. The bytes may come from anyone, so every function here
 //! accepts any input, never panics, and always ends.
 //!
@@ -35,11 +40,91 @@
 //! expect. Lines are numbered in the order they first appear before they are compared, so
 //! the hunks are a function of the two files alone: the hash table used to number them
 //! affects only the speed.
+//!
+//! # The merge
+//!
+//! [`merge`]`(base, left, right)` merges the two sides into a [`Merge`].
+//!
+//! ## Whole-file cases first
+//!
+//! These come before the text test, so they answer for binary files too:
+//!
+//! | If | The result is |
+//! |---|---|
+//! | `left == right` | that content: both sides made the same change, or none |
+//! | `base == left` | `right` |
+//! | `base == right` | `left` |
+//!
+//! Otherwise, if one of the three files is not text, the merge fails with
+//! [`TextError::NotText`], which the caller usually turns into a conflict.
+//!
+//! ## The line merge
+//!
+//! 1. Diff the base against each side: `diff(base, left)` and `diff(base, right)`.
+//! 2. Walk both lists of hunks in the order of the base, and group them into **changed
+//!    regions**: two hunks are in the same region when their base ranges overlap *or
+//!    touch*. So a region ends only where at least one line of the base is unchanged on
+//!    both sides. This holds for empty ranges too: an insertion before base line `p`
+//!    touches a hunk that ends or starts at `p`, and another insertion at `p`.
+//! 3. For each region, let `B`, `L` and `R` be its lines in the base, the left and the
+//!    right. A side's lines that no hunk of that side changed are the base's lines.
+//!
+//!    | The region has hunks from | Kind | The merge takes |
+//!    |---|---|---|
+//!    | the left only | [`Left`](Kind::Left) | `L` |
+//!    | the right only | [`Right`](Kind::Right) | `R` |
+//!    | both, and `L == R` | [`Both`](Kind::Both) | `L` |
+//!    | both, and `L == B` | [`Right`](Kind::Right) | `R` |
+//!    | both, and `R == B` | [`Left`](Kind::Left) | `L` |
+//!    | both, otherwise | [`Conflict`](Kind::Conflict) | nothing: the sides collide |
+//!
+//! 4. The lines between regions are unchanged on both sides: [`Same`](Kind::Same).
+//! 5. **Each conflict is narrowed.** The longest run of lines that `L` and `R` share at
+//!    their start, then the longest they share at the end of what remains, are agreed by
+//!    both sides: they leave the conflict and become `Both` chunks before and after it,
+//!    with no base lines. `B` stays whole inside the conflict. Narrowing only trims: a
+//!    conflict stays a conflict, even when a trimmed side is now empty or equal to `B`.
+//!
+//! Changes that touch are a conflict even when they don't overlap. That is deliberate: two
+//! edits with no unchanged line between them are too close to combine blindly.
+//!
+//! ## The result
+//!
+//! A [`Merge`] is a list of [`Chunk`]s that cut the three files in step, each a [`Kind`]
+//! and a range of bytes in each file. For every input the merge accepts:
+//!
+//! - The chunks' base ranges follow each other without gaps, in order, and cover the base
+//!   exactly. The same holds for the left and right ranges. No chunk is empty in all three
+//!   files, chunks cut files only between lines, and two chunks that follow each other
+//!   differ in kind.
+//! - `Same`: the three slices are equal. `Left`: the base slice equals the right slice.
+//!   `Right`: the base slice equals the left slice. `Both`: the left slice equals the right
+//!   slice. `Conflict`: the left slice differs from the right slice.
+//! - The merge is **clean** when no chunk is a conflict. Its content is then the slices the
+//!   chunks' kinds take, concatenated: see [`Merge::content`].
+//! - A whole-file case gives a single chunk over the whole files, or none for three empty
+//!   files.
+//!
+//! And for all files:
+//!
+//! - `merge(b, x, x)` is clean and gives `x`; `merge(b, b, y)` gives `y`; `merge(b, x, b)`
+//!   gives `x`.
+//! - **Symmetry**: `merge(b, r, l)` is `merge(b, l, r)` with the sides swapped: the same
+//!   chunks with `Left` and `Right` exchanged, and the same content.
+//! - **Determinism**: the result is a function of the three files. No hash map order, no
+//!   randomness and no clock reach it.
+//! - **Totality**: any three byte strings give a merge or an error. Nothing panics. Code
+//!   in this crate doesn't recurse; the histogram diff does, on ever smaller parts of the
+//!   files. Index arithmetic is checked: if a diff ever contradicted itself, which a
+//!   correct diff never does, the merge would make the whole files one conflict rather
+//!   than drop an edit.
 
 mod diff;
 mod error;
 mod lines;
+mod merge;
 
 pub use diff::{Hunk, diff};
 pub use error::TextError;
 pub use lines::{Lines, MAX_LINES, TEXT_PROBE_LEN, is_text};
+pub use merge::{Chunk, Kind, Merge, merge};

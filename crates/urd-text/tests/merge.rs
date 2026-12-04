@@ -1,0 +1,529 @@
+//! Specification of `merge`: a table of three-way merges written by hand, each with its
+//! exact chunks, and its exact content when it is clean.
+
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
+
+use urd_text::Kind::{Both, Conflict, Left, Right, Same};
+use urd_text::{Chunk, Kind, Merge, TEXT_PROBE_LEN, TextError, merge};
+
+/// An expected chunk, as its kind and its slices of `base`, `left` and `right`.
+type Expected = (Kind, &'static [u8], &'static [u8], &'static [u8]);
+
+enum Outcome {
+    /// The merge is clean, with this content.
+    Clean(&'static [u8]),
+    /// The merge has conflicts.
+    Conflicted,
+}
+
+struct Case {
+    name: &'static str,
+    base: &'static [u8],
+    left: &'static [u8],
+    right: &'static [u8],
+    chunks: &'static [Expected],
+    outcome: Outcome,
+}
+
+/// The chunks whose slices are `expected`: each range starts where the one before ends.
+fn chunks(expected: &[Expected]) -> Vec<Chunk> {
+    let (mut base, mut left, mut right) = (0, 0, 0);
+    let mut chunks = Vec::new();
+    for &(kind, b, l, r) in expected {
+        chunks.push(Chunk {
+            kind,
+            base: base..base + b.len(),
+            left: left..left + l.len(),
+            right: right..right + r.len(),
+        });
+        base += b.len();
+        left += l.len();
+        right += r.len();
+    }
+    chunks
+}
+
+fn check(case: &Case) -> Merge<'static> {
+    let name = case.name;
+    let merged = merge(case.base, case.left, case.right).unwrap();
+    assert_eq!(merged.base(), case.base, "{name}");
+    assert_eq!(merged.left(), case.left, "{name}");
+    assert_eq!(merged.right(), case.right, "{name}");
+    assert_eq!(merged.chunks(), chunks(case.chunks), "{name}");
+    // The table itself: its slices are those of its files.
+    for (chunk, &(_, b, l, r)) in merged.chunks().iter().zip(case.chunks) {
+        assert_eq!(&case.base[chunk.base.clone()], b, "{name}");
+        assert_eq!(&case.left[chunk.left.clone()], l, "{name}");
+        assert_eq!(&case.right[chunk.right.clone()], r, "{name}");
+    }
+    let conflicts = case.chunks.iter().filter(|c| c.0 == Conflict).count();
+    assert_eq!(merged.conflicts(), conflicts, "{name}");
+    match case.outcome {
+        Outcome::Clean(content) => {
+            assert_eq!(conflicts, 0, "{name}: the table says clean");
+            assert!(merged.is_clean(), "{name}");
+            assert_eq!(merged.content().as_deref(), Some(content), "{name}");
+        }
+        Outcome::Conflicted => {
+            assert_ne!(conflicts, 0, "{name}: the table says conflicted");
+            assert!(!merged.is_clean(), "{name}");
+            assert_eq!(merged.content(), None, "{name}");
+        }
+    }
+    merged
+}
+
+const CASES: &[Case] = &[
+    // Whole-file cases.
+    Case {
+        name: "three equal files",
+        base: b"a\nb\n",
+        left: b"a\nb\n",
+        right: b"a\nb\n",
+        chunks: &[(Same, b"a\nb\n", b"a\nb\n", b"a\nb\n")],
+        outcome: Outcome::Clean(b"a\nb\n"),
+    },
+    Case {
+        name: "three empty files",
+        base: b"",
+        left: b"",
+        right: b"",
+        chunks: &[],
+        outcome: Outcome::Clean(b""),
+    },
+    Case {
+        name: "both sides make the same change",
+        base: b"a\n",
+        left: b"b\n",
+        right: b"b\n",
+        chunks: &[(Both, b"a\n", b"b\n", b"b\n")],
+        outcome: Outcome::Clean(b"b\n"),
+    },
+    Case {
+        name: "both sides empty the file",
+        base: b"a\n",
+        left: b"",
+        right: b"",
+        chunks: &[(Both, b"a\n", b"", b"")],
+        outcome: Outcome::Clean(b""),
+    },
+    Case {
+        name: "only the left side changes",
+        base: b"a\nb\n",
+        left: b"a\nx\n",
+        right: b"a\nb\n",
+        chunks: &[(Left, b"a\nb\n", b"a\nx\n", b"a\nb\n")],
+        outcome: Outcome::Clean(b"a\nx\n"),
+    },
+    Case {
+        name: "only the right side changes",
+        base: b"a\nb\n",
+        left: b"a\nb\n",
+        right: b"",
+        chunks: &[(Right, b"a\nb\n", b"a\nb\n", b"")],
+        outcome: Outcome::Clean(b""),
+    },
+    Case {
+        name: "whole-file cases answer for binary files",
+        base: b"a\0",
+        left: b"a\0",
+        right: b"b\0",
+        chunks: &[(Right, b"a\0", b"a\0", b"b\0")],
+        outcome: Outcome::Clean(b"b\0"),
+    },
+    Case {
+        name: "empty base, equal additions",
+        base: b"",
+        left: b"a\nb\n",
+        right: b"a\nb\n",
+        chunks: &[(Both, b"", b"a\nb\n", b"a\nb\n")],
+        outcome: Outcome::Clean(b"a\nb\n"),
+    },
+    // Clean line merges.
+    Case {
+        name: "edits at the start and at the end",
+        base: b"a\nb\nc\nd\n",
+        left: b"x\nb\nc\nd\n",
+        right: b"a\nb\nc\ny\n",
+        chunks: &[
+            (Left, b"a\n", b"x\n", b"a\n"),
+            (Same, b"b\nc\n", b"b\nc\n", b"b\nc\n"),
+            (Right, b"d\n", b"d\n", b"y\n"),
+        ],
+        outcome: Outcome::Clean(b"x\nb\nc\ny\n"),
+    },
+    Case {
+        name: "edits in the middle, one line apart",
+        base: b"a\nb\nc\nd\ne\n",
+        left: b"a\nB\nc\nd\ne\n",
+        right: b"a\nb\nc\nD\ne\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Left, b"b\n", b"B\n", b"b\n"),
+            (Same, b"c\n", b"c\n", b"c\n"),
+            (Right, b"d\n", b"d\n", b"D\n"),
+            (Same, b"e\n", b"e\n", b"e\n"),
+        ],
+        outcome: Outcome::Clean(b"a\nB\nc\nD\ne\n"),
+    },
+    Case {
+        name: "both sides insert the same lines at the same place",
+        base: b"a\nb\nc\nd\n",
+        left: b"a\nx\ny\nb\nc\nD\n",
+        right: b"a\nx\ny\nb\nc\nd\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Both, b"", b"x\ny\n", b"x\ny\n"),
+            (Same, b"b\nc\n", b"b\nc\n", b"b\nc\n"),
+            (Left, b"d\n", b"D\n", b"d\n"),
+        ],
+        outcome: Outcome::Clean(b"a\nx\ny\nb\nc\nD\n"),
+    },
+    Case {
+        name: "both sides delete the same line",
+        base: b"a\nb\nc\nd\n",
+        left: b"a\nc\nD\n",
+        right: b"a\nc\nd\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Both, b"b\n", b"", b""),
+            (Same, b"c\n", b"c\n", b"c\n"),
+            (Left, b"d\n", b"D\n", b"d\n"),
+        ],
+        outcome: Outcome::Clean(b"a\nc\nD\n"),
+    },
+    Case {
+        name: "one side adds the final newline, the other edits the first line",
+        base: b"a\nb\nc",
+        left: b"a\nb\nc\n",
+        right: b"x\nb\nc",
+        chunks: &[
+            (Right, b"a\n", b"a\n", b"x\n"),
+            (Same, b"b\n", b"b\n", b"b\n"),
+            (Left, b"c", b"c\n", b"c"),
+        ],
+        outcome: Outcome::Clean(b"x\nb\nc\n"),
+    },
+    Case {
+        name: "one side removes the final newline, the other edits the first line",
+        base: b"a\nb\nc\n",
+        left: b"a\nb\nc",
+        right: b"x\nb\nc\n",
+        chunks: &[
+            (Right, b"a\n", b"a\n", b"x\n"),
+            (Same, b"b\n", b"b\n", b"b\n"),
+            (Left, b"c\n", b"c", b"c\n"),
+        ],
+        outcome: Outcome::Clean(b"x\nb\nc"),
+    },
+    Case {
+        name: "a line that changes to CRLF, and a line added",
+        base: b"a\nb\n",
+        left: b"a\r\nb\n",
+        right: b"a\nb\nc\n",
+        chunks: &[
+            (Left, b"a\n", b"a\r\n", b"a\n"),
+            (Same, b"b\n", b"b\n", b"b\n"),
+            (Right, b"", b"", b"c\n"),
+        ],
+        outcome: Outcome::Clean(b"a\r\nb\nc\n"),
+    },
+    Case {
+        name: "bytes that are not UTF-8, clean",
+        base: b"\xff\n\xfe\n\xfd\n",
+        left: b"\x80\n\xfe\n\xfd\n",
+        right: b"\xff\n\xfe\n\xc3\n",
+        chunks: &[
+            (Left, b"\xff\n", b"\x80\n", b"\xff\n"),
+            (Same, b"\xfe\n", b"\xfe\n", b"\xfe\n"),
+            (Right, b"\xfd\n", b"\xfd\n", b"\xc3\n"),
+        ],
+        outcome: Outcome::Clean(b"\x80\n\xfe\n\xc3\n"),
+    },
+    // Conflicts.
+    Case {
+        name: "edits that touch conflict",
+        base: b"a\nb\nc\nd\n",
+        left: b"a\nB\nc\nd\n",
+        right: b"a\nb\nC\nd\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Conflict, b"b\nc\n", b"B\nc\n", b"b\nC\n"),
+            (Same, b"d\n", b"d\n", b"d\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "both sides insert different lines at the same place",
+        base: b"a\nb\n",
+        left: b"a\nx\nb\n",
+        right: b"a\ny\nb\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Conflict, b"", b"x\n", b"y\n"),
+            (Same, b"b\n", b"b\n", b"b\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "a deleted line against a modified one",
+        base: b"a\nb\nc\n",
+        left: b"a\nc\n",
+        right: b"a\nB\nc\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Conflict, b"b\n", b"", b"B\n"),
+            (Same, b"c\n", b"c\n", b"c\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "empty base, different additions",
+        base: b"",
+        left: b"a\nb\n",
+        right: b"a\nc\n",
+        chunks: &[(Both, b"", b"a\n", b"a\n"), (Conflict, b"", b"b\n", b"c\n")],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "one side empties the file, the other adds a line",
+        base: b"a\n",
+        left: b"",
+        right: b"a\nb\n",
+        chunks: &[(Conflict, b"a\n", b"", b"a\nb\n")],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "one side adds the final newline, the other edits the last line",
+        base: b"a\nb",
+        left: b"a\nb\n",
+        right: b"a\nc",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Conflict, b"b", b"b\n", b"c"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "both sides edit a last line that has no newline",
+        base: b"a\nb",
+        left: b"a\nc",
+        right: b"a\nd",
+        chunks: &[(Same, b"a\n", b"a\n", b"a\n"), (Conflict, b"b", b"c", b"d")],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "CRLF files",
+        base: b"a\r\nb\r\nc\r\n",
+        left: b"a\r\nx\r\nc\r\n",
+        right: b"a\r\ny\r\nc\r\n",
+        chunks: &[
+            (Same, b"a\r\n", b"a\r\n", b"a\r\n"),
+            (Conflict, b"b\r\n", b"x\r\n", b"y\r\n"),
+            (Same, b"c\r\n", b"c\r\n", b"c\r\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "the left side has no terminated line, the right one has CRLF",
+        base: b"a\r\n",
+        left: b"",
+        right: b"b\r\n",
+        chunks: &[(Conflict, b"a\r\n", b"", b"b\r\n")],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "lines that look like markers",
+        base: b"<<<<<<< x\nb\n=======\n",
+        left: b"<<<<<<< x\nL\n=======\n",
+        right: b"<<<<<<< x\nR\n=======\n",
+        chunks: &[
+            (Same, b"<<<<<<< x\n", b"<<<<<<< x\n", b"<<<<<<< x\n"),
+            (Conflict, b"b\n", b"L\n", b"R\n"),
+            (Same, b"=======\n", b"=======\n", b"=======\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "a long marker-like line in the base only",
+        base: b"a\n||||||||||\nb\n",
+        left: b"a\n<<<<<<\nb\n",
+        right: b"a\nc\nb\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Conflict, b"||||||||||\n", b"<<<<<<\n", b"c\n"),
+            (Same, b"b\n", b"b\n", b"b\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "narrowing at the start",
+        base: b"a\nb\nc\n",
+        left: b"a\ns\nx\nc\n",
+        right: b"a\ns\ny\nc\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Both, b"", b"s\n", b"s\n"),
+            (Conflict, b"b\n", b"x\n", b"y\n"),
+            (Same, b"c\n", b"c\n", b"c\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "narrowing at the end",
+        base: b"a\nb\nc\n",
+        left: b"a\nx\ns\nc\n",
+        right: b"a\ny\ns\nc\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Conflict, b"b\n", b"x\n", b"y\n"),
+            (Both, b"", b"s\n", b"s\n"),
+            (Same, b"c\n", b"c\n", b"c\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "narrowing at both ends",
+        base: b"a\nb\nc\n",
+        left: b"a\ns\nx\nt\nc\n",
+        right: b"a\ns\ny\nt\nc\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Both, b"", b"s\n", b"s\n"),
+            (Conflict, b"b\n", b"x\n", b"y\n"),
+            (Both, b"", b"t\n", b"t\n"),
+            (Same, b"c\n", b"c\n", b"c\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "narrowing to an empty side",
+        base: b"a\nb\nc\n",
+        left: b"a\ns\nc\n",
+        right: b"a\ns\nt\nc\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Both, b"", b"s\n", b"s\n"),
+            (Conflict, b"b\n", b"", b"t\n"),
+            (Same, b"c\n", b"c\n", b"c\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        // After narrowing, the left side of the conflict equals its base: still a conflict.
+        name: "narrowing keeps a side equal to the base in the conflict",
+        base: b"a\nb\nc\n",
+        left: b"a\ns\nb\nc\n",
+        right: b"a\ns\nx\nc\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Both, b"", b"s\n", b"s\n"),
+            (Conflict, b"b\n", b"b\n", b"x\n"),
+            (Same, b"c\n", b"c\n", b"c\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "several conflicts in one file",
+        base: b"a\nb\nc\nd\ne\n",
+        left: b"a\nX\nc\nY\ne\n",
+        right: b"a\nP\nc\nQ\ne\n",
+        chunks: &[
+            (Same, b"a\n", b"a\n", b"a\n"),
+            (Conflict, b"b\n", b"X\n", b"P\n"),
+            (Same, b"c\n", b"c\n", b"c\n"),
+            (Conflict, b"d\n", b"Y\n", b"Q\n"),
+            (Same, b"e\n", b"e\n", b"e\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+    Case {
+        name: "bytes that are not UTF-8, conflicted",
+        base: b"\xff\n\xfe\n",
+        left: b"\x80\n\xfe\n",
+        right: b"\xc3\n\xfe\n",
+        chunks: &[
+            (Conflict, b"\xff\n", b"\x80\n", b"\xc3\n"),
+            (Same, b"\xfe\n", b"\xfe\n", b"\xfe\n"),
+        ],
+        outcome: Outcome::Conflicted,
+    },
+];
+
+#[test]
+fn the_table() {
+    assert!(CASES.len() >= 25);
+    for case in CASES {
+        check(case);
+    }
+}
+
+#[test]
+fn the_table_with_the_sides_swapped() {
+    for case in CASES {
+        let swapped: Vec<Expected> = case
+            .chunks
+            .iter()
+            .map(|&(kind, b, l, r)| {
+                let kind = match kind {
+                    Left => Right,
+                    Right => Left,
+                    kind => kind,
+                };
+                (kind, b, r, l)
+            })
+            .collect();
+        let merged = merge(case.base, case.right, case.left).unwrap();
+        assert_eq!(merged.chunks(), chunks(&swapped), "{}", case.name);
+    }
+}
+
+#[test]
+fn a_nul_byte_makes_a_file_binary() {
+    assert_eq!(merge(b"a\n", b"b\0\n", b"c\n"), Err(TextError::NotText));
+    assert_eq!(merge(b"\0a\n", b"b\n", b"c\n"), Err(TextError::NotText));
+    assert_eq!(merge(b"a\n", b"b\n", b"c\n\0"), Err(TextError::NotText));
+    // The whole-file cases still answer.
+    assert_eq!(
+        merge(b"a\0", b"b\0", b"a\0").unwrap().content().as_deref(),
+        Some(&b"b\0"[..])
+    );
+    assert_eq!(
+        merge(b"a\0", b"b\0", b"b\0").unwrap().content().as_deref(),
+        Some(&b"b\0"[..])
+    );
+}
+
+#[test]
+fn a_nul_byte_far_into_the_file_does_not_make_it_binary() {
+    let mut base = vec![b'\n'; TEXT_PROBE_LEN];
+    base.extend_from_slice(b"\0\n");
+    let mut left = base.clone();
+    left[0] = b'x';
+    let mut right = base.clone();
+    right[TEXT_PROBE_LEN] = b'y';
+    let merged = merge(&base, &left, &right).unwrap();
+    let mut expected = left.clone();
+    expected[TEXT_PROBE_LEN] = b'y';
+    assert_eq!(merged.content(), Some(expected));
+}
+
+#[test]
+fn errors_display() {
+    assert_eq!(
+        TextError::NotText.to_string(),
+        "a file is binary: a NUL byte among its first 8000 bytes"
+    );
+    assert_eq!(
+        TextError::TooManyLines.to_string(),
+        "a file holds more than 1073741823 lines"
+    );
+}
+
+#[test]
+fn a_merge_can_be_sent_to_other_threads() {
+    fn shared<T: Send + Sync + Clone>() {}
+    shared::<Merge<'static>>();
+    shared::<Chunk>();
+    shared::<TextError>();
+}
