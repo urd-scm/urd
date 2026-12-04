@@ -133,6 +133,9 @@ pub enum Domain {
     Changeset,
     /// A directory tree.
     Tree,
+    /// The file changes of a changeset, apart from its parents and metadata: what the
+    /// changeset does, wherever it sits in history.
+    Patch,
 }
 
 impl Domain {
@@ -147,6 +150,7 @@ impl Domain {
             Self::Chunk => Some("urd v1 chunk"),
             Self::Changeset => Some("urd v1 changeset"),
             Self::Tree => Some("urd v1 tree"),
+            Self::Patch => Some("urd v1 patch"),
         }
     }
 
@@ -161,6 +165,7 @@ impl Domain {
             Self::Chunk => "Chunk",
             Self::Changeset => "Changeset",
             Self::Tree => "Tree",
+            Self::Patch => "Patch",
         }
     }
 }

@@ -5,16 +5,17 @@ use std::str::FromStr;
 use urd_types::hash::ParseHashError;
 use urd_types::{Domain, Hash};
 
-const ALL_DOMAINS: [Domain; 4] = [
+const ALL_DOMAINS: [Domain; 5] = [
     Domain::Content,
     Domain::Chunk,
     Domain::Changeset,
     Domain::Tree,
+    Domain::Patch,
 ];
 
 /// Frozen values. If one of these changes, every identifier of that kind changes: that is a
 /// format break, never a refactoring.
-const GOLDEN: [(Domain, &[u8], &str); 8] = [
+const GOLDEN: [(Domain, &[u8], &str); 10] = [
     // Plain BLAKE3: these two are the official BLAKE3 test vectors.
     (
         Domain::Content,
@@ -55,6 +56,16 @@ const GOLDEN: [(Domain, &[u8], &str); 8] = [
         Domain::Tree,
         b"abc",
         "011c0324dc17912650b81991a44faac5f6dce03fd66bca2a56968d94aa1b4a9f",
+    ),
+    (
+        Domain::Patch,
+        b"",
+        "7990ffb7936fa2c60762e0e9586f46d2d51c5d820aaa299a290c2b7c2f3f9bb3",
+    ),
+    (
+        Domain::Patch,
+        b"abc",
+        "ed1a45705add1855bcf06bafac28957b039bcf5161604e90296165d44b8bd914",
     ),
 ];
 
