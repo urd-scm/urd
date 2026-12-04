@@ -1,0 +1,18 @@
+[package]
+name = "urd-graph"
+description = "The graph of changesets in memory: ancestry, merge bases and ranges of history."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+urd-types = { path = "../urd-types" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

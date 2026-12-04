@@ -1,0 +1,126 @@
+//! The graph of changesets, in memory.
+//!
+//! A [`Graph`] holds changesets and their parents, and nothing else: no files, no
+//! metadata. It is the structure a server keeps for the history it serves often, and it
+//! performs no I/O.
+//!
+//! # The model
+//!
+//! A node is a changeset, named by its [`ChangesetId`](urd_types::id::ChangesetId), with an
+//! ordered list of distinct parents. The first parent is special: it is the line the
+//! changeset continues, and the others are what it merges. A node may have any number of
+//! parents. One without parents is a *root*, and a history may have several roots:
+//! imported histories do.
+//!
+//! Nodes are added one at a time with [`Graph::add`], parents before children, and are
+//! never removed. Inside, they are numbered in the order they come; ids appear only at the
+//! boundary, and a node that has one parent takes no memory beyond its fixed record.
+//!
+//! Parents are *below* their children: history grows upwards, and the roots are at the
+//! bottom.
+//!
+//! # What each node records
+//!
+//! When a node is added, the graph computes these from its parents' records, once:
+//!
+//! | Field | Meaning |
+//! |---|---|
+//! | `generation` | 1 for a root, else 1 + the largest generation among the parents |
+//! | `p1_depth` | the length of the first-parent chain from the node down to its root |
+//! | `p1_skew` | a jump pointer along the first-parent chain |
+//! | `skip_parent` | the node's parent in the skip tree, if any |
+//! | `skip_depth` | its depth in the skip tree |
+//! | `skip_skew` | a jump pointer along the skip tree |
+//!
+//! Generations strictly decrease along every path down, so a node is never an ancestor of
+//! a node of the same or a lower generation.
+//!
+//! The records are a function of the graph alone: adding the same graph in another valid
+//! order gives the same records, which [`Graph::record`] shows with ids in place of
+//! internal numbers. So they can one day be stored as facts that never change.
+//!
+//! # Jump pointers
+//!
+//! Take a tree in which each node has a parent and a depth, 0 at a root. Each node keeps
+//! one more pointer, to an ancestor, set when the node is added below its parent `p`:
+//!
+//! ```text
+//! skew(n) = skew(skew(p))   if depth(p) − depth(skew(p)) == depth(skew(p)) − depth(skew(skew(p)))
+//!           p               otherwise
+//! ```
+//!
+//! where a root's pointer is the root itself (shown as `None` in a [`Record`]). This is the
+//! skew-binary random-access list (Myers, *An applicative random-access stack*, 1983;
+//! Okasaki, *Purely functional random-access lists*, 1995): written as a sum of numbers
+//! of the form 2^k − 1, in which only the smallest term may repeat, the depth of a node
+//! loses its smallest term along its jump. So the depth of `skew(n)` depends only on the
+//! depth of `n`. On a line, the nodes at depths 1 to 8 jump to depths 0, 1, 0, 3, 4, 3, 0
+//! and 7.
+//!
+//! - **An ancestor at a given depth `d`**: from `n`, jump to `skew(n)` when its depth is
+//!   still at least `d`, else step to the parent. This takes at most about 3 log2(depth)
+//!   steps (measured exhaustively up to depth 2048: at most 28 steps there), and at most
+//!   log2(depth + 1) to reach the root.
+//! - **The farthest ancestor on which a test holds**, when the test holds on every node of
+//!   a path up from `n` and fails beyond it: the same search, jumping when the test holds
+//!   on the jump target, else stepping to the parent if the test holds there.
+//! - **The nearest common ancestor** of two nodes (often called the lowest, with trees
+//!   drawn root on top): bring both to the same depth, then climb both at once. When their
+//!   jump targets differ, the common ancestor is beyond both targets, so both jump; when
+//!   they are the same node, it is at most that far, so both step to their parent. Both
+//!   stay at the same depth, because the depth of a jump target depends only on the depth.
+//!   If both reach a root and still differ, they sit in different trees.
+//!
+//! The graph uses jump pointers on two trees: the **first-parent tree**, where each node's
+//! parent is its first parent, and the skip tree.
+//!
+//! # The skip tree
+//!
+//! The skip tree turns the graph into a tree on the same nodes:
+//!
+//! - a node with one parent has that parent as its skip parent;
+//! - a node with several parents has as skip parent the nearest common ancestor of its
+//!   parents in the skip tree, or none if they sit in different skip trees;
+//! - a root has none.
+//!
+//! **A node's skip-tree ancestors are exactly its dominators**: the nodes that every path
+//! from it down to a root passes through. Here both include the node itself.
+//!
+//! *Proof*, by induction in the order nodes are added. A root's only path down is itself,
+//! and it has no skip parent. Otherwise, every path from a node `n` down to a root goes on
+//! through one of its parents, and every path from a parent down to a root extends to one
+//! from `n`. So the dominators of `n` are `n` itself and the nodes that dominate every
+//! parent: by induction, the nodes that are skip-tree ancestors of every parent. With one
+//! parent, these are the parent's skip-tree ancestors. With several, they are the
+//! skip-tree ancestors of the parents' nearest common ancestor, or none at all when the
+//! parents sit in different skip trees. In each case they are the skip-tree ancestors of
+//! the skip parent of `n`.
+//!
+//! A skip parent is an ancestor, so generations strictly decrease along the skip tree too.
+//! Two consequences make the skip tree useful:
+//!
+//! 1. **Jumping is safe.** Let `s` be a skip-tree ancestor of `n`. Every ancestor `x` of
+//!    `n` whose generation is at most that of `s` is `s` itself or an ancestor of `s`.
+//!    *Proof*: a path from `n` down to `x`, continued down to a root, passes through `s`.
+//!    If `s` came after `x` on it, `s` would be an ancestor of `x`, of a lower generation.
+//!    So `s` comes first, or is `x`. Hence a search that only cares about the ancestors of
+//!    `n` at or below a generation `g` may replace `n` by its farthest skip-tree ancestor
+//!    whose generation is still at least `g`, found with the jump pointers of the skip
+//!    tree. If that is `n` itself, the search replaces `n` by its parents instead.
+//! 2. **Merge bases are bounded.** Let `L` be the nearest common ancestor of `a` and `b`
+//!    in the skip tree, when there is one. `L` dominates both, so it is a common ancestor.
+//!    A common ancestor of a generation at most that of `L` is `L` or below `L`, by the
+//!    first consequence. A common ancestor `c` of a higher generation has `L` below it:
+//!    a path from `a` down through `c`, continued to a root, passes through `L`, after `c`
+//!    because of their generations. So the merge bases are either `L` alone, or all
+//!    strictly above the generation of `L`, and a search for them never needs to go below
+//!    it. When `a` and `b` sit in different skip trees there is no such bound, and they may
+//!    still share ancestors: two roots merged, then one line growing from the merge and one
+//!    from one of the roots.
+
+mod error;
+mod graph;
+mod index;
+
+pub use error::GraphError;
+pub use graph::{Graph, Record};
