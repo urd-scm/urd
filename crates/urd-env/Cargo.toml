@@ -39,6 +39,10 @@ name = "sim_harness"
 required-features = ["sim"]
 
 [[test]]
+name = "sim_metadata"
+required-features = ["sim"]
+
+[[test]]
 name = "trial"
 required-features = ["sim"]
 
