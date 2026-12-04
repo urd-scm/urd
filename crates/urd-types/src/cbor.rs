@@ -39,11 +39,6 @@
 //! the input claims before checking that the input is long enough, and never recurse
 //! deeper than [`MAX_DEPTH`].
 
-#![expect(
-    unused_variables,
-    reason = "skeleton: the compiler reports this once the todo!() bodies are implemented; then delete this line"
-)]
-
 use std::fmt;
 
 /// Maximum nesting of arrays and maps. `[]` has depth 1, `[[]]` depth 2.
@@ -70,10 +65,40 @@ pub enum Value {
 
 impl Value {
     /// The CBOR representation of a signed integer: [`Value::Unsigned`] for `n >= 0`,
-    /// [`Value::Negative`] otherwise. Must work for the whole `i64` range, including `i64::MIN`.
+    /// [`Value::Negative`] otherwise. Works for the whole `i64` range, including `i64::MIN`.
     pub fn int(n: i64) -> Self {
-        todo!("i64 -> Unsigned / Negative")
+        match u64::try_from(n) {
+            Ok(n) => Self::Unsigned(n),
+            // `n` is `-1 - m`, so `m = |n| - 1`. `unsigned_abs` cannot overflow, even for
+            // `i64::MIN`, and is at least 1 here.
+            Err(_) => Self::Negative(n.unsigned_abs() - 1),
+        }
     }
+}
+
+// Major types: the top 3 bits of an item's initial byte.
+const UNSIGNED: u8 = 0;
+const NEGATIVE: u8 = 1;
+const BYTES: u8 = 2;
+const TEXT: u8 = 3;
+const ARRAY: u8 = 4;
+const MAP: u8 = 5;
+
+// Additional information: the low 5 bits of the initial byte. Below `FOLLOWING_1`, it is
+// the argument itself; these say that the argument follows in 1, 2, 4 or 8 big-endian bytes.
+const FOLLOWING_1: u8 = 24;
+const FOLLOWING_2: u8 = 25;
+const FOLLOWING_4: u8 = 26;
+const FOLLOWING_8: u8 = 27;
+const INDEFINITE: u8 = 31;
+
+// The only two items of major type 7 in the subset, as whole initial bytes.
+const FALSE: u8 = 0xf4;
+const TRUE: u8 = 0xf5;
+
+/// The depth inside one more array or map, if that is still within [`MAX_DEPTH`].
+fn nest(depth: usize) -> Option<usize> {
+    (depth < MAX_DEPTH).then_some(depth + 1)
 }
 
 /// Encodes `value` canonically.
@@ -83,16 +108,197 @@ impl Value {
 /// - [`EncodeError::MapKeyOrder`] if some map's keys are not strictly increasing;
 /// - [`EncodeError::TooDeep`] if arrays and maps nest deeper than [`MAX_DEPTH`].
 pub fn encode(value: &Value) -> Result<Vec<u8>, EncodeError> {
-    todo!("canonical encoder")
+    let mut out = Vec::new();
+    encode_into(&mut out, value, 0)?;
+    Ok(out)
+}
+
+/// Appends the encoding of `value`, which sits inside `depth` arrays and maps, to `out`.
+fn encode_into(out: &mut Vec<u8>, value: &Value, depth: usize) -> Result<(), EncodeError> {
+    match value {
+        Value::Unsigned(n) => write_head(out, UNSIGNED, *n),
+        Value::Negative(n) => write_head(out, NEGATIVE, *n),
+        Value::Bytes(bytes) => {
+            write_head(out, BYTES, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+        Value::Text(text) => {
+            write_head(out, TEXT, text.len() as u64);
+            out.extend_from_slice(text.as_bytes());
+        }
+        Value::Array(items) => {
+            let depth = nest(depth).ok_or(EncodeError::TooDeep)?;
+            write_head(out, ARRAY, items.len() as u64);
+            for item in items {
+                encode_into(out, item, depth)?;
+            }
+        }
+        Value::Map(entries) => {
+            let depth = nest(depth).ok_or(EncodeError::TooDeep)?;
+            if !entries.is_sorted_by(|(a, _), (b, _)| a < b) {
+                return Err(EncodeError::MapKeyOrder);
+            }
+            write_head(out, MAP, entries.len() as u64);
+            for (key, item) in entries {
+                write_head(out, UNSIGNED, *key);
+                encode_into(out, item, depth)?;
+            }
+        }
+        Value::Bool(b) => out.push(if *b { TRUE } else { FALSE }),
+    }
+    Ok(())
+}
+
+/// Writes an item head, the major type and its argument `n`, in the shortest form.
+fn write_head(out: &mut Vec<u8>, major: u8, n: u64) {
+    let major = major << 5;
+    if let Ok(n) = u8::try_from(n) {
+        if n < FOLLOWING_1 {
+            out.push(major | n);
+        } else {
+            out.extend([major | FOLLOWING_1, n]);
+        }
+    } else if let Ok(n) = u16::try_from(n) {
+        out.push(major | FOLLOWING_2);
+        out.extend(n.to_be_bytes());
+    } else if let Ok(n) = u32::try_from(n) {
+        out.push(major | FOLLOWING_4);
+        out.extend(n.to_be_bytes());
+    } else {
+        out.push(major | FOLLOWING_8);
+        out.extend(n.to_be_bytes());
+    }
 }
 
 /// Decodes exactly one canonical item from `bytes`.
 ///
 /// # Errors
 ///
-/// A [`DecodeError`] describing the first problem found.
+/// A [`DecodeError`] describing the first problem found, reading from the start.
 pub fn decode(bytes: &[u8]) -> Result<Value, DecodeError> {
-    todo!("strict canonical decoder")
+    let mut decoder = Decoder { rest: bytes };
+    let value = decoder.item(0)?;
+    if decoder.rest.is_empty() {
+        Ok(value)
+    } else {
+        Err(DecodeError::TrailingBytes)
+    }
+}
+
+/// The input that remains to be decoded.
+struct Decoder<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Decoder<'a> {
+    /// Decodes one item, which sits inside `depth` arrays and maps.
+    fn item(&mut self, depth: usize) -> Result<Value, DecodeError> {
+        let [initial] = self.array()?;
+        let info = initial & 0x1f;
+        match initial >> 5 {
+            UNSIGNED => self.argument(info).map(Value::Unsigned),
+            NEGATIVE => self.argument(info).map(Value::Negative),
+            BYTES => {
+                let len = self.argument(info)?;
+                Ok(Value::Bytes(self.take(len)?.to_vec()))
+            }
+            TEXT => {
+                let len = self.argument(info)?;
+                let text =
+                    std::str::from_utf8(self.take(len)?).map_err(|_| DecodeError::InvalidUtf8)?;
+                Ok(Value::Text(text.to_owned()))
+            }
+            // Containers start empty rather than with the capacity the input claims: a
+            // claim is not proof, and claims nested 32 deep would multiply. Each element
+            // consumes at least one input byte, so a false count fails at the end of the
+            // input, after a number of iterations bounded by the input's length.
+            ARRAY => {
+                let len = self.argument(info)?;
+                let depth = nest(depth).ok_or(DecodeError::TooDeep)?;
+                let mut items = Vec::new();
+                for _ in 0..len {
+                    items.push(self.item(depth)?);
+                }
+                Ok(Value::Array(items))
+            }
+            MAP => {
+                let len = self.argument(info)?;
+                let depth = nest(depth).ok_or(DecodeError::TooDeep)?;
+                let mut entries: Vec<(u64, Value)> = Vec::new();
+                for _ in 0..len {
+                    let key = self.key()?;
+                    if entries.last().is_some_and(|&(last, _)| key <= last) {
+                        return Err(DecodeError::MapKeyOrder);
+                    }
+                    entries.push((key, self.item(depth)?));
+                }
+                Ok(Value::Map(entries))
+            }
+            // Major type 6 (tags) and the rest of major type 7 (floats, `null`, `undefined`,
+            // other simple values, and the "break" byte) are outside the subset.
+            _ => match initial {
+                FALSE => Ok(Value::Bool(false)),
+                TRUE => Ok(Value::Bool(true)),
+                _ => Err(DecodeError::Unsupported),
+            },
+        }
+    }
+
+    /// Decodes a map key, which must be an unsigned integer.
+    fn key(&mut self) -> Result<u64, DecodeError> {
+        let [initial] = self.array()?;
+        if initial >> 5 != UNSIGNED {
+            return Err(DecodeError::MapKeyNotUnsigned);
+        }
+        self.argument(initial & 0x1f)
+    }
+
+    /// Reads the argument that `info` (the low 5 bits of the initial byte) announces, and
+    /// rejects it if a shorter form could hold it.
+    fn argument(&mut self, info: u8) -> Result<u64, DecodeError> {
+        // Each form, with the smallest argument it may carry: anything smaller has a
+        // shorter form.
+        let (argument, smallest) = match info {
+            0..FOLLOWING_1 => return Ok(u64::from(info)),
+            FOLLOWING_1 => (u64::from(u8::from_be_bytes(self.array()?)), 24),
+            FOLLOWING_2 => (u64::from(u16::from_be_bytes(self.array()?)), 1 << 8),
+            FOLLOWING_4 => (u64::from(u32::from_be_bytes(self.array()?)), 1 << 16),
+            FOLLOWING_8 => (u64::from_be_bytes(self.array()?), 1 << 32),
+            // On an integer, an indefinite length is not even well-formed CBOR; it is
+            // rejected the same way.
+            INDEFINITE => return Err(DecodeError::IndefiniteLength),
+            _ => return Err(DecodeError::Reserved),
+        };
+        if argument < smallest {
+            Err(DecodeError::NonShortest)
+        } else {
+            Ok(argument)
+        }
+    }
+
+    /// Takes the next `N` bytes.
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let (bytes, rest) = self
+            .rest
+            .split_first_chunk()
+            .ok_or(DecodeError::UnexpectedEnd)?;
+        self.rest = rest;
+        Ok(*bytes)
+    }
+
+    /// Takes the next `len` bytes, checking that the input has them before anything is
+    /// allocated for them.
+    fn take(&mut self, len: u64) -> Result<&'a [u8], DecodeError> {
+        // A length that does not fit in `usize` (on a 32-bit machine) is longer than any
+        // input can be.
+        let len = usize::try_from(len).map_err(|_| DecodeError::UnexpectedEnd)?;
+        let (bytes, rest) = self
+            .rest
+            .split_at_checked(len)
+            .ok_or(DecodeError::UnexpectedEnd)?;
+        self.rest = rest;
+        Ok(bytes)
+    }
 }
 
 /// Why a [`Value`] cannot be encoded.

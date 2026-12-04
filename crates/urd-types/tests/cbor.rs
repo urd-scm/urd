@@ -232,6 +232,14 @@ fn rejects_items_outside_the_subset() {
 }
 
 #[test]
+fn rejects_other_initial_bytes() {
+    rejects("ff", DecodeError::Unsupported); // "break", outside any indefinite item
+    rejects("fc", DecodeError::Unsupported); // reserved, in major type 7
+    rejects("dc", DecodeError::Unsupported); // reserved, in major type 6
+    rejects("1f", DecodeError::IndefiniteLength); // an integer with an indefinite length
+}
+
+#[test]
 fn rejects_bad_map_keys() {
     rejects("a1 6161 01", DecodeError::MapKeyNotUnsigned); // text key
     rejects("a1 20 01", DecodeError::MapKeyNotUnsigned); // negative key
