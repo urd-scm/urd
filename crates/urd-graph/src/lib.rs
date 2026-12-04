@@ -117,8 +117,27 @@
 //!    it. When `a` and `b` sit in different skip trees there is no such bound, and they may
 //!    still share ancestors: two roots merged, then one line growing from the merge and one
 //!    from one of the roots.
+//!
+//! # Queries
+//!
+//! Queries take ids and return ids. An id the graph doesn't hold is an error value, never
+//! a panic. A query's cost is the number of node records it reads.
+//!
+//! - [`Graph::first_parent_ancestor`] (`id~n`) finds the ancestor at first-parent depth
+//!   `p1_depth(id) − n` with the jump pointers of the first-parent tree.
+//! - [`Graph::is_ancestor`]`(a, b)` is false at once when the generation of `a` is not
+//!   below that of `b` (unless `a` is `b`). Otherwise a *frontier* starts as `{b}` and is
+//!   *lowered* to the generation `g` of `a`: each node above `g`, highest first, is
+//!   replaced by its farthest skip-tree ancestor whose generation is still at least `g`
+//!   (the first consequence above), or by its parents when that is the node itself. The
+//!   frontier holds each node once. When no node is left above `g`, `a` is an ancestor of
+//!   `b` exactly when the frontier holds it, since no other node of the frontier can
+//!   reach a node of generation `g`. On a line the frontier is a single node, and lowering
+//!   it is one search along the skip tree.
 
+mod ancestry;
 mod error;
+mod frontier;
 mod graph;
 mod index;
 

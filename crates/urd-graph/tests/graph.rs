@@ -153,6 +153,67 @@ fn unknown_ids_are_errors() {
     assert_eq!(graph.parents(id("x")), Err(unknown));
     assert_eq!(graph.generation(id("x")), Err(unknown));
     assert_eq!(graph.record(id("x")), Err(unknown));
+    assert_eq!(graph.is_ancestor(id("x"), id("a")), Err(unknown));
+    assert_eq!(graph.is_ancestor(id("a"), id("x")), Err(unknown));
+    assert_eq!(graph.first_parent_ancestor(id("x"), 0), Err(unknown));
+}
+
+#[test]
+fn ancestry() {
+    //  r ─ a ─ b ─ m
+    //   ╲         ╱
+    //    c ──────╯      s ─ t
+    let graph = graph(&[
+        ("r", &[]),
+        ("a", &["r"]),
+        ("b", &["a"]),
+        ("c", &["r"]),
+        ("m", &["b", "c"]),
+        ("s", &[]),
+        ("t", &["s"]),
+    ]);
+    let is_ancestor = |a, b| graph.is_ancestor(id(a), id(b)).unwrap();
+    assert!(is_ancestor("m", "m"), "a node is its own ancestor");
+    assert!(is_ancestor("b", "m"));
+    assert!(is_ancestor("c", "m"), "through the second parent");
+    assert!(is_ancestor("r", "m"));
+    assert!(is_ancestor("r", "c"));
+    assert!(!is_ancestor("m", "b"));
+    assert!(!is_ancestor("c", "b"), "same generation, other line");
+    assert!(!is_ancestor("a", "c"));
+    assert!(!is_ancestor("s", "m"), "another root");
+    assert!(!is_ancestor("r", "t"));
+    assert!(is_ancestor("s", "t"));
+}
+
+#[test]
+fn first_parent_ancestors() {
+    let graph = graph(&[
+        ("r", &[]),
+        ("a", &["r"]),
+        ("b", &["a"]),
+        ("c", &["r"]),
+        ("m", &["c", "b"]),
+        ("n", &["m"]),
+    ]);
+    let ancestor = |name, n| graph.first_parent_ancestor(id(name), n).unwrap();
+    assert_eq!(ancestor("n", 0), Some(id("n")));
+    assert_eq!(ancestor("n", 1), Some(id("m")));
+    assert_eq!(ancestor("n", 2), Some(id("c")), "the first parent of m");
+    assert_eq!(ancestor("n", 3), Some(id("r")));
+    assert_eq!(ancestor("n", 4), None);
+    assert_eq!(ancestor("n", u64::MAX), None);
+    assert_eq!(ancestor("r", 0), Some(id("r")));
+    assert_eq!(ancestor("r", 1), None);
+
+    let line = line(100);
+    for n in 0..100 {
+        assert_eq!(
+            line.first_parent_ancestor(id("n99"), n).unwrap(),
+            Some(id(&format!("n{}", 99 - n)))
+        );
+    }
+    assert_eq!(line.first_parent_ancestor(id("n99"), 100).unwrap(), None);
 }
 
 #[test]

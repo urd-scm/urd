@@ -44,21 +44,21 @@ pub(crate) enum Tree {
 
 impl Node {
     /// The node's parent in `tree`, or [`NONE`].
-    fn up(&self, tree: Tree) -> u32 {
+    pub(crate) fn up(&self, tree: Tree) -> u32 {
         match tree {
             Tree::FirstParent => self.p1,
             Tree::Skip => self.skip_parent,
         }
     }
 
-    fn depth(&self, tree: Tree) -> u32 {
+    pub(crate) fn depth(&self, tree: Tree) -> u32 {
         match tree {
             Tree::FirstParent => self.p1_depth,
             Tree::Skip => self.skip_depth,
         }
     }
 
-    fn skew(&self, tree: Tree) -> u32 {
+    pub(crate) fn skew(&self, tree: Tree) -> u32 {
         match tree {
             Tree::FirstParent => self.p1_skew,
             Tree::Skip => self.skip_skew,
@@ -380,6 +380,43 @@ impl Graph {
             }
         }
         at
+    }
+
+    /// The farthest ancestor of `start` in `tree` such that `keep` holds on it and on every
+    /// node between it and `start`, with its records. `keep` must hold on `start`.
+    ///
+    /// The same search as [`Self::ancestor_at_depth`], with `keep` in place of the depth
+    /// test, so it takes as many steps.
+    pub(crate) fn climb_while(
+        &self,
+        tree: Tree,
+        start: u32,
+        keep: impl Fn(&Node) -> bool,
+    ) -> (u32, &Node) {
+        let mut at = start;
+        let mut node = self.node(at);
+        loop {
+            let up = node.up(tree);
+            if up == NONE {
+                return (at, node);
+            }
+            // `keep` holds on a path up from `start`, so if it holds on the jump target it
+            // holds on every node the jump passes over.
+            let skew = node.skew(tree);
+            let skew_node = self.node(skew);
+            if keep(skew_node) {
+                (at, node) = (skew, skew_node);
+                continue;
+            }
+            if skew == up {
+                return (at, node);
+            }
+            let up_node = self.node(up);
+            if !keep(up_node) {
+                return (at, node);
+            }
+            (at, node) = (up, up_node);
+        }
     }
 
     /// The nearest common ancestor of `a` and `b` in `tree` (often called the lowest, with
