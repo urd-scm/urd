@@ -1,0 +1,5 @@
+# Built by `cargo fuzz`, or grown and found while fuzzing: never committed. The seeds are.
+/target
+/corpus
+/artifacts
+/coverage
