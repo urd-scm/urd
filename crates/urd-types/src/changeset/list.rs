@@ -1,0 +1,575 @@
+//! The file changes of a changeset, inline or sharded: the nodes of a sharded list, building
+//! one, reading one back, and the rules of changesets on a stream of changes. See the
+//! [module documentation](super).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU8;
+
+use super::{ChangesetError, FileChange, file_change_entry, file_change_value, path_value};
+use crate::Hash;
+use crate::cbor::Value;
+use crate::id::{ChangesetId, FileChangeListId, FileChangeListKind, PatchId};
+use crate::object::{self, Object, ObjectError, ObjectType};
+use crate::path::RepoPath;
+use crate::schema;
+use crate::shard::{
+    self, BuildError, Builder, Built, LayoutError, Map, MapKind, NewObject, Node, Params,
+    ReadError, Role, Walk,
+};
+
+/// The file changes of a changeset: in it, or in a sharded list it names. See the
+/// [module documentation](super).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileChanges {
+    /// The whole list, in the changeset (field 6): the list of a changeset whose changes fit
+    /// in [`LIMIT`](crate::shard::LIMIT) bytes. Empty when it changes no file.
+    Inline(BTreeMap<RepoPath, FileChange>),
+    /// A list too large for that, stored as [`FileChangeList`] nodes: the id of the top one
+    /// (field 12).
+    Sharded(FileChangeListId),
+}
+
+impl Default for FileChanges {
+    /// No change.
+    fn default() -> Self {
+        Self::Inline(BTreeMap::new())
+    }
+}
+
+impl From<BTreeMap<RepoPath, FileChange>> for FileChanges {
+    /// The changes, inline. A list too large to be inline is refused by
+    /// [`validate`](super::Changeset::validate): [`FileChanges::build`] decides.
+    fn from(changes: BTreeMap<RepoPath, FileChange>) -> Self {
+        Self::Inline(changes)
+    }
+}
+
+impl FileChanges {
+    /// Builds the file changes of a changeset whose parents are `parents`: inline if they
+    /// fit, else as a sharded list whose nodes go to `sink`, the top one last. See
+    /// [`FileChangesBuilder`].
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::Changeset`] if a change breaks a rule of changesets.
+    pub fn build(
+        parents: &[ChangesetId],
+        changes: &BTreeMap<RepoPath, FileChange>,
+        sink: impl FnMut(NewObject),
+    ) -> Result<BuiltFileChanges, BuildError> {
+        let mut builder = FileChangesBuilder::new(parents, sink);
+        for (path, change) in changes {
+            builder.push(path.clone(), change.clone())?;
+        }
+        builder.finish()
+    }
+
+    /// The patch id: the hash of the encoded list if it is inline, of the top node's bytes
+    /// if it is sharded, read with `read`, which gives the bytes of an object from its hash.
+    /// An inline list reads nothing.
+    ///
+    /// The two can't collide: an encoded list starts with a CBOR array head, a node with its
+    /// tag, `0x11`.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Missing`] or [`ReadError::WrongHash`] if `read` doesn't give the top
+    /// node.
+    pub fn patch_id<R: FnMut(Hash) -> Option<Vec<u8>>>(
+        &self,
+        mut read: R,
+    ) -> Result<PatchId, ReadError> {
+        match self {
+            Self::Inline(changes) => Ok(inline_patch_id(changes)),
+            Self::Sharded(top) => {
+                let bytes = shard::fetch(&mut read, top.hash(), ObjectType::FileChangeList)?;
+                Ok(PatchId::of(&bytes))
+            }
+        }
+    }
+
+    /// All the changes, read with `read` if the list is sharded (see [`file_changes`]).
+    ///
+    /// # Errors
+    ///
+    /// A [`ReadError`] if an object is missing, or the objects are not a valid layout.
+    pub fn read<R: FnMut(Hash) -> Option<Vec<u8>>>(
+        &self,
+        read: R,
+    ) -> Result<BTreeMap<RepoPath, FileChange>, ReadError> {
+        match self {
+            Self::Inline(changes) => Ok(changes.clone()),
+            Self::Sharded(top) => file_changes(*top, read).collect(),
+        }
+    }
+}
+
+/// The patch id of an inline list: the hash of its encoding.
+pub(super) fn inline_patch_id(changes: &BTreeMap<RepoPath, FileChange>) -> PatchId {
+    let changes = changes
+        .iter()
+        .map(|(path, change)| file_change_value(path, change));
+    PatchId::of(&object::encode_value(&Value::Array(changes.collect())))
+}
+
+/// A node of a sharded list of file changes (tag `0x11`), the top one or one below it. Each
+/// is the list of the changes below it. See the [module documentation](super).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileChangeList {
+    /// A node of level 0: changes, at least one, sorted by path.
+    Changes(BTreeMap<RepoPath, FileChange>),
+    /// A node above level 0: pointers to the nodes of the level below, at least one.
+    Pointers {
+        /// The level of the node.
+        level: NonZeroU8,
+        /// The pointers, sorted by first path.
+        pointers: Vec<FileChangePointer>,
+    },
+}
+
+impl FileChangeList {
+    /// The level of the node.
+    pub fn level(&self) -> u8 {
+        match self {
+            Self::Changes(_) => 0,
+            Self::Pointers { level, .. } => level.get(),
+        }
+    }
+
+    /// Decodes and checks with the constants `params`.
+    pub(crate) fn decode_with(bytes: &[u8], params: Params) -> Result<Self, ObjectError> {
+        let list = object::decode(bytes, Self::from_value)?;
+        match &list {
+            Self::Changes(changes) => {
+                let items = shard::entry_items::<FileChangeMap>(changes);
+                shard::check_node(params, Role::Node, 0, &items)?;
+                let mut previous = None;
+                for (path, change) in changes {
+                    check_nesting(previous, path)?;
+                    previous = Some((path, *change == FileChange::Delete));
+                }
+            }
+            Self::Pointers { level, pointers } => {
+                shard::check_pointers::<FileChangeMap>(pointers)?;
+                let items = shard::pointer_items::<FileChangeMap>(pointers);
+                shard::check_node(params, Role::Node, level.get(), &items)?;
+            }
+        }
+        Ok(list)
+    }
+
+    fn from_value(value: Value) -> Result<Self, ObjectError> {
+        // Unsorted or repeated paths read fine here, and fail the re-encoding check.
+        Ok(
+            match shard::node_from_value::<FileChangeMap>(value, "file change list")? {
+                Node::Entries(changes) => Self::Changes(changes.into_iter().collect()),
+                Node::Pointers(level, pointers) => Self::Pointers { level, pointers },
+            },
+        )
+    }
+
+    fn into_node(self) -> Node<FileChangeMap> {
+        match self {
+            Self::Changes(changes) => Node::Entries(changes.into_iter().collect()),
+            Self::Pointers { level, pointers } => Node::Pointers(level, pointers),
+        }
+    }
+}
+
+impl Object for FileChangeList {
+    const TYPE: ObjectType = ObjectType::FileChangeList;
+    type Kind = FileChangeListKind;
+
+    fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Changes(changes) => {
+                let items = changes
+                    .iter()
+                    .map(|(path, change)| file_change_value(path, change))
+                    .collect();
+                shard::encode_node(Self::TYPE, 0, items)
+            }
+            Self::Pointers { level, pointers } => {
+                let items = pointers.iter().map(pointer_value).collect();
+                shard::encode_node(Self::TYPE, level.get(), items)
+            }
+        }
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
+        Self::decode_with(bytes, Params::of(MapKind::FileChanges))
+    }
+}
+
+/// A pointer to a node of the level below, in a node above level 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChangePointer {
+    /// The first path in the node.
+    pub first: RepoPath,
+    /// The node.
+    pub node: FileChangeListId,
+    /// The number of changes below.
+    pub count: u64,
+}
+
+impl FileChangePointer {
+    /// The size of the pointer as an item: the length of its encoding.
+    pub fn size(&self) -> usize {
+        shard::encoded_len(&pointer_value(self))
+    }
+}
+
+/// The size of a file change as an item: the length of the encoding of `[path, change]`.
+pub fn file_change_size(path: &RepoPath, change: &FileChange) -> usize {
+    shard::encoded_len(&file_change_value(path, change))
+}
+
+/// The rules of changesets on their file changes, checked on a stream of changes in order:
+/// a copy's source is a parent, and no changed path is inside another changed path unless
+/// the outer one is deleted.
+///
+/// It keeps only the parents and the previous path, so it checks a list of any length.
+///
+/// ```
+/// use urd_types::changeset::{ChangesetError, FileChange, FileChangeRules};
+/// use urd_types::path::RepoPath;
+///
+/// let mut rules = FileChangeRules::new(&[]);
+/// // A deleted path may contain changes: a file replaced by a directory.
+/// rules.check(&RepoPath::new("a")?, &FileChange::Delete)?;
+/// rules.check(&RepoPath::new("a/b")?, &FileChange::Delete)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChangeRules {
+    parents: BTreeSet<ChangesetId>,
+    /// The previous path, and whether it was deleted.
+    previous: Option<(RepoPath, bool)>,
+}
+
+impl FileChangeRules {
+    /// The rules for a changeset whose parents are `parents`, before its first change.
+    pub fn new(parents: &[ChangesetId]) -> Self {
+        Self {
+            parents: parents.iter().copied().collect(),
+            previous: None,
+        }
+    }
+
+    /// Checks the next change. Changes must come in order of paths, each path once: the
+    /// rules assume it, and don't check it.
+    ///
+    /// # Errors
+    ///
+    /// [`ChangesetError::CopyFromNotParent`] or [`ChangesetError::PathConflict`]. The
+    /// change is then not taken as the previous one.
+    pub fn check(&mut self, path: &RepoPath, change: &FileChange) -> Result<(), ChangesetError> {
+        if let FileChange::Change {
+            copy_from: Some((_, source)),
+            ..
+        } = change
+            && !self.parents.contains(source)
+        {
+            return Err(ChangesetError::CopyFromNotParent { path: path.clone() });
+        }
+        let previous = self
+            .previous
+            .as_ref()
+            .map(|(outer, deleted)| (outer, *deleted));
+        check_nesting(previous, path)?;
+        self.previous = Some((path.clone(), *change == FileChange::Delete));
+        Ok(())
+    }
+}
+
+/// The nesting rule between a path and the one before it, which is deleted or not.
+///
+/// Paths sort component by component, so the paths inside a path come right after it: if it
+/// contains any, it contains the next one.
+pub(super) fn check_nesting(
+    previous: Option<(&RepoPath, bool)>,
+    path: &RepoPath,
+) -> Result<(), ChangesetError> {
+    match previous {
+        Some((outer, false)) if outer.is_ancestor_of(path) => Err(ChangesetError::PathConflict {
+            path: outer.clone(),
+            descendant: path.clone(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// What a changeset holds for its file changes, as built.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltFileChanges {
+    /// The changes, inline or sharded.
+    pub file_changes: FileChanges,
+    /// Their patch id (see [`FileChanges::patch_id`]).
+    pub patch_id: PatchId,
+}
+
+/// Builds the file changes of a changeset from its changes, given in order of paths, and
+/// gives the nodes it makes to a sink.
+///
+/// It runs the rules of changesets on the changes as they come ([`FileChangeRules`]), and
+/// holds at most two nodes per level in memory. If the changes fit in
+/// [`LIMIT`](crate::shard::LIMIT) bytes, they stay inline and nothing goes to the sink;
+/// else the result is the layout of the [`shard`] rule.
+pub struct FileChangesBuilder<S> {
+    inner: Builder<FileChangeMap, S>,
+    rules: FileChangeRules,
+}
+
+impl<S: FnMut(NewObject)> FileChangesBuilder<S> {
+    /// A builder of the changes of a changeset whose parents are `parents`, that gives the
+    /// nodes it makes to `sink`.
+    pub fn new(parents: &[ChangesetId], sink: S) -> Self {
+        Self::with_params(Params::of(MapKind::FileChanges), parents, sink)
+    }
+
+    /// A builder that applies the rule with other constants (in tests).
+    pub(crate) fn with_params(params: Params, parents: &[ChangesetId], sink: S) -> Self {
+        Self {
+            inner: Builder::new(params, sink),
+            rules: FileChangeRules::new(parents),
+        }
+    }
+
+    /// Adds the next change. Nodes finished on the way go to the sink.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::OutOfOrder`] if `path` does not come after the previous path, and
+    /// [`BuildError::Changeset`] if the change breaks a rule of changesets. The builder is
+    /// then unchanged.
+    pub fn push(&mut self, path: RepoPath, change: FileChange) -> Result<(), BuildError> {
+        self.inner.check_order(&path)?;
+        self.rules
+            .check(&path, &change)
+            .map_err(BuildError::Changeset)?;
+        self.inner.push(path, change)
+    }
+
+    /// The number of changes added so far.
+    pub fn count(&self) -> u64 {
+        self.inner.totals()
+    }
+
+    /// Ends the build: gives the last nodes to the sink, the top one last, and returns what
+    /// the changeset holds.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::TooDeep`], for a list no memory can hold.
+    pub fn finish(self) -> Result<BuiltFileChanges, BuildError> {
+        let (built, mut sink) = self.inner.finish()?;
+        Ok(match built {
+            Built::Flat(changes) => {
+                let changes: BTreeMap<RepoPath, FileChange> = changes.into_iter().collect();
+                BuiltFileChanges {
+                    patch_id: inline_patch_id(&changes),
+                    file_changes: FileChanges::Inline(changes),
+                }
+            }
+            Built::Sharded(bytes) => {
+                let patch_id = PatchId::of(&bytes);
+                let hash = ObjectType::FileChangeList.hash(&bytes);
+                sink(NewObject {
+                    ty: ObjectType::FileChangeList,
+                    hash,
+                    bytes,
+                });
+                BuiltFileChanges {
+                    file_changes: FileChanges::Sharded(FileChangeListId::from_hash(hash)),
+                    patch_id,
+                }
+            }
+        })
+    }
+}
+
+/// The changes of the sharded list whose top node is `top`, in order, read with `read`,
+/// which gives the bytes of an object from its hash.
+///
+/// It reads one node at a time, and holds one per level. On the way, it checks each object
+/// against its hash, each node alone, and each node against the pointer to it and its place
+/// in the layout (see [`shard`]). Having read everything, it has checked the whole layout,
+/// but not the rules of changesets across nodes, which need the parents: see
+/// [`check_file_changes`]. After an error, it gives nothing more.
+pub fn file_changes<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    top: FileChangeListId,
+    read: R,
+) -> FileChangeEntries<R> {
+    FileChangeEntries {
+        walk: Walk::new(Params::of(MapKind::FileChanges), top.hash(), read),
+    }
+}
+
+/// The iterator of [`file_changes`].
+pub struct FileChangeEntries<R> {
+    walk: Walk<FileChangeMap, R>,
+}
+
+impl<R: FnMut(Hash) -> Option<Vec<u8>>> Iterator for FileChangeEntries<R> {
+    type Item = Result<(RepoPath, FileChange), ReadError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.walk.next()
+    }
+}
+
+/// The change at `path` in the sharded list whose top node is `top`, read with `read`: one
+/// object per level.
+///
+/// Each node on the way is checked as [`file_changes`] checks it. A lookup does not read the
+/// rest of the list, so it can't see what is wrong elsewhere.
+///
+/// # Errors
+///
+/// A [`ReadError`] if an object on the way is missing or wrong.
+pub fn lookup_file_change<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    top: FileChangeListId,
+    path: &RepoPath,
+    read: R,
+) -> Result<Option<FileChange>, ReadError> {
+    shard::lookup::<FileChangeMap, RepoPath, R>(
+        Params::of(MapKind::FileChanges),
+        top.hash(),
+        path,
+        read,
+    )
+}
+
+/// Checks the sharded list whose top node is `top`, as the file changes of a changeset whose
+/// parents are `parents`: that its changes obey the rules of changesets, and that building
+/// it again from them gives the same top node. This is the definition of a right layout, and
+/// the check to run on a list received from elsewhere.
+///
+/// # Errors
+///
+/// A [`ReadError`]: whatever reading the changes finds; [`ReadError::Rebuild`] with
+/// [`BuildError::Changeset`] for a broken rule; or [`LayoutError::Rebuilt`].
+pub fn check_file_changes<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    parents: &[ChangesetId],
+    top: FileChangeListId,
+    read: R,
+) -> Result<(), ReadError> {
+    check_file_changes_with(Params::of(MapKind::FileChanges), parents, top, read)
+}
+
+/// [`check_file_changes`] with the constants `params`.
+pub(crate) fn check_file_changes_with<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    params: Params,
+    parents: &[ChangesetId],
+    top: FileChangeListId,
+    read: R,
+) -> Result<(), ReadError> {
+    let mut builder = FileChangesBuilder::with_params(params, parents, |_| {});
+    for change in Walk::<FileChangeMap, R>::new(params, top.hash(), read) {
+        let (path, change) = change?;
+        builder.push(path, change).map_err(ReadError::Rebuild)?;
+    }
+    let built = builder.finish().map_err(ReadError::Rebuild)?;
+    if built.file_changes == FileChanges::Sharded(top) {
+        Ok(())
+    } else {
+        Err(ReadError::Layout {
+            hash: top.hash(),
+            error: LayoutError::Rebuilt,
+        })
+    }
+}
+
+/// Lists of file changes, as the code shared by sharded maps sees them.
+pub(crate) enum FileChangeMap {}
+
+impl Map for FileChangeMap {
+    const ROOT_TYPE: ObjectType = ObjectType::FileChangeList;
+    const SHARD_TYPE: ObjectType = ObjectType::FileChangeList;
+    const FLAT_ROOT: bool = false;
+
+    type Key = RepoPath;
+    type Value = FileChange;
+    /// The number of changes.
+    type Totals = u64;
+    type Pointer = FileChangePointer;
+
+    fn key_bytes(key: &RepoPath) -> &[u8] {
+        key.as_str().as_bytes()
+    }
+
+    fn entry_value(key: &RepoPath, value: &FileChange) -> Value {
+        file_change_value(key, value)
+    }
+
+    fn entry_from_value(value: Value) -> Result<(RepoPath, FileChange), ObjectError> {
+        file_change_entry(value)
+    }
+
+    fn entry_totals(_: &FileChange) -> u64 {
+        1
+    }
+
+    fn add(a: u64, b: u64) -> u64 {
+        a.saturating_add(b)
+    }
+
+    fn count(totals: u64) -> u64 {
+        totals
+    }
+
+    fn pointer(first: RepoPath, id: Hash, count: u64) -> FileChangePointer {
+        FileChangePointer {
+            first,
+            node: FileChangeListId::from_hash(id),
+            count,
+        }
+    }
+
+    fn first(pointer: &FileChangePointer) -> &RepoPath {
+        &pointer.first
+    }
+
+    fn id(pointer: &FileChangePointer) -> Hash {
+        pointer.node.hash()
+    }
+
+    fn totals(pointer: &FileChangePointer) -> u64 {
+        pointer.count
+    }
+
+    fn pointer_value(pointer: &FileChangePointer) -> Value {
+        pointer_value(pointer)
+    }
+
+    fn pointer_from_value(value: Value) -> Result<FileChangePointer, ObjectError> {
+        const WHAT: &str = "file change pointer";
+        let [first, node, count] = schema::tuple(value, WHAT)?;
+        Ok(FileChangePointer {
+            first: RepoPath::new(schema::text(first, "file change pointer path")?)?,
+            node: FileChangeListId::from_hash(schema::hash(node, "file change pointer id")?),
+            count: schema::unsigned(&count, "file change pointer count")?,
+        })
+    }
+
+    fn looks_like_pointer(value: &Value) -> bool {
+        // A change is `[path, change]`, a pointer `[first path, node id, count]`.
+        matches!(value, Value::Array(items) if items.len() == 3)
+    }
+
+    fn decode_root(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError> {
+        FileChangeList::decode_with(bytes, params).map(FileChangeList::into_node)
+    }
+
+    fn decode_shard(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError> {
+        FileChangeList::decode_with(bytes, params).map(FileChangeList::into_node)
+    }
+}
+
+fn pointer_value(pointer: &FileChangePointer) -> Value {
+    Value::Array(vec![
+        path_value(&pointer.first),
+        schema::hash_value(pointer.node.hash()),
+        Value::Unsigned(pointer.count),
+    ])
+}

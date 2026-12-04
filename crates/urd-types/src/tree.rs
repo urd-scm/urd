@@ -438,7 +438,7 @@ impl<S: FnMut(NewObject)> TreeBuilder<S> {
     /// [`BuildError::OutOfOrder`] if `name` does not come after the previous name. The
     /// builder is then unchanged.
     pub fn push(&mut self, name: Name, entry: Entry) -> Result<(), BuildError> {
-        self.inner.push(name, &entry)
+        self.inner.push(name, entry)
     }
 
     /// The totals of the entries added so far.
@@ -460,7 +460,13 @@ impl<S: FnMut(NewObject)> TreeBuilder<S> {
     pub fn finish(self) -> Result<TreeId, BuildError> {
         let (built, mut sink) = self.inner.finish()?;
         let bytes = match built {
-            Built::Flat(values) => shard::encode_node(ObjectType::Tree, 0, values),
+            Built::Flat(entries) => {
+                let entries = entries
+                    .iter()
+                    .map(|(name, entry)| entry_value(name, entry))
+                    .collect();
+                shard::encode_node(ObjectType::Tree, 0, entries)
+            }
             Built::Sharded(root) => root,
         };
         let hash = ObjectType::Tree.hash(&bytes);
@@ -563,6 +569,7 @@ pub(crate) struct Totals {
 impl Map for TreeMap {
     const ROOT_TYPE: ObjectType = ObjectType::Tree;
     const SHARD_TYPE: ObjectType = ObjectType::TreeShard;
+    const FLAT_ROOT: bool = true;
 
     type Key = Name;
     type Value = Entry;

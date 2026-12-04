@@ -75,7 +75,8 @@ const MINIMAL: &str = "10 01 a2  01 a2 00 6141 01 63614078  02 82 00 00";
 
 fn with_changes(changes: &[(&str, FileChange)]) -> Changeset {
     let mut cs = minimal();
-    cs.file_changes = changes.iter().map(|(p, c)| (path(p), c.clone())).collect();
+    let changes: BTreeMap<_, _> = changes.iter().map(|(p, c)| (path(p), c.clone())).collect();
+    cs.file_changes = changes.into();
     cs
 }
 
@@ -147,7 +148,8 @@ fn every_field() {
                 copy_from: None,
             },
         ),
-    ]);
+    ])
+    .into();
     cs.change_id = Some(ChangeId::from_bytes([0x07; 16]));
     cs.provenance = Some(Provenance {
         agent: "c".to_owned(),
@@ -296,10 +298,10 @@ fn rejects_unsorted_or_duplicated_entries() {
 #[test]
 fn rejects_unknown_and_missing_fields() {
     assert_eq!(
-        rejects(&format!("10 01 a3 {} 0c 00", &MINIMAL[8..])),
+        rejects(&format!("10 01 a3 {} 0d 00", &MINIMAL[8..])),
         ObjectError::UnknownField {
             what: "changeset",
-            key: 12
+            key: 13
         }
     );
     assert_eq!(
@@ -462,7 +464,7 @@ fn every_field_is_part_of_the_id() {
         }),
         Box::new(|cs| cs.message.push('m')),
         Box::new(|cs| {
-            cs.file_changes.insert(path("f"), FileChange::Delete);
+            cs.file_changes = BTreeMap::from([(path("f"), FileChange::Delete)]).into();
         }),
         Box::new(|cs| cs.change_id = Some(ChangeId::from_bytes([0; 16]))),
         Box::new(|cs| {
@@ -510,10 +512,12 @@ fn signing_bytes_are_the_encoding_without_the_signature() {
 fn the_patch_id_covers_only_the_file_changes() {
     let cs = with_changes(&[("a", file(0x22, 5)), ("b", FileChange::Delete)]);
     assert_eq!(
-        cs.patch_id(),
-        PatchId::of(&hex("82 82 6161 a3 00 5820 {22*32} 01 05 02 00 82 6162 a0"))
+        cs.patch_id(|_| None),
+        Ok(PatchId::of(&hex(
+            "82 82 6161 a3 00 5820 {22*32} 01 05 02 00 82 6162 a0"
+        )))
     );
-    assert_eq!(minimal().patch_id(), PatchId::of(&[0x80]));
+    assert_eq!(minimal().patch_id(|_| None), Ok(PatchId::of(&[0x80])));
 
     // Rebased, reworded, re-signed: same patch.
     let mut moved = cs.clone();
@@ -522,11 +526,10 @@ fn the_patch_id_covers_only_the_file_changes() {
     moved.committer = Some(person("server", ""));
     moved.change_id = Some(ChangeId::from_bytes([1; 16]));
     moved.snapshot = true;
-    assert_eq!(moved.patch_id(), cs.patch_id());
+    assert_eq!(moved.patch_id(|_| None), cs.patch_id(|_| None));
     assert_ne!(moved.id(), cs.id());
 
     // Any change to the files: another patch.
-    let mut edited = cs.clone();
-    edited.file_changes.insert(path("a"), file(0x22, 6));
-    assert_ne!(edited.patch_id(), cs.patch_id());
+    let edited = with_changes(&[("a", file(0x22, 6)), ("b", FileChange::Delete)]);
+    assert_ne!(edited.patch_id(|_| None), cs.patch_id(|_| None));
 }

@@ -14,7 +14,7 @@ use crate::Hash;
 use crate::object::ObjectType;
 
 /// The bytes of the object `hash`, checked against it.
-fn fetch<R: FnMut(Hash) -> Option<Vec<u8>>>(
+pub(crate) fn fetch<R: FnMut(Hash) -> Option<Vec<u8>>>(
     read: &mut R,
     hash: Hash,
     ty: ObjectType,
@@ -27,14 +27,24 @@ fn fetch<R: FnMut(Hash) -> Option<Vec<u8>>>(
     }
 }
 
-/// Reads and decodes the object a root id names.
+/// Reads and decodes the object a root id names. If the map is never flat, checks that the
+/// root has a level and two pointers: a node of the same type may have neither.
 fn load_root<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>>(
     params: Params,
     root: Hash,
     read: &mut R,
 ) -> Result<Node<M>, ReadError> {
     let bytes = fetch(read, root, M::ROOT_TYPE)?;
-    M::decode_root(&bytes, params).map_err(|error| ReadError::Object { hash: root, error })
+    let node =
+        M::decode_root(&bytes, params).map_err(|error| ReadError::Object { hash: root, error })?;
+    let wrong = |error| Err(ReadError::Layout { hash: root, error });
+    match &node {
+        Node::Entries(_) if !M::FLAT_ROOT => wrong(LayoutError::Flat),
+        Node::Pointers(_, pointers) if !M::FLAT_ROOT && pointers.len() < 2 => {
+            wrong(LayoutError::TooFewPointers)
+        }
+        Node::Entries(_) | Node::Pointers(..) => Ok(node),
+    }
 }
 
 /// Where a node sits, as the walk from the root knows it.

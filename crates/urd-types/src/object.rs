@@ -55,7 +55,8 @@ pub enum ObjectType {
     Tree,
     /// A [`TreeShard`](crate::tree::TreeShard): a node of a large directory below its root.
     TreeShard,
-    /// A node of a long list of file changes (see [`shard`](crate::shard)).
+    /// A [`FileChangeList`](crate::changeset::FileChangeList): a node of a long list of file
+    /// changes.
     FileChangeList,
 }
 
