@@ -3,7 +3,9 @@
 
 "area: types":
   - changed-files:
-      - any-glob-to-any-file: "crates/urd-types/**"
+      - any-glob-to-any-file:
+          - "crates/urd-types/**"
+          - "fuzz/**"
 
 "area: repo":
   - changed-files:
