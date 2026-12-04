@@ -167,7 +167,9 @@ pub trait Fs: Clone + Send + Sync + 'static {
     /// An open file.
     type File: File;
 
-    /// Opens the file at `path`, following a symbolic link there.
+    /// Opens the file at `path`, following a symbolic link there. With
+    /// [`OpenOptions::create_new`] it follows none: the name itself must be free, so a link
+    /// there, even one to nothing, is in the way, and nothing is made through it.
     ///
     /// # Errors
     ///
