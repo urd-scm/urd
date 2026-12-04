@@ -54,7 +54,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-pub use disk::{CrashMode, DiskFaults, SECTOR_SIZE};
+pub use disk::{CrashMode, DiskFaults, SECTOR_SIZE, ZERO_TAIL_CHANCE};
 pub use fs::{SimFile, SimFs};
 pub use net::{SimListener, SimNet, SimStream};
 pub use rng::SimRng;
