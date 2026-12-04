@@ -1,10 +1,17 @@
-//! Specification of `merge`: a table of three-way merges written by hand, each with its
-//! exact chunks, and its exact content when it is clean.
+//! Specification of `merge` and of `Merge::render`: a table of three-way merges written by
+//! hand, each with its exact chunks, and its exact content when it is clean or its exact
+//! rendering with conflict markers when it is not.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 use urd_text::Kind::{Both, Conflict, Left, Right, Same};
-use urd_text::{Chunk, Kind, Merge, TEXT_PROBE_LEN, TextError, merge};
+use urd_text::{Chunk, Kind, Labels, Merge, TEXT_PROBE_LEN, TextError, merge};
+
+const LABELS: Labels<'static> = Labels {
+    left: "left",
+    base: "base",
+    right: "right",
+};
 
 /// An expected chunk, as its kind and its slices of `base`, `left` and `right`.
 type Expected = (Kind, &'static [u8], &'static [u8], &'static [u8]);
@@ -12,8 +19,8 @@ type Expected = (Kind, &'static [u8], &'static [u8], &'static [u8]);
 enum Outcome {
     /// The merge is clean, with this content.
     Clean(&'static [u8]),
-    /// The merge has conflicts.
-    Conflicted,
+    /// The merge has conflicts, and renders as this with the labels [`LABELS`].
+    Conflicted(&'static [u8]),
 }
 
 struct Case {
@@ -43,6 +50,16 @@ fn chunks(expected: &[Expected]) -> Vec<Chunk> {
     chunks
 }
 
+/// Asserts that two byte strings are equal, showing them as text when they differ.
+fn assert_bytes(got: &[u8], expected: &[u8], name: &str) {
+    assert_eq!(
+        String::from_utf8_lossy(got),
+        String::from_utf8_lossy(expected),
+        "{name}"
+    );
+    assert_eq!(got, expected, "{name}");
+}
+
 fn check(case: &Case) -> Merge<'static> {
     let name = case.name;
     let merged = merge(case.base, case.left, case.right).unwrap();
@@ -63,11 +80,14 @@ fn check(case: &Case) -> Merge<'static> {
             assert_eq!(conflicts, 0, "{name}: the table says clean");
             assert!(merged.is_clean(), "{name}");
             assert_eq!(merged.content().as_deref(), Some(content), "{name}");
+            // A clean merge renders as its content.
+            assert_bytes(&merged.render(&LABELS).unwrap(), content, name);
         }
-        Outcome::Conflicted => {
+        Outcome::Conflicted(rendered) => {
             assert_ne!(conflicts, 0, "{name}: the table says conflicted");
             assert!(!merged.is_clean(), "{name}");
             assert_eq!(merged.content(), None, "{name}");
+            assert_bytes(&merged.render(&LABELS).unwrap(), rendered, name);
         }
     }
     merged
@@ -251,7 +271,7 @@ const CASES: &[Case] = &[
             (Conflict, b"b\nc\n", b"B\nc\n", b"b\nC\n"),
             (Same, b"d\n", b"d\n", b"d\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\n<<<<<<< left\nB\nc\n||||||| base\nb\nc\n=======\nb\nC\n>>>>>>> right\nd\n"),
     },
     Case {
         name: "both sides insert different lines at the same place",
@@ -263,7 +283,7 @@ const CASES: &[Case] = &[
             (Conflict, b"", b"x\n", b"y\n"),
             (Same, b"b\n", b"b\n", b"b\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\n<<<<<<< left\nx\n||||||| base\n=======\ny\n>>>>>>> right\nb\n"),
     },
     Case {
         name: "a deleted line against a modified one",
@@ -275,7 +295,7 @@ const CASES: &[Case] = &[
             (Conflict, b"b\n", b"", b"B\n"),
             (Same, b"c\n", b"c\n", b"c\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\n<<<<<<< left\n||||||| base\nb\n=======\nB\n>>>>>>> right\nc\n"),
     },
     Case {
         name: "empty base, different additions",
@@ -283,7 +303,7 @@ const CASES: &[Case] = &[
         left: b"a\nb\n",
         right: b"a\nc\n",
         chunks: &[(Both, b"", b"a\n", b"a\n"), (Conflict, b"", b"b\n", b"c\n")],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\n<<<<<<< left\nb\n||||||| base\n=======\nc\n>>>>>>> right\n"),
     },
     Case {
         name: "one side empties the file, the other adds a line",
@@ -291,7 +311,7 @@ const CASES: &[Case] = &[
         left: b"",
         right: b"a\nb\n",
         chunks: &[(Conflict, b"a\n", b"", b"a\nb\n")],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"<<<<<<< left\n||||||| base\na\n=======\na\nb\n>>>>>>> right\n"),
     },
     Case {
         name: "one side adds the final newline, the other edits the last line",
@@ -302,7 +322,7 @@ const CASES: &[Case] = &[
             (Same, b"a\n", b"a\n", b"a\n"),
             (Conflict, b"b", b"b\n", b"c"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\n<<<<<<< left\nb\n||||||| base\nb\n=======\nc\n>>>>>>> right\n"),
     },
     Case {
         name: "both sides edit a last line that has no newline",
@@ -310,7 +330,7 @@ const CASES: &[Case] = &[
         left: b"a\nc",
         right: b"a\nd",
         chunks: &[(Same, b"a\n", b"a\n", b"a\n"), (Conflict, b"b", b"c", b"d")],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\n<<<<<<< left\nc\n||||||| base\nb\n=======\nd\n>>>>>>> right\n"),
     },
     Case {
         name: "CRLF files",
@@ -322,7 +342,7 @@ const CASES: &[Case] = &[
             (Conflict, b"b\r\n", b"x\r\n", b"y\r\n"),
             (Same, b"c\r\n", b"c\r\n", b"c\r\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\r\n<<<<<<< left\r\nx\r\n||||||| base\r\nb\r\n=======\r\ny\r\n>>>>>>> right\r\nc\r\n"),
     },
     Case {
         name: "the left side has no terminated line, the right one has CRLF",
@@ -330,7 +350,7 @@ const CASES: &[Case] = &[
         left: b"",
         right: b"b\r\n",
         chunks: &[(Conflict, b"a\r\n", b"", b"b\r\n")],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"<<<<<<< left\r\n||||||| base\r\na\r\n=======\r\nb\r\n>>>>>>> right\r\n"),
     },
     Case {
         name: "lines that look like markers",
@@ -342,7 +362,7 @@ const CASES: &[Case] = &[
             (Conflict, b"b\n", b"L\n", b"R\n"),
             (Same, b"=======\n", b"=======\n", b"=======\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"<<<<<<< x\n<<<<<<<< left\nL\n|||||||| base\nb\n========\nR\n>>>>>>>> right\n=======\n"),
     },
     Case {
         name: "a long marker-like line in the base only",
@@ -354,7 +374,7 @@ const CASES: &[Case] = &[
             (Conflict, b"||||||||||\n", b"<<<<<<\n", b"c\n"),
             (Same, b"b\n", b"b\n", b"b\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\n<<<<<<<<<<< left\n<<<<<<\n||||||||||| base\n||||||||||\n===========\nc\n>>>>>>>>>>> right\nb\n"),
     },
     Case {
         name: "narrowing at the start",
@@ -367,7 +387,7 @@ const CASES: &[Case] = &[
             (Conflict, b"b\n", b"x\n", b"y\n"),
             (Same, b"c\n", b"c\n", b"c\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\ns\n<<<<<<< left\nx\n||||||| base\nb\n=======\ny\n>>>>>>> right\nc\n"),
     },
     Case {
         name: "narrowing at the end",
@@ -380,7 +400,7 @@ const CASES: &[Case] = &[
             (Both, b"", b"s\n", b"s\n"),
             (Same, b"c\n", b"c\n", b"c\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\n<<<<<<< left\nx\n||||||| base\nb\n=======\ny\n>>>>>>> right\ns\nc\n"),
     },
     Case {
         name: "narrowing at both ends",
@@ -394,7 +414,7 @@ const CASES: &[Case] = &[
             (Both, b"", b"t\n", b"t\n"),
             (Same, b"c\n", b"c\n", b"c\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\ns\n<<<<<<< left\nx\n||||||| base\nb\n=======\ny\n>>>>>>> right\nt\nc\n"),
     },
     Case {
         name: "narrowing to an empty side",
@@ -407,7 +427,7 @@ const CASES: &[Case] = &[
             (Conflict, b"b\n", b"", b"t\n"),
             (Same, b"c\n", b"c\n", b"c\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\ns\n<<<<<<< left\n||||||| base\nb\n=======\nt\n>>>>>>> right\nc\n"),
     },
     Case {
         // After narrowing, the left side of the conflict equals its base: still a conflict.
@@ -421,7 +441,7 @@ const CASES: &[Case] = &[
             (Conflict, b"b\n", b"b\n", b"x\n"),
             (Same, b"c\n", b"c\n", b"c\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\ns\n<<<<<<< left\nb\n||||||| base\nb\n=======\nx\n>>>>>>> right\nc\n"),
     },
     Case {
         name: "several conflicts in one file",
@@ -435,7 +455,7 @@ const CASES: &[Case] = &[
             (Conflict, b"d\n", b"Y\n", b"Q\n"),
             (Same, b"e\n", b"e\n", b"e\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"a\n<<<<<<< left\nX\n||||||| base\nb\n=======\nP\n>>>>>>> right\nc\n<<<<<<< left\nY\n||||||| base\nd\n=======\nQ\n>>>>>>> right\ne\n"),
     },
     Case {
         name: "bytes that are not UTF-8, conflicted",
@@ -446,7 +466,7 @@ const CASES: &[Case] = &[
             (Conflict, b"\xff\n", b"\x80\n", b"\xc3\n"),
             (Same, b"\xfe\n", b"\xfe\n", b"\xfe\n"),
         ],
-        outcome: Outcome::Conflicted,
+        outcome: Outcome::Conflicted(b"<<<<<<< left\n\x80\n||||||| base\n\xff\n=======\n\xc3\n>>>>>>> right\n\xfe\n"),
     },
 ];
 

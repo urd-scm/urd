@@ -1,0 +1,135 @@
+//! Conflict markers: a merge rendered as one file.
+
+use std::iter;
+use std::ops::Range;
+
+use crate::{Merge, TextError};
+
+/// The names written after the conflict markers, to tell the reader where each side comes
+/// from. A label must not hold a line break; an empty label writes the marker alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Labels<'a> {
+    /// After the marker that opens a conflict, before the left side.
+    pub left: &'a str,
+    /// After the marker before the base.
+    pub base: &'a str,
+    /// After the marker that closes a conflict, after the right side.
+    pub right: &'a str,
+}
+
+/// The length of the markers when no line of the files could be taken for one.
+const MARKER_LEN: usize = 7;
+
+/// The characters markers are made of.
+const MARKER_CHARS: &[u8] = b"<|=>";
+
+impl Merge<'_> {
+    /// The merge as one file, with each conflict between markers.
+    ///
+    /// A clean merge renders as its [content](Merge::content). Otherwise the chunks that
+    /// aren't conflicts are written as the merge takes them, and each conflict as its
+    /// left, base and right slices between marker lines. See the
+    /// [crate documentation](crate) for the markers, their length and their line ending.
+    ///
+    /// # Errors
+    ///
+    /// [`TextError::LineBreakInLabel`] if a label holds `\n` or `\r`, conflicts or not.
+    pub fn render(&self, labels: &Labels<'_>) -> Result<Vec<u8>, TextError> {
+        for label in [labels.left, labels.base, labels.right] {
+            if label.bytes().any(|b| b == b'\n' || b == b'\r') {
+                return Err(TextError::LineBreakInLabel);
+            }
+        }
+        if let Some(content) = self.content() {
+            return Ok(content);
+        }
+
+        let (base, left, right) = (self.base(), self.left(), self.right());
+        let markers = Markers {
+            len: marker_len([base, left, right]),
+            eol: line_ending([left, right, base]),
+        };
+        let mut out = Vec::with_capacity(base.len() + left.len() + right.len());
+        for chunk in self.chunks() {
+            if let Some(taken) = self.taken(chunk) {
+                out.extend_from_slice(taken);
+                continue;
+            }
+            markers.line(&mut out, b'<', labels.left);
+            markers.side(&mut out, slice(left, &chunk.left));
+            markers.line(&mut out, b'|', labels.base);
+            markers.side(&mut out, slice(base, &chunk.base));
+            markers.line(&mut out, b'=', "");
+            markers.side(&mut out, slice(right, &chunk.right));
+            markers.line(&mut out, b'>', labels.right);
+        }
+        Ok(out)
+    }
+}
+
+/// A slice of a file. The chunks of a merge are its own, so their ranges are within its
+/// files: the empty slice is never used.
+fn slice<'a>(file: &'a [u8], range: &Range<usize>) -> &'a [u8] {
+    file.get(range.clone()).unwrap_or_default()
+}
+
+/// How markers are written in one rendering.
+struct Markers {
+    len: usize,
+    eol: &'static [u8],
+}
+
+impl Markers {
+    /// A marker line: the marker, a space and the label if there is one, the line ending.
+    fn line(&self, out: &mut Vec<u8>, c: u8, label: &str) {
+        out.extend(iter::repeat_n(c, self.len));
+        if !label.is_empty() {
+            out.push(b' ');
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.extend_from_slice(self.eol);
+    }
+
+    /// A side of a conflict, with the line ending added if its last line has none, so that
+    /// the next marker starts its own line.
+    fn side(&self, out: &mut Vec<u8>, side: &[u8]) {
+        out.extend_from_slice(side);
+        if side.last().is_some_and(|&b| b != b'\n') {
+            out.extend_from_slice(self.eol);
+        }
+    }
+}
+
+/// The length of the markers: 7, or one more than the longest run of one marker character
+/// that starts a line of one of the files, when that run is 7 or longer. A line of the
+/// files then can't be taken for a marker.
+fn marker_len(files: [&[u8]; 3]) -> usize {
+    let longest = files
+        .iter()
+        .flat_map(|file| file.split(|&b| b == b'\n'))
+        .filter_map(|line| {
+            let first = *line.first()?;
+            MARKER_CHARS
+                .contains(&first)
+                .then(|| line.iter().take_while(|&&b| b == first).count())
+        })
+        .max()
+        .unwrap_or(0);
+    if longest >= MARKER_LEN {
+        longest.saturating_add(1)
+    } else {
+        MARKER_LEN
+    }
+}
+
+/// The line ending of the markers: `\r\n` if the first terminated line of the first file
+/// that has one ends with `\r\n`, else `\n`.
+fn line_ending(files: [&[u8]; 3]) -> &'static [u8] {
+    for file in files {
+        if let Some(at) = file.iter().position(|&b| b == b'\n') {
+            let crlf = at.checked_sub(1).and_then(|before| file.get(before)) == Some(&b'\r');
+            return if crlf { b"\r\n" } else { b"\n" };
+        }
+    }
+    b"\n"
+}

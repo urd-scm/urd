@@ -7,7 +7,8 @@
 //!
 //! Besides the laws, line merges are compared with a naive model, written the other way
 //! round: it finds the base lines that both sides left unchanged, and merges what lies
-//! between two of them.
+//! between two of them. Every merge is also rendered, and its rendering cut back at the
+//! marker lines.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
@@ -15,7 +16,7 @@ use std::ops::Range;
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use urd_text::{Chunk, Kind, Lines, Merge, TextError, diff, is_text, merge};
+use urd_text::{Chunk, Kind, Labels, Lines, Merge, TextError, diff, is_text, merge};
 
 /// What a line holds before its newline. `a\r` makes a line that ends with `\r\n`.
 const BODIES: [&[u8]; 8] = [
@@ -303,6 +304,146 @@ fn texts(merged: &Merge<'_>) -> Vec<Texts> {
         .collect()
 }
 
+const LABELS: Labels<'static> = Labels {
+    left: "left",
+    base: "base",
+    right: "right",
+};
+
+/// The length of the markers: 7, or one more than the longest run of one of `<|=>` that
+/// starts a line of one of the files, when that run is 7 or longer.
+fn marker_len(files: [&[u8]; 3]) -> usize {
+    let longest = files
+        .iter()
+        .flat_map(|file| file.split(|&b| b == b'\n'))
+        .map(|line| match line.first() {
+            Some(&c @ (b'<' | b'|' | b'=' | b'>')) => line.iter().take_while(|&&b| b == c).count(),
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    if longest >= 7 { longest + 1 } else { 7 }
+}
+
+/// The line ending of the markers: that of the first terminated line of the left side,
+/// else of the right side, else of the base, else `\n`.
+fn line_ending(left: &[u8], right: &[u8], base: &[u8]) -> &'static [u8] {
+    for file in [left, right, base] {
+        if let Some(at) = file.iter().position(|&b| b == b'\n') {
+            return if at > 0 && file[at - 1] == b'\r' {
+                b"\r\n"
+            } else {
+                b"\n"
+            };
+        }
+    }
+    b"\n"
+}
+
+/// A piece of a rendered merge: text outside conflicts, or a conflict's three sides.
+#[derive(Debug, PartialEq, Eq)]
+enum Piece {
+    Text(Vec<u8>),
+    Conflict {
+        left: Vec<u8>,
+        base: Vec<u8>,
+        right: Vec<u8>,
+    },
+}
+
+/// What the rendering of a merge must hold, piece by piece: the clean chunks between two
+/// conflicts as one text, and each conflict's sides with a line ending added to a side
+/// whose last line has none.
+fn expected_pieces(merged: &Merge<'_>, eol: &[u8]) -> Vec<Piece> {
+    let ended = |side: &[u8]| {
+        let mut side = side.to_vec();
+        if !side.is_empty() && !side.ends_with(b"\n") {
+            side.extend_from_slice(eol);
+        }
+        side
+    };
+    let mut pieces = Vec::new();
+    let mut text = Vec::new();
+    for (kind, b, l, r) in texts(merged) {
+        match kind {
+            Kind::Same => text.extend_from_slice(&b),
+            Kind::Left | Kind::Both => text.extend_from_slice(&l),
+            Kind::Right => text.extend_from_slice(&r),
+            Kind::Conflict => {
+                pieces.push(Piece::Text(std::mem::take(&mut text)));
+                pieces.push(Piece::Conflict {
+                    left: ended(&l),
+                    base: ended(&b),
+                    right: ended(&r),
+                });
+            }
+        }
+    }
+    pieces.push(Piece::Text(text));
+    pieces
+}
+
+/// The rendering cut at its marker lines.
+fn cut(rendered: &[u8], markers: [&[u8]; 4]) -> Vec<Piece> {
+    let [open, mid, sep, close] = markers;
+    let mut pieces = Vec::new();
+    let mut current = Vec::new();
+    let mut sides: Vec<Vec<u8>> = Vec::new();
+    for line in rendered.split_inclusive(|&b| b == b'\n') {
+        let expected = [open, mid, sep, close][sides.len()];
+        if line == expected {
+            sides.push(std::mem::take(&mut current));
+            if sides.len() == 4 {
+                let [text, left, base, right] = <[Vec<u8>; 4]>::try_from(sides).unwrap();
+                pieces.push(Piece::Text(text));
+                pieces.push(Piece::Conflict { left, base, right });
+                sides = Vec::new();
+            }
+        } else {
+            current.extend_from_slice(line);
+        }
+    }
+    assert!(sides.is_empty(), "a conflict left open: {sides:?}");
+    pieces.push(Piece::Text(current));
+    pieces
+}
+
+/// The laws of the rendering: a clean merge renders as its content; otherwise the lines
+/// that start with the opening marker count the conflicts, and cutting the rendering at
+/// its marker lines gives back the clean text and each conflict's three sides.
+fn check_render(merged: &Merge<'_>) {
+    let rendered = merged.render(&LABELS).unwrap();
+    if let Some(content) = merged.content() {
+        assert_eq!(rendered, content);
+        return;
+    }
+    let (base, left, right) = (merged.base(), merged.left(), merged.right());
+    let len = marker_len([base, left, right]);
+    let eol = line_ending(left, right, base);
+    let marker = |c: u8, label: &str| {
+        let mut line = vec![c; len];
+        if !label.is_empty() {
+            line.push(b' ');
+            line.extend_from_slice(label.as_bytes());
+        }
+        line.extend_from_slice(eol);
+        line
+    };
+    let open = marker(b'<', LABELS.left);
+    let opening = rendered
+        .split_inclusive(|&b| b == b'\n')
+        .filter(|line| line.starts_with(&open[..len]))
+        .count();
+    assert_eq!(opening, merged.conflicts());
+    let markers = [
+        &open[..],
+        &marker(b'|', LABELS.base)[..],
+        &marker(b'=', "")[..],
+        &marker(b'>', LABELS.right)[..],
+    ];
+    assert_eq!(cut(&rendered, markers), expected_pieces(merged, eol));
+}
+
 /// The chunks of a merge, with the sides swapped.
 fn swapped(chunks: &[Chunk]) -> Vec<Chunk> {
     chunks
@@ -330,6 +471,8 @@ fn check(base: &[u8], left: &[u8], right: &[u8]) {
         (Ok(merged), Ok(mirror)) => {
             check_laws(base, left, right, merged);
             check_laws(base, right, left, mirror);
+            check_render(merged);
+            check_render(mirror);
             // A line merge, when no whole-file case applies: as the model has it.
             if left != right && base != left && base != right {
                 assert!([base, left, right].iter().all(|file| is_text(file)));

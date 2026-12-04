@@ -1,4 +1,4 @@
-//! Text files as lines: the line diff and the three-way merge.
+//! Text files as lines: the line diff, the three-way merge, and conflict markers.
 //!
 //! A file changed on both sides of a merge needs a three-way merge: given the common
 //! ancestor (the *base*) and two new versions (*left* and *right*), make the version that
@@ -118,13 +118,47 @@
 //!   files. Index arithmetic is checked: if a diff ever contradicted itself, which a
 //!   correct diff never does, the merge would make the whole files one conflict rather
 //!   than drop an edit.
+//!
+//! # Rendering conflicts
+//!
+//! [`Merge::render`] writes a merge as one file, with the usual conflict markers. A clean
+//! merge renders as its content. Otherwise the chunks that aren't conflicts are written as
+//! the merge takes them, and each conflict as:
+//!
+//! ```text
+//! <<<<<<< {left label}
+//! {left lines}
+//! ||||||| {base label}
+//! {base lines}
+//! =======
+//! {right lines}
+//! >>>>>>> {right label}
+//! ```
+//!
+//! - **Labels** are given by the caller, as [`Labels`]. A label that holds `\n` or `\r` is
+//!   refused with [`TextError::LineBreakInLabel`]. An empty label writes the marker alone,
+//!   with no space after it.
+//! - **The length of the markers** is 7, or more when a line of the files could be taken
+//!   for a marker: one more than the longest run of one of `<`, `|`, `=` and `>` that
+//!   starts a line of any of the three files, when that run is 7 or longer. The length is
+//!   the same for the whole rendering, so no line of the files starts with a marker.
+//! - **The line ending of the markers** is `\r\n` if the first terminated line of the left
+//!   side ends with `\r\n`, and `\n` otherwise. If the left side has no terminated line,
+//!   the right side decides, then the base.
+//! - A side of a conflict whose last line has no newline gets the markers' line ending
+//!   added, so that the next marker starts its own line. This is the only place where
+//!   rendering changes what the files hold, and only inside a conflict.
+//!
+//! Rendering goes one way: nothing here reads markers back.
 
 mod diff;
 mod error;
 mod lines;
 mod merge;
+mod render;
 
 pub use diff::{Hunk, diff};
 pub use error::TextError;
 pub use lines::{Lines, MAX_LINES, TEXT_PROBE_LEN, is_text};
 pub use merge::{Chunk, Kind, Merge, merge};
+pub use render::Labels;

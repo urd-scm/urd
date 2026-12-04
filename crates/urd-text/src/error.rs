@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::{MAX_LINES, TEXT_PROBE_LEN};
 
-/// Why files can't be cut into lines or merged.
+/// Why files can't be cut into lines or merged, or a merge can't be rendered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextError {
     /// A file holds more than [`MAX_LINES`] lines.
@@ -12,6 +12,9 @@ pub enum TextError {
     /// A merge needs to compare lines, and a file is binary: a NUL byte sits among its
     /// first [`TEXT_PROBE_LEN`] bytes.
     NotText,
+    /// A label for the conflict markers holds `\n` or `\r`, which would end the marker
+    /// line early.
+    LineBreakInLabel,
 }
 
 impl fmt::Display for TextError {
@@ -22,6 +25,9 @@ impl fmt::Display for TextError {
                 f,
                 "a file is binary: a NUL byte among its first {TEXT_PROBE_LEN} bytes"
             ),
+            Self::LineBreakInLabel => {
+                f.write_str("a label for conflict markers holds a line break")
+            }
         }
     }
 }
