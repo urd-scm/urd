@@ -67,7 +67,24 @@
 //! - **Names are case-sensitive**, and compared byte for byte, as on Linux: a clash between
 //!   names that differ only by case, as on macOS or Windows, never happens.
 //! - **One wall clock for all hosts.** [`Env::now`] is the same on every host and never
-//!   jumps: no clock skew, no clock step.
+//!   jumps: no clock skew, no clock step. So a file's modification time never goes back
+//!   without a crash, where a real one follows the clock when it steps back.
+//! - **`sync_data` makes the modification times of what it syncs durable.** A real
+//!   `fdatasync` need not: after a crash, a real file may have its synced content and an
+//!   older time.
+//! - **A directory keeps its modification time across a crash**, the latest, even when the
+//!   crash undoes changes to its entries; a real one may go back.
+//! - **The executable bit is durable once its directory is synced**, as with a journal
+//!   that commits in order. On some real file systems, only a sync of the file itself makes
+//!   it durable.
+//! - **Links are neither to files nor to directories.** On Windows they are one or the
+//!   other, and one whose target became the other kind doesn't work; here it does.
+//! - **Links are always allowed**: the simulation never refuses one for want of a
+//!   privilege, as Windows does.
+//! - **No permissions but the executable bit**, no owners: every file can be read and
+//!   written, and changing the bit never fails for want of a right.
+//! - **A trailing slash is not seen**: paths are taken component by component, so `link/`
+//!   is `link`, where Unix would follow a link there.
 
 mod disk;
 mod fs;
