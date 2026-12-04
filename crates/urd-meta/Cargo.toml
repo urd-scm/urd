@@ -1,0 +1,17 @@
+[package]
+name = "urd-meta"
+description = "The small mutable state of a repository: an ordered map changed only by conditional transactions, in memory or on disk."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true
