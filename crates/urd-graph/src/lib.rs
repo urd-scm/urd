@@ -134,12 +134,25 @@
 //!   `b` exactly when the frontier holds it, since no other node of the frontier can
 //!   reach a node of generation `g`. On a line the frontier is a single node, and lowering
 //!   it is one search along the skip tree.
+//! - [`Graph::merge_bases`]`(a, b)` finds `L`, the nearest common ancestor of `a` and `b`
+//!   in the skip tree, and answers `[L]` at once when `L` is `a` or `b`. Otherwise it
+//!   lowers `{a}` and `{b}` to the lower of their two generations, since no common
+//!   ancestor is above either, and runs the classic two-colour search from both frontiers:
+//!   nodes are taken highest generation first and pass their colours to their parents; a
+//!   node taken with both colours is a merge base unless it is *stale*, reached from a
+//!   merge base already found, and it passes its colours on as stale. Taking nodes in
+//!   generation order means a node is taken only after every node that can reach it, so
+//!   every merge base found is maximal and no common ancestor is reported twice. The
+//!   search leaves out every node at or below the generation of `L` (the second
+//!   consequence), and stops early once no waiting node carries one of the colours
+//!   without being stale. If it finds nothing, the merge base is `L`, or there is none.
 
 mod ancestry;
 mod error;
 mod frontier;
 mod graph;
 mod index;
+mod merge;
 
 pub use error::GraphError;
 pub use graph::{Graph, Record};

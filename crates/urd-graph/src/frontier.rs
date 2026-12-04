@@ -24,6 +24,13 @@ impl Frontier {
         self.nodes.contains(&(Reverse(generation), index))
     }
 
+    /// The nodes, as `(generation, index)`, highest generation first.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.nodes
+            .iter()
+            .map(|&(Reverse(generation), index)| (generation, index))
+    }
+
     /// Lowers the frontier to `generation`: afterwards no node is above it, and the
     /// ancestors of the frontier at or below it are the same as before.
     ///

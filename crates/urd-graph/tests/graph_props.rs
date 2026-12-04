@@ -8,6 +8,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use proptest::collection::vec;
@@ -238,6 +239,32 @@ impl Model {
         seen
     }
 
+    /// `ids` ordered as results are: generation descending, then id ascending.
+    fn in_result_order(&self, ids: impl IntoIterator<Item = ChangesetId>) -> Vec<ChangesetId> {
+        let mut ids: Vec<ChangesetId> = ids.into_iter().collect();
+        ids.sort_by_key(|id| (Reverse(self.generation[id]), *id));
+        ids
+    }
+
+    /// The common ancestors of `a` and `b` that are not an ancestor of another common
+    /// ancestor, given the ancestors of every node.
+    fn merge_bases(
+        &self,
+        ancestors: &BTreeMap<ChangesetId, BTreeSet<ChangesetId>>,
+        a: ChangesetId,
+        b: ChangesetId,
+    ) -> Vec<ChangesetId> {
+        let common: BTreeSet<ChangesetId> = ancestors[&a]
+            .intersection(&ancestors[&b])
+            .copied()
+            .collect();
+        let maximal = common
+            .iter()
+            .copied()
+            .filter(|&c| !common.iter().any(|&d| d != c && ancestors[&d].contains(&c)));
+        self.in_result_order(maximal)
+    }
+
     /// The first-parent chain from `id` down to its root, `id` first.
     fn first_parent_chain(&self, id: ChangesetId) -> Vec<ChangesetId> {
         let mut chain = vec![id];
@@ -399,6 +426,37 @@ fn check_first_parent_ancestor(
     Ok(())
 }
 
+/// Pairs of nodes to query for: all pairs of a small history, some of a larger one.
+fn query_pairs(case: &Case) -> Vec<(ChangesetId, ChangesetId)> {
+    if case.ids.len() <= 20 {
+        let ids = &case.ids;
+        ids.iter()
+            .flat_map(|&a| ids.iter().map(move |&b| (a, b)))
+            .collect()
+    } else {
+        (0..32).map(|k| (case.pick(k), case.pick(k + 32))).collect()
+    }
+}
+
+/// `merge_bases(a, b)` is every maximal common ancestor, in result order.
+fn check_merge_bases(case: &Case, graph: &Graph, model: &Model) -> Result<(), TestCaseError> {
+    let ancestors: BTreeMap<ChangesetId, BTreeSet<ChangesetId>> = case
+        .ids
+        .iter()
+        .map(|&id| (id, model.ancestors(&[id])))
+        .collect();
+    for (a, b) in query_pairs(case) {
+        prop_assert_eq!(
+            graph.merge_bases(a, b).unwrap(),
+            model.merge_bases(&ancestors, a, b),
+            "merge_bases({:?}, {:?})",
+            a,
+            b
+        );
+    }
+    Ok(())
+}
+
 /// The same history added in another valid order gives the same records and answers.
 fn check_order_independence(case: &Case, graph: &Graph) -> Result<(), TestCaseError> {
     let order = case.shuffled_order(&case.picks);
@@ -410,6 +468,7 @@ fn check_order_independence(case: &Case, graph: &Graph) -> Result<(), TestCaseEr
     for k in 0..16 {
         let (a, b) = (case.pick(k), case.pick(k + 16));
         prop_assert_eq!(graph.is_ancestor(a, b), other.is_ancestor(a, b));
+        prop_assert_eq!(graph.merge_bases(a, b), other.merge_bases(a, b));
         let n = u64::from(case.picks[k % case.picks.len()] % 64);
         prop_assert_eq!(
             graph.first_parent_ancestor(a, n),
@@ -427,6 +486,7 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
     check_dominators(case, &graph, &model)?;
     check_is_ancestor(case, &graph, &model)?;
     check_first_parent_ancestor(case, &graph, &model)?;
+    check_merge_bases(case, &graph, &model)?;
     check_order_independence(case, &graph)?;
     Ok(())
 }
