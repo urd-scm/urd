@@ -718,6 +718,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-segstore"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "urd-types",
+]
+
+[[package]]
 name = "urd-text"
 version = "0.0.0"
 dependencies = [
