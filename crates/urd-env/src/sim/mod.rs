@@ -82,7 +82,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-pub use disk::{CrashMode, DiskFaults, SECTOR_SIZE, ZERO_TAIL_CHANCE};
+pub use disk::{CrashMode, DiskFaults, LINK_LIMIT, SECTOR_SIZE, ZERO_TAIL_CHANCE};
 pub use fs::{SimFile, SimFs};
 pub use net::{SimListener, SimNet, SimStream};
 pub use rng::SimRng;
@@ -122,6 +122,10 @@ impl std::error::Error for SimError {}
 struct State {
     seed: u64,
     epoch: SystemTime,
+    /// What the disks round modification times down to.
+    mtime_granularity: Duration,
+    /// Whether the disks keep an executable bit.
+    executable_bit: bool,
     hosts: Vec<HostState>,
     trace: Trace,
     /// The simulated time at the last step, for events outside any host's turn.
@@ -136,6 +140,9 @@ struct HostState {
     is_client: bool,
     random: SimRng,
     disk_rng: SimRng,
+    /// The disk's choices of modification times at a crash: a stream of their own, so that
+    /// they shift none of the disk's other choices.
+    times_rng: SimRng,
     disk: Disk,
     faults: DiskFaults,
     /// Bumped at each crash and boot, to refuse the handles of a previous life.
@@ -294,6 +301,7 @@ impl HostHandle {
     ) -> io::Result<T> {
         let mut guard = lock(&self.shared);
         let state = &mut *guard;
+        let now = state.epoch + state.time();
         let Some(host) = state.hosts.get_mut(self.host) else {
             return Err(stale());
         };
@@ -302,6 +310,7 @@ impl HostHandle {
             self.record(EventKind::Disk, format!("{} -> stale handle", describe()));
             return Err(stale());
         }
+        host.disk.set_now(now);
         // Only blocking work sleeps: outside it, an operation takes no simulated time.
         if host.in_blocking {
             let (min, max) = host.faults.latency(cost);
@@ -506,11 +515,14 @@ pub struct SimBuilder {
     max_latency: Duration,
     epoch: SystemTime,
     random_order: bool,
+    mtime_granularity: Duration,
+    executable_bit: bool,
 }
 
 impl SimBuilder {
     /// The defaults: a tick of 1 ms, at most 60 simulated seconds for [`Sim::run`], network
-    /// latencies of 1 to 5 ms, and an epoch of 2026-01-01 00:00:00 UTC.
+    /// latencies of 1 to 5 ms, an epoch of 2026-01-01 00:00:00 UTC, and disks with
+    /// modification times to the nanosecond and an executable bit.
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
@@ -521,6 +533,8 @@ impl SimBuilder {
             // 2026-01-01 00:00:00 UTC.
             epoch: SystemTime::UNIX_EPOCH + Duration::from_hours(490_896),
             random_order: false,
+            mtime_granularity: Duration::from_nanos(1),
+            executable_bit: true,
         }
     }
 
@@ -561,6 +575,25 @@ impl SimBuilder {
         self
     }
 
+    /// The resolution of the modification times the disks keep: each is the wall-clock time
+    /// rounded down to a multiple of `granularity`, counted from the Unix epoch. 1 ns by
+    /// default; a zero counts as 1 ns. One second, as some file systems keep, lets two
+    /// different contents of the same length have the same time.
+    #[must_use]
+    pub fn mtime_granularity(mut self, granularity: Duration) -> Self {
+        self.mtime_granularity = granularity;
+        self
+    }
+
+    /// Whether the disks keep an executable bit, as on Unix (the default), or none, as on
+    /// Windows: then [`Metadata::executable`](crate::Metadata::executable) is always
+    /// `None`, and [`Fs::set_executable`](crate::Fs::set_executable) changes nothing.
+    #[must_use]
+    pub fn executable_bit(mut self, on: bool) -> Self {
+        self.executable_bit = on;
+        self
+    }
+
     /// The simulation.
     pub fn build<'a>(self) -> Sim<'a> {
         let mut builder = turmoil::Builder::new();
@@ -578,6 +611,8 @@ impl SimBuilder {
         let state = State {
             seed: self.seed,
             epoch: self.epoch,
+            mtime_granularity: self.mtime_granularity,
+            executable_bit: self.executable_bit,
             hosts: Vec::new(),
             trace: Trace::default(),
             harness_elapsed: Duration::ZERO,
@@ -641,12 +676,18 @@ impl<'a> Sim<'a> {
             return Err(SimError::DuplicateHost(name.to_owned()));
         }
         let seed = state.seed;
+        let disk = Disk::new(
+            state.epoch + state.time(),
+            state.mtime_granularity,
+            state.executable_bit,
+        );
         state.hosts.push(HostState {
             name: name.to_owned(),
             is_client,
             random: SimRng::derive(seed, &format!("host {name} random")),
             disk_rng: SimRng::derive(seed, &format!("host {name} disk")),
-            disk: Disk::new(),
+            times_rng: SimRng::derive(seed, &format!("host {name} disk times")),
+            disk,
             faults: DiskFaults::default(),
             generation: 0,
             latency_due: Duration::ZERO,
@@ -814,7 +855,9 @@ impl<'a> Sim<'a> {
         let host = &mut state.hosts[id];
         host.end_life();
         let mode = host.faults.crash_mode;
-        let report = host.disk.crash(&mut host.disk_rng, mode);
+        let report = host
+            .disk
+            .crash(&mut host.disk_rng, &mut host.times_rng, mode);
         state.record(id, EventKind::Fault, format!("power loss: {report}"));
         Ok(())
     }

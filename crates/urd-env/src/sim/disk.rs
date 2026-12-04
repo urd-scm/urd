@@ -3,10 +3,12 @@
 //!
 //! # The model
 //!
-//! Files and directories are nodes. A **file** has a durable image and the operations made
-//! since its last sync (writes and length changes), applied in order to a live image that
-//! readers see. A **directory** has durable and live entries; the changes to entries
-//! (creations, renames, removals) wait in a journal, in the order they were made.
+//! Files, directories and symbolic links are nodes. A **file** has a durable image and the
+//! operations made since its last sync (writes and length changes), applied in order to a
+//! live image that readers see. A **directory** has durable and live entries; the changes to
+//! entries (creations, renames, removals) wait in a journal, in the order they were made. A
+//! **link** holds its target, which never changes: it exists as far as its entry does.
+//! Changes to a file's executable bit wait in the same journal, as changes to its directory.
 //!
 //! - [`File::sync_data`](crate::File::sync_data) makes the file's operations so far durable.
 //! - [`Fs::sync_dir`](crate::Fs::sync_dir) makes durable every journaled change up to the
@@ -25,23 +27,45 @@
 //!   length durable before its data, so a power cut leaves the part that never landed as
 //!   zeros. A zero tail never shortens a file, never changes a byte that survived, and never
 //!   follows a file whose operations were all synced.
-//! - Then the live state becomes the durable state.
+//! - Then, a file that had pending operations gets a **modification time** the seed picks
+//!   (from its own random stream, so that the choice shifts no other): the time of its last
+//!   synced operation, or the time any pending operation gave it, the latest included,
+//!   whatever survived of them. A file without pending operations keeps its time.
+//! - Then the live state becomes the durable state. A directory keeps its modification
+//!   time, even if the crash undid changes to its entries.
 //!
-//! So a new file may vanish unless its directory was synced, an unsynced rename may be
-//! undone (but never half done), and unsynced data may be lost, cut, followed by zeros or,
-//! in the harder mode, holed.
+//! So a new file or link may vanish unless its directory was synced, an unsynced rename may
+//! be undone (but never half done), unsynced data may be lost, cut, followed by zeros or, in
+//! the harder mode, holed, and a file may keep the time of writes it lost.
+//!
+//! # Times
+//!
+//! Every change takes the host's wall-clock time ([`Env::now`](crate::Env::now), without
+//! its trace event) rounded down to the granularity of the simulation, from the Unix
+//! epoch. Inside blocking work, all its operations happen at the time it started.
+//!
+//! # Paths
+//!
+//! Paths start at the root, and have no `..`. A link's target may be relative to the link's
+//! directory, and have `..`, which goes up from the directory the walk is in. Resolving a
+//! path follows at most [`LINK_LIMIT`] links.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
-use std::path::{Component, Path};
-use std::time::Duration;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::rng::SimRng;
+use crate::{EntryKind, Metadata};
 
 /// The unit of a torn write: a crash keeps or loses each sector of a write.
 pub const SECTOR_SIZE: u64 = 512;
+
+/// The most symbolic links that resolving one path follows, as on Linux. Past it, the
+/// operation fails, which also ends a loop of links.
+pub const LINK_LIMIT: u32 = 40;
 
 /// The probability that a crash leaves a **zero tail** after a file.
 ///
@@ -160,18 +184,56 @@ const ROOT: NodeId = 0;
 enum Node {
     File(FileNode),
     Dir(DirNode),
+    Symlink(SymlinkNode),
 }
 
-#[derive(Default)]
 struct FileNode {
     durable: Vec<u8>,
     live: Vec<u8>,
-    pending: Vec<DataOp>,
+    pending: Vec<Pending>,
     /// How many operations ever left `pending`, made durable or lost: the number of the
     /// first one in it.
     consumed: u64,
     /// Open handles, so that a removed file lives on while one is open.
     open: u32,
+    /// The modification time that readers see.
+    modified: SystemTime,
+    /// The modification time of the durable image: the one its last synced operation gave.
+    durable_modified: SystemTime,
+    /// The executable bit that readers see.
+    executable: bool,
+    /// The executable bit as far as the journal made it durable.
+    durable_executable: bool,
+}
+
+impl FileNode {
+    /// An empty file, created at `now`.
+    fn new(now: SystemTime) -> Self {
+        Self {
+            durable: Vec::new(),
+            live: Vec::new(),
+            pending: Vec::new(),
+            consumed: 0,
+            open: 0,
+            modified: now,
+            durable_modified: now,
+            executable: false,
+            durable_executable: false,
+        }
+    }
+}
+
+/// An operation not yet synced, and the modification time it gave the file.
+struct Pending {
+    op: DataOp,
+    modified: SystemTime,
+}
+
+/// A symbolic link. Its target never changes.
+struct SymlinkNode {
+    target: PathBuf,
+    /// When it was made.
+    modified: SystemTime,
 }
 
 /// A sync that takes effect later: it makes durable what was pending when it was asked
@@ -184,10 +246,22 @@ pub(crate) enum SyncPoint {
     Journal { through: u64 },
 }
 
-#[derive(Default)]
 struct DirNode {
     durable: BTreeMap<OsString, NodeId>,
     live: BTreeMap<OsString, NodeId>,
+    /// The time of the last change to the live entries. A crash leaves it as it is.
+    modified: SystemTime,
+}
+
+impl DirNode {
+    /// An empty directory, created at `now`.
+    fn new(now: SystemTime) -> Self {
+        Self {
+            durable: BTreeMap::new(),
+            live: BTreeMap::new(),
+            modified: now,
+        }
+    }
 }
 
 enum DataOp {
@@ -195,7 +269,8 @@ enum DataOp {
     SetLen(u64),
 }
 
-/// A change to directory entries, waiting in the journal.
+/// A change to directory entries, or to the executable bit of a file in a directory,
+/// waiting in the journal.
 enum MetaOp {
     Link {
         dir: NodeId,
@@ -214,12 +289,20 @@ enum MetaOp {
         to_name: OsString,
         node: NodeId,
     },
+    /// The executable bit of the file `node`, whose name is in `dir`.
+    SetExecutable {
+        dir: NodeId,
+        node: NodeId,
+        executable: bool,
+    },
 }
 
 impl MetaOp {
     fn touches(&self, dir: NodeId) -> bool {
         match self {
-            Self::Link { dir: d, .. } | Self::Unlink { dir: d, .. } => *d == dir,
+            Self::Link { dir: d, .. }
+            | Self::Unlink { dir: d, .. }
+            | Self::SetExecutable { dir: d, .. } => *d == dir,
             Self::Rename {
                 from_dir, to_dir, ..
             } => *from_dir == dir || *to_dir == dir,
@@ -228,7 +311,9 @@ impl MetaOp {
 
     fn nodes(&self) -> [NodeId; 3] {
         match self {
-            Self::Link { dir, node, .. } | Self::Unlink { dir, node, .. } => [*dir, *dir, *node],
+            Self::Link { dir, node, .. }
+            | Self::Unlink { dir, node, .. }
+            | Self::SetExecutable { dir, node, .. } => [*dir, *dir, *node],
             Self::Rename {
                 from_dir,
                 to_dir,
@@ -246,6 +331,12 @@ pub(crate) struct Disk {
     journal: Vec<MetaOp>,
     /// How many changes ever left the journal: the number of the first one in it.
     journal_consumed: u64,
+    /// The wall-clock time of the operation under way: see [`Disk::set_now`].
+    now: SystemTime,
+    /// What modification times are rounded down to.
+    granularity: Duration,
+    /// Whether files have an executable bit, as on Unix, or none, as on Windows.
+    executable_bit: bool,
 }
 
 fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
@@ -270,22 +361,131 @@ fn components(path: &Path) -> io::Result<Vec<OsString>> {
     Ok(names)
 }
 
+/// One step of a walk along a path.
+enum Step {
+    /// Back to the root: an absolute link target starts with it.
+    Root,
+    /// Up to the parent directory: only a link target has it.
+    Up,
+    /// Into the entry of this name.
+    Name(OsString),
+}
+
+/// The steps of a path that code gave: names from the root.
+fn steps(path: &Path) -> io::Result<Vec<Step>> {
+    Ok(components(path)?.into_iter().map(Step::Name).collect())
+}
+
+/// The steps of a link's target, from the link's directory unless it is absolute.
+fn target_steps(target: &Path) -> io::Result<Vec<Step>> {
+    let mut steps = Vec::new();
+    for component in target.components() {
+        match component {
+            Component::RootDir => steps.push(Step::Root),
+            Component::CurDir => {}
+            Component::ParentDir => steps.push(Step::Up),
+            Component::Normal(name) => steps.push(Step::Name(name.to_os_string())),
+            Component::Prefix(_) => {
+                return Err(error(
+                    io::ErrorKind::InvalidInput,
+                    "simulated link targets have no drive prefix",
+                ));
+            }
+        }
+    }
+    Ok(steps)
+}
+
+/// Counts one more link followed, and fails past [`LINK_LIMIT`].
+fn hop(hops: &mut u32) -> io::Result<()> {
+    *hops += 1;
+    if *hops > LINK_LIMIT {
+        return Err(error(
+            io::ErrorKind::Other,
+            "too many levels of symbolic links",
+        ));
+    }
+    Ok(())
+}
+
+/// Where a walk along a path ends: the directories from the root to the one that holds the
+/// last name, and that name, not followed; no name if the path ends at a directory itself.
+struct Place {
+    /// Never empty: it starts at the root.
+    chain: Vec<NodeId>,
+    name: Option<OsString>,
+}
+
+impl Place {
+    /// The directory the walk ended in.
+    fn dir(&self) -> NodeId {
+        self.chain.last().copied().unwrap_or(ROOT)
+    }
+
+    /// The directory that holds the last name, and that name; a path that ends at a
+    /// directory itself is refused as `refused`.
+    fn into_entry(self, refused: io::Error) -> io::Result<(NodeId, OsString)> {
+        let dir = self.dir();
+        self.name.map(|name| (dir, name)).ok_or(refused)
+    }
+}
+
+/// `time` rounded down to a multiple of `granularity` (taken as 1 ns if shorter), counted
+/// from the Unix epoch.
+fn round_down(time: SystemTime, granularity: Duration) -> SystemTime {
+    let step = granularity.as_nanos().max(1);
+    let nanos = |nanos: u128| {
+        let secs = u64::try_from(nanos / 1_000_000_000).unwrap_or(u64::MAX);
+        let subsec = u32::try_from(nanos % 1_000_000_000).unwrap_or(0);
+        Duration::new(secs, subsec)
+    };
+    let rounded = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => UNIX_EPOCH.checked_add(nanos(after.as_nanos() / step * step)),
+        Err(before) => {
+            UNIX_EPOCH.checked_sub(nanos(before.duration().as_nanos().div_ceil(step) * step))
+        }
+    };
+    rounded.unwrap_or(time)
+}
+
 impl Disk {
-    pub(crate) fn new() -> Self {
+    /// An empty disk, made at `now`, whose times are rounded down to `granularity`, and
+    /// whose files have an executable bit if `executable_bit`.
+    pub(crate) fn new(now: SystemTime, granularity: Duration, executable_bit: bool) -> Self {
         let mut nodes = BTreeMap::new();
-        nodes.insert(ROOT, Node::Dir(DirNode::default()));
+        nodes.insert(ROOT, Node::Dir(DirNode::new(round_down(now, granularity))));
         Self {
             nodes,
             next_id: ROOT + 1,
             journal: Vec::new(),
             journal_consumed: 0,
+            now,
+            granularity,
+            executable_bit,
         }
+    }
+
+    /// Sets the wall-clock time of the operations that follow.
+    pub(crate) fn set_now(&mut self, now: SystemTime) {
+        self.now = now;
+    }
+
+    /// The modification time a change made now gives.
+    fn stamp(&self) -> SystemTime {
+        round_down(self.now, self.granularity)
+    }
+
+    /// Whether files have an executable bit.
+    pub(crate) fn has_executable_bit(&self) -> bool {
+        self.executable_bit
     }
 
     fn dir(&self, id: NodeId) -> io::Result<&DirNode> {
         match self.nodes.get(&id) {
             Some(Node::Dir(dir)) => Ok(dir),
-            Some(Node::File(_)) => Err(error(io::ErrorKind::NotADirectory, "not a directory")),
+            Some(Node::File(_) | Node::Symlink(_)) => {
+                Err(error(io::ErrorKind::NotADirectory, "not a directory"))
+            }
             None => Err(error(io::ErrorKind::NotFound, "no such directory")),
         }
     }
@@ -293,7 +493,9 @@ impl Disk {
     fn dir_mut(&mut self, id: NodeId) -> io::Result<&mut DirNode> {
         match self.nodes.get_mut(&id) {
             Some(Node::Dir(dir)) => Ok(dir),
-            Some(Node::File(_)) => Err(error(io::ErrorKind::NotADirectory, "not a directory")),
+            Some(Node::File(_) | Node::Symlink(_)) => {
+                Err(error(io::ErrorKind::NotADirectory, "not a directory"))
+            }
             None => Err(error(io::ErrorKind::NotFound, "no such directory")),
         }
     }
@@ -302,6 +504,7 @@ impl Disk {
         match self.nodes.get(&id) {
             Some(Node::File(file)) => Ok(file),
             Some(Node::Dir(_)) => Err(error(io::ErrorKind::IsADirectory, "a directory")),
+            Some(Node::Symlink(_)) => Err(error(io::ErrorKind::InvalidInput, "a symbolic link")),
             None => Err(error(io::ErrorKind::NotFound, "no such file")),
         }
     }
@@ -310,6 +513,7 @@ impl Disk {
         match self.nodes.get_mut(&id) {
             Some(Node::File(file)) => Ok(file),
             Some(Node::Dir(_)) => Err(error(io::ErrorKind::IsADirectory, "a directory")),
+            Some(Node::Symlink(_)) => Err(error(io::ErrorKind::InvalidInput, "a symbolic link")),
             None => Err(error(io::ErrorKind::NotFound, "no such file")),
         }
     }
@@ -318,35 +522,97 @@ impl Disk {
         matches!(self.nodes.get(&id), Some(Node::Dir(_)))
     }
 
-    /// The node at `path`, in the live tree.
-    fn lookup(&self, path: &Path) -> io::Result<NodeId> {
-        let mut id = ROOT;
-        for name in components(path)? {
-            id = *self
-                .dir(id)?
-                .live
-                .get(&name)
-                .ok_or_else(|| error(io::ErrorKind::NotFound, "no such file or directory"))?;
-        }
-        Ok(id)
+    /// The node of the entry `name` of the directory `dir`, in the live tree.
+    fn entry(&self, dir: NodeId, name: &OsString) -> io::Result<Option<NodeId>> {
+        Ok(self.dir(dir)?.live.get(name).copied())
     }
 
-    /// The directory that holds `path`, and the last name of `path`.
-    fn parent(&self, path: &Path) -> io::Result<(NodeId, OsString)> {
-        let mut names = components(path)?;
-        let name = names
-            .pop()
-            .ok_or_else(|| error(io::ErrorKind::InvalidInput, "the root has no parent"))?;
-        let mut id = ROOT;
-        for part in names {
-            id = *self
-                .dir(id)?
-                .live
-                .get(&part)
-                .ok_or_else(|| error(io::ErrorKind::NotFound, "no such directory"))?;
+    /// The node at `place`: the directory itself if it has no name; `None` if the name is
+    /// missing.
+    fn node_at(&self, place: &Place) -> io::Result<Option<NodeId>> {
+        match &place.name {
+            Some(name) => self.entry(place.dir(), name),
+            None => Ok(Some(place.dir())),
         }
-        self.dir(id)?;
-        Ok((id, name))
+    }
+
+    /// Walks `steps` from the directories `chain`, following the links on the way, but not
+    /// the last name. `hops` counts the links followed.
+    fn walk(&self, mut chain: Vec<NodeId>, steps: Vec<Step>, hops: &mut u32) -> io::Result<Place> {
+        let mut todo = steps;
+        todo.reverse();
+        while let Some(step) = todo.pop() {
+            match step {
+                Step::Root => chain.truncate(1),
+                Step::Up => {
+                    if chain.len() > 1 {
+                        chain.pop();
+                    }
+                }
+                Step::Name(name) => {
+                    if todo.is_empty() {
+                        return Ok(Place {
+                            chain,
+                            name: Some(name),
+                        });
+                    }
+                    let dir = chain.last().copied().unwrap_or(ROOT);
+                    let id = self
+                        .entry(dir, &name)?
+                        .ok_or_else(|| error(io::ErrorKind::NotFound, "no such directory"))?;
+                    match self.nodes.get(&id) {
+                        Some(Node::Dir(_)) => chain.push(id),
+                        Some(Node::Symlink(link)) => {
+                            hop(hops)?;
+                            // Its steps come next, before the rest of the path.
+                            todo.extend(target_steps(&link.target)?.into_iter().rev());
+                        }
+                        _ => return Err(error(io::ErrorKind::NotADirectory, "not a directory")),
+                    }
+                }
+            }
+        }
+        Ok(Place { chain, name: None })
+    }
+
+    /// Follows the links at the end of `place`, until it ends at something else or at a
+    /// missing name.
+    fn follow(&self, mut place: Place, hops: &mut u32) -> io::Result<Place> {
+        loop {
+            let target = match self.node_at(&place)?.map(|id| self.nodes.get(&id)) {
+                Some(Some(Node::Symlink(link))) => target_steps(&link.target)?,
+                _ => return Ok(place),
+            };
+            hop(hops)?;
+            place = self.walk(place.chain, target, hops)?;
+        }
+    }
+
+    /// Where `path` leads, its last name not followed.
+    fn locate(&self, path: &Path) -> io::Result<Place> {
+        self.walk(vec![ROOT], steps(path)?, &mut 0)
+    }
+
+    /// Where `path` leads, its last name followed too.
+    fn locate_followed(&self, path: &Path) -> io::Result<Place> {
+        let mut hops = 0;
+        let place = self.walk(vec![ROOT], steps(path)?, &mut hops)?;
+        self.follow(place, &mut hops)
+    }
+
+    /// The node at `path`, in the live tree, following every link.
+    fn lookup(&self, path: &Path) -> io::Result<NodeId> {
+        self.node_at(&self.locate_followed(path)?)?
+            .ok_or_else(|| error(io::ErrorKind::NotFound, "no such file or directory"))
+    }
+
+    /// The directory that holds `path`, and the last name of `path`, not followed.
+    fn parent(&self, path: &Path) -> io::Result<(NodeId, OsString)> {
+        let (dir, name) = self
+            .locate(path)?
+            .into_entry(error(io::ErrorKind::InvalidInput, "the root has no parent"))?;
+        self.dir(dir)?;
+        Ok((dir, name))
     }
 
     fn new_node(&mut self, node: Node) -> NodeId {
@@ -356,10 +622,20 @@ impl Disk {
         id
     }
 
+    /// Marks the entries of `dir` as changed now.
+    fn touch_dir(&mut self, dir: NodeId) {
+        let now = self.stamp();
+        if let Ok(dir) = self.dir_mut(dir) {
+            dir.modified = now;
+        }
+    }
+
     /// Links a new node as `name` in `dir`, in the live tree and the journal.
     fn link(&mut self, dir: NodeId, name: OsString, node: Node) -> io::Result<NodeId> {
+        self.dir(dir)?;
         let id = self.new_node(node);
         self.dir_mut(dir)?.live.insert(name.clone(), id);
+        self.touch_dir(dir);
         self.journal.push(MetaOp::Link {
             dir,
             name,
@@ -370,11 +646,11 @@ impl Disk {
 
     /// Whether opening `path` would create a file, for the faults of changes.
     pub(crate) fn would_create(&self, path: &Path) -> bool {
-        self.parent(path)
-            .is_ok_and(|(dir, name)| self.dir(dir).is_ok_and(|d| !d.live.contains_key(&name)))
+        self.locate_followed(path)
+            .is_ok_and(|place| place.name.is_some() && matches!(self.node_at(&place), Ok(None)))
     }
 
-    /// Opens the file at `path`; the options have been checked.
+    /// Opens the file at `path`, following a link there; the options have been checked.
     pub(crate) fn open(
         &mut self,
         path: &Path,
@@ -382,21 +658,29 @@ impl Disk {
         create_new: bool,
         truncate: bool,
     ) -> io::Result<NodeId> {
-        let (dir, name) = self.parent(path)?;
-        let existing = self.dir(dir)?.live.get(&name).copied();
-        let id = match existing {
+        let mut hops = 0;
+        let place = self.walk(vec![ROOT], steps(path)?, &mut hops)?;
+        if place.name.is_none() {
+            return Err(error(io::ErrorKind::InvalidInput, "the root has no parent"));
+        }
+        // A new file needs a free name: a link there, even to nothing, is in the way.
+        if create_new && self.node_at(&place)?.is_some() {
+            return Err(error(io::ErrorKind::AlreadyExists, "the file exists"));
+        }
+        let (dir, name) = self
+            .follow(place, &mut hops)?
+            .into_entry(error(io::ErrorKind::IsADirectory, "a directory"))?;
+        let id = match self.entry(dir, &name)? {
             Some(id) => {
                 self.file(id)?;
-                if create_new {
-                    return Err(error(io::ErrorKind::AlreadyExists, "the file exists"));
-                }
                 if truncate {
                     self.set_len(id, 0, None)?;
                 }
                 id
             }
             None if create || create_new => {
-                self.link(dir, name, Node::File(FileNode::default()))?
+                let file = FileNode::new(self.stamp());
+                self.link(dir, name, Node::File(file))?
             }
             None => return Err(error(io::ErrorKind::NotFound, "no such file")),
         };
@@ -428,16 +712,43 @@ impl Disk {
     }
 
     pub(crate) fn create_dir_all(&mut self, path: &Path) -> io::Result<()> {
-        let mut id = ROOT;
+        let mut chain = vec![ROOT];
+        let mut hops = 0;
         for name in components(path)? {
-            let next = self.dir(id)?.live.get(&name).copied();
-            id = match next {
-                Some(next) => {
-                    self.dir(next)?;
-                    next
+            let dir = chain.last().copied().unwrap_or(ROOT);
+            match self.entry(dir, &name)? {
+                None => {
+                    let made = DirNode::new(self.stamp());
+                    chain.push(self.link(dir, name, Node::Dir(made))?);
                 }
-                None => self.link(id, name, Node::Dir(DirNode::default()))?,
-            };
+                Some(id) if self.is_dir(id) => chain.push(id),
+                Some(_) => {
+                    // A link is followed; it must lead to a directory.
+                    let place = Place {
+                        chain,
+                        name: Some(name),
+                    };
+                    let place = self.follow(place, &mut hops)?;
+                    match self.node_at(&place)? {
+                        Some(id) if self.is_dir(id) => {
+                            let named = place.name.is_some();
+                            chain = place.chain;
+                            if named {
+                                chain.push(id);
+                            }
+                        }
+                        Some(_) => {
+                            return Err(error(io::ErrorKind::NotADirectory, "not a directory"));
+                        }
+                        None => {
+                            return Err(error(
+                                io::ErrorKind::AlreadyExists,
+                                "a link to nothing is in the way",
+                            ));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -449,10 +760,10 @@ impl Disk {
             .iter()
             .map(|(name, id)| crate::DirEntry {
                 name: name.clone(),
-                kind: if self.is_dir(*id) {
-                    crate::EntryKind::Dir
-                } else {
-                    crate::EntryKind::File
+                kind: match self.nodes.get(id) {
+                    Some(Node::Dir(_)) => EntryKind::Dir,
+                    Some(Node::Symlink(_)) => EntryKind::Symlink,
+                    _ => EntryKind::File,
                 },
             })
             .collect())
@@ -491,6 +802,8 @@ impl Disk {
         }
         self.dir_mut(from_dir)?.live.remove(&from_name);
         self.dir_mut(to_dir)?.live.insert(to_name.clone(), node);
+        self.touch_dir(from_dir);
+        self.touch_dir(to_dir);
         self.journal.push(MetaOp::Rename {
             from_dir,
             from_name,
@@ -537,8 +850,95 @@ impl Disk {
             _ => {}
         }
         self.dir_mut(dir)?.live.remove(&name);
+        self.touch_dir(dir);
         self.journal.push(MetaOp::Unlink { dir, name, node });
         self.collect_garbage();
+        Ok(())
+    }
+
+    /// What is at `path`, its last name not followed.
+    pub(crate) fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+        let id = self
+            .node_at(&self.locate(path)?)?
+            .ok_or_else(|| error(io::ErrorKind::NotFound, "no such file or directory"))?;
+        self.describe(id)
+    }
+
+    /// What the node `id` is.
+    pub(crate) fn describe(&self, id: NodeId) -> io::Result<Metadata> {
+        Ok(match self.nodes.get(&id) {
+            Some(Node::File(file)) => Metadata {
+                kind: EntryKind::File,
+                len: file.live.len() as u64,
+                modified: file.modified,
+                executable: self.executable_bit.then_some(file.executable),
+            },
+            Some(Node::Dir(dir)) => Metadata {
+                kind: EntryKind::Dir,
+                len: 0,
+                modified: dir.modified,
+                executable: None,
+            },
+            // The length of the target, as on Unix.
+            Some(Node::Symlink(link)) => Metadata {
+                kind: EntryKind::Symlink,
+                len: link.target.as_os_str().len() as u64,
+                modified: link.modified,
+                executable: None,
+            },
+            None => return Err(error(io::ErrorKind::NotFound, "no such file")),
+        })
+    }
+
+    /// The target of the link at `path`.
+    pub(crate) fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        let id = self
+            .node_at(&self.locate(path)?)?
+            .ok_or_else(|| error(io::ErrorKind::NotFound, "no such file or directory"))?;
+        match self.nodes.get(&id) {
+            Some(Node::Symlink(link)) => Ok(link.target.clone()),
+            _ => Err(error(io::ErrorKind::InvalidInput, "not a symbolic link")),
+        }
+    }
+
+    /// Creates a link at `path` to `target`, in the live tree and the journal.
+    pub(crate) fn symlink(&mut self, target: &Path, path: &Path) -> io::Result<()> {
+        if target.as_os_str().is_empty() {
+            return Err(error(io::ErrorKind::NotFound, "a link needs a target"));
+        }
+        let (dir, name) = self.parent(path)?;
+        if self.entry(dir, &name)?.is_some() {
+            return Err(error(io::ErrorKind::AlreadyExists, "the name is taken"));
+        }
+        let link = SymlinkNode {
+            target: target.to_path_buf(),
+            modified: self.stamp(),
+        };
+        self.link(dir, name, Node::Symlink(link))?;
+        Ok(())
+    }
+
+    /// Sets the executable bit of the file at `path`, not followed, in the live tree and
+    /// the journal; on a disk without the bit, only checks that it is a file.
+    pub(crate) fn set_executable(&mut self, path: &Path, executable: bool) -> io::Result<()> {
+        let (dir, name) = self.parent(path)?;
+        let node = self
+            .entry(dir, &name)?
+            .ok_or_else(|| error(io::ErrorKind::NotFound, "no such file"))?;
+        if !matches!(self.nodes.get(&node), Some(Node::File(_))) {
+            return Err(error(
+                io::ErrorKind::InvalidInput,
+                "only a file has an executable bit",
+            ));
+        }
+        if self.executable_bit {
+            self.file_mut(node)?.executable = executable;
+            self.journal.push(MetaOp::SetExecutable {
+                dir,
+                node,
+                executable,
+            });
+        }
         Ok(())
     }
 
@@ -579,14 +979,16 @@ impl Disk {
                     durable,
                     pending,
                     consumed,
+                    durable_modified,
                     ..
                 }) = self.file_mut(node)
                 {
                     let count = usize::try_from(through.saturating_sub(*consumed))
                         .unwrap_or(usize::MAX)
                         .min(pending.len());
-                    for op in pending.drain(..count) {
-                        apply_part(durable, &op, None);
+                    for done in pending.drain(..count) {
+                        apply_part(durable, &done.op, None);
+                        *durable_modified = done.modified;
                     }
                     *consumed += count as u64;
                 }
@@ -635,6 +1037,13 @@ impl Disk {
                     dir.durable.insert(to_name.clone(), *node);
                 }
             }
+            MetaOp::SetExecutable {
+                node, executable, ..
+            } => {
+                if let Ok(file) = self.file_mut(*node) {
+                    file.durable_executable = *executable;
+                }
+            }
         }
     }
 
@@ -658,7 +1067,7 @@ impl Disk {
             .values()
             .map(|node| match node {
                 Node::File(file) => file.live.len() as u64,
-                Node::Dir(_) => 0,
+                Node::Dir(_) | Node::Symlink(_) => 0,
             })
             .sum()
     }
@@ -685,11 +1094,19 @@ impl Disk {
             .checked_add(data.len() as u64)
             .ok_or_else(|| error(io::ErrorKind::InvalidInput, "the write ends past 2^64"))?;
         self.check_growth(id, end.max(self.len(id)?), capacity)?;
+        let now = self.stamp();
         let file = self.file_mut(id)?;
         apply_write(&mut file.live, offset, data)?;
-        file.pending.push(DataOp::Write {
-            offset,
-            data: data.to_vec(),
+        // Writing nothing changes nothing, as on the real systems.
+        if !data.is_empty() {
+            file.modified = now;
+        }
+        file.pending.push(Pending {
+            op: DataOp::Write {
+                offset,
+                data: data.to_vec(),
+            },
+            modified: file.modified,
         });
         Ok(())
     }
@@ -701,10 +1118,21 @@ impl Disk {
         capacity: Option<u64>,
     ) -> io::Result<()> {
         self.check_growth(id, len, capacity)?;
+        let now = self.stamp();
         let file = self.file_mut(id)?;
         resize(&mut file.live, len)?;
-        file.pending.push(DataOp::SetLen(len));
+        file.modified = now;
+        file.pending.push(Pending {
+            op: DataOp::SetLen(len),
+            modified: now,
+        });
         Ok(())
+    }
+
+    /// What the open file `id` is.
+    pub(crate) fn file_metadata(&self, id: NodeId) -> io::Result<Metadata> {
+        self.file(id)?;
+        self.describe(id)
     }
 
     /// The live content of the file at `path`, or `None` if there is no such file.
@@ -737,7 +1165,15 @@ impl Disk {
 
     /// A power loss: keeps what is durable and what the seed lets survive of the rest, then
     /// makes the live state the durable state. Returns what happened, for the trace.
-    pub(crate) fn crash(&mut self, rng: &mut SimRng, mode: CrashMode) -> String {
+    ///
+    /// `rng` decides what survives of the journal and of the data, and `times_rng` the
+    /// modification times, so that drawing times shifts none of the other choices.
+    pub(crate) fn crash(
+        &mut self,
+        rng: &mut SimRng,
+        times_rng: &mut SimRng,
+        mode: CrashMode,
+    ) -> String {
         let journal = std::mem::take(&mut self.journal);
         self.journal_consumed += journal.len() as u64;
         let kept = rng.index(journal.len() + 1);
@@ -755,14 +1191,21 @@ impl Disk {
                 let pending = std::mem::take(&mut file.pending);
                 file.consumed += pending.len() as u64;
                 let outcome = survive(&mut file.durable, &pending, rng, mode);
-                match zero_tail(&mut file.durable, file.live.len(), rng) {
-                    Some((from, to)) => {
-                        report.push(format!("node {id}: {outcome}, zero tail {from}..{to}"));
-                    }
-                    None => report.push(format!("node {id}: {outcome}")),
+                let tail = match zero_tail(&mut file.durable, file.live.len(), rng) {
+                    Some((from, to)) => format!(", zero tail {from}..{to}"),
+                    None => String::new(),
+                };
+                // The time of the last synced operation, or of any pending one.
+                let pick = times_rng.index(pending.len() + 1);
+                if let Some(chosen) = pick.checked_sub(1).and_then(|i| pending.get(i)) {
+                    file.durable_modified = chosen.modified;
                 }
+                let times = format!(", modified {pick}/{}", pending.len());
+                report.push(format!("node {id}: {outcome}{tail}{times}"));
             }
             file.live.clone_from(&file.durable);
+            file.modified = file.durable_modified;
+            file.executable = file.durable_executable;
             file.open = 0;
         }
         for node in self.nodes.values_mut() {
@@ -803,13 +1246,18 @@ impl Disk {
 
 /// Applies the operations of `pending` that survive a crash to `durable`, and says what
 /// happened.
-fn survive(durable: &mut Vec<u8>, pending: &[DataOp], rng: &mut SimRng, mode: CrashMode) -> String {
+fn survive(
+    durable: &mut Vec<u8>,
+    pending: &[Pending],
+    rng: &mut SimRng,
+    mode: CrashMode,
+) -> String {
     let mut kept = 0;
     let mut torn = Vec::new();
     match mode {
         CrashMode::Prefix => {
             let count = rng.index(pending.len() + 1);
-            for (i, op) in pending[..count].iter().enumerate() {
+            for (i, Pending { op, .. }) in pending[..count].iter().enumerate() {
                 let last = i + 1 == count;
                 let cut = if last { tear(op, rng) } else { None };
                 apply_part(durable, op, cut);
@@ -818,7 +1266,7 @@ fn survive(durable: &mut Vec<u8>, pending: &[DataOp], rng: &mut SimRng, mode: Cr
             }
         }
         CrashMode::AnySubset => {
-            for op in pending {
+            for Pending { op, .. } in pending {
                 if rng.chance(0.5) {
                     let cut = tear(op, rng);
                     apply_part(durable, op, cut);

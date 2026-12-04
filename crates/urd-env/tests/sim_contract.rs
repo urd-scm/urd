@@ -6,8 +6,9 @@
 mod contract;
 
 use std::path::Path;
+use std::time::Duration;
 
-use urd_env::sim::{Sim, SimEnv, SimFile, SimStream};
+use urd_env::sim::{Sim, SimBuilder, SimEnv, SimFile, SimStream};
 use urd_env::{Env, FileOf, Fs, StreamOf};
 
 #[test]
@@ -19,6 +20,21 @@ fn the_type_aliases_name_the_simulated_types() {
 #[test]
 fn the_file_system_meets_the_contract() {
     let mut sim = Sim::new(1);
+    sim.client("me", |env| async move {
+        env.fs().create_dir_all(Path::new("/scratch"))?;
+        contract::file_system(&env, Path::new("/scratch")).await;
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+}
+
+#[test]
+fn the_file_system_meets_the_contract_without_an_executable_bit_and_with_coarse_times() {
+    let mut sim = SimBuilder::new(4)
+        .executable_bit(false)
+        .mtime_granularity(Duration::from_secs(1))
+        .build();
     sim.client("me", |env| async move {
         env.fs().create_dir_all(Path::new("/scratch"))?;
         contract::file_system(&env, Path::new("/scratch")).await;

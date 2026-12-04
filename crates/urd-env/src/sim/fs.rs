@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::HostHandle;
 use super::disk::Cost;
-use crate::{DirEntry, File, Fs, OpenOptions};
+use crate::{DirEntry, File, Fs, Metadata, OpenOptions};
 
 /// A host's simulated file system.
 #[derive(Clone, Debug)]
@@ -139,6 +139,55 @@ impl Fs for SimFs {
             },
         )
     }
+
+    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+        self.host.disk(
+            Cost::Plain,
+            || format!("metadata {}", path.display()),
+            |ctx| {
+                ctx.inject_read()?;
+                ctx.disk.metadata(path)
+            },
+        )
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        self.host.disk(
+            Cost::Plain,
+            || format!("read_link {}", path.display()),
+            |ctx| {
+                ctx.inject_read()?;
+                ctx.disk.read_link(path)
+            },
+        )
+    }
+
+    fn symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.host.disk(
+            Cost::Plain,
+            || format!("symlink {} {}", target.display(), link.display()),
+            |ctx| {
+                ctx.inject_write()?;
+                ctx.disk.symlink(target, link)
+            },
+        )
+    }
+
+    fn set_executable(&self, path: &Path, executable: bool) -> io::Result<()> {
+        self.host.disk(
+            Cost::Plain,
+            || format!("set_executable {} {executable}", path.display()),
+            |ctx| {
+                // Without the bit, as on Windows, it only reads what is at the path.
+                if ctx.disk.has_executable_bit() {
+                    ctx.inject_write()?;
+                } else {
+                    ctx.inject_read()?;
+                }
+                ctx.disk.set_executable(path, executable)
+            },
+        )
+    }
 }
 
 fn not_open_for(what: &'static str) -> io::Error {
@@ -215,6 +264,17 @@ impl File for SimFile {
                 let point = ctx.disk.sync_data(self.node)?;
                 ctx.sync(point);
                 Ok(())
+            },
+        )
+    }
+
+    fn metadata(&self) -> io::Result<Metadata> {
+        self.host.disk(
+            Cost::Plain,
+            || format!("file_metadata {}", self.path.display()),
+            |ctx| {
+                ctx.inject_read()?;
+                ctx.disk.file_metadata(self.node)
             },
         )
     }

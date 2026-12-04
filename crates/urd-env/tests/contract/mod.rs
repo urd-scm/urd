@@ -10,23 +10,36 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use urd_env::{DirEntry, EntryKind, Env, File, Fs, Listener, Net, OpenOptions};
 
 /// Runs every check of the file system, in a fresh directory `dir` that already exists.
+///
+/// Where systems differ (the executable bit, links on Windows), a check takes what the
+/// implementation shows it supports, checks the rest accordingly, and prints the branch it
+/// didn't run.
 pub(crate) async fn file_system<E: Env>(env: &E, dir: &Path) {
     let fs = env.fs().clone();
     let dir = dir.to_path_buf();
+    let inside = dir.clone();
     env.blocking(move || {
+        let dir = inside;
         files_round_trip(&fs, &dir);
         lengths(&fs, &dir);
         open_options(&fs, &dir);
         directories(&fs, &dir);
         renames_and_removals(&fs, &dir);
         open_handles_outlive_names(&fs, &dir);
+        metadata_of_entries(&fs, &dir);
+        open_files_describe_themselves(&fs, &dir);
+        executable_bit(&fs, &dir);
+        symbolic_links(&fs, &dir);
     })
     .await;
+    modification_times(env, &dir).await;
 }
 
 fn files_round_trip<F: Fs>(fs: &F, dir: &Path) {
@@ -250,6 +263,265 @@ fn open_handles_outlive_names<F: Fs>(fs: &F, dir: &Path) {
     replaced.read_exact_at(&mut buf, 0).unwrap();
     assert_eq!(&buf, b"first", "the open handle keeps the old file");
     assert_eq!(read_all(fs, &root.join("replaced")), b"second");
+}
+
+fn metadata_of_entries<F: Fs>(fs: &F, dir: &Path) {
+    let root = dir.join("metadata");
+    fs.create_dir_all(&root.join("sub")).unwrap();
+    write_new(fs, &root.join("file"), b"12345");
+
+    let file = fs.metadata(&root.join("file")).unwrap();
+    assert_eq!((file.kind, file.len), (EntryKind::File, 5));
+    assert_ne!(file.executable, Some(true), "a new file is not executable");
+    let sub = fs.metadata(&root.join("sub")).unwrap();
+    assert_eq!((sub.kind, sub.executable), (EntryKind::Dir, None));
+    assert_eq!(fs.metadata(&root).unwrap().kind, EntryKind::Dir);
+
+    let err = fs.metadata(&root.join("missing")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(fs.metadata(&root.join("file").join("below")).is_err());
+
+    // An open file says the same as its name.
+    let handle = fs
+        .open(&root.join("file"), &OpenOptions::read_only())
+        .unwrap();
+    assert_eq!(handle.metadata().unwrap(), file);
+}
+
+fn open_files_describe_themselves<F: Fs>(fs: &F, dir: &Path) {
+    let root = dir.join("measured");
+    fs.create_dir_all(&root).unwrap();
+
+    // Its name given to another file.
+    write_new(fs, &root.join("replaced"), b"12345");
+    write_new(fs, &root.join("replacement"), b"1234567");
+    let handle = fs
+        .open(&root.join("replaced"), &OpenOptions::read_only())
+        .unwrap();
+    fs.rename(&root.join("replacement"), &root.join("replaced"))
+        .unwrap();
+    assert_eq!(fs.metadata(&root.join("replaced")).unwrap().len, 7);
+    let open = handle.metadata().unwrap();
+    assert_eq!(
+        (open.kind, open.len),
+        (EntryKind::File, 5),
+        "the handle's own file"
+    );
+
+    // Its name gone.
+    write_new(fs, &root.join("removed"), b"123");
+    let handle = fs
+        .open(&root.join("removed"), &OpenOptions::read_only())
+        .unwrap();
+    fs.remove_file(&root.join("removed")).unwrap();
+    let open = handle.metadata().unwrap();
+    assert_eq!(
+        (open.kind, open.len),
+        (EntryKind::File, 3),
+        "it outlives its name"
+    );
+}
+
+fn executable_bit<F: Fs>(fs: &F, dir: &Path) {
+    let root = dir.join("modes");
+    fs.create_dir_all(&root.join("sub")).unwrap();
+    let (script, other) = (root.join("script"), root.join("other"));
+    write_new(fs, &script, b"#!/bin/sh\n");
+    write_new(fs, &other, b"data");
+    let bit = |path: &Path| fs.metadata(path).unwrap().executable;
+
+    if bit(&script).is_some() {
+        assert_eq!(bit(&script), Some(false), "a new file is not executable");
+        let handle = fs.open(&script, &OpenOptions::read_only()).unwrap();
+        fs.set_executable(&script, true).unwrap();
+        assert_eq!(bit(&script), Some(true));
+        assert_eq!(
+            handle.metadata().unwrap().executable,
+            Some(true),
+            "the open file"
+        );
+        assert_eq!(bit(&other), Some(false), "only that file");
+        fs.set_executable(&script, true).unwrap();
+        assert_eq!(bit(&script), Some(true), "twice is once");
+
+        // The bit belongs to the file: a new name or new content keeps it.
+        let moved = root.join("moved");
+        fs.rename(&script, &moved).unwrap();
+        assert_eq!(bit(&moved), Some(true));
+        let truncate = OpenOptions {
+            truncate: true,
+            ..OpenOptions::read_write()
+        };
+        fs.open(&moved, &truncate).unwrap();
+        assert_eq!(bit(&moved), Some(true));
+
+        fs.set_executable(&moved, false).unwrap();
+        assert_eq!(bit(&moved), Some(false));
+        assert_eq!(handle.metadata().unwrap().executable, Some(false));
+    } else {
+        println!("the executable bit: none here, so only checked that setting it changes nothing");
+        fs.set_executable(&script, true).unwrap();
+        assert_eq!(bit(&script), None);
+        assert_eq!(bit(&other), None);
+        fs.set_executable(&script, false).unwrap();
+        assert_eq!(bit(&script), None);
+    }
+
+    // Only a file has the bit.
+    let err = fs.set_executable(&root.join("sub"), true).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(bit(&root.join("sub")), None);
+    let err = fs.set_executable(&root.join("missing"), true).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}
+
+/// Whether `err` is Windows refusing to make a link, for want of the privilege
+/// (`ERROR_PRIVILEGE_NOT_HELD`).
+fn links_refused(err: &io::Error) -> bool {
+    cfg!(windows) && err.raw_os_error() == Some(1314)
+}
+
+fn symbolic_links<F: Fs>(fs: &F, dir: &Path) {
+    let root = dir.join("links");
+    fs.create_dir_all(&root.join("real-dir")).unwrap();
+    write_new(fs, &root.join("target"), b"through the link");
+    write_new(fs, &root.join("real-dir").join("inside"), b"inside");
+
+    // A relative link to a file.
+    let link = root.join("to-file");
+    if let Err(err) = fs.symlink(Path::new("target"), &link) {
+        assert!(links_refused(&err), "{err}");
+        println!("symbolic links: refused ({err}), so only checked that a caller can fall back");
+        let err = fs.metadata(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "nothing was made");
+        write_new(fs, &link, b"target");
+        assert_eq!(fs.metadata(&link).unwrap().kind, EntryKind::File);
+        return;
+    }
+    let found = fs.metadata(&link).unwrap();
+    assert_eq!((found.kind, found.executable), (EntryKind::Symlink, None));
+    assert_eq!(fs.read_link(&link).unwrap(), Path::new("target"));
+    assert_eq!(read_all(fs, &link), b"through the link", "open follows it");
+    let handle = fs.open(&link, &OpenOptions::read_only()).unwrap();
+    let through = handle.metadata().unwrap();
+    assert_eq!((through.kind, through.len), (EntryKind::File, 16));
+
+    // A link to a directory: followed in the middle of a path, not at its end.
+    let to_dir = root.join("to-dir");
+    fs.symlink(Path::new("real-dir"), &to_dir).unwrap();
+    assert_eq!(fs.metadata(&to_dir).unwrap().kind, EntryKind::Symlink);
+    assert_eq!(read_all(fs, &to_dir.join("inside")), b"inside");
+    let inside = fs.metadata(&to_dir.join("inside")).unwrap();
+    assert_eq!(inside.kind, EntryKind::File);
+    assert_eq!(names(fs, &to_dir), ["inside"]);
+
+    // The target is kept as given: relative or absolute, existing or not.
+    let up = root.join("real-dir").join("up");
+    let climbing = Path::new("..").join("target");
+    fs.symlink(&climbing, &up).unwrap();
+    assert_eq!(fs.read_link(&up).unwrap(), climbing);
+    assert_eq!(read_all(fs, &up), b"through the link");
+    let absolute = root.join("absolute");
+    fs.symlink(&root.join("target"), &absolute).unwrap();
+    assert_eq!(fs.read_link(&absolute).unwrap(), root.join("target"));
+    assert_eq!(read_all(fs, &absolute), b"through the link");
+    let dangling = root.join("dangling");
+    fs.symlink(Path::new("missing"), &dangling).unwrap();
+    assert_eq!(fs.metadata(&dangling).unwrap().kind, EntryKind::Symlink);
+    assert_eq!(fs.read_link(&dangling).unwrap(), Path::new("missing"));
+    let err = fs.open(&dangling, &OpenOptions::read_only()).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    let expected = [
+        ("absolute", EntryKind::Symlink),
+        ("dangling", EntryKind::Symlink),
+        ("real-dir", EntryKind::Dir),
+        ("target", EntryKind::File),
+        ("to-dir", EntryKind::Symlink),
+        ("to-file", EntryKind::Symlink),
+    ]
+    .map(|(name, kind)| DirEntry {
+        name: name.into(),
+        kind,
+    });
+    assert_eq!(
+        fs.read_dir(&root).unwrap(),
+        expected,
+        "links are listed as links"
+    );
+
+    // A name that is taken can't become a link; only a link has a target.
+    for taken in ["to-file", "target", "real-dir", "dangling"] {
+        let err = fs.symlink(Path::new("x"), &root.join(taken)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+    }
+    for not_a_link in ["target", "real-dir"] {
+        let err = fs.read_link(&root.join(not_a_link)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{not_a_link}");
+    }
+    let err = fs.read_link(&root.join("missing")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    // set_executable and remove_dir refuse a link, and leave its target alone.
+    let before = fs.metadata(&root.join("target")).unwrap();
+    let err = fs.set_executable(&link, true).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fs.metadata(&root.join("target")).unwrap(), before);
+    assert!(fs.remove_dir(&to_dir).is_err());
+    assert_eq!(fs.metadata(&to_dir).unwrap().kind, EntryKind::Symlink);
+
+    // rename and remove_file act on the link, not on its target.
+    let renamed = root.join("renamed");
+    fs.rename(&link, &renamed).unwrap();
+    assert_eq!(fs.read_link(&renamed).unwrap(), Path::new("target"));
+    let err = fs.metadata(&link).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    fs.remove_file(&renamed).unwrap();
+    fs.remove_file(&to_dir).unwrap();
+    assert_eq!(read_all(fs, &root.join("target")), b"through the link");
+    assert_eq!(names(fs, &root.join("real-dir")), ["inside", "up"]);
+    assert_eq!(
+        names(fs, &root),
+        ["absolute", "dangling", "real-dir", "target"]
+    );
+}
+
+/// Checks that writing never moves a file's time back. Time passes between the changes, so
+/// that an implementation with fine times shows a time that goes back; the contract only
+/// asks for times that don't.
+async fn modification_times<E: Env>(env: &E, dir: &Path) {
+    let path = dir.join("times");
+    let (fs, at) = (env.fs().clone(), path.clone());
+    let file = env
+        .blocking(move || fs.open(&at, &OpenOptions::create_new()).unwrap())
+        .await;
+    let file = Arc::new(file);
+    let mut seen: Vec<(SystemTime, SystemTime)> = Vec::new();
+    for change in 0..4 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (fs, at, file) = (env.fs().clone(), path.clone(), file.clone());
+        let times = env
+            .blocking(move || {
+                match change {
+                    0 => file.write_all_at(b"one", 0),
+                    1 => file.write_all_at(b"two", 3),
+                    2 => file.set_len(4),
+                    _ => file.write_all_at(b"x", 0),
+                }
+                .unwrap();
+                let by_handle = file.metadata().unwrap().modified;
+                (by_handle, fs.metadata(&at).unwrap().modified)
+            })
+            .await;
+        seen.push(times);
+    }
+    for pair in seen.windows(2) {
+        let ((handle_before, name_before), (handle_after, name_after)) = (pair[0], pair[1]);
+        assert!(
+            handle_before <= handle_after && name_before <= name_after,
+            "a time went back: {seen:?}"
+        );
+    }
 }
 
 fn write_new<F: Fs>(fs: &F, path: &Path, content: &[u8]) {

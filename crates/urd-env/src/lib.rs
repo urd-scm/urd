@@ -37,12 +37,21 @@
 //!
 //! Every error is a [`std::io::Error`], so a fault the simulation injects looks exactly like
 //! a real one to the caller.
+//!
+//! # What a working copy needs
+//!
+//! Besides reading and writing, [`Fs`] tells what an entry is without reading it
+//! ([`Fs::metadata`]: its kind, length, modification time and executable bit), makes and
+//! reads symbolic links, and sets the executable bit. The three systems differ there, and
+//! each operation says how: Windows keeps no executable bit, and may refuse to make links;
+//! times are as coarse as the file system keeps them. After a crash, metadata promises
+//! little: see [`Metadata::modified`] and [`Fs::set_executable`].
 
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -138,18 +147,27 @@ pub type FileOf<E> = <<E as Env>::Fs as Fs>::File;
 /// ```
 pub type StreamOf<E> = <<E as Env>::Net as Net>::Stream;
 
-/// A file system: a tree of directories and files.
+/// A file system: a tree of directories, files and symbolic links.
 ///
 /// # Durability
 ///
 /// A change is only sure to survive a crash once it is synced: a file's content and length
-/// by [`File::sync_data`], and a directory's entries (files created, renamed or removed in
-/// it) by [`Fs::sync_dir`]. A new file needs both: the data, and the entry in its directory.
+/// by [`File::sync_data`], and a directory's entries (files and links created, renamed or
+/// removed in it) by [`Fs::sync_dir`]. A new file needs both: the data, and the entry in its
+/// directory. Metadata promises less: see [`Metadata::modified`] and [`Fs::set_executable`].
+///
+/// # Symbolic links
+///
+/// Every operation follows the links in the middle of a path, as the system does. The
+/// last component is followed by [`Fs::open`], [`Fs::read_dir`], [`Fs::create_dir_all`] and
+/// [`Fs::sync_dir`]; it is not by [`Fs::metadata`], [`Fs::read_link`], [`Fs::symlink`],
+/// [`Fs::rename`] and [`Fs::remove_file`], which act on the link itself, nor by
+/// [`Fs::remove_dir`] and [`Fs::set_executable`], which refuse a link.
 pub trait Fs: Clone + Send + Sync + 'static {
     /// An open file.
     type File: File;
 
-    /// Opens the file at `path`.
+    /// Opens the file at `path`, following a symbolic link there.
     ///
     /// # Errors
     ///
@@ -168,7 +186,8 @@ pub trait Fs: Clone + Send + Sync + 'static {
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
 
     /// The entries of the directory at `path`, **sorted by name**, so that the order is the
-    /// same on every system and in every run.
+    /// same on every system and in every run. A symbolic link is listed as
+    /// [`EntryKind::Symlink`], whatever it points at.
     ///
     /// # Errors
     ///
@@ -176,7 +195,8 @@ pub trait Fs: Clone + Send + Sync + 'static {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
 
     /// Renames the file `from` to `to`, replacing `to` if it is a file. The replacement is
-    /// atomic: at no point is `to` missing.
+    /// atomic: at no point is `to` missing. A symbolic link at `from` is moved itself, not
+    /// its target.
     ///
     /// The new name is durable after [`Fs::sync_dir`] on the directories of both names.
     ///
@@ -185,7 +205,8 @@ pub trait Fs: Clone + Send + Sync + 'static {
     /// If `from` is missing, `to` is a directory, or the system fails.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
-    /// Removes the file at `path`. A handle that is already open keeps working.
+    /// Removes the file at `path`. A handle that is already open keeps working. A symbolic
+    /// link at `path` is removed itself, not its target, also a link to a directory.
     ///
     /// # Errors
     ///
@@ -196,7 +217,8 @@ pub trait Fs: Clone + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// If `path` is missing, is not a directory or is not empty, or the system fails.
+    /// If `path` is missing, is not a directory (a symbolic link to one is not one) or is
+    /// not empty, or the system fails.
     fn remove_dir(&self, path: &Path) -> io::Result<()>;
 
     /// Makes the entries of the directory at `path` durable: the files and directories
@@ -206,6 +228,69 @@ pub trait Fs: Clone + Send + Sync + 'static {
     ///
     /// If `path` is not a directory, or the system fails.
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
+
+    /// What is at `path`: its kind, length, modification time and executable bit (see
+    /// [`Metadata`]).
+    ///
+    /// It never follows a symbolic link at the end of `path`: for a link, it describes the
+    /// link itself. Links earlier in `path` are followed.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::NotFound`] if nothing is at `path`; an error if a component of
+    /// `path` is not a directory, or the system fails.
+    fn metadata(&self, path: &Path) -> io::Result<Metadata>;
+
+    /// The target of the symbolic link at `path`, exactly as [`Fs::symlink`] stored it:
+    /// relative or not, existing or not.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::NotFound`] if nothing is at `path`, [`io::ErrorKind::InvalidInput`]
+    /// if it is not a symbolic link, or the system fails.
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf>;
+
+    /// Creates a symbolic link at `link`, whose content is `target`, exactly as given. It
+    /// may be relative, to the directory of `link`, and need not exist.
+    ///
+    /// Like a new file's name, the link is durable once the directory of `link` is synced
+    /// with [`Fs::sync_dir`]; before, a crash may lose it, but never leaves half of it.
+    ///
+    /// On Windows, a link is either to a file or to a directory. This picks by what
+    /// `target` is now, seen from the directory of `link`: a link to a directory if it is
+    /// one (or a link to one); otherwise, and when it is missing, a link to a file. A link
+    /// whose target later becomes the other kind doesn't work there.
+    ///
+    /// Windows also refuses links to accounts without the privilege to make them, which
+    /// most have unless the developer mode is on. The system's error is returned as it is:
+    /// `ERROR_PRIVILEGE_NOT_HELD`, whose [`io::Error::raw_os_error`] is `Some(1314)`, and
+    /// whose kind is none that `std` names (it shows as "uncategorized"). Nothing is created
+    /// then, so a caller may fall back to writing something else at `link`.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::AlreadyExists`] if something is at `link`, the privilege error on
+    /// Windows, or the system fails.
+    fn symlink(&self, target: &Path, link: &Path) -> io::Result<()>;
+
+    /// Lets the file at `path` be executed, or not.
+    ///
+    /// On Unix, `true` gives execute permission to everyone who may read the file (its
+    /// owner, its group, the others), and `false` takes it from all of them; no other
+    /// permission bit changes. On Windows, which keeps no such bit, it only checks that
+    /// `path` is a file: [`Metadata::executable`] is always `None` there, and a caller keeps
+    /// the bit in its own state.
+    ///
+    /// The bit is only sure to survive a crash once the file's directory is synced with
+    /// [`Fs::sync_dir`] after the change. Until then, a crash may leave it at its value of
+    /// that last sync or at any value it had since.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::NotFound`] if nothing is at `path`; [`io::ErrorKind::InvalidInput`]
+    /// for a directory, a symbolic link (which is not followed) or anything else that is not
+    /// a file; or the system fails.
+    fn set_executable(&self, path: &Path, executable: bool) -> io::Result<()>;
 }
 
 /// An open file, read and written at explicit offsets.
@@ -287,6 +372,50 @@ pub trait File: Send + Sync + 'static {
     ///
     /// If the system fails.
     fn sync_data(&self) -> io::Result<()>;
+
+    /// What the open file is, as [`Fs::metadata`] says it: of the file this handle is open
+    /// on, even after its name was removed or given to another file. A reader uses it to
+    /// check that what it read is what it measured.
+    ///
+    /// # Errors
+    ///
+    /// If the system fails.
+    fn metadata(&self) -> io::Result<Metadata>;
+}
+
+/// What an entry of the file system is, as far as one can tell without reading it.
+///
+/// Only the implementations of [`Fs`] and [`File`] make one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Metadata {
+    /// What the entry is. A symbolic link is [`EntryKind::Symlink`]: [`Fs::metadata`] never
+    /// follows one.
+    pub kind: EntryKind,
+    /// The length of a file, in bytes. Unspecified for anything else.
+    pub len: u64,
+    /// The time of the last change to the content: of a file's bytes or length, of a
+    /// directory's entries, of a link's target (its creation).
+    ///
+    /// It is the file system's own time, at its own resolution, which can be coarse: a
+    /// second, or even two, on some file systems. So two changes a moment apart may give
+    /// the same time. And it need not agree with [`Env::now`]: it is rounded, and the file
+    /// system may even be on another machine. Use it to see that something changed, never
+    /// to measure time.
+    ///
+    /// Writing with [`File::write_all_at`] or [`File::set_len`] moves it forward or leaves
+    /// it equal; it never goes back, except across a crash. After a crash, a file whose
+    /// last changes were not synced may have any time it had since its last
+    /// [`File::sync_data`], the latest one included, whatever survived of those changes:
+    /// it can have the length and the time that a program saw before the crash, and other
+    /// content.
+    pub modified: SystemTime,
+    /// Whether the file may be executed, where the system keeps such a bit.
+    ///
+    /// On Unix, `Some`: whether its owner may execute it. On Windows, `None`, always: the
+    /// bit doesn't exist there, and a caller that needs it keeps it in its own state. `None`
+    /// for anything but a file. See [`Fs::set_executable`].
+    pub executable: Option<bool>,
 }
 
 /// How to open a file.
@@ -387,7 +516,9 @@ pub enum EntryKind {
     File,
     /// A directory.
     Dir,
-    /// Anything else, such as a symbolic link. The simulation has none.
+    /// A symbolic link: the link itself, whatever it points at.
+    Symlink,
+    /// Anything else, such as a named pipe, a socket or a device. The simulation has none.
     Other,
 }
 
