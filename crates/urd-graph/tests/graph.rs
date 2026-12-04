@@ -158,6 +158,98 @@ fn unknown_ids_are_errors() {
     assert_eq!(graph.first_parent_ancestor(id("x"), 0), Err(unknown));
     assert_eq!(graph.merge_bases(id("x"), id("a")), Err(unknown));
     assert_eq!(graph.merge_bases(id("a"), id("x")), Err(unknown));
+    assert_eq!(graph.range(&[id("x")], &[id("a")]).err(), Some(unknown));
+    assert_eq!(graph.range(&[id("a")], &[id("x")]).err(), Some(unknown));
+    assert_eq!(graph.range(&[], &[id("a"), id("x")]).err(), Some(unknown));
+}
+
+/// The ids `range(exclude, include)` yields.
+fn range(graph: &Graph, exclude: &[&str], include: &[&str]) -> Vec<ChangesetId> {
+    graph.range(&ids(exclude), &ids(include)).unwrap().collect()
+}
+
+#[test]
+fn ranges_of_a_fork() {
+    //  r ─ a ─ b ─ c
+    //       ╲
+    //        x ─ y
+    let graph = graph(&[
+        ("r", &[]),
+        ("a", &["r"]),
+        ("b", &["a"]),
+        ("c", &["b"]),
+        ("x", &["a"]),
+        ("y", &["x"]),
+    ]);
+    assert_eq!(range(&graph, &[], &["c"]), ids(&["c", "b", "a", "r"]));
+    assert_eq!(range(&graph, &["y"], &["c"]), ids(&["c", "b"]));
+    assert_eq!(range(&graph, &["c"], &["y"]), ids(&["y", "x"]));
+    assert_eq!(range(&graph, &["a"], &["c"]), ids(&["c", "b"]));
+    assert_eq!(range(&graph, &["c"], &["a"]), vec![], "all excluded");
+    assert_eq!(range(&graph, &["c"], &["c"]), vec![]);
+    assert_eq!(range(&graph, &[], &[]), vec![]);
+    assert_eq!(range(&graph, &["c"], &[]), vec![]);
+    assert_eq!(
+        range(&graph, &["b"], &["c", "y"]),
+        in_result_order(&graph, &["c", "y", "x"])
+    );
+    assert_eq!(range(&graph, &["b", "y"], &["c", "y"]), ids(&["c"]));
+    assert_eq!(
+        range(&graph, &["r", "r"], &["c", "c", "b"]),
+        ids(&["c", "b", "a"]),
+        "repeated ids count once"
+    );
+}
+
+#[test]
+fn ranges_order_equal_generations_by_id() {
+    let graph = graph(&[
+        ("r", &[]),
+        ("a1", &["r"]),
+        ("b1", &["r"]),
+        ("a2", &["a1", "b1"]),
+        ("b2", &["b1", "a1"]),
+    ]);
+    let all = range(&graph, &[], &["a2", "b2"]);
+    let mut expected = in_result_order(&graph, &["a2", "b2", "a1", "b1"]);
+    expected.push(id("r"));
+    assert_eq!(all, expected);
+    assert_eq!(
+        range(&graph, &["a1"], &["a2", "b2"]),
+        in_result_order(&graph, &["a2", "b2", "b1"])
+    );
+}
+
+#[test]
+fn ranges_across_roots() {
+    //  r ─ m ─ x
+    //     ╱
+    //    s ─ y
+    let graph = graph(&[
+        ("r", &[]),
+        ("s", &[]),
+        ("m", &["r", "s"]),
+        ("x", &["m"]),
+        ("y", &["s"]),
+    ]);
+    assert_eq!(range(&graph, &["y"], &["x"]), ids(&["x", "m", "r"]));
+    assert_eq!(
+        range(&graph, &["r"], &["x"]),
+        in_result_order(&graph, &["x", "m", "s"])
+    );
+    assert_eq!(range(&graph, &["x"], &["y"]), ids(&["y"]));
+}
+
+#[test]
+fn a_range_ends_and_stays_ended() {
+    let graph = line(5);
+    let mut range = graph.range(&[id("n1")], &[id("n4")]).unwrap();
+    assert_eq!(range.next(), Some(id("n4")));
+    assert_eq!(range.next(), Some(id("n3")));
+    assert_eq!(range.next(), Some(id("n2")));
+    assert_eq!(range.next(), None);
+    assert_eq!(range.next(), None);
+    let _: &dyn std::iter::FusedIterator<Item = ChangesetId> = &range;
 }
 
 /// The ids of `names`, ordered as results are: generation descending, then id ascending.
