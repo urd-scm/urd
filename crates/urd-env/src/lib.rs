@@ -281,9 +281,11 @@ pub trait Fs: Clone + Send + Sync + 'static {
     /// `path` is a file: [`Metadata::executable`] is always `None` there, and a caller keeps
     /// the bit in its own state.
     ///
-    /// The bit is only sure to survive a crash once the file's directory is synced with
-    /// [`Fs::sync_dir`] after the change. Until then, a crash may leave it at its value of
-    /// that last sync or at any value it had since.
+    /// Nothing here makes the bit durable for sure. After a crash it may have any value it
+    /// had since the file was made. Most file systems keep a change once their journal
+    /// reaches the disk, which a later [`Fs::sync_dir`] of the file's directory often
+    /// brings about, but none promises it: a caller that needs the bit after a crash looks
+    /// at it again.
     ///
     /// # Errors
     ///
@@ -410,7 +412,11 @@ pub struct Metadata {
     /// After a crash, a file whose last changes were not synced may have any time it had
     /// since its last [`File::sync_data`], the latest one included, whatever survived of
     /// those changes: it can have the length and the time that a program saw before the
-    /// crash, and other content.
+    /// crash, and other content. So a length and a time recorded before a crash prove
+    /// nothing about content that was not synced before they were recorded.
+    ///
+    /// The other way is harmless but real: [`File::sync_data`] makes the content durable,
+    /// not always the time, so after a crash a synced file may show an older time.
     pub modified: SystemTime,
     /// Whether the file may be executed, where the system keeps such a bit.
     ///
