@@ -144,14 +144,16 @@ fn directories<F: Fs>(fs: &F, dir: &Path) {
     let root = dir.join("tree");
     fs.create_dir_all(&root.join("b/deep/er")).unwrap();
     fs.create_dir_all(&root.join("b/deep")).unwrap();
-    for name in ["c", "a", "B", "d.txt"] {
+    // No two names differ only by case: on macOS and Windows they would be one name.
+    // `Z` comes first bytewise, and last in an order that ignores case.
+    for name in ["c", "a", "Z", "d.txt"] {
         fs.open(&root.join(name), &OpenOptions::create_new())
             .unwrap();
     }
 
     let entries = fs.read_dir(&root).unwrap();
     let expected = [
-        ("B", EntryKind::File),
+        ("Z", EntryKind::File),
         ("a", EntryKind::File),
         ("b", EntryKind::Dir),
         ("c", EntryKind::File),
