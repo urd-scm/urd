@@ -25,6 +25,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The cargo-fuzz release is built for musl, and builds for its own target unless told
+  # otherwise. The sanitizer needs a dynamically linked libc: name the runner's target.
+  TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   fuzz:
@@ -52,14 +55,14 @@ jobs:
           echo "$SHA256  $archive" | sha256sum --check
           tar -xzf "$archive" -C "$CARGO_HOME/bin"
           cargo fuzz --version
-      - run: cargo fuzz build
+      - run: cargo fuzz build --target "$TARGET"
       - name: Run each target
         env:
           SECONDS_PER_TARGET: ${{ inputs.seconds || 20 }}
         run: |
           for target in $(cargo fuzz list); do
             mkdir -p "fuzz/corpus/$target"
-            cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
+            cargo fuzz run --target "$TARGET" "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
               -max_total_time="$SECONDS_PER_TARGET" -timeout=10
           done
       - name: Keep the failing inputs
