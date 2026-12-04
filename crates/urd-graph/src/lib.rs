@@ -155,6 +155,19 @@
 //!
 //! All the results are ordered by generation and id, never by the order of a hash map or
 //! of internal numbers, so they are a function of the graph alone too.
+//!
+//! # Cost and memory
+//!
+//! On a line of `n` nodes, the common case at its largest, each query reads a number of
+//! records bounded by a small multiple of log2(n), plus the size of its result. With the
+//! `count-visits` feature, the `visits` module counts the records queries read, and the
+//! tests of this crate assert these bounds on a line of a million nodes. Without the
+//! feature, nothing is counted.
+//!
+//! A node takes a 32-byte record and its 32-byte id. Ids map to nodes through a table of
+//! 4-byte indexes, at most three quarters full, and a merge takes 4 bytes for each parent
+//! beyond the first. A line of a million nodes takes about 76 bytes per node, buffers
+//! included: [`Graph::heap_bytes`] measures it.
 
 mod ancestry;
 mod error;
@@ -163,6 +176,8 @@ mod graph;
 mod index;
 mod merge;
 mod range;
+#[cfg(feature = "count-visits")]
+pub mod visits;
 
 pub use error::GraphError;
 pub use graph::{Graph, Record};

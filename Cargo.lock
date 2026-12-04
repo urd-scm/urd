@@ -477,6 +477,7 @@ name = "urd-graph"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "urd-graph",
  "urd-types",
 ]
 

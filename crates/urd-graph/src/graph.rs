@@ -321,15 +321,18 @@ impl Graph {
         self.ids[index as usize]
     }
 
-    /// The records of the node at `index`. Queries read records only through here.
+    /// The records of the node at `index`. Queries read records only through here and
+    /// [`Self::parent_indexes`], which count each read when visits are counted.
     pub(crate) fn node(&self, index: u32) -> &Node {
+        #[cfg(feature = "count-visits")]
+        crate::visits::visit();
         &self.nodes[index as usize]
     }
 
     /// The parents of the node at `index`, first parent first.
     pub(crate) fn parent_indexes(&self, index: u32) -> impl Iterator<Item = u32> + '_ {
         let i = index as usize;
-        let node = &self.nodes[i];
+        let node = self.node(index);
         let end = self
             .nodes
             .get(i + 1)
