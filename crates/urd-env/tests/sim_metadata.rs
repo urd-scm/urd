@@ -549,7 +549,17 @@ fn only_changes_to_the_content_move_modified() {
         assert_eq!(time("/d")?, linked);
         pause().await;
         fs.remove_file(Path::new("/d/link"))?;
-        assert!(time("/d")? > linked, "a removal changes the directory");
+        let removed = time("/d")?;
+        assert!(removed > linked, "a removal changes the directory");
+
+        // A rename into another directory changes both, and not the file.
+        fs.create_dir_all(Path::new("/e"))?;
+        pause().await;
+        fs.rename(Path::new("/d/g"), Path::new("/e/g"))?;
+        let moved = time("/d")?;
+        assert!(moved > removed, "the directory it leaves");
+        assert_eq!(time("/e")?, moved, "the directory it arrives in");
+        assert_eq!(time("/e/g")?, cut);
         Ok(())
     });
 }
