@@ -350,6 +350,55 @@ fn check_dominators(case: &Case, graph: &Graph, model: &Model) -> Result<(), Tes
     Ok(())
 }
 
+/// The nodes to query for: all of a small history, some of a larger one.
+fn query_nodes(case: &Case) -> Vec<ChangesetId> {
+    if case.ids.len() <= 64 {
+        case.ids.clone()
+    } else {
+        (0..16).map(|k| case.pick(k)).collect()
+    }
+}
+
+/// `is_ancestor(a, b)` is whether `a` is among the ancestors of `b`.
+fn check_is_ancestor(case: &Case, graph: &Graph, model: &Model) -> Result<(), TestCaseError> {
+    for b in query_nodes(case) {
+        let ancestors = model.ancestors(&[b]);
+        for &a in &case.ids {
+            prop_assert_eq!(
+                graph.is_ancestor(a, b).unwrap(),
+                ancestors.contains(&a),
+                "is_ancestor({:?}, {:?})",
+                a,
+                b
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `first_parent_ancestor(id, n)` follows the first parent `n` times.
+fn check_first_parent_ancestor(
+    case: &Case,
+    graph: &Graph,
+    model: &Model,
+) -> Result<(), TestCaseError> {
+    for id in query_nodes(case) {
+        let chain = model.first_parent_chain(id);
+        let len = chain.len() as u64;
+        for n in (0..=len).chain([u64::from(u32::MAX), u64::MAX]) {
+            let expected = usize::try_from(n).ok().and_then(|n| chain.get(n).copied());
+            prop_assert_eq!(
+                graph.first_parent_ancestor(id, n).unwrap(),
+                expected,
+                "{:?}~{}",
+                id,
+                n
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The same history added in another valid order gives the same records and answers.
 fn check_order_independence(case: &Case, graph: &Graph) -> Result<(), TestCaseError> {
     let order = case.shuffled_order(&case.picks);
@@ -357,6 +406,15 @@ fn check_order_independence(case: &Case, graph: &Graph) -> Result<(), TestCaseEr
     for &id in &case.ids {
         prop_assert_eq!(graph.record(id).unwrap(), other.record(id).unwrap());
         prop_assert_eq!(graph.parents(id).unwrap(), other.parents(id).unwrap());
+    }
+    for k in 0..16 {
+        let (a, b) = (case.pick(k), case.pick(k + 16));
+        prop_assert_eq!(graph.is_ancestor(a, b), other.is_ancestor(a, b));
+        let n = u64::from(case.picks[k % case.picks.len()] % 64);
+        prop_assert_eq!(
+            graph.first_parent_ancestor(a, n),
+            other.first_parent_ancestor(a, n)
+        );
     }
     Ok(())
 }
@@ -367,16 +425,24 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
     let model = case.model();
     check_records(case, &graph, &model)?;
     check_dominators(case, &graph, &model)?;
+    check_is_ancestor(case, &graph, &model)?;
+    check_first_parent_ancestor(case, &graph, &model)?;
     check_order_independence(case, &graph)?;
     Ok(())
 }
 
 proptest! {
+    // A line has one degree of freedom, its length, and long lines cost the model a
+    // square of their length: fewer cases do.
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
     #[test]
     fn a_line_agrees_with_the_model(case in case(line())) {
         check(&case)?;
     }
+}
 
+proptest! {
     #[test]
     fn side_branches_agree_with_the_model(case in case(side_branches())) {
         check(&case)?;
