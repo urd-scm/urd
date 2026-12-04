@@ -22,7 +22,6 @@
 #[cfg(feature = "sim")]
 pub(crate) mod sim;
 
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -541,8 +540,7 @@ impl<E: Env> Node<E> {
 
     fn kick_replicators(&self) {
         if self.config.plant == Plant::HashOrder {
-            let order: HashMap<&str, usize> = BACKUPS.iter().copied().zip(0..).collect();
-            for &backup in order.values() {
+            for backup in planted_hash_order() {
                 self.kick[backup].notify_one();
             }
         } else {
@@ -708,13 +706,24 @@ fn pause<E: Env>(env: &E, plant: Plant) -> io::Result<Duration> {
 }
 
 #[allow(
-    clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "planted non-determinism, that the determinism tests must detect"
 )]
 fn planted_process_seed() -> u64 {
     use std::hash::{BuildHasher, RandomState};
     static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SEED.get_or_init(|| RandomState::new().hash_one(0_u64))
+}
+
+/// The backups, in the order of a `HashMap` with the default hasher.
+#[allow(
+    clippy::disallowed_types,
+    reason = "planted non-determinism, that the determinism tests must detect"
+)]
+fn planted_hash_order() -> Vec<usize> {
+    use std::collections::HashMap;
+    let order: HashMap<&str, usize> = BACKUPS.iter().copied().zip(0..).collect();
+    order.into_values().collect()
 }
 
 #[allow(

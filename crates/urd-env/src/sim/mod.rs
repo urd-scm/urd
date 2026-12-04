@@ -38,7 +38,9 @@
 //! checks most of it) and also:
 //! - writes `tokio::select!` with `biased;`, since tokio picks the first branch at random,
 //!   from a seed that only tokio's unstable features can fix;
-//! - never iterates a `HashMap` or `HashSet` with the default hasher where the order shows;
+//! - never iterates a hash map or set seeded by the system where the order shows. clippy
+//!   forbids std's `HashMap`, `HashSet` and `RandomState`, but it does not see the maps of
+//!   other crates, nor one that a dependency hands back;
 //! - never reads `tokio::time::Instant` values as absolute times, only differences.
 
 mod disk;
