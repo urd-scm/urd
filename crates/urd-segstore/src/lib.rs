@@ -7,7 +7,8 @@
 //! after a power cut, and a read never returns bytes that are not the object asked for.**
 //!
 //! It reaches the disk only through [`urd_env::Env`], so the same code runs on a real disk
-//! and in the deterministic simulation, where its tests cut the power at every step.
+//! and in the deterministic simulation, where its tests cut the power, fail the disk and
+//! flip its bytes at moments chosen by a seed.
 //!
 //! # The model
 //!

@@ -18,6 +18,8 @@ use urd_types::Hash;
 use urd_types::frame::{self, Codec, Frame};
 use urd_types::object::ObjectType;
 
+pub(crate) mod trial;
+
 /// The name of the simulated machine.
 pub(crate) const HOST: &str = "h";
 
