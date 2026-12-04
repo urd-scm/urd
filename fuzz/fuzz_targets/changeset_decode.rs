@@ -7,9 +7,10 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use urd_types::changeset::{Changeset, Person, Timestamp};
+use urd_types::changeset::{Changeset, FileChanges, Person, Timestamp};
 use urd_types::id::ChangesetId;
 use urd_types::object::Object;
+use urd_types::shard::ReadError;
 
 fuzz_target!(|bytes: &[u8]| {
     let Ok(changeset) = Changeset::from_bytes(bytes) else {
@@ -49,5 +50,11 @@ fuzz_target!(|bytes: &[u8]| {
         },
     );
     only_changes.file_changes = changeset.file_changes.clone();
-    assert_eq!(changeset.patch_id(), only_changes.patch_id());
+    // With nothing to read, an inline list has its patch id, a sharded one has none.
+    let patch_id = changeset.patch_id(|_| None);
+    assert_eq!(patch_id, only_changes.patch_id(|_| None));
+    match &changeset.file_changes {
+        FileChanges::Inline(_) => assert!(patch_id.is_ok()),
+        FileChanges::Sharded(top) => assert_eq!(patch_id, Err(ReadError::Missing(top.hash()))),
+    }
 });

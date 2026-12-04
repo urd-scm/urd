@@ -12,10 +12,40 @@
 //! - parents are distinct;
 //! - a copy's source changeset is one of the parents;
 //! - no changed path is inside another changed path, unless the outer one is deleted (a file
-//!   replaced by a directory: delete `a`, add `a/b`).
+//!   replaced by a directory: delete `a`, add `a/b`);
+//! - inline file changes fit in [`LIMIT`] bytes (see below).
 //!
 //! What needs the rest of the repository (parents and contents exist, sizes match, the
-//! paths are portable) is checked by the engine.
+//! paths are portable) is checked by the engine. The rules on a sharded list of file changes
+//! need its nodes: [`check_file_changes`] checks them, and [`FileChangeRules`] checks them on
+//! any stream of changes.
+//!
+//! # Long lists of file changes
+//!
+//! The file changes of a changeset ([`FileChanges`]) are **inline**, in field 6, when the
+//! sizes of their items (the encodings of their `[path, change]`) sum to at most
+//! [`LIMIT`]. A longer list is **sharded**: cut into nodes by the rule
+//! of [`shard`](crate::shard), with paths as keys. Field 6 is then absent, and field 12 holds
+//! the id of the top node, a [`FileChangeList`]. A changeset holds field 6 or field 12, never
+//! both ([`ChangesetError::InlineAndSharded`]), and neither when it changes no file.
+//!
+//! Every node of a sharded list is a [`FileChangeList`] (tag `0x11`, `{0: [items], 1:
+//! level}`): the top node and the nodes below it have the same type, since each is the list
+//! of the changes below it. At level 0 an item is a change, `[path, change]`, as in field 6;
+//! above, a pointer, `[first path, node id, count]`, `count` being the number of changes
+//! below it. Nodes are sorted by path, in the order of [`RepoPath`]; the key of the boundary
+//! hash is the path's text. Nodes hash in their own domain
+//! ([`FileChangeListId`]).
+//!
+//! A node decodes alone as [`shard`](crate::shard) says, and also refuses two neighbours of
+//! which the first is changed, not deleted, and contains the second. The top node of a
+//! sharded list is a node of pointers with at least two of them: a reader checks that, since
+//! a node below the top may have one pointer.
+//!
+//! **The patch id** of an inline list is the hash of its encoding, as it always was; of a
+//! sharded list, the hash of the bytes of its top node, envelope included
+//! ([`FileChanges::patch_id`]). An encoded list starts with a CBOR array head, a node with
+//! its tag, so the two can't collide.
 //!
 //! # Encoding
 //!
@@ -35,6 +65,7 @@
 //! | 9   | `snapshot`     | `true`                                           |
 //! | 10  | `extra`        | list of `[text key, bytes]`, sorted by key       |
 //! | 11  | `signature`    | map {0: scheme, 1: bytes}                        |
+//! | 12  | `file_changes` | the id of the top node of a sharded list         |
 //!
 //! A file change is a map {0: content id, 1: size, 2: kind, 3: `[path, changeset id]` of a
 //! copy's source}, or the empty map for a deletion. Kinds: 0 regular, 1 executable,
@@ -42,14 +73,24 @@
 //!
 //! [`object`]: crate::object
 
+mod list;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::Hash;
 use crate::cbor::Value;
-use crate::id::{ChangeId, ChangesetId, ChangesetKind, ContentId, PatchId};
+use crate::id::{ChangeId, ChangesetId, ChangesetKind, ContentId, FileChangeListId, PatchId};
 use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::RepoPath;
 use crate::schema::{self, MapBuilder, MapReader};
+use crate::shard::{LIMIT, ReadError};
+
+pub use list::{
+    BuiltFileChanges, FileChangeEntries, FileChangeList, FileChangePointer, FileChangeRules,
+    FileChanges, FileChangesBuilder, check_file_changes, file_change_size, file_changes,
+    lookup_file_change,
+};
 
 /// A changeset. See the [module documentation](self).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,8 +109,8 @@ pub struct Changeset {
     pub commit_time: Option<Timestamp>,
     /// The description.
     pub message: String,
-    /// The files changed relative to the first parent, by path.
-    pub file_changes: BTreeMap<RepoPath, FileChange>,
+    /// The files changed relative to the first parent, by path: inline, or a sharded list.
+    pub file_changes: FileChanges,
     /// The logical change this changeset is a version of, kept across rebases.
     pub change_id: Option<ChangeId>,
     /// Which agent, model and session produced the change, if one did.
@@ -219,6 +260,14 @@ pub enum ChangesetError {
         /// The path of the copy.
         path: RepoPath,
     },
+    /// File changes both inline (field 6) and sharded (field 12).
+    InlineAndSharded,
+    /// Inline file changes whose items take more than [`LIMIT`] bytes: a list this long is
+    /// sharded.
+    InlineTooLarge {
+        /// The sum of the sizes of the items.
+        size: usize,
+    },
 }
 
 impl fmt::Display for ChangesetError {
@@ -236,6 +285,12 @@ impl fmt::Display for ChangesetError {
                     "`{path}` is copied from a changeset that is not a parent"
                 )
             }
+            Self::InlineAndSharded => f.write_str("file changes both inline and sharded"),
+            Self::InlineTooLarge { size } => write!(
+                f,
+                "inline file changes of {size} bytes, more than {LIMIT}: a list this long is \
+                 sharded"
+            ),
         }
     }
 }
@@ -255,6 +310,7 @@ const PROVENANCE: u64 = 8;
 const SNAPSHOT: u64 = 9;
 const EXTRA: u64 = 10;
 const SIGNATURE: u64 = 11;
+const FILE_CHANGE_LIST: u64 = 12;
 
 impl Changeset {
     /// A changeset by `author` at `author_time`, with no parents, no changes, and every
@@ -267,7 +323,7 @@ impl Changeset {
             committer: None,
             commit_time: None,
             message: String::new(),
-            file_changes: BTreeMap::new(),
+            file_changes: FileChanges::default(),
             change_id: None,
             provenance: None,
             snapshot: false,
@@ -276,11 +332,13 @@ impl Changeset {
         }
     }
 
-    /// Checks the rules of changesets (see the [module documentation](self)).
+    /// Checks the rules of changesets (see the [module documentation](self)). The rules on
+    /// sharded file changes need their nodes: see [`check_file_changes`].
     ///
     /// # Errors
     ///
-    /// The first rule broken: parents first, then paths in order.
+    /// The first rule broken: parents first, then inline paths in order, then the size of
+    /// the inline list.
     pub fn validate(&self) -> Result<(), ChangesetError> {
         let mut parents = BTreeSet::new();
         for &parent in &self.parents {
@@ -289,40 +347,36 @@ impl Changeset {
             }
         }
 
-        let mut previous: Option<(&RepoPath, &FileChange)> = None;
-        for (path, change) in &self.file_changes {
-            if let FileChange::Change {
-                copy_from: Some((_, source)),
-                ..
-            } = change
-                && !parents.contains(source)
-            {
-                return Err(ChangesetError::CopyFromNotParent { path: path.clone() });
+        if let FileChanges::Inline(changes) = &self.file_changes {
+            let mut rules = FileChangeRules::new(&self.parents);
+            let mut size = 0;
+            for (path, change) in changes {
+                rules.check(path, change)?;
+                size += file_change_size(path, change);
             }
-            // Paths sort component by component, so the paths inside a path come right
-            // after it: if it contains any, it contains the next one.
-            if let Some((outer, outer_change)) = previous
-                && *outer_change != FileChange::Delete
-                && outer.is_ancestor_of(path)
-            {
-                return Err(ChangesetError::PathConflict {
-                    path: outer.clone(),
-                    descendant: path.clone(),
-                });
+            if size > LIMIT {
+                return Err(ChangesetError::InlineTooLarge { size });
             }
-            previous = Some((path, change));
         }
         Ok(())
     }
 
     /// What this changeset does, apart from where it sits in history and its metadata: the
-    /// hash of its encoded file changes.
+    /// hash of its encoded file changes, or of the top node of their sharded list, read
+    /// with `read`. See [`FileChanges::patch_id`].
     ///
     /// A clean rebase keeps it; any change to the files, including one made by a merge,
     /// gives another.
-    pub fn patch_id(&self) -> PatchId {
-        let changes = Value::Array(file_changes_value(&self.file_changes));
-        PatchId::of(&object::encode_value(&changes))
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Missing`] or [`ReadError::WrongHash`] if the changes are sharded and
+    /// `read` doesn't give their top node.
+    pub fn patch_id<R: FnMut(Hash) -> Option<Vec<u8>>>(
+        &self,
+        read: R,
+    ) -> Result<PatchId, ReadError> {
+        self.file_changes.patch_id(read)
     }
 
     /// The bytes a signature covers: the encoding of this changeset without its signature.
@@ -333,6 +387,10 @@ impl Changeset {
     fn value(&self, with_signature: bool) -> Value {
         let parents = self.parents.iter().map(|p| schema::hash_value(p.hash()));
         let signature = self.signature.as_ref().filter(|_| with_signature);
+        let (inline, sharded) = match &self.file_changes {
+            FileChanges::Inline(changes) => (file_changes_value(changes), None),
+            FileChanges::Sharded(top) => (Vec::new(), Some(schema::hash_value(top.hash()))),
+        };
         MapBuilder::new()
             .list(PARENTS, parents.collect())
             .field(AUTHOR, self.author.value())
@@ -340,7 +398,7 @@ impl Changeset {
             .optional(COMMITTER, self.committer.as_ref().map(Person::value))
             .optional(COMMIT_TIME, self.commit_time.as_ref().map(Timestamp::value))
             .text(MESSAGE, &self.message)
-            .list(FILE_CHANGES, file_changes_value(&self.file_changes))
+            .list(FILE_CHANGES, inline)
             .optional(
                 CHANGE_ID,
                 self.change_id
@@ -350,6 +408,7 @@ impl Changeset {
             .flag(SNAPSHOT, self.snapshot)
             .list(EXTRA, schema::extra_value(&self.extra))
             .optional(SIGNATURE, signature.map(Signature::value))
+            .optional(FILE_CHANGE_LIST, sharded)
             .build()
     }
 
@@ -369,7 +428,7 @@ impl Changeset {
             .map(Timestamp::from_value)
             .transpose()?;
         let message = map.text(MESSAGE, "changeset message")?;
-        let file_changes = map
+        let inline: BTreeMap<_, _> = map
             .list(FILE_CHANGES, "file changes", file_change_entry)?
             .into_iter()
             .collect();
@@ -392,7 +451,16 @@ impl Changeset {
             .optional(SIGNATURE)?
             .map(Signature::from_value)
             .transpose()?;
+        let sharded = map
+            .optional(FILE_CHANGE_LIST)?
+            .map(|top| schema::hash(top, "file change list id").map(FileChangeListId::from_hash))
+            .transpose()?;
         map.finish()?;
+        let file_changes = match sharded {
+            None => FileChanges::Inline(inline),
+            Some(top) if inline.is_empty() => FileChanges::Sharded(top),
+            Some(_) => return Err(ChangesetError::InlineAndSharded.into()),
+        };
         Ok(Self {
             parents,
             author,
@@ -428,8 +496,13 @@ impl Object for Changeset {
 fn file_changes_value(changes: &BTreeMap<RepoPath, FileChange>) -> Vec<Value> {
     changes
         .iter()
-        .map(|(path, change)| Value::Array(vec![path_value(path), change.value()]))
+        .map(|(path, change)| file_change_value(path, change))
         .collect()
+}
+
+/// The encoding of one file change: `[path, change]`.
+fn file_change_value(path: &RepoPath, change: &FileChange) -> Value {
+    Value::Array(vec![path_value(path), change.value()])
 }
 
 fn file_change_entry(value: Value) -> Result<(RepoPath, FileChange), ObjectError> {

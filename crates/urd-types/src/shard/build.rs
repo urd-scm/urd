@@ -12,7 +12,7 @@
 
 use std::mem;
 
-use super::{BuildError, Cutter, Map, NewObject, Params, encode_node, encoded_len};
+use super::{BuildError, Cutter, EntryOf, Map, NewObject, Params, encode_node, encoded_len};
 use crate::cbor::Value;
 
 /// An item of a level, encoded: an entry, or a pointer to a node of the level below.
@@ -35,9 +35,9 @@ struct Level<M: Map> {
 }
 
 /// What a finished build gives, besides the shards it stored.
-pub(crate) enum Built {
-    /// A flat map: the encodings of its entries, in order. Nothing was stored.
-    Flat(Vec<Value>),
+pub(crate) enum Built<M: Map> {
+    /// A flat map: its entries, in order. Nothing was stored.
+    Flat(Vec<EntryOf<M>>),
     /// A sharded map: the bytes of its root, not yet stored.
     Sharded(Vec<u8>),
 }
@@ -46,8 +46,9 @@ pub(crate) enum Built {
 pub(crate) struct Builder<M: Map, S> {
     params: Params,
     sink: S,
-    /// The entries, while they fit in one flat map; `None` once they don't.
-    flat: Option<Vec<Item<M>>>,
+    /// The entries, encoded and not, while they fit in one flat map; `None` once they
+    /// don't.
+    flat: Option<Vec<(Item<M>, M::Value)>>,
     /// The sum of the sizes of the entries in `flat`.
     flat_size: usize,
     levels: Vec<Level<M>>,
@@ -86,14 +87,14 @@ impl<M: Map, S: FnMut(NewObject)> Builder<M, S> {
     }
 
     /// Adds the next entry.
-    pub(crate) fn push(&mut self, key: M::Key, value: &M::Value) -> Result<(), BuildError> {
+    pub(crate) fn push(&mut self, key: M::Key, value: M::Value) -> Result<(), BuildError> {
         self.check_order(&key)?;
-        let encoded = M::entry_value(&key, value);
+        let encoded = M::entry_value(&key, &value);
         let size = encoded_len(&encoded);
         self.params
             .check_item(M::key_bytes(&key), size)
             .map_err(BuildError::Item)?;
-        let totals = M::entry_totals(value);
+        let totals = M::entry_totals(&value);
         self.totals = M::add(self.totals, totals);
         self.previous = Some(key.clone());
         let item = Item {
@@ -104,10 +105,10 @@ impl<M: Map, S: FnMut(NewObject)> Builder<M, S> {
         };
         if let Some(flat) = &mut self.flat {
             self.flat_size += size;
-            flat.push(item);
+            flat.push((item, value));
             if self.flat_size > self.params.limit {
                 // Too large for one object: from now on, cut.
-                for item in self.flat.take().into_iter().flatten() {
+                for (item, _) in self.flat.take().into_iter().flatten() {
                     self.push_item(0, item)?;
                 }
             }
@@ -173,10 +174,13 @@ impl<M: Map, S: FnMut(NewObject)> Builder<M, S> {
 
     /// Ends every level, from level 0 up, until one is a single node: the root. Gives the sink
     /// back, for the caller to store the root or the flat map.
-    pub(crate) fn finish(mut self) -> Result<(Built, S), BuildError> {
+    pub(crate) fn finish(mut self) -> Result<(Built<M>, S), BuildError> {
         if let Some(flat) = self.flat.take() {
-            let values = flat.into_iter().map(|item| item.value).collect();
-            return Ok((Built::Flat(values), self.sink));
+            let entries = flat
+                .into_iter()
+                .map(|(item, value)| (item.key, value))
+                .collect();
+            return Ok((Built::Flat(entries), self.sink));
         }
         // Each level above 0 has fewer nodes than the one below (see the rule), so this ends,
         // at the latest when `push_item` refuses a level past 255.

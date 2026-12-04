@@ -111,11 +111,20 @@
 //! | root of a sharded tree | `0x20` | `{0: [pointers], 1: level}`, level ≥ 1 | [`TreeRoot::Sharded`] |
 //! | tree shard, level 0 | `0x21` | `{0: [entries]}` | [`TreeShard::Entries`] |
 //! | tree shard, level ≥ 1 | `0x21` | `{0: [pointers], 1: level}` | [`TreeShard::Pointers`] |
+//! | inline file changes (as always) | `0x10` | field 6 of a changeset | [`FileChanges::Inline`] |
+//! | sharded file changes | `0x10` | field 12 of a changeset: the top node's id | [`FileChanges::Sharded`] |
+//! | file-change node, level 0 | `0x11` | `{0: [changes]}` | [`FileChangeList::Changes`] |
+//! | file-change node, level ≥ 1 | `0x11` | `{0: [pointers], 1: level}` | [`FileChangeList::Pointers`] |
 //!
 //! A tree id always names a `0x20` object, so it always names a whole directory. Entries are
 //! encoded as in a flat tree; a pointer is `[first name, 4, shard id, files, dirs, bytes,
 //! count]` (see [`tree`](crate::tree)). Shards hash in their own domain
 //! ([`TreeShardId`](crate::id::TreeShardId)).
+//!
+//! A sharded list of file changes is named by its top node, of the same type as the nodes
+//! below it. Changes are encoded as in field 6, `[path, change]`; a pointer is `[first path,
+//! node id, count]` (see [`changeset`](crate::changeset)). Nodes hash in their own domain
+//! ([`FileChangeListId`](crate::id::FileChangeListId)).
 //!
 //! # What one object proves
 //!
@@ -128,10 +137,12 @@
 //! - at level 0 every item is an entry, above it every item is a pointer
 //!   ([`ShardError::PointerAtLevelZero`], [`ShardError::EntryAboveLevelZero`]), and a pointer
 //!   counts at least one entry ([`ShardError::ZeroCount`]);
-//! - a shard is never empty ([`ShardError::Empty`]), and the root of a sharded tree has at
-//!   least two pointers ([`ShardError::TooFewPointers`]);
+//! - a shard or a file-change node is never empty ([`ShardError::Empty`]), and the root of a
+//!   sharded tree has at least two pointers ([`ShardError::TooFewPointers`]);
 //! - the sizes of the items sum to at most [`LIMIT`], in a flat map too
-//!   ([`ShardError::TooLarge`]): a larger map must be sharded;
+//!   ([`ShardError::TooLarge`], and for inline file changes
+//!   [`ChangesetError::InlineTooLarge`]): a
+//!   larger map must be sharded;
 //! - **no early cut**: in every object but a flat map, scanning the items with the cut rule
 //!   from the first, no item before the last ends the node ([`ShardError::EarlyCut`]).
 //!
@@ -145,28 +156,39 @@
 //!   item. The last node of each level is the one the root reaches through last pointers only;
 //! - that a node's keys all come before the first key of the next pointer;
 //! - having read every entry of a sharded map, that their sizes pass [`LIMIT`]: a smaller map
-//!   must be flat.
+//!   must be flat;
+//! - for file changes, that the top node is a node of pointers with at least two of them,
+//!   which its type can't say, since a node below the top may hold one pointer.
 //!
 //! So reading a whole map checks its whole layout. But the definition is simpler: **a layout
 //! is right exactly when building it again from its entries gives the same root**.
-//! [`tree::check_layout`](crate::tree::check_layout) does exactly that. It is the check a
-//! server runs on a sharded map it receives, since two layouts of the same entries would give
-//! the same directory two ids.
+//! [`tree::check_layout`](crate::tree::check_layout) and
+//! [`changeset::check_file_changes`](crate::changeset::check_file_changes) do exactly that.
+//! It is the check a server runs on a sharded map it receives, since two layouts of the same
+//! entries would give the same directory, or the same patch, two ids.
 //!
 //! # Building and reading
 //!
-//! A builder ([`TreeBuilder`]) takes the entries in order and gives each finished object to a
-//! sink, as a [`NewObject`]; it keeps at most two nodes per level in memory. A reader takes a
-//! root and a function that returns the bytes of an object from its hash:
-//! [`tree::entries`](crate::tree::entries) iterates over the entries, and
-//! [`tree::lookup`](crate::tree::lookup) finds one, reading one node per level. [`Cutter`] is
-//! the rule alone, for code that updates a stored map in place.
+//! A builder ([`TreeBuilder`], [`FileChangesBuilder`]) takes the entries in order and gives
+//! each finished object to a sink, as a [`NewObject`]; it keeps at most two nodes per level in
+//! memory. A reader takes a root and a function that returns the bytes of an object from its
+//! hash: [`tree::entries`](crate::tree::entries) and
+//! [`changeset::file_changes`](crate::changeset::file_changes) iterate over the entries, and
+//! [`tree::lookup`](crate::tree::lookup) and
+//! [`changeset::lookup_file_change`](crate::changeset::lookup_file_change) find one, reading
+//! one node per level. [`Cutter`] is the rule alone, for code that updates a stored map in
+//! place.
 //!
 //! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
 //! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded
 //! [`TreeShard::Entries`]: crate::tree::TreeShard::Entries
 //! [`TreeShard::Pointers`]: crate::tree::TreeShard::Pointers
 //! [`TreeBuilder`]: crate::tree::TreeBuilder
+//! [`FileChanges::Inline`]: crate::changeset::FileChanges::Inline
+//! [`FileChanges::Sharded`]: crate::changeset::FileChanges::Sharded
+//! [`FileChangeList::Changes`]: crate::changeset::FileChangeList::Changes
+//! [`FileChangeList::Pointers`]: crate::changeset::FileChangeList::Pointers
+//! [`FileChangesBuilder`]: crate::changeset::FileChangesBuilder
 
 mod build;
 mod read;
@@ -176,12 +198,13 @@ use std::num::NonZeroU8;
 
 use crate::Hash;
 use crate::cbor::Value;
+use crate::changeset::ChangesetError;
 use crate::object::{self, ObjectError, ObjectType};
 use crate::path::MAX_PATH_LEN;
 use crate::schema::{self, MapBuilder, MapReader};
 
 pub(crate) use build::{Builder, Built};
-pub(crate) use read::{Walk, lookup};
+pub(crate) use read::{Walk, fetch, lookup};
 
 /// The most bytes of items in one object: the sum of the sizes of a node's items, and of the
 /// entries of a flat map.
@@ -495,6 +518,8 @@ pub enum BuildError {
     Item(ShardError),
     /// More than 255 levels. No map that fits in memory has as many.
     TooDeep,
+    /// A file change that breaks a rule of changesets.
+    Changeset(ChangesetError),
 }
 
 impl fmt::Display for BuildError {
@@ -505,6 +530,7 @@ impl fmt::Display for BuildError {
             }
             Self::Item(error) => write!(f, "invalid entry: {error}"),
             Self::TooDeep => f.write_str("more than 255 levels"),
+            Self::Changeset(error) => write!(f, "invalid file change: {error}"),
         }
     }
 }
@@ -513,7 +539,8 @@ impl std::error::Error for BuildError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Item(error) => Some(error),
-            _ => None,
+            Self::Changeset(error) => Some(error),
+            Self::OutOfOrder { .. } | Self::TooDeep => None,
         }
     }
 }
@@ -588,8 +615,12 @@ pub enum LayoutError {
     NotClosed,
     /// A key of the node comes at or after the first key of the next pointer.
     OutOfOrder,
-    /// A sharded map whose entries fit in one object: it must be flat.
+    /// A sharded map whose entries fit in one object: it must be flat. For a list of file
+    /// changes, also a top node of level 0.
     Flat,
+    /// The top node of a list of file changes with one pointer: the node it names is the
+    /// top.
+    TooFewPointers,
     /// Building the map again from its entries gives another root.
     Rebuilt,
 }
@@ -612,6 +643,9 @@ impl fmt::Display for LayoutError {
             }
             Self::OutOfOrder => f.write_str("a key at or past the first key of the next node"),
             Self::Flat => f.write_str("a sharded map whose entries fit in one object"),
+            Self::TooFewPointers => {
+                f.write_str("a top node with one pointer, below which the top node should be")
+            }
             Self::Rebuilt => f.write_str("building the map from its entries gives another root"),
         }
     }
@@ -781,6 +815,9 @@ pub(crate) trait Map: Sized {
     const ROOT_TYPE: ObjectType;
     /// The type of the other nodes.
     const SHARD_TYPE: ObjectType;
+    /// Whether the object a root id names may be a flat map. If not, the map is always
+    /// sharded, and its root has a level and at least two pointers.
+    const FLAT_ROOT: bool;
 
     /// The key of an entry.
     type Key: Ord + Clone + fmt::Display + 'static;
