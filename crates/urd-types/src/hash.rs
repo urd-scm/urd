@@ -136,6 +136,10 @@ pub enum Domain {
     /// The file changes of a changeset, apart from its parents and metadata: what the
     /// changeset does, wherever it sits in history.
     Patch,
+    /// A shard of a large directory (see [`shard`](crate::shard)).
+    TreeShard,
+    /// A node of a long list of file changes (see [`shard`](crate::shard)).
+    FileChangeList,
 }
 
 impl Domain {
@@ -151,6 +155,8 @@ impl Domain {
             Self::Changeset => Some("urd v1 changeset"),
             Self::Tree => Some("urd v1 tree"),
             Self::Patch => Some("urd v1 patch"),
+            Self::TreeShard => Some("urd v1 tree shard"),
+            Self::FileChangeList => Some("urd v1 file changes"),
         }
     }
 
@@ -166,6 +172,8 @@ impl Domain {
             Self::Changeset => "Changeset",
             Self::Tree => "Tree",
             Self::Patch => "Patch",
+            Self::TreeShard => "TreeShard",
+            Self::FileChangeList => "FileChangeList",
         }
     }
 }

@@ -35,7 +35,7 @@ use crate::{Domain, Hash, hash::ParseHashError};
 /// level only, with the kind of object it names.
 ///
 /// Prefer the aliases ([`ContentId`], [`ChunkId`], [`ChangesetId`], [`TreeId`],
-/// [`PatchId`]) to naming `Id<K>` directly.
+/// [`PatchId`], [`TreeShardId`], [`FileChangeListId`]) to naming `Id<K>` directly.
 pub struct Id<K: Kind>(Hash, PhantomData<K>);
 
 impl<K: Kind> Id<K> {
@@ -169,6 +169,11 @@ kinds! {
     /// Identifies what a changeset does: its file changes, apart from its parents and
     /// metadata. A clean rebase keeps it.
     Patch => PatchKind, PatchId;
+    /// Identifies a shard of a large directory: a node of its layout below the root, which
+    /// only the directory's [`TreeId`] names as a whole.
+    TreeShard => TreeShardKind, TreeShardId;
+    /// Identifies a node of a long list of file changes: the list of the changes below it.
+    FileChangeList => FileChangeListKind, FileChangeListId;
 }
 
 /// The identity of a logical change, kept across rebases and amends: 16 random bytes,
