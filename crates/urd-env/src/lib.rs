@@ -24,7 +24,8 @@
 //! `std::net`, threads, the operating system's random source, ...). Only the real
 //! implementation in this crate may make them.
 //!
-//! [`RealEnv`] is the implementation for production.
+//! Two implementations exist: [`RealEnv`], for production, and, behind the cargo feature
+//! `sim`, the simulated one in `sim`, built on the `turmoil` crate and a simulated disk.
 //!
 //! # Why files are synchronous
 //!
@@ -47,6 +48,8 @@ use std::time::SystemTime;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub mod real;
+#[cfg(feature = "sim")]
+pub mod sim;
 
 pub use real::RealEnv;
 

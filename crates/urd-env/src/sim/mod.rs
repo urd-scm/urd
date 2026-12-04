@@ -1,0 +1,929 @@
+//! The deterministic simulation (feature `sim`): a whole cluster in one thread, on a fake
+//! network, fake disks and a fake clock, all decided by one seed.
+//!
+//! [`Sim`] wraps a `turmoil` simulation. turmoil runs each host on its own paused tokio
+//! runtime and steps them in turn, so `tokio::time` is simulated time, and it simulates TCP
+//! between named hosts. This module adds what code reaches through [`Env`]: a disk per host
+//! (see [`DiskFaults`] for its promises and faults), a random stream per host, a wall clock,
+//! and a [`Trace`] of every event that crosses the door.
+//!
+//! ```
+//! use std::io;
+//! use urd_env::Env;
+//! use urd_env::sim::Sim;
+//!
+//! let mut sim = Sim::new(42);
+//! sim.host("server", |env| async move {
+//!     // serve, forever; this runs again after each restart
+//!     std::future::pending::<io::Result<()>>().await
+//! })?;
+//! sim.client("client", |env| async move {
+//!     let _id = env.random_u64()?;
+//!     Ok(())
+//! })?;
+//! sim.run()?;
+//! sim.crash("server")?;
+//! let trace = sim.trace();
+//! assert!(!trace.is_empty());
+//! # Ok::<(), urd_env::sim::SimError>(())
+//! ```
+//!
+//! Between steps, a test may crash and restart hosts, split and heal the network, and change
+//! a disk's faults: a seeded "nemesis" that uses [`Sim::rng`] does so reproducibly.
+//!
+//! # What stays deterministic
+//!
+//! The simulation is the same for the same seed, byte for byte, as long as the code under
+//! test reaches the outside world only through [`Env`] (the workspace's `clippy.toml`
+//! checks most of it) and also:
+//! - writes `tokio::select!` with `biased;`, since tokio picks the first branch at random,
+//!   from a seed that only tokio's unstable features can fix;
+//! - never iterates a `HashMap` or `HashSet` with the default hasher where the order shows;
+//! - never reads `tokio::time::Instant` values as absolute times, only differences.
+
+mod disk;
+mod fs;
+mod net;
+mod rng;
+mod trace;
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+
+pub use disk::{CrashMode, DiskFaults, SECTOR_SIZE};
+pub use fs::{SimFile, SimFs};
+pub use net::{SimListener, SimNet, SimStream};
+pub use rng::SimRng;
+pub use trace::{Event, EventKind, Trace};
+
+use crate::Env;
+use disk::{Cost, Disk, SyncPoint};
+
+/// Why a simulation failed, or a harness call was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SimError {
+    /// No host or client has this name.
+    UnknownHost(String),
+    /// A host or client already has this name.
+    DuplicateHost(String),
+    /// The name is a client's, and clients can't crash or restart.
+    NotAHost(String),
+    /// The simulation failed: a client returned an error, some software panicked, or the
+    /// clients didn't finish in the simulated time allowed.
+    Failed(String),
+}
+
+impl fmt::Display for SimError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownHost(name) => write!(f, "no host named {name:?}"),
+            Self::DuplicateHost(name) => write!(f, "a host named {name:?} exists already"),
+            Self::NotAHost(name) => write!(f, "{name:?} is a client, not a host"),
+            Self::Failed(why) => write!(f, "the simulation failed: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for SimError {}
+
+/// The state of a simulation that its hosts' environments share.
+struct State {
+    seed: u64,
+    epoch: SystemTime,
+    hosts: Vec<HostState>,
+    trace: Trace,
+    /// The simulated time at the last step, for events outside any host's turn.
+    harness_elapsed: Duration,
+    /// Set while the harness calls into turmoil, when turmoil's own clock of a host can't be
+    /// trusted (a restarting host has a new runtime, with a new clock).
+    in_harness: bool,
+}
+
+struct HostState {
+    name: String,
+    is_client: bool,
+    random: SimRng,
+    disk_rng: SimRng,
+    disk: Disk,
+    faults: DiskFaults,
+    /// Bumped at each crash and boot, to refuse the handles of a previous life.
+    generation: u64,
+    /// Disk time spent and not yet slept: see [`Env::blocking`].
+    latency_due: Duration,
+    /// Set while blocking work runs, when syncs wait for the work's end to take effect.
+    in_blocking: bool,
+    /// The syncs of the blocking work that runs, or sleeps.
+    syncs_due: Vec<SyncPoint>,
+    /// Set while turmoil drops the host's runtime.
+    tearing_down: bool,
+}
+
+impl HostState {
+    /// Ends this life of the host: its handles go stale.
+    fn end_life(&mut self) {
+        self.generation += 1;
+        self.latency_due = Duration::ZERO;
+        self.in_blocking = false;
+        self.syncs_due.clear();
+    }
+
+    /// Ends this life of the host because its software returned. turmoil never runs its
+    /// runtime again until a restart, which drops it: the tasks it spawned are frozen, and
+    /// the files they hold count as closed from now on.
+    fn exit(&mut self) {
+        self.end_life();
+        self.disk.close_all();
+    }
+}
+
+impl State {
+    /// The current simulated time.
+    fn time(&self) -> Duration {
+        if self.in_harness {
+            return self.harness_elapsed;
+        }
+        // Inside a host's turn, turmoil knows the time to the nanosecond; outside, it is the
+        // time of the last step.
+        turmoil::sim_elapsed().unwrap_or(self.harness_elapsed)
+    }
+
+    fn record(&mut self, host: usize, kind: EventKind, detail: String) {
+        let at = self.time();
+        let name = self
+            .hosts
+            .get(host)
+            .map_or_else(String::new, |h| h.name.clone());
+        self.trace.push(Event {
+            at,
+            host: name,
+            kind,
+            detail,
+        });
+    }
+}
+
+type Shared = Arc<Mutex<State>>;
+
+fn lock(shared: &Shared) -> MutexGuard<'_, State> {
+    // A panic while holding the lock leaves the state as consistent as any panic does; the
+    // simulation reports the panic itself.
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a host's environment holds: the shared state, which host, and which life of it.
+#[derive(Clone)]
+pub(crate) struct HostHandle {
+    shared: Shared,
+    host: usize,
+    generation: u64,
+}
+
+impl fmt::Debug for HostHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostHandle")
+            .field("host", &self.host)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a disk operation works on.
+pub(crate) struct DiskCtx<'a> {
+    disk: &'a mut Disk,
+    rng: &'a mut SimRng,
+    faults: &'a DiskFaults,
+    /// Where syncs wait for the end of the blocking work; `None` outside blocking work.
+    syncs_due: Option<&'a mut Vec<SyncPoint>>,
+    injected: bool,
+}
+
+impl DiskCtx<'_> {
+    /// Makes `point` durable: once the blocking work returns, or now outside blocking work.
+    fn sync(&mut self, point: SyncPoint) {
+        match &mut self.syncs_due {
+            Some(due) => due.push(point),
+            None => self.disk.commit(point),
+        }
+    }
+
+    fn inject(&mut self, probability: f64, what: &'static str) -> io::Result<()> {
+        if probability > 0.0 && self.rng.chance(probability) {
+            self.injected = true;
+            return Err(io::Error::other(what));
+        }
+        Ok(())
+    }
+
+    fn inject_read(&mut self) -> io::Result<()> {
+        self.inject(self.faults.read_error, "injected read fault")
+    }
+
+    fn inject_write(&mut self) -> io::Result<()> {
+        self.inject(self.faults.write_error, "injected write fault")
+    }
+
+    fn inject_sync(&mut self) -> io::Result<()> {
+        self.inject(self.faults.sync_error, "injected sync fault")
+    }
+}
+
+fn stale() -> io::Error {
+    io::Error::other("the host crashed or restarted since this handle was made")
+}
+
+impl HostHandle {
+    /// Whether turmoil is dropping the runtime of this host.
+    fn tearing_down(&self) -> bool {
+        lock(&self.shared)
+            .hosts
+            .get(self.host)
+            .is_some_and(|h| h.tearing_down)
+    }
+
+    fn is_current(&self) -> bool {
+        let state = lock(&self.shared);
+        state
+            .hosts
+            .get(self.host)
+            .is_some_and(|h| h.generation == self.generation)
+    }
+
+    fn record(&self, kind: EventKind, detail: String) {
+        lock(&self.shared).record(self.host, kind, detail);
+    }
+
+    /// Runs the disk operation `op`, which costs `cost`: refuses a stale handle, charges the
+    /// operation's latency, and traces it.
+    fn disk<T>(
+        &self,
+        cost: Cost,
+        describe: impl FnOnce() -> String,
+        op: impl FnOnce(&mut DiskCtx<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut guard = lock(&self.shared);
+        let state = &mut *guard;
+        let Some(host) = state.hosts.get_mut(self.host) else {
+            return Err(stale());
+        };
+        if host.generation != self.generation {
+            drop(guard);
+            self.record(EventKind::Disk, format!("{} -> stale handle", describe()));
+            return Err(stale());
+        }
+        // Only blocking work sleeps: outside it, an operation takes no simulated time.
+        if host.in_blocking {
+            let (min, max) = host.faults.latency(cost);
+            host.latency_due += host.disk_rng.duration(min, max);
+        }
+        let mut ctx = DiskCtx {
+            disk: &mut host.disk,
+            rng: &mut host.disk_rng,
+            faults: &host.faults,
+            syncs_due: host.in_blocking.then_some(&mut host.syncs_due),
+            injected: false,
+        };
+        let result = op(&mut ctx);
+        let kind = if ctx.injected {
+            EventKind::Fault
+        } else {
+            EventKind::Disk
+        };
+        let detail = match &result {
+            Ok(_) => format!("{} -> ok", describe()),
+            Err(e) => format!("{} -> {:?}: {e}", describe(), e.kind()),
+        };
+        state.record(self.host, kind, detail);
+        result
+    }
+
+    /// Forgets an open handle of the file `node`, if this life of the host still runs.
+    fn close(&self, node: u64) {
+        let mut state = lock(&self.shared);
+        if let Some(host) = state.hosts.get_mut(self.host)
+            && host.generation == self.generation
+        {
+            host.disk.close(node);
+        }
+    }
+
+    /// The host of this life, if it still runs.
+    fn with_host<R>(&self, f: impl FnOnce(&mut HostState) -> R) -> Option<R> {
+        let mut state = lock(&self.shared);
+        state
+            .hosts
+            .get_mut(self.host)
+            .filter(|h| h.generation == self.generation)
+            .map(f)
+    }
+
+    /// Runs `work` as blocking work: its syncs wait for [`Self::finish_blocking`].
+    fn run_blocking<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct Running<'a>(&'a HostHandle);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.with_host(|h| h.in_blocking = false);
+            }
+        }
+        self.with_host(|h| h.in_blocking = true);
+        let _running = Running(self);
+        work()
+    }
+
+    /// The disk time the blocking work spent, and its syncs.
+    fn take_blocking(&self) -> (Duration, Vec<SyncPoint>) {
+        self.with_host(|h| {
+            (
+                std::mem::take(&mut h.latency_due),
+                std::mem::take(&mut h.syncs_due),
+            )
+        })
+        .unwrap_or_default()
+    }
+
+    /// Makes the syncs of blocking work durable, if the host hasn't crashed meanwhile.
+    fn finish_blocking(&self, syncs: Vec<SyncPoint>) {
+        self.with_host(|h| {
+            for point in syncs {
+                h.disk.commit(point);
+            }
+        });
+    }
+}
+
+/// The environment of one simulated host or client.
+///
+/// Every host gets a fresh one each time it boots. It stops working when the host crashes
+/// or restarts.
+#[derive(Clone, Debug)]
+pub struct SimEnv {
+    fs: SimFs,
+    net: SimNet,
+}
+
+impl SimEnv {
+    /// A new life of `host`.
+    fn boot(shared: &Shared, host: usize) -> Self {
+        let generation = {
+            let mut state = lock(shared);
+            let generation = match state.hosts.get_mut(host) {
+                Some(h) => {
+                    h.end_life();
+                    h.generation
+                }
+                None => 0,
+            };
+            state.record(host, EventKind::Host, format!("boot {generation}"));
+            generation
+        };
+        let handle = HostHandle {
+            shared: shared.clone(),
+            host,
+            generation,
+        };
+        Self {
+            fs: SimFs {
+                host: handle.clone(),
+            },
+            net: SimNet {
+                host: handle,
+                sockets: Arc::default(),
+            },
+        }
+    }
+
+    fn handle(&self) -> &HostHandle {
+        &self.fs.host
+    }
+
+    /// The name of this host.
+    pub fn host_name(&self) -> String {
+        let state = lock(&self.handle().shared);
+        state
+            .hosts
+            .get(self.handle().host)
+            .map_or_else(String::new, |h| h.name.clone())
+    }
+}
+
+impl Env for SimEnv {
+    type Fs = SimFs;
+    type Net = SimNet;
+
+    /// The simulation's epoch plus the simulated time.
+    fn now(&self) -> SystemTime {
+        let mut state = lock(&self.handle().shared);
+        let now = state.epoch + state.time();
+        state.record(self.handle().host, EventKind::Clock, "now".to_owned());
+        now
+    }
+
+    /// The next bytes of the host's own random stream, derived from the seed and the host's
+    /// name.
+    fn fill_random(&self, buf: &mut [u8]) -> io::Result<()> {
+        let mut guard = lock(&self.handle().shared);
+        let state = &mut *guard;
+        match state.hosts.get_mut(self.handle().host) {
+            Some(host) if host.generation == self.handle().generation => {
+                host.random.fill(buf);
+            }
+            _ => return Err(stale()),
+        }
+        let detail = format!("{} bytes {}", buf.len(), trace::short_hex(buf, 16));
+        state.record(self.handle().host, EventKind::Random, detail);
+        Ok(())
+    }
+
+    fn fs(&self) -> &SimFs {
+        &self.fs
+    }
+
+    fn net(&self) -> &SimNet {
+        &self.net
+    }
+
+    /// Runs `work` inline, then sleeps for the latency of the disk operations it made. The
+    /// syncs it made take effect after the sleep, when the call returns: a crash during the
+    /// sleep may lose what they sync.
+    fn blocking<T, F>(&self, work: F) -> impl Future<Output = T> + Send
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let handle = self.handle().clone();
+        async move {
+            let value = handle.run_blocking(work);
+            let (due, syncs) = handle.take_blocking();
+            if due.is_zero() {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(due).await;
+            }
+            handle.finish_blocking(syncs);
+            value
+        }
+    }
+}
+
+/// Settings of a simulation, other than what its hosts do.
+#[derive(Clone, Debug)]
+pub struct SimBuilder {
+    seed: u64,
+    tick: Duration,
+    duration: Duration,
+    min_latency: Duration,
+    max_latency: Duration,
+    epoch: SystemTime,
+    random_order: bool,
+}
+
+impl SimBuilder {
+    /// The defaults: a tick of 1 ms, at most 60 simulated seconds for [`Sim::run`], network
+    /// latencies of 1 to 5 ms, and an epoch of 2026-01-01 00:00:00 UTC.
+    pub fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            tick: Duration::from_millis(1),
+            duration: Duration::from_secs(60),
+            min_latency: Duration::from_millis(1),
+            max_latency: Duration::from_millis(5),
+            // 2026-01-01 00:00:00 UTC.
+            epoch: SystemTime::UNIX_EPOCH + Duration::from_hours(490_896),
+            random_order: false,
+        }
+    }
+
+    /// How much simulated time each step lasts. Messages arrive on step boundaries.
+    #[must_use]
+    pub fn tick(mut self, tick: Duration) -> Self {
+        self.tick = tick;
+        self
+    }
+
+    /// How long [`Sim::run`] may last, in simulated time, before it fails.
+    #[must_use]
+    pub fn duration(mut self, duration: Duration) -> Self {
+        self.duration = duration;
+        self
+    }
+
+    /// The range of a message's latency. The seed picks each one.
+    #[must_use]
+    pub fn latency(mut self, min: Duration, max: Duration) -> Self {
+        self.min_latency = min;
+        self.max_latency = max.max(min);
+        self
+    }
+
+    /// The wall-clock time at the start.
+    #[must_use]
+    pub fn epoch(mut self, epoch: SystemTime) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    /// Runs the hosts of each step in an order the seed picks, rather than the order they
+    /// were added in, to explore more interleavings.
+    #[must_use]
+    pub fn random_order(mut self, on: bool) -> Self {
+        self.random_order = on;
+        self
+    }
+
+    /// The simulation.
+    pub fn build<'a>(self) -> Sim<'a> {
+        let mut builder = turmoil::Builder::new();
+        builder
+            .rng_seed(self.seed)
+            // turmoil's default epoch is the real time: never leave it.
+            .epoch(self.epoch)
+            .simulation_duration(self.duration)
+            .tick_duration(self.tick)
+            .min_message_latency(self.min_latency)
+            .max_message_latency(self.max_latency);
+        if self.random_order {
+            builder.enable_random_order();
+        }
+        let state = State {
+            seed: self.seed,
+            epoch: self.epoch,
+            hosts: Vec::new(),
+            trace: Trace::default(),
+            harness_elapsed: Duration::ZERO,
+            in_harness: false,
+        };
+        Sim {
+            inner: builder.build(),
+            shared: Arc::new(Mutex::new(state)),
+        }
+    }
+}
+
+/// A simulation: hosts, clients, and the network and disks between them.
+///
+/// Hosts are servers: their software runs again when they restart. Clients run once, and the
+/// simulation [runs](Sim::run) until they are all done. Both have an [`SimEnv`].
+pub struct Sim<'a> {
+    inner: turmoil::Sim<'a>,
+    shared: Shared,
+}
+
+impl fmt::Debug for Sim<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sim")
+            .field("seed", &lock(&self.shared).seed)
+            .field("elapsed", &self.inner.elapsed())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Sim<'a> {
+    /// A simulation with the default settings of [`SimBuilder::new`].
+    pub fn new(seed: u64) -> Self {
+        SimBuilder::new(seed).build()
+    }
+
+    /// The seed.
+    pub fn seed(&self) -> u64 {
+        lock(&self.shared).seed
+    }
+
+    /// Runs `call` on turmoil with the harness's clock in force.
+    fn harness<R>(&mut self, call: impl FnOnce(&mut turmoil::Sim<'a>) -> R) -> R {
+        lock(&self.shared).in_harness = true;
+        let result = call(&mut self.inner);
+        lock(&self.shared).in_harness = false;
+        result
+    }
+
+    /// Runs `call`, which drops the runtime of the host `id`, with the host marked as torn
+    /// down: its sockets close in a fixed order (see [`SimNet`]).
+    fn tear_down(&mut self, id: usize, call: impl FnOnce(&mut turmoil::Sim<'a>)) {
+        lock(&self.shared).hosts[id].tearing_down = true;
+        self.harness(call);
+        lock(&self.shared).hosts[id].tearing_down = false;
+    }
+
+    fn register(&mut self, name: &str, is_client: bool) -> Result<usize, SimError> {
+        let mut state = lock(&self.shared);
+        if state.hosts.iter().any(|h| h.name == name) {
+            return Err(SimError::DuplicateHost(name.to_owned()));
+        }
+        let seed = state.seed;
+        state.hosts.push(HostState {
+            name: name.to_owned(),
+            is_client,
+            random: SimRng::derive(seed, &format!("host {name} random")),
+            disk_rng: SimRng::derive(seed, &format!("host {name} disk")),
+            disk: Disk::new(),
+            faults: DiskFaults::default(),
+            generation: 0,
+            latency_due: Duration::ZERO,
+            in_blocking: false,
+            syncs_due: Vec::new(),
+            tearing_down: false,
+        });
+        Ok(state.hosts.len() - 1)
+    }
+
+    fn find(&self, name: &str) -> Result<usize, SimError> {
+        lock(&self.shared)
+            .hosts
+            .iter()
+            .position(|h| h.name == name)
+            .ok_or_else(|| SimError::UnknownHost(name.to_owned()))
+    }
+
+    fn find_host(&self, name: &str) -> Result<usize, SimError> {
+        let id = self.find(name)?;
+        if lock(&self.shared).hosts[id].is_client {
+            return Err(SimError::NotAHost(name.to_owned()));
+        }
+        Ok(id)
+    }
+
+    fn record(&self, host: usize, kind: EventKind, detail: String) {
+        lock(&self.shared).record(host, kind, detail);
+    }
+
+    /// Adds a host named `name`. Its software is `software`, called with a fresh
+    /// environment at each boot: now, and after each restart.
+    ///
+    /// If the software returns, the host stops, as a process that exits: the tasks it
+    /// spawned never run again, and its environment goes stale. An error is traced, and
+    /// doesn't fail the simulation. A panic does.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::DuplicateHost`] if the name is taken.
+    pub fn host<F, Fut>(&mut self, name: &str, software: F) -> Result<(), SimError>
+    where
+        F: Fn(SimEnv) -> Fut + 'a,
+        Fut: Future<Output = io::Result<()>> + 'static,
+    {
+        let id = self.register(name, false)?;
+        let shared = self.shared.clone();
+        self.harness(|inner| {
+            inner.host(name, move || {
+                let work = software(SimEnv::boot(&shared, id));
+                let shared = shared.clone();
+                async move {
+                    let detail = match work.await {
+                        Ok(()) => "exit ok".to_owned(),
+                        Err(e) => format!("exit with error: {e}"),
+                    };
+                    let mut state = lock(&shared);
+                    state.record(id, EventKind::Host, detail);
+                    if let Some(host) = state.hosts.get_mut(id) {
+                        host.exit();
+                    }
+                    Ok(())
+                }
+            });
+        });
+        Ok(())
+    }
+
+    /// Adds a client named `name`, which runs `software` once. [`Sim::run`] runs until every
+    /// client is done.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::DuplicateHost`] if the name is taken.
+    pub fn client<F, Fut>(&mut self, name: &str, software: F) -> Result<(), SimError>
+    where
+        F: FnOnce(SimEnv) -> Fut,
+        Fut: Future<Output = io::Result<()>> + 'static,
+    {
+        let id = self.register(name, true)?;
+        let shared = self.shared.clone();
+        let label = name.to_owned();
+        self.harness(|inner| {
+            let work = software(SimEnv::boot(&shared, id));
+            inner.client(name, async move {
+                let result = work.await;
+                let detail = match &result {
+                    Ok(()) => "exit ok".to_owned(),
+                    Err(e) => format!("exit with error: {e}"),
+                };
+                let mut state = lock(&shared);
+                state.record(id, EventKind::Host, detail);
+                if let Some(client) = state.hosts.get_mut(id) {
+                    client.exit();
+                }
+                result.map_err(|e| format!("client {label}: {e}").into())
+            });
+        });
+        Ok(())
+    }
+
+    /// Runs one step: the network delivers what is due, then each running host and client
+    /// runs for one tick. Returns whether every client is done.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::Failed`] if a client failed, software panicked, or the clients ran past
+    /// the simulation's duration.
+    pub fn step(&mut self) -> Result<bool, SimError> {
+        let result = self.inner.step();
+        lock(&self.shared).harness_elapsed = self.inner.elapsed();
+        result.map_err(|e| SimError::Failed(e.to_string()))
+    }
+
+    /// Steps until every client is done.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sim::step`].
+    pub fn run(&mut self) -> Result<(), SimError> {
+        while !self.step()? {}
+        Ok(())
+    }
+
+    /// Steps for `duration` of simulated time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sim::step`].
+    pub fn run_for(&mut self, duration: Duration) -> Result<(), SimError> {
+        let end = self.elapsed() + duration;
+        while self.elapsed() < end {
+            self.step()?;
+        }
+        Ok(())
+    }
+
+    /// The simulated time since the start.
+    pub fn elapsed(&self) -> Duration {
+        self.inner.elapsed()
+    }
+
+    /// Whether the software of `name` runs: not crashed, not exited.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`].
+    pub fn is_running(&mut self, name: &str) -> Result<bool, SimError> {
+        self.find(name)?;
+        Ok(self.inner.is_host_running(name))
+    }
+
+    /// Cuts the power of the host `name`: its software stops, its connections drop, and its
+    /// disk keeps what is durable and what the seed lets survive of the rest (see
+    /// [`DiskFaults`]). It stays down until [`Sim::restart`].
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`], or [`SimError::NotAHost`] for a client.
+    pub fn crash(&mut self, name: &str) -> Result<(), SimError> {
+        let id = self.find_host(name)?;
+        self.tear_down(id, |inner| inner.crash(name));
+        let mut guard = lock(&self.shared);
+        let state = &mut *guard;
+        let host = &mut state.hosts[id];
+        host.end_life();
+        let mode = host.faults.crash_mode;
+        let report = host.disk.crash(&mut host.disk_rng, mode);
+        state.record(id, EventKind::Fault, format!("power loss: {report}"));
+        Ok(())
+    }
+
+    /// Starts the software of the host `name` again. On a running host, this is a process
+    /// restart: the disk keeps everything, synced or not.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`], or [`SimError::NotAHost`] for a client.
+    pub fn restart(&mut self, name: &str) -> Result<(), SimError> {
+        let id = self.find_host(name)?;
+        self.record(id, EventKind::Fault, "restart".to_owned());
+        self.tear_down(id, |inner| inner.bounce(name));
+        Ok(())
+    }
+
+    fn pair(&self, a: &str, b: &str) -> Result<usize, SimError> {
+        let id = self.find(a)?;
+        self.find(b)?;
+        Ok(id)
+    }
+
+    /// Splits the network between `a` and `b`: messages between them, including those in
+    /// flight, are lost.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`].
+    pub fn partition(&mut self, a: &str, b: &str) -> Result<(), SimError> {
+        let id = self.pair(a, b)?;
+        self.inner.partition(a, b);
+        self.record(id, EventKind::Fault, format!("partition {a} {b}"));
+        Ok(())
+    }
+
+    /// Heals the network between `a` and `b`.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`].
+    pub fn repair(&mut self, a: &str, b: &str) -> Result<(), SimError> {
+        let id = self.pair(a, b)?;
+        self.inner.repair(a, b);
+        self.record(id, EventKind::Fault, format!("repair {a} {b}"));
+        Ok(())
+    }
+
+    /// Holds the messages between `a` and `b`, including those in flight, until
+    /// [`Sim::release`].
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`].
+    pub fn hold(&mut self, a: &str, b: &str) -> Result<(), SimError> {
+        let id = self.pair(a, b)?;
+        self.inner.hold(a, b);
+        self.record(id, EventKind::Fault, format!("hold {a} {b}"));
+        Ok(())
+    }
+
+    /// Delivers the messages held between `a` and `b`, and stops holding them.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`].
+    pub fn release(&mut self, a: &str, b: &str) -> Result<(), SimError> {
+        let id = self.pair(a, b)?;
+        self.inner.release(a, b);
+        self.record(id, EventKind::Fault, format!("release {a} {b}"));
+        Ok(())
+    }
+
+    /// Sets the faults of the disk of `name`, from now on.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`].
+    pub fn set_disk_faults(&mut self, name: &str, faults: DiskFaults) -> Result<(), SimError> {
+        let id = self.find(name)?;
+        let mut state = lock(&self.shared);
+        let detail = format!("disk faults {faults}");
+        state.hosts[id].faults = faults;
+        state.record(id, EventKind::Fault, detail);
+        Ok(())
+    }
+
+    /// The faults of the disk of `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`].
+    pub fn disk_faults(&self, name: &str) -> Result<DiskFaults, SimError> {
+        let id = self.find(name)?;
+        Ok(lock(&self.shared).hosts[id].faults.clone())
+    }
+
+    /// Silently corrupts the file at `path` on the disk of `name`: flips one byte of its
+    /// durable data, chosen by the seed, and returns its offset. `None` if there is no such
+    /// file, or it is empty.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`].
+    pub fn corrupt(&mut self, name: &str, path: &Path) -> Result<Option<u64>, SimError> {
+        let id = self.find(name)?;
+        let mut guard = lock(&self.shared);
+        let state = &mut *guard;
+        let host = &mut state.hosts[id];
+        let offset = host.disk.corrupt(path, &mut host.disk_rng);
+        let detail = match offset {
+            Some(offset) => format!("corrupt {} @{offset}", path.display()),
+            None => format!("corrupt {}: nothing to corrupt", path.display()),
+        };
+        state.record(id, EventKind::Fault, detail);
+        Ok(offset)
+    }
+
+    /// What the host `name` would read in the file at `path` now, or `None` if there is no
+    /// such file. For tests to inspect a disk; not traced, and never faulty.
+    ///
+    /// # Errors
+    ///
+    /// [`SimError::UnknownHost`].
+    pub fn read_file(&self, name: &str, path: &Path) -> Result<Option<Vec<u8>>, SimError> {
+        let id = self.find(name)?;
+        Ok(lock(&self.shared).hosts[id].disk.read_file(path))
+    }
+
+    /// A random stream for the test itself, such as a nemesis's choices, derived from the
+    /// seed and `purpose`. The same purpose gives the same stream.
+    pub fn rng(&self, purpose: &str) -> SimRng {
+        SimRng::derive(self.seed(), &format!("test {purpose}"))
+    }
+
+    /// The trace so far.
+    pub fn trace(&self) -> Trace {
+        lock(&self.shared).trace.clone()
+    }
+}
