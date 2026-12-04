@@ -13,8 +13,9 @@
 //! imported histories do.
 //!
 //! Nodes are added one at a time with [`Graph::add`], parents before children, and are
-//! never removed. Inside, they are numbered in the order they come; ids appear only at the
-//! boundary, and a node that has one parent takes no memory beyond its fixed record.
+//! never removed. Inside, they are numbered in the order they come, and ids appear only at
+//! the boundary. A node with one parent takes its fixed record, its id and a slot in the
+//! map from ids, and nothing more.
 //!
 //! Parents are *below* their children: history grows upwards, and the roots are at the
 //! bottom.
@@ -59,8 +60,9 @@
 //!
 //! - **An ancestor at a given depth `d`**: from `n`, jump to `skew(n)` when its depth is
 //!   still at least `d`, else step to the parent. This takes at most about 3 log2(depth)
-//!   steps (measured exhaustively up to depth 2048: at most 28 steps there), and at most
-//!   log2(depth + 1) to reach the root.
+//!   steps (checked exhaustively up to depth 2048, where the worst is 28 steps, and on
+//!   samples up to depth 2^20, where it is 55), and at most log2(depth + 1) to reach the
+//!   root.
 //! - **The farthest ancestor on which a test holds**, when the test holds on every node of
 //!   a path up from `n` and fails beyond it: the same search, jumping when the test holds
 //!   on the jump target, else stepping to the parent if the test holds there.
@@ -91,10 +93,10 @@
 //! through one of its parents, and every path from a parent down to a root extends to one
 //! from `n`. So the dominators of `n` are `n` itself and the nodes that dominate every
 //! parent: by induction, the nodes that are skip-tree ancestors of every parent. With one
-//! parent, these are the parent's skip-tree ancestors. With several, they are the
-//! skip-tree ancestors of the parents' nearest common ancestor, or none at all when the
-//! parents sit in different skip trees. In each case they are the skip-tree ancestors of
-//! the skip parent of `n`.
+//! parent, these are the parent's skip-tree ancestors. With several, they are the nodes
+//! the parents' paths up the skip tree all share: the skip-tree ancestors of the parents'
+//! nearest common ancestor, or none at all when the parents sit in different skip trees.
+//! In each case they are the skip-tree ancestors of the skip parent of `n`.
 //!
 //! A skip parent is an ancestor, so generations strictly decrease along the skip tree too.
 //! Two consequences make the skip tree useful:
@@ -102,8 +104,9 @@
 //! 1. **Jumping is safe.** Let `s` be a skip-tree ancestor of `n`. Every ancestor `x` of
 //!    `n` whose generation is at most that of `s` is `s` itself or an ancestor of `s`.
 //!    *Proof*: a path from `n` down to `x`, continued down to a root, passes through `s`.
-//!    If `s` came after `x` on it, `s` would be an ancestor of `x`, of a lower generation.
-//!    So `s` comes first, or is `x`. Hence a search that only cares about the ancestors of
+//!    If `s` came after `x` on it, `s` would be an ancestor of `x`, of a lower generation
+//!    than `x`, which is at most that of `s`: impossible. So `s` comes first, or is `x`,
+//!    and `x` is `s` or below it. Hence a search that only cares about the ancestors of
 //!    `n` at or below a generation `g` may replace `n` by its farthest skip-tree ancestor
 //!    whose generation is still at least `g`, found with the jump pointers of the skip
 //!    tree. If that is `n` itself, the search replaces `n` by its parents instead.
@@ -141,9 +144,9 @@
 //!   nodes are taken highest generation first and pass their colours to their parents; a
 //!   node taken with both colours is a merge base unless it is *stale*, reached from a
 //!   merge base already found, and it passes its colours on as stale. Taking nodes in
-//!   generation order means a node is taken only after every node that can reach it, so
-//!   every merge base found is maximal and no common ancestor is reported twice. The
-//!   search leaves out every node at or below the generation of `L` (the second
+//!   generation order means a node is taken only after every node that can reach it, with
+//!   all the colours it will ever get: so a common ancestor below another one is always
+//!   stale when it is taken, and a maximal one never is. The search leaves out every node at or below the generation of `L` (the second
 //!   consequence), and stops early once no waiting node carries one of the colours
 //!   without being stale. If it finds nothing, the merge base is `L`, or there is none.
 //! - [`Graph::range`]`(exclude, include)` walks the included side with a queue ordered like
