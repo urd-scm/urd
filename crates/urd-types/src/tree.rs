@@ -9,27 +9,58 @@
 //! Entries carry what a virtual filesystem needs to answer `stat` and plan fetches without
 //! loading anything else: a file's size, and a directory's [`Rollup`].
 //!
+//! # Large directories
+//!
+//! A directory whose entries take more than [`LIMIT`](crate::shard::LIMIT) bytes is cut into
+//! shards by the rule of [`shard`]. A [`TreeId`] always names the object at the
+//! top, a [`TreeRoot`]: the whole directory when it is small ([`TreeRoot::Flat`]), its root
+//! when it is large ([`TreeRoot::Sharded`]). The nodes below the root are [`TreeShard`]s.
+//!
+//! [`Tree`] is a whole directory in memory, of any size. [`Tree::id`] and [`Tree::build`] give
+//! its id and its objects through a [`TreeBuilder`], which also builds directories too large
+//! to hold in memory, from their entries in order. [`entries`], [`lookup`] and [`Tree::read`]
+//! read a stored tree back; [`check_layout`] checks that a stored tree is laid out as the
+//! rule says.
+//!
 //! # Encoding
 //!
-//! A map {0: list of entries, sorted by name}, the list omitted when empty. An entry is a list:
+//! A map {0: list of items, 1: level}, the list omitted when empty, the level when 0.
 //!
-//! | Entry               | Encoding                                       |
-//! |---------------------|------------------------------------------------|
-//! | regular file        | `[name, 0, content id, size]`                  |
-//! | executable file     | `[name, 1, content id, size]`                  |
-//! | symlink             | `[name, 2, content id, size]`                  |
-//! | directory           | `[name, 3, tree id, files, dirs, bytes]`       |
+//! | Object | Tag | Level | Items |
+//! |---|---|---|---|
+//! | [`TreeRoot::Flat`] | `0x20` | 0 | entries, sorted by name |
+//! | [`TreeRoot::Sharded`] | `0x20` | 1 and up | at least two pointers, sorted by first name |
+//! | [`TreeShard::Entries`] | `0x21` | 0 | entries, sorted by name |
+//! | [`TreeShard::Pointers`] | `0x21` | 1 and up | pointers, sorted by first name |
 //!
-//! Very large directories will be split into shards; until then, a tree is one object.
+//! An item is a list:
+//!
+//! | Item                | Encoding                                              |
+//! |---------------------|-------------------------------------------------------|
+//! | regular file        | `[name, 0, content id, size]`                         |
+//! | executable file     | `[name, 1, content id, size]`                         |
+//! | symlink             | `[name, 2, content id, size]`                         |
+//! | directory           | `[name, 3, tree id, files, dirs, bytes]`              |
+//! | pointer to a shard  | `[first name, 4, shard id, files, dirs, bytes, count]` |
+//!
+//! A pointer's `files`, `dirs` and `bytes` are the totals of the entries below it, summed as
+//! [`Tree::rollup`] sums them; `count` is their number. So the totals of a sharded directory
+//! are the sums over its root's pointers ([`TreeRoot::rollup`]).
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU8;
 
+use crate::Hash;
 use crate::cbor::Value;
 use crate::changeset::FileKind;
-use crate::id::{ContentId, TreeId, TreeKind};
+use crate::id::{ContentId, TreeId, TreeKind, TreeShardId, TreeShardKind};
 use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::Name;
-use crate::schema::{self, MapBuilder, MapReader};
+use crate::schema;
+use crate::shard::{
+    self, BuildError, Builder, Built, LayoutError, Map, MapKind, NewObject, Node, Params,
+    ReadError, Role, Walk,
+};
 
 /// The contents of a directory, by name. See the [module documentation](self).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,6 +101,34 @@ pub struct Rollup {
     pub bytes: u64,
 }
 
+impl Rollup {
+    /// What one entry adds to the totals of its directory.
+    fn of(entry: &Entry) -> Self {
+        match *entry {
+            Entry::File { size, .. } => Self {
+                files: 1,
+                dirs: 0,
+                bytes: size,
+            },
+            Entry::Dir { rollup, .. } => Self {
+                files: rollup.files,
+                dirs: rollup.dirs.saturating_add(1),
+                bytes: rollup.bytes,
+            },
+        }
+    }
+
+    /// The sum, saturating. All the terms are counts, so saturating at each step gives the
+    /// same result in any order: the true sum, or `u64::MAX`.
+    fn add(self, other: Self) -> Self {
+        Self {
+            files: self.files.saturating_add(other.files),
+            dirs: self.dirs.saturating_add(other.dirs),
+            bytes: self.bytes.saturating_add(other.bytes),
+        }
+    }
+}
+
 impl Tree {
     /// The entry called `name`, if any.
     pub fn get(&self, name: &str) -> Option<&Entry> {
@@ -98,42 +157,509 @@ impl Tree {
             })
     }
 
-    fn value(&self) -> Value {
-        let entries = self
-            .entries
-            .iter()
-            .map(|(name, entry)| entry_value(name, entry));
-        MapBuilder::new().list(ENTRIES, entries.collect()).build()
+    /// The identifier of this tree: of its one object if it is small, of its root if it is
+    /// sharded. See [`build`](Self::build).
+    pub fn id(&self) -> TreeId {
+        self.build(|_| {})
     }
 
-    fn from_value(value: Value) -> Result<Self, ObjectError> {
-        let mut map = MapReader::new(value, "tree")?;
-        // Unsorted or repeated names read fine here, and fail the re-encoding check.
-        let entries = map.list(ENTRIES, "tree entries", entry_from_value)?;
-        map.finish()?;
-        Ok(Self {
-            entries: entries.into_iter().collect(),
-        })
+    /// Builds this tree: gives every object it is made of to `sink`, the root last, and
+    /// returns its identifier.
+    pub fn build(&self, sink: impl FnMut(NewObject)) -> TreeId {
+        let mut builder = TreeBuilder::new(sink);
+        for (name, entry) in &self.entries {
+            // The entries of a map come in order, and a valid name gives an entry the rule
+            // bounds.
+            if let Err(error) = builder.push(name.clone(), *entry) {
+                unreachable!("the builder refused an entry of a tree: {error}");
+            }
+        }
+        match builder.finish() {
+            Ok(id) => id,
+            // Only a map with more than 2^254 entries would need 256 levels.
+            Err(error) => unreachable!("the builder refused a tree: {error}"),
+        }
+    }
+
+    /// Reads the whole tree whose id is `root`, with `read`, which gives the bytes of an
+    /// object from its hash. See [`entries`].
+    ///
+    /// # Errors
+    ///
+    /// A [`ReadError`] if an object is missing, or the objects are not a valid layout.
+    pub fn read<R: FnMut(Hash) -> Option<Vec<u8>>>(
+        root: TreeId,
+        read: R,
+    ) -> Result<Self, ReadError> {
+        let entries = entries(root, read).collect::<Result<_, _>>()?;
+        Ok(Self { entries })
     }
 }
 
-impl Object for Tree {
+/// The object a [`TreeId`] names (tag `0x20`): a whole small directory, or the root of a
+/// large one. See the [module documentation](self).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeRoot {
+    /// A directory whose entries fit in one object: its encoding is the one trees have
+    /// always had.
+    Flat(Tree),
+    /// The root of a sharded directory: pointers to the shards of the level below.
+    Sharded {
+        /// The level of the root: 1 above the shards it points to.
+        level: NonZeroU8,
+        /// At least two pointers, sorted by first name.
+        pointers: Vec<TreePointer>,
+    },
+}
+
+impl TreeRoot {
+    /// The level of the root: 0 when it is flat.
+    pub fn level(&self) -> u8 {
+        match self {
+            Self::Flat(_) => 0,
+            Self::Sharded { level, .. } => level.get(),
+        }
+    }
+
+    /// The totals over the whole directory: its entries' if it is flat, its pointers' if it
+    /// is sharded.
+    pub fn rollup(&self) -> Rollup {
+        match self {
+            Self::Flat(tree) => tree.rollup(),
+            Self::Sharded { pointers, .. } => pointers
+                .iter()
+                .fold(Rollup::default(), |sum, pointer| sum.add(pointer.rollup)),
+        }
+    }
+
+    /// Decodes and checks with the constants `params`.
+    pub(crate) fn decode_with(bytes: &[u8], params: Params) -> Result<Self, ObjectError> {
+        let root = object::decode(bytes, Self::from_value)?;
+        match &root {
+            Self::Flat(tree) => {
+                let items = shard::entry_items::<TreeMap>(&tree.entries);
+                shard::check_node(params, Role::Flat, 0, &items)?;
+            }
+            Self::Sharded { level, pointers } => {
+                shard::check_pointers::<TreeMap>(pointers)?;
+                let items = shard::pointer_items::<TreeMap>(pointers);
+                shard::check_node(params, Role::Root, level.get(), &items)?;
+            }
+        }
+        Ok(root)
+    }
+
+    fn from_value(value: Value) -> Result<Self, ObjectError> {
+        // Unsorted or repeated names read fine here, and fail the re-encoding check.
+        Ok(match shard::node_from_value::<TreeMap>(value, "tree")? {
+            Node::Entries(entries) => Self::Flat(Tree {
+                entries: entries.into_iter().collect(),
+            }),
+            Node::Pointers(level, pointers) => Self::Sharded { level, pointers },
+        })
+    }
+
+    fn into_node(self) -> Node<TreeMap> {
+        match self {
+            Self::Flat(tree) => Node::Entries(tree.entries.into_iter().collect()),
+            Self::Sharded { level, pointers } => Node::Pointers(level, pointers),
+        }
+    }
+}
+
+impl Object for TreeRoot {
     const TYPE: ObjectType = ObjectType::Tree;
     type Kind = TreeKind;
 
     fn to_bytes(&self) -> Vec<u8> {
-        object::encode(Self::TYPE, &self.value())
+        match self {
+            Self::Flat(tree) => shard::encode_node(Self::TYPE, 0, entry_values(&tree.entries)),
+            Self::Sharded { level, pointers } => {
+                shard::encode_node(Self::TYPE, level.get(), pointer_values(pointers))
+            }
+        }
     }
 
     fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
-        object::decode(bytes, Self::from_value)
+        Self::decode_with(bytes, Params::of(MapKind::Tree))
     }
 }
 
-const ENTRIES: u64 = 0;
+/// A node of a large directory below its root (tag `0x21`). See the
+/// [module documentation](self).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeShard {
+    /// A shard of level 0: entries, at least one.
+    Entries(BTreeMap<Name, Entry>),
+    /// A shard above level 0: pointers to the shards of the level below, at least one.
+    Pointers {
+        /// The level of the shard.
+        level: NonZeroU8,
+        /// The pointers, sorted by first name.
+        pointers: Vec<TreePointer>,
+    },
+}
+
+impl TreeShard {
+    /// The level of the shard.
+    pub fn level(&self) -> u8 {
+        match self {
+            Self::Entries(_) => 0,
+            Self::Pointers { level, .. } => level.get(),
+        }
+    }
+
+    /// Decodes and checks with the constants `params`.
+    pub(crate) fn decode_with(bytes: &[u8], params: Params) -> Result<Self, ObjectError> {
+        let shard = object::decode(bytes, Self::from_value)?;
+        match &shard {
+            Self::Entries(entries) => {
+                let items = shard::entry_items::<TreeMap>(entries);
+                shard::check_node(params, Role::Node, 0, &items)?;
+            }
+            Self::Pointers { level, pointers } => {
+                shard::check_pointers::<TreeMap>(pointers)?;
+                let items = shard::pointer_items::<TreeMap>(pointers);
+                shard::check_node(params, Role::Node, level.get(), &items)?;
+            }
+        }
+        Ok(shard)
+    }
+
+    fn from_value(value: Value) -> Result<Self, ObjectError> {
+        Ok(
+            match shard::node_from_value::<TreeMap>(value, "tree shard")? {
+                Node::Entries(entries) => Self::Entries(entries.into_iter().collect()),
+                Node::Pointers(level, pointers) => Self::Pointers { level, pointers },
+            },
+        )
+    }
+
+    fn into_node(self) -> Node<TreeMap> {
+        match self {
+            Self::Entries(entries) => Node::Entries(entries.into_iter().collect()),
+            Self::Pointers { level, pointers } => Node::Pointers(level, pointers),
+        }
+    }
+}
+
+impl Object for TreeShard {
+    const TYPE: ObjectType = ObjectType::TreeShard;
+    type Kind = TreeShardKind;
+
+    fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Entries(entries) => shard::encode_node(Self::TYPE, 0, entry_values(entries)),
+            Self::Pointers { level, pointers } => {
+                shard::encode_node(Self::TYPE, level.get(), pointer_values(pointers))
+            }
+        }
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self, ObjectError> {
+        Self::decode_with(bytes, Params::of(MapKind::Tree))
+    }
+}
+
+/// A pointer to a shard of the level below, in a root or a shard above level 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreePointer {
+    /// The first name in the shard.
+    pub first: Name,
+    /// The shard.
+    pub shard: TreeShardId,
+    /// The totals of the entries below, summed as [`Tree::rollup`] sums them.
+    pub rollup: Rollup,
+    /// The number of entries below.
+    pub count: u64,
+}
+
+impl TreePointer {
+    /// The size of the pointer as an item: the length of its encoding.
+    pub fn size(&self) -> usize {
+        shard::encoded_len(&pointer_value(self))
+    }
+}
+
+/// The size of an entry as an item: the length of its encoding.
+pub fn entry_size(name: &Name, entry: &Entry) -> usize {
+    shard::encoded_len(&entry_value(name, entry))
+}
+
+/// Builds a tree from its entries, given in order, and gives the objects it makes to a sink.
+///
+/// Whatever the size of the directory, it holds at most two nodes per level in memory. Its
+/// result is the layout of the [`shard`] rule: the same entries always give the
+/// same objects and the same id.
+///
+/// ```
+/// use urd_types::Hash;
+/// use urd_types::changeset::FileKind;
+/// use urd_types::id::ContentId;
+/// use urd_types::path::Name;
+/// use urd_types::tree::{Entry, TreeBuilder};
+///
+/// let mut objects = Vec::new();
+/// let mut builder = TreeBuilder::new(|object| objects.push(object));
+/// let file = Entry::File {
+///     content: ContentId::from_hash(Hash::from_bytes([1; 32])),
+///     size: 3,
+///     kind: FileKind::Regular,
+/// };
+/// builder.push(Name::new("a.txt")?, file)?;
+/// builder.push(Name::new("b.txt")?, file)?;
+/// let id = builder.finish()?;
+/// // A small directory is one object.
+/// assert_eq!(objects.len(), 1);
+/// assert_eq!(objects[0].hash, id.hash());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub struct TreeBuilder<S> {
+    inner: Builder<TreeMap, S>,
+}
+
+impl<S: FnMut(NewObject)> TreeBuilder<S> {
+    /// A builder of an empty directory, that gives the objects it makes to `sink`.
+    pub fn new(sink: S) -> Self {
+        Self::with_params(Params::of(MapKind::Tree), sink)
+    }
+
+    /// A builder that applies the rule with other constants (in tests).
+    pub(crate) fn with_params(params: Params, sink: S) -> Self {
+        Self {
+            inner: Builder::new(params, sink),
+        }
+    }
+
+    /// Adds the next entry. Shards finished on the way go to the sink.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::OutOfOrder`] if `name` does not come after the previous name. The
+    /// builder is then unchanged.
+    pub fn push(&mut self, name: Name, entry: Entry) -> Result<(), BuildError> {
+        self.inner.push(name, &entry)
+    }
+
+    /// The totals of the entries added so far.
+    pub fn rollup(&self) -> Rollup {
+        self.inner.totals().rollup
+    }
+
+    /// The number of entries added so far.
+    pub fn count(&self) -> u64 {
+        self.inner.totals().count
+    }
+
+    /// Ends the build: gives the last objects to the sink, the root last, and returns the
+    /// tree's id.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::TooDeep`], for a map no memory can hold.
+    pub fn finish(self) -> Result<TreeId, BuildError> {
+        let (built, mut sink) = self.inner.finish()?;
+        let bytes = match built {
+            Built::Flat(values) => shard::encode_node(ObjectType::Tree, 0, values),
+            Built::Sharded(root) => root,
+        };
+        let hash = ObjectType::Tree.hash(&bytes);
+        sink(NewObject {
+            ty: ObjectType::Tree,
+            hash,
+            bytes,
+        });
+        Ok(TreeId::from_hash(hash))
+    }
+}
+
+/// The entries of the tree whose id is `root`, in order, read with `read`, which gives the
+/// bytes of an object from its hash.
+///
+/// It reads one node at a time, and holds one per level. On the way, it checks each object
+/// against its hash, each node alone, and each node against the pointer to it and its place
+/// in the layout (see [`shard`]). Having read everything, it has checked the
+/// whole layout. After an error, it gives nothing more.
+pub fn entries<R: FnMut(Hash) -> Option<Vec<u8>>>(root: TreeId, read: R) -> TreeEntries<R> {
+    TreeEntries {
+        walk: Walk::new(Params::of(MapKind::Tree), root.hash(), read),
+    }
+}
+
+/// The iterator of [`entries`].
+pub struct TreeEntries<R> {
+    walk: Walk<TreeMap, R>,
+}
+
+impl<R: FnMut(Hash) -> Option<Vec<u8>>> Iterator for TreeEntries<R> {
+    type Item = Result<(Name, Entry), ReadError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.walk.next()
+    }
+}
+
+/// The entry `name` of the tree whose id is `root`, read with `read`: one object per level.
+///
+/// Each node on the way is checked as [`entries`] checks it. A lookup does not read the rest
+/// of the tree, so it can't see what is wrong elsewhere.
+///
+/// # Errors
+///
+/// A [`ReadError`] if an object on the way is missing or wrong.
+pub fn lookup<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    root: TreeId,
+    name: &str,
+    read: R,
+) -> Result<Option<Entry>, ReadError> {
+    shard::lookup::<TreeMap, str, R>(Params::of(MapKind::Tree), root.hash(), name, read)
+}
+
+/// Checks that the tree whose id is `root` is laid out as the rule says: that building it
+/// again from its entries gives the same root. This is the definition of a right layout, and
+/// the check to run on a tree received from elsewhere.
+///
+/// # Errors
+///
+/// A [`ReadError`]: whatever reading the entries finds, or [`LayoutError::Rebuilt`].
+pub fn check_layout<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    root: TreeId,
+    read: R,
+) -> Result<(), ReadError> {
+    check_layout_with(Params::of(MapKind::Tree), root, read)
+}
+
+/// [`check_layout`] with the constants `params`.
+pub(crate) fn check_layout_with<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    params: Params,
+    root: TreeId,
+    read: R,
+) -> Result<(), ReadError> {
+    let mut builder = TreeBuilder::with_params(params, |_| {});
+    for entry in Walk::<TreeMap, R>::new(params, root.hash(), read) {
+        let (name, entry) = entry?;
+        builder.push(name, entry).map_err(ReadError::Rebuild)?;
+    }
+    if builder.finish().map_err(ReadError::Rebuild)? == root {
+        Ok(())
+    } else {
+        Err(ReadError::Layout {
+            hash: root.hash(),
+            error: LayoutError::Rebuilt,
+        })
+    }
+}
+
+/// Trees, as the code shared by sharded maps sees them.
+pub(crate) enum TreeMap {}
+
+/// What a pointer of a tree counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Totals {
+    rollup: Rollup,
+    count: u64,
+}
+
+impl Map for TreeMap {
+    const ROOT_TYPE: ObjectType = ObjectType::Tree;
+    const SHARD_TYPE: ObjectType = ObjectType::TreeShard;
+
+    type Key = Name;
+    type Value = Entry;
+    type Totals = Totals;
+    type Pointer = TreePointer;
+
+    fn key_bytes(key: &Name) -> &[u8] {
+        key.as_str().as_bytes()
+    }
+
+    fn entry_value(key: &Name, value: &Entry) -> Value {
+        entry_value(key, value)
+    }
+
+    fn entry_from_value(value: Value) -> Result<(Name, Entry), ObjectError> {
+        entry_from_value(value)
+    }
+
+    fn entry_totals(value: &Entry) -> Totals {
+        Totals {
+            rollup: Rollup::of(value),
+            count: 1,
+        }
+    }
+
+    fn add(a: Totals, b: Totals) -> Totals {
+        Totals {
+            rollup: a.rollup.add(b.rollup),
+            count: a.count.saturating_add(b.count),
+        }
+    }
+
+    fn count(totals: Totals) -> u64 {
+        totals.count
+    }
+
+    fn pointer(first: Name, id: Hash, totals: Totals) -> TreePointer {
+        TreePointer {
+            first,
+            shard: TreeShardId::from_hash(id),
+            rollup: totals.rollup,
+            count: totals.count,
+        }
+    }
+
+    fn first(pointer: &TreePointer) -> &Name {
+        &pointer.first
+    }
+
+    fn id(pointer: &TreePointer) -> Hash {
+        pointer.shard.hash()
+    }
+
+    fn totals(pointer: &TreePointer) -> Totals {
+        Totals {
+            rollup: pointer.rollup,
+            count: pointer.count,
+        }
+    }
+
+    fn pointer_value(pointer: &TreePointer) -> Value {
+        pointer_value(pointer)
+    }
+
+    fn pointer_from_value(value: Value) -> Result<TreePointer, ObjectError> {
+        pointer_from_value(value)
+    }
+
+    fn looks_like_pointer(value: &Value) -> bool {
+        matches!(value, Value::Array(items) if items.get(1) == Some(&Value::Unsigned(POINTER)))
+    }
+
+    fn decode_root(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError> {
+        TreeRoot::decode_with(bytes, params).map(TreeRoot::into_node)
+    }
+
+    fn decode_shard(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError> {
+        TreeShard::decode_with(bytes, params).map(TreeShard::into_node)
+    }
+}
 
 /// The entry type of a directory; file kinds use their own codes, 0 to 2.
 const DIR: u64 = 3;
+
+/// The entry type of a pointer to a shard.
+const POINTER: u64 = 4;
+
+fn entry_values(entries: &BTreeMap<Name, Entry>) -> Vec<Value> {
+    entries
+        .iter()
+        .map(|(name, entry)| entry_value(name, entry))
+        .collect()
+}
+
+fn pointer_values(pointers: &[TreePointer]) -> Vec<Value> {
+    pointers.iter().map(pointer_value).collect()
+}
 
 fn entry_value(name: &Name, entry: &Entry) -> Value {
     let name = Value::Text(name.as_str().to_owned());
@@ -190,4 +716,34 @@ fn entry_from_value(value: Value) -> Result<(Name, Entry), ObjectError> {
         }
     };
     Ok((name, entry))
+}
+
+fn pointer_value(pointer: &TreePointer) -> Value {
+    Value::Array(vec![
+        Value::Text(pointer.first.as_str().to_owned()),
+        Value::Unsigned(POINTER),
+        schema::hash_value(pointer.shard.hash()),
+        Value::Unsigned(pointer.rollup.files),
+        Value::Unsigned(pointer.rollup.dirs),
+        Value::Unsigned(pointer.rollup.bytes),
+        Value::Unsigned(pointer.count),
+    ])
+}
+
+fn pointer_from_value(value: Value) -> Result<TreePointer, ObjectError> {
+    const WHAT: &str = "tree pointer";
+    let [first, code, shard, files, dirs, bytes, count] = schema::tuple(value, WHAT)?;
+    if code != Value::Unsigned(POINTER) {
+        return Err(ObjectError::Malformed(WHAT));
+    }
+    Ok(TreePointer {
+        first: Name::new(schema::text(first, "tree pointer name")?)?,
+        shard: TreeShardId::from_hash(schema::hash(shard, "tree pointer id")?),
+        rollup: Rollup {
+            files: schema::unsigned(&files, "rollup")?,
+            dirs: schema::unsigned(&dirs, "rollup")?,
+            bytes: schema::unsigned(&bytes, "rollup")?,
+        },
+        count: schema::unsigned(&count, "tree pointer count")?,
+    })
 }

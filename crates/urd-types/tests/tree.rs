@@ -9,7 +9,7 @@ use urd_types::changeset::FileKind;
 use urd_types::id::{ContentId, TreeId};
 use urd_types::object::{Object, ObjectError, ObjectType};
 use urd_types::path::{Name, PathError};
-use urd_types::tree::{Entry, Rollup, Tree};
+use urd_types::tree::{Entry, Rollup, Tree, TreeRoot};
 
 /// Parses a hex string, ignoring spaces. `{xx*n}` stands for the byte `xx` repeated `n` times.
 fn hex(s: &str) -> Vec<u8> {
@@ -52,21 +52,23 @@ fn tree(entries: Vec<(&str, Entry)>) -> Tree {
     }
 }
 
+/// A small tree is one object, its root.
 fn check(tree: &Tree, bytes: &str) {
     let bytes = hex(bytes);
-    assert_eq!(tree.to_bytes(), bytes, "encoding of {tree:#?}");
-    assert_eq!(Tree::from_bytes(&bytes).unwrap(), *tree);
+    let root = TreeRoot::Flat(tree.clone());
+    assert_eq!(root.to_bytes(), bytes, "encoding of {tree:#?}");
+    assert_eq!(TreeRoot::from_bytes(&bytes).unwrap(), root);
     assert_eq!(tree.id(), TreeId::of(&bytes));
 }
 
 fn rejects(bytes: &str) -> ObjectError {
-    Tree::from_bytes(&hex(bytes)).unwrap_err()
+    TreeRoot::from_bytes(&hex(bytes)).unwrap_err()
 }
 
 #[test]
 fn empty_tree() {
     check(&Tree::default(), "20 01 a0");
-    assert_eq!(Tree::TYPE, ObjectType::Tree);
+    assert_eq!(TreeRoot::TYPE, ObjectType::Tree);
     assert_eq!(Tree::default().rollup(), Rollup::default());
 }
 
@@ -136,7 +138,7 @@ fn rejects_unsorted_duplicated_or_empty_entries() {
     );
     // Names sort bytewise: "B" (0x42) before "a" (0x61).
     let upper_b = "84 6142 00 5820 {22*32} 05";
-    assert!(Tree::from_bytes(&hex(&format!("20 01 a1 00 82 {upper_b} {a}"))).is_ok());
+    assert!(TreeRoot::from_bytes(&hex(&format!("20 01 a1 00 82 {upper_b} {a}"))).is_ok());
     assert_eq!(
         rejects(&format!("20 01 a1 00 82 {a} {upper_b}")),
         ObjectError::NotCanonical
@@ -178,10 +180,10 @@ fn rejects_malformed_entries() {
         );
     }
     assert_eq!(
-        rejects("20 01 a1 01 80"),
+        rejects("20 01 a1 02 80"),
         ObjectError::UnknownField {
             what: "tree",
-            key: 1
+            key: 2
         }
     );
     assert_eq!(

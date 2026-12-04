@@ -3,7 +3,7 @@
 use urd_types::changeset::{Changeset, Person, Timestamp};
 use urd_types::id::{ChangesetId, ChunkId, ContentId, TreeId};
 use urd_types::object::{FORMAT_VERSION, Object, ObjectType};
-use urd_types::tree::Tree;
+use urd_types::tree::{Tree, TreeRoot};
 use urd_types::{Domain, Hash};
 
 const ALL_TYPES: [ObjectType; 4] = [
@@ -74,7 +74,7 @@ fn structured_objects_start_with_their_tag_and_format_version() {
     assert_eq!(cs.id().hash(), ObjectType::Changeset.hash(&bytes));
 
     let tree = Tree::default();
-    let bytes = tree.to_bytes();
+    let bytes = TreeRoot::Flat(tree.clone()).to_bytes();
     assert_eq!(bytes[..2], [0x20, FORMAT_VERSION]);
     assert_eq!(tree.id(), TreeId::of(&bytes));
 }

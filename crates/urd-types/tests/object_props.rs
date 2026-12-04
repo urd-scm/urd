@@ -13,7 +13,7 @@ use urd_types::changeset::{
 use urd_types::id::{ChangeId, ChangesetId, ContentId, TreeId};
 use urd_types::object::Object;
 use urd_types::path::{Name, RepoPath};
-use urd_types::tree::{Entry, Rollup, Tree};
+use urd_types::tree::{Entry, Rollup, Tree, TreeRoot};
 
 fn hash() -> impl Strategy<Value = Hash> {
     any::<[u8; 32]>().prop_map(Hash::from_bytes)
@@ -211,7 +211,8 @@ proptest! {
 
     #[test]
     fn trees_round_trip(t in tree()) {
-        prop_assert_eq!(Tree::from_bytes(&t.to_bytes()).unwrap(), t);
+        let root = TreeRoot::Flat(t);
+        prop_assert_eq!(TreeRoot::from_bytes(&root.to_bytes()).unwrap(), root);
     }
 
     #[test]
@@ -221,8 +222,8 @@ proptest! {
         byte in any::<u8>(),
         edit in any::<u8>(),
     ) {
-        let bytes = mutate(t.to_bytes(), at, byte, edit);
-        if let Ok(decoded) = Tree::from_bytes(&bytes) {
+        let bytes = mutate(TreeRoot::Flat(t).to_bytes(), at, byte, edit);
+        if let Ok(decoded) = TreeRoot::from_bytes(&bytes) {
             prop_assert_eq!(decoded.to_bytes(), bytes);
         }
     }
@@ -230,6 +231,6 @@ proptest! {
     #[test]
     fn decoding_random_bytes_never_panics(bytes in vec(any::<u8>(), 0..256)) {
         let _ = Changeset::from_bytes(&bytes);
-        let _ = Tree::from_bytes(&bytes);
+        let _ = TreeRoot::from_bytes(&bytes);
     }
 }

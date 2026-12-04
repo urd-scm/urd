@@ -98,10 +98,90 @@
 //!   than one pointer has), so each level has fewer nodes than the one below, and the depth
 //!   grows with the logarithm of the number of entries;
 //! - the layout depends only on the entries.
+//!
+//! # Objects
+//!
+//! Every node is an object with the envelope of [`object`] (a tag byte, the
+//! format version, then canonical CBOR) and the map `{0: [items], 1: level}`. As everywhere,
+//! fields are omitted when empty: the level at 0, the list when it has no item.
+//!
+//! | Object | Tag | Map | Type |
+//! |---|---|---|---|
+//! | flat tree (as always) | `0x20` | `{0: [entries]}` | [`TreeRoot::Flat`] |
+//! | root of a sharded tree | `0x20` | `{0: [pointers], 1: level}`, level ≥ 1 | [`TreeRoot::Sharded`] |
+//! | tree shard, level 0 | `0x21` | `{0: [entries]}` | [`TreeShard::Entries`] |
+//! | tree shard, level ≥ 1 | `0x21` | `{0: [pointers], 1: level}` | [`TreeShard::Pointers`] |
+//!
+//! A tree id always names a `0x20` object, so it always names a whole directory. Entries are
+//! encoded as in a flat tree; a pointer is `[first name, 4, shard id, files, dirs, bytes,
+//! count]` (see [`tree`](crate::tree)). Shards hash in their own domain
+//! ([`TreeShardId`](crate::id::TreeShardId)).
+//!
+//! # What one object proves
+//!
+//! An object is decoded alone, without its neighbours. Decoding refuses everything that can be
+//! seen to be wrong from the object itself:
+//!
+//! - what every object checks: canonical CBOR, known fields, sorted and distinct keys, valid
+//!   names and paths;
+//! - the level: absent means 0; written, it is 1 to 255 ([`ShardError::Level`]);
+//! - at level 0 every item is an entry, above it every item is a pointer
+//!   ([`ShardError::PointerAtLevelZero`], [`ShardError::EntryAboveLevelZero`]), and a pointer
+//!   counts at least one entry ([`ShardError::ZeroCount`]);
+//! - a shard is never empty ([`ShardError::Empty`]), and the root of a sharded tree has at
+//!   least two pointers ([`ShardError::TooFewPointers`]);
+//! - the sizes of the items sum to at most [`LIMIT`], in a flat map too
+//!   ([`ShardError::TooLarge`]): a larger map must be sharded;
+//! - **no early cut**: in every object but a flat map, scanning the items with the cut rule
+//!   from the first, no item before the last ends the node ([`ShardError::EarlyCut`]).
+//!
+//! What one object can't show, a reader that walks down from a root checks, with the errors of
+//! [`LayoutError`]:
+//!
+//! - that the bytes it was given hash to the id it asked for;
+//! - each pointer against the node it names: the node's level is one below the pointer's, its
+//!   first key is the pointer's, and its count and totals are the pointer's;
+//! - that every node but the last of its level is **closed**: the cut rule ends it at its last
+//!   item. The last node of each level is the one the root reaches through last pointers only;
+//! - that a node's keys all come before the first key of the next pointer;
+//! - having read every entry of a sharded map, that their sizes pass [`LIMIT`]: a smaller map
+//!   must be flat.
+//!
+//! So reading a whole map checks its whole layout. But the definition is simpler: **a layout
+//! is right exactly when building it again from its entries gives the same root**.
+//! [`tree::check_layout`](crate::tree::check_layout) does exactly that. It is the check a
+//! server runs on a sharded map it receives, since two layouts of the same entries would give
+//! the same directory two ids.
+//!
+//! # Building and reading
+//!
+//! A builder ([`TreeBuilder`]) takes the entries in order and gives each finished object to a
+//! sink, as a [`NewObject`]; it keeps at most two nodes per level in memory. A reader takes a
+//! root and a function that returns the bytes of an object from its hash:
+//! [`tree::entries`](crate::tree::entries) iterates over the entries, and
+//! [`tree::lookup`](crate::tree::lookup) finds one, reading one node per level. [`Cutter`] is
+//! the rule alone, for code that updates a stored map in place.
+//!
+//! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
+//! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded
+//! [`TreeShard::Entries`]: crate::tree::TreeShard::Entries
+//! [`TreeShard::Pointers`]: crate::tree::TreeShard::Pointers
+//! [`TreeBuilder`]: crate::tree::TreeBuilder
+
+mod build;
+mod read;
 
 use std::fmt;
+use std::num::NonZeroU8;
 
+use crate::Hash;
+use crate::cbor::Value;
+use crate::object::{self, ObjectError, ObjectType};
 use crate::path::MAX_PATH_LEN;
+use crate::schema::{self, MapBuilder, MapReader};
+
+pub(crate) use build::{Builder, Built};
+pub(crate) use read::{Walk, lookup};
 
 /// The most bytes of items in one object: the sum of the sizes of a node's items, and of the
 /// entries of a flat map.
@@ -233,28 +313,12 @@ impl Cutter {
     /// `size` is over the [largest item](MapKind::largest_item), [`ShardError::KeyTooLong`]
     /// if the key is longer than [`MAX_KEY_LEN`]. The item is then not counted.
     pub fn push(&mut self, key: &[u8], size: usize) -> Result<bool, ShardError> {
-        let Params {
-            limit,
-            minimum,
-            unit,
-            largest_item,
-        } = self.params;
-        if size > largest_item {
-            return Err(ShardError::ItemTooLarge { size });
-        }
-        if key.len() > MAX_KEY_LEN {
-            return Err(ShardError::KeyTooLong { len: key.len() });
-        }
-        // Real constants can't overflow (see `threshold`); the small ones of tests could, with
-        // keys longer than any they use.
-        let threshold = unit
-            .checked_mul((key.len() + ENTRY_ESTIMATE) as u64)
-            .ok_or(ShardError::KeyTooLong { len: key.len() })?;
+        let threshold = self.params.check_item(key, size)?;
         self.size += size;
         self.count += 1;
-        let forced = self.size > limit - largest_item;
+        let forced = self.size > self.params.limit - self.params.largest_item;
         let ends = forced
-            || (self.size >= minimum
+            || (self.size >= self.params.minimum
                 && (self.level == 0 || self.count >= 2)
                 && boundary_hash(self.level, key) < threshold);
         if ends {
@@ -309,11 +373,61 @@ impl Params {
             largest_item: kind.largest_item(),
         }
     }
+
+    /// Checks that the rule bounds an item, and gives the threshold of its hash test.
+    pub(crate) fn check_item(self, key: &[u8], size: usize) -> Result<u64, ShardError> {
+        if size > self.largest_item {
+            return Err(ShardError::ItemTooLarge { size });
+        }
+        let len = key.len();
+        if len > MAX_KEY_LEN {
+            return Err(ShardError::KeyTooLong { len });
+        }
+        // The real constants can't overflow (see `threshold`); the small ones of tests could,
+        // with keys longer than any they use.
+        self.unit
+            .checked_mul((len + ENTRY_ESTIMATE) as u64)
+            .ok_or(ShardError::KeyTooLong { len })
+    }
 }
 
-/// A rule of sharded maps that an item or an object breaks.
+/// An object a builder made, for its caller to store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewObject {
+    /// Its type.
+    pub ty: ObjectType,
+    /// Its identifier, as a plain hash: `ty.hash(&bytes)`.
+    pub hash: Hash,
+    /// Its bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// A rule of sharded maps that an item or an object breaks. See the
+/// [module documentation](self).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShardError {
+    /// A written level that is not 1 to 255: level 0 is written by omitting it.
+    Level(u64),
+    /// A pointer in a node of level 0, where every item is an entry.
+    PointerAtLevelZero,
+    /// An entry in a node above level 0, where every item is a pointer.
+    EntryAboveLevelZero,
+    /// A pointer that counts no entry.
+    ZeroCount,
+    /// A shard, or a node of a list of file changes, with no item.
+    Empty,
+    /// The root of a sharded tree with fewer than two pointers.
+    TooFewPointers,
+    /// Items whose sizes sum to more than [`LIMIT`]: a map this large is sharded.
+    TooLarge {
+        /// The sum of the sizes of the items.
+        size: usize,
+    },
+    /// The cut rule ends the node before its last item.
+    EarlyCut {
+        /// The position of the item that ends the node, from 0.
+        index: usize,
+    },
     /// An item larger than the [largest item](MapKind::largest_item) of its map.
     ItemTooLarge {
         /// Its size in bytes.
@@ -329,6 +443,28 @@ pub enum ShardError {
 impl fmt::Display for ShardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Level(level) => write!(f, "level {level} is written, but must be 1 to 255"),
+            Self::PointerAtLevelZero => {
+                f.write_str("a pointer at level 0, where items are entries")
+            }
+            Self::EntryAboveLevelZero => {
+                f.write_str("an entry above level 0, where items are pointers")
+            }
+            Self::ZeroCount => f.write_str("a pointer that counts no entry"),
+            Self::Empty => f.write_str("a node with no item"),
+            Self::TooFewPointers => {
+                f.write_str("the root of a sharded tree has one pointer or none")
+            }
+            Self::TooLarge { size } => write!(
+                f,
+                "items of {size} bytes in all, more than {LIMIT}: a map this large is sharded"
+            ),
+            Self::EarlyCut { index } => {
+                write!(
+                    f,
+                    "the cut rule ends the node at item {index}, before its last"
+                )
+            }
             Self::ItemTooLarge { size } => {
                 write!(
                     f,
@@ -343,3 +479,409 @@ impl fmt::Display for ShardError {
 }
 
 impl std::error::Error for ShardError {}
+
+/// Why a builder refused an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildError {
+    /// An entry whose key does not come after the previous one: entries go in in order, each
+    /// key once.
+    OutOfOrder {
+        /// The previous key, as text.
+        previous: String,
+        /// The key refused, as text.
+        key: String,
+    },
+    /// An entry the rule does not bound. No valid entry is.
+    Item(ShardError),
+    /// More than 255 levels. No map that fits in memory has as many.
+    TooDeep,
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfOrder { previous, key } => {
+                write!(f, "`{key}` comes after `{previous}`, not before")
+            }
+            Self::Item(error) => write!(f, "invalid entry: {error}"),
+            Self::TooDeep => f.write_str("more than 255 levels"),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Item(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Why a sharded map can't be read back, or is not laid out as the rule says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// The read function has no object with this hash.
+    Missing(Hash),
+    /// The bytes the read function gave for this hash don't hash to it.
+    WrongHash(Hash),
+    /// The object with this hash doesn't decode.
+    Object {
+        /// The object's hash.
+        hash: Hash,
+        /// Why it doesn't decode.
+        error: ObjectError,
+    },
+    /// The object with this hash decodes, but has no place there in a layout.
+    Layout {
+        /// The object's hash.
+        hash: Hash,
+        /// What is wrong.
+        error: LayoutError,
+    },
+    /// Building the map again from its entries failed.
+    Rebuild(BuildError),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing(hash) => write!(f, "object {hash} is missing"),
+            Self::WrongHash(hash) => {
+                write!(f, "the bytes given for object {hash} don't hash to it")
+            }
+            Self::Object { hash, error } => write!(f, "object {hash}: {error}"),
+            Self::Layout { hash, error } => write!(f, "object {hash}: {error}"),
+            Self::Rebuild(error) => write!(f, "building the map again: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Object { error, .. } => Some(error),
+            Self::Layout { error, .. } => Some(error),
+            Self::Rebuild(error) => Some(error),
+            Self::Missing(_) | Self::WrongHash(_) => None,
+        }
+    }
+}
+
+/// How a node that decodes alone breaks the layout around it. See the
+/// [module documentation](self).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutError {
+    /// The node's level is not one below the level of the pointer to it.
+    Level {
+        /// The level the pointer implies.
+        expected: u8,
+        /// The node's level.
+        found: u8,
+    },
+    /// The node's first key is not the pointer's.
+    FirstKey,
+    /// The node's count or totals are not the pointer's.
+    Totals,
+    /// The node is not the last of its level, but the cut rule does not end it at its last
+    /// item.
+    NotClosed,
+    /// A key of the node comes at or after the first key of the next pointer.
+    OutOfOrder,
+    /// A sharded map whose entries fit in one object: it must be flat.
+    Flat,
+    /// Building the map again from its entries gives another root.
+    Rebuilt,
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Level { expected, found } => {
+                write!(
+                    f,
+                    "a node of level {found} where level {expected} is expected"
+                )
+            }
+            Self::FirstKey => {
+                f.write_str("the first key is not the one of the pointer to the node")
+            }
+            Self::Totals => f.write_str("the totals are not the ones of the pointer to the node"),
+            Self::NotClosed => {
+                f.write_str("a node that is not the last of its level, but does not end at a cut")
+            }
+            Self::OutOfOrder => f.write_str("a key at or past the first key of the next node"),
+            Self::Flat => f.write_str("a sharded map whose entries fit in one object"),
+            Self::Rebuilt => f.write_str("building the map from its entries gives another root"),
+        }
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+// What the two maps share: the encoding of nodes, the checks of one node, building and
+// reading.
+
+/// The field of a node's items.
+const ITEMS: u64 = 0;
+/// The field of a node's level.
+const LEVEL: u64 = 1;
+
+/// The bytes of a node of type `ty`: `{0: items, 1: level}`, the level omitted at 0, the list
+/// when it is empty.
+pub(crate) fn encode_node(ty: ObjectType, level: u8, items: Vec<Value>) -> Vec<u8> {
+    let level = (level > 0).then(|| Value::Unsigned(level.into()));
+    let value = MapBuilder::new()
+        .list(ITEMS, items)
+        .optional(LEVEL, level)
+        .build();
+    object::encode(ty, &value)
+}
+
+/// The size of an item: the length of its encoding.
+pub(crate) fn encoded_len(value: &Value) -> usize {
+    object::encode_value(value).len()
+}
+
+/// Reads the fields of a node, and its items as entries or pointers, as its level says.
+///
+/// An item that reads as the other kind is refused as such; one that reads as neither is
+/// malformed.
+pub(crate) fn node_from_value<M: Map>(
+    value: Value,
+    what: &'static str,
+) -> Result<Node<M>, ObjectError> {
+    let mut map = MapReader::new(value, what)?;
+    let items = map.list(ITEMS, what, Ok)?;
+    let level = match map.optional(LEVEL)? {
+        None => None,
+        Some(level) => {
+            let level = schema::unsigned(&level, "node level")?;
+            let written = u8::try_from(level).ok().and_then(NonZeroU8::new);
+            Some(written.ok_or(ShardError::Level(level))?)
+        }
+    };
+    map.finish()?;
+    match level {
+        None => items
+            .into_iter()
+            .map(|item| {
+                if M::looks_like_pointer(&item) && M::pointer_from_value(item.clone()).is_ok() {
+                    return Err(ShardError::PointerAtLevelZero.into());
+                }
+                M::entry_from_value(item)
+            })
+            .collect::<Result<_, _>>()
+            .map(Node::Entries),
+        Some(level) => items
+            .into_iter()
+            .map(|item| {
+                if !M::looks_like_pointer(&item) && M::entry_from_value(item.clone()).is_ok() {
+                    return Err(ShardError::EntryAboveLevelZero.into());
+                }
+                M::pointer_from_value(item)
+            })
+            .collect::<Result<_, _>>()
+            .map(|pointers| Node::Pointers(level, pointers)),
+    }
+}
+
+/// What a node is, for the rules that depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// A whole map in one list: a flat tree, or the inline file changes of a changeset.
+    Flat,
+    /// The root of a sharded tree: it has a level, and at least two pointers.
+    Root,
+    /// Any other node: a tree shard, or a node of a list of file changes.
+    Node,
+}
+
+/// Checks the rules of one node that need only the keys and sizes of its items: not empty,
+/// within the limit, and, but for a flat map, no early cut.
+pub(crate) fn check_node(
+    params: Params,
+    role: Role,
+    level: u8,
+    items: &[(&[u8], usize)],
+) -> Result<(), ShardError> {
+    match role {
+        Role::Root if items.len() < 2 => return Err(ShardError::TooFewPointers),
+        Role::Node if items.is_empty() => return Err(ShardError::Empty),
+        Role::Flat | Role::Root | Role::Node => {}
+    }
+    let size = items.iter().map(|&(_, size)| size).sum();
+    if size > params.limit {
+        return Err(ShardError::TooLarge { size });
+    }
+    if role != Role::Flat
+        && let Some(index) = first_cut(params, level, items)?
+        && index + 1 < items.len()
+    {
+        return Err(ShardError::EarlyCut { index });
+    }
+    Ok(())
+}
+
+/// The position of the first item at which the cut rule ends a node that starts with
+/// `items`, if any.
+pub(crate) fn first_cut(
+    params: Params,
+    level: u8,
+    items: &[(&[u8], usize)],
+) -> Result<Option<usize>, ShardError> {
+    let mut cutter = Cutter::with_params(params, level);
+    for (index, &(key, size)) in items.iter().enumerate() {
+        if cutter.push(key, size)? {
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
+}
+
+/// The keys and sizes of entries.
+pub(crate) fn entry_items<'a, M: Map + 'a>(
+    entries: impl IntoIterator<Item = (&'a M::Key, &'a M::Value)>,
+) -> Vec<(&'a [u8], usize)> {
+    entries
+        .into_iter()
+        .map(|(key, value)| (M::key_bytes(key), encoded_len(&M::entry_value(key, value))))
+        .collect()
+}
+
+/// The keys and sizes of pointers.
+pub(crate) fn pointer_items<M: Map>(pointers: &[M::Pointer]) -> Vec<(&[u8], usize)> {
+    pointers
+        .iter()
+        .map(|pointer| {
+            let key = M::key_bytes(M::first(pointer));
+            (key, encoded_len(&M::pointer_value(pointer)))
+        })
+        .collect()
+}
+
+/// Checks what pointers must be alone: sorted by first key, each key once, each counting at
+/// least one entry.
+pub(crate) fn check_pointers<M: Map>(pointers: &[M::Pointer]) -> Result<(), ObjectError> {
+    if !pointers.is_sorted_by(|a, b| M::first(a) < M::first(b)) {
+        return Err(ObjectError::NotCanonical);
+    }
+    if pointers
+        .iter()
+        .any(|pointer| M::count(M::totals(pointer)) == 0)
+    {
+        return Err(ShardError::ZeroCount.into());
+    }
+    Ok(())
+}
+
+/// One of the two sharded maps, as the code they share sees it.
+pub(crate) trait Map: Sized {
+    /// The type of the object a root id names.
+    const ROOT_TYPE: ObjectType;
+    /// The type of the other nodes.
+    const SHARD_TYPE: ObjectType;
+
+    /// The key of an entry.
+    type Key: Ord + Clone + fmt::Display + 'static;
+    /// The value of an entry.
+    type Value: Clone + 'static;
+    /// What a pointer counts of the entries below it.
+    type Totals: Copy + Default + PartialEq;
+    /// A pointer to a node of the level below.
+    type Pointer: Clone + 'static;
+
+    /// The key as bytes, for the hash test.
+    fn key_bytes(key: &Self::Key) -> &[u8];
+    /// The encoding of an entry.
+    fn entry_value(key: &Self::Key, value: &Self::Value) -> Value;
+    /// Decodes an entry.
+    fn entry_from_value(value: Value) -> Result<(Self::Key, Self::Value), ObjectError>;
+    /// The totals of one entry.
+    fn entry_totals(value: &Self::Value) -> Self::Totals;
+    /// The sum of two totals, saturating.
+    fn add(a: Self::Totals, b: Self::Totals) -> Self::Totals;
+    /// The number of entries counted.
+    fn count(totals: Self::Totals) -> u64;
+    /// A pointer to the node `id`, whose first key is `first`.
+    fn pointer(first: Self::Key, id: Hash, totals: Self::Totals) -> Self::Pointer;
+    /// The first key of the node a pointer names.
+    fn first(pointer: &Self::Pointer) -> &Self::Key;
+    /// The node a pointer names.
+    fn id(pointer: &Self::Pointer) -> Hash;
+    /// The totals of the entries below a pointer.
+    fn totals(pointer: &Self::Pointer) -> Self::Totals;
+    /// The encoding of a pointer.
+    fn pointer_value(pointer: &Self::Pointer) -> Value;
+    /// Decodes a pointer.
+    fn pointer_from_value(value: Value) -> Result<Self::Pointer, ObjectError>;
+    /// Whether an item has the shape of a pointer rather than of an entry.
+    fn looks_like_pointer(value: &Value) -> bool;
+    /// Decodes the object a root id names, alone.
+    fn decode_root(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError>;
+    /// Decodes a node below the root, alone.
+    fn decode_shard(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError>;
+}
+
+/// An entry of a map: its key and its value.
+pub(crate) type EntryOf<M> = (<M as Map>::Key, <M as Map>::Value);
+
+/// A decoded node of a map: entries at level 0, pointers above.
+pub(crate) enum Node<M: Map> {
+    /// The entries of a node of level 0, or of a flat map.
+    Entries(Vec<(M::Key, M::Value)>),
+    /// The pointers of a node above level 0.
+    Pointers(NonZeroU8, Vec<M::Pointer>),
+}
+
+impl<M: Map> Node<M> {
+    /// The node's level.
+    pub(crate) fn level(&self) -> u8 {
+        match self {
+            Self::Entries(_) => 0,
+            Self::Pointers(level, _) => level.get(),
+        }
+    }
+
+    /// The key of the first item.
+    fn first_key(&self) -> Option<&M::Key> {
+        match self {
+            Self::Entries(entries) => entries.first().map(|(key, _)| key),
+            Self::Pointers(_, pointers) => pointers.first().map(M::first),
+        }
+    }
+
+    /// The key of the last item.
+    fn last_key(&self) -> Option<&M::Key> {
+        match self {
+            Self::Entries(entries) => entries.last().map(|(key, _)| key),
+            Self::Pointers(_, pointers) => pointers.last().map(M::first),
+        }
+    }
+
+    /// The totals of the entries in and below the node.
+    fn totals(&self) -> M::Totals {
+        match self {
+            Self::Entries(entries) => entries
+                .iter()
+                .fold(M::Totals::default(), |sum, (_, value)| {
+                    M::add(sum, M::entry_totals(value))
+                }),
+            Self::Pointers(_, pointers) => {
+                pointers.iter().fold(M::Totals::default(), |sum, pointer| {
+                    M::add(sum, M::totals(pointer))
+                })
+            }
+        }
+    }
+
+    /// The keys and sizes of the items.
+    fn items(&self) -> Vec<(&[u8], usize)> {
+        match self {
+            Self::Entries(entries) => {
+                entry_items::<M>(entries.iter().map(|(key, value)| (key, value)))
+            }
+            Self::Pointers(_, pointers) => pointer_items::<M>(pointers),
+        }
+    }
+}

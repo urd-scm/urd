@@ -33,6 +33,7 @@ use crate::cbor::{self, DecodeError, Value};
 use crate::changeset::ChangesetError;
 use crate::id::{Id, Kind};
 use crate::path::PathError;
+use crate::shard::ShardError;
 use crate::{Domain, Hash};
 
 /// The current format version of every structured object type.
@@ -49,10 +50,10 @@ pub enum ObjectType {
     Chunk,
     /// A [`Changeset`](crate::changeset::Changeset).
     Changeset,
-    /// A [`Tree`](crate::tree::Tree).
+    /// A [`TreeRoot`](crate::tree::TreeRoot): a whole small directory, or the root of a
+    /// large one.
     Tree,
-    /// A shard of a large directory: a node of its layout below the root (see
-    /// [`shard`](crate::shard)).
+    /// A [`TreeShard`](crate::tree::TreeShard): a node of a large directory below its root.
     TreeShard,
     /// A node of a long list of file changes (see [`shard`](crate::shard)).
     FileChangeList,
@@ -219,6 +220,9 @@ pub enum ObjectError {
     NotCanonical,
     /// A changeset that breaks a rule of changesets.
     Changeset(ChangesetError),
+    /// A node of a sharded map, or a flat map, that breaks a rule of sharded maps (see
+    /// [`shard`](crate::shard)).
+    Shard(ShardError),
 }
 
 impl From<DecodeError> for ObjectError {
@@ -239,6 +243,12 @@ impl From<ChangesetError> for ObjectError {
     }
 }
 
+impl From<ShardError> for ObjectError {
+    fn from(error: ShardError) -> Self {
+        Self::Shard(error)
+    }
+}
+
 impl fmt::Display for ObjectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -256,6 +266,7 @@ impl fmt::Display for ObjectError {
             Self::Path(error) => write!(f, "invalid path: {error}"),
             Self::NotCanonical => f.write_str("not in canonical form"),
             Self::Changeset(error) => write!(f, "invalid changeset: {error}"),
+            Self::Shard(error) => write!(f, "invalid sharded map: {error}"),
         }
     }
 }
@@ -266,6 +277,7 @@ impl std::error::Error for ObjectError {
             Self::Cbor(error) => Some(error),
             Self::Path(error) => Some(error),
             Self::Changeset(error) => Some(error),
+            Self::Shard(error) => Some(error),
             _ => None,
         }
     }
