@@ -1,0 +1,406 @@
+//! The single door between Urd and the outside world.
+//!
+//! Urd stores its own data and runs its own consensus, so the bugs it fears most are the ones
+//! that lose data after a crash, a torn write or a network split. Those bugs are found by
+//! **deterministic simulation**: a whole cluster runs in one thread of one test, on a fake
+//! network, fake disks and a fake clock, and one seed decides every delay, every fault and
+//! every random number. A failure then replays exactly from its seed.
+//!
+//! That only works if no code reaches the outside world on its own. One stray read of the
+//! real clock, and two runs of the same seed differ. So every crate gets the outside world
+//! from an [`Env`]:
+//!
+//! | Need | Where it comes from |
+//! |---|---|
+//! | monotonic time, timers | `tokio::time`, directly: the simulation pauses and drives it |
+//! | tasks | `tokio::spawn`, directly |
+//! | wall-clock time | [`Env::now`] |
+//! | randomness | [`Env::fill_random`] |
+//! | network | [`Env::net`] |
+//! | files and directories | [`Env::fs`] |
+//! | blocking work, threads | [`Env::blocking`] |
+//!
+//! The workspace's `clippy.toml` forbids the direct calls (the real clock, `std::fs`,
+//! `std::net`, threads, the operating system's random source, ...). Only the real
+//! implementation in this crate may make them.
+//!
+//! [`RealEnv`] is the implementation for production.
+//!
+//! # Why files are synchronous
+//!
+//! [`File`] reads and writes synchronously, at explicit offsets. Async code calls it inside
+//! [`Env::blocking`], which the real implementation runs on tokio's blocking threads and the
+//! simulation runs inline, in its single thread, charging simulated time for it. A
+//! synchronous interface can sit under storage libraries that are synchronous themselves; an
+//! async one could not, inside a single-threaded simulation.
+//!
+//! Every error is a [`std::io::Error`], so a fault the simulation injects looks exactly like
+//! a real one to the caller.
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::SystemTime;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+
+pub mod real;
+
+pub use real::RealEnv;
+
+/// Everything a component may use of the outside world.
+///
+/// Components are generic over `E: Env` and hold a clone of it. A clone is cheap and shares
+/// the same world.
+pub trait Env: Clone + Send + Sync + 'static {
+    /// The file system.
+    type Fs: Fs;
+    /// The network.
+    type Net: Net;
+
+    /// The wall-clock time.
+    ///
+    /// It may jump in either direction, so never measure durations or set timeouts with it:
+    /// use `tokio::time` for those.
+    fn now(&self) -> SystemTime;
+
+    /// Fills `buf` with random bytes, suitable for keys and identifiers.
+    ///
+    /// # Errors
+    ///
+    /// If the operating system can't provide randomness. The simulation never fails.
+    fn fill_random(&self, buf: &mut [u8]) -> io::Result<()>;
+
+    /// A random `u64`, from [`Env::fill_random`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Env::fill_random`].
+    fn random_u64(&self) -> io::Result<u64> {
+        let mut bytes = [0; 8];
+        self.fill_random(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// The file system.
+    fn fs(&self) -> &Self::Fs;
+
+    /// The network.
+    fn net(&self) -> &Self::Net;
+
+    /// Runs `work`, which may block, without blocking the async tasks around it.
+    ///
+    /// All file operations go through here. The real implementation runs `work` on tokio's
+    /// blocking threads, and must be awaited inside a tokio runtime. The simulation runs it
+    /// inline, then sleeps, in simulated time, for as long as its disk operations took.
+    ///
+    /// `work` runs when the future is first polled. If `work` panics, the panic resumes in
+    /// the caller.
+    fn blocking<T, F>(&self, work: F) -> impl Future<Output = T> + Send
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static;
+}
+
+/// A file system: a tree of directories and files.
+///
+/// # Durability
+///
+/// A change is only sure to survive a crash once it is synced: a file's content and length
+/// by [`File::sync_data`], and a directory's entries (files created, renamed or removed in
+/// it) by [`Fs::sync_dir`]. A new file needs both: the data, and the entry in its directory.
+pub trait Fs: Clone + Send + Sync + 'static {
+    /// An open file.
+    type File: File;
+
+    /// Opens the file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// The usual ones of the system, among them [`io::ErrorKind::NotFound`],
+    /// [`io::ErrorKind::AlreadyExists`] (with [`OpenOptions::create_new`]) and
+    /// [`io::ErrorKind::InvalidInput`] for options that make no sense (see
+    /// [`OpenOptions`]). Opening a directory fails.
+    fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<Self::File>;
+
+    /// Creates the directory at `path` and any missing parent. A directory that already
+    /// exists is fine.
+    ///
+    /// # Errors
+    ///
+    /// If a component of `path` is a file, or the system fails.
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+
+    /// The entries of the directory at `path`, **sorted by name**, so that the order is the
+    /// same on every system and in every run.
+    ///
+    /// # Errors
+    ///
+    /// If `path` is not a directory, or the system fails.
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
+
+    /// Renames the file `from` to `to`, replacing `to` if it is a file. The replacement is
+    /// atomic: at no point is `to` missing.
+    ///
+    /// The new name is durable after [`Fs::sync_dir`] on the directories of both names.
+    ///
+    /// # Errors
+    ///
+    /// If `from` is missing, `to` is a directory, or the system fails.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// Removes the file at `path`. A handle that is already open keeps working.
+    ///
+    /// # Errors
+    ///
+    /// If `path` is missing or is a directory, or the system fails.
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+
+    /// Removes the empty directory at `path`.
+    ///
+    /// # Errors
+    ///
+    /// If `path` is missing, is not a directory or is not empty, or the system fails.
+    fn remove_dir(&self, path: &Path) -> io::Result<()>;
+
+    /// Makes the entries of the directory at `path` durable: the files and directories
+    /// created, renamed or removed in it.
+    ///
+    /// # Errors
+    ///
+    /// If `path` is not a directory, or the system fails.
+    fn sync_dir(&self, path: &Path) -> io::Result<()>;
+}
+
+/// An open file, read and written at explicit offsets.
+///
+/// There is no cursor, so one handle can serve several readers at once.
+pub trait File: Send + Sync + 'static {
+    /// Reads from `offset` into `buf`, and returns how many bytes were read. Fewer than
+    /// `buf.len()` only at the end of the file; `0` at or past it.
+    ///
+    /// # Errors
+    ///
+    /// If the file wasn't opened for reading, or the system fails.
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+
+    /// Reads exactly `buf.len()` bytes from `offset`.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::UnexpectedEof`] if the file ends first, or an error of
+    /// [`File::read_at`].
+    fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.read_at(buf, offset) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the file ends before the bytes asked for",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes all of `buf` at `offset`. Writing past the end extends the file, with zeros
+    /// in any gap.
+    ///
+    /// # Errors
+    ///
+    /// If the file wasn't opened for writing, the disk is full, or the system fails. Part
+    /// of `buf` may have been written.
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
+
+    /// The length of the file, in bytes.
+    ///
+    /// # Errors
+    ///
+    /// If the system fails.
+    fn len(&self) -> io::Result<u64>;
+
+    /// Whether the file is empty.
+    ///
+    /// # Errors
+    ///
+    /// As [`File::len`].
+    fn is_empty(&self) -> io::Result<bool> {
+        Ok(self.len()? == 0)
+    }
+
+    /// Truncates or extends the file to `len` bytes, with zeros in any new part.
+    ///
+    /// # Errors
+    ///
+    /// If the file wasn't opened for writing, the disk is full, or the system fails.
+    fn set_len(&self, len: u64) -> io::Result<()>;
+
+    /// Makes the file's content and length durable.
+    ///
+    /// After an error, assume nothing about what is durable: the safe reaction is to stop
+    /// and recover from what the disk holds.
+    ///
+    /// # Errors
+    ///
+    /// If the system fails.
+    fn sync_data(&self) -> io::Result<()>;
+}
+
+/// How to open a file.
+///
+/// The constructors cover the usual cases; set the fields for the others. As with
+/// `std::fs::OpenOptions`, `create`, `create_new` and `truncate` need `write`, and a file
+/// opened neither to read nor to write is refused with [`io::ErrorKind::InvalidInput`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the independent flags of std's own OpenOptions, which readers already know"
+)]
+pub struct OpenOptions {
+    /// Open for reading.
+    pub read: bool,
+    /// Open for writing.
+    pub write: bool,
+    /// Create the file if it is missing.
+    pub create: bool,
+    /// Create the file, and fail if it exists.
+    pub create_new: bool,
+    /// Truncate the file to length zero.
+    pub truncate: bool,
+}
+
+impl OpenOptions {
+    /// Read an existing file.
+    pub const fn read_only() -> Self {
+        Self {
+            read: true,
+            write: false,
+            create: false,
+            create_new: false,
+            truncate: false,
+        }
+    }
+
+    /// Read and write an existing file.
+    pub const fn read_write() -> Self {
+        Self {
+            write: true,
+            ..Self::read_only()
+        }
+    }
+
+    /// Read and write a file, creating it if it is missing.
+    pub const fn create() -> Self {
+        Self {
+            create: true,
+            ..Self::read_write()
+        }
+    }
+
+    /// Read and write a new file, failing if it exists.
+    pub const fn create_new() -> Self {
+        Self {
+            create_new: true,
+            ..Self::read_write()
+        }
+    }
+
+    /// Checks the combination of options, as both implementations must refuse the same ones.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] if the file would be opened neither to read nor to
+    /// write, or if `create`, `create_new` or `truncate` is set without `write`.
+    pub fn check(&self) -> io::Result<()> {
+        if !self.read && !self.write {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a file must be opened to read, to write or both",
+            ));
+        }
+        if !self.write && (self.create || self.create_new || self.truncate) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "creating or truncating a file needs write access",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// An entry of a directory.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DirEntry {
+    /// The entry's name in its directory.
+    pub name: OsString,
+    /// What the entry is.
+    pub kind: EntryKind,
+}
+
+/// What a directory entry is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EntryKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+    /// Anything else, such as a symbolic link. The simulation has none.
+    Other,
+}
+
+/// The network: reliable byte streams between named hosts.
+pub trait Net: Clone + Send + Sync + 'static {
+    /// A listening socket.
+    type Listener: Listener<Stream = Self::Stream>;
+    /// A connected stream.
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    /// Listens on `port` of this host. Port `0` picks a free one: see
+    /// [`Listener::local_port`].
+    ///
+    /// # Errors
+    ///
+    /// If the port is taken, or the system fails.
+    fn bind(&self, port: u16) -> impl Future<Output = io::Result<Self::Listener>> + Send;
+
+    /// Connects to `port` of the host named `host`.
+    ///
+    /// # Errors
+    ///
+    /// If the host is unknown or unreachable, nothing listens on the port, or the system
+    /// fails.
+    fn connect(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+}
+
+/// A listening socket.
+pub trait Listener: Send + Sync + 'static {
+    /// The streams it accepts.
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    /// Waits for the next connection, and returns its stream and the peer's address.
+    ///
+    /// # Errors
+    ///
+    /// If the system fails. An error for one connection doesn't close the listener.
+    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send;
+
+    /// The port it listens on.
+    ///
+    /// # Errors
+    ///
+    /// If the system fails.
+    fn local_port(&self) -> io::Result<u16>;
+}

@@ -11,6 +11,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-graph/**"
 
+"area: env":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-env/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
