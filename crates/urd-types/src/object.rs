@@ -39,7 +39,7 @@ use crate::{Domain, Hash};
 pub const FORMAT_VERSION: u8 = 1;
 
 /// The type of a stored object. Its [tag](Self::tag) is the first byte of a structured
-/// object, and the `tag` of the frame that stores it.
+/// object, and the `tag` of a [frame](crate::frame).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ObjectType {

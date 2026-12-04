@@ -2,10 +2,12 @@
 //!
 //! This crate performs no I/O. It defines how Urd names things ([`Hash`](struct@Hash) and the
 //! typed identifiers in [`id`]), how structured objects become bytes ([`cbor`] and
-//! [`object`]), and the objects of history ([`path`], [`changeset`], [`tree`]).
+//! [`object`]), the objects of history ([`path`], [`changeset`], [`tree`]), and how objects
+//! are framed on disk and on the wire ([`frame`]).
 
 pub mod cbor;
 pub mod changeset;
+pub mod frame;
 pub mod hash;
 pub mod id;
 pub mod object;
