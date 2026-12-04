@@ -26,7 +26,11 @@ fuzz_target!(|bytes: &[u8]| {
     assert_eq!(TreeRoot::from_bytes(&root.to_bytes()).as_ref(), Ok(&root));
     match &root {
         TreeRoot::Flat(tree) => {
-            assert_eq!(tree.id(), TreeId::of(bytes), "a flat tree built another way");
+            assert_eq!(
+                tree.id(),
+                TreeId::of(bytes),
+                "a flat tree built another way"
+            );
             for (name, entry) in &tree.entries {
                 assert_eq!(tree.get(name.as_str()), Some(entry));
             }

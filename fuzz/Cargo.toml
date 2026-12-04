@@ -80,3 +80,17 @@ path = "fuzz_targets/text_merge.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tree_shard_decode"
+path = "fuzz_targets/tree_shard_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_change_list_decode"
+path = "fuzz_targets/file_change_list_decode.rs"
+test = false
+doc = false
+bench = false
