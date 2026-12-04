@@ -431,6 +431,15 @@ fn symbolic_links<F: Fs>(fs: &F, dir: &Path) {
     assert_eq!(fs.read_link(&dangling).unwrap(), Path::new("missing"));
     let err = fs.open(&dangling, &OpenOptions::read_only()).err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    // A new file needs a free name: a link has it, even a link to nothing, and nothing is
+    // made through it.
+    let err = fs
+        .open(&dangling, &OpenOptions::create_new())
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    let err = fs.metadata(&root.join("missing")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound, "made through the link");
 
     let expected = [
         ("absolute", EntryKind::Symlink),
