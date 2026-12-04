@@ -41,3 +41,7 @@ required-features = ["sim"]
 [[test]]
 name = "trial"
 required-features = ["sim"]
+
+[[test]]
+name = "determinism"
+required-features = ["sim"]
