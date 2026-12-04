@@ -17,13 +17,13 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - name: Assign the repository owner
+      - name: Assign the maintainer
         if: github.event.action != 'synchronize'
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
-          OWNER: ${{ github.repository_owner }}
-        run: gh pr edit "$PR" --add-assignee "$OWNER"
+          ASSIGNEE: Cackbone
+        run: gh pr edit "$PR" --add-assignee "$ASSIGNEE"
 
       - name: Label by changed files
         uses: actions/labeler@v7
