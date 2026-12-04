@@ -1,0 +1,71 @@
+name: Fuzz
+
+# A short run of every fuzz target (see fuzz/README.md), on pull requests that change the
+# code they test. Start it by hand to fuzz for longer.
+on:
+  pull_request:
+    paths:
+      - "crates/urd-types/**"
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each target
+        type: number
+        required: true
+        default: 20
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: fuzz (linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # cargo-fuzz needs a nightly toolchain. This dated one was checked to build and run
+      # every target with the cargo-fuzz below; a newer nightly can't break the job unseen.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-04
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        env:
+          VERSION: 0.13.2
+          SHA256: b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c
+        run: |
+          archive="$RUNNER_TEMP/cargo-fuzz.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            --output "$archive" \
+            "https://github.com/rust-fuzz/cargo-fuzz/releases/download/$VERSION/cargo-fuzz-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$CARGO_HOME/bin"
+          cargo fuzz --version
+      - run: cargo fuzz build
+      - name: Run each target
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds || 20 }}
+        run: |
+          for target in $(cargo fuzz list); do
+            mkdir -p "fuzz/corpus/$target"
+            cargo fuzz run "$target" "fuzz/corpus/$target" "fuzz/seeds/$target" -- \
+              -max_total_time="$SECONDS_PER_TARGET" -timeout=10
+          done
+      - name: Keep the failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
