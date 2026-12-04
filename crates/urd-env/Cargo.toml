@@ -8,12 +8,31 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The deterministic simulation: a whole cluster in one thread, with a fake network, fake
+# disks and a fake clock. Off by default, so that it never enters a production build.
+sim = ["dep:blake3", "dep:turmoil", "tokio/time"]
+
 [dependencies]
+blake3 = { workspace = true, optional = true }
 getrandom = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["net", "rt"] }
+turmoil = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "sim_contract"
+required-features = ["sim"]
+
+[[test]]
+name = "sim_disk"
+required-features = ["sim"]
+
+[[test]]
+name = "sim_harness"
+required-features = ["sim"]
