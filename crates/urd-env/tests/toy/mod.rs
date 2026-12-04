@@ -742,7 +742,10 @@ fn planted_os_random() -> u64 {
 )]
 fn planted_real_clock() -> u64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |d| u64::from(d.subsec_nanos()))
+    let nanos = since.map_or(0, |d| u64::from(d.subsec_nanos()));
+    // Some systems' clocks tick in steps of 100 ns or 1 µs, so the low digits of a reading
+    // can be the same every time: spread every bit of it over the draw.
+    nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
 }
 
 /// Appends 1, 2, 3, … to the log, each until the primary acknowledges it, while
