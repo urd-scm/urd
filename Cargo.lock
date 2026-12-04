@@ -722,6 +722,9 @@ name = "urd-segstore"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "tokio",
+ "urd-env",
+ "urd-segstore",
  "urd-types",
 ]
 

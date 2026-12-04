@@ -1,0 +1,311 @@
+//! The writer: the one task that appends to segments, in groups.
+//!
+//! Puts send their frames here and wait for the answer. When the writer is free, it takes
+//! every frame waiting, writes them in one write, makes them durable with one sync, then
+//! answers all their callers. So the slow part, the sync, is shared by every put that came
+//! while the previous one ran.
+//!
+//! The writer is a task of its own rather than one of the callers, so that a caller that
+//! gives up never leaves a group half done.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::io;
+use std::sync::Arc;
+
+use tokio::sync::{mpsc, oneshot};
+use urd_env::{Env, File, FileOf, Fs, OpenOptions};
+use urd_types::Hash;
+
+use crate::index::{Location, Shared};
+use crate::segment::{self, HEADER_LEN};
+use crate::{Put, StoreError};
+
+/// The most bytes one group writes, unless its first frame alone is larger: a bound on the
+/// memory a group takes, twice over while it is written.
+const MAX_GROUP: u64 = 16 << 20;
+
+/// A put waiting for the writer.
+pub(crate) struct Request {
+    pub(crate) id: Hash,
+    /// The object's frame, encoded.
+    pub(crate) frame: Vec<u8>,
+    pub(crate) answer: oneshot::Sender<Result<Put, StoreError>>,
+}
+
+impl Request {
+    fn answer(self, result: Result<Put, StoreError>) {
+        // The caller may have given up: the object is stored all the same.
+        let _ = self.answer.send(result);
+    }
+}
+
+/// The segment that takes appends.
+pub(crate) struct Active<E: Env> {
+    pub(crate) number: u64,
+    pub(crate) file: Arc<FileOf<E>>,
+    /// Its length: where the next frame goes.
+    pub(crate) len: u64,
+}
+
+impl<E: Env> Active<E> {
+    /// Whether it holds anything after its header.
+    fn has_frames(&self) -> bool {
+        self.len > HEADER_LEN as u64
+    }
+}
+
+/// The writer task's state.
+pub(crate) struct Writer<E: Env> {
+    shared: Arc<Shared<E>>,
+    queue: mpsc::UnboundedReceiver<Request>,
+    /// Puts taken from the queue, not yet in a group.
+    waiting: VecDeque<Request>,
+    /// The segment that takes appends; `None` when the next group starts a new one.
+    active: Option<Active<E>>,
+    /// The number of the next segment, if there is one.
+    next_number: Option<u64>,
+}
+
+/// One group: the frames to write and who waits for them.
+struct Group {
+    bytes: Vec<u8>,
+    /// Where each new frame goes, relative to the group's start.
+    frames: Vec<(Hash, u64, u64)>,
+    /// The puts of the new frames.
+    stored: Vec<Request>,
+    /// Puts of an object whose frame is in this group already.
+    duplicates: Vec<Request>,
+}
+
+impl Group {
+    /// Answers every put of the group.
+    fn answer(self, result: &Result<(), StoreError>) {
+        let answer = |put| result.clone().map(|()| put);
+        for request in self.stored {
+            request.answer(answer(Put::Stored));
+        }
+        for request in self.duplicates {
+            request.answer(answer(Put::AlreadyPresent));
+        }
+    }
+}
+
+impl<E: Env> Writer<E> {
+    pub(crate) fn new(
+        shared: Arc<Shared<E>>,
+        queue: mpsc::UnboundedReceiver<Request>,
+        active: Option<Active<E>>,
+        next_number: Option<u64>,
+    ) -> Self {
+        Self {
+            shared,
+            queue,
+            waiting: VecDeque::new(),
+            active,
+            next_number,
+        }
+    }
+
+    /// Runs until every handle of the store is gone, or the disk fails.
+    pub(crate) async fn run(mut self) {
+        loop {
+            if self.waiting.is_empty() {
+                match self.queue.recv().await {
+                    Some(request) => self.waiting.push_back(request),
+                    None => return,
+                }
+            }
+            while let Ok(request) = self.queue.try_recv() {
+                self.waiting.push_back(request);
+            }
+            if let Err(error) = self.commit_group().await {
+                // Fail-stop: nobody knows what the disk holds now, so stop before anyone
+                // is told otherwise. Every put still waiting was waiting for this append,
+                // so it gets the error itself; puts sent later find the store poisoned.
+                self.shared.poison(&error);
+                for request in self.waiting.drain(..) {
+                    request.answer(Err(error.clone()));
+                }
+                return;
+            }
+        }
+    }
+
+    /// Answers the puts whose object became durable since they were sent.
+    fn answer_durable(&mut self) {
+        let state = self.shared.state();
+        for request in std::mem::take(&mut self.waiting) {
+            if state.objects.contains_key(&request.id) {
+                request.answer(Ok(Put::AlreadyPresent));
+            } else {
+                self.waiting.push_back(request);
+            }
+        }
+    }
+
+    /// Writes one group, and answers its puts.
+    async fn commit_group(&mut self) -> Result<(), StoreError> {
+        self.answer_durable();
+        let Some(first) = self.waiting.front() else {
+            return Ok(());
+        };
+        let first_len = first.frame.len() as u64;
+        let size = self.shared.options.segment_size;
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.has_frames() && active.len + first_len > size)
+        {
+            // Sealed. Every group is synced before the next one starts, so the segment is
+            // durable to its end already.
+            self.active = None;
+        }
+        let active = match self.active.take() {
+            Some(active) => active,
+            None => self.start_segment().await?,
+        };
+        let room = size.saturating_sub(active.len).min(MAX_GROUP);
+        let group = self.take_group(room);
+        let number = active.number;
+        let offset = active.len;
+        let file = active.file.clone();
+        self.active = Some(active);
+
+        let result = self.append(number, offset, file, group).await;
+        if let (Ok(written), Some(active)) = (&result, &mut self.active) {
+            active.len += written;
+        }
+        result.map(drop)
+    }
+
+    /// Takes from the waiting puts a group of at most `room` bytes, or of one frame.
+    fn take_group(&mut self, room: u64) -> Group {
+        let mut group = Group {
+            bytes: Vec::new(),
+            frames: Vec::new(),
+            stored: Vec::new(),
+            duplicates: Vec::new(),
+        };
+        let mut ids = BTreeSet::new();
+        while let Some(next) = self.waiting.front() {
+            let len = next.frame.len() as u64;
+            let duplicate = ids.contains(&next.id);
+            if !duplicate && !group.bytes.is_empty() && group.bytes.len() as u64 + len > room {
+                break;
+            }
+            let Some(request) = self.waiting.pop_front() else {
+                break;
+            };
+            if duplicate {
+                group.duplicates.push(request);
+                continue;
+            }
+            ids.insert(request.id);
+            group
+                .frames
+                .push((request.id, group.bytes.len() as u64, len));
+            group.bytes.extend_from_slice(&request.frame);
+            group.stored.push(request);
+        }
+        group
+    }
+
+    /// Writes `group` at `offset` of the segment `number`, syncs it, indexes its frames
+    /// and answers its puts. Returns how many bytes it wrote.
+    async fn append(
+        &self,
+        number: u64,
+        offset: u64,
+        file: Arc<FileOf<E>>,
+        mut group: Group,
+    ) -> Result<u64, StoreError> {
+        let written = group.bytes.len() as u64;
+        let bytes = std::mem::take(&mut group.bytes);
+        let writing = file.clone();
+        let result = self
+            .shared
+            .env
+            .blocking(move || writing.write_all_at(&bytes, offset))
+            .await;
+        if let Err(error) = result {
+            let error = StoreError::io(error);
+            group.answer(&Err(error.clone()));
+            return Err(error);
+        }
+        self.shared.state().bytes += written;
+
+        let answer_early = planted!(self.shared.options, AnswerBeforeSync);
+        if answer_early || planted!(self.shared.options, IndexBeforeSync) {
+            self.index(number, offset, &group.frames);
+        }
+        let group = if answer_early {
+            group.answer(&Ok(()));
+            None
+        } else {
+            Some(group)
+        };
+
+        let result = self.shared.env.blocking(move || file.sync_data()).await;
+        let result = result.map_err(StoreError::io);
+        if result.is_ok() {
+            self.index(number, offset, group.iter().flat_map(|g| &g.frames));
+        }
+        if let Some(group) = group {
+            group.answer(&result);
+        }
+        result.map(|()| written)
+    }
+
+    /// Indexes frames written at `offset` of the segment `number`, now durable.
+    fn index<'a>(
+        &self,
+        number: u64,
+        offset: u64,
+        frames: impl IntoIterator<Item = &'a (Hash, u64, u64)>,
+    ) {
+        let mut state = self.shared.state();
+        for &(id, at, len) in frames {
+            let location = Location {
+                segment: number,
+                offset: offset + at,
+                len,
+            };
+            state.index(id, location);
+        }
+    }
+
+    /// Starts a new segment: creates its file (failing if it exists), writes its header,
+    /// syncs it, then syncs the directory. Only then may a put into it be answered.
+    async fn start_segment(&mut self) -> Result<Active<E>, StoreError> {
+        let number = self.next_number.ok_or(StoreError::OutOfSegmentNumbers)?;
+        let env = &self.shared.env;
+        let fs = env.fs().clone();
+        let dir = self.shared.dir.clone();
+        let path = dir.join(segment::file_name(number));
+        let file = env
+            .blocking(move || {
+                let file = fs.open(&path, &OpenOptions::create_new())?;
+                file.write_all_at(&segment::header(number), 0)?;
+                Ok::<_, io::Error>(file)
+            })
+            .await?;
+        let file = Arc::new(file);
+        let syncing = file.clone();
+        env.blocking(move || syncing.sync_data()).await?;
+        if !planted!(self.shared.options, SkipDirectorySync) {
+            let fs = env.fs().clone();
+            env.blocking(move || fs.sync_dir(&dir)).await?;
+        }
+        {
+            let mut state = self.shared.state();
+            state.segments.insert(number, file.clone());
+            state.bytes += HEADER_LEN as u64;
+        }
+        self.next_number = number.checked_add(1);
+        Ok(Active {
+            number,
+            file,
+            len: HEADER_LEN as u64,
+        })
+    }
+}
