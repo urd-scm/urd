@@ -115,9 +115,21 @@
 //!   randomness and no clock reach it.
 //! - **Totality**: any three byte strings give a merge or an error. Nothing panics. Code
 //!   in this crate doesn't recurse; the histogram diff does, on ever smaller parts of the
-//!   files. Index arithmetic is checked: if a diff ever contradicted itself, which a
+//!   files (see [Cost](#cost)). Index arithmetic is checked: if a diff ever contradicted itself, which a
 //!   correct diff never does, the merge would make the whole files one conflict rather
 //!   than drop an edit.
+//!
+//! # Cost
+//!
+//! On files that people write, the diff and the merge take time and memory in proportion
+//! to the size of the files: a fraction of a second for hundreds of thousands of lines.
+//!
+//! The worst case is worse, as it is for every diff of this family. On two files of `n`
+//! lines built for it, the histogram diff takes about `n × √n` steps and recurses about
+//! `√n` deep: seconds for a million lines, minutes for a few million, and a level of
+//! recursion costs some hundreds of bytes of stack. Nothing here bounds that. A caller
+//! that merges files from people it doesn't trust must bound their size itself, and treat
+//! a larger file as it treats a binary one.
 //!
 //! # Rendering conflicts
 //!
