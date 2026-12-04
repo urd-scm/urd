@@ -8,11 +8,18 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Counts the node records queries read, so that tests can bound the cost of queries.
+# Off in normal builds, where counting costs nothing.
+count-visits = []
+
 [dependencies]
 urd-types = { path = "../urd-types" }
 
 [dev-dependencies]
 proptest.workspace = true
+# The tests always count visits, whatever features the build asks for.
+urd-graph = { path = ".", features = ["count-visits"] }
 
 [lints]
 workspace = true
