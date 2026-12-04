@@ -21,6 +21,7 @@ turmoil = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+urd-types.workspace = true
 
 [lints]
 workspace = true
@@ -35,4 +36,8 @@ required-features = ["sim"]
 
 [[test]]
 name = "sim_harness"
+required-features = ["sim"]
+
+[[test]]
+name = "trial"
 required-features = ["sim"]
