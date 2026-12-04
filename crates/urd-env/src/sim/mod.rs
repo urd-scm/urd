@@ -75,8 +75,8 @@
 //! - **A directory keeps its modification time across a crash**, the latest, even when the
 //!   crash undoes changes to its entries; a real one may go back.
 //! - **The executable bit is durable once its directory is synced**, as with a journal
-//!   that commits in order. On some real file systems, only a sync of the file itself makes
-//!   it durable.
+//!   that commits in order. A real file system promises nothing for it (see
+//!   [`Fs::set_executable`](crate::Fs::set_executable)), so nothing may rely on this.
 //! - **Links are neither to files nor to directories.** On Windows they are one or the
 //!   other, and one whose target became the other kind doesn't work; here it does.
 //! - **Links are always allowed**: the simulation never refuses one for want of a
