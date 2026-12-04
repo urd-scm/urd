@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - "crates/urd-types/**"
+      - "crates/urd-text/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
   workflow_dispatch:
