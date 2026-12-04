@@ -31,7 +31,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
-use urd_env::{Env, File, Fs, Listener, Net, OpenOptions};
+use urd_env::{Env, File, FileOf, Fs, Listener, Net, OpenOptions, StreamOf};
 use urd_types::frame::{self, Codec, Frame, HEADER_LEN, TRAILER_LEN};
 use urd_types::hash::Hash;
 
@@ -340,7 +340,7 @@ async fn call<E: Env>(env: &E, to: &(String, u16), request: &Request) -> io::Res
 /// crash can fall between a write and its sync.
 struct LogFile<E: Env> {
     env: E,
-    file: Arc<<E::Fs as Fs>::File>,
+    file: Arc<FileOf<E>>,
 }
 
 impl<E: Env> LogFile<E> {
@@ -366,7 +366,7 @@ impl<E: Env> LogFile<E> {
 
     async fn run<T: Send + 'static>(
         &self,
-        op: impl FnOnce(&<E::Fs as Fs>::File) -> io::Result<T> + Send + 'static,
+        op: impl FnOnce(&FileOf<E>) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let file = self.file.clone();
         self.env.blocking(move || op(&file)).await
@@ -638,7 +638,7 @@ impl<E: Env> Node<E> {
 }
 
 /// Serves one connection: one request, one response.
-async fn handle<E: Env>(node: Arc<Node<E>>, mut stream: <E::Net as Net>::Stream) {
+async fn handle<E: Env>(node: Arc<Node<E>>, mut stream: StreamOf<E>) {
     let request = match tokio::time::timeout(CALL_TIMEOUT, receive(&mut stream)).await {
         Ok(Ok(bytes)) => Request::decode(&bytes),
         _ => return,

@@ -7,8 +7,14 @@ mod contract;
 
 use std::path::Path;
 
-use urd_env::sim::Sim;
-use urd_env::{Env, Fs};
+use urd_env::sim::{Sim, SimEnv, SimFile, SimStream};
+use urd_env::{Env, FileOf, Fs, StreamOf};
+
+#[test]
+fn the_type_aliases_name_the_simulated_types() {
+    let _: fn(FileOf<SimEnv>) -> SimFile = std::convert::identity;
+    let _: fn(StreamOf<SimEnv>) -> SimStream = std::convert::identity;
+}
 
 #[test]
 fn the_file_system_meets_the_contract() {
