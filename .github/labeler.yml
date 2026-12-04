@@ -1,0 +1,15 @@
+# Labels applied to pull requests from the files they change.
+# Add an `area:` entry with each new crate.
+
+"area: types":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-types/**"
+
+"area: repo":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "deny.toml"
+          - "clippy.toml"
+          - ".gitattributes"
+          - ".gitignore"
