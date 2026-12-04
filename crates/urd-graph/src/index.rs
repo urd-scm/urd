@@ -3,13 +3,13 @@
 //! A general hash map would store each 32-byte id a second time, next to its index. This
 //! table stores only the 4-byte index, and compares the id it looks for with the one the
 //! graph keeps at that index. Ids are uniform hashes, so a few of their bytes make a good
-//! hash already; they are multiplied by a random odd number chosen for each table, so that
-//! ids crafted to collide in one table don't collide in another. Nodes are never removed,
-//! so the table needs no deletion markers.
+//! hash already; they are multiplied by an odd number drawn from the table's seed, so that
+//! ids crafted to collide under one seed don't collide under another. The seed comes from
+//! the caller: this crate reads no randomness of its own. Nodes are never removed, so the
+//! table needs no deletion markers.
 //!
-//! Nothing iterates over the table: no result can depend on where an index sits in it.
-
-use std::hash::{BuildHasher, RandomState};
+//! Nothing iterates over the table: no result can depend on where an index sits in it, nor
+//! on the seed.
 
 use urd_types::id::ChangesetId;
 
@@ -27,16 +27,27 @@ pub(crate) struct IdIndex {
     slots: Vec<u32>,
     /// The number of full slots.
     len: usize,
-    /// A random odd number: the hash of an id is its first eight bytes times this.
+    /// An odd number drawn from the seed: the hash of an id is its first eight bytes times
+    /// this.
     multiplier: u64,
 }
 
+/// Spreads `seed` over all 64 bits, so that seeds that are close, or small, still give
+/// unrelated multipliers.
+fn mix(seed: u64) -> u64 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 impl IdIndex {
-    pub(crate) fn new() -> Self {
+    /// An empty table, seeded with `seed`.
+    pub(crate) fn new(seed: u64) -> Self {
         Self {
             slots: Vec::new(),
             len: 0,
-            multiplier: RandomState::new().hash_one(0_u64) | 1,
+            multiplier: mix(seed) | 1,
         }
     }
 

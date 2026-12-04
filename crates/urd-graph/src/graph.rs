@@ -118,13 +118,23 @@ impl fmt::Debug for Graph {
 }
 
 impl Graph {
-    /// An empty graph.
+    /// An empty graph, with a fixed seed: see [`Graph::with_seed`].
     pub fn new() -> Self {
+        Self::with_seed(0)
+    }
+
+    /// An empty graph whose table of ids is seeded with `seed`.
+    ///
+    /// No answer depends on the seed. It only decides where ids sit in the table, so that
+    /// ids crafted to sit in the same place under one seed don't under another. A server
+    /// that adds changesets it doesn't trust passes a random seed, and so keeps lookups
+    /// fast whatever the ids.
+    pub fn with_seed(seed: u64) -> Self {
         Self {
             ids: Vec::new(),
             nodes: Vec::new(),
             more_parents: Vec::new(),
-            index: IdIndex::new(),
+            index: IdIndex::new(seed),
         }
     }
 

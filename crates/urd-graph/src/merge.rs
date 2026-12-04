@@ -1,7 +1,7 @@
 //! Merge bases: the maximal common ancestors of two changesets.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use urd_types::id::ChangesetId;
 
@@ -92,9 +92,8 @@ impl Graph {
 struct Paint {
     /// The nodes waiting, highest generation first.
     queue: BTreeSet<(Reverse<u32>, u32)>,
-    /// The colours of each node reached. Only probed, never iterated: no result depends
-    /// on its order.
-    colours: HashMap<u32, u8>,
+    /// The colours of each node reached.
+    colours: BTreeMap<u32, u8>,
     /// How many waiting nodes carry A and are not stale, and the same for B.
     live: [usize; 2],
     /// Nodes at or below this generation are left out.
@@ -105,7 +104,7 @@ impl Paint {
     fn new(floor: u32) -> Self {
         Self {
             queue: BTreeSet::new(),
-            colours: HashMap::new(),
+            colours: BTreeMap::new(),
             live: [0; 2],
             floor,
         }

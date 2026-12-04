@@ -67,6 +67,57 @@ fn a_graph_can_be_read_from_several_threads() {
 }
 
 #[test]
+fn the_seed_changes_no_answer() {
+    let nodes: &[(&str, &[&str])] = &[
+        ("r", &[]),
+        ("a", &["r"]),
+        ("b", &["r"]),
+        ("m", &["a", "b"]),
+        ("n", &["b", "a"]),
+        ("t", &["m", "n"]),
+    ];
+    let plain = graph(nodes);
+    for seed in [0, 1, 2, 0x5eed, u64::MAX] {
+        let mut seeded = Graph::with_seed(seed);
+        for (name, parents) in nodes {
+            assert!(seeded.add(id(name), &ids(parents)).unwrap());
+        }
+        for (name, _) in nodes {
+            let id = id(name);
+            assert_eq!(seeded.record(id).unwrap(), plain.record(id).unwrap());
+            assert_eq!(seeded.parents(id).unwrap(), plain.parents(id).unwrap());
+        }
+        assert_eq!(
+            seeded.merge_bases(id("m"), id("n")).unwrap(),
+            plain.merge_bases(id("m"), id("n")).unwrap()
+        );
+        assert_eq!(
+            seeded.range(&[], &[id("t")]).unwrap().collect::<Vec<_>>(),
+            plain.range(&[], &[id("t")]).unwrap().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn every_seed_finds_every_node_as_the_table_grows() {
+    for seed in [0, 1, u64::MAX] {
+        let mut graph = Graph::with_seed(seed);
+        let names: Vec<String> = (0..500).map(|i| format!("n{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let parents: Vec<ChangesetId> = i
+                .checked_sub(1)
+                .map(|p| id(&names[p]))
+                .into_iter()
+                .collect();
+            graph.add(id(name), &parents).unwrap();
+            assert!(names[..=i].iter().all(|known| graph.contains(id(known))));
+            assert!(!graph.contains(id("absent")));
+        }
+        assert_eq!(graph.len(), 500);
+    }
+}
+
+#[test]
 fn adding_a_root_and_a_child() {
     let mut graph = Graph::new();
     assert_eq!(graph.add(id("a"), &[]), Ok(true));
