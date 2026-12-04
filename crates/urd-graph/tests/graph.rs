@@ -156,6 +156,115 @@ fn unknown_ids_are_errors() {
     assert_eq!(graph.is_ancestor(id("x"), id("a")), Err(unknown));
     assert_eq!(graph.is_ancestor(id("a"), id("x")), Err(unknown));
     assert_eq!(graph.first_parent_ancestor(id("x"), 0), Err(unknown));
+    assert_eq!(graph.merge_bases(id("x"), id("a")), Err(unknown));
+    assert_eq!(graph.merge_bases(id("a"), id("x")), Err(unknown));
+}
+
+/// The ids of `names`, ordered as results are: generation descending, then id ascending.
+fn in_result_order(graph: &Graph, names: &[&str]) -> Vec<ChangesetId> {
+    let mut ids = ids(names);
+    ids.sort_by_key(|&id| (std::cmp::Reverse(graph.generation(id).unwrap()), id));
+    ids
+}
+
+#[test]
+fn merge_bases_of_a_fork() {
+    //  r ─ a ─ b ─ c
+    //       ╲
+    //        x ─ y
+    let graph = graph(&[
+        ("r", &[]),
+        ("a", &["r"]),
+        ("b", &["a"]),
+        ("c", &["b"]),
+        ("x", &["a"]),
+        ("y", &["x"]),
+    ]);
+    let bases = |a, b| graph.merge_bases(id(a), id(b)).unwrap();
+    assert_eq!(bases("c", "y"), ids(&["a"]));
+    assert_eq!(bases("y", "c"), ids(&["a"]));
+    assert_eq!(bases("b", "x"), ids(&["a"]));
+    assert_eq!(bases("c", "c"), ids(&["c"]));
+    assert_eq!(
+        bases("a", "c"),
+        ids(&["a"]),
+        "an ancestor is the merge base"
+    );
+    assert_eq!(bases("c", "r"), ids(&["r"]));
+}
+
+#[test]
+fn merge_bases_of_a_criss_cross() {
+    //  r ─ a1 ─ a2
+    //   ╲    ╲ ╱
+    //    ╲    ╳
+    //     ╲  ╱ ╲
+    //      b1 ─ b2
+    let graph = graph(&[
+        ("r", &[]),
+        ("a1", &["r"]),
+        ("b1", &["r"]),
+        ("a2", &["a1", "b1"]),
+        ("b2", &["b1", "a1"]),
+    ]);
+    let both = in_result_order(&graph, &["a1", "b1"]);
+    assert_eq!(graph.merge_bases(id("a2"), id("b2")), Ok(both.clone()));
+    assert_eq!(graph.merge_bases(id("b2"), id("a2")), Ok(both));
+}
+
+#[test]
+fn merge_bases_come_highest_generation_first() {
+    //  r ─ p1 ─ p2 ─ a
+    //   ╲          ╳
+    //    q ─────── b
+    let graph = graph(&[
+        ("r", &[]),
+        ("p1", &["r"]),
+        ("p2", &["p1"]),
+        ("q", &["r"]),
+        ("a", &["p2", "q"]),
+        ("b", &["q", "p2"]),
+    ]);
+    assert_eq!(graph.merge_bases(id("a"), id("b")), Ok(ids(&["p2", "q"])));
+}
+
+#[test]
+fn merge_bases_across_roots() {
+    // Two roots, merged; one line grows from the merge, one from a root.
+    //  r ─ m ─ x
+    //     ╱
+    //    s ─ y
+    let graph = graph(&[
+        ("r", &[]),
+        ("s", &[]),
+        ("m", &["r", "s"]),
+        ("x", &["m"]),
+        ("y", &["s"]),
+        ("t", &[]),
+    ]);
+    let bases = |a, b| graph.merge_bases(id(a), id(b)).unwrap();
+    assert_eq!(bases("x", "y"), ids(&["s"]));
+    assert_eq!(bases("y", "x"), ids(&["s"]));
+    assert_eq!(bases("x", "r"), ids(&["r"]));
+    assert_eq!(bases("x", "t"), vec![], "nothing in common");
+    assert_eq!(bases("r", "s"), vec![]);
+}
+
+#[test]
+fn merge_bases_above_the_skip_tree_bound() {
+    // The skip parent of b is r, but the merge base of a and b is p, above it.
+    //  r ─ p ─ a
+    //   ╲   ╲
+    //    q ─ b
+    let graph = graph(&[
+        ("r", &[]),
+        ("p", &["r"]),
+        ("q", &["r"]),
+        ("a", &["p"]),
+        ("b", &["q", "p"]),
+    ]);
+    assert_eq!(graph.record(id("b")).unwrap().skip_parent, Some(id("r")));
+    assert_eq!(graph.merge_bases(id("a"), id("b")), Ok(ids(&["p"])));
 }
 
 #[test]
