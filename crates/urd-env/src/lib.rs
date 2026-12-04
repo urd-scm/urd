@@ -107,6 +107,34 @@ pub trait Env: Clone + Send + Sync + 'static {
         T: Send + 'static;
 }
 
+/// The open file of the environment `E`: short for `<E::Fs as Fs>::File`.
+///
+/// ```
+/// use std::io;
+/// use urd_env::{Env, File, FileOf};
+///
+/// /// The first byte of `file`, in blocking work.
+/// fn first_byte<E: Env>(file: &FileOf<E>) -> io::Result<u8> {
+///     let mut byte = [0];
+///     file.read_exact_at(&mut byte, 0)?;
+///     Ok(byte[0])
+/// }
+/// ```
+pub type FileOf<E> = <<E as Env>::Fs as Fs>::File;
+
+/// The stream of the environment `E`: short for `<E::Net as Net>::Stream`.
+///
+/// ```
+/// use std::io;
+/// use tokio::io::AsyncWriteExt;
+/// use urd_env::{Env, StreamOf};
+///
+/// async fn greet<E: Env>(stream: &mut StreamOf<E>) -> io::Result<()> {
+///     stream.write_all(b"hello").await
+/// }
+/// ```
+pub type StreamOf<E> = <<E as Env>::Net as Net>::Stream;
+
 /// A file system: a tree of directories and files.
 ///
 /// # Durability
