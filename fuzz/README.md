@@ -1,9 +1,9 @@
 # Fuzzing
 
-Coverage-guided fuzz targets for the decoders of `urd-types`, run with
-[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and libFuzzer. Each target checks
-properties, not only that nothing panics: the comment at the top of each file in
-`fuzz_targets/` says which.
+Coverage-guided fuzz targets for the decoders of `urd-types` and the three-way merge of
+`urd-text`, run with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and libFuzzer.
+Each target checks properties, not only that nothing panics: the comment at the top of each
+file in `fuzz_targets/` says which.
 
 This directory is a cargo workspace of its own, because it builds only with a nightly
 toolchain. The CI job in `.github/workflows/fuzz.yml` pins the nightly it uses.
@@ -32,12 +32,13 @@ cargo +nightly fuzz run cbor_decode fuzz/artifacts/cbor_decode/crash-<hash>
 cargo +nightly fuzz tmin cbor_decode fuzz/artifacts/cbor_decode/crash-<hash>
 ```
 
-Then turn the shrunk input into a regression test in `crates/urd-types/tests/`, where it
-runs with every `cargo test` on every system, and fix the bug.
+Then turn the shrunk input into a regression test in the `tests/` directory of the crate
+the target fuzzes, where it runs with every `cargo test` on every system, and fix the bug.
 
 ## Add a seed
 
 A seed is a small input, valid or nearly so, that shows the fuzzer what the format looks
 like. Write its exact bytes to a new file in `fuzz/seeds/<target>/`, named after what it
-holds; the expected bytes in the tests of `urd-types` are the best source. `path_parse`
-reads UTF-8 text: one path, or two separated by a NUL byte.
+holds; the expected bytes in the tests of the crate it fuzzes are the best source.
+`path_parse` reads UTF-8 text: one path, or two separated by a NUL byte. `text_merge` reads
+three files, base, left and right, each separated from the next by two NUL bytes.
