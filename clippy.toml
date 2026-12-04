@@ -40,7 +40,6 @@ disallowed-methods = [
     { path = "rand::make_rng", reason = "seed generators from `urd_env::Env::fill_random`", allow-invalid = true },
     { path = "rand::SeedableRng::from_os_rng", reason = "seed generators from `urd_env::Env::fill_random`", allow-invalid = true },
     { path = "rand::SeedableRng::try_from_os_rng", reason = "seed generators from `urd_env::Env::fill_random`", allow-invalid = true },
-    { path = "std::hash::RandomState::new", reason = "seeded by the system's randomness, so iteration orders differ between runs: use a fixed hasher or an ordered map (see `urd-env`)" },
 
     # Files.
     { path = "std::fs::canonicalize", reason = "files are reached through `urd_env::Env::fs`" },
@@ -100,12 +99,20 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
+    # Hashing and iteration order. The type, not only `new`: `default()` seeds it too.
+    { path = "std::hash::RandomState", reason = "seeded by the system's randomness, so hashes and iteration orders differ between runs: use a fixed hasher or an ordered map (see `urd-env`)" },
+    { path = "std::collections::HashMap", reason = "its default hasher is seeded by the system's randomness, so iteration orders differ between runs: use `BTreeMap`, or a map with a fixed hasher behind a narrow `#[allow]` with a reason (see `urd-env`)" },
+    { path = "std::collections::HashSet", reason = "its default hasher is seeded by the system's randomness, so iteration orders differ between runs: use `BTreeSet`, or a set with a fixed hasher behind a narrow `#[allow]` with a reason (see `urd-env`)" },
+
+    # Files.
     { path = "std::fs::DirBuilder", reason = "files are reached through `urd_env::Env::fs`" },
     { path = "std::fs::File", reason = "files are reached through `urd_env::Env::fs`" },
     { path = "std::fs::OpenOptions", reason = "files are reached through `urd_env::Env::fs`" },
     { path = "tokio::fs::DirBuilder", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
     { path = "tokio::fs::File", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
     { path = "tokio::fs::OpenOptions", reason = "files are reached through `urd_env::Env::fs`", allow-invalid = true },
+
+    # The network.
     { path = "std::net::TcpListener", reason = "the network is reached through `urd_env::Env::net`" },
     { path = "std::net::TcpStream", reason = "the network is reached through `urd_env::Env::net`" },
     { path = "std::net::UdpSocket", reason = "the network is reached through `urd_env::Env::net`" },
@@ -113,6 +120,8 @@ disallowed-types = [
     { path = "tokio::net::TcpSocket", reason = "the network is reached through `urd_env::Env::net`", allow-invalid = true },
     { path = "tokio::net::TcpStream", reason = "the network is reached through `urd_env::Env::net`", allow-invalid = true },
     { path = "tokio::net::UdpSocket", reason = "the network is reached through `urd_env::Env::net`", allow-invalid = true },
+
+    # Randomness.
     { path = "rand::rngs::OsRng", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
     { path = "rand::rngs::SysRng", reason = "randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },
     { path = "rand::rngs::ThreadRng", reason = "seeded by the system's randomness: randomness comes from `urd_env::Env::fill_random`", allow-invalid = true },

@@ -1,6 +1,6 @@
 //! Specification of `urd_types::id`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::fmt::{Debug, Display};
 use std::str::FromStr;
 
@@ -103,7 +103,13 @@ fn parse_round_trips_and_reports_hash_errors() {
 }
 
 #[test]
+#[allow(
+    clippy::disallowed_types,
+    reason = "checks that ids work as hash keys; only the set's size is read, never its order"
+)]
 fn ids_work_as_map_keys_and_sort_like_their_hashes() {
+    use std::collections::HashSet;
+
     let ids: Vec<TreeId> = (0u8..20).map(|i| TreeId::of(&[i])).collect();
 
     let set: HashSet<TreeId> = ids.iter().copied().collect();
