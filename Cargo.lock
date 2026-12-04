@@ -788,6 +788,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-meta"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "urd-segstore"
 version = "0.0.0"
 dependencies = [
