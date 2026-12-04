@@ -1,0 +1,18 @@
+[package]
+name = "urd-text"
+description = "Text files as lines: line diff, three-way merge, and conflict markers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+imara-diff.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
