@@ -38,7 +38,9 @@ fn remove_tree(env: &RealEnv, dir: &Path) {
         let path = dir.join(&entry.name);
         match entry.kind {
             EntryKind::Dir => remove_tree(env, &path),
-            EntryKind::File | EntryKind::Other => env.fs().remove_file(&path).unwrap(),
+            EntryKind::File | EntryKind::Symlink | EntryKind::Other => {
+                env.fs().remove_file(&path).unwrap();
+            }
         }
     }
     env.fs().remove_dir(dir).unwrap();

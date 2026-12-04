@@ -15,13 +15,22 @@
 //!   [`Fs::sync_dir`] only checks that the directory exists.
 //! - **Open files**: `std` opens files on Windows with every sharing mode, so a file that is
 //!   open can still be removed or replaced, as on Unix.
+//! - **The executable bit** is the owner's execute permission on Unix. Windows has none:
+//!   [`Fs::set_executable`] only checks that the path is a file there.
+//! - **Symbolic links**: Windows makes a link either to a file or to a directory, so
+//!   [`Fs::symlink`] looks at the target to pick. It removes a link to a directory as a
+//!   directory, so [`Fs::remove_file`] does that for it, and [`Fs::remove_dir`] refuses
+//!   such a link, as Unix does.
+//! - **Errors** are the system's own, except where the systems disagree on an error that
+//!   the contract names: [`Fs::read_link`] and [`Fs::set_executable`] look at what is at
+//!   the path first, so that they fail the same way everywhere.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::{DirEntry, EntryKind, Env, Fs, Listener, Net, OpenOptions};
+use crate::{DirEntry, EntryKind, Env, Fs, Listener, Metadata, Net, OpenOptions};
 
 /// The real world.
 ///
@@ -158,17 +167,9 @@ impl Fs for RealFs {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
-            let kind = entry.file_type()?;
-            let kind = if kind.is_file() {
-                EntryKind::File
-            } else if kind.is_dir() {
-                EntryKind::Dir
-            } else {
-                EntryKind::Other
-            };
             entries.push(DirEntry {
                 name: entry.file_name(),
-                kind,
+                kind: entry_kind(entry.file_type()?),
             });
         }
         entries.sort_unstable();
@@ -180,10 +181,29 @@ impl Fs for RealFs {
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
-        std::fs::remove_file(path)
+        let removed = std::fs::remove_file(path);
+        // Windows removes a link to a directory as a directory.
+        #[cfg(windows)]
+        if removed.is_err()
+            && std::fs::symlink_metadata(path).is_ok_and(|found| {
+                std::os::windows::fs::FileTypeExt::is_symlink_dir(&found.file_type())
+            })
+        {
+            return std::fs::remove_dir(path);
+        }
+        removed
     }
 
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        // Windows would remove a link to a directory; Unix refuses it, as a link is not a
+        // directory.
+        #[cfg(windows)]
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "a symbolic link is not a directory",
+            ));
+        }
         std::fs::remove_dir(path)
     }
 
@@ -198,6 +218,118 @@ impl Fs for RealFs {
         std::fs::File::open(path)?.sync_all()?;
         Ok(())
     }
+
+    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+        describe(&std::fs::symlink_metadata(path)?)
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        // Unix says `InvalidInput` for anything but a link, and Windows something else.
+        if !std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a symbolic link",
+            ));
+        }
+        std::fs::read_link(path)
+    }
+
+    fn symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            // A link to a directory or to a file: decide by the target as it is now, seen
+            // from the link's directory. A missing target gives a link to a file.
+            let seen = match link.parent() {
+                Some(dir) => dir.join(target),
+                None => target.to_path_buf(),
+            };
+            if std::fs::metadata(&seen).is_ok_and(|found| found.is_dir()) {
+                std::os::windows::fs::symlink_dir(target, link)
+            } else {
+                std::os::windows::fs::symlink_file(target, link)
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (target, link);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn set_executable(&self, path: &Path, executable: bool) -> io::Result<()> {
+        // Not followed: a link has no bit of its own here.
+        let found = std::fs::symlink_metadata(path)?;
+        if !found.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only a file has an executable bit",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = found.permissions().mode() & 0o7777;
+            let changed = with_execute(mode, executable);
+            if changed != mode {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(changed))?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        Ok(())
+    }
+}
+
+/// The permission bits `mode` with execute permission for everyone who may read
+/// (`executable`), or for no one; the other bits as they were.
+#[cfg(unix)]
+fn with_execute(mode: u32, executable: bool) -> u32 {
+    if executable {
+        // Each read bit (0o444) moves two places down to the execute bit of its class.
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode & !0o111
+    }
+}
+
+/// What `std` found, as a [`Metadata`].
+fn describe(found: &std::fs::Metadata) -> io::Result<Metadata> {
+    let kind = entry_kind(found.file_type());
+    Ok(Metadata {
+        kind,
+        len: found.len(),
+        modified: found.modified()?,
+        executable: executable(found, kind),
+    })
+}
+
+fn entry_kind(kind: std::fs::FileType) -> EntryKind {
+    if kind.is_file() {
+        EntryKind::File
+    } else if kind.is_dir() {
+        EntryKind::Dir
+    } else if kind.is_symlink() {
+        EntryKind::Symlink
+    } else {
+        EntryKind::Other
+    }
+}
+
+/// Whether the owner may execute a file, on Unix.
+#[cfg(unix)]
+fn executable(found: &std::fs::Metadata, kind: EntryKind) -> Option<bool> {
+    use std::os::unix::fs::PermissionsExt as _;
+    (kind == EntryKind::File).then(|| found.permissions().mode() & 0o100 != 0)
+}
+
+/// Never known elsewhere: Windows keeps no such bit.
+#[cfg(not(unix))]
+fn executable(_found: &std::fs::Metadata, _kind: EntryKind) -> Option<bool> {
+    None
 }
 
 impl crate::File for RealFile {
@@ -255,6 +387,10 @@ impl crate::File for RealFile {
 
     fn sync_data(&self) -> io::Result<()> {
         self.file.sync_data()
+    }
+
+    fn metadata(&self) -> io::Result<Metadata> {
+        describe(&self.file.metadata()?)
     }
 }
 
@@ -322,5 +458,74 @@ impl Listener for RealListener {
 
     fn local_port(&self) -> io::Result<u16> {
         Ok(self.inner.local_addr()?.port())
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    /// The permission bits of the file at `path`, which [`Metadata`] doesn't show.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test reads the permission bits that Env doesn't show"
+    )]
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test sets the permission bits that Env doesn't set"
+    )]
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn set_executable_changes_the_execute_bits_and_nothing_else() {
+        let env = RealEnv::new();
+        let fs = env.fs();
+        let name = format!("urd-env-modes-{:016x}", env.random_u64().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        fs.create_dir_all(&dir).unwrap();
+        let path = dir.join("file");
+        drop(fs.open(&path, &OpenOptions::create_new()).unwrap());
+
+        // The mode before, with the bit set, and with it cleared.
+        for (before, with, without) in [
+            (0o644, 0o755, 0o644),
+            (0o640, 0o750, 0o640),
+            (0o604, 0o705, 0o604),
+            (0o664, 0o775, 0o664),
+            (0o600, 0o700, 0o600),
+            (0o200, 0o200, 0o200),
+            (0o711, 0o711, 0o600),
+            (0o4755, 0o4755, 0o4644),
+        ] {
+            set_mode(&path, before);
+            fs.set_executable(&path, true).unwrap();
+            assert_eq!(mode(&path), with, "{before:o}, set");
+            set_mode(&path, before);
+            fs.set_executable(&path, false).unwrap();
+            assert_eq!(mode(&path), without, "{before:o}, cleared");
+        }
+
+        // The owner's bit alone says whether the file is executable.
+        for (mode, executable) in [(0o654, false), (0o744, true), (0o611, false)] {
+            set_mode(&path, mode);
+            let found = fs.metadata(&path).unwrap().executable;
+            assert_eq!(found, Some(executable), "{mode:o}");
+        }
+
+        fs.remove_file(&path).unwrap();
+        fs.remove_dir(&dir).unwrap();
     }
 }
