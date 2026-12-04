@@ -192,6 +192,8 @@
 
 mod build;
 mod read;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 use std::num::NonZeroU8;

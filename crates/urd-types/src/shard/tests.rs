@@ -1,0 +1,710 @@
+//! Properties of the layout, with small constants: maps of a few hundred entries are then
+//! several levels deep. The public functions always use the real constants; these tests reach
+//! the private parameter.
+
+use std::collections::BTreeMap;
+
+use proptest::collection::btree_map;
+use proptest::prelude::*;
+
+use super::{Map, NewObject, Node, Params, Walk, encode_node, encoded_len, first_cut, lookup};
+use crate::Hash;
+use crate::cbor::Value;
+use crate::changeset::{
+    FileChange, FileChangeMap, FileChanges, FileChangesBuilder, FileKind, check_file_changes_with,
+};
+use crate::id::{ContentId, TreeId};
+use crate::object::{self, ObjectType};
+use crate::path::{Name, RepoPath};
+use crate::tree::{self, Entry, Rollup, TreeBuilder, TreeMap};
+
+/// Small constants for trees: the largest generated entry is 72 bytes, the largest pointer
+/// 81.
+const TREE: Params = Params {
+    limit: 400,
+    minimum: 100,
+    unit: u64::MAX / 150,
+    largest_item: 100,
+};
+
+/// Small constants for file changes: the largest generated change takes 64 bytes, the
+/// largest pointer 59.
+const FILE_CHANGES: Params = Params {
+    limit: 600,
+    minimum: 150,
+    unit: u64::MAX / 200,
+    largest_item: 150,
+};
+
+// A map under test, as the tests see it.
+
+/// What a build gives: the root, unless the map is flat and has none of its own (inline
+/// file changes), and every object it stored.
+struct Built {
+    root: Option<Hash>,
+    objects: Vec<NewObject>,
+}
+
+/// One of the two maps, with what the tests need beyond `Map`.
+trait Subject: Map {
+    const PARAMS: Params;
+
+    /// Builds with the builder under test.
+    fn build(entries: &[(Self::Key, Self::Value)]) -> Built;
+
+    /// Whether a flat map is stored as a root object.
+    const FLAT_STORED: bool;
+
+    /// Checks the whole layout with the check over the builder.
+    fn check(root: Hash, store: &Store) -> bool;
+
+    /// The same entry with another value of the same size.
+    fn same_size_edit(value: &Self::Value) -> Self::Value;
+}
+
+impl Subject for TreeMap {
+    const PARAMS: Params = TREE;
+    const FLAT_STORED: bool = true;
+
+    fn build(entries: &[(Name, Entry)]) -> Built {
+        let mut objects = Vec::new();
+        let mut builder = TreeBuilder::with_params(TREE, |object| objects.push(object));
+        for (name, entry) in entries {
+            builder.push(name.clone(), *entry).unwrap();
+        }
+        let root = builder.finish().unwrap();
+        Built {
+            root: Some(root.hash()),
+            objects,
+        }
+    }
+
+    fn check(root: Hash, store: &Store) -> bool {
+        tree::check_layout_with(TREE, TreeId::from_hash(root), reader(store)).is_ok()
+    }
+
+    fn same_size_edit(value: &Entry) -> Entry {
+        match *value {
+            Entry::File {
+                content,
+                size,
+                kind,
+            } => Entry::File {
+                content: ContentId::of(content.hash().as_bytes()),
+                size,
+                kind,
+            },
+            Entry::Dir { tree, rollup } => Entry::Dir {
+                tree: TreeId::of(tree.hash().as_bytes()),
+                rollup,
+            },
+        }
+    }
+}
+
+impl Subject for FileChangeMap {
+    const PARAMS: Params = FILE_CHANGES;
+    const FLAT_STORED: bool = false;
+
+    fn build(entries: &[(RepoPath, FileChange)]) -> Built {
+        let mut objects = Vec::new();
+        let mut builder =
+            FileChangesBuilder::with_params(FILE_CHANGES, &[], |object| objects.push(object));
+        for (path, change) in entries {
+            builder.push(path.clone(), change.clone()).unwrap();
+        }
+        let root = match builder.finish().unwrap().file_changes {
+            FileChanges::Inline(_) => None,
+            FileChanges::Sharded(top) => Some(top.hash()),
+        };
+        Built { root, objects }
+    }
+
+    fn check(root: Hash, store: &Store) -> bool {
+        let top = crate::id::FileChangeListId::from_hash(root);
+        check_file_changes_with(FILE_CHANGES, &[], top, reader(store)).is_ok()
+    }
+
+    fn same_size_edit(value: &FileChange) -> FileChange {
+        match value {
+            FileChange::Change {
+                content,
+                size,
+                kind,
+                copy_from,
+            } => FileChange::Change {
+                content: ContentId::of(content.hash().as_bytes()),
+                size: *size,
+                kind: *kind,
+                copy_from: copy_from.clone(),
+            },
+            FileChange::Delete => FileChange::Delete,
+        }
+    }
+}
+
+type Store = BTreeMap<Hash, Vec<u8>>;
+
+fn store_of(objects: &[NewObject]) -> Store {
+    objects
+        .iter()
+        .map(|object| (object.hash, object.bytes.clone()))
+        .collect()
+}
+
+fn reader(store: &Store) -> impl FnMut(Hash) -> Option<Vec<u8>> + '_ {
+    |hash| store.get(&hash).cloned()
+}
+
+fn entry_size<M: Map>(key: &M::Key, value: &M::Value) -> usize {
+    encoded_len(&M::entry_value(key, value))
+}
+
+fn is_flat<M: Map>(params: Params, entries: &[(M::Key, M::Value)]) -> bool {
+    entries
+        .iter()
+        .map(|(key, value)| entry_size::<M>(key, value))
+        .sum::<usize>()
+        <= params.limit
+}
+
+// The layout written out from its definition: each level cut with a plain loop over a
+// `Vec`, the boundary hash computed with `blake3` itself.
+
+/// The lengths of the nodes of one level.
+fn cut_by_definition(params: Params, level: u8, items: &[(Vec<u8>, usize)]) -> Vec<usize> {
+    let mut lengths = Vec::new();
+    let (mut size, mut count) = (0, 0);
+    for (key, item_size) in items {
+        size += item_size;
+        count += 1;
+        let mut hasher = blake3::Hasher::new_derive_key("urd v1 shard boundary");
+        hasher.update(&[level]);
+        hasher.update(key);
+        let hash = u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap());
+        let threshold = params.unit * (key.len() as u64 + 40);
+        let forced = size > params.limit - params.largest_item;
+        let natural = size >= params.minimum && (level == 0 || count >= 2) && hash < threshold;
+        if forced || natural {
+            lengths.push(count);
+            (size, count) = (0, 0);
+        }
+    }
+    if count > 0 {
+        lengths.push(count);
+    }
+    lengths
+}
+
+/// The objects of the layout of `entries` and its root, by definition.
+fn build_by_definition<M: Subject>(entries: &[(M::Key, M::Value)]) -> (Option<Hash>, Store) {
+    let params = M::PARAMS;
+    let mut store = Store::new();
+    let mut put = |ty: ObjectType, bytes: Vec<u8>| {
+        let hash = ty.hash(&bytes);
+        store.insert(hash, bytes);
+        hash
+    };
+    let values: Vec<Value> = entries
+        .iter()
+        .map(|(key, value)| M::entry_value(key, value))
+        .collect();
+    if is_flat::<M>(params, entries) {
+        if M::FLAT_STORED {
+            return (
+                Some(put(M::ROOT_TYPE, encode_node(M::ROOT_TYPE, 0, values))),
+                store,
+            );
+        }
+        return (None, store);
+    }
+    // Each item: its key, its encoding, and the totals below it.
+    let mut items: Vec<(M::Key, Value, M::Totals)> = entries
+        .iter()
+        .zip(values)
+        .map(|((key, value), encoded)| (key.clone(), encoded, M::entry_totals(value)))
+        .collect();
+    for level in 0..=u8::MAX {
+        let sized: Vec<(Vec<u8>, usize)> = items
+            .iter()
+            .map(|(key, value, _)| (M::key_bytes(key).to_vec(), encoded_len(value)))
+            .collect();
+        let lengths = cut_by_definition(params, level, &sized);
+        if level > 0 && lengths.len() == 1 {
+            let values = items.into_iter().map(|(_, value, _)| value).collect();
+            return (
+                Some(put(M::ROOT_TYPE, encode_node(M::ROOT_TYPE, level, values))),
+                store,
+            );
+        }
+        let mut pointers = Vec::new();
+        let mut rest = items.into_iter();
+        for length in lengths {
+            let node: Vec<_> = rest.by_ref().take(length).collect();
+            let first = node[0].0.clone();
+            let totals = node
+                .iter()
+                .fold(M::Totals::default(), |sum, (_, _, totals)| {
+                    M::add(sum, *totals)
+                });
+            let values = node.into_iter().map(|(_, value, _)| value).collect();
+            let hash = put(M::SHARD_TYPE, encode_node(M::SHARD_TYPE, level, values));
+            let pointer = M::pointer(first.clone(), hash, totals);
+            pointers.push((first, M::pointer_value(&pointer), totals));
+        }
+        items = pointers;
+    }
+    panic!("more than 255 levels");
+}
+
+// The layout as stored, read level by level.
+
+/// A node as stored: its hash, and the encodings of its items.
+struct StoredNode {
+    hash: Hash,
+    items: Vec<Vec<u8>>,
+}
+
+/// The nodes of each level, from the root down to level 0, each level in order. Every node is
+/// decoded alone with `decode`, which checks all a node shows alone.
+fn levels<M: Subject>(root: Hash, store: &Store) -> Vec<Vec<StoredNode>> {
+    let mut levels = Vec::new();
+    let mut current = vec![(root, M::decode_root(&store[&root], M::PARAMS).unwrap())];
+    loop {
+        let mut below = Vec::new();
+        let mut stored = Vec::new();
+        for (hash, node) in current {
+            let items = match &node {
+                Node::Entries(entries) => entries
+                    .iter()
+                    .map(|(key, value)| object::encode_value(&M::entry_value(key, value)))
+                    .collect(),
+                Node::Pointers(_, pointers) => pointers
+                    .iter()
+                    .map(|pointer| object::encode_value(&M::pointer_value(pointer)))
+                    .collect(),
+            };
+            if let Node::Pointers(_, pointers) = &node {
+                for pointer in pointers {
+                    let child = M::id(pointer);
+                    below.push((child, M::decode_shard(&store[&child], M::PARAMS).unwrap()));
+                }
+            }
+            stored.push(StoredNode { hash, items });
+        }
+        levels.push(stored);
+        if below.is_empty() {
+            return levels;
+        }
+        current = below;
+    }
+}
+
+/// The totals of everything below a node, summed from its entries.
+fn totals_below<M: Subject>(hash: Hash, store: &Store, root: bool) -> M::Totals {
+    let node = if root {
+        M::decode_root(&store[&hash], M::PARAMS).unwrap()
+    } else {
+        M::decode_shard(&store[&hash], M::PARAMS).unwrap()
+    };
+    match node {
+        Node::Entries(entries) => entries
+            .iter()
+            .fold(M::Totals::default(), |sum, (_, value)| {
+                M::add(sum, M::entry_totals(value))
+            }),
+        Node::Pointers(_, pointers) => {
+            let mut sum = M::Totals::default();
+            for pointer in &pointers {
+                let below = totals_below::<M>(M::id(pointer), store, false);
+                assert!(
+                    M::totals(pointer) == below,
+                    "a pointer's totals are what is below"
+                );
+                sum = M::add(sum, below);
+            }
+            sum
+        }
+    }
+}
+
+/// Checks everything the rule promises of the layout of `entries`.
+fn check_layout<M: Subject>(entries: &[(M::Key, M::Value)]) {
+    let params = M::PARAMS;
+    let built = M::build(entries);
+    let store = store_of(&built.objects);
+    assert_eq!(store.len(), built.objects.len(), "no object is given twice");
+
+    // The builder is the definition.
+    let (expected_root, expected) = build_by_definition::<M>(entries);
+    assert_eq!(built.root, expected_root);
+    assert_eq!(store, expected);
+
+    // Flat exactly when the entries fit.
+    let flat = is_flat::<M>(params, entries);
+    let Some(root) = built.root else {
+        assert!(flat, "only a flat map has no root");
+        return;
+    };
+    let levels = levels::<M>(root, &store);
+    assert_eq!(flat, levels.len() == 1);
+
+    for (depth, level) in levels.iter().enumerate() {
+        let number = u8::try_from(levels.len() - 1 - depth).unwrap();
+        for (i, node) in level.iter().enumerate() {
+            // No node holds more than the limit.
+            let size: usize = node.items.iter().map(Vec::len).sum();
+            assert!(size <= params.limit);
+            if flat {
+                continue;
+            }
+            // Every node ends at a cut, but the last of its level, and none goes on past one.
+            let decoded = if depth == 0 {
+                M::decode_root(&store[&node.hash], params).unwrap()
+            } else {
+                M::decode_shard(&store[&node.hash], params).unwrap()
+            };
+            let items = decoded.items();
+            let cut = first_cut(params, number, &items).unwrap();
+            if i + 1 < level.len() {
+                assert_eq!(cut, Some(items.len() - 1), "a node not last is closed");
+            } else {
+                assert!(cut.is_none() || cut == Some(items.len() - 1));
+            }
+        }
+    }
+    if !flat {
+        // At least two nodes at level 0, and two pointers in the root.
+        assert!(levels.last().unwrap().len() >= 2);
+        assert!(levels[0][0].items.len() >= 2);
+        // Pointers carry the totals below them.
+        let all = totals_below::<M>(root, &store, true);
+        let sum = entries
+            .iter()
+            .fold(M::Totals::default(), |sum, (_, value)| {
+                M::add(sum, M::entry_totals(value))
+            });
+        assert!(all == sum);
+    }
+
+    // Read back whole, entry by entry, and checked.
+    let read: Vec<(M::Key, M::Value)> = Walk::<M, _>::new(params, root, reader(&store))
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(read.len(), entries.len());
+    for ((key, _), (expected, _)) in read.iter().zip(entries) {
+        assert!(key == expected);
+    }
+    for (key, value) in entries.iter().step_by(7) {
+        let found = lookup::<M, M::Key, _>(params, root, key, reader(&store)).unwrap();
+        let found = found.map(|found| M::entry_value(key, &found));
+        assert_eq!(found, Some(M::entry_value(key, value)));
+    }
+    assert!(M::check(root, &store));
+}
+
+/// The node hashes of each level of a stored map, from the root down.
+fn hashes<M: Subject>(built: &Built) -> Option<Vec<Vec<Hash>>> {
+    let store = store_of(&built.objects);
+    let levels = levels::<M>(built.root?, &store);
+    Some(
+        levels
+            .iter()
+            .map(|level| level.iter().map(|node| node.hash).collect())
+            .collect(),
+    )
+}
+
+/// Checks locality between the layouts of two maps that differ by one entry, present in
+/// `larger` only: at each level, the nodes before the first changed item are the same, and
+/// after the first cut both make at or past the end of the changed items, so are all
+/// nodes.
+fn check_locality<M: Subject>(smaller: &[(M::Key, M::Value)], larger: &[(M::Key, M::Value)]) {
+    let a = M::build(smaller);
+    let b = M::build(larger);
+    let (Some(root_a), Some(root_b)) = (a.root, b.root) else {
+        return;
+    };
+    let levels_a = levels::<M>(root_a, &store_of(&a.objects));
+    let levels_b = levels::<M>(root_b, &store_of(&b.objects));
+    if levels_a.len() == 1 || levels_b.len() == 1 {
+        return;
+    }
+    // Compare levels from level 0 up, as far as both go.
+    for (level_a, level_b) in levels_a.iter().rev().zip(levels_b.iter().rev()) {
+        check_level_locality(level_a, level_b);
+    }
+}
+
+/// Locality on one level: see [`check_locality`].
+fn check_level_locality(a: &[StoredNode], b: &[StoredNode]) {
+    let items_a: Vec<&Vec<u8>> = a.iter().flat_map(|node| &node.items).collect();
+    let items_b: Vec<&Vec<u8>> = b.iter().flat_map(|node| &node.items).collect();
+    let common = items_a.len().min(items_b.len());
+    let prefix = (0..common)
+        .take_while(|&i| items_a[i] == items_b[i])
+        .count();
+    let suffix = (0..common - prefix)
+        .take_while(|&i| items_a[items_a.len() - 1 - i] == items_b[items_b.len() - 1 - i])
+        .count();
+
+    // Nodes wholly before the first changed item, and ended by a cut, are the same. (The
+    // last node of a level ends where the level does, not at a cut.)
+    let mut end = 0;
+    for (i, (node_a, node_b)) in a.iter().zip(b).enumerate() {
+        end += node_a.items.len();
+        if end > prefix || i + 1 == a.len() || i + 1 == b.len() {
+            break;
+        }
+        assert_eq!(node_a.hash, node_b.hash, "a node before the change changed");
+    }
+
+    // The ends of the nodes, as positions counted from the end of the level.
+    let ends_from_last = |nodes: &[StoredNode], total: usize| -> Vec<usize> {
+        let mut ends = Vec::new();
+        let mut position = 0;
+        for node in nodes {
+            position += node.items.len();
+            ends.push(total - position);
+        }
+        ends
+    };
+    let ends_a = ends_from_last(a, items_a.len());
+    let ends_b = ends_from_last(b, items_b.len());
+    // The first cut both make with only common items after it: from there on, the same
+    // items are cut the same way.
+    let Some(&rejoin) = ends_b
+        .iter()
+        .filter(|&&left| left <= suffix && ends_a.contains(&left))
+        .max()
+    else {
+        return;
+    };
+    let after = |nodes: &[StoredNode], ends: &[usize]| -> Vec<Hash> {
+        nodes
+            .iter()
+            .zip(ends)
+            .filter(|&(_, &left)| left < rejoin)
+            .map(|(node, _)| node.hash)
+            .collect()
+    };
+    assert_eq!(
+        after(a, &ends_a),
+        after(b, &ends_b),
+        "the layouts don't join again after a common cut"
+    );
+}
+
+/// Checks that changing one value without changing its size changes one node per level.
+fn check_same_size_edit<M: Subject>(entries: &[(M::Key, M::Value)], at: prop::sample::Index) {
+    if entries.is_empty() {
+        return;
+    }
+    let i = at.index(entries.len());
+    let mut edited = entries.to_vec();
+    edited[i].1 = M::same_size_edit(&edited[i].1);
+    let (key, value) = &entries[i];
+    if M::entry_value(key, value) == M::entry_value(key, &edited[i].1) {
+        // A deletion has no other value.
+        return;
+    }
+    assert_eq!(
+        entry_size::<M>(&entries[i].0, &entries[i].1),
+        entry_size::<M>(&edited[i].0, &edited[i].1)
+    );
+    let (Some(before), Some(after)) = (
+        hashes::<M>(&M::build(entries)),
+        hashes::<M>(&M::build(&edited)),
+    ) else {
+        return;
+    };
+    assert_eq!(before.len(), after.len());
+    for (level_before, level_after) in before.iter().zip(&after) {
+        assert_eq!(level_before.len(), level_after.len());
+        let changed = level_before
+            .iter()
+            .zip(level_after)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(changed, 1, "exactly one node per level changes");
+    }
+}
+
+// Generated maps.
+
+fn hash() -> impl Strategy<Value = Hash> {
+    any::<[u8; 32]>().prop_map(Hash::from_bytes)
+}
+
+fn tree_entry() -> impl Strategy<Value = Entry> {
+    prop_oneof![
+        4 => (hash(), 0..100_000u64, 0..3u64).prop_map(|(h, size, kind)| Entry::File {
+            content: ContentId::from_hash(h),
+            size,
+            kind: FileKind::from_code(kind).unwrap(),
+        }),
+        1 => (hash(), any::<(u64, u64, u64)>()).prop_map(|(h, (files, dirs, bytes))| Entry::Dir {
+            tree: TreeId::from_hash(h),
+            rollup: Rollup { files, dirs, bytes },
+        }),
+    ]
+}
+
+fn tree_entries(max: usize) -> impl Strategy<Value = Vec<(Name, Entry)>> {
+    let name = "[a-z]{1,8}".prop_map(|s| Name::new(s).unwrap());
+    btree_map(name, tree_entry(), 0..max).prop_map(|map| map.into_iter().collect())
+}
+
+fn file_change() -> impl Strategy<Value = FileChange> {
+    prop_oneof![
+        3 => (hash(), 0..100_000u64).prop_map(|(h, size)| FileChange::Change {
+            content: ContentId::from_hash(h),
+            size,
+            kind: FileKind::Regular,
+            copy_from: None,
+        }),
+        1 => Just(FileChange::Delete),
+    ]
+}
+
+/// Lists of changes that obey the rules: a change nested in a path that is not deleted is
+/// dropped.
+fn file_changes(max: usize) -> impl Strategy<Value = Vec<(RepoPath, FileChange)>> {
+    let path = "[a-d]{1,4}(/[a-d]{1,4}){0,2}".prop_map(|s| RepoPath::new(s).unwrap());
+    btree_map(path, file_change(), 0..max).prop_map(|map| {
+        let mut kept: Vec<(RepoPath, FileChange)> = Vec::new();
+        for (path, change) in map {
+            if let Some((outer, outer_change)) = kept.last()
+                && *outer_change != FileChange::Delete
+                && outer.is_ancestor_of(&path)
+            {
+                continue;
+            }
+            kept.push((path, change));
+        }
+        kept
+    })
+}
+
+/// The map with one more entry, unless its key is already there.
+fn with_one_more<K: Ord + Clone, V: Clone>(
+    entries: &[(K, V)],
+    extra: (K, V),
+) -> Option<Vec<(K, V)>> {
+    let mut larger: BTreeMap<K, V> = entries.iter().cloned().collect();
+    if larger.insert(extra.0, extra.1).is_some() {
+        return None;
+    }
+    Some(larger.into_iter().collect())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn trees_are_laid_out_as_the_rule_says(entries in tree_entries(400)) {
+        check_layout::<TreeMap>(&entries);
+    }
+
+    #[test]
+    fn file_change_lists_are_laid_out_as_the_rule_says(changes in file_changes(400)) {
+        check_layout::<FileChangeMap>(&changes);
+    }
+
+    #[test]
+    fn a_tree_edit_of_the_same_size_changes_one_node_per_level(
+        entries in tree_entries(400),
+        at in any::<prop::sample::Index>(),
+    ) {
+        check_same_size_edit::<TreeMap>(&entries, at);
+    }
+
+    #[test]
+    fn a_file_change_edit_of_the_same_size_changes_one_node_per_level(
+        changes in file_changes(400),
+        at in any::<prop::sample::Index>(),
+    ) {
+        check_same_size_edit::<FileChangeMap>(&changes, at);
+    }
+
+    #[test]
+    fn one_more_tree_entry_changes_the_layout_only_near_it(
+        entries in tree_entries(400),
+        name in "[a-z]{1,8}",
+        entry in tree_entry(),
+    ) {
+        let extra = (Name::new(name).unwrap(), entry);
+        if let Some(larger) = with_one_more(&entries, extra) {
+            check_locality::<TreeMap>(&entries, &larger);
+        }
+    }
+
+    #[test]
+    fn one_more_file_change_changes_the_layout_only_near_it(
+        changes in file_changes(400),
+        index in any::<prop::sample::Index>(),
+    ) {
+        // Leaving one change out keeps the rules: it only removes a neighbour.
+        if !changes.is_empty() {
+            let i = index.index(changes.len());
+            let mut smaller = changes.clone();
+            smaller.remove(i);
+            check_locality::<FileChangeMap>(&smaller, &changes);
+        }
+    }
+}
+
+#[test]
+fn the_small_constants_bound_the_generated_items() {
+    // The largest generated tree entry and pointer, and file change.
+    let name = Name::new("zzzzzzzz").unwrap();
+    let dir = Entry::Dir {
+        tree: TreeId::from_hash(Hash::from_bytes([0xff; 32])),
+        rollup: Rollup {
+            files: u64::MAX,
+            dirs: u64::MAX,
+            bytes: u64::MAX,
+        },
+    };
+    assert!(entry_size::<TreeMap>(&name, &dir) <= TREE.largest_item);
+    let pointer = tree::TreePointer {
+        first: name,
+        shard: crate::id::TreeShardId::from_hash(Hash::from_bytes([0xff; 32])),
+        rollup: Rollup {
+            files: u64::MAX,
+            dirs: u64::MAX,
+            bytes: u64::MAX,
+        },
+        count: u64::MAX,
+    };
+    assert!(pointer.size() <= TREE.largest_item);
+    let path = RepoPath::new("dddd/dddd/dddd").unwrap();
+    let change = FileChange::Change {
+        content: ContentId::from_hash(Hash::from_bytes([0xff; 32])),
+        size: u64::MAX,
+        kind: FileKind::Regular,
+        copy_from: None,
+    };
+    assert!(entry_size::<FileChangeMap>(&path, &change) <= FILE_CHANGES.largest_item);
+    let pointer = crate::changeset::FileChangePointer {
+        first: path,
+        node: crate::id::FileChangeListId::from_hash(Hash::from_bytes([0xff; 32])),
+        count: u64::MAX,
+    };
+    assert!(pointer.size() <= FILE_CHANGES.largest_item);
+    // Several levels with a few hundred entries.
+    let entries: Vec<(Name, Entry)> = (0..300)
+        .map(|i| {
+            let name = Name::new(format!("e{i:03}")).unwrap();
+            let entry = Entry::File {
+                content: ContentId::of(&[1]),
+                size: 1,
+                kind: FileKind::Regular,
+            };
+            (name, entry)
+        })
+        .collect();
+    let built = TreeMap::build(&entries);
+    let depth = hashes::<TreeMap>(&built).unwrap().len();
+    assert!(depth >= 3, "{depth} levels");
+}
