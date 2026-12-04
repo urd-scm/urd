@@ -91,6 +91,8 @@ pub use list::{
     FileChanges, FileChangesBuilder, check_file_changes, file_change_size, file_changes,
     lookup_file_change,
 };
+#[cfg(test)]
+pub(crate) use list::{FileChangeMap, check_file_changes_with};
 
 /// A changeset. See the [module documentation](self).
 #[derive(Clone, Debug, PartialEq, Eq)]
