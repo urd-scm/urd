@@ -1,6 +1,6 @@
-//! A merge of large files: two versions of a file of 200,000 lines, each with a thousand
-//! edits scattered over it. The test reads no clock and asserts no time: the test harness
-//! reports how long this file's tests take.
+//! Merges of large files: two versions of a file of 200,000 lines, each with a thousand
+//! edits scattered over it, then a file built to make the diff recurse deeply. The tests
+//! read no clock and assert no time: the test harness reports how long they take.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
@@ -86,5 +86,39 @@ fn two_versions_of_a_file_of_200_000_lines() {
     assert!(merged.is_clean());
     // An unchanged stretch before and after each edit.
     assert_eq!(merged.chunks().len(), 2 * (2 * EDITS) + 1);
+    assert_eq!(merged.content(), Some(expected));
+}
+
+/// A file built to make the histogram diff recurse as deep as it can.
+///
+/// The two versions share runs of lines found nowhere else, each run one line longer than
+/// the run before it, with one line that differs after each run. The diff splits the files
+/// at the longest shared run, which is always the last, and recurses into all that comes
+/// before it: once per run. Ordinary files give a few levels; this one gives `RUNS`.
+#[test]
+fn a_file_built_to_make_the_diff_recurse_still_merges() {
+    const RUNS: u32 = 300;
+
+    let (mut base, mut left) = (Vec::new(), Vec::new());
+    let mut line = 0_u32;
+    for run in 1..=RUNS {
+        for _ in 0..run {
+            let shared = format!("{line:x}\n");
+            base.extend_from_slice(shared.as_bytes());
+            left.extend_from_slice(shared.as_bytes());
+            line += 1;
+        }
+        base.extend_from_slice(format!("base {run:x}\n").as_bytes());
+        left.extend_from_slice(format!("left {run:x}\n").as_bytes());
+    }
+    // The right side adds a first line, with an unchanged line between it and the first
+    // change of the left.
+    let right = [b"first\n", base.as_slice()].concat();
+    let expected = [b"first\n", left.as_slice()].concat();
+
+    let merged = merge(&base, &left, &right).unwrap();
+    assert!(merged.is_clean());
+    // The right's line, then an unchanged run and a changed line, `RUNS` times.
+    assert_eq!(merged.chunks().len(), 1 + 2 * RUNS as usize);
     assert_eq!(merged.content(), Some(expected));
 }
