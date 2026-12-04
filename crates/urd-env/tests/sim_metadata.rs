@@ -501,6 +501,24 @@ fn modified_is_the_wall_clock_rounded_down_to_the_granularity() {
 }
 
 #[test]
+fn directories_and_links_get_rounded_times_too() {
+    let second = Duration::from_secs(1);
+    let builder = SimBuilder::new(1).mtime_granularity(second);
+    client(builder, |env| async move {
+        let fs = env.fs();
+        tokio::time::sleep(Duration::from_millis(1_300)).await;
+        fs.create_dir_all(Path::new("/d"))?;
+        fs.symlink(Path::new("d"), Path::new("/link"))?;
+        fs.open(Path::new("/d/f"), &OpenOptions::create_new())?;
+        for path in ["/d", "/link", "/d/f"] {
+            let modified = fs.metadata(Path::new(path))?.modified;
+            assert_eq!(modified, epoch() + second, "{path}");
+        }
+        Ok(())
+    });
+}
+
+#[test]
 fn only_changes_to_the_content_move_modified() {
     client(SimBuilder::new(1), |env| async move {
         let fs = env.fs();
