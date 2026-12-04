@@ -7,7 +7,6 @@
 mod toy;
 
 use std::fmt::Write as _;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -50,7 +49,7 @@ fn read_log(env: &RealEnv, dir: &Path) -> Vec<u64> {
 #[test]
 fn the_toy_keeps_its_invariant_on_real_disks_and_threads() {
     const APPENDS: usize = 40;
-    let env = RealEnv::new().with_listen_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let env = RealEnv::new();
     let scratch = scratch_dir(&env);
     let dirs = ["primary", "backup1", "backup2"].map(|name| scratch.join(name));
     let runtime = tokio::runtime::Builder::new_multi_thread()

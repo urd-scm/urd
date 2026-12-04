@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
-use urd_env::{EntryKind, Env, Fs, RealEnv};
+use urd_env::{EntryKind, Env, Fs, Listener, Net, RealEnv};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -53,8 +53,23 @@ fn the_file_system_meets_the_contract() {
 
 #[test]
 fn the_network_meets_the_contract() {
-    let env = RealEnv::new().with_listen_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let env = RealEnv::new();
     runtime().block_on(contract::network(&env, "127.0.0.1"));
+}
+
+#[test]
+fn listeners_listen_on_the_loopback_address_unless_told_otherwise() {
+    runtime().block_on(async {
+        let listener = RealEnv::new().net().bind(0).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        assert_eq!(address.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(address.port(), listener.local_port().unwrap());
+
+        let everywhere = RealEnv::new().with_listen_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let listener = everywhere.net().bind(0).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        assert_eq!(address.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    });
 }
 
 #[test]

@@ -370,6 +370,9 @@ pub trait Net: Clone + Send + Sync + 'static {
     /// Listens on `port` of this host. Port `0` picks a free one: see
     /// [`Listener::local_port`].
     ///
+    /// The addresses it listens on are the implementation's: [`RealEnv`] listens on the
+    /// loopback address unless told otherwise (see [`RealEnv::with_listen_ip`]).
+    ///
     /// # Errors
     ///
     /// If the port is taken, or the system fails.

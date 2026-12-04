@@ -24,6 +24,10 @@ use std::time::SystemTime;
 use crate::{DirEntry, EntryKind, Env, Fs, Listener, Net, OpenOptions};
 
 /// The real world.
+///
+/// Its listeners listen on the loopback address, `127.0.0.1`, unless told otherwise with
+/// [`RealEnv::with_listen_ip`]: a server that forgets to choose stays out of reach of other
+/// machines, rather than open to every network the machine is on.
 #[derive(Clone, Debug)]
 pub struct RealEnv {
     fs: RealFs,
@@ -31,17 +35,18 @@ pub struct RealEnv {
 }
 
 impl RealEnv {
-    /// The real world; listeners listen on every IPv4 address of the machine.
+    /// The real world; listeners listen on the loopback address only.
     pub fn new() -> Self {
         Self {
             fs: RealFs,
             net: RealNet {
-                listen_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                listen_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             },
         }
     }
 
-    /// The same, with listeners on `ip` only.
+    /// The same, with listeners on `ip`: for a server that other machines must reach, the
+    /// address of the network to serve, or `0.0.0.0` for every IPv4 address of the machine.
     #[must_use]
     pub fn with_listen_ip(mut self, ip: IpAddr) -> Self {
         self.net.listen_ip = ip;
@@ -267,6 +272,17 @@ pub struct RealListener {
         reason = "the real implementation wraps tokio's TCP"
     )]
     inner: tokio::net::TcpListener,
+}
+
+impl RealListener {
+    /// The address and port it listens on.
+    ///
+    /// # Errors
+    ///
+    /// If the system fails.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
 }
 
 #[allow(
