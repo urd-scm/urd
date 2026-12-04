@@ -18,11 +18,18 @@
 //! - A **crash** keeps every durable thing. Of the journal, it keeps a prefix chosen by the
 //!   seed. Of each file's pending operations, it keeps a prefix too, and may tear the last
 //!   kept write at a sector boundary; in the harder [`CrashMode::AnySubset`], it keeps any
-//!   subset, and may tear any write it keeps. Then the live state becomes the durable state.
+//!   subset, and may tear any write it keeps.
+//! - Then, if a file was longer just before the crash than what survived of it, the crash
+//!   may leave a **zero tail**: with the probability [`ZERO_TAIL_CHANCE`], the seed extends
+//!   the file with zeros, to a length between the two. Some file systems make a file's new
+//!   length durable before its data, so a power cut leaves the part that never landed as
+//!   zeros. A zero tail never shortens a file, never changes a byte that survived, and never
+//!   follows a file whose operations were all synced.
+//! - Then the live state becomes the durable state.
 //!
 //! So a new file may vanish unless its directory was synced, an unsynced rename may be
-//! undone (but never half done), and unsynced data may be lost, cut or, in the harder mode,
-//! holed.
+//! undone (but never half done), and unsynced data may be lost, cut, followed by zeros or,
+//! in the harder mode, holed.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -35,6 +42,16 @@ use super::rng::SimRng;
 
 /// The unit of a torn write: a crash keeps or loses each sector of a write.
 pub const SECTOR_SIZE: u64 = 512;
+
+/// The probability that a crash leaves a **zero tail** after a file.
+///
+/// When a file was longer just before a crash than what survived of its unsynced
+/// operations, the crash may extend what survived with zeros, to a length between the two
+/// that the seed picks. Some file systems make a file's new length durable before its data,
+/// and a power cut then leaves the part that never landed as zeros. A zero tail never
+/// shortens a file, never changes a byte that survived, and never follows a file whose
+/// operations were all synced. It happens in both [`CrashMode`]s.
+pub const ZERO_TAIL_CHANCE: f64 = 0.25;
 
 /// What a crash keeps of the operations not yet synced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -738,7 +755,12 @@ impl Disk {
                 let pending = std::mem::take(&mut file.pending);
                 file.consumed += pending.len() as u64;
                 let outcome = survive(&mut file.durable, &pending, rng, mode);
-                report.push(format!("node {id}: {outcome}"));
+                match zero_tail(&mut file.durable, file.live.len(), rng) {
+                    Some((from, to)) => {
+                        report.push(format!("node {id}: {outcome}, zero tail {from}..{to}"));
+                    }
+                    None => report.push(format!("node {id}: {outcome}")),
+                }
             }
             file.live.clone_from(&file.durable);
             file.open = 0;
@@ -809,6 +831,18 @@ fn survive(durable: &mut Vec<u8>, pending: &[DataOp], rng: &mut SimRng, mode: Cr
     let mut outcome = vec![format!("kept {kept}/{} operations", pending.len())];
     outcome.extend(torn.iter().map(|cut| format!("torn at {cut}")));
     outcome.join(", ")
+}
+
+/// Maybe extends `durable`, what survived of a file, with zeros, as far as `live_len`, its
+/// length before the crash (see [`ZERO_TAIL_CHANCE`]). Returns the range of zeros.
+fn zero_tail(durable: &mut Vec<u8>, live_len: usize, rng: &mut SimRng) -> Option<(usize, usize)> {
+    let survived = durable.len();
+    if live_len <= survived || !rng.chance(ZERO_TAIL_CHANCE) {
+        return None;
+    }
+    let len = survived + 1 + rng.index(live_len - survived);
+    durable.resize(len, 0);
+    Some((survived, len))
 }
 
 /// Whether to tear the write `op`, and where: half the time, at a sector boundary strictly

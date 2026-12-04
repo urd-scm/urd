@@ -111,8 +111,13 @@ fn a_sync_in_blocking_work_is_durable_only_once_the_work_returns() {
             sim.crash("h").unwrap();
             let kept = read(&sim, "/d/log").unwrap();
             if crash_at < Duration::from_millis(50) {
-                assert!(kept.is_empty() || kept == b"data", "seed {seed}: {kept:?}");
-                lost += usize::from(kept.is_empty());
+                // Lost, the file may still have grown, with zeros (see below).
+                let synced = kept == b"data";
+                assert!(
+                    synced || (kept.len() <= 4 && kept.iter().all(|&b| b == 0)),
+                    "seed {seed}: {kept:?}"
+                );
+                lost += usize::from(!synced);
             } else {
                 assert_eq!(kept, b"data", "seed {seed}");
             }
@@ -151,8 +156,12 @@ fn unsynced_writes_survive_as_a_prefix_torn_at_a_sector_boundary() {
     for seed in 0..300 {
         let sim = crash_after(seed, DiskFaults::default(), unsynced_appends);
         let kept = read(&sim, "/d/log").unwrap();
-        let len = kept.len();
-        assert_eq!(kept, full[..len], "seed {seed}: a prefix of the writes");
+        // A prefix of the writes, maybe followed by a zero tail (see below).
+        let len = kept.iter().zip(&full).take_while(|(a, b)| a == b).count();
+        assert!(
+            kept[len..].iter().all(|&b| b == 0) && kept.len() <= full.len(),
+            "seed {seed}: a prefix of the writes, then zeros"
+        );
         assert!(
             whole.contains(&len) || torn.contains(&len),
             "seed {seed}: cut at {len}, neither between writes nor at a sector boundary"
@@ -209,6 +218,94 @@ fn any_subset_of_unsynced_writes_survives_in_the_harder_mode() {
         holes > 0,
         "a later write survives where an earlier one doesn't"
     );
+}
+
+const SYNCED: [u8; 300] = [b's'; 300];
+
+/// Synced bytes, then unsynced appends after them.
+async fn synced_then_unsynced_appends(env: SimEnv) -> io::Result<()> {
+    let file = durable_empty_log(&env)?;
+    file.write_all_at(&SYNCED, 0)?;
+    file.sync_data()?;
+    for i in 0..WRITES {
+        file.write_all_at(&block(i), (SYNCED.len() + i * WRITE_LEN) as u64)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_crash_may_leave_a_zero_filled_tail_up_to_the_live_length() {
+    // Some file systems make a file's new length durable before its data: after a crash,
+    // the file may be longer than what survived of its writes, with zeros in the rest.
+    let live_len = SYNCED.len() + WRITES * WRITE_LEN;
+    let crashes = 300;
+    for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
+        let faults = DiskFaults {
+            crash_mode: mode,
+            ..DiskFaults::default()
+        };
+        let mut tails = 0;
+        for seed in 0..crashes {
+            let sim = crash_after(seed, faults.clone(), synced_then_unsynced_appends);
+            let kept = read(&sim, "/d/log").unwrap();
+            assert!(
+                kept.len() >= SYNCED.len() && kept[..SYNCED.len()] == SYNCED,
+                "{mode:?}, seed {seed}: the synced bytes, as they were"
+            );
+            assert!(
+                kept.len() <= live_len,
+                "{mode:?}, seed {seed}: {} bytes, longer than the file ever was",
+                kept.len()
+            );
+            // Every byte written is not zero, so what survived ends at the last byte that
+            // is not zero, and only a zero tail can follow it.
+            let survived = kept.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            let reported = sim.trace().events().iter().any(|event| {
+                event
+                    .to_string()
+                    .contains(&format!("zero tail {survived}..{}", kept.len()))
+            });
+            if survived < kept.len() {
+                tails += 1;
+                assert!(
+                    reported,
+                    "{mode:?}, seed {seed}: the trace reports the tail"
+                );
+            }
+        }
+        assert!(
+            0 < tails && tails < crashes,
+            "{mode:?}: {tails} zero tails in {crashes} crashes"
+        );
+    }
+}
+
+#[test]
+fn a_zero_tail_never_follows_synced_data() {
+    for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
+        let faults = DiskFaults {
+            crash_mode: mode,
+            ..DiskFaults::default()
+        };
+        for seed in 0..200 {
+            let sim = crash_after(seed, faults.clone(), |env| async move {
+                let file = durable_empty_log(&env)?;
+                file.write_all_at(&SYNCED, 0)?;
+                file.sync_data()
+            });
+            assert_eq!(
+                read(&sim, "/d/log").unwrap(),
+                SYNCED,
+                "{mode:?}, seed {seed}"
+            );
+            let tail = sim
+                .trace()
+                .events()
+                .iter()
+                .any(|event| event.to_string().contains("zero tail"));
+            assert!(!tail, "{mode:?}, seed {seed}");
+        }
+    }
 }
 
 #[test]
