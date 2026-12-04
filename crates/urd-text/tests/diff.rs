@@ -149,3 +149,21 @@ fn changes_with_an_unchanged_line_between_them_are_two_hunks() {
         [hunk(1..2, 1..1), hunk(3..3, 2..3)]
     );
 }
+
+#[test]
+fn a_change_that_fits_several_places_sits_on_a_whole_item() {
+    // Each of these changes can be written at several places with the same effect: from
+    // the line that opens the new item to the line before the next one opens, or one line
+    // further down, from inside the new item to the line that opens the next. The diff
+    // gives the first: the whole item.
+    let two_functions = "/**\n * a\n */\nfn a() {}\n\n/**\n * c\n */\nfn c() {}\n";
+    let three_functions =
+        "/**\n * a\n */\nfn a() {}\n\n/**\n * b\n */\nfn b() {}\n\n/**\n * c\n */\nfn c() {}\n";
+    assert_eq!(diff_of(two_functions, three_functions), [hunk(5..5, 5..10)]);
+    assert_eq!(diff_of(three_functions, two_functions), [hunk(5..10, 5..5)]);
+
+    let two_items = "[\n  {\n    a: 1\n  },\n  {\n    c: 3\n  },\n]\n";
+    let three_items = "[\n  {\n    a: 1\n  },\n  {\n    b: 2\n  },\n  {\n    c: 3\n  },\n]\n";
+    assert_eq!(diff_of(two_items, three_items), [hunk(4..4, 4..7)]);
+    assert_eq!(diff_of(three_items, two_items), [hunk(4..7, 4..4)]);
+}

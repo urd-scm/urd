@@ -468,6 +468,23 @@ const CASES: &[Case] = &[
         ],
         outcome: Outcome::Conflicted(b"<<<<<<< left\n\x80\n||||||| base\n\xff\n=======\n\xc3\n>>>>>>> right\n\xfe\n"),
     },
+    // The left's new item could also be written one line further down, from `b: 2` to the
+    // `{` that opens the next item. It would then touch the right's edit, and the merge
+    // would be a conflict. The diff puts a change on a whole item, so there is none.
+    Case {
+        name: "an item added just before an item that the other side edits",
+        base: b"[\n  {\n    a: 1\n  },\n  {\n    c: 3\n  },\n]\n",
+        left: b"[\n  {\n    a: 1\n  },\n  {\n    b: 2\n  },\n  {\n    c: 3\n  },\n]\n",
+        right: b"[\n  {\n    a: 1\n  },\n  {\n    c: 4\n  },\n]\n",
+        chunks: &[
+            (Same, b"[\n  {\n    a: 1\n  },\n", b"[\n  {\n    a: 1\n  },\n", b"[\n  {\n    a: 1\n  },\n"),
+            (Left, b"", b"  {\n    b: 2\n  },\n", b""),
+            (Same, b"  {\n", b"  {\n", b"  {\n"),
+            (Right, b"    c: 3\n", b"    c: 3\n", b"    c: 4\n"),
+            (Same, b"  },\n]\n", b"  },\n]\n", b"  },\n]\n"),
+        ],
+        outcome: Outcome::Clean(b"[\n  {\n    a: 1\n  },\n  {\n    b: 2\n  },\n  {\n    c: 4\n  },\n]\n"),
+    },
 ];
 
 #[test]
