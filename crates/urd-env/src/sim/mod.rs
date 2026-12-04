@@ -42,6 +42,32 @@
 //!   forbids std's `HashMap`, `HashSet` and `RandomState`, but it does not see the maps of
 //!   other crates, nor one that a dependency hands back;
 //! - never reads `tokio::time::Instant` values as absolute times, only differences.
+//!
+//! # What the simulation does not model
+//!
+//! A bug that needs one of these to show will not be found here:
+//! - **Blocking work is one indivisible step.** [`Env::blocking`] runs its work inline, from
+//!   start to end, so two pieces of blocking work never interleave, and races between them,
+//!   or between them and async tasks, are not explored.
+//! - **No real parallelism.** Everything runs on one thread; interleavings happen only at
+//!   `.await` points.
+//! - **One journal per host for directory changes.** A sync of one directory makes durable
+//!   every earlier change, to any directory, so a later sync of another directory can hide
+//!   a missing sync of the first.
+//! - **A write is torn only as a prefix**, at a sector boundary: never as scattered sectors.
+//! - **A failed sync leaves its data pending**, so a later sync that succeeds still makes it
+//!   durable. A real kernel may drop that data after the failure, and report the next sync
+//!   as a success.
+//! - **Disk time passes only inside blocking work.** File operations made outside
+//!   [`Env::blocking`] take no simulated time.
+//! - **A crashed host's sockets close cleanly**: the other ends see the end of the stream at
+//!   once, where after a real power cut they would wait for a timeout.
+//! - **TCP never retransmits.** A segment lost to a partition stalls its stream for good,
+//!   without an error.
+//! - **Names are case-sensitive**, and compared byte for byte, as on Linux: a clash between
+//!   names that differ only by case, as on macOS or Windows, never happens.
+//! - **One wall clock for all hosts.** [`Env::now`] is the same on every host and never
+//!   jumps: no clock skew, no clock step.
 
 mod disk;
 mod fs;

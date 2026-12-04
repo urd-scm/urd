@@ -99,6 +99,9 @@ pub trait Env: Clone + Send + Sync + 'static {
     /// blocking threads, and must be awaited inside a tokio runtime. The simulation runs it
     /// inline, then sleeps, in simulated time, for as long as its disk operations took.
     ///
+    /// In the simulation, `work` is one indivisible step: two pieces of blocking work never
+    /// interleave, so races between them are not explored there.
+    ///
     /// `work` runs when the future is first polled. If `work` panics, the panic resumes in
     /// the caller.
     fn blocking<T, F>(&self, work: F) -> impl Future<Output = T> + Send
