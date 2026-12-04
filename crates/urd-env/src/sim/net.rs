@@ -5,6 +5,9 @@
 //! stalls for good, without an error: every read needs a timeout, and a stalled stream must
 //! be replaced. Its `connect` completes only once the other side accepts.
 //!
+//! A host that crashes closes its streams as its software would: the other ends see the end
+//! of the stream at once, where after a real power cut they would wait for a timeout.
+//!
 //! # Closing sockets in a fixed order
 //!
 //! Closing a turmoil socket sends a segment, whose latency comes from the simulation's
