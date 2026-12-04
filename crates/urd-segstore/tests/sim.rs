@@ -88,6 +88,38 @@ fn a_torn_tail_is_cut_and_the_segment_stays_active() {
 }
 
 #[test]
+fn a_torn_first_frame_is_cut_back_to_the_header() {
+    let a = Object::numbered(1, 600);
+    let frame = a.frame();
+    let header = segment::header(1).to_vec();
+    let tails = [
+        ("part of a magic", frame[..2].to_vec()),
+        ("a payload cut short", frame[..300].to_vec()),
+        ("a tail of zeros", vec![0; 700]),
+    ];
+    for (seed, (kind, tail)) in (0..).zip(tails) {
+        let mut machine = Machine::new(seed, DiskFaults::default());
+        let bytes = [header.clone(), tail.clone()].concat();
+        let new = a.clone();
+        let report = machine.run(move |env| async move {
+            write_file(&env, segment_path(1), bytes).await.unwrap();
+            let (store, report) = open(env, Options::default()).await;
+            assert_eq!(new.put(&store).await.unwrap(), Put::Stored);
+            report
+        });
+        assert_eq!(report.torn, tail.len() as u64, "{kind}");
+        assert_eq!((report.active, report.removed), (Some(1), None), "{kind}");
+        assert_eq!((report.objects, report.damaged.len()), (0, 0), "{kind}");
+        // The header stays, and the frame follows it.
+        let expected = [header.clone(), frame.clone()].concat();
+        assert_eq!(machine.file(&segment_path(1)).unwrap(), expected, "{kind}");
+
+        machine.crash();
+        assert_eq!(got(&mut machine, &[&a]), [Some(a.bytes.clone())], "{kind}");
+    }
+}
+
+#[test]
 fn damage_followed_by_frames_seals_the_last_segment_as_it_is() {
     let (a, b, c) = (
         Object::numbered(1, 100),
