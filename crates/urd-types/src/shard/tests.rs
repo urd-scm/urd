@@ -1024,6 +1024,34 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Every entry outside the range of one node of pointers removed, for each: the node is
+    /// kept whole, alone on its level, and the root is that node, or the first one below it
+    /// with more than one pointer. (A node of entries left alone is a flat map.)
+    #[test]
+    fn a_node_left_alone_gives_a_fresh_build(entries in tree_entries(400)) {
+        let built = TreeMap::build(&entries);
+        let root = built.root.unwrap();
+        let store = store_of(&built.objects);
+        for (hash, (lower, upper)) in ranges(root, &store) {
+            if let Node::Entries(_) = TreeMap::decode_shard(&store[&hash], TREE).unwrap() {
+                continue;
+            }
+            let edits: Vec<_> = entries
+                .iter()
+                .filter(|(name, _)| {
+                    lower.as_ref().is_some_and(|lower| name < lower)
+                        || upper.as_ref().is_some_and(|upper| name >= upper)
+                })
+                .map(|(name, _)| (name.clone(), None))
+                .collect();
+            check_update(root, &store, &entries, &edits);
+        }
+    }
+}
+
 #[test]
 fn an_update_refuses_an_entry_the_rule_does_not_bound_before_reading() {
     // With the real constants, no name gives an entry past the bound.
