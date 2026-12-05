@@ -50,6 +50,13 @@
 //! [`MemObjects`] is the reference model: when it and the promises disagree, one of them
 //! has a bug.
 //!
+//! # A store that fails on purpose
+//!
+//! The code above a store must be right when the store fails half way. [`Faulty`] wraps
+//! any store and fails the calls a test chooses, by their number or by a predicate:
+//! [before](Fault::Before) they reach the store below, or [after](Fault::After) it did
+//! them. There is no randomness inside.
+//!
 //! # The contract
 //!
 //! With the `contract` feature, the `contract` module holds the tests every implementation
@@ -63,6 +70,7 @@ mod backend;
 #[cfg(feature = "contract")]
 pub mod contract;
 mod error;
+mod faulty;
 mod mem;
 
 pub use backend::{
@@ -70,4 +78,5 @@ pub use backend::{
     check_record,
 };
 pub use error::StoreError;
+pub use faulty::{Call, Fault, Faulty, InjectedFault};
 pub use mem::{Counts, MemObjects};
