@@ -210,6 +210,53 @@
 //!
 //! [`Cutter`] is the rule alone.
 //!
+//! # Updating
+//!
+//! [`tree::update`](crate::tree::update) applies edits to a stored tree: it puts or removes
+//! entries, and returns the id of the result. It follows one law: **for any stored tree and
+//! any edits, the update gives the id that a build of the new entries gives, gives the sink
+//! only objects of that build, and does not read the nodes of the old layout that the new
+//! one keeps whole**, unless an edit falls in their range. The **range** of a node runs from
+//! its first key to the first key of the next node of its level; the last node's has no end.
+//!
+//! The update walks the old layout from its root, in order, and gives a builder what a build
+//! of the new entries would take. A node whose range holds no edit is offered whole, by its
+//! pointer, unread. A node an edit falls in is read, checked as a reader checks it, and gone
+//! down into; at level 0 its entries go to the builder one at a time, with the edits among
+//! them.
+//!
+//! **The reuse rule.** The builder keeps a node `N` of level `l` whole when, once the nodes
+//! it holds back below have gone up, it is at the start of a node on every level from 0 to
+//! `l`: no level holds an item of a node not yet ended. Else the update reads `N` and goes
+//! down into it. Why a build of the new entries makes `N` there: the cut rule decides each
+//! cut from one item's key and the size and count of its node so far, which start at zero at
+//! a node's start. At level 0 the build starts a node at the first entry of `N`, and the
+//! entries that follow, up to the end of `N`'s range, are `N`'s own: so it cuts where the old
+//! build cut, and makes the nodes of level 0 below `N`. Their pointers come to level 1 at the
+//! start of a node too, and so on, up to `N` itself. If `N` is closed, the build is at the
+//! start of a node on every level up to `l` after it, as it was before; if it is the last of
+//! its level, its range has no end, and nothing follows it.
+//!
+//! The update gives the sink no object it read, and a node made again with the bytes of an
+//! old node is always one it read: its first item was reached through it. The root's
+//! pointers carry the size of the old entries, and the update measures the entries it
+//! replaces, removes and puts, so it knows at the end whether the new map is flat: if it is,
+//! the update builds it from all the entries of the old map, which holds at most [`LIMIT`]
+//! bytes more than the entries the edits remove. Else the root is a node made, or a node of
+//! the old layout kept whole that ends alone on its level: if it holds one pointer, the root
+//! is the first node below it with more.
+//!
+//! **Cost.** With no edits, an update reads the root and nothing else. An edit reads the nodes
+//! on its path, one per level, and makes as many again. After an edited node, the cuts of the
+//! new layout fall on the old ones again at the first old cut that the new build makes too,
+//! by chance the next natural cut: the nodes up to it are read and made again as well. So for
+//! a tree of depth `d` and `k` edits, an update reads and makes about `d × k` objects, and
+//! fewer when edits share nodes. Whatever the edits, it reads each node of the old layout at
+//! most once (twice when the new map is flat, which bounds the old one), and makes each node
+//! of the new one at most once: no more than reading the old tree and building the new one.
+//! A directory whose names make few natural cuts can cost that much for one edit near its
+//! start: its forced cuts all move.
+//!
 //! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
 //! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded
 //! [`TreeShard::Entries`]: crate::tree::TreeShard::Entries
@@ -225,6 +272,7 @@ mod build;
 mod read;
 #[cfg(test)]
 mod tests;
+mod update;
 
 use std::convert::Infallible;
 use std::fmt;
@@ -240,8 +288,9 @@ use crate::object::{self, ObjectError, ObjectType};
 use crate::path::MAX_PATH_LEN;
 use crate::schema::{self, MapBuilder, MapReader};
 
-pub(crate) use build::{Builder, Built};
+pub(crate) use build::{Builder, Built, Kept, Top};
 pub(crate) use read::{AsyncWalk, Walk, lookup, lookup_async, read_object};
+pub(crate) use update::update;
 
 /// The most bytes of items in one object: the sum of the sizes of a node's items, and of the
 /// entries of a flat map.
@@ -764,6 +813,77 @@ impl std::error::Error for ReadError {
             Self::Layout { error, .. } => Some(error),
             Self::Rebuild(error) => Some(error),
             Self::Missing(_) | Self::WrongHash(_) => None,
+        }
+    }
+}
+
+/// Why an update of a stored map failed. Nothing reached the sink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateError<E> {
+    /// The store failed, with this error, passed through untouched.
+    Fetch(E),
+    /// An object of the old layout that the update read is missing, or not where the layout
+    /// puts it.
+    Read(ReadError),
+    /// An edit removes a key that the map does not have.
+    Absent {
+        /// The key, as text.
+        key: String,
+    },
+    /// An edit whose key does not come after the previous edit's: edits come in order, each
+    /// key once.
+    OutOfOrder {
+        /// The previous key, as text.
+        previous: String,
+        /// The key refused, as text.
+        key: String,
+    },
+    /// An edit puts an entry the rule does not bound. No valid entry is.
+    Item {
+        /// The key, as text.
+        key: String,
+        /// What the rule refuses.
+        error: ShardError,
+    },
+}
+
+impl<E> From<FetchError<E>> for UpdateError<E> {
+    fn from(error: FetchError<E>) -> Self {
+        match error {
+            FetchError::Fetch(error) => Self::Fetch(error),
+            FetchError::Read(error) => Self::Read(error),
+        }
+    }
+}
+
+impl<E> From<ReadError> for UpdateError<E> {
+    fn from(error: ReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for UpdateError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fetch(error) => write!(f, "fetching an object: {error}"),
+            Self::Read(error) => error.fmt(f),
+            Self::Absent { key } => write!(f, "`{key}` is removed, but is not there"),
+            Self::OutOfOrder { previous, key } => write!(
+                f,
+                "the edit of `{key}` comes after the edit of `{previous}`, not before"
+            ),
+            Self::Item { key, error } => write!(f, "invalid entry `{key}`: {error}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for UpdateError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Fetch(error) => Some(error),
+            Self::Read(error) => Some(error),
+            Self::Item { error, .. } => Some(error),
+            Self::Absent { .. } | Self::OutOfOrder { .. } => None,
         }
     }
 }

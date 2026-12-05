@@ -2,12 +2,16 @@
 //! several levels deep. The public functions always use the real constants; these tests reach
 //! the private parameter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::future::{self, Future};
 
 use proptest::collection::btree_map;
 use proptest::prelude::*;
 
-use super::{Map, NewObject, Node, Params, Walk, encode_node, encoded_len, first_cut, lookup};
+use super::{
+    Fetch, Map, NewObject, Node, Params, Walk, encode_node, encoded_len, first_cut, lookup, now,
+};
 use crate::Hash;
 use crate::cbor::Value;
 use crate::changeset::{
@@ -739,4 +743,317 @@ fn the_small_constants_bound_the_generated_items() {
     let built = TreeMap::build(&entries);
     let depth = hashes::<TreeMap>(&built).unwrap().len();
     assert!(depth >= 3, "{depth} levels");
+}
+
+// Updates of stored trees, against a fresh build of the new entries.
+
+/// A store that is always ready, and keeps the hashes it was asked for.
+struct Counting<'a> {
+    store: &'a Store,
+    asked: Vec<Hash>,
+}
+
+impl Fetch for Counting<'_> {
+    type Error = Infallible;
+
+    fn fetch(
+        &mut self,
+        hash: Hash,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Infallible>> + Send {
+        self.asked.push(hash);
+        future::ready(Ok(self.store.get(&hash).cloned()))
+    }
+}
+
+/// The entries with the edits applied, as a fresh build takes them.
+fn edited(entries: &[(Name, Entry)], edits: &[(Name, Option<Entry>)]) -> Vec<(Name, Entry)> {
+    let mut map: BTreeMap<Name, Entry> = entries.iter().cloned().collect();
+    for (name, entry) in edits {
+        match entry {
+            Some(entry) => map.insert(name.clone(), *entry),
+            None => map.remove(name),
+        };
+    }
+    map.into_iter().collect()
+}
+
+/// For each node of a stored tree but its root: its range of keys, from its first key (none
+/// for the first node of its level) to the first key of the next node of its level (none for
+/// the last).
+fn ranges(root: Hash, store: &Store) -> BTreeMap<Hash, (Option<Name>, Option<Name>)> {
+    let mut ranges = BTreeMap::new();
+    let mut level: Vec<TreePointerOf> = match TreeMap::decode_root(&store[&root], TREE).unwrap() {
+        Node::Entries(_) => return ranges,
+        Node::Pointers(_, pointers) => pointers,
+    };
+    while !level.is_empty() {
+        let mut below = Vec::new();
+        for (i, pointer) in level.iter().enumerate() {
+            let lower = (i > 0).then(|| pointer.first.clone());
+            let upper = level.get(i + 1).map(|next| next.first.clone());
+            ranges.insert(pointer.shard.hash(), (lower, upper));
+            if let Node::Pointers(_, pointers) =
+                TreeMap::decode_shard(&store[&pointer.shard.hash()], TREE).unwrap()
+            {
+                below.extend(pointers);
+            }
+        }
+        level = below;
+    }
+    ranges
+}
+
+type TreePointerOf = tree::TreePointer;
+
+/// Updates the tree `root` of `store`, whose entries are `entries`, with `edits`, and checks
+/// the law. Returns the store with what reached the sink, and the new root and entries.
+fn check_update(
+    root: Hash,
+    store: &Store,
+    entries: &[(Name, Entry)],
+    edits: &[(Name, Option<Entry>)],
+) -> (Store, Hash, Vec<(Name, Entry)>) {
+    let new = edited(entries, edits);
+    let fresh = TreeMap::build(&new);
+    let fresh_root = fresh.root.unwrap();
+    let fresh_store = store_of(&fresh.objects);
+
+    let mut fetch = Counting {
+        store,
+        asked: Vec::new(),
+    };
+    let mut sink = Vec::new();
+    let id = now(tree::update_with(
+        TREE,
+        TreeId::from_hash(root),
+        edits.to_vec(),
+        &mut fetch,
+        |object| sink.push(object),
+    ))
+    .unwrap();
+
+    // The id of a fresh build.
+    assert_eq!(id.hash(), fresh_root, "another id than a fresh build's");
+    // Only objects of the fresh build reach the sink, each once, none of the old layout, the
+    // root last. (The store may hold objects of earlier layouts: an update can't know.)
+    let ranges = ranges(root, store);
+    let old_layout: BTreeSet<Hash> = ranges.keys().copied().chain([root]).collect();
+    for object in &sink {
+        assert_eq!(
+            fresh_store.get(&object.hash),
+            Some(&object.bytes),
+            "an object not in the new layout"
+        );
+        assert!(
+            !old_layout.contains(&object.hash),
+            "an old object given again"
+        );
+    }
+    assert_eq!(store_of(&sink).len(), sink.len(), "an object given twice");
+    if !old_layout.contains(&fresh_root) {
+        assert_eq!(sink.last().map(|object| object.hash), Some(fresh_root));
+    }
+    // The old objects and the new ones hold the whole new layout.
+    let mut all = store.clone();
+    all.extend(store_of(&sink));
+    for hash in fresh_store.keys() {
+        assert!(
+            all.contains_key(hash),
+            "an object of the new layout is nowhere"
+        );
+    }
+    assert!(TreeMap::check(fresh_root, &all));
+    // No object is read twice. With no edit, only the root is read. A node of the old layout
+    // kept whole in the new one is read only if an edit falls in its range, unless the new
+    // tree is flat: then the update may read it all.
+    let asked: BTreeSet<Hash> = fetch.asked.iter().copied().collect();
+    let flat = is_flat::<TreeMap>(TREE, &new);
+    if !flat {
+        assert_eq!(asked.len(), fetch.asked.len(), "an object read twice");
+    }
+    if edits.is_empty() {
+        assert_eq!(fetch.asked, [root]);
+    }
+    if !flat {
+        for (hash, (lower, upper)) in ranges {
+            if asked.contains(&hash) && fresh_store.contains_key(&hash) {
+                let edited = edits.iter().any(|(name, _)| {
+                    lower.as_ref().is_none_or(|lower| name >= lower)
+                        && upper.as_ref().is_none_or(|upper| name < upper)
+                });
+                assert!(
+                    edited,
+                    "a node kept whole and read, though no edit falls in it"
+                );
+            }
+        }
+    }
+    (all, fresh_root, new)
+}
+
+/// What an edit of an old entry does.
+#[derive(Clone, Debug)]
+enum Op {
+    Remove,
+    /// Another entry of the same size.
+    SameSize,
+    /// This entry, of any size.
+    Put(Entry),
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        2 => Just(Op::Remove),
+        1 => Just(Op::SameSize),
+        2 => tree_entry().prop_map(Op::Put),
+    ]
+}
+
+/// Edits to make of a tree, chosen before its entries are known.
+#[derive(Clone, Debug)]
+struct Batch {
+    /// Old entries at spread positions.
+    spread: Vec<(prop::sample::Index, Op)>,
+    /// Old entries side by side: from a position, a number of them, each with its edit.
+    cluster: Option<(prop::sample::Index, Vec<Op>)>,
+    /// One edit of every old entry.
+    every: Option<Op>,
+    /// New names, or old ones, with any entry.
+    puts: BTreeMap<Name, Entry>,
+    /// Names right after an old name, before the next: the end of a node's range.
+    after: Vec<(prop::sample::Index, Entry)>,
+}
+
+fn batch() -> impl Strategy<Value = Batch> {
+    let name = "[a-z]{1,8}".prop_map(|s| Name::new(s).unwrap());
+    (
+        prop::collection::vec((any::<prop::sample::Index>(), op()), 0..8),
+        prop::option::weighted(
+            0.5,
+            (
+                any::<prop::sample::Index>(),
+                prop::collection::vec(op(), 1..60),
+            ),
+        ),
+        prop::option::weighted(0.05, op()),
+        btree_map(name, tree_entry(), 0..8),
+        prop::collection::vec((any::<prop::sample::Index>(), tree_entry()), 0..4),
+    )
+        .prop_map(|(spread, cluster, every, puts, after)| Batch {
+            spread,
+            cluster,
+            every,
+            puts,
+            after,
+        })
+}
+
+impl Batch {
+    /// The edits this batch makes of `entries`, sorted.
+    fn edits(&self, entries: &[(Name, Entry)]) -> Vec<(Name, Option<Entry>)> {
+        let mut edits: BTreeMap<Name, Option<Entry>> = self
+            .puts
+            .iter()
+            .map(|(name, entry)| (name.clone(), Some(*entry)))
+            .collect();
+        if entries.is_empty() {
+            return edits.into_iter().collect();
+        }
+        for (at, entry) in &self.after {
+            let (name, _) = &entries[at.index(entries.len())];
+            let after = Name::new(format!("{name}0")).unwrap();
+            edits.insert(after, Some(*entry));
+        }
+        let mut apply = |i: usize, op: &Op| {
+            let (name, entry) = &entries[i];
+            let edit = match op {
+                Op::Remove => None,
+                Op::SameSize => Some(TreeMap::same_size_edit(entry)),
+                Op::Put(entry) => Some(*entry),
+            };
+            edits.insert(name.clone(), edit);
+        };
+        for (at, op) in &self.spread {
+            apply(at.index(entries.len()), op);
+        }
+        if let Some((at, ops)) = &self.cluster {
+            let start = at.index(entries.len());
+            for (i, op) in (start..entries.len()).zip(ops) {
+                apply(i, op);
+            }
+        }
+        if let Some(op) = &self.every {
+            for i in 0..entries.len() {
+                apply(i, op);
+            }
+        }
+        edits.into_iter().collect()
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn an_update_gives_the_layout_of_a_fresh_build(
+        entries in tree_entries(400),
+        batch in batch(),
+    ) {
+        let built = TreeMap::build(&entries);
+        let store = store_of(&built.objects);
+        let edits = batch.edits(&entries);
+        check_update(built.root.unwrap(), &store, &entries, &edits);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn twenty_updates_in_a_row_each_give_a_fresh_build(
+        entries in tree_entries(400),
+        batches in prop::collection::vec(batch(), 20),
+    ) {
+        let built = TreeMap::build(&entries);
+        let (mut store, mut root, mut entries) =
+            (store_of(&built.objects), built.root.unwrap(), entries);
+        for batch in &batches {
+            let edits = batch.edits(&entries);
+            (store, root, entries) = check_update(root, &store, &entries, &edits);
+        }
+    }
+}
+
+#[test]
+fn an_update_refuses_an_entry_the_rule_does_not_bound_before_reading() {
+    // With the real constants, no name gives an entry past the bound.
+    let built = TreeMap::build(&[]);
+    let store = store_of(&built.objects);
+    let long = Name::new("x".repeat(200)).unwrap();
+    let entry = Entry::File {
+        content: ContentId::of(&[1]),
+        size: 1,
+        kind: FileKind::Regular,
+    };
+    let size = entry_size::<TreeMap>(&long, &entry);
+    assert!(size > TREE.largest_item);
+    let mut fetch = Counting {
+        store: &store,
+        asked: Vec::new(),
+    };
+    let result = now(tree::update_with(
+        TREE,
+        TreeId::from_hash(built.root.unwrap()),
+        vec![(long.clone(), Some(entry))],
+        &mut fetch,
+        |_| panic!("nothing reaches the sink"),
+    ));
+    assert_eq!(
+        result,
+        Err(super::UpdateError::Item {
+            key: long.to_string(),
+            error: super::ShardError::ItemTooLarge { size },
+        })
+    );
+    assert_eq!(fetch.asked, Vec::<Hash>::new());
 }
