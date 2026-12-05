@@ -13,8 +13,8 @@ use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::RepoPath;
 use crate::schema;
 use crate::shard::{
-    self, BuildError, Builder, Built, LayoutError, Map, MapKind, NewObject, Node, Params,
-    ReadError, Role, Walk,
+    self, AsyncWalk, BuildError, Builder, Built, Fetch, FetchError, LayoutError, Map, MapKind,
+    NewObject, Node, Params, ReadError, Ready, Role, Walk,
 };
 
 /// The file changes of a changeset: in it, or in a sharded list it names. See the
@@ -82,7 +82,7 @@ impl FileChanges {
         match self {
             Self::Inline(changes) => Ok(inline_patch_id(changes)),
             Self::Sharded(top) => {
-                let bytes = shard::fetch(&mut read, top.hash(), ObjectType::FileChangeList)?;
+                let bytes = shard::read_object(&mut read, top.hash(), ObjectType::FileChangeList)?;
                 Ok(PatchId::of(&bytes))
             }
         }
@@ -97,9 +97,31 @@ impl FileChanges {
         &self,
         read: R,
     ) -> Result<BTreeMap<RepoPath, FileChange>, ReadError> {
+        shard::now(self.read_async(Ready(read))).map_err(shard::infallible)
+    }
+
+    /// All the changes, read from a store that may wait if the list is sharded (see
+    /// [`file_changes_async`]). An inline list fetches nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError::Fetch`] if the store fails, [`FetchError::Read`] if an object is
+    /// missing or the objects are not a valid layout.
+    pub async fn read_async<F: Fetch>(
+        &self,
+        fetch: F,
+    ) -> Result<BTreeMap<RepoPath, FileChange>, FetchError<F::Error>> {
         match self {
             Self::Inline(changes) => Ok(changes.clone()),
-            Self::Sharded(top) => file_changes(*top, read).collect(),
+            Self::Sharded(top) => {
+                let mut walk = file_changes_async(*top, fetch);
+                let mut changes = BTreeMap::new();
+                while let Some(change) = walk.next().await {
+                    let (path, change) = change?;
+                    changes.insert(path, change);
+                }
+                Ok(changes)
+            }
         }
     }
 }
@@ -421,6 +443,32 @@ impl<R: FnMut(Hash) -> Option<Vec<u8>>> Iterator for FileChangeEntries<R> {
     }
 }
 
+/// The changes of the sharded list whose top node is `top`, in order, read from a store that
+/// may wait: as [`file_changes`], one node at a time and checked on the way. An iterator
+/// can't wait, so the walk is a type with an `async` [`next`](AsyncFileChangeEntries::next).
+pub fn file_changes_async<F: Fetch>(top: FileChangeListId, fetch: F) -> AsyncFileChangeEntries<F> {
+    AsyncFileChangeEntries {
+        walk: AsyncWalk::new(Params::of(MapKind::FileChanges), top.hash(), fetch),
+    }
+}
+
+/// The walk of [`file_changes_async`].
+pub struct AsyncFileChangeEntries<F> {
+    walk: AsyncWalk<FileChangeMap, F>,
+}
+
+impl<F: Fetch> AsyncFileChangeEntries<F> {
+    /// The next change, or `None` at the end. After an error, `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError::Fetch`] if the store fails, [`FetchError::Read`] if an object is
+    /// missing or the objects are not a valid layout.
+    pub async fn next(&mut self) -> Option<Result<(RepoPath, FileChange), FetchError<F::Error>>> {
+        self.walk.next().await
+    }
+}
+
 /// The change at `path` in the sharded list whose top node is `top`, read with `read`: one
 /// object per level.
 ///
@@ -443,6 +491,27 @@ pub fn lookup_file_change<R: FnMut(Hash) -> Option<Vec<u8>>>(
     )
 }
 
+/// The change at `path` in the sharded list whose top node is `top`, read from a store that
+/// may wait: as [`lookup_file_change`], one object per level.
+///
+/// # Errors
+///
+/// [`FetchError::Fetch`] if the store fails, [`FetchError::Read`] if an object on the way is
+/// missing or wrong.
+pub async fn lookup_file_change_async<F: Fetch>(
+    top: FileChangeListId,
+    path: &RepoPath,
+    fetch: F,
+) -> Result<Option<FileChange>, FetchError<F::Error>> {
+    shard::lookup_async::<FileChangeMap, RepoPath, F>(
+        Params::of(MapKind::FileChanges),
+        top.hash(),
+        path,
+        fetch,
+    )
+    .await
+}
+
 /// Checks the sharded list whose top node is `top`, as the file changes of a changeset whose
 /// parents are `parents`: that its changes obey the rules of changesets, and that building
 /// it again from them gives the same top node. This is the definition of a right layout, and
@@ -460,6 +529,20 @@ pub fn check_file_changes<R: FnMut(Hash) -> Option<Vec<u8>>>(
     check_file_changes_with(Params::of(MapKind::FileChanges), parents, top, read)
 }
 
+/// [`check_file_changes`] with a store that may wait.
+///
+/// # Errors
+///
+/// [`FetchError::Fetch`] if the store fails, else as [`check_file_changes`] in a
+/// [`FetchError::Read`].
+pub async fn check_file_changes_async<F: Fetch>(
+    parents: &[ChangesetId],
+    top: FileChangeListId,
+    fetch: F,
+) -> Result<(), FetchError<F::Error>> {
+    check_file_changes_async_with(Params::of(MapKind::FileChanges), parents, top, fetch).await
+}
+
 /// [`check_file_changes`] with the constants `params`.
 pub(crate) fn check_file_changes_with<R: FnMut(Hash) -> Option<Vec<u8>>>(
     params: Params,
@@ -467,8 +550,25 @@ pub(crate) fn check_file_changes_with<R: FnMut(Hash) -> Option<Vec<u8>>>(
     top: FileChangeListId,
     read: R,
 ) -> Result<(), ReadError> {
+    shard::now(check_file_changes_async_with(
+        params,
+        parents,
+        top,
+        Ready(read),
+    ))
+    .map_err(shard::infallible)
+}
+
+/// [`check_file_changes_async`] with the constants `params`.
+async fn check_file_changes_async_with<F: Fetch>(
+    params: Params,
+    parents: &[ChangesetId],
+    top: FileChangeListId,
+    fetch: F,
+) -> Result<(), FetchError<F::Error>> {
     let mut builder = FileChangesBuilder::with_params(params, parents, |_| {});
-    for change in Walk::<FileChangeMap, R>::new(params, top.hash(), read) {
+    let mut walk = AsyncWalk::<FileChangeMap, F>::new(params, top.hash(), fetch);
+    while let Some(change) = walk.next().await {
         let (path, change) = change?;
         builder.push(path, change).map_err(ReadError::Rebuild)?;
     }
@@ -479,7 +579,8 @@ pub(crate) fn check_file_changes_with<R: FnMut(Hash) -> Option<Vec<u8>>>(
         Err(ReadError::Layout {
             hash: top.hash(),
             error: LayoutError::Rebuilt,
-        })
+        }
+        .into())
     }
 }
 

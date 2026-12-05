@@ -187,13 +187,28 @@
 //!
 //! A builder ([`TreeBuilder`], [`FileChangesBuilder`]) takes the entries in order and gives
 //! each finished object to a sink, as a [`NewObject`]; it keeps at most two nodes per level in
-//! memory. A reader takes a root and a function that returns the bytes of an object from its
-//! hash: [`tree::entries`](crate::tree::entries) and
-//! [`changeset::file_changes`](crate::changeset::file_changes) iterate over the entries, and
-//! [`tree::lookup`](crate::tree::lookup) and
-//! [`changeset::lookup_file_change`](crate::changeset::lookup_file_change) find one, reading
-//! one node per level. [`Cutter`] is the rule alone, for code that updates a stored map in
-//! place.
+//! memory.
+//!
+//! A reader takes a root and a store. A store does not answer at once: it reads a disk, or a
+//! network. So each reader is `async`, and takes a [`Fetch`], which returns the bytes of an
+//! object from its hash when it has them; an error of the store passes through untouched, apart
+//! from what the reader finds wrong with the objects ([`FetchError`]).
+//! [`tree::entries_async`](crate::tree::entries_async) and
+//! [`changeset::file_changes_async`](crate::changeset::file_changes_async) walk over the
+//! entries, one node at a time; [`tree::lookup_async`](crate::tree::lookup_async) and
+//! [`changeset::lookup_file_change_async`](crate::changeset::lookup_file_change_async) find
+//! one, reading one node per level; [`Tree::read_async`](crate::tree::Tree::read_async),
+//! [`FileChanges::read_async`](crate::changeset::FileChanges::read_async),
+//! [`tree::check_layout_async`](crate::tree::check_layout_async) and
+//! [`changeset::check_file_changes_async`](crate::changeset::check_file_changes_async) read
+//! the whole map. A reader asks for one object at a time, never ahead.
+//!
+//! Each has a form without `_async` that takes a function returning the bytes at once, for a
+//! caller that has them at hand ([`tree::entries`](crate::tree::entries) is an iterator). It
+//! runs the same code: the futures of a store that is always ready are ready at their first
+//! poll, so it needs no executor.
+//!
+//! [`Cutter`] is the rule alone.
 //!
 //! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
 //! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded
@@ -211,8 +226,12 @@ mod read;
 #[cfg(test)]
 mod tests;
 
+use std::convert::Infallible;
 use std::fmt;
+use std::future::{self, Future};
 use std::num::NonZeroU8;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
 use crate::Hash;
 use crate::cbor::Value;
@@ -222,7 +241,7 @@ use crate::path::MAX_PATH_LEN;
 use crate::schema::{self, MapBuilder, MapReader};
 
 pub(crate) use build::{Builder, Built};
-pub(crate) use read::{Walk, fetch, lookup};
+pub(crate) use read::{AsyncWalk, Walk, lookup, lookup_async, read_object};
 
 /// The most bytes of items in one object: the sum of the sizes of a node's items, and of the
 /// entries of a flat map.
@@ -441,6 +460,131 @@ pub struct NewObject {
     pub hash: Hash,
     /// Its bytes.
     pub bytes: Vec<u8>,
+}
+
+/// Where a reader gets objects from: a store, which may have to wait for a disk or a network
+/// before it answers.
+///
+/// A reader checks what it is given against the hash it asked for, so a store may give
+/// whatever it holds. Each reader of a stored map has a form that takes a `Fetch` and is
+/// `async`, and a form that takes a function returning the bytes at once; both run the same
+/// code. A reader asks for one object at a time, and only for the ones it needs.
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use std::convert::Infallible;
+/// use std::future::{self, Future};
+///
+/// use urd_types::Hash;
+/// use urd_types::shard::Fetch;
+///
+/// /// Objects in memory, by hash.
+/// struct Memory(BTreeMap<Hash, Vec<u8>>);
+///
+/// impl Fetch for Memory {
+///     type Error = Infallible;
+///
+///     fn fetch(
+///         &mut self,
+///         hash: Hash,
+///     ) -> impl Future<Output = Result<Option<Vec<u8>>, Infallible>> + Send {
+///         future::ready(Ok(self.0.get(&hash).cloned()))
+///     }
+/// }
+/// ```
+pub trait Fetch {
+    /// Why the store failed. Readers pass it through untouched, apart from what they find
+    /// wrong with the objects themselves ([`FetchError`]).
+    type Error;
+
+    /// The bytes of the object `hash`, or `None` if the store does not have it.
+    fn fetch(
+        &mut self,
+        hash: Hash,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + Send;
+}
+
+impl<F: Fetch + ?Sized> Fetch for &mut F {
+    type Error = F::Error;
+
+    fn fetch(
+        &mut self,
+        hash: Hash,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + Send {
+        (**self).fetch(hash)
+    }
+}
+
+/// Why a reader that takes a [`Fetch`] failed: the store failed, or the objects are missing
+/// or wrong. A caller can tell one from the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchError<E> {
+    /// The store failed, with this error, passed through untouched.
+    Fetch(E),
+    /// The store answered, and what it gave is missing or not a valid layout.
+    Read(ReadError),
+}
+
+impl<E> From<ReadError> for FetchError<E> {
+    fn from(error: ReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for FetchError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fetch(error) => write!(f, "fetching an object: {error}"),
+            Self::Read(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for FetchError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Fetch(error) => Some(error),
+            Self::Read(error) => Some(error),
+        }
+    }
+}
+
+/// A store that answers at once: a function that has the bytes at hand. The readers that take
+/// such a function run the `async` readers with it.
+pub(crate) struct Ready<R>(pub(crate) R);
+
+impl<R: FnMut(Hash) -> Option<Vec<u8>>> Fetch for Ready<R> {
+    type Error = Infallible;
+
+    fn fetch(
+        &mut self,
+        hash: Hash,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Infallible>> + Send {
+        future::ready(Ok((self.0)(hash)))
+    }
+}
+
+/// The output of a future whose every wait is on a [`Ready`] store: it is ready at its first
+/// poll, so it needs no executor.
+pub(crate) fn now<T>(future: impl Future<Output = T>) -> T {
+    let mut future = pin!(future);
+    match future
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(output) => output,
+        // An `async` function returns `Pending` only when a future it awaits does, and a ready
+        // store's never does.
+        Poll::Pending => unreachable!("a reader waited on a store that is always ready"),
+    }
+}
+
+/// The error of a reader whose store can't fail.
+pub(crate) fn infallible(error: FetchError<Infallible>) -> ReadError {
+    match error {
+        FetchError::Fetch(never) => match never {},
+        FetchError::Read(error) => error,
+    }
 }
 
 /// A rule of sharded maps that an item or an object breaks. See the

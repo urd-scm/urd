@@ -18,9 +18,11 @@
 //!
 //! [`Tree`] is a whole directory in memory, of any size. [`Tree::id`] and [`Tree::build`] give
 //! its id and its objects through a [`TreeBuilder`], which also builds directories too large
-//! to hold in memory, from their entries in order. [`entries`], [`lookup`] and [`Tree::read`]
-//! read a stored tree back; [`check_layout`] checks that a stored tree is laid out as the
-//! rule says.
+//! to hold in memory, from their entries in order. [`entries_async`], [`lookup_async`] and
+//! [`Tree::read_async`] read a stored tree back from a store that may wait ([`Fetch`]);
+//! [`check_layout_async`] checks that a stored tree is laid out as the rule says. Each has a
+//! form that takes a function returning the bytes at once: [`entries`], [`lookup`],
+//! [`Tree::read`], [`check_layout`].
 //!
 //! # Encoding
 //!
@@ -59,8 +61,8 @@ use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::Name;
 use crate::schema;
 use crate::shard::{
-    self, BuildError, Builder, Built, LayoutError, Map, MapKind, NewObject, Node, Params,
-    ReadError, Role, Walk,
+    self, AsyncWalk, BuildError, Builder, Built, Fetch, FetchError, LayoutError, Map, MapKind,
+    NewObject, Node, Params, ReadError, Ready, Role, Walk,
 };
 
 /// The contents of a directory, by name. See the [module documentation](self).
@@ -192,7 +194,27 @@ impl Tree {
         root: TreeId,
         read: R,
     ) -> Result<Self, ReadError> {
-        let entries = entries(root, read).collect::<Result<_, _>>()?;
+        shard::now(Self::read_async(root, Ready(read))).map_err(shard::infallible)
+    }
+
+    /// Reads the whole tree whose id is `root` from a store that may wait. See
+    /// [`entries_async`]; [`read`](Self::read) is the same with a function that has the
+    /// bytes at hand.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError::Fetch`] if the store fails, [`FetchError::Read`] if an object is
+    /// missing or the objects are not a valid layout.
+    pub async fn read_async<F: Fetch>(
+        root: TreeId,
+        fetch: F,
+    ) -> Result<Self, FetchError<F::Error>> {
+        let mut walk = entries_async(root, fetch);
+        let mut entries = BTreeMap::new();
+        while let Some(entry) = walk.next().await {
+            let (name, entry) = entry?;
+            entries.insert(name, entry);
+        }
         Ok(Self { entries })
     }
 }
@@ -512,6 +534,32 @@ impl<R: FnMut(Hash) -> Option<Vec<u8>>> Iterator for TreeEntries<R> {
     }
 }
 
+/// The entries of the tree whose id is `root`, in order, read from a store that may wait: as
+/// [`entries`], one node at a time and checked on the way. An iterator can't wait, so the
+/// walk is a type with an `async` [`next`](AsyncTreeEntries::next).
+pub fn entries_async<F: Fetch>(root: TreeId, fetch: F) -> AsyncTreeEntries<F> {
+    AsyncTreeEntries {
+        walk: AsyncWalk::new(Params::of(MapKind::Tree), root.hash(), fetch),
+    }
+}
+
+/// The walk of [`entries_async`].
+pub struct AsyncTreeEntries<F> {
+    walk: AsyncWalk<TreeMap, F>,
+}
+
+impl<F: Fetch> AsyncTreeEntries<F> {
+    /// The next entry, or `None` at the end. After an error, `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError::Fetch`] if the store fails, [`FetchError::Read`] if an object is
+    /// missing or the objects are not a valid layout.
+    pub async fn next(&mut self) -> Option<Result<(Name, Entry), FetchError<F::Error>>> {
+        self.walk.next().await
+    }
+}
+
 /// The entry `name` of the tree whose id is `root`, read with `read`: one object per level.
 ///
 /// Each node on the way is checked as [`entries`] checks it. A lookup does not read the rest
@@ -528,6 +576,22 @@ pub fn lookup<R: FnMut(Hash) -> Option<Vec<u8>>>(
     shard::lookup::<TreeMap, str, R>(Params::of(MapKind::Tree), root.hash(), name, read)
 }
 
+/// The entry `name` of the tree whose id is `root`, read from a store that may wait: as
+/// [`lookup`], one object per level.
+///
+/// # Errors
+///
+/// [`FetchError::Fetch`] if the store fails, [`FetchError::Read`] if an object on the way is
+/// missing or wrong.
+pub async fn lookup_async<F: Fetch>(
+    root: TreeId,
+    name: &str,
+    fetch: F,
+) -> Result<Option<Entry>, FetchError<F::Error>> {
+    shard::lookup_async::<TreeMap, str, F>(Params::of(MapKind::Tree), root.hash(), name, fetch)
+        .await
+}
+
 /// Checks that the tree whose id is `root` is laid out as the rule says: that building it
 /// again from its entries gives the same root. This is the definition of a right layout, and
 /// the check to run on a tree received from elsewhere.
@@ -542,14 +606,37 @@ pub fn check_layout<R: FnMut(Hash) -> Option<Vec<u8>>>(
     check_layout_with(Params::of(MapKind::Tree), root, read)
 }
 
+/// [`check_layout`] with a store that may wait.
+///
+/// # Errors
+///
+/// [`FetchError::Fetch`] if the store fails, else as [`check_layout`] in a
+/// [`FetchError::Read`].
+pub async fn check_layout_async<F: Fetch>(
+    root: TreeId,
+    fetch: F,
+) -> Result<(), FetchError<F::Error>> {
+    check_layout_async_with(Params::of(MapKind::Tree), root, fetch).await
+}
+
 /// [`check_layout`] with the constants `params`.
 pub(crate) fn check_layout_with<R: FnMut(Hash) -> Option<Vec<u8>>>(
     params: Params,
     root: TreeId,
     read: R,
 ) -> Result<(), ReadError> {
+    shard::now(check_layout_async_with(params, root, Ready(read))).map_err(shard::infallible)
+}
+
+/// [`check_layout_async`] with the constants `params`.
+pub(crate) async fn check_layout_async_with<F: Fetch>(
+    params: Params,
+    root: TreeId,
+    fetch: F,
+) -> Result<(), FetchError<F::Error>> {
     let mut builder = TreeBuilder::with_params(params, |_| {});
-    for entry in Walk::<TreeMap, R>::new(params, root.hash(), read) {
+    let mut walk = AsyncWalk::<TreeMap, F>::new(params, root.hash(), fetch);
+    while let Some(entry) = walk.next().await {
         let (name, entry) = entry?;
         builder.push(name, entry).map_err(ReadError::Rebuild)?;
     }
@@ -559,7 +646,8 @@ pub(crate) fn check_layout_with<R: FnMut(Hash) -> Option<Vec<u8>>>(
         Err(ReadError::Layout {
             hash: root.hash(),
             error: LayoutError::Rebuilt,
-        })
+        }
+        .into())
     }
 }
 
