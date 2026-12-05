@@ -188,9 +188,12 @@
 //! - **Hunks.** Each change is shown with up to `context` unchanged lines before it and up
 //!   to `context` after it: [`CONTEXT`] (3) by default, and any `u32`, 0 included. Two
 //!   changes with at most `2 × context` unchanged lines between them are in the same hunk;
-//!   with more, they are in two. So a hunk starts and ends with exactly `context` unchanged
-//!   lines, or fewer where a file starts or ends there, and at least one line that no hunk
-//!   shows lies between two hunks. Hunks are written in the order of the files.
+//!   with more, they are in two. So a hunk starts with exactly `context` unchanged lines,
+//!   or fewer at the start of the files, and ends with exactly `context`, or fewer at their
+//!   end; and at least one line that no hunk shows lies between two hunks. Hunks are
+//!   written in the order of the files. To apply a diff with no context, `git apply` must be
+//!   given `--unidiff-zero`: without it, it takes a hunk with no unchanged line after it to
+//!   end the file, and refuses or misplaces one that doesn't.
 //! - **The header** of a hunk is `@@ -S,L +S,L @@` followed by `\n`. The first pair is for
 //!   the old file, the second for the new one. `L` is how many lines of that file the hunk
 //!   holds: its unchanged and removed lines for the old file, its unchanged and added lines
@@ -214,10 +217,13 @@
 //!   added line, both, or an unchanged line when both files end with the same line and
 //!   neither ends with a newline. It is always in English.
 //! - **Bytes pass as they are.** Nothing is decoded and nothing is escaped: `\r`, NUL and
-//!   bytes that are not UTF-8 are written unchanged, and a line that starts with `-`, `+`,
-//!   `@` or `\` is no trouble, since it comes after its own first byte. Whether a file is
-//!   text is the caller's question ([`is_text`]): `unified` accepts any bytes.
+//!   bytes that are not UTF-8 are written unchanged. A line of a file that starts with `-`,
+//!   `+`, `@` or `\` can't be taken for anything else, since the byte that says what it is
+//!   comes before it. Whether a file is text is the caller's question ([`is_text`]):
+//!   `unified` accepts any bytes.
 //!
+//! The [`UnifiedHunk`]s give the same ranges as the headers, as line numbers counted from
+//! 0 like those of [`Lines`]: an empty range starts where its lines would go.
 //! [`Unified::write_to`] writes hunk by hunk, a line at a time, so a diff larger than
 //! memory can go to a pipe.
 
