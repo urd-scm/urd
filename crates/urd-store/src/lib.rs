@@ -80,6 +80,12 @@
 //! # }).unwrap();
 //! ```
 //!
+//! # Reading stored trees
+//!
+//! The readers of stored trees and of long lists of file changes in [`urd_types`] take a
+//! [`Fetch`](urd_types::shard::Fetch), which gives the bytes of an object from its hash.
+//! [`StoreFetch`] is any store seen as one.
+//!
 //! # A store that fails on purpose
 //!
 //! The code above a store must be right when the store fails half way. [`Faulty`] wraps
@@ -101,6 +107,7 @@ mod backend;
 pub mod contract;
 mod error;
 mod faulty;
+mod fetch;
 mod mem;
 mod typed;
 
@@ -110,5 +117,6 @@ pub use backend::{
 };
 pub use error::StoreError;
 pub use faulty::{Call, Fault, Faulty, InjectedFault};
+pub use fetch::StoreFetch;
 pub use mem::{Counts, MemObjects};
 pub use typed::ObjectBackendExt;
