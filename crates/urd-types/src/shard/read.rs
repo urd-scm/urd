@@ -195,21 +195,27 @@ where
 }
 
 /// One node on the path from the root to the entries being read.
-enum Frame<M: Map> {
+pub(crate) enum Frame<M: Map> {
     /// The entries of a node of level 0, still to give.
     Entries(vec::IntoIter<(M::Key, M::Value)>),
     /// The pointers of a node above, and the next one to follow.
     Pointers {
+        /// The node's level.
         level: u8,
         pointers: Vec<M::Pointer>,
+        /// The next pointer to follow.
         next: usize,
+        /// Whether the node is the last of its level.
         last: bool,
+        /// The first key of the next node of its level, if any.
         upper: Option<M::Key>,
     },
 }
 
 impl<M: Map> Frame<M> {
-    fn new(node: Node<M>, last: bool, upper: Option<M::Key>) -> Self {
+    /// The frame of a node just read, which is the last of its level or not, and is followed
+    /// on its level by a node whose first key is `upper`.
+    pub(crate) fn new(node: Node<M>, last: bool, upper: Option<M::Key>) -> Self {
         match node {
             Node::Entries(entries) => Self::Entries(entries.into_iter()),
             Node::Pointers(level, pointers) => Self::Pointers {
