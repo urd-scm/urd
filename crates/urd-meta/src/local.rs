@@ -35,14 +35,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use redb::{
-    Builder, Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
-    WriteTransaction,
+    Builder, Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
+    TableDefinition, WriteTransaction,
 };
 use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 use urd_env::{Env, File, Fs, OpenOptions};
 
 use crate::MetaBackend;
 use crate::backend::{FileStorage, Gate};
+use crate::bug::Breaks;
+#[cfg(feature = "bugs")]
+use crate::bug::Bug;
 use crate::error::MetaError;
 use crate::machine::{self, Table, View};
 use crate::read::{Entry, KeyRange, Read};
@@ -113,6 +116,7 @@ struct Shared<E> {
     db: Arc<RwLock<Option<Db>>>,
     status: Arc<Status>,
     durable: Arc<Durable>,
+    breaks: Breaks,
 }
 
 /// The largest revision whose commit is known durable: the committer's blocking work for it
@@ -261,6 +265,31 @@ impl<E: Env> LocalMeta<E> {
     /// [`MetaError::Io`] if the disk fails, [`MetaError::Corrupt`] if the file isn't a store
     /// this code can read.
     pub async fn open(env: E, dir: &Path, options: LocalOptions) -> Result<Self, MetaError> {
+        Self::open_with(env, dir, options, Breaks::default()).await
+    }
+
+    /// Opens the store as [`LocalMeta::open`] does, with the deliberate bug `bug`, for the
+    /// tests that check that the trial catches it (feature `bugs`, for tests only).
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalMeta::open`].
+    #[cfg(feature = "bugs")]
+    pub async fn open_with_bug(
+        env: E,
+        dir: &Path,
+        options: LocalOptions,
+        bug: Bug,
+    ) -> Result<Self, MetaError> {
+        Self::open_with(env, dir, options, bug.into()).await
+    }
+
+    async fn open_with(
+        env: E,
+        dir: &Path,
+        options: LocalOptions,
+        breaks: Breaks,
+    ) -> Result<Self, MetaError> {
         let cache_bytes = options.cache_bytes;
         let (fs, dir) = (env.fs().clone(), dir.to_path_buf());
         let (db, revision) = env
@@ -283,6 +312,7 @@ impl<E: Env> LocalMeta<E> {
             inbox,
             max_txns: options.max_group_txns.max(1),
             max_bytes: options.max_group_bytes,
+            breaks,
         };
         tokio::spawn(committer.run());
         Ok(Self {
@@ -293,6 +323,7 @@ impl<E: Env> LocalMeta<E> {
                 db,
                 status,
                 durable,
+                breaks,
             }),
         })
     }
@@ -376,6 +407,35 @@ impl<E: Env> LocalMeta<E> {
         }
         Ok(read)
     }
+
+    /// [`MetaBackend::txn`] with the deliberate bug that checks conditions outside the
+    /// commit: in a read of their own, after which the commit applies the writes without
+    /// checking again.
+    async fn txn_checked_outside(&self, txn: Txn) -> Result<Outcome, MetaError> {
+        txn.validate(&self.shared.limits)?;
+        let Txn { conditions, writes } = txn;
+        let conditions = Txn::new(conditions, Vec::new());
+        let failed = self
+            .read(move |read| {
+                let view = ReadView {
+                    entries: read.open_table(ENTRIES).map_err(engine)?,
+                    revision: revision(&read.open_table(STATE).map_err(engine)?)?,
+                };
+                Ok(Read {
+                    revision: view.revision,
+                    value: machine::failed_conditions(&view, &conditions)?,
+                })
+            })
+            .await?
+            .value;
+        if !failed.is_empty() {
+            return Ok(Outcome::Conflict { failed });
+        }
+        match self.submit(Txn::new(Vec::new(), writes)) {
+            Ok(answered) => answered.await.unwrap_or(Err(MetaError::Closed)),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl<E: Env> fmt::Debug for LocalMeta<E> {
@@ -389,12 +449,17 @@ impl<E: Env> fmt::Debug for LocalMeta<E> {
 impl<E: Env> MetaBackend for LocalMeta<E> {
     /// Queues `txn` when called, and answers once the commit that applies it is durable.
     fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
-        let submitted = self.submit(txn);
+        let submitted = if self.shared.breaks.conditions_outside_commit {
+            Err((self.clone(), txn))
+        } else {
+            Ok(self.submit(txn))
+        };
         async move {
             match submitted {
                 // The committer dropped the answer only if it stopped first.
-                Ok(answered) => answered.await.unwrap_or(Err(MetaError::Closed)),
-                Err(error) => Err(error),
+                Ok(Ok(answered)) => answered.await.unwrap_or(Err(MetaError::Closed)),
+                Ok(Err(error)) => Err(error),
+                Err((store, txn)) => store.txn_checked_outside(txn).await,
             }
         }
     }
@@ -422,6 +487,7 @@ struct Committer<E> {
     inbox: mpsc::UnboundedReceiver<Msg>,
     max_txns: usize,
     max_bytes: usize,
+    breaks: Breaks,
 }
 
 impl<E: Env> Committer<E> {
@@ -470,43 +536,68 @@ impl<E: Env> Committer<E> {
         if group.is_empty() {
             return;
         }
-        let (txns, answers): (Vec<Txn>, Vec<Answer>) = group.into_iter().unzip();
-        let outcomes = if let Err(error) = self.status.check() {
+        let (txns, mut answers): (Vec<Txn>, Vec<Answer>) = group.into_iter().unzip();
+        // Answered before the commit, with the deliberate bug that does so.
+        let early = if self.breaks.answer_before_durable {
+            std::mem::take(&mut answers)
+        } else {
+            Vec::new()
+        };
+        let applied = if let Err(error) = self.status.check() {
             Err(error)
         } else {
             let db = self.db.clone().read_owned().await;
             self.env
-                .blocking(move || match db.as_ref() {
-                    Some(db) => apply_group(&db.database, &txns),
-                    None => Err(MetaError::Closed),
+                .blocking(move || {
+                    let db = db.as_ref().ok_or(MetaError::Closed)?;
+                    apply_group(&db.database, &txns, |outcomes| {
+                        for (answer, outcome) in early.into_iter().zip(outcomes) {
+                            let _ = answer.send(outcome.clone());
+                        }
+                    })
                 })
                 .await
         };
-        match outcomes {
-            Ok(outcomes) => {
-                let last = outcomes
-                    .iter()
-                    .filter_map(|outcome| match outcome {
-                        Ok(Outcome::Committed { revision }) => Some(*revision),
-                        _ => None,
-                    })
-                    .max();
-                if let Some(last) = last {
-                    self.durable.advance(last);
-                }
+        let outcomes = match applied {
+            Ok((outcomes, Ok(()))) => outcomes,
+            // The deliberate bug that answers a group whose commit failed as if it were
+            // stored.
+            Ok((outcomes, Err(error))) if self.breaks.answer_failed_group => {
+                self.fail(&error);
                 for (answer, outcome) in answers.into_iter().zip(outcomes) {
                     let _ = answer.send(outcome);
                 }
+                return;
             }
-            Err(error) => {
-                self.status.note(&error);
-                if self.status.check().is_err() {
-                    self.durable.stop();
-                }
+            Ok((_, Err(error))) | Err(error) => {
+                self.fail(&error);
                 for answer in answers {
                     let _ = answer.send(Err(error.clone()));
                 }
+                return;
             }
+        };
+        let last = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                Ok(Outcome::Committed { revision }) => Some(*revision),
+                _ => None,
+            })
+            .max();
+        if let Some(last) = last {
+            self.durable.advance(last);
+        }
+        for (answer, outcome) in answers.into_iter().zip(outcomes) {
+            let _ = answer.send(outcome);
+        }
+    }
+
+    /// Notes the error of a commit: one of the disk poisons the store, and stops the reads
+    /// that wait for a later revision to be durable.
+    fn fail(&self, error: &MetaError) {
+        self.status.note(error);
+        if self.status.check().is_err() {
+            self.durable.stop();
         }
     }
 }
@@ -524,10 +615,7 @@ impl View for Group<'_> {
     }
 
     fn version(&self, key: &[u8]) -> Result<Option<u64>, MetaError> {
-        match self.entries.get(key).map_err(engine)? {
-            Some(stored) => Ok(Some(decode(stored.value())?.version)),
-            None => Ok(None),
-        }
+        version(&self.entries, key)
     }
 }
 
@@ -554,13 +642,48 @@ impl Table for Group<'_> {
     }
 }
 
-/// Applies `txns` in order, in one write transaction committed with immediate durability,
-/// and returns the answer of each. An error stores nothing of the group, or, if the commit
-/// itself failed, perhaps all of it.
+/// The view of the rules over the tables of a read transaction.
+struct ReadView {
+    entries: ReadOnlyTable<&'static [u8], &'static [u8]>,
+    revision: u64,
+}
+
+impl View for ReadView {
+    fn revision(&self) -> Result<u64, MetaError> {
+        Ok(self.revision)
+    }
+
+    fn version(&self, key: &[u8]) -> Result<Option<u64>, MetaError> {
+        version(&self.entries, key)
+    }
+}
+
+/// The version of `key` in the entries.
+fn version(
+    entries: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    key: &[u8],
+) -> Result<Option<u64>, MetaError> {
+    match entries.get(key).map_err(engine)? {
+        Some(stored) => Ok(Some(decode(stored.value())?.version)),
+        None => Ok(None),
+    }
+}
+
+/// The answer to each transaction of a group.
+type Outcomes = Vec<Result<Outcome, MetaError>>;
+
+/// Applies `txns` in order, in one write transaction committed with immediate durability.
+/// Calls `before_commit` with the answer of each, then commits; returns the answers and how
+/// the commit went. An error before the commit stores nothing of the group; a commit that
+/// failed may have stored all of it, or nothing.
 ///
 /// The commit is in two phases (see [`begin_write`]): two syncs, which the transactions of
 /// a group share.
-fn apply_group(db: &Database, txns: &[Txn]) -> Result<Vec<Result<Outcome, MetaError>>, MetaError> {
+fn apply_group(
+    db: &Database,
+    txns: &[Txn],
+    before_commit: impl FnOnce(&[Result<Outcome, MetaError>]),
+) -> Result<(Outcomes, Result<(), MetaError>), MetaError> {
     let write = begin_write(db)?;
     let mut answers = Vec::with_capacity(txns.len());
     let changed = {
@@ -583,12 +706,13 @@ fn apply_group(db: &Database, txns: &[Txn]) -> Result<Vec<Result<Outcome, MetaEr
         }
         group.revision != start
     };
-    if changed {
-        write.commit().map_err(engine)?;
+    before_commit(&answers);
+    let committed = if changed {
+        write.commit().map_err(engine)
     } else {
-        write.abort().map_err(engine)?;
-    }
-    Ok(answers)
+        write.abort().map_err(engine)
+    };
+    Ok((answers, committed))
 }
 
 /// A write transaction that commits in two phases, with immediate durability.

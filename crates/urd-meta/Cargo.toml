@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Deliberate bugs, for the tests that check that the trial catches them. Only the tests
+# turn it on: never in a real build.
+bugs = []
+
 [dependencies]
 redb.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
@@ -17,6 +22,8 @@ urd-env.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 urd-env = { workspace = true, features = ["sim"] }
+# The tests can always switch on the deliberate bugs, whatever features the build asks for.
+urd-meta = { path = ".", features = ["bugs"] }
 
 [lints]
 workspace = true
