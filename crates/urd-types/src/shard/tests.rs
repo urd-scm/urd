@@ -1029,7 +1029,10 @@ proptest! {
 
     /// Every entry outside the range of one node of pointers removed, for each: the node is
     /// kept whole, alone on its level, and the root is that node, or the first one below it
-    /// with more than one pointer. (A node of entries left alone is a flat map.)
+    /// with more than one pointer. (A node of entries left alone is a flat map.) Then the
+    /// same with the first entry after the node kept too: a node closed, kept with nothing
+    /// before it, has more than one node on every level below it, though the entry after it
+    /// makes one node alone on each.
     #[test]
     fn a_node_left_alone_gives_a_fresh_build(entries in tree_entries(400)) {
         let built = TreeMap::build(&entries);
@@ -1039,15 +1042,24 @@ proptest! {
             if let Node::Entries(_) = TreeMap::decode_shard(&store[&hash], TREE).unwrap() {
                 continue;
             }
-            let edits: Vec<_> = entries
+            let outside = |name: &Name| {
+                lower.as_ref().is_some_and(|lower| name < lower)
+                    || upper.as_ref().is_some_and(|upper| name >= upper)
+            };
+            let alone: Vec<_> = entries
                 .iter()
-                .filter(|(name, _)| {
-                    lower.as_ref().is_some_and(|lower| name < lower)
-                        || upper.as_ref().is_some_and(|upper| name >= upper)
-                })
+                .filter(|(name, _)| outside(name))
                 .map(|(name, _)| (name.clone(), None))
                 .collect();
-            check_update(root, &store, &entries, &edits);
+            check_update(root, &store, &entries, &alone);
+            let with_next: Vec<_> = alone
+                .iter()
+                .filter(|(name, _)| Some(name) != upper.as_ref())
+                .cloned()
+                .collect();
+            if with_next.len() < alone.len() {
+                check_update(root, &store, &entries, &with_next);
+            }
         }
     }
 }
