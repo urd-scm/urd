@@ -804,6 +804,7 @@ dependencies = [
  "redb",
  "tokio",
  "urd-env",
+ "urd-meta",
 ]
 
 [[package]]

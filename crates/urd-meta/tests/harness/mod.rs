@@ -32,7 +32,7 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv, SimRng, Trace};
 use urd_meta::{
-    Cond, Entry, Key, KeyRange, LOCAL_FILE, LocalMeta, LocalOptions, MemMeta, MetaBackend,
+    Bug, Cond, Entry, Key, KeyRange, LOCAL_FILE, LocalMeta, LocalOptions, MemMeta, MetaBackend,
     MetaError, Outcome, Read, Txn, Write,
 };
 
@@ -124,12 +124,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Runs the trial of `seed`.
 pub(crate) fn trial(seed: u64) -> TrialOutcome {
+    trial_of(seed, None)
+}
+
+/// Runs the trial of `seed` on the store, or on the store with the deliberate bug `bug`.
+pub(crate) fn trial_of(seed: u64, bug: Option<Bug>) -> TrialOutcome {
     let mut sim = SimBuilder::new(seed).build();
     let record = Shared::default();
     let rng = Arc::new(Mutex::new(sim.rng("clients")));
     let (host_record, host_rng) = (record.clone(), rng.clone());
     sim.host(HOST, move |env| {
-        run_host(env, host_record.clone(), host_rng.clone())
+        run_host(env, bug, host_record.clone(), host_rng.clone())
     })
     .unwrap();
     let mut stats = Stats::default();
@@ -224,9 +229,19 @@ fn final_reopen(sim: &mut Sim<'_>, record: &Shared) -> Result<(), String> {
 
 /// The software of the host, at each boot: opens the store, takes a snapshot, runs the
 /// clients until the store fails, and opens it again.
-async fn run_host(env: SimEnv, record: Shared, rng: Arc<Mutex<SimRng>>) -> std::io::Result<()> {
+async fn run_host(
+    env: SimEnv,
+    bug: Option<Bug>,
+    record: Shared,
+    rng: Arc<Mutex<SimRng>>,
+) -> std::io::Result<()> {
     loop {
-        let meta = match LocalMeta::open(env.clone(), &dir(), LocalOptions::default()).await {
+        let (env, options) = (env.clone(), LocalOptions::default());
+        let opened = match bug {
+            None => LocalMeta::open(env, &dir(), options).await,
+            Some(bug) => LocalMeta::open_with_bug(env, &dir(), options, bug).await,
+        };
+        let meta = match opened {
             Ok(meta) => meta,
             Err(error) => {
                 if !matches!(error, MetaError::Io(_)) {
@@ -586,7 +601,8 @@ fn differences(expected: &[(Key, Entry)], found: &[(Key, Entry)]) -> String {
         .join("\n")
 }
 
-/// The first of `seeds` whose trial finds a broken promise, and the promise.
-pub(crate) fn first_violation(seeds: u64) -> Option<(u64, String)> {
-    (0..seeds).find_map(|seed| trial(seed).violation.map(|why| (seed, why)))
+/// The first of `seeds` whose trial, of the store or of the store with the deliberate bug
+/// `bug`, finds a broken promise, and the promise.
+pub(crate) fn first_violation(seeds: u64, bug: Option<Bug>) -> Option<(u64, String)> {
+    (0..seeds).find_map(|seed| trial_of(seed, bug).violation.map(|why| (seed, why)))
 }
