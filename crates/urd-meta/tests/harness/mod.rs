@@ -310,8 +310,9 @@ async fn run_client(meta: LocalMeta<SimEnv>, record: Shared, rng: Arc<Mutex<SimR
                     return;
                 };
                 let conds = seen
-                    .map(|version| vec![Cond::VersionEq(key.to_vec(), version)])
-                    .unwrap_or_default();
+                    .into_iter()
+                    .map(|version| Cond::VersionEq(key.to_vec(), version))
+                    .collect();
                 submit(&meta, &record, &rng, conds, |_| {
                     vec![Write::Delete(key.to_vec())]
                 })
