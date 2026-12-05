@@ -38,6 +38,10 @@
 //! checks most of it) and also:
 //! - writes `tokio::select!` with `biased;`, since tokio picks the first branch at random,
 //!   from a seed that only tokio's unstable features can fix;
+//! - never uses `tokio::sync::watch`, whose channel wakes its waiters in an order drawn
+//!   from that same seed, so that two tasks waiting on one channel wake in a different
+//!   order from one run to the next. clippy forbids it; nothing else in `tokio::sync`
+//!   draws a random number, so `tokio::sync::Notify` and the other channels are safe;
 //! - never iterates a hash map or set seeded by the system where the order shows. clippy
 //!   forbids std's `HashMap`, `HashSet` and `RandomState`, but it does not see the maps of
 //!   other crates, nor one that a dependency hands back;
