@@ -41,6 +41,9 @@ disallowed-methods = [
     { path = "rand::SeedableRng::from_os_rng", reason = "seed generators from `urd_env::Env::fill_random`", allow-invalid = true },
     { path = "rand::SeedableRng::try_from_os_rng", reason = "seed generators from `urd_env::Env::fill_random`", allow-invalid = true },
 
+    # Wake-ups in an order that tokio draws at random.
+    { path = "tokio::sync::watch::channel", reason = "a watch channel wakes its waiters in an order drawn from a random number that tokio seeds for itself, so two runs of one seed differ: use `tokio::sync::Notify` or another channel of `tokio::sync` (see `urd-env`)", allow-invalid = true },
+
     # Files.
     { path = "std::fs::canonicalize", reason = "files are reached through `urd_env::Env::fs`" },
     { path = "std::fs::copy", reason = "files are reached through `urd_env::Env::fs`" },
@@ -112,6 +115,10 @@ disallowed-types = [
     { path = "std::hash::RandomState", reason = "seeded by the system's randomness, so hashes and iteration orders differ between runs: use a fixed hasher or an ordered map (see `urd-env`)" },
     { path = "std::collections::HashMap", reason = "its default hasher is seeded by the system's randomness, so iteration orders differ between runs: use `BTreeMap`, or a map with a fixed hasher behind a narrow `#[allow]` with a reason (see `urd-env`)" },
     { path = "std::collections::HashSet", reason = "its default hasher is seeded by the system's randomness, so iteration orders differ between runs: use `BTreeSet`, or a set with a fixed hasher behind a narrow `#[allow]` with a reason (see `urd-env`)" },
+
+    # Wake-ups in an order that tokio draws at random.
+    { path = "tokio::sync::watch::Sender", reason = "a watch channel wakes its waiters in an order drawn from a random number that tokio seeds for itself, so two runs of one seed differ: use `tokio::sync::Notify` or another channel of `tokio::sync` (see `urd-env`)", allow-invalid = true },
+    { path = "tokio::sync::watch::Receiver", reason = "a watch channel wakes its waiters in an order drawn from a random number that tokio seeds for itself, so two runs of one seed differ: use `tokio::sync::Notify` or another channel of `tokio::sync` (see `urd-env`)", allow-invalid = true },
 
     # Files.
     { path = "std::fs::DirBuilder", reason = "files are reached through `urd_env::Env::fs`" },
