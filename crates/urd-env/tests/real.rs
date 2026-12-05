@@ -6,6 +6,7 @@
 mod contract;
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,13 @@ fn scratch_dir(env: &RealEnv) -> PathBuf {
     let dir = std::env::temp_dir().join(name);
     env.fs().create_dir_all(&dir).unwrap();
     dir
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        write!(out, "{byte:02x}").unwrap();
+        out
+    })
 }
 
 fn remove_tree(env: &RealEnv, dir: &Path) {
@@ -93,6 +101,24 @@ fn listeners_listen_on_the_loopback_address_unless_told_otherwise() {
 fn the_clock_randomness_and_blocking_meet_the_contract() {
     let env = RealEnv::new();
     runtime().block_on(contract::the_rest(&env));
+}
+
+#[test]
+fn the_boot_meets_the_contract() {
+    let env = RealEnv::new();
+    let boot = runtime().block_on(contract::boot(&env));
+    // Straight to the output, past the test harness's capture: the log of each system shows
+    // what it found.
+    let found = boot.map_or_else(|| "none".to_owned(), |boot| hex(&boot.to_bytes()));
+    writeln!(
+        std::io::stdout(),
+        "urd-env on {}: the boot {found}",
+        std::env::consts::OS
+    )
+    .unwrap();
+    let expected = cfg!(target_os = "linux");
+    assert_eq!(boot.is_some(), expected, "a boot where the system tells it");
+    assert_eq!(RealEnv::new().boot().ok(), boot, "another environment");
 }
 
 #[test]

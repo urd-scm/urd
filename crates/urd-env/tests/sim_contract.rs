@@ -69,6 +69,28 @@ fn the_network_meets_the_contract() {
 }
 
 #[test]
+fn the_boot_meets_the_contract() {
+    let mut sim = Sim::new(6);
+    sim.client("me", |env| async move {
+        assert!(contract::boot(&env).await.is_some(), "a boot by default");
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+}
+
+#[test]
+fn the_boot_meets_the_contract_on_a_system_that_cannot_tell_it() {
+    let mut sim = SimBuilder::new(7).boot_ids(false).build();
+    sim.client("me", |env| async move {
+        assert_eq!(contract::boot(&env).await, None);
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+}
+
+#[test]
 fn the_clock_randomness_and_blocking_meet_the_contract() {
     let mut sim = Sim::new(3);
     sim.client("me", |env| async move {

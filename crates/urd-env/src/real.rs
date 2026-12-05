@@ -24,6 +24,9 @@
 //! - **File locks** are `flock` on Unix and `LockFileEx` on Windows, both from `std`, each
 //!   on a file opened for that lock alone. Dropping a lock unlocks the file before closing
 //!   it, as Windows may release the lock of a closed file late.
+//! - **The boot** is the text of `/proc/sys/kernel/random/boot_id` on Linux, and none
+//!   elsewhere for now ([`Env::boot`] fails with [`io::ErrorKind::Unsupported`]). It is read
+//!   once per process.
 //! - **Errors** are the system's own, except where the systems disagree on an error that
 //!   the contract names: [`Fs::read_link`] and [`Fs::set_executable`] look at what is at
 //!   the path first, so that they fail the same way everywhere.
@@ -31,9 +34,10 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use crate::{DirEntry, EntryKind, Env, Fs, Listener, LockKind, Metadata, Net, OpenOptions};
+use crate::{Boot, DirEntry, EntryKind, Env, Fs, Listener, LockKind, Metadata, Net, OpenOptions};
 
 /// The real world.
 ///
@@ -92,6 +96,15 @@ impl Env for RealEnv {
         getrandom::fill(buf).map_err(io::Error::from)
     }
 
+    /// Read once per process: a process never outlives its boot.
+    fn boot(&self) -> io::Result<Boot> {
+        static BOOT: OnceLock<Result<Boot, (io::ErrorKind, String)>> = OnceLock::new();
+        match BOOT.get_or_init(|| read_boot().map_err(|err| (err.kind(), err.to_string()))) {
+            Ok(boot) => Ok(*boot),
+            Err((kind, why)) => Err(io::Error::new(*kind, why.clone())),
+        }
+    }
+
     fn fs(&self) -> &RealFs {
         &self.fs
     }
@@ -119,6 +132,75 @@ impl Env for RealEnv {
             },
         }
     }
+}
+
+/// The boot of this machine, as its system tells it.
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the real implementation is where the system's files are read"
+)]
+fn read_boot() -> io::Result<Boot> {
+    // The kernel draws it at random the first time it is read in a boot.
+    let text = match std::fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, err));
+        }
+        read => read?,
+    };
+    boot_from_uuid(&text)
+}
+
+/// No boot elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn read_boot() -> io::Result<Boot> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this system keeps no identity of its boot that can be read",
+    ))
+}
+
+/// The boot named by `text`, a UUID such as `6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fe9`.
+#[cfg(target_os = "linux")]
+fn boot_from_uuid(text: &str) -> io::Result<Boot> {
+    match parse_uuid(text) {
+        Some(bytes) if bytes != [0; 16] => Ok(Boot::from_bytes(bytes)),
+        // A constant, which a boot must never be.
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the system gives the nil UUID for its boot",
+        )),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the system's boot is not a UUID: {text:?}"),
+        )),
+    }
+}
+
+/// The 16 bytes of the UUID written in `text`, in either case, with white space around it
+/// such as the newline that ends a line.
+#[cfg(target_os = "linux")]
+fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+    let text = text.trim().as_bytes();
+    if text.len() != 36 {
+        return None;
+    }
+    let mut digits = Vec::with_capacity(32);
+    for (at, &c) in text.iter().enumerate() {
+        if matches!(at, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return None;
+            }
+        } else {
+            digits.push(char::from(c).to_digit(16)?);
+        }
+    }
+    let mut bytes = [0; 16];
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+        *byte = u8::try_from(high * 16 + low).ok()?;
+    }
+    Some(bytes)
 }
 
 /// The real file system.
@@ -538,6 +620,39 @@ mod tests {
     )]
     fn set_mode(path: &Path, mode: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_boot_is_read_from_a_uuid_and_nothing_else() {
+        let bytes = [
+            0x6f, 0xd5, 0xa4, 0x4b, 0x35, 0xf4, 0x4a, 0xd4, 0xa9, 0xb9, 0x6b, 0x9b, 0xe1, 0x3e,
+            0x1f, 0xe9,
+        ];
+        for text in [
+            "6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fe9",
+            "6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fe9\n",
+            " 6FD5A44B-35F4-4AD4-A9B9-6B9BE13E1FE9 ",
+        ] {
+            assert_eq!(parse_uuid(text), Some(bytes), "{text:?}");
+            assert_eq!(boot_from_uuid(text).unwrap().to_bytes(), bytes);
+        }
+        for text in [
+            "",
+            "6fd5a44b35f44ad4a9b96b9be13e1fe9",
+            "6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fe",
+            "6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fe99",
+            "6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fg9",
+            "6fd5a44b-35f44-ad4-a9b9-6b9be13e1fe9",
+            "6fd5a44b-35f4-4ad4-a9b9+6b9be13e1fe9",
+            "6fd5a44b-35f4-4ad4-a9b9-6b9be13e1f\u{e9}",
+        ] {
+            assert_eq!(parse_uuid(text), None, "{text:?}");
+            let err = boot_from_uuid(text).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{text:?}");
+        }
+        let nil = boot_from_uuid("00000000-0000-0000-0000-000000000000").unwrap_err();
+        assert_eq!(nil.kind(), io::ErrorKind::Unsupported, "a constant");
     }
 
     #[test]

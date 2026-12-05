@@ -15,7 +15,8 @@ use std::time::SystemTime;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use urd_env::{
-    DirEntry, EntryKind, Env, File, Fs, Listener, LockKind, LockOf, Metadata, Net, OpenOptions,
+    Boot, DirEntry, EntryKind, Env, File, Fs, Listener, LockKind, LockOf, Metadata, Net,
+    OpenOptions,
 };
 
 /// Runs every check of the file system, in a fresh directory `dir` that already exists.
@@ -706,6 +707,35 @@ pub(crate) async fn network<E: Env>(env: &E, me: &str) {
     // Nothing listens any more.
     let err = env.net().connect(me, port).await.err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused, "{err}");
+}
+
+/// Checks the boot, as far as one process sees it: every reading is the same, or none
+/// is given. Returns it, if given.
+pub(crate) async fn boot<E: Env>(env: &E) -> Option<Boot> {
+    let first = match env.boot() {
+        Ok(first) => first,
+        Err(err) => {
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+            let again = env.boot().unwrap_err();
+            assert_eq!(again.kind(), io::ErrorKind::Unsupported, "{again}");
+            println!("the boot: none here ({err}), so only checked that none is given");
+            return None;
+        }
+    };
+    assert_eq!(env.boot().unwrap(), first, "read twice");
+    assert_eq!(env.clone().boot().unwrap(), first, "through a clone");
+    let other = env.clone();
+    let in_blocking = env.blocking(move || other.boot().unwrap()).await;
+    assert_eq!(in_blocking, first, "in blocking work");
+    let other = env.clone();
+    let in_a_task = tokio::spawn(async move { other.boot().unwrap() });
+    assert_eq!(in_a_task.await.unwrap(), first, "in another task");
+    assert_eq!(
+        Boot::from_bytes(first.to_bytes()),
+        first,
+        "stored and read back"
+    );
+    Some(first)
 }
 
 /// Checks the clock, randomness and blocking work.

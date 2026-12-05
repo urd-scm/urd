@@ -47,6 +47,10 @@ name = "sim_lock"
 required-features = ["sim"]
 
 [[test]]
+name = "sim_identity"
+required-features = ["sim"]
+
+[[test]]
 name = "trial"
 required-features = ["sim"]
 
