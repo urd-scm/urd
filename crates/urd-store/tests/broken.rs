@@ -1,0 +1,186 @@
+//! The contract can fail: small broken stores, each a wrapper of `MemObjects` with one bug,
+//! and the contract refuses each, naming the promise it breaks.
+
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use urd_store::contract::{self, Promise};
+use urd_store::{MemObjects, ObjectBackend, Put, SetOnce, StoreError, Stored, check_record};
+use urd_types::Hash;
+use urd_types::object::ObjectType;
+
+/// One bug each.
+#[derive(Clone, Copy, Debug)]
+enum Bug {
+    /// `put` stores an object under the id it is given, without checking it.
+    AcceptsWrongIds,
+    /// `get` of an id it doesn't hold returns the object of another id.
+    GetsANeighbour,
+    /// `set_record` on a key that holds another value replaces it.
+    OverwritesRecords,
+    /// `has` says yes for every id.
+    HasEverything,
+    /// `put` says "already there", and stores nothing, when it holds the same bytes under
+    /// another type.
+    DedupesBytes,
+    /// `set_record` reads the key, waits, then writes: of two tasks that set one key at
+    /// once to different values, both win.
+    BothWin,
+}
+
+const BUGS: [Bug; 6] = [
+    Bug::AcceptsWrongIds,
+    Bug::GetsANeighbour,
+    Bug::OverwritesRecords,
+    Bug::HasEverything,
+    Bug::DedupesBytes,
+    Bug::BothWin,
+];
+
+#[derive(Clone)]
+struct Broken {
+    bug: Bug,
+    inner: MemObjects,
+    side: Arc<Mutex<Side>>,
+}
+
+/// What a broken store keeps beside its `MemObjects`.
+#[derive(Default)]
+struct Side {
+    /// Objects stored under a wrong id.
+    objects: BTreeMap<Hash, Stored>,
+    /// Records that replaced others.
+    records: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The ids stored, in order.
+    ids: Vec<Hash>,
+    /// The bytes stored, whatever their type.
+    bytes: BTreeSet<Vec<u8>>,
+}
+
+impl Broken {
+    fn new(bug: Bug) -> Self {
+        Self {
+            bug,
+            inner: MemObjects::new(),
+            side: Arc::default(),
+        }
+    }
+
+    fn side(&self) -> MutexGuard<'_, Side> {
+        self.side.lock().unwrap()
+    }
+}
+
+impl ObjectBackend for Broken {
+    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+        let right = ty.hash(&bytes) == id;
+        match self.bug {
+            Bug::AcceptsWrongIds if !right => {
+                let stored = Stored { ty, bytes };
+                return Ok(match self.side().objects.insert(id, stored) {
+                    None => Put::Stored,
+                    Some(_) => Put::AlreadyThere,
+                });
+            }
+            Bug::DedupesBytes if right && self.side().bytes.contains(&bytes) => {
+                return Ok(Put::AlreadyThere);
+            }
+            _ => {}
+        }
+        let answer = self.inner.put(ty, id, bytes.clone()).await;
+        if let Ok(Put::Stored) = answer {
+            let mut side = self.side();
+            side.ids.push(id);
+            side.bytes.insert(bytes);
+        }
+        answer
+    }
+
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        if let Some(stored) = self.side().objects.get(&id) {
+            return Ok(Some(stored.clone()));
+        }
+        let found = self.inner.get(id).await?;
+        if found.is_none()
+            && let Bug::GetsANeighbour = self.bug
+        {
+            let neighbour = self.side().ids.last().copied();
+            if let Some(other) = neighbour {
+                return self.inner.get(other).await;
+            }
+        }
+        Ok(found)
+    }
+
+    async fn has(&self, id: Hash) -> Result<bool, StoreError> {
+        if let Bug::HasEverything = self.bug {
+            return Ok(true);
+        }
+        if self.side().objects.contains_key(&id) {
+            return Ok(true);
+        }
+        self.inner.has(id).await
+    }
+
+    async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
+        check_record(&key, &value)?;
+        match self.bug {
+            Bug::OverwritesRecords => {}
+            Bug::BothWin if self.record(&key).await?.is_none() => {
+                // The read and the write are two steps, with a wait between them.
+                tokio::task::yield_now().await;
+            }
+            _ => return self.inner.set_record(key, value).await,
+        }
+        match self.inner.set_record(key.clone(), value.clone()).await {
+            Err(StoreError::RecordConflict { existing, .. }) if existing != value => {
+                self.side().records.insert(key, value);
+                Ok(SetOnce::Stored)
+            }
+            answer => answer,
+        }
+    }
+
+    async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let replaced = self.side().records.get(key).cloned();
+        let value = self.inner.record(key).await?;
+        Ok(replaced.or(value))
+    }
+}
+
+#[tokio::test]
+async fn check_refuses_each_broken_store() {
+    for bug in BUGS {
+        let expected = match bug {
+            Bug::AcceptsWrongIds => Promise::Checked,
+            Bug::GetsANeighbour => Promise::Exact,
+            Bug::OverwritesRecords | Bug::BothWin => Promise::SetOnce,
+            Bug::HasEverything => Promise::Has,
+            Bug::DedupesBytes => Promise::PutOnce,
+        };
+        match contract::check(async || Broken::new(bug)).await {
+            Ok(()) => panic!("check passed a store with the bug {bug:?}"),
+            Err(violation) => {
+                assert_eq!(violation.promise(), expected, "{bug:?}: {violation}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_broken_store_passes_the_calls_its_bug_does_not_touch() {
+    // Each broken store answers like `MemObjects` until its bug shows: a put, a get and a
+    // record on a new key are all fine.
+    for bug in BUGS {
+        let store = Broken::new(bug);
+        let id = ObjectType::Content.hash(b"fine");
+        let answer = store.put(ObjectType::Content, id, b"fine".to_vec()).await;
+        assert_eq!(answer.unwrap(), Put::Stored, "{bug:?}");
+        assert_eq!(store.get(id).await.unwrap().unwrap().bytes, b"fine");
+        let answer = store.set_record(b"k".to_vec(), b"v".to_vec()).await;
+        assert_eq!(answer.unwrap(), SetOnce::Stored, "{bug:?}");
+        assert_eq!(store.record(b"k").await.unwrap(), Some(b"v".to_vec()));
+    }
+}

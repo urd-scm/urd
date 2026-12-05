@@ -49,8 +49,17 @@
 //!
 //! [`MemObjects`] is the reference model: when it and the promises disagree, one of them
 //! has a bug.
+//!
+//! # The contract
+//!
+//! With the `contract` feature, the `contract` module holds the tests every implementation
+//! must pass, so that the crates that implement the trait run them in their own tests:
+//! `contract::check` tests each promise that one process can observe. It is `async` and
+//! brings no runtime of its own, so a simulated runtime can run it too.
 
 mod backend;
+#[cfg(feature = "contract")]
+pub mod contract;
 mod error;
 mod mem;
 
