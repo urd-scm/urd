@@ -868,6 +868,42 @@ fn a_shard_must_end_before_the_next_pointer() {
 }
 
 #[test]
+fn a_shard_may_not_end_with_the_first_name_of_the_next() {
+    // The last name of a shard, given again as the first entry of the next one. Each shard
+    // is valid alone, each pointer says what its shard holds, and the root is valid: only
+    // a shard read next to the pointer that follows it shows that the name comes twice.
+    let (_, _, mut store, pointers) = two_levels();
+    let (at, twice) = (1..pointers.len() - 2)
+        .find_map(|at| {
+            let (last, _) = shard_entries(&store, pointers[at].shard).pop_last()?;
+            let mut next = shard_entries(&store, pointers[at + 1].shard);
+            next.insert(last, file(0x22, 0));
+            // The longer shard must still end at its only cut, and its new first name
+            // must not end the root early.
+            let mut tampered = pointers.clone();
+            tampered[at + 1] = put_shard(&mut Store::new(), next.clone());
+            let root = TreeRoot::Sharded {
+                level: level(1),
+                pointers: tampered,
+            };
+            let valid = closed(&next) && TreeRoot::from_bytes(&root.to_bytes()).is_ok();
+            valid.then_some((at, next))
+        })
+        .unwrap();
+    let mut tampered = pointers.clone();
+    tampered[at + 1] = put_shard(&mut store, twice);
+    let id = put_root(&mut store, level(1), tampered.clone());
+    assert_eq!(
+        read_all(id, &store),
+        Err(ReadError::Layout {
+            hash: tampered[at].shard.hash(),
+            error: LayoutError::OutOfOrder
+        })
+    );
+    assert!(tree::check_layout(id, reader(&store)).is_err());
+}
+
+#[test]
 fn a_sharded_tree_must_be_too_large_to_be_flat() {
     // Two shards, each valid, the first closed: but their entries fit in one object.
     let (entries, _) = entries_to_first_cut();
