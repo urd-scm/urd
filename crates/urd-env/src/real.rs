@@ -21,6 +21,9 @@
 //!   [`Fs::symlink`] looks at the target to pick. It removes a link to a directory as a
 //!   directory, so [`Fs::remove_file`] does that for it, and [`Fs::remove_dir`] refuses
 //!   such a link, as Unix does.
+//! - **File locks** are `flock` on Unix and `LockFileEx` on Windows, both from `std`, each
+//!   on a file opened for that lock alone. Dropping a lock unlocks the file before closing
+//!   it, as Windows may release the lock of a closed file late.
 //! - **Errors** are the system's own, except where the systems disagree on an error that
 //!   the contract names: [`Fs::read_link`] and [`Fs::set_executable`] look at what is at
 //!   the path first, so that they fail the same way everywhere.
@@ -30,7 +33,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::{DirEntry, EntryKind, Env, Fs, Listener, Metadata, Net, OpenOptions};
+use crate::{DirEntry, EntryKind, Env, Fs, Listener, LockKind, Metadata, Net, OpenOptions};
 
 /// The real world.
 ///
@@ -139,6 +142,7 @@ pub struct RealFile {
 )]
 impl Fs for RealFs {
     type File = RealFile;
+    type Lock = RealLock;
 
     fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<RealFile> {
         options.check()?;
@@ -291,6 +295,43 @@ impl Fs for RealFs {
         #[cfg(not(unix))]
         let _ = executable;
         Ok(())
+    }
+
+    fn try_lock(&self, path: &Path, kind: LockKind) -> io::Result<Option<RealLock>> {
+        // A file of its own for each lock: two locks on one open file would not exclude
+        // each other.
+        let RealFile { file } = self.open(path, &OpenOptions::create())?;
+        let taken = match kind {
+            LockKind::Shared => file.try_lock_shared(),
+            LockKind::Exclusive => file.try_lock(),
+        };
+        match taken {
+            Ok(()) => Ok(Some(RealLock { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+/// A lock on a real file: the file stays open while the lock is held.
+#[derive(Debug)]
+pub struct RealLock {
+    #[allow(
+        clippy::disallowed_types,
+        reason = "the real implementation wraps std's file"
+    )]
+    file: std::fs::File,
+}
+
+impl Drop for RealLock {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the real implementation is where files are unlocked"
+    )]
+    fn drop(&mut self) {
+        // Closing the file releases the lock too, but Windows may take its time for that:
+        // unlocking is at once. An error leaves the closing to release it.
+        let _ = self.file.unlock();
     }
 }
 

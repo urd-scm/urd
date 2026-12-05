@@ -88,6 +88,7 @@
 
 mod disk;
 mod fs;
+mod locks;
 mod net;
 mod rng;
 mod trace;
@@ -100,13 +101,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 pub use disk::{CrashMode, DiskFaults, LINK_LIMIT, SECTOR_SIZE, ZERO_TAIL_CHANCE};
-pub use fs::{SimFile, SimFs};
+pub use fs::{SimFile, SimFs, SimLock};
 pub use net::{SimListener, SimNet, SimStream};
 pub use rng::SimRng;
 pub use trace::{Event, EventKind, Trace};
 
 use crate::Env;
 use disk::{Cost, Disk, SyncPoint};
+use locks::{Holder, Locks};
 
 /// Why a simulation failed, or a harness call was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,23 +174,20 @@ struct HostState {
     syncs_due: Vec<SyncPoint>,
     /// Set while turmoil drops the host's runtime.
     tearing_down: bool,
+    /// The file locks of this life: memory of the process, gone with it.
+    locks: Locks,
 }
 
 impl HostState {
-    /// Ends this life of the host: its handles go stale.
-    fn end_life(&mut self) {
+    /// Ends this life of the host: its handles go stale, and its locks are released.
+    /// Returns those, in the order they were taken, for the trace.
+    #[must_use]
+    fn end_life(&mut self) -> Vec<(u64, Holder)> {
         self.generation += 1;
         self.latency_due = Duration::ZERO;
         self.in_blocking = false;
         self.syncs_due.clear();
-    }
-
-    /// Ends this life of the host because its software returned. turmoil never runs its
-    /// runtime again until a restart, which drops it: the tasks it spawned are frozen, and
-    /// the files they hold count as closed from now on.
-    fn exit(&mut self) {
-        self.end_life();
-        self.disk.close_all();
+        self.locks.release_all()
     }
 }
 
@@ -201,6 +200,34 @@ impl State {
         // Inside a host's turn, turmoil knows the time to the nanosecond; outside, it is the
         // time of the last step.
         turmoil::sim_elapsed().unwrap_or(self.harness_elapsed)
+    }
+
+    /// Ends this life of the host `id`, and traces the locks it released.
+    fn end_life(&mut self, id: usize) {
+        let released = self.hosts.get_mut(id).map(HostState::end_life);
+        self.record_released(id, released.unwrap_or_default());
+    }
+
+    /// Ends this life of the host `id` because its software returned. turmoil never runs
+    /// its runtime again until a restart, which drops it: the tasks it spawned are frozen,
+    /// and the files and locks they hold count as released from now on.
+    fn exit(&mut self, id: usize) {
+        self.end_life(id);
+        if let Some(host) = self.hosts.get_mut(id) {
+            host.disk.close_all();
+        }
+    }
+
+    /// Traces the locks that the end of a life of the host `id` released.
+    fn record_released(&mut self, id: usize, released: Vec<(u64, Holder)>) {
+        for (number, Holder { kind, path }) in released {
+            let detail = format!(
+                "unlock {} {} #{number}: the process ended",
+                path.display(),
+                locks::word(kind)
+            );
+            self.record(id, EventKind::Disk, detail);
+        }
     }
 
     fn record(&mut self, host: usize, kind: EventKind, detail: String) {
@@ -246,6 +273,8 @@ impl fmt::Debug for HostHandle {
 /// What a disk operation works on.
 pub(crate) struct DiskCtx<'a> {
     disk: &'a mut Disk,
+    /// The host's file locks.
+    locks: &'a mut Locks,
     rng: &'a mut SimRng,
     faults: &'a DiskFaults,
     /// Where syncs wait for the end of the blocking work; `None` outside blocking work.
@@ -316,6 +345,17 @@ impl HostHandle {
         describe: impl FnOnce() -> String,
         op: impl FnOnce(&mut DiskCtx<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
+        self.disk_told(cost, describe, op, |_| "ok".to_owned())
+    }
+
+    /// The same, and `tell` says in the trace what a success gave.
+    fn disk_told<T>(
+        &self,
+        cost: Cost,
+        describe: impl FnOnce() -> String,
+        op: impl FnOnce(&mut DiskCtx<'_>) -> io::Result<T>,
+        tell: impl FnOnce(&T) -> String,
+    ) -> io::Result<T> {
         let mut guard = lock(&self.shared);
         let state = &mut *guard;
         let now = state.epoch + state.time();
@@ -335,6 +375,7 @@ impl HostHandle {
         }
         let mut ctx = DiskCtx {
             disk: &mut host.disk,
+            locks: &mut host.locks,
             rng: &mut host.disk_rng,
             faults: &host.faults,
             syncs_due: host.in_blocking.then_some(&mut host.syncs_due),
@@ -347,7 +388,7 @@ impl HostHandle {
             EventKind::Disk
         };
         let detail = match &result {
-            Ok(_) => format!("{} -> ok", describe()),
+            Ok(value) => format!("{} -> {}", describe(), tell(value)),
             Err(e) => format!("{} -> {:?}: {e}", describe(), e.kind()),
         };
         state.record(self.host, kind, detail);
@@ -361,6 +402,29 @@ impl HostHandle {
             && host.generation == self.generation
         {
             host.disk.close(node);
+        }
+    }
+
+    /// Releases the lock `number` of the file `node`, if this life of the host still runs,
+    /// and closes the file. While the host is torn down, it only closes the file: the end of
+    /// the life releases the locks, in the order they were taken, where the order of the
+    /// drops is tokio's.
+    fn unlock(&self, node: u64, number: u64) {
+        let mut guard = lock(&self.shared);
+        let state = &mut *guard;
+        let Some(host) = state.hosts.get_mut(self.host) else {
+            return;
+        };
+        if host.generation != self.generation {
+            return;
+        }
+        host.disk.close(node);
+        if host.tearing_down {
+            return;
+        }
+        if let Some(Holder { kind, path }) = host.locks.release(node, number) {
+            let detail = format!("unlock {} {} #{number}", path.display(), locks::word(kind));
+            state.record(self.host, EventKind::Disk, detail);
         }
     }
 
@@ -423,13 +487,8 @@ impl SimEnv {
     fn boot(shared: &Shared, host: usize) -> Self {
         let generation = {
             let mut state = lock(shared);
-            let generation = match state.hosts.get_mut(host) {
-                Some(h) => {
-                    h.end_life();
-                    h.generation
-                }
-                None => 0,
-            };
+            state.end_life(host);
+            let generation = state.hosts.get(host).map_or(0, |h| h.generation);
             state.record(host, EventKind::Host, format!("boot {generation}"));
             generation
         };
@@ -711,6 +770,7 @@ impl<'a> Sim<'a> {
             in_blocking: false,
             syncs_due: Vec::new(),
             tearing_down: false,
+            locks: Locks::default(),
         });
         Ok(state.hosts.len() - 1)
     }
@@ -763,9 +823,7 @@ impl<'a> Sim<'a> {
                     };
                     let mut state = lock(&shared);
                     state.record(id, EventKind::Host, detail);
-                    if let Some(host) = state.hosts.get_mut(id) {
-                        host.exit();
-                    }
+                    state.exit(id);
                     Ok(())
                 }
             });
@@ -797,9 +855,7 @@ impl<'a> Sim<'a> {
                 };
                 let mut state = lock(&shared);
                 state.record(id, EventKind::Host, detail);
-                if let Some(client) = state.hosts.get_mut(id) {
-                    client.exit();
-                }
+                state.exit(id);
                 result.map_err(|e| format!("client {label}: {e}").into())
             });
         });
@@ -870,12 +926,13 @@ impl<'a> Sim<'a> {
         let mut guard = lock(&self.shared);
         let state = &mut *guard;
         let host = &mut state.hosts[id];
-        host.end_life();
+        let released = host.end_life();
         let mode = host.faults.crash_mode;
         let report = host
             .disk
             .crash(&mut host.disk_rng, &mut host.times_rng, mode);
         state.record(id, EventKind::Fault, format!("power loss: {report}"));
+        state.record_released(id, released);
         Ok(())
     }
 

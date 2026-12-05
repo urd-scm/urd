@@ -8,13 +8,14 @@ mod contract;
 use std::path::Path;
 use std::time::Duration;
 
-use urd_env::sim::{Sim, SimBuilder, SimEnv, SimFile, SimStream};
-use urd_env::{Env, FileOf, Fs, StreamOf};
+use urd_env::sim::{Sim, SimBuilder, SimEnv, SimFile, SimLock, SimStream};
+use urd_env::{Env, FileOf, Fs, LockOf, StreamOf};
 
 #[test]
 fn the_type_aliases_name_the_simulated_types() {
     let _: fn(FileOf<SimEnv>) -> SimFile = std::convert::identity;
     let _: fn(StreamOf<SimEnv>) -> SimStream = std::convert::identity;
+    let _: fn(LockOf<SimEnv>) -> SimLock = std::convert::identity;
 }
 
 #[test]
@@ -38,6 +39,18 @@ fn the_file_system_meets_the_contract_without_an_executable_bit_and_with_coarse_
     sim.client("me", |env| async move {
         env.fs().create_dir_all(Path::new("/scratch"))?;
         contract::file_system(&env, Path::new("/scratch")).await;
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+}
+
+#[test]
+fn file_locks_meet_the_contract() {
+    let mut sim = Sim::new(5);
+    sim.client("me", |env| async move {
+        env.fs().create_dir_all(Path::new("/scratch"))?;
+        contract::locks(&env, Path::new("/scratch")).await;
         Ok(())
     })
     .unwrap();

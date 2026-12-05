@@ -5,9 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::HostHandle;
 use super::disk::Cost;
-use crate::{DirEntry, File, Fs, Metadata, OpenOptions};
+use super::{HostHandle, locks};
+use crate::{DirEntry, File, Fs, LockKind, Metadata, OpenOptions};
 
 /// A host's simulated file system.
 #[derive(Clone, Debug)]
@@ -45,6 +45,7 @@ fn describe(options: OpenOptions) -> String {
 
 impl Fs for SimFs {
     type File = SimFile;
+    type Lock = SimLock;
 
     fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<SimFile> {
         options.check()?;
@@ -187,6 +188,52 @@ impl Fs for SimFs {
                 ctx.disk.set_executable(path, executable)
             },
         )
+    }
+
+    fn try_lock(&self, path: &Path, kind: LockKind) -> io::Result<Option<SimLock>> {
+        let path: Arc<Path> = Arc::from(path);
+        let taken = self.host.disk_told(
+            Cost::Plain,
+            || format!("lock {} {}", path.display(), locks::word(kind)),
+            |ctx| {
+                // Opened as `open` with `create` does, and failing as it does.
+                if ctx.disk.would_create(&path) {
+                    ctx.inject_write()?;
+                }
+                let node = ctx.disk.open(&path, true, false, false)?;
+                let number = ctx.locks.try_take(node, kind, &path);
+                if number.is_none() {
+                    ctx.disk.close(node);
+                }
+                Ok(number.map(|number| (node, number)))
+            },
+            |taken| match taken {
+                Some((_, number)) => format!("taken #{number}"),
+                None => "refused".to_owned(),
+            },
+        )?;
+        Ok(taken.map(|(node, number)| SimLock {
+            host: self.host.clone(),
+            node,
+            number,
+        }))
+    }
+}
+
+/// A lock on a file of a simulated file system, held until it is dropped.
+///
+/// The host keeps its locks in memory: a crash, a restart or the end of its software
+/// releases them, and the lock of a past life then holds nothing.
+#[derive(Debug)]
+pub struct SimLock {
+    host: HostHandle,
+    node: u64,
+    number: u64,
+}
+
+impl Drop for SimLock {
+    fn drop(&mut self) {
+        self.host.unlock(self.node, self.number);
     }
 }
 
