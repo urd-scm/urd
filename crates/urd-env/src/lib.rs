@@ -46,6 +46,15 @@
 //! each operation says how: Windows keeps no executable bit, and may refuse to make links;
 //! times are as coarse as the file system keeps them. After a crash, metadata promises
 //! little: see [`Metadata::modified`] and [`Fs::set_executable`].
+//!
+//! # One holder at a time
+//!
+//! A store on disk must have one process writing to it, and a working copy one command
+//! changing it. [`Fs::try_lock`] takes the lock of a file, shared or exclusive, which the
+//! system releases when its holder drops it or ends, however it ends: there is never a stale
+//! lock to remove by hand. It never waits, so that a caller that waits does it with
+//! `tokio::time`, which the simulation drives. The simulation keeps locks in the memory of
+//! a host, so that a crash or a restart releases them too.
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -134,6 +143,31 @@ pub trait Env: Clone + Send + Sync + 'static {
 /// ```
 pub type FileOf<E> = <<E as Env>::Fs as Fs>::File;
 
+/// The file lock of the environment `E`: short for `<E::Fs as Fs>::Lock`.
+///
+/// A caller that wants to wait for a lock tries again after a sleep of `tokio::time`, so
+/// that the simulation decides how long it waits:
+///
+/// ```
+/// use std::io;
+/// use std::path::PathBuf;
+/// use std::time::Duration;
+/// use urd_env::{Env, Fs, LockKind, LockOf};
+///
+/// /// Waits until this holder alone has the lock at `path`.
+/// async fn lock_alone<E: Env>(env: &E, path: PathBuf) -> io::Result<LockOf<E>> {
+///     loop {
+///         let (fs, at) = (env.fs().clone(), path.clone());
+///         let taken = env.blocking(move || fs.try_lock(&at, LockKind::Exclusive));
+///         if let Some(lock) = taken.await? {
+///             return Ok(lock);
+///         }
+///         tokio::time::sleep(Duration::from_millis(50)).await;
+///     }
+/// }
+/// ```
+pub type LockOf<E> = <<E as Env>::Fs as Fs>::Lock;
+
 /// The stream of the environment `E`: short for `<E::Net as Net>::Stream`.
 ///
 /// ```
@@ -166,6 +200,8 @@ pub type StreamOf<E> = <<E as Env>::Net as Net>::Stream;
 pub trait Fs: Clone + Send + Sync + 'static {
     /// An open file.
     type File: File;
+    /// A file lock, held until it is dropped: see [`Fs::try_lock`].
+    type Lock: Send + Sync + 'static;
 
     /// Opens the file at `path`, following a symbolic link there. With
     /// [`OpenOptions::create_new`] it follows none: the name itself must be free, so a link
@@ -295,6 +331,65 @@ pub trait Fs: Clone + Send + Sync + 'static {
     /// for a directory, a symbolic link (which is not followed) or anything else that is not
     /// a file; or the system fails.
     fn set_executable(&self, path: &Path, executable: bool) -> io::Result<()>;
+
+    /// The lock of the file at `path`, held as `kind`; `None` if someone holds it in a way
+    /// that excludes `kind`.
+    ///
+    /// It never waits: it answers at once. A caller that wants to wait tries again after a
+    /// sleep of `tokio::time` (see [`LockOf`]), so that the simulation decides the time it
+    /// waits.
+    ///
+    /// An [`LockKind::Exclusive`] lock excludes every other; a [`LockKind::Shared`] one
+    /// excludes only an exclusive one. There is no upgrade or downgrade: drop the lock and
+    /// take it again. Two holders in one process exclude each other exactly as two
+    /// processes do, as each lock opens the file on its own.
+    ///
+    /// The lock is held until its value is dropped, or until its process ends, however it
+    /// ends: a return, a panic, a kill, a power cut. So a lock never outlives its holder, and
+    /// there is never a stale lock to clean up by hand. A process that the holder starts
+    /// doesn't inherit it.
+    ///
+    /// The file at `path` is created if it is missing, and a symbolic link there is followed,
+    /// as [`Fs::open`] does with [`OpenOptions::create`]. Its content is never read or
+    /// written: keep it empty. Like the rest of `Fs`, it is called inside [`Env::blocking`].
+    ///
+    /// # What is not promised
+    ///
+    /// - The lock is **advisory**: it binds only those who take it. Anyone may still open the
+    ///   file, or remove it.
+    /// - The lock is on the file, not on its name. **Never remove or rename a lock file**:
+    ///   a new file at the name would have locks of its own, and nothing is promised then.
+    /// - **Network file systems**: a lock there may hold only on one machine, or fail.
+    ///
+    /// # On each system
+    ///
+    /// - **Linux** and **macOS**: `flock`, on the file opened for the lock. The system
+    ///   releases it when the file is closed, by a drop or at the end of the process. The
+    ///   file is opened close-on-exec, so a program that the holder runs doesn't inherit it.
+    /// - **Windows**: `LockFileEx` on every byte of the file, through a handle that no child
+    ///   process inherits. Dropping the lock unlocks it at once. When a process ends without
+    ///   dropping it, the system releases it as its resources allow, says its documentation,
+    ///   so a lock may stay refused for a moment after its holder was killed: a caller that
+    ///   waits sees it come free. These locks also forbid others to read the locked bytes
+    ///   (or, if shared, to write them): one more reason never to put content in a lock
+    ///   file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Fs::open`] with [`OpenOptions::create`]: among them
+    /// [`io::ErrorKind::NotFound`] if a directory on the way is missing, and an error if
+    /// `path` is a directory. Being refused is not an error: it is `Ok(None)`.
+    fn try_lock(&self, path: &Path, kind: LockKind) -> io::Result<Option<Self::Lock>>;
+}
+
+/// How a file lock is held: see [`Fs::try_lock`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LockKind {
+    /// With any number of other shared holders, and no exclusive one: for those who only
+    /// read.
+    Shared,
+    /// Alone.
+    Exclusive,
 }
 
 /// An open file, read and written at explicit offsets.

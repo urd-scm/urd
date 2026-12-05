@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
-use urd_env::real::RealFile;
-use urd_env::{EntryKind, Env, FileOf, Fs, Listener, Net, RealEnv};
+use urd_env::real::{RealFile, RealLock};
+use urd_env::{EntryKind, Env, FileOf, Fs, Listener, LockOf, Net, RealEnv};
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
@@ -55,8 +55,17 @@ fn the_file_system_meets_the_contract() {
 }
 
 #[test]
-fn the_file_alias_names_the_real_file() {
+fn file_locks_meet_the_contract() {
+    let env = RealEnv::new();
+    let dir = scratch_dir(&env);
+    runtime().block_on(contract::locks(&env, &dir));
+    remove_tree(&env, &dir);
+}
+
+#[test]
+fn the_type_aliases_name_the_real_types() {
     let _: fn(FileOf<RealEnv>) -> RealFile = std::convert::identity;
+    let _: fn(LockOf<RealEnv>) -> RealLock = std::convert::identity;
 }
 
 #[test]

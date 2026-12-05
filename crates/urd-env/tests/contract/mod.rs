@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use urd_env::{DirEntry, EntryKind, Env, File, Fs, Listener, Net, OpenOptions};
+use urd_env::{
+    DirEntry, EntryKind, Env, File, Fs, Listener, LockKind, LockOf, Metadata, Net, OpenOptions,
+};
 
 /// Runs every check of the file system, in a fresh directory `dir` that already exists.
 ///
@@ -552,6 +554,126 @@ fn names<F: Fs>(fs: &F, dir: &Path) -> Vec<String> {
         .into_iter()
         .map(|entry| entry.name.into_string().unwrap())
         .collect()
+}
+
+/// Checks file locks, in a fresh directory `dir` that already exists.
+pub(crate) async fn locks<E: Env>(env: &E, dir: &Path) {
+    use LockKind::{Exclusive, Shared};
+
+    let root = dir.join("locks");
+    let (a, b) = (root.join("a"), root.join("b"));
+    in_blocking(env, {
+        let root = root.clone();
+        move |fs| fs.create_dir_all(&root).unwrap()
+    })
+    .await;
+
+    // A missing file is created, and left empty.
+    let first = try_lock(env, &a, Exclusive).await.unwrap().unwrap();
+    let made = metadata(env, &a).await;
+    assert_eq!((made.kind, made.len), (EntryKind::File, 0));
+
+    // A second lock is refused, from the same task and from another.
+    assert!(try_lock(env, &a, Exclusive).await.unwrap().is_none());
+    assert!(try_lock(env, &a, Shared).await.unwrap().is_none());
+    let (other, at) = (env.clone(), a.clone());
+    let refused = tokio::spawn(async move {
+        let exclusive = try_lock(&other, &at, Exclusive).await.unwrap();
+        let shared = try_lock(&other, &at, Shared).await.unwrap();
+        exclusive.is_none() && shared.is_none()
+    });
+    assert!(refused.await.unwrap(), "refused to another task");
+
+    // Two paths don't touch each other.
+    let beside = try_lock(env, &b, Exclusive).await.unwrap();
+    assert!(beside.is_some(), "another file is free");
+    drop(beside);
+
+    // Held until dropped, however long that is.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(try_lock(env, &a, Exclusive).await.unwrap().is_none());
+    drop(first);
+
+    // Shared twice is fine, and then refuses an exclusive lock until the last holder goes.
+    let shared = try_lock(env, &a, Shared).await.unwrap().unwrap();
+    let again = try_lock(env, &a, Shared).await.unwrap().unwrap();
+    assert!(try_lock(env, &a, Exclusive).await.unwrap().is_none());
+    drop(shared);
+    assert!(
+        try_lock(env, &a, Exclusive).await.unwrap().is_none(),
+        "one shared holder is left"
+    );
+    // A lock moves to another task, and is dropped there.
+    tokio::spawn(async move { drop(again) }).await.unwrap();
+    let last = try_lock(env, &a, Exclusive).await.unwrap();
+    assert!(last.is_some(), "the last holder went");
+    drop(last);
+
+    // The content is never read or written.
+    let kept = root.join("kept");
+    in_blocking(env, {
+        let kept = kept.clone();
+        move |fs| write_new(&fs, &kept, b"content")
+    })
+    .await;
+    for kind in [Exclusive, Shared] {
+        let lock = try_lock(env, &kept, kind).await.unwrap().unwrap();
+        drop(lock);
+    }
+    let content = in_blocking(env, move |fs| read_all(&fs, &kept)).await;
+    assert_eq!(content, b"content");
+
+    // A directory is not a lock file; nor is a path under a missing directory.
+    assert!(
+        try_lock(env, &root, Exclusive).await.is_err(),
+        "a directory"
+    );
+    let err = try_lock(env, &root.join("missing").join("lock"), Exclusive)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+    // A link at the end of the path is followed: its target is what is locked.
+    let link = root.join("link");
+    let made = in_blocking(env, {
+        let link = link.clone();
+        move |fs| fs.symlink(Path::new("a"), &link)
+    })
+    .await;
+    if let Err(err) = made {
+        assert!(links_refused(&err), "{err}");
+        println!("file locks: links refused ({err}), so not checked through a link");
+        return;
+    }
+    let held = try_lock(env, &a, Exclusive).await.unwrap().unwrap();
+    assert!(try_lock(env, &link, Shared).await.unwrap().is_none());
+    drop(held);
+    let through = try_lock(env, &link, Exclusive).await.unwrap().unwrap();
+    assert!(try_lock(env, &a, Shared).await.unwrap().is_none());
+    drop(through);
+    assert_eq!(metadata(env, &link).await.kind, EntryKind::Symlink);
+}
+
+/// [`Fs::try_lock`], in blocking work.
+async fn try_lock<E: Env>(env: &E, path: &Path, kind: LockKind) -> io::Result<Option<LockOf<E>>> {
+    let path = path.to_path_buf();
+    in_blocking(env, move |fs| fs.try_lock(&path, kind)).await
+}
+
+/// [`Fs::metadata`], in blocking work.
+async fn metadata<E: Env>(env: &E, path: &Path) -> Metadata {
+    let path = path.to_path_buf();
+    in_blocking(env, move |fs| fs.metadata(&path).unwrap()).await
+}
+
+/// Runs `work` on the file system of `env`, in blocking work.
+async fn in_blocking<E: Env, T: Send + 'static>(
+    env: &E,
+    work: impl FnOnce(E::Fs) -> T + Send + 'static,
+) -> T {
+    let fs = env.fs().clone();
+    env.blocking(move || work(fs)).await
 }
 
 /// Checks the network: a host connects to itself, named `me`, and they echo bytes.
