@@ -66,6 +66,12 @@
 //! its trace event) rounded down to the granularity of the simulation, from the Unix
 //! epoch. Inside blocking work, all its operations happen at the time it started.
 //!
+//! # Ids
+//!
+//! A node's id ([`Metadata::id`]) is the number of its disk and its own number, which it
+//! keeps while it exists, through every change and every crash it survives. Numbers are
+//! never given twice, even after a crash: a node that a crash lost leaves its number unused.
+//!
 //! # Paths
 //!
 //! Paths start at the root, and have no `..`. A link's target may be relative to the link's
@@ -81,7 +87,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::rng::SimRng;
-use crate::{EntryKind, Metadata};
+use crate::{EntryKind, FileId, Metadata};
 
 /// The unit of a torn write: a crash keeps or loses each sector of a write.
 pub const SECTOR_SIZE: u64 = 512;
@@ -382,6 +388,9 @@ pub(crate) struct Disk {
     granularity: Duration,
     /// Whether files have an executable bit, as on Unix, or none, as on Windows.
     executable_bit: bool,
+    /// The number of the disk, in the ids of its nodes; none if its file system gives no
+    /// ids.
+    device: Option<u64>,
 }
 
 fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
@@ -494,9 +503,15 @@ fn round_down(time: SystemTime, granularity: Duration) -> SystemTime {
 }
 
 impl Disk {
-    /// An empty disk, made at `now`, whose times are rounded down to `granularity`, and
-    /// whose files have an executable bit if `executable_bit`.
-    pub(crate) fn new(now: SystemTime, granularity: Duration, executable_bit: bool) -> Self {
+    /// An empty disk, made at `now`, whose times are rounded down to `granularity`, whose
+    /// files have an executable bit if `executable_bit`, and ids that carry `device` if it is
+    /// given.
+    pub(crate) fn new(
+        now: SystemTime,
+        granularity: Duration,
+        executable_bit: bool,
+        device: Option<u64>,
+    ) -> Self {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node::Dir(DirNode::new(round_down(now, granularity))));
         Self {
@@ -508,6 +523,7 @@ impl Disk {
             now,
             granularity,
             executable_bit,
+            device,
         }
     }
 
@@ -925,6 +941,11 @@ impl Disk {
         self.describe(id)
     }
 
+    /// The id that the node `id` shows, if the disk gives ids.
+    fn id_of(&self, id: NodeId) -> Option<FileId> {
+        self.device.map(|device| FileId::new(device, id))
+    }
+
     /// What the node `id` is.
     pub(crate) fn describe(&self, id: NodeId) -> io::Result<Metadata> {
         Ok(match self.nodes.get(&id) {
@@ -933,12 +954,14 @@ impl Disk {
                 len: file.live.len() as u64,
                 modified: file.modified,
                 executable: self.executable_bit.then_some(file.executable),
+                id: self.id_of(id),
             },
             Some(Node::Dir(dir)) => Metadata {
                 kind: EntryKind::Dir,
                 len: 0,
                 modified: dir.modified,
                 executable: None,
+                id: self.id_of(id),
             },
             // The length of the target, as on Unix.
             Some(Node::Symlink(link)) => Metadata {
@@ -946,6 +969,7 @@ impl Disk {
                 len: link.target.as_os_str().len() as u64,
                 modified: link.modified,
                 executable: None,
+                id: self.id_of(id),
             },
             None => return Err(error(io::ErrorKind::NotFound, "no such file")),
         })

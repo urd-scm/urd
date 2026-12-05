@@ -46,6 +46,32 @@ fn the_file_system_meets_the_contract_without_an_executable_bit_and_with_coarse_
 }
 
 #[test]
+fn file_ids_meet_the_contract() {
+    let mut sim = Sim::new(8);
+    sim.client("me", |env| async move {
+        env.fs().create_dir_all(Path::new("/scratch"))?;
+        let given = contract::file_ids(&env, Path::new("/scratch")).await;
+        assert!(given, "ids by default");
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+}
+
+#[test]
+fn file_ids_meet_the_contract_on_disks_that_give_none() {
+    let mut sim = SimBuilder::new(9).file_ids(false).build();
+    sim.client("me", |env| async move {
+        env.fs().create_dir_all(Path::new("/scratch"))?;
+        assert!(!contract::file_ids(&env, Path::new("/scratch")).await);
+        contract::file_system(&env, Path::new("/scratch")).await;
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+}
+
+#[test]
 fn file_locks_meet_the_contract() {
     let mut sim = Sim::new(5);
     sim.client("me", |env| async move {

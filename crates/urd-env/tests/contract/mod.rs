@@ -15,7 +15,7 @@ use std::time::SystemTime;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use urd_env::{
-    Boot, DirEntry, EntryKind, Env, File, Fs, Listener, LockKind, LockOf, Metadata, Net,
+    Boot, DirEntry, EntryKind, Env, File, FileId, Fs, Listener, LockKind, LockOf, Metadata, Net,
     OpenOptions,
 };
 
@@ -496,6 +496,97 @@ fn symbolic_links<F: Fs>(fs: &F, dir: &Path) {
         names(fs, &root),
         ["absolute", "dangling", "real-dir", "target"]
     );
+}
+
+/// Checks the ids of files, in a fresh directory `dir` that already exists, and returns
+/// whether the implementation gives them.
+pub(crate) async fn file_ids<E: Env>(env: &E, dir: &Path) -> bool {
+    let fs = env.fs().clone();
+    let root = dir.join("ids");
+    env.blocking(move || ids_in(&fs, &root)).await
+}
+
+fn ids_in<F: Fs>(fs: &F, root: &Path) -> bool {
+    fs.create_dir_all(&root.join("sub")).unwrap();
+    let (a, b) = (root.join("a"), root.join("b"));
+    write_new(fs, &a, b"same size");
+    write_new(fs, &b, b"same size");
+    let id = |path: &Path| fs.metadata(path).unwrap().id;
+    let handle = fs.open(&a, &OpenOptions::read_write()).unwrap();
+    let Some(first) = id(&a) else {
+        println!("file ids: none here, so only checked that none is given");
+        for path in [&b, root, &root.join("sub")] {
+            assert_eq!(id(path), None, "{}", path.display());
+        }
+        assert_eq!(handle.metadata().unwrap().id, None, "an open file");
+        return false;
+    };
+
+    // The same file, read twice and through an open handle.
+    assert_eq!(id(&a), Some(first), "read twice");
+    assert_eq!(handle.metadata().unwrap().id, Some(first), "an open file");
+    assert_eq!(FileId::from_bytes(first.to_bytes()), first, "stored");
+
+    // Written, cut, its bit changed, renamed: the same file.
+    handle.write_all_at(b", longer", 9).unwrap();
+    assert_eq!(id(&a), Some(first), "written");
+    handle.set_len(4).unwrap();
+    assert_eq!(id(&a), Some(first), "cut");
+    fs.set_executable(&a, true).unwrap();
+    assert_eq!(id(&a), Some(first), "made executable");
+    let moved = root.join("sub").join("moved");
+    fs.rename(&a, &moved).unwrap();
+    assert_eq!(id(&moved), Some(first), "renamed");
+    assert_eq!(handle.metadata().unwrap().id, Some(first), "renamed, open");
+
+    // Renamed over another: the name has the id of the file that moved, and the file it
+    // replaced, still open, keeps its own.
+    let other = id(&b).unwrap();
+    assert_ne!(other, first, "two files");
+    let replaced = fs.open(&b, &OpenOptions::read_only()).unwrap();
+    fs.rename(&moved, &b).unwrap();
+    assert_eq!(id(&b), Some(first), "the file that moved");
+    assert_eq!(
+        replaced.metadata().unwrap().id,
+        Some(other),
+        "the file replaced"
+    );
+
+    // Directories have ids of their own.
+    let mut seen = vec![
+        first,
+        other,
+        id(root).unwrap(),
+        id(&root.join("sub")).unwrap(),
+    ];
+
+    let link = root.join("link");
+    if let Err(err) = fs.symlink(Path::new("b"), &link) {
+        assert!(links_refused(&err), "{err}");
+        println!("file ids: links refused ({err}), so not checked for links");
+    } else {
+        // A link has its own id; what is opened through it is its target.
+        let own = id(&link).unwrap();
+        assert_ne!(own, first, "a link has its own id, not its target's");
+        let through = fs.open(&link, &OpenOptions::read_only()).unwrap();
+        assert_eq!(
+            through.metadata().unwrap().id,
+            Some(first),
+            "opened through it"
+        );
+        // Two names of one file, through a link to a directory: one id.
+        write_new(fs, &root.join("sub").join("inside"), b"inside");
+        fs.symlink(Path::new("sub"), &root.join("to-sub")).unwrap();
+        let inside = id(&root.join("sub").join("inside")).unwrap();
+        let via = id(&root.join("to-sub").join("inside")).unwrap();
+        assert_eq!(via, inside, "two names of one file");
+        seen.extend([own, inside, id(&root.join("to-sub")).unwrap()]);
+    }
+
+    // Every entry that exists now is another file, with another id.
+    let distinct: std::collections::BTreeSet<FileId> = seen.iter().copied().collect();
+    assert_eq!(distinct.len(), seen.len(), "{seen:?}");
+    true
 }
 
 /// Checks that writing never moves a file's time back. Time passes between the changes, so
