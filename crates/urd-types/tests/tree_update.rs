@@ -23,7 +23,7 @@ use urd_types::path::Name;
 use urd_types::shard::{
     Fetch, LIMIT, LayoutError, NewObject, ReadError, UpdateError, boundary_hash, threshold,
 };
-use urd_types::tree::{self, Entry, Tree, TreePointer, TreeRoot, TreeShard};
+use urd_types::tree::{self, Entry, Rollup, Tree, TreePointer, TreeRoot, TreeShard};
 
 /// An edit: the entry to put at a name, or `None` to remove it.
 type Edit = (Name, Option<Entry>);
@@ -838,10 +838,46 @@ fn put_shard(objects: &mut Objects, entries: BTreeMap<Name, Entry>) -> TreePoint
     }
 }
 
-/// Stores a root of level 1 with `pointers`, and returns its id.
-fn put_root(objects: &mut Objects, pointers: Vec<TreePointer>) -> TreeId {
+/// Stores a shard of `level`, above 0, holding `pointers`, and returns the pointer to it.
+fn put_pointers(objects: &mut Objects, level: u8, pointers: Vec<TreePointer>) -> TreePointer {
+    let first = pointers[0].first.clone();
+    let mut rollup = Rollup::default();
+    let (mut count, mut entries_size) = (0, 0);
+    for pointer in &pointers {
+        rollup.files += pointer.rollup.files;
+        rollup.dirs += pointer.rollup.dirs;
+        rollup.bytes += pointer.rollup.bytes;
+        count += pointer.count;
+        entries_size += pointer.entries_size;
+    }
+    let bytes = TreeShard::Pointers {
+        level: NonZeroU8::new(level).unwrap(),
+        pointers,
+    }
+    .to_bytes();
+    let hash = ObjectType::TreeShard.hash(&bytes);
+    objects.insert(hash, bytes);
+    TreePointer {
+        first,
+        shard: TreeShardId::from_hash(hash),
+        rollup,
+        count,
+        entries_size,
+    }
+}
+
+/// The pointers of a shard above level 0.
+fn shard_pointers(objects: &Objects, pointer: &TreePointer) -> Vec<TreePointer> {
+    match TreeShard::from_bytes(&objects[&pointer.shard.hash()]).unwrap() {
+        TreeShard::Pointers { pointers, .. } => pointers,
+        TreeShard::Entries(_) => panic!("expected a shard of pointers"),
+    }
+}
+
+/// Stores a root of `level` with `pointers`, and returns its id.
+fn put_root(objects: &mut Objects, level: u8, pointers: Vec<TreePointer>) -> TreeId {
     let bytes = TreeRoot::Sharded {
-        level: NonZeroU8::MIN,
+        level: NonZeroU8::new(level).unwrap(),
         pointers,
     }
     .to_bytes();
@@ -868,7 +904,7 @@ fn a_wrong_node_on_the_path_is_refused_as_a_reader_refuses_it() {
     let mut objects = old.objects.clone();
     let mut tampered = pointers.clone();
     tampered[1].count += 1;
-    let id = put_root(&mut objects, tampered);
+    let id = put_root(&mut objects, 1, tampered);
     let (error, _) = failed(id, edit_in(&pointers[1]), Store::of(&objects));
     assert_eq!(
         error,
@@ -887,12 +923,48 @@ fn a_wrong_node_on_the_path_is_refused_as_a_reader_refuses_it() {
     let mut tampered = pointers.clone();
     tampered[1] = put_shard(&mut objects, first);
     tampered[2] = put_shard(&mut objects, second);
-    let id = put_root(&mut objects, tampered.clone());
+    let id = put_root(&mut objects, 1, tampered.clone());
     let (error, _) = failed(id, edit_in(&tampered[1]), Store::of(&objects));
     assert_eq!(
         error,
         UpdateError::Read(ReadError::Layout {
             hash: tampered[1].shard.hash(),
+            error: LayoutError::NotClosed,
+        })
+    );
+}
+
+#[test]
+fn a_node_that_ends_its_parent_but_not_its_level_must_be_closed() {
+    // Three levels: the last entry of the last node of level 0 below the first node of
+    // level 1 moved to the next node of level 0, the first below the second node of level 1.
+    // The node it left is the last of its parent, not of its level: it must end at a cut.
+    let old = stored(generated(20_000));
+    assert_eq!(root_level(&old), 2);
+    let roots = root_pointers(&old);
+    let mut objects = old.objects.clone();
+    let mut left = shard_pointers(&objects, &roots[0]);
+    let mut right = shard_pointers(&objects, &roots[1]);
+    let (Some(before), Some(after)) = (left.last_mut(), right.first_mut()) else {
+        panic!("nodes of pointers are never empty");
+    };
+    let mut first = shard_entries(&objects, before);
+    let mut second = shard_entries(&objects, after);
+    let (moved, entry) = first.pop_last().unwrap();
+    second.insert(moved, entry);
+    *before = put_shard(&mut objects, first);
+    *after = put_shard(&mut objects, second);
+    let not_closed = before.shard.hash();
+    let edits = vec![change(&old.tree, before.first.as_str())];
+    let mut tampered = roots.clone();
+    tampered[0] = put_pointers(&mut objects, 1, left);
+    tampered[1] = put_pointers(&mut objects, 1, right);
+    let id = put_root(&mut objects, 2, tampered);
+    let (error, _) = failed(id, edits, Store::of(&objects));
+    assert_eq!(
+        error,
+        UpdateError::Read(ReadError::Layout {
+            hash: not_closed,
             error: LayoutError::NotClosed,
         })
     );
@@ -908,7 +980,7 @@ fn a_wrong_node_off_the_path_is_not_read_so_not_checked() {
     let mut objects = old.objects.clone();
     let mut tampered = pointers.clone();
     tampered[1].count += 1;
-    let id = put_root(&mut objects, tampered);
+    let id = put_root(&mut objects, 1, tampered);
     let edits = vec![change(&old.tree, pointers[3].first.as_str())];
     let mut store = Store::of(&objects);
     let (result, _) = run(tree::update(id, edits, &mut store, |_| {}));
