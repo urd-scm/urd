@@ -1,17 +1,19 @@
-//! Specification of what the simulation says of a host's boot: a power loss changes it, and
-//! nothing else does. The behaviour every implementation shares is in the contract; this is
-//! the simulation's own.
+//! Specification of what the simulation says of a host's boot (a power loss changes it,
+//! and nothing else does) and of its files' ids (a file keeps its id across a crash, and no
+//! two files ever share one). The behaviour every implementation shares is in the contract;
+//! this is the simulation's own.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
 use urd_env::sim::{Sim, SimBuilder, SimEnv, Trace};
-use urd_env::{Boot, Env};
+use urd_env::{Boot, Env, File, FileId, Fs, OpenOptions};
 
 /// A tick of the simulation, for a host to run its software.
 const A_MOMENT: Duration = Duration::from_millis(5);
@@ -161,4 +163,156 @@ fn reading_the_boot_draws_nothing_and_traces_nothing() {
     assert_eq!(drawn.len(), 6);
     assert_eq!(drawn, drawn_without, "the same random numbers");
     assert!(with == without, "the same trace");
+}
+
+// ----- file ids -----
+
+/// Steps `sim` until `done`, and fails if the host `h` stops on the way.
+fn step_until(sim: &mut Sim<'_>, done: impl Fn() -> bool) {
+    while !done() {
+        sim.step().unwrap();
+        assert!(sim.is_running("h").unwrap(), "the host stopped");
+    }
+}
+
+/// Runs `script` on the host `h` of a simulation of `seed`, cuts its power, boots it again,
+/// and returns what `probe` finds then.
+fn across_a_crash<T: 'static>(
+    seed: u64,
+    script: impl Fn(&SimEnv) -> io::Result<()> + 'static,
+    probe: impl Fn(&SimEnv) -> io::Result<T> + 'static,
+) -> T {
+    let lives = Rc::new(Cell::new(0));
+    let done = Rc::new(Cell::new(false));
+    let found: Rc<RefCell<Option<T>>> = Rc::default();
+    let (script, probe) = (Rc::new(script), Rc::new(probe));
+    let (count, flag, out) = (lives.clone(), done.clone(), found.clone());
+    let mut sim = Sim::new(seed);
+    sim.host("h", move |env| {
+        count.set(count.get() + 1);
+        let life = count.get();
+        let (script, probe) = (script.clone(), probe.clone());
+        let (flag, out) = (flag.clone(), out.clone());
+        async move {
+            if life == 1 {
+                script(&env)?;
+                flag.set(true);
+            } else {
+                out.replace(Some(probe(&env)?));
+            }
+            std::future::pending().await
+        }
+    })
+    .unwrap();
+    step_until(&mut sim, || done.get());
+    sim.crash("h").unwrap();
+    sim.restart("h").unwrap();
+    step_until(&mut sim, || found.borrow().is_some());
+    found.take().unwrap()
+}
+
+fn id_of(env: &SimEnv, path: &str) -> io::Result<Option<FileId>> {
+    Ok(env.fs().metadata(Path::new(path))?.id)
+}
+
+/// Creates the file at `path`, holding `content`, synced.
+fn write_synced(env: &SimEnv, path: &str, content: &[u8]) -> io::Result<()> {
+    let file = env.fs().open(Path::new(path), &OpenOptions::create_new())?;
+    file.write_all_at(content, 0)?;
+    file.sync_data()
+}
+
+#[test]
+fn a_file_that_survives_a_crash_keeps_its_id() {
+    for seed in 0..10 {
+        let before: Rc<RefCell<Vec<Option<FileId>>>> = Rc::default();
+        let noted = before.clone();
+        let after = across_a_crash(
+            seed,
+            move |env| {
+                env.fs().create_dir_all(Path::new("/d"))?;
+                write_synced(env, "/d/f", b"content")?;
+                // Not synced since: a crash may undo the rename, never lose the file.
+                env.fs().sync_dir(Path::new("/d"))?;
+                env.fs().rename(Path::new("/d/f"), Path::new("/d/g"))?;
+                let ids = [id_of(env, "/"), id_of(env, "/d"), id_of(env, "/d/g")];
+                noted
+                    .borrow_mut()
+                    .extend(ids.into_iter().map(Result::unwrap));
+                Ok(())
+            },
+            |env| {
+                let name = if env.fs().metadata(Path::new("/d/g")).is_ok() {
+                    "/d/g"
+                } else {
+                    "/d/f"
+                };
+                Ok(vec![id_of(env, "/")?, id_of(env, "/d")?, id_of(env, name)?])
+            },
+        );
+        assert!(after.iter().all(Option::is_some), "seed {seed}: {after:?}");
+        assert_eq!(after, before.take(), "seed {seed}");
+    }
+}
+
+#[test]
+fn a_name_whose_file_a_crash_lost_goes_to_a_new_file_with_another_id() {
+    let (mut kept, mut lost) = (0, 0);
+    for seed in 0..40 {
+        let before: Rc<Cell<Option<FileId>>> = Rc::default();
+        let noted = before.clone();
+        let (survived, after) = across_a_crash(
+            seed,
+            move |env| {
+                env.fs().create_dir_all(Path::new("/d"))?;
+                env.fs().sync_dir(Path::new("/"))?;
+                // Its data synced, not its name.
+                write_synced(env, "/d/f", b"lost?")?;
+                noted.set(id_of(env, "/d/f")?);
+                Ok(())
+            },
+            |env| {
+                let survived = env.fs().metadata(Path::new("/d/f")).is_ok();
+                if !survived {
+                    write_synced(env, "/d/f", b"new")?;
+                }
+                Ok((survived, id_of(env, "/d/f")?))
+            },
+        );
+        let before = before.get();
+        assert!(before.is_some() && after.is_some(), "seed {seed}");
+        if survived {
+            kept += 1;
+            assert_eq!(after, before, "seed {seed}: the same file");
+        } else {
+            lost += 1;
+            assert_ne!(after, before, "seed {seed}: another file");
+        }
+    }
+    assert!(kept > 0 && lost > 0, "kept {kept}, lost {lost}");
+}
+
+#[test]
+fn ids_are_never_given_again_and_never_shared_by_two_hosts() {
+    let ids: Rc<RefCell<BTreeMap<String, Vec<FileId>>>> = Rc::default();
+    let mut sim = Sim::new(1);
+    for name in ["a", "b"] {
+        let ids = ids.clone();
+        sim.client(name, move |env| async move {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                write_synced(&env, "/f", b"again")?;
+                seen.push(id_of(&env, "/f")?.unwrap());
+                env.fs().remove_file(Path::new("/f"))?;
+            }
+            seen.push(id_of(&env, "/")?.unwrap());
+            ids.borrow_mut().insert(name.to_owned(), seen);
+            Ok(())
+        })
+        .unwrap();
+    }
+    sim.run().unwrap();
+    let ids = ids.take();
+    let all: BTreeSet<FileId> = ids.values().flatten().copied().collect();
+    assert_eq!(all.len(), 8, "{ids:?}");
 }

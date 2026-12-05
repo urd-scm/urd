@@ -110,6 +110,10 @@
 //! - **No machine sleeps.** A host runs, restarts its software, or loses its power. A real
 //!   machine that sleeps and wakes keeps its boot and what it had not synced, as a host that
 //!   runs on does, but its clocks jump forward when it wakes.
+//! - **A file's id is never given again**, even after the file is gone. A real file system
+//!   gives a removed file's id to a later file, so a matching id says nothing on its own
+//!   (see [`Metadata::id`](crate::Metadata::id)); here code that wrongly trusts it is never
+//!   caught.
 //!
 //! # File locks
 //!
@@ -127,6 +131,13 @@
 //! restart of its software, not the end of it. Reading it draws from no random stream and
 //! traces nothing, so it changes no run. [`SimBuilder::boot_ids`] makes systems that can't
 //! tell their boot, as Windows.
+//!
+//! # File ids
+//!
+//! The id of an entry ([`Metadata::id`](crate::Metadata::id)) is the number of its host and
+//! the number of the entry on the host's disk. An entry keeps it while it exists, through a
+//! crash too, and no other entry ever gets it. [`SimBuilder::file_ids`] makes disks that give
+//! no ids, as some file systems.
 
 mod disk;
 mod fs;
@@ -182,6 +193,10 @@ impl fmt::Display for SimError {
 impl std::error::Error for SimError {}
 
 /// The state of a simulation that its hosts' environments share.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent settings, each of something a real system may lack"
+)]
 struct State {
     seed: u64,
     epoch: SystemTime,
@@ -191,6 +206,8 @@ struct State {
     executable_bit: bool,
     /// Whether the hosts' systems tell their boot.
     boot_ids: bool,
+    /// Whether the disks give ids to their files.
+    file_ids: bool,
     hosts: Vec<HostState>,
     trace: Trace,
     /// The simulated time at the last step, for events outside any host's turn.
@@ -651,6 +668,10 @@ impl Env for SimEnv {
 
 /// Settings of a simulation, other than what its hosts do.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent settings, each of something a real system may lack"
+)]
 pub struct SimBuilder {
     seed: u64,
     tick: Duration,
@@ -662,12 +683,14 @@ pub struct SimBuilder {
     mtime_granularity: Duration,
     executable_bit: bool,
     boot_ids: bool,
+    file_ids: bool,
 }
 
 impl SimBuilder {
     /// The defaults: a tick of 1 ms, at most 60 simulated seconds for [`Sim::run`], network
-    /// latencies of 1 to 5 ms, an epoch of 2026-01-01 00:00:00 UTC, and disks with
-    /// modification times to the nanosecond and an executable bit.
+    /// latencies of 1 to 5 ms, an epoch of 2026-01-01 00:00:00 UTC, disks with modification
+    /// times to the nanosecond, an executable bit and file ids, and systems that tell their
+    /// boot.
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
@@ -681,6 +704,7 @@ impl SimBuilder {
             mtime_granularity: Duration::from_nanos(1),
             executable_bit: true,
             boot_ids: true,
+            file_ids: true,
         }
     }
 
@@ -749,6 +773,14 @@ impl SimBuilder {
         self
     }
 
+    /// Whether the disks give ids to their files ([`Metadata::id`](crate::Metadata::id)), as
+    /// most file systems do (the default), or not: then every id is `None`.
+    #[must_use]
+    pub fn file_ids(mut self, on: bool) -> Self {
+        self.file_ids = on;
+        self
+    }
+
     /// The simulation.
     pub fn build<'a>(self) -> Sim<'a> {
         let mut builder = turmoil::Builder::new();
@@ -769,6 +801,7 @@ impl SimBuilder {
             mtime_granularity: self.mtime_granularity,
             executable_bit: self.executable_bit,
             boot_ids: self.boot_ids,
+            file_ids: self.file_ids,
             hosts: Vec::new(),
             trace: Trace::default(),
             harness_elapsed: Duration::ZERO,
@@ -832,10 +865,13 @@ impl<'a> Sim<'a> {
             return Err(SimError::DuplicateHost(name.to_owned()));
         }
         let seed = state.seed;
+        // The host's number tells its disk from the others.
+        let device = u64::try_from(state.hosts.len()).ok();
         let disk = Disk::new(
             state.epoch + state.time(),
             state.mtime_granularity,
             state.executable_bit,
+            device.filter(|_| state.file_ids),
         );
         state.hosts.push(HostState {
             name: name.to_owned(),

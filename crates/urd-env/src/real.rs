@@ -28,6 +28,8 @@
 //!   `kern.bootsessionuuid` on macOS, through the `sysctl` crate, as `std` reads no sysctl.
 //!   Windows has none that meets the promises of [`Env::boot`], which fails there with
 //!   [`io::ErrorKind::Unsupported`]. It is read once per process.
+//! - **File ids** are the device and the inode number on Unix, from `std`; none elsewhere
+//!   for now.
 //! - **Errors** are the system's own, except where the systems disagree on an error that
 //!   the contract names: [`Fs::read_link`] and [`Fs::set_executable`] look at what is at
 //!   the path first, so that they fail the same way everywhere.
@@ -38,7 +40,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use crate::{Boot, DirEntry, EntryKind, Env, Fs, Listener, LockKind, Metadata, Net, OpenOptions};
+use crate::{
+    Boot, DirEntry, EntryKind, Env, FileId, Fs, Listener, LockKind, Metadata, Net, OpenOptions,
+};
 
 /// The real world.
 ///
@@ -332,7 +336,8 @@ impl Fs for RealFs {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
-        describe(&std::fs::symlink_metadata(path)?)
+        let found = std::fs::symlink_metadata(path)?;
+        describe(&found, id_of(&found))
     }
 
     fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
@@ -455,15 +460,33 @@ fn with_execute(mode: u32, executable: bool) -> u32 {
     }
 }
 
-/// What `std` found, as a [`Metadata`].
-fn describe(found: &std::fs::Metadata) -> io::Result<Metadata> {
+/// What `std` found, as a [`Metadata`], with the id `id`.
+fn describe(found: &std::fs::Metadata, id: Option<FileId>) -> io::Result<Metadata> {
     let kind = entry_kind(found.file_type());
     Ok(Metadata {
         kind,
         len: found.len(),
         modified: found.modified()?,
         executable: executable(found, kind),
+        id,
     })
+}
+
+/// The id of what `std` found, on Unix: its device and its inode.
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same as on the systems that give none"
+)]
+fn id_of(found: &std::fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some(FileId::new(found.dev(), found.ino()))
+}
+
+/// None elsewhere, for now.
+#[cfg(not(unix))]
+fn id_of(_found: &std::fs::Metadata) -> Option<FileId> {
+    None
 }
 
 fn entry_kind(kind: std::fs::FileType) -> EntryKind {
@@ -549,7 +572,8 @@ impl crate::File for RealFile {
     }
 
     fn metadata(&self) -> io::Result<Metadata> {
-        describe(&self.file.metadata()?)
+        let found = self.file.metadata()?;
+        describe(&found, id_of(&found))
     }
 }
 

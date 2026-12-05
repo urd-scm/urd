@@ -42,7 +42,8 @@
 //! # What a working copy needs
 //!
 //! Besides reading and writing, [`Fs`] tells what an entry is without reading it
-//! ([`Fs::metadata`]: its kind, length, modification time and executable bit), makes and
+//! ([`Fs::metadata`]: its kind, length, modification time, executable bit, and the id that
+//! tells it from every other file), makes and
 //! reads symbolic links, and sets the executable bit. The three systems differ there, and
 //! each operation says how: Windows keeps no executable bit, and may refuse to make links;
 //! times are as coarse as the file system keeps them. After a crash, metadata promises
@@ -189,6 +190,43 @@ impl Boot {
     }
 }
 
+/// What tells a file from every other on its machine, while it exists: see
+/// [`Metadata::id`].
+///
+/// Its 16 bytes may be stored, with what else was recorded of the file. It is ordered only so
+/// that it can be the key of a `BTreeMap`: the order means nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileId([u8; 16]);
+
+impl FileId {
+    /// The id whose bytes are `bytes`, as [`FileId::to_bytes`] gave them.
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Its bytes, to store.
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+
+    /// The id of the file numbered `file` on the device, or the volume, numbered `device`.
+    #[cfg_attr(
+        not(any(unix, feature = "sim")),
+        expect(dead_code, reason = "no other system gives ids")
+    )]
+    pub(crate) const fn new(device: u64, file: u64) -> Self {
+        let (device, file) = (device.to_le_bytes(), file.to_le_bytes());
+        let mut bytes = [0; 16];
+        let mut at = 0;
+        while at < 8 {
+            bytes[at] = device[at];
+            bytes[8 + at] = file[at];
+            at += 1;
+        }
+        Self(bytes)
+    }
+}
+
 /// The open file of the environment `E`: short for `<E::Fs as Fs>::File`.
 ///
 /// ```
@@ -330,7 +368,7 @@ pub trait Fs: Clone + Send + Sync + 'static {
     /// If `path` is not a directory, or the system fails.
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
 
-    /// What is at `path`: its kind, length, modification time and executable bit (see
+    /// What is at `path`: its kind, length, modification time, executable bit and id (see
     /// [`Metadata`]).
     ///
     /// It never follows a symbolic link at the end of `path`: for a link, it describes the
@@ -588,6 +626,34 @@ pub struct Metadata {
     /// bit doesn't exist there, and a caller that needs it keeps it in its own state. `None`
     /// for anything but a file. See [`Fs::set_executable`].
     pub executable: Option<bool>,
+    /// What tells this file from every other on the machine while it exists; `None` where
+    /// the system or the file system gives no such thing.
+    ///
+    /// A length and a time can't tell a file from another of the same length and time
+    /// renamed over it; its id does. A cache of what files hold records it with each entry,
+    /// to see that the file at a name is no longer the one it read.
+    ///
+    /// The promises:
+    /// - Two entries that exist at the same time have equal ids exactly when they are the
+    ///   same file: two names of one file are one file. A symbolic link has its own id, not
+    ///   its target's.
+    /// - A file keeps its id while it exists: when it is written or cut, renamed within its
+    ///   file system, or its executable bit changes, and from one process to the next within
+    ///   a boot. [`Fs::metadata`] and [`File::metadata`] give the same id.
+    /// - **An id says nothing across time on its own.** Once a file is removed, a later file
+    ///   may get its id. So an id that differs from the one recorded shows another file, but
+    ///   one that matches is trusted only together with the rest of what was recorded: the
+    ///   length, the time, and the boot of the machine ([`Env::boot`]).
+    /// - Across boots, nothing is promised: the number of a device may change.
+    ///
+    /// On Unix, it is the device and the inode number of the entry. Other systems give none
+    /// for now.
+    ///
+    /// Some file systems keep these promises less well. FAT and exFAT keep no number for a
+    /// file, and Linux numbers such files as it reads them from the disk, so a file's id may
+    /// change while it exists. An id that changed only costs a reading, as the file looks
+    /// like another one.
+    pub id: Option<FileId>,
 }
 
 /// How to open a file.

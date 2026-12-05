@@ -63,6 +63,24 @@ fn the_file_system_meets_the_contract() {
 }
 
 #[test]
+fn file_ids_meet_the_contract() {
+    let env = RealEnv::new();
+    let dir = scratch_dir(&env);
+    let given = runtime().block_on(contract::file_ids(&env, &dir));
+    remove_tree(&env, &dir);
+    // Straight to the output, past the test harness's capture: the log of each system shows
+    // what it found.
+    let found = if given { "given" } else { "none" };
+    writeln!(
+        std::io::stdout(),
+        "urd-env on {}: file ids {found}",
+        std::env::consts::OS
+    )
+    .unwrap();
+    assert_eq!(given, cfg!(unix), "ids where the system gives them");
+}
+
+#[test]
 fn file_locks_meet_the_contract() {
     let env = RealEnv::new();
     let dir = scratch_dir(&env);
