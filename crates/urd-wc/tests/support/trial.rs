@@ -1,0 +1,851 @@
+//! The trial: a working copy on one simulated machine with one-second times (and, for one
+//! seed in four, no executable bit), under a person who edits it, an operating system that
+//! writes back what she wrote, a command that asks for its status, and a seeded nemesis.
+//!
+//! - The *user* edits files from the seed, in bursts with pauses between: creates,
+//!   overwrites (with the same length), truncates, renames, removes, makes links, flips the
+//!   executable bit, writes several files of one length at once, renames one of those over
+//!   another, and turns a directory into a file and back. She often edits the same file
+//!   again and again.
+//! - The *system* stands for the operating system: every 5 to 20 seconds it syncs every
+//!   file and directory, so each change is on the disk within some thirty seconds. Nothing
+//!   else syncs the user's files.
+//! - The *command* runs at times from the seed, half of them right after an edit: it loads
+//!   the cache, asks for the status and saves the cache. Most times it asks the user to
+//!   wait meanwhile; sometimes it commits, and the base becomes what the disk holds.
+//! - The *nemesis* cuts the power in both crash modes, restarts the process, makes the disk
+//!   fail for a while, and flips bytes of the cache file.
+//!
+//! The invariants, checked by the machine as it goes:
+//! - every status that completes while no edit is in flight equals the truth, which the
+//!   trial computes by reading every file of the simulated disk itself, in one piece of
+//!   blocking work;
+//! - a status never fails while the disk is healthy;
+//! - the cache loads as the last one saved, or one whose save was under way or failed, or
+//!   as an empty one only if none was saved yet or a byte of it was flipped since;
+//! - at the end, with everything settled, a status reads no file.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::Notify;
+
+use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv, SimError, SimRng, Trace};
+use urd_env::{EntryKind, Env, File, Fs, OpenOptions};
+use urd_types::path::RepoPath;
+use urd_wc::{Bug, ExcludeNothing, FileState, MemBase, Options, StatCache, Status};
+
+use super::{epoch, oracle};
+
+/// The name of the simulated machine.
+const HOST: &str = "machine";
+/// The working copy.
+const ROOT: &str = "/wc";
+/// Its administrative directory, and the cache in it.
+const ADMIN: &str = ".urd";
+const CACHE: &str = "/wc/.urd/cache";
+
+/// How long the nemesis acts, in simulated time.
+pub(crate) const CHAOS: Duration = Duration::from_hours(1);
+
+/// The paths the user edits: files, links, and paths that are a directory at times.
+const PATHS: [&str; 16] = [
+    "f1", "f2", "g~", "c", "x", "l1", "a/f1", "a/f2", "a/g~", "a/l2", "a/b/f1", "a/b/f3", "c/f1",
+    "c/f2", "tmp/f1", "tmp/f2",
+];
+/// Where the user writes several files at once: `gen` only so, as a generator does.
+const DIRS: [&str; 5] = ["", "a", "a/b", "tmp", "gen"];
+const GEN: usize = 4;
+/// The paths that are a file at times and a directory at others.
+const SWAPS: [&str; 3] = ["c", "x", "a/b"];
+/// The targets of the user's links: files, directories, and nothing.
+const TARGETS: [&str; 6] = ["f1", "a", "a/b", "../f2", "b", "nowhere"];
+/// The lengths of what the user writes: several cross a sector.
+const LENS: [usize; 6] = [0, 5, 100, 511, 700, 1100];
+
+/// What the user leaves out: backup files, and directories named `tmp`.
+fn filter(path: &RepoPath, is_dir: bool) -> bool {
+    path.name().ends_with('~') || (is_dir && path.name() == "tmp")
+}
+
+const fn ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+/// The disk when nothing is wrong: an operation takes 10 to 100 µs, a sync 1 to 5 ms.
+fn healthy() -> DiskFaults {
+    DiskFaults {
+        min_latency: Duration::from_micros(10),
+        max_latency: Duration::from_micros(100),
+        min_sync_latency: ms(1),
+        max_sync_latency: ms(5),
+        ..DiskFaults::default()
+    }
+}
+
+/// Where the trial is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Phase {
+    /// The nemesis acts, and everyone works.
+    #[default]
+    Chaos,
+    /// The user stopped; the command waits for everything to settle, then checks.
+    Finishing,
+    /// The last check is done.
+    Checked,
+}
+
+/// What the trial knows, outside the simulated disk.
+struct Log {
+    user: SimRng,
+    command: SimRng,
+    system: SimRng,
+    bug: Bug,
+    /// The base the statuses compare with: the last commit.
+    base: MemBase,
+    /// An edit is in flight.
+    editing: bool,
+    /// The command asked the user to wait.
+    quiet: bool,
+    /// Edits made, and who waits for the next one.
+    edits: u64,
+    edited: Arc<Notify>,
+    /// The path the user last edited, and where she last wrote several files at once.
+    last: usize,
+    generated: usize,
+    /// The cache last saved.
+    saved: Option<StatCache>,
+    /// Caches whose save began since, and may have reached the disk.
+    attempts: Vec<StatCache>,
+    /// A byte of the cache file was flipped since the last save.
+    flipped: bool,
+    /// How many times the disk broke, and how many times it healed: it has faults while
+    /// they differ.
+    breaks: u64,
+    heals: u64,
+    phase: Phase,
+    statuses: u64,
+    checked: u64,
+    read: u64,
+    trusted: u64,
+    crashes: u64,
+    flips: u64,
+    commits: u64,
+    violations: Vec<String>,
+}
+
+type Shared = Arc<Mutex<Log>>;
+
+fn lock(log: &Shared) -> MutexGuard<'_, Log> {
+    log.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a trial did.
+pub(crate) struct Outcome {
+    pub(crate) trace: Trace,
+    /// What broke the invariants, in order.
+    pub(crate) violations: Vec<String>,
+    pub(crate) statuses: u64,
+    /// Statuses compared with the truth.
+    pub(crate) checked: u64,
+    pub(crate) read: u64,
+    pub(crate) trusted: u64,
+    pub(crate) crashes: u64,
+    pub(crate) flips: u64,
+    pub(crate) commits: u64,
+    pub(crate) simulated: Duration,
+}
+
+/// Runs the trial for `seed`, with `bug` switched on.
+pub(crate) fn trial(seed: u64, bug: Bug) -> Result<Outcome, SimError> {
+    let mut sim = SimBuilder::new(seed)
+        .epoch(epoch())
+        .mtime_granularity(Duration::from_secs(1))
+        .executable_bit(seed % 4 != 3)
+        .tick(ms(1_000))
+        .duration(Duration::from_hours(2))
+        .build();
+    let log: Shared = Arc::new(Mutex::new(Log {
+        user: sim.rng("user"),
+        command: sim.rng("command"),
+        system: sim.rng("system"),
+        bug,
+        base: MemBase::new(),
+        editing: false,
+        quiet: false,
+        edits: 0,
+        edited: Arc::new(Notify::new()),
+        last: 0,
+        generated: 0,
+        saved: None,
+        attempts: Vec::new(),
+        flipped: false,
+        heals: 0,
+        breaks: 0,
+        phase: Phase::Chaos,
+        statuses: 0,
+        checked: 0,
+        read: 0,
+        trusted: 0,
+        crashes: 0,
+        flips: 0,
+        commits: 0,
+        violations: Vec::new(),
+    }));
+    let shared = log.clone();
+    sim.host(HOST, move |env| machine(env, shared.clone()))?;
+    sim.set_disk_faults(HOST, healthy())?;
+
+    nemesis(&mut sim, &log)?;
+
+    {
+        let mut log = lock(&log);
+        log.phase = Phase::Finishing;
+        log.heals = log.breaks;
+    }
+    sim.set_disk_faults(HOST, healthy())?;
+    sim.restart(HOST)?;
+    let deadline = sim.elapsed() + Duration::from_mins(30);
+    while lock(&log).phase != Phase::Checked && sim.elapsed() < deadline {
+        sim.step()?;
+        if !sim.is_running(HOST)? {
+            sim.restart(HOST)?;
+        }
+    }
+    let mut log = lock(&log);
+    if log.phase != Phase::Checked {
+        log.violations
+            .push("the last check never finished".to_owned());
+    }
+    Ok(Outcome {
+        trace: sim.trace(),
+        violations: std::mem::take(&mut log.violations),
+        statuses: log.statuses,
+        checked: log.checked,
+        read: log.read,
+        trusted: log.trusted,
+        crashes: log.crashes,
+        flips: log.flips,
+        commits: log.commits,
+        simulated: sim.elapsed(),
+    })
+}
+
+/// The software of the machine: the system, the user and the command.
+async fn machine(env: SimEnv, log: Shared) -> io::Result<()> {
+    {
+        let mut log = lock(&log);
+        // The edit and the quiet of the last life, if any, ended with it.
+        log.editing = false;
+        log.quiet = false;
+    }
+    let fs = env.fs().clone();
+    env.blocking(move || {
+        fs.create_dir_all(&Path::new(ROOT).join(ADMIN))?;
+        fs.sync_dir(Path::new("/"))?;
+        fs.sync_dir(Path::new(ROOT))
+    })
+    .await?;
+    tokio::spawn(system(env.clone(), log.clone()));
+    tokio::spawn(user(env.clone(), log.clone()));
+    command(env, log).await
+}
+
+/// Every 5 to 20 seconds, syncs every file and directory.
+async fn system(env: SimEnv, log: Shared) {
+    loop {
+        let wait = lock(&log).system.duration(ms(5_000), ms(20_000));
+        tokio::time::sleep(wait).await;
+        let fs = env.fs().clone();
+        env.blocking(move || sync_all(&fs, Path::new("/"))).await;
+    }
+}
+
+/// Syncs what it can under `dir`, `dir` included: an error skips one thing only.
+fn sync_all<F: Fs>(fs: &F, dir: &Path) {
+    if let Ok(entries) = fs.read_dir(dir) {
+        for entry in entries {
+            let path = dir.join(&entry.name);
+            match entry.kind {
+                EntryKind::Dir => sync_all(fs, &path),
+                EntryKind::File => {
+                    if let Ok(file) = fs.open(&path, &OpenOptions::read_write()) {
+                        let _ = file.sync_data();
+                    }
+                }
+                EntryKind::Symlink | EntryKind::Other => {}
+            }
+        }
+    }
+    let _ = fs.sync_dir(dir);
+}
+
+/// An edit of the user.
+#[derive(Clone, Debug)]
+enum Edit {
+    Write {
+        path: usize,
+        len: usize,
+        seed: u64,
+    },
+    /// Writes over the whole file, keeping its length.
+    Overwrite {
+        path: usize,
+        seed: u64,
+    },
+    Truncate {
+        path: usize,
+        len: usize,
+    },
+    /// Renames a file or a link.
+    Rename {
+        from: usize,
+        to: usize,
+    },
+    Remove {
+        path: usize,
+    },
+    Link {
+        target: usize,
+        path: usize,
+    },
+    Executable {
+        path: usize,
+        on: bool,
+    },
+    /// Writes two files of one length in one directory, at once.
+    Generate {
+        dir: usize,
+        len: usize,
+        seed: u64,
+    },
+    /// Turns a directory into a file, or a file into a directory with a file.
+    Swap {
+        path: usize,
+        seed: u64,
+    },
+    /// Renames `f2` over `f1` in a directory, as an editor saves a file.
+    Replace {
+        dir: usize,
+    },
+}
+
+impl Edit {
+    /// An edit from `rng`. Most of the time it is to the path she last edited, as a person
+    /// saves one file again and again; `generated` is where she last wrote several files at
+    /// once. She replaces a file there, or in `gen`, where only a generator writes, so that
+    /// what she replaces has often had the time to settle.
+    fn draw(rng: &mut SimRng, last: usize, generated: usize) -> Self {
+        let path = if rng.chance(0.7) {
+            last
+        } else {
+            rng.index(PATHS.len())
+        };
+        let len = LENS[rng.index(LENS.len())];
+        let seed = rng.next_u64();
+        match rng.below(50) {
+            0..=8 => Self::Write { path, len, seed },
+            9..=19 => Self::Overwrite { path, seed },
+            20..=21 => Self::Truncate { path, len },
+            // Half the time within one directory, over a file that may well have been
+            // written at the same time, with as many bytes.
+            22..=28 => Self::Rename {
+                from: path,
+                to: if rng.chance(0.5) {
+                    let siblings: Vec<usize> = (0..PATHS.len())
+                        .filter(|&other| parent(PATHS[other]) == parent(PATHS[path]))
+                        .collect();
+                    siblings[rng.index(siblings.len())]
+                } else {
+                    rng.index(PATHS.len())
+                },
+            },
+            29..=30 => Self::Remove { path },
+            31..=34 => Self::Link {
+                target: rng.index(TARGETS.len()),
+                path,
+            },
+            35..=36 => Self::Executable {
+                path,
+                on: rng.chance(0.5),
+            },
+            37..=44 => Self::Generate {
+                dir: rng.index(DIRS.len()),
+                len,
+                seed,
+            },
+            45..=47 => Self::Swap {
+                path: rng.index(SWAPS.len()),
+                seed,
+            },
+            _ => Self::Replace {
+                dir: if rng.chance(0.5) { GEN } else { generated },
+            },
+        }
+    }
+}
+
+/// The directory of `path`, `""` at the root.
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// `len` bytes from `seed`.
+fn bytes(seed: u64, len: usize) -> Vec<u8> {
+    // Spread, so that seeds one apart give other bytes: xorshift must not start at zero.
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+fn at(path: &str) -> PathBuf {
+    path.split('/')
+        .filter(|name| !name.is_empty())
+        .fold(PathBuf::from(ROOT), |out, name| out.join(name))
+}
+
+fn write<F: Fs>(fs: &F, path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs.create_dir_all(dir)?;
+    }
+    let options = OpenOptions {
+        truncate: true,
+        ..OpenOptions::create()
+    };
+    fs.open(path, &options)?.write_all_at(data, 0)
+}
+
+fn remove_tree<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
+    if fs.metadata(path)?.kind == EntryKind::Dir {
+        for entry in fs.read_dir(path)? {
+            remove_tree(fs, &path.join(&entry.name))?;
+        }
+        fs.remove_dir(path)
+    } else {
+        fs.remove_file(path)
+    }
+}
+
+/// Applies `edit`, as a person would: what the system refuses is not done.
+fn apply<F: Fs>(fs: &F, edit: &Edit) -> io::Result<()> {
+    match *edit {
+        Edit::Write { path, len, seed } => write(fs, &at(PATHS[path]), &bytes(seed, len)),
+        Edit::Overwrite { path, seed } => {
+            let file = fs.open(&at(PATHS[path]), &OpenOptions::read_write())?;
+            let len = usize::try_from(file.len()?).unwrap_or(0);
+            file.write_all_at(&bytes(seed, len), 0)
+        }
+        Edit::Truncate { path, len } => fs
+            .open(&at(PATHS[path]), &OpenOptions::read_write())?
+            .set_len(len as u64),
+        Edit::Rename { from, to } => {
+            let from = at(PATHS[from]);
+            if fs.metadata(&from)?.kind == EntryKind::Dir {
+                return Ok(());
+            }
+            fs.rename(&from, &at(PATHS[to]))
+        }
+        Edit::Remove { path } => remove_tree(fs, &at(PATHS[path])),
+        // In place of a file or a link.
+        Edit::Link { target, path } => {
+            let path = at(PATHS[path]);
+            match fs.metadata(&path).map(|found| found.kind) {
+                Ok(EntryKind::Dir) => return Ok(()),
+                Ok(_) => fs.remove_file(&path)?,
+                Err(_) => {
+                    if let Some(dir) = path.parent() {
+                        fs.create_dir_all(dir)?;
+                    }
+                }
+            }
+            fs.symlink(Path::new(TARGETS[target]), &path)
+        }
+        Edit::Executable { path, on } => fs.set_executable(&at(PATHS[path]), on),
+        Edit::Generate { dir, len, seed } => {
+            let dir = at(DIRS[dir]);
+            write(fs, &dir.join("f1"), &bytes(seed, len))?;
+            write(fs, &dir.join("f2"), &bytes(seed.wrapping_add(1), len))
+        }
+        Edit::Swap { path, seed } => {
+            let path = at(SWAPS[path]);
+            match fs.metadata(&path).map(|found| found.kind) {
+                Ok(EntryKind::Dir) => {
+                    remove_tree(fs, &path)?;
+                    write(fs, &path, &bytes(seed, 5))
+                }
+                Ok(_) => {
+                    fs.remove_file(&path)?;
+                    write(fs, &path.join("f1"), &bytes(seed, 5))
+                }
+                Err(_) => write(fs, &path.join("f2"), &bytes(seed, 100)),
+            }
+        }
+        Edit::Replace { dir } => {
+            let dir = at(DIRS[dir]);
+            fs.rename(&dir.join("f2"), &dir.join("f1"))
+        }
+    }
+}
+
+/// Edits in bursts, an edit every 20 ms to 2 s, with pauses of 20 s to 200 s
+/// between, during which what she wrote settles; and never while the command asked her to
+/// wait.
+async fn user(env: SimEnv, log: Shared) {
+    loop {
+        let (wait, edit) = {
+            let mut log = lock(&log);
+            let wait = if log.user.chance(0.1) {
+                log.user.duration(ms(20_000), ms(200_000))
+            } else {
+                log.user.duration(ms(20), ms(2_000))
+            };
+            let (last, generated) = (log.last, log.generated);
+            let edit = Edit::draw(&mut log.user, last, generated);
+            match edit {
+                Edit::Write { path, .. }
+                | Edit::Overwrite { path, .. }
+                | Edit::Truncate { path, .. }
+                | Edit::Rename { to: path, .. }
+                | Edit::Remove { path }
+                | Edit::Link { path, .. }
+                | Edit::Executable { path, .. } => log.last = path,
+                Edit::Generate { dir, .. } => log.generated = dir,
+                Edit::Swap { .. } | Edit::Replace { .. } => {}
+            }
+            (wait, edit)
+        };
+        tokio::time::sleep(wait).await;
+        loop {
+            {
+                let mut log = lock(&log);
+                if log.phase != Phase::Chaos {
+                    return;
+                }
+                if !log.quiet {
+                    log.editing = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(ms(100)).await;
+        }
+        let fs = env.fs().clone();
+        let _ = env.blocking(move || apply(&fs, &edit)).await;
+        let mut log = lock(&log);
+        log.editing = false;
+        log.edits += 1;
+        log.edited.notify_waiters();
+    }
+}
+
+/// Whether the disk had faults at any time since `mark`, its `(breaks, heals)` then.
+fn faulty_since(log: &Log, mark: (u64, u64)) -> bool {
+    mark.0 != mark.1 || log.breaks != mark.0
+}
+
+/// The truth about the working copy, read in one piece of blocking work: what the disk
+/// holds, as a status must see it against `base`. `None` if the disk failed.
+async fn truth(
+    env: &SimEnv,
+    base: &MemBase,
+    filtered: bool,
+) -> Option<BTreeMap<RepoPath, FileState>> {
+    let (fs, base) = (env.fs().clone(), base.clone());
+    env.blocking(move || {
+        let filter: &dyn urd_wc::Filter = if filtered { &filter } else { &ExcludeNothing };
+        oracle::truth(&fs, Path::new(ROOT), &base, filter, ADMIN).ok()
+    })
+    .await
+}
+
+/// Runs the command at times from the seed, until the last check is done: half the time,
+/// as a person does, within 300 ms of an edit.
+async fn command(env: SimEnv, log: Shared) -> io::Result<()> {
+    loop {
+        let (wait, after_edit, quiet, commit, phase) = {
+            let mut log = lock(&log);
+            let after_edit = log.command.chance(0.5);
+            let wait = if after_edit {
+                log.command.duration(Duration::ZERO, ms(300))
+            } else {
+                log.command.duration(ms(1_000), ms(30_000))
+            };
+            let quiet = log.command.chance(0.7);
+            let commit = log.command.chance(0.1);
+            (wait, after_edit, quiet, commit, log.phase)
+        };
+        match phase {
+            Phase::Chaos => {}
+            Phase::Finishing => return finish(&env, &log).await,
+            Phase::Checked => return Ok(()),
+        }
+        if after_edit {
+            // The next edit, if it comes within half a minute.
+            let edited = Arc::clone(&lock(&log).edited);
+            let _ = tokio::time::timeout(ms(30_000), edited.notified()).await;
+        }
+        tokio::time::sleep(wait).await;
+        if quiet {
+            lock(&log).quiet = true;
+            while lock(&log).editing {
+                tokio::time::sleep(ms(10)).await;
+            }
+        }
+        run(&env, &log, quiet, commit).await;
+        lock(&log).quiet = false;
+    }
+}
+
+/// Loads the cache, and checks what it found.
+async fn load(env: &SimEnv, log: &Shared) -> Option<StatCache> {
+    let bug = lock(log).bug;
+    let cache = StatCache::load_with_bug(env, Path::new(CACHE), bug)
+        .await
+        .ok()?;
+    let mut log = lock(log);
+    let known = log.saved.as_ref() == Some(&cache) || log.attempts.contains(&cache);
+    let empty_allowed = log.saved.is_none() || log.flipped;
+    if !(known || cache.is_empty() && empty_allowed) {
+        let what = format!(
+            "status {}: the cache loaded with {} entries is none that was saved",
+            log.statuses,
+            cache.len()
+        );
+        log.violations.push(what);
+    }
+    Some(cache)
+}
+
+/// Saves the cache.
+async fn save(env: &SimEnv, log: &Shared, cache: StatCache) {
+    let bug = {
+        let mut log = lock(log);
+        log.attempts.push(cache.clone());
+        log.bug
+    };
+    if cache
+        .save_with_bug(env, Path::new(CACHE), bug)
+        .await
+        .is_ok()
+    {
+        let mut log = lock(log);
+        log.saved = Some(cache);
+        log.attempts.clear();
+        log.flipped = false;
+    }
+}
+
+/// Asks for a status, with the cache, and checks it against the truth if no edit could
+/// be in flight. Returns it, if it completed and was checked.
+async fn status_checked(
+    env: &SimEnv,
+    log: &Shared,
+    cache: &mut StatCache,
+    quiet: bool,
+) -> Option<Status> {
+    let (base, bug, edits, mark) = {
+        let mut log = lock(log);
+        log.statuses += 1;
+        (
+            log.base.clone(),
+            log.bug,
+            log.edits,
+            (log.breaks, log.heals),
+        )
+    };
+    let options = Options::default().with_bug(bug);
+    let found = urd_wc::status(env, Path::new(ROOT), &base, &filter, cache, &options).await;
+    let status = match found {
+        Ok(status) => status,
+        Err(error) => {
+            let mut log = lock(log);
+            if !faulty_since(&log, mark) {
+                let what = format!("status {}: failed on a healthy disk: {error}", log.statuses);
+                log.violations.push(what);
+            }
+            return None;
+        }
+    };
+    {
+        let mut log = lock(log);
+        log.read += status.stats.read;
+        log.trusted += status.stats.trusted;
+    }
+    if !quiet || lock(log).edits != edits {
+        return None;
+    }
+    let truth = truth(env, &base, true).await?;
+    let expected = oracle::changes(&base, &truth);
+    let mut log = lock(log);
+    log.checked += 1;
+    if status.changes != expected || !status.problems.is_empty() {
+        let wrong: Vec<String> = status
+            .changes
+            .iter()
+            .filter(|change| !expected.contains(change))
+            .map(|change| format!("{change:?}"))
+            .collect();
+        let missed: Vec<String> = expected
+            .iter()
+            .filter(|change| !status.changes.contains(change))
+            .map(|change| format!("{change:?}"))
+            .collect();
+        let what = format!(
+            "status {}: wrong {wrong:?}, missed {missed:?}, problems {:?}",
+            log.statuses, status.problems
+        );
+        log.violations.push(what);
+    }
+    Some(status)
+}
+
+/// One run of the command.
+async fn run(env: &SimEnv, log: &Shared, quiet: bool, commit: bool) {
+    let Some(mut cache) = load(env, log).await else {
+        return;
+    };
+    let checked = status_checked(env, log, &mut cache, quiet).await;
+    if checked.is_some() && commit {
+        // The base becomes everything the disk holds, ignored files included.
+        let base = lock(log).base.clone();
+        if let Some(all) = truth(env, &base, false).await
+            && let Ok(base) = MemBase::from_files(all)
+        {
+            let mut log = lock(log);
+            log.base = base;
+            log.commits += 1;
+        }
+    }
+    save(env, log, cache).await;
+}
+
+/// The end: once everything has settled, a status that is right, then one that reads
+/// nothing.
+async fn finish(env: &SimEnv, log: &Shared) -> io::Result<()> {
+    lock(log).quiet = true;
+    while lock(log).editing {
+        tokio::time::sleep(ms(10)).await;
+    }
+    tokio::time::sleep(Options::DEFAULT_SETTLE + Duration::from_secs(30)).await;
+    let Some(mut cache) = load(env, log).await else {
+        return Err(io::Error::other("the last load failed"));
+    };
+    if status_checked(env, log, &mut cache, true).await.is_none() {
+        lock(log)
+            .violations
+            .push("the last status but one failed".to_owned());
+    }
+    save(env, log, cache.clone()).await;
+    match status_checked(env, log, &mut cache, true).await {
+        Some(status) if status.stats.read == 0 => {}
+        Some(status) => {
+            let what = format!("the last status read {} files", status.stats.read);
+            lock(log).violations.push(what);
+        }
+        None => lock(log)
+            .violations
+            .push("the last status failed".to_owned()),
+    }
+    lock(log).phase = Phase::Checked;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Undo {
+    Restart,
+    HealDisk,
+}
+
+/// Acts for [`CHAOS`], from the seed.
+fn nemesis(sim: &mut Sim<'_>, log: &Shared) -> Result<(), SimError> {
+    let mut rng = sim.rng("nemesis");
+    let mut undo: Vec<(Duration, Undo)> = Vec::new();
+    let end = sim.elapsed() + CHAOS;
+    let mut next = sim.elapsed() + rng.duration(ms(5_000), ms(60_000));
+    while sim.elapsed() < end {
+        sim.step()?;
+        let now = sim.elapsed();
+
+        // A machine that is down, crashed or stopped by a disk error, comes back.
+        let scheduled = undo.iter().any(|&(_, action)| action == Undo::Restart);
+        if !scheduled && !sim.is_running(HOST)? {
+            undo.push((now + rng.duration(ms(1_000), ms(10_000)), Undo::Restart));
+        }
+        let mut i = 0;
+        while i < undo.len() {
+            if undo[i].0 <= now {
+                let (_, action) = undo.remove(i);
+                match action {
+                    Undo::Restart => sim.restart(HOST)?,
+                    Undo::HealDisk => {
+                        sim.set_disk_faults(HOST, healthy())?;
+                        let mut log = lock(log);
+                        log.heals = log.breaks;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        if now < next {
+            continue;
+        }
+        next = now + rng.duration(ms(5_000), ms(60_000));
+        match rng.below(16) {
+            // The power is cut.
+            0..=4 => {
+                let crash_mode = if rng.chance(0.5) {
+                    CrashMode::AnySubset
+                } else {
+                    CrashMode::Prefix
+                };
+                let faults = DiskFaults {
+                    crash_mode,
+                    ..sim.disk_faults(HOST)?
+                };
+                sim.set_disk_faults(HOST, faults)?;
+                if sim.is_running(HOST)? {
+                    sim.crash(HOST)?;
+                    lock(log).crashes += 1;
+                }
+            }
+            // The process restarts.
+            5..=7 => {
+                if sim.is_running(HOST)? {
+                    sim.restart(HOST)?;
+                }
+            }
+            // The disk fails some of its operations, for a while.
+            8..=11 => {
+                let faults = DiskFaults {
+                    read_error: 0.02,
+                    write_error: 0.05,
+                    sync_error: 0.1,
+                    ..healthy()
+                };
+                sim.set_disk_faults(HOST, faults)?;
+                lock(log).breaks += 1;
+                undo.retain(|&(_, action)| action != Undo::HealDisk);
+                undo.push((now + rng.duration(ms(1_000), ms(10_000)), Undo::HealDisk));
+            }
+            // A byte of the cache file flips.
+            12..=13 => {
+                let flipped = sim.corrupt(HOST, Path::new(CACHE))?;
+                let mut log = lock(log);
+                log.flipped |= flipped.is_some();
+                log.flips += u64::from(flipped.is_some());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
