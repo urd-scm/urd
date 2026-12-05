@@ -72,11 +72,12 @@ fn level(n: u8) -> NonZeroU8 {
     NonZeroU8::new(n).unwrap()
 }
 
-fn pointer(first: &str, byte: u8, count: u64) -> FileChangePointer {
+fn pointer(first: &str, byte: u8, count: u64, entries_size: u64) -> FileChangePointer {
     FileChangePointer {
         first: path(first),
         node: FileChangeListId::from_hash(Hash::from_bytes([byte; 32])),
         count,
+        entries_size,
     }
 }
 
@@ -156,19 +157,26 @@ fn put_node(store: &mut Store, list: &FileChangeList) -> FileChangePointer {
     let bytes = list.to_bytes();
     let id = FileChangeListId::of(&bytes);
     store.insert(id.hash(), bytes);
-    let (first, count) = match list {
-        FileChangeList::Changes(changes) => {
-            (changes.keys().next().unwrap().clone(), changes.len() as u64)
-        }
+    let (first, count, entries_size) = match list {
+        FileChangeList::Changes(changes) => (
+            changes.keys().next().unwrap().clone(),
+            changes.len() as u64,
+            changes
+                .iter()
+                .map(|(path, change)| changeset::file_change_size(path, change) as u64)
+                .sum(),
+        ),
         FileChangeList::Pointers { pointers, .. } => (
             pointers[0].first.clone(),
             pointers.iter().map(|p| p.count).sum(),
+            pointers.iter().map(|p| p.entries_size).sum(),
         ),
     };
     FileChangePointer {
         first,
         node: id,
         count,
+        entries_size,
     }
 }
 
@@ -213,14 +221,14 @@ fn a_node_of_level_zero_lists_changes() {
 fn a_node_of_level_one_lists_pointers() {
     let list = FileChangeList::Pointers {
         level: level(1),
-        pointers: vec![pointer("a", 0x33, 3), pointer("b/c", 0x34, 1)],
+        pointers: vec![pointer("a", 0x33, 3, 129), pointer("b/c", 0x34, 1, 45)],
     };
     let bytes = hex(
         "11 01                                      tag 0x11, format version 1
          a2                                         a map of two fields
            00 82                                    0: a list of two pointers
-             83 6161 5820 {33*32} 03                [first path \"a\", node id, count 3]
-             83 63622f63 5820 {34*32} 01            [first path \"b/c\", node id, count 1]
+             84 6161 5820 {33*32} 03 1881           [first path \"a\", node id, count 3, size 129]
+             84 63622f63 5820 {34*32} 01 182d       [first path \"b/c\", node id, count 1, size 45]
            01 01                                    1: level 1",
     );
     assert_eq!(list.to_bytes(), bytes);
@@ -284,8 +292,10 @@ fn the_largest_items_fit_their_bound() {
         first: longest_path('a'),
         node: FileChangeListId::from_hash(Hash::from_bytes([0xff; 32])),
         count: u64::MAX,
+        entries_size: u64::MAX,
     };
-    assert_eq!(largest_pointer.size(), 4_143);
+    // 1 (list head) + 4,099 (path) + 34 (id) + 2 × 9 (count and size).
+    assert_eq!(largest_pointer.size(), 4_152);
     let bound = MapKind::FileChanges.largest_item();
     assert!(change_size <= bound && largest_pointer.size() <= bound);
 }
@@ -293,8 +303,8 @@ fn the_largest_items_fit_their_bound() {
 // What decoding refuses: each object breaks one rule.
 
 const CHANGE_A: &str = "82 6161 a3 00 5820 {22*32} 01 05 02 00";
-const POINTER_A: &str = "83 6161 5820 {33*32} 01";
-const POINTER_B: &str = "83 6162 5820 {34*32} 01";
+const POINTER_A: &str = "84 6161 5820 {33*32} 01 182b";
+const POINTER_B: &str = "84 6162 5820 {34*32} 01 182b";
 
 fn rejects(bytes: &str) -> ObjectError {
     FileChangeList::from_bytes(&hex(bytes)).unwrap_err()
@@ -329,17 +339,25 @@ fn refuses_items_of_the_wrong_kind_for_the_level() {
         rejects(&format!("11 01 a2 00 81 {CHANGE_A} 01 01")),
         ObjectError::Shard(ShardError::EntryAboveLevelZero)
     );
-    // Neither a change nor a pointer.
-    assert!(matches!(
-        rejects("11 01 a2 00 81 84 6161 5820 {33*32} 01 00 01 01"),
-        ObjectError::Malformed(_)
-    ));
+    // Neither a change nor a pointer, at any level: a pointer without its size, or with one
+    // more element.
+    for item in ["83 6161 5820 {33*32} 01", "85 6161 5820 {33*32} 01 182b 00"] {
+        for node in [
+            format!("11 01 a2 00 81 {item} 01 01"),
+            format!("11 01 a1 00 81 {item}"),
+        ] {
+            assert!(
+                matches!(rejects(&node), ObjectError::Malformed(_)),
+                "{node}"
+            );
+        }
+    }
 }
 
 #[test]
 fn refuses_a_pointer_that_counts_nothing() {
     assert_eq!(
-        rejects("11 01 a2 00 81 83 6161 5820 {33*32} 00 01 01"),
+        rejects("11 01 a2 00 81 84 6161 5820 {33*32} 00 182b 01 01"),
         ObjectError::Shard(ShardError::ZeroCount)
     );
 }
@@ -369,12 +387,12 @@ fn pointers_are_in_the_order_of_paths() {
     // Paths sort component by component: `a/b` comes before `a.b`, unlike their texts.
     let in_order = FileChangeList::Pointers {
         level: level(1),
-        pointers: vec![pointer("a/b", 0x33, 1), pointer("a.b", 0x34, 1)],
+        pointers: vec![pointer("a/b", 0x33, 1, 43), pointer("a.b", 0x34, 1, 43)],
     };
     assert!(FileChangeList::from_bytes(&in_order.to_bytes()).is_ok());
     let reversed = FileChangeList::Pointers {
         level: level(1),
-        pointers: vec![pointer("a.b", 0x34, 1), pointer("a/b", 0x33, 1)],
+        pointers: vec![pointer("a.b", 0x34, 1, 43), pointer("a/b", 0x33, 1, 43)],
     };
     assert_eq!(
         FileChangeList::from_bytes(&reversed.to_bytes()),
@@ -788,23 +806,69 @@ fn a_sharded_list_must_be_too_large_to_be_inline() {
 }
 
 #[test]
-fn a_pointer_must_carry_the_count_of_its_node() {
+fn a_pointer_must_carry_the_count_and_size_of_its_node() {
     let (built, objects) = build(&generated(5_000));
     let mut store = store_of(&objects);
     let FileChangeList::Pointers { level, pointers } = node(&store, top(&built.file_changes))
     else {
         panic!("expected pointers");
     };
-    let mut tampered = pointers.clone();
-    tampered[1].count += 1;
-    let id = put_top(&mut store, level.get(), tampered);
     assert_eq!(
-        read_all(id, &store),
-        Err(ReadError::Layout {
-            hash: pointers[1].node.hash(),
-            error: LayoutError::Totals
-        })
+        level.get(),
+        1,
+        "the test expects a top node above the leaves"
     );
+    for edit in [
+        |p: &mut FileChangePointer| p.count += 1,
+        |p: &mut FileChangePointer| p.entries_size += 1,
+        |p: &mut FileChangePointer| p.entries_size -= 1,
+    ] {
+        let mut tampered = pointers.clone();
+        edit(&mut tampered[1]);
+        let id = put_top(&mut store, level.get(), tampered);
+        assert_eq!(
+            read_all(id, &store),
+            Err(ReadError::Layout {
+                hash: pointers[1].node.hash(),
+                error: LayoutError::Totals
+            })
+        );
+        assert!(changeset::check_file_changes(&[], id, reader(&store)).is_err());
+    }
+}
+
+#[test]
+fn a_pointer_to_a_node_of_pointers_must_carry_the_size_below_it() {
+    let (built, objects) = build(&long_paths(3_000));
+    let mut store = store_of(&objects);
+    let FileChangeList::Pointers { level, pointers } = node(&store, top(&built.file_changes))
+    else {
+        panic!("expected pointers");
+    };
+    assert!(level.get() >= 2);
+    let FileChangeList::Pointers {
+        pointers: below, ..
+    } = node(&store, pointers[1].node)
+    else {
+        panic!("expected a node of pointers");
+    };
+    let sum: u64 = below.iter().map(|pointer| pointer.entries_size).sum();
+    assert_eq!(pointers[1].entries_size, sum);
+    for size in [sum - 1, sum + 1] {
+        let mut tampered = pointers.clone();
+        tampered[1].entries_size = size;
+        let id = put_top(&mut store, level.get(), tampered);
+        let error = Err(ReadError::Layout {
+            hash: pointers[1].node.hash(),
+            error: LayoutError::Totals,
+        });
+        assert_eq!(read_all(id, &store), error);
+        // A lookup through that pointer sees it too.
+        assert_eq!(
+            changeset::lookup_file_change(id, &below[0].first, reader(&store)),
+            error.map(|_: Changes| None)
+        );
+    }
 }
 
 #[test]
@@ -959,7 +1023,7 @@ fn the_layout_of_a_generated_list_is_frozen() {
     // If one of these changes, the rule or an encoding changed: a format break.
     assert_eq!(
         top.to_string(),
-        "59423d8e69b70b0cc6ef11b2669fdc880284a60523ad51a2cc1edf2190426e1c"
+        "caeb22335fce333daa6c316262b61f83fa5337cac4862b19899e93b251137aca"
     );
     assert_eq!(objects.len(), 22);
     assert_eq!(depth(&store, top), 2);

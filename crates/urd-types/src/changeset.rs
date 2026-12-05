@@ -32,10 +32,10 @@
 //! Every node of a sharded list is a [`FileChangeList`] (tag `0x11`, `{0: [items], 1:
 //! level}`): the top node and the nodes below it have the same type, since each is the list
 //! of the changes below it. At level 0 an item is a change, `[path, change]`, as in field 6;
-//! above, a pointer, `[first path, node id, count]`, `count` being the number of changes
-//! below it. Nodes are sorted by path, in the order of [`RepoPath`]; the key of the boundary
-//! hash is the path's text. Nodes hash in their own domain
-//! ([`FileChangeListId`]).
+//! above, a pointer, `[first path, node id, count, size]`, `count` being the number of
+//! changes below it and `size` the sum of their sizes ([`file_change_size`]). Nodes are
+//! sorted by path, in the order of [`RepoPath`]; the key of the boundary hash is the path's
+//! text. Nodes hash in their own domain ([`FileChangeListId`]).
 //!
 //! A node decodes alone as [`shard`](crate::shard) says, and also refuses two neighbours of
 //! which the first is changed, not deleted, and contains the second. The top node of a

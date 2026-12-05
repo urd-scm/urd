@@ -19,7 +19,7 @@ use crate::path::{Name, RepoPath};
 use crate::tree::{self, Entry, Rollup, TreeBuilder, TreeMap};
 
 /// Small constants for trees: the largest generated entry is 72 bytes, the largest pointer
-/// 81. A pointer alone may reach the minimum, so that the rule that a node above level 0 holds
+/// 90. A pointer alone may reach the minimum, so that the rule that a node above level 0 holds
 /// two pointers before a natural cut matters.
 const TREE: Params = Params {
     limit: 400,
@@ -29,7 +29,7 @@ const TREE: Params = Params {
 };
 
 /// Small constants for file changes: the largest generated change takes 64 bytes, the
-/// largest pointer 59. As for trees, a pointer alone may reach the minimum.
+/// largest pointer 68. As for trees, a pointer alone may reach the minimum.
 const FILE_CHANGES: Params = Params {
     limit: 600,
     minimum: 45,
@@ -219,20 +219,24 @@ fn build_by_definition<M: Subject>(entries: &[(M::Key, M::Value)]) -> (Option<Ha
         }
         return (None, store);
     }
-    // Each item: its key, its encoding, and the totals below it.
-    let mut items: Vec<(M::Key, Value, M::Totals)> = entries
+    // Each item: its key, its encoding, the totals below it, and the size of the entries
+    // below it, which is its own size for an entry.
+    let mut items: Vec<(M::Key, Value, M::Totals, u64)> = entries
         .iter()
         .zip(values)
-        .map(|((key, value), encoded)| (key.clone(), encoded, M::entry_totals(value)))
+        .map(|((key, value), encoded)| {
+            let size = object::encode_value(&encoded).len() as u64;
+            (key.clone(), encoded, M::entry_totals(value), size)
+        })
         .collect();
     for level in 0..=u8::MAX {
         let sized: Vec<(Vec<u8>, usize)> = items
             .iter()
-            .map(|(key, value, _)| (M::key_bytes(key).to_vec(), encoded_len(value)))
+            .map(|(key, value, _, _)| (M::key_bytes(key).to_vec(), encoded_len(value)))
             .collect();
         let lengths = cut_by_definition(params, level, &sized);
         if level > 0 && lengths.len() == 1 {
-            let values = items.into_iter().map(|(_, value, _)| value).collect();
+            let values = items.into_iter().map(|(_, value, _, _)| value).collect();
             return (
                 Some(put(M::ROOT_TYPE, encode_node(M::ROOT_TYPE, level, values))),
                 store,
@@ -245,13 +249,17 @@ fn build_by_definition<M: Subject>(entries: &[(M::Key, M::Value)]) -> (Option<Ha
             let first = node[0].0.clone();
             let totals = node
                 .iter()
-                .fold(M::Totals::default(), |sum, (_, _, totals)| {
+                .fold(M::Totals::default(), |sum, (_, _, totals, _)| {
                     M::add(sum, *totals)
                 });
-            let values = node.into_iter().map(|(_, value, _)| value).collect();
+            let mut size = 0u64;
+            for (_, _, _, below) in &node {
+                size += below;
+            }
+            let values = node.into_iter().map(|(_, value, _, _)| value).collect();
             let hash = put(M::SHARD_TYPE, encode_node(M::SHARD_TYPE, level, values));
-            let pointer = M::pointer(first.clone(), hash, totals);
-            pointers.push((first, M::pointer_value(&pointer), totals));
+            let pointer = M::pointer(first.clone(), hash, totals, size);
+            pointers.push((first, M::pointer_value(&pointer), totals, size));
         }
         items = pointers;
     }
@@ -301,30 +309,44 @@ fn levels<M: Subject>(root: Hash, store: &Store) -> Vec<Vec<StoredNode>> {
     }
 }
 
-/// The totals of everything below a node, summed from its entries.
-fn totals_below<M: Subject>(hash: Hash, store: &Store, root: bool) -> M::Totals {
+/// The totals of everything below a node, summed from its entries, and the sum of the sizes
+/// of these entries, measured on their encodings.
+fn totals_below<M: Subject>(hash: Hash, store: &Store, root: bool) -> (M::Totals, u64) {
     let node = if root {
         M::decode_root(&store[&hash], M::PARAMS).unwrap()
     } else {
         M::decode_shard(&store[&hash], M::PARAMS).unwrap()
     };
     match node {
-        Node::Entries(entries) => entries
-            .iter()
-            .fold(M::Totals::default(), |sum, (_, value)| {
-                M::add(sum, M::entry_totals(value))
-            }),
+        Node::Entries(entries) => {
+            let totals = entries
+                .iter()
+                .fold(M::Totals::default(), |sum, (_, value)| {
+                    M::add(sum, M::entry_totals(value))
+                });
+            let size = entries
+                .iter()
+                .map(|(key, value)| object::encode_value(&M::entry_value(key, value)).len() as u64)
+                .sum();
+            (totals, size)
+        }
         Node::Pointers(_, pointers) => {
-            let mut sum = M::Totals::default();
+            let (mut totals, mut size) = (M::Totals::default(), 0);
             for pointer in &pointers {
-                let below = totals_below::<M>(M::id(pointer), store, false);
+                let (node_totals, node_size) = totals_below::<M>(M::id(pointer), store, false);
                 assert!(
-                    M::totals(pointer) == below,
+                    M::totals(pointer) == node_totals,
                     "a pointer's totals are what is below"
                 );
-                sum = M::add(sum, below);
+                assert_eq!(
+                    M::entries_size(pointer),
+                    node_size,
+                    "a pointer's size is the size of the entries below"
+                );
+                totals = M::add(totals, node_totals);
+                size += node_size;
             }
-            sum
+            (totals, size)
         }
     }
 }
@@ -378,14 +400,19 @@ fn check_layout<M: Subject>(entries: &[(M::Key, M::Value)]) {
         // At least two nodes at level 0, and two pointers in the root.
         assert!(levels.last().unwrap().len() >= 2);
         assert!(levels[0][0].items.len() >= 2);
-        // Pointers carry the totals below them.
-        let all = totals_below::<M>(root, &store, true);
+        // Pointers carry the totals and the size below them.
+        let (all, size) = totals_below::<M>(root, &store, true);
         let sum = entries
             .iter()
             .fold(M::Totals::default(), |sum, (_, value)| {
                 M::add(sum, M::entry_totals(value))
             });
         assert!(all == sum);
+        let entries_size: usize = entries
+            .iter()
+            .map(|(key, value)| entry_size::<M>(key, value))
+            .sum();
+        assert_eq!(size, entries_size as u64);
     }
 
     // Read back whole, entry by entry, and checked.
@@ -667,7 +694,7 @@ fn the_small_constants_bound_the_generated_items() {
             bytes: u64::MAX,
         },
     };
-    assert!(entry_size::<TreeMap>(&name, &dir) <= TREE.largest_item);
+    assert_eq!(entry_size::<TreeMap>(&name, &dir), 72);
     let pointer = tree::TreePointer {
         first: name,
         shard: crate::id::TreeShardId::from_hash(Hash::from_bytes([0xff; 32])),
@@ -677,7 +704,9 @@ fn the_small_constants_bound_the_generated_items() {
             bytes: u64::MAX,
         },
         count: u64::MAX,
+        entries_size: u64::MAX,
     };
+    assert_eq!(pointer.size(), 90);
     assert!(pointer.size() <= TREE.largest_item);
     let path = RepoPath::new("dddd/dddd/dddd").unwrap();
     let change = FileChange::Change {
@@ -686,12 +715,14 @@ fn the_small_constants_bound_the_generated_items() {
         kind: FileKind::Regular,
         copy_from: None,
     };
-    assert!(entry_size::<FileChangeMap>(&path, &change) <= FILE_CHANGES.largest_item);
+    assert_eq!(entry_size::<FileChangeMap>(&path, &change), 64);
     let pointer = crate::changeset::FileChangePointer {
         first: path,
         node: crate::id::FileChangeListId::from_hash(Hash::from_bytes([0xff; 32])),
         count: u64::MAX,
+        entries_size: u64::MAX,
     };
+    assert_eq!(pointer.size(), 68);
     assert!(pointer.size() <= FILE_CHANGES.largest_item);
     // Several levels with a few hundred entries.
     let entries: Vec<(Name, Entry)> = (0..300)

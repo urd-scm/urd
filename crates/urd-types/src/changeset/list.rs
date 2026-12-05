@@ -210,6 +210,9 @@ pub struct FileChangePointer {
     pub node: FileChangeListId,
     /// The number of changes below.
     pub count: u64,
+    /// The sum of the sizes of the changes below: the lengths of their encodings, as
+    /// [`file_change_size`] gives them, saturating.
+    pub entries_size: u64,
 }
 
 impl FileChangePointer {
@@ -518,11 +521,12 @@ impl Map for FileChangeMap {
         totals
     }
 
-    fn pointer(first: RepoPath, id: Hash, count: u64) -> FileChangePointer {
+    fn pointer(first: RepoPath, id: Hash, count: u64, size: u64) -> FileChangePointer {
         FileChangePointer {
             first,
             node: FileChangeListId::from_hash(id),
             count,
+            entries_size: size,
         }
     }
 
@@ -538,23 +542,28 @@ impl Map for FileChangeMap {
         pointer.count
     }
 
+    fn entries_size(pointer: &FileChangePointer) -> u64 {
+        pointer.entries_size
+    }
+
     fn pointer_value(pointer: &FileChangePointer) -> Value {
         pointer_value(pointer)
     }
 
     fn pointer_from_value(value: Value) -> Result<FileChangePointer, ObjectError> {
         const WHAT: &str = "file change pointer";
-        let [first, node, count] = schema::tuple(value, WHAT)?;
+        let [first, node, count, size] = schema::tuple(value, WHAT)?;
         Ok(FileChangePointer {
             first: RepoPath::new(schema::text(first, "file change pointer path")?)?,
             node: FileChangeListId::from_hash(schema::hash(node, "file change pointer id")?),
             count: schema::unsigned(&count, "file change pointer count")?,
+            entries_size: schema::unsigned(&size, "file change pointer size")?,
         })
     }
 
     fn looks_like_pointer(value: &Value) -> bool {
-        // A change is `[path, change]`, a pointer `[first path, node id, count]`.
-        matches!(value, Value::Array(items) if items.len() == 3)
+        // A change is `[path, change]`, a pointer `[first path, node id, count, size]`.
+        matches!(value, Value::Array(items) if items.len() == 4)
     }
 
     fn decode_root(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError> {
@@ -571,5 +580,6 @@ fn pointer_value(pointer: &FileChangePointer) -> Value {
         path_value(&pointer.first),
         schema::hash_value(pointer.node.hash()),
         Value::Unsigned(pointer.count),
+        Value::Unsigned(pointer.entries_size),
     ])
 }

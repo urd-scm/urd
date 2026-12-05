@@ -22,6 +22,9 @@
 //! - The **size** of an item is the length of its canonical CBOR encoding.
 //! - The **key** of an item is a byte string: a tree entry's name or a file change's path, as
 //!   their UTF-8 text. The key of a pointer is the key of the first entry below it.
+//! - A pointer carries **totals** of the entries below it: their number, the **size of the
+//!   entries** (the sum of their sizes), and for a tree the totals of
+//!   [`Rollup`](crate::tree::Rollup). Every sum saturates at `u64::MAX`.
 //! - Items are sorted as maps are: names bytewise, paths in the order of
 //!   [`RepoPath`](crate::path::RepoPath), component by component (not always the order of
 //!   their text).
@@ -118,13 +121,18 @@
 //!
 //! A tree id always names a `0x20` object, so it always names a whole directory. Entries are
 //! encoded as in a flat tree; a pointer is `[first name, 4, shard id, files, dirs, bytes,
-//! count]` (see [`tree`](crate::tree)). Shards hash in their own domain
+//! count, size]`: its key, a type no entry has, the shard, then its totals, `size` being the
+//! size of the entries below it (see [`tree`](crate::tree)). Shards hash in their own domain
 //! ([`TreeShardId`](crate::id::TreeShardId)).
 //!
 //! A sharded list of file changes is named by its top node, of the same type as the nodes
 //! below it. Changes are encoded as in field 6, `[path, change]`; a pointer is `[first path,
-//! node id, count]` (see [`changeset`](crate::changeset)). Nodes hash in their own domain
-//! ([`FileChangeListId`](crate::id::FileChangeListId)).
+//! node id, count, size]` (see [`changeset`](crate::changeset)). Nodes hash in their own
+//! domain ([`FileChangeListId`](crate::id::FileChangeListId)).
+//!
+//! The size of the entries that pointers carry tells how large a map is without reading
+//! below them: from its root alone, an update knows whether the map became small enough to
+//! be flat.
 //!
 //! # What one object proves
 //!
@@ -151,7 +159,9 @@
 //!
 //! - that the bytes it was given hash to the id it asked for;
 //! - each pointer against the node it names: the node's level is one below the pointer's, its
-//!   first key is the pointer's, and its count and totals are the pointer's;
+//!   first key is the pointer's, and its totals are the pointer's. A node of level 0 sums
+//!   them over its entries, measuring the size of each; a node above sums its pointers'
+//!   totals;
 //! - that every node but the last of its level is **closed**: the cut rule ends it at its last
 //!   item. The last node of each level is the one the root reaches through last pointers only;
 //! - that a node's keys all come before the first key of the next pointer;
@@ -255,9 +265,9 @@ impl MapKind {
     /// An upper bound on the size of one item of this map, entry or pointer.
     ///
     /// The largest tree entry is a directory with a 255-byte name and three rollup totals of
-    /// 9 bytes each: 320 bytes; the largest pointer, 329. The largest file change is a copy
-    /// between two paths of 4,096 bytes: 8,283 bytes; the largest pointer, 4,143. The bounds
-    /// leave a margin over these.
+    /// 9 bytes each: 320 bytes; the largest pointer, with five totals, 338. The largest file
+    /// change is a copy between two paths of 4,096 bytes: 8,283 bytes; the largest pointer,
+    /// 4,152. The bounds leave a margin over these.
     pub const fn largest_item(self) -> usize {
         match self {
             Self::Tree => 340,
@@ -610,7 +620,8 @@ pub enum LayoutError {
     },
     /// The node's first key is not the pointer's.
     FirstKey,
-    /// The node's count or totals are not the pointer's.
+    /// The node's totals (count, size of the entries, and for a tree the rollup) are not the
+    /// pointer's.
     Totals,
     /// The node is not the last of its level, but the cut rule does not end it at its last
     /// item.
@@ -796,6 +807,14 @@ pub(crate) fn pointer_items<M: Map>(pointers: &[M::Pointer]) -> Vec<(&[u8], usiz
         .collect()
 }
 
+/// The sum of the sizes of the entries below `pointers`, as they carry it: saturating, as all
+/// totals are, since pointers come from untrusted objects.
+pub(crate) fn entries_size<M: Map>(pointers: &[M::Pointer]) -> u64 {
+    pointers.iter().fold(0, |sum: u64, pointer| {
+        sum.saturating_add(M::entries_size(pointer))
+    })
+}
+
 /// Checks what pointers must be alone: sorted by first key, each key once, each counting at
 /// least one entry.
 pub(crate) fn check_pointers<M: Map>(pointers: &[M::Pointer]) -> Result<(), ObjectError> {
@@ -842,14 +861,17 @@ pub(crate) trait Map: Sized {
     fn add(a: Self::Totals, b: Self::Totals) -> Self::Totals;
     /// The number of entries counted.
     fn count(totals: Self::Totals) -> u64;
-    /// A pointer to the node `id`, whose first key is `first`.
-    fn pointer(first: Self::Key, id: Hash, totals: Self::Totals) -> Self::Pointer;
+    /// A pointer to the node `id`, whose first key is `first`, with the totals of the entries
+    /// below it and the sum of their sizes.
+    fn pointer(first: Self::Key, id: Hash, totals: Self::Totals, size: u64) -> Self::Pointer;
     /// The first key of the node a pointer names.
     fn first(pointer: &Self::Pointer) -> &Self::Key;
     /// The node a pointer names.
     fn id(pointer: &Self::Pointer) -> Hash;
     /// The totals of the entries below a pointer.
     fn totals(pointer: &Self::Pointer) -> Self::Totals;
+    /// The sum of the sizes of the entries below a pointer.
+    fn entries_size(pointer: &Self::Pointer) -> u64;
     /// The encoding of a pointer.
     fn pointer_value(pointer: &Self::Pointer) -> Value;
     /// Decodes a pointer.
@@ -895,6 +917,17 @@ impl<M: Map> Node<M> {
         match self {
             Self::Entries(entries) => entries.last().map(|(key, _)| key),
             Self::Pointers(_, pointers) => pointers.last().map(M::first),
+        }
+    }
+
+    /// The sum of the sizes of the entries in and below the node: of its entries, measured, or
+    /// as its pointers carry it.
+    fn entries_size(&self) -> u64 {
+        match self {
+            Self::Entries(entries) => entries.iter().fold(0, |sum, (key, value)| {
+                sum.saturating_add(encoded_len(&M::entry_value(key, value)) as u64)
+            }),
+            Self::Pointers(_, pointers) => entries_size::<M>(pointers),
         }
     }
 
