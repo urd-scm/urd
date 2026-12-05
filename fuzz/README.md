@@ -1,8 +1,8 @@
 # Fuzzing
 
-Coverage-guided fuzz targets for the decoders of `urd-types`, and the three-way merge and the
-unified diffs of `urd-text`, run with [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
-and libFuzzer.
+Coverage-guided fuzz targets for the decoders of `urd-types` and its update of stored trees,
+and the three-way merge and the unified diffs of `urd-text`, run with
+[cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and libFuzzer.
 Each target checks properties, not only that nothing panics: the comment at the top of each
 file in `fuzz_targets/` says which.
 
@@ -46,4 +46,5 @@ three files, base, left and right, each separated from the next by two NUL bytes
 `text_unified` reads one byte for the context (`0xff` for the largest, any other byte its
 value modulo 8), then two files, old and new, separated by two NUL bytes. It checks the
 diffs with the reader in `crates/urd-text/tests/unified_reader/`, which the property tests
-of that crate use too.
+of that crate use too. `tree_update` reads a directory, then rounds of edits, four bytes each:
+the comment at the top of its file gives the format.
