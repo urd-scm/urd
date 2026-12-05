@@ -211,7 +211,7 @@ impl FileId {
 
     /// The id of the file numbered `file` on the device, or the volume, numbered `device`.
     #[cfg_attr(
-        not(any(unix, feature = "sim")),
+        not(any(unix, windows, feature = "sim")),
         expect(dead_code, reason = "no other system gives ids")
     )]
     pub(crate) const fn new(device: u64, file: u64) -> Self {
@@ -646,13 +646,17 @@ pub struct Metadata {
     ///   length, the time, and the boot of the machine ([`Env::boot`]).
     /// - Across boots, nothing is promised: the number of a device may change.
     ///
-    /// On Unix, it is the device and the inode number of the entry. Other systems give none
-    /// for now.
+    /// On Unix, it is the device and the inode number of the entry. On Windows, it is the
+    /// serial number of the volume and the index of the file, or `None` where the file
+    /// system gives no index, or one too long: `ReFS` gives none to a file whose index needs
+    /// more than 64 bits. Other systems give none.
     ///
     /// Some file systems keep these promises less well. FAT and exFAT keep no number for a
-    /// file, and Linux numbers such files as it reads them from the disk, so a file's id may
-    /// change while it exists. An id that changed only costs a reading, as the file looks
-    /// like another one.
+    /// file: Windows makes its index from the place of its entry in its directory, and Linux
+    /// numbers such files as it reads them from the disk, so a file's id may change while it
+    /// exists. An id that changed only costs a reading, as the file looks like another one.
+    /// A later file may then take the id that one left behind, which the third promise
+    /// already allows.
     pub id: Option<FileId>,
 }
 

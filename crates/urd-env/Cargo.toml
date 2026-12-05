@@ -24,6 +24,11 @@ turmoil = { workspace = true, optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl.workspace = true
 
+# The id of a file on Windows (`Metadata::id`): `std` keeps the volume's serial number and the
+# file's index unstable, and the workspace allows no unsafe code to ask the system directly.
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
 urd-types.workspace = true

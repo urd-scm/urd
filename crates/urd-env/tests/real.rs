@@ -77,7 +77,11 @@ fn file_ids_meet_the_contract() {
         std::env::consts::OS
     )
     .unwrap();
-    assert_eq!(given, cfg!(unix), "ids where the system gives them");
+    assert_eq!(
+        given,
+        cfg!(any(unix, windows)),
+        "ids where the system gives them"
+    );
 }
 
 #[test]
