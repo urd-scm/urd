@@ -26,8 +26,9 @@
 //!   it, as Windows may release the lock of a closed file late.
 //! - **The boot** is the text of `/proc/sys/kernel/random/boot_id` on Linux, and the sysctl
 //!   `kern.bootsessionuuid` on macOS, through the `sysctl` crate, as `std` reads no sysctl.
-//!   Windows has none that meets the promises of [`Env::boot`], which fails there with
-//!   [`io::ErrorKind::Unsupported`]. It is read once per process.
+//!   Windows has none, so random bytes stand for it, kept under a volatile key of the current
+//!   user's registry through the `winreg` crate, as `std` reaches no registry. It is read
+//!   once per process, or again after a reading that failed.
 //! - **File ids** are the device and the inode number on Unix, from `std`. On Windows, the
 //!   serial number of the volume and the index of the file, from `GetFileInformationByHandle`
 //!   through the `winapi-util` crate, as `std` keeps them unstable: [`Fs::metadata`] opens
@@ -196,8 +197,94 @@ fn read_boot() -> io::Result<Boot> {
     }
 }
 
+/// The boot of this machine on Windows, which keeps none that a program can read: 16 random
+/// bytes, kept as the name of a key under `Software\urd\boot`, a volatile key of the current
+/// user's registry.
+///
+/// A volatile key lives in memory only, and is gone when its hive is unloaded: for the current
+/// user, at logoff and at any stop of the system, clean or not. So every stop gives another
+/// boot. A logoff does too, which only costs a caller one more reading of its files. Any
+/// failure of the registry (no profile loaded, access denied) is a system that can't tell.
+#[cfg(windows)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the real implementation is where random bytes are drawn"
+)]
+fn read_boot() -> io::Result<Boot> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_CREATE_SUB_KEY, KEY_READ, REG_OPTION_VOLATILE};
+    let registry = |err: io::Error| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("the registry of the current user keeps no boot: {err}"),
+        )
+    };
+    // A lasting key, as any program's: a key made under a volatile one must be volatile too.
+    let (urd, _) = winreg::RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey_with_flags(r"Software\urd", KEY_READ | KEY_CREATE_SUB_KEY)
+        .map_err(registry)?;
+    if let Some(boot) = smallest_boot(&urd).map_err(registry)? {
+        return Ok(boot);
+    }
+    // None yet: make one, whole the moment it exists, as its bytes are its name.
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(io::Error::from)?;
+    let name = format!(r"boot\{}", uuid_text(bytes));
+    urd.create_subkey_with_options_flags(name, REG_OPTION_VOLATILE, KEY_READ)
+        .map_err(registry)?;
+    // Two processes may each find none and each make one. Every reader takes the smallest
+    // present: a process that looked before the other made its boot keeps its own, and every
+    // later reader gets the smaller. So the worst is a process whose boot no later process
+    // reads: to them its records look like another boot's, which costs one more reading of
+    // the files. Two boots never both last, as no boot is made once one exists.
+    smallest_boot(&urd)
+        .map_err(registry)?
+        .ok_or_else(|| registry(io::Error::from(io::ErrorKind::NotFound)))
+}
+
+/// The smallest of the boots under `urd\boot`, if there is one.
+#[cfg(windows)]
+fn smallest_boot(urd: &winreg::RegKey) -> io::Result<Option<Boot>> {
+    let boots = match urd.open_subkey_with_flags("boot", winreg::enums::KEY_READ) {
+        Ok(boots) => boots,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    smallest_named(boots.enum_keys_os_string())
+}
+
+/// The smallest of the boots that `names` name. A name that is not a boot's is not this
+/// program's: it is left out.
+#[cfg(any(windows, test))]
+fn smallest_named(
+    names: impl IntoIterator<Item = io::Result<std::ffi::OsString>>,
+) -> io::Result<Option<Boot>> {
+    let mut smallest: Option<[u8; 16]> = None;
+    for name in names {
+        let bytes = name?.to_str().and_then(parse_uuid);
+        if let Some(bytes) = bytes.filter(|bytes| *bytes != [0; 16]) {
+            smallest = Some(smallest.map_or(bytes, |kept| kept.min(bytes)));
+        }
+    }
+    Ok(smallest.map(Boot::from_bytes))
+}
+
+/// `bytes` written as a UUID, in lowercase, as [`parse_uuid`] reads it back.
+#[cfg(any(windows, test))]
+fn uuid_text(bytes: [u8; 16]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(36);
+    for (at, byte) in bytes.iter().enumerate() {
+        if matches!(at, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        // Writing to a `String` never fails.
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
 /// No boot elsewhere.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn read_boot() -> io::Result<Boot> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -231,7 +318,7 @@ fn boot_from_uuid(text: &str) -> io::Result<Boot> {
 
 /// The 16 bytes of the UUID written in `text`, in either case, with white space around it
 /// such as the newline that ends a line.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let text = text.trim().as_bytes();
     if text.len() != 36 {
@@ -743,6 +830,39 @@ mod boot_tests {
         let kept = remembered(&known, || Err(io::Error::other("never read")));
         assert_eq!(kept.unwrap(), boot(1), "kept");
         assert_eq!(remembered(&known, || Ok(boot(2))).unwrap(), boot(1), "kept");
+    }
+
+    #[test]
+    fn the_name_of_a_boot_reads_back_as_its_bytes() {
+        for bytes in [[0x6f; 16], [0; 16], [0xff; 16], *b"0123456789abcdef"] {
+            let name = uuid_text(bytes);
+            assert_eq!(name.len(), 36, "{name}");
+            assert_eq!(parse_uuid(&name), Some(bytes), "{name}");
+        }
+        assert_eq!(
+            uuid_text(*b"0123456789abcdef"),
+            "30313233-3435-3637-3839-616263646566"
+        );
+    }
+
+    #[test]
+    fn every_reader_takes_the_smallest_boot_and_nothing_else() {
+        use std::ffi::OsString;
+        let names = |names: &[&str]| -> Vec<io::Result<OsString>> {
+            names.iter().map(|name| Ok(OsString::from(name))).collect()
+        };
+        let (small, large) = (uuid_text([0x11; 16]), uuid_text([0x22; 16]));
+        let found = smallest_named(names(&[
+            &large,
+            "not a boot",
+            &small.to_uppercase(),
+            "00000000-0000-0000-0000-000000000000",
+        ]));
+        assert_eq!(found.unwrap(), Some(boot(0x11)));
+        assert_eq!(smallest_named(names(&["not a boot"])).unwrap(), None);
+        assert_eq!(smallest_named(names(&[])).unwrap(), None);
+        let failed = smallest_named([Ok(OsString::from(&small)), Err(io::Error::other("cut"))]);
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::Other);
     }
 
     #[test]

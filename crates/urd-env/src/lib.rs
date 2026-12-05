@@ -126,7 +126,8 @@ pub trait Env: Clone + Send + Sync + 'static {
     ///
     /// - Two readings are equal if the machine's system ran without a stop between them. A
     ///   process that ends and starts again reads the same boot; so does one on a machine that
-    ///   sleeps and wakes.
+    ///   sleeps and wakes. On Windows, a logoff gives another boot too (see below): that costs
+    ///   a caller one more reading of its files, and is never wrong.
     /// - After anything that can lose writes that were not synced (a power cut, a crash of the
     ///   system, a restart of the machine), a reading differs from every reading made before.
     /// - Readings on two machines differ.
@@ -146,9 +147,12 @@ pub trait Env: Clone + Send + Sync + 'static {
     ///   random once per boot.
     /// - **macOS**: the sysctl `kern.bootsessionuuid`, which the kernel draws at random when
     ///   it starts. Apple does not document it.
-    /// - **Windows**, and every other system: none. Windows keeps no identity of its boot that
-    ///   a program can read safely; a boot time computed from its clocks moves when they are
-    ///   set, and may differ by a tick from one reading to the next.
+    /// - **Windows** keeps no identity of its boot that a program can read safely, so this one
+    ///   makes one: 16 random bytes kept under a volatile key of the current user's registry,
+    ///   which lives in memory only and is gone at logoff and at any stop of the system. Two
+    ///   processes that make it at the same time may each give their own once; after that,
+    ///   every process reads the same.
+    /// - Every other system: none.
     ///
     /// # Errors
     ///
