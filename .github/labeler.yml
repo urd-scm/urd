@@ -31,6 +31,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-meta/**"
 
+"area: derive":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-derive/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
