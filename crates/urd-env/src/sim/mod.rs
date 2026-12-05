@@ -85,6 +85,26 @@
 //!   written, and changing the bit never fails for want of a right.
 //! - **A trailing slash is not seen**: paths are taken component by component, so `link/`
 //!   is `link`, where Unix would follow a link there.
+//! - **A lock is released the moment its process ends.** Windows may take a moment to
+//!   release the locks of a process that ended without dropping them, so a lock may stay
+//!   refused there a little after a crash.
+//! - **Every host has a disk of its own**, so two hosts never contend for a lock: no
+//!   network file system is modelled, where a lock may hold on one machine only.
+//! - **A lock file removed or renamed while locked keeps its lock**, as on Unix: the lock is
+//!   on the file, and a new file at the name has locks of its own. The contract promises
+//!   nothing there (see [`Fs::try_lock`](crate::Fs::try_lock)).
+//! - **A locked file can still be read and written** by anyone, where Windows forbids it
+//!   while another handle holds the lock. A lock file holds no content, so this never shows
+//!   in code that keeps to the contract.
+//!
+//! # File locks
+//!
+//! Locks are memory of the host, not of its disk: a table from a file (the file, not its
+//! name) to the locks held on it. A crash, a restart and the end of the host's software
+//! empty it; the lock file itself is a file like any other, and a crash may lose its
+//! creation. Taking a lock costs the time of a plain operation and fails as an
+//! [`Fs::open`](crate::Fs::open) that creates the file does. The trace shows each try,
+//! whether it was taken or refused, and each release.
 
 mod disk;
 mod fs;
