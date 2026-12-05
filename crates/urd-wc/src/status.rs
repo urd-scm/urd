@@ -231,8 +231,10 @@ impl<B: std::error::Error + 'static> std::error::Error for StatusError<B> {
 /// administrative directory that `options` names.
 ///
 /// `cache` saves reading the files it vouches for (see the rule of trust in the [crate
-/// documentation](crate)). It is brought up to date: a file read gets a new entry, and the
-/// entries of paths that are gone are dropped. It is left as it was if the status fails.
+/// documentation](crate)): none, if it was read in another boot of the machine or if the
+/// system can't tell its boot ([`Env::boot`]). It is brought up to date: a file read gets a
+/// new entry, the entries of paths that are gone are dropped, and it records the boot it
+/// was read in. It is left as it was if the status fails.
 ///
 /// # Errors
 ///
@@ -247,12 +249,14 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
     cache: &mut StatCache,
     options: &Options,
 ) -> Result<Status, StatusError<B::Error>> {
+    // Any failure to tell the boot is another boot.
+    let boot = env.boot().ok();
     let mut scan = Scan {
         env,
         base,
         filter,
         options,
-        cache,
+        cache: cache.read_in(boot, options.bug).then_some(&*cache),
         entries: BTreeMap::new(),
         status: Status::default(),
     };
@@ -274,7 +278,7 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
         mut status,
         ..
     } = scan;
-    cache.replace(entries);
+    cache.replace(entries, boot);
     status.changes.sort_by(|a, b| a.path().cmp(b.path()));
     status.problems.sort_by(|a, b| a.key().cmp(&b.key()));
     Ok(status)
@@ -355,7 +359,9 @@ struct Scan<'a, E, B, F> {
     base: &'a B,
     filter: &'a F,
     options: &'a Options,
-    cache: &'a StatCache,
+    /// The cache, if it was read in the machine's current boot: none of it is trusted
+    /// otherwise.
+    cache: Option<&'a StatCache>,
     /// The new entries of the cache.
     entries: BTreeMap<RepoPath, Entry>,
     status: Status,
@@ -563,7 +569,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             return Ok(());
         }
         let settle = self.options.settle();
-        if let Some(entry) = self.cache.get(&at.path)
+        if let Some(entry) = self.cache.and_then(|cache| cache.get(&at.path))
             && entry.vouches_for(
                 &Stat::from(found),
                 at.dir_modified,
@@ -599,6 +605,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                     link: reading.link,
                     len: reading.stat.len,
                     modified: reading.stat.modified,
+                    id: reading.stat.id,
                     content: now.content,
                     size: now.size,
                     checked: reading.checked,

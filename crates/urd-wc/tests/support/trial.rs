@@ -1,6 +1,7 @@
 //! The trial: a working copy on one simulated machine with one-second times (and, for one
-//! seed in four, no executable bit), under a person who edits it, an operating system that
-//! writes back what she wrote, a command that asks for its status, and a seeded nemesis.
+//! seed in four, no executable bit), whose system tells its boot and its files' ids or not
+//! ([`Setup`]), under a person who edits it, an operating system that writes back what she
+//! wrote, a command that asks for its status, and a seeded nemesis.
 //!
 //! - The *user* edits files from the seed, in bursts with pauses between: creates,
 //!   overwrites (with the same length), truncates, renames, removes, makes links, flips the
@@ -12,7 +13,8 @@
 //!   else syncs the user's files.
 //! - The *command* runs at times from the seed, half of them right after an edit: it loads
 //!   the cache, asks for the status and saves the cache. Most times it asks the user to
-//!   wait meanwhile; sometimes it commits, and the base becomes what the disk holds.
+//!   wait meanwhile;
+//!   sometimes it commits, and the base becomes what the disk holds.
 //! - The *nemesis* cuts the power in both crash modes, restarts the process, makes the disk
 //!   fail for a while, and flips bytes of the cache file.
 //!
@@ -23,7 +25,8 @@
 //! - a status never fails while the disk is healthy;
 //! - the cache loads as the last one saved, or one whose save was under way or failed, or
 //!   as an empty one only if none was saved yet or a byte of it was flipped since;
-//! - at the end, with everything settled, a status reads no file.
+//! - at the end, with everything settled, a status reads no file; on a system that can't
+//!   tell its boot, it trusts none.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -104,6 +107,7 @@ struct Log {
     command: SimRng,
     system: SimRng,
     bug: Bug,
+    setup: Setup,
     /// The base the statuses compare with: the last commit.
     base: MemBase,
     /// An edit is in flight.
@@ -159,12 +163,48 @@ pub(crate) struct Outcome {
     pub(crate) simulated: Duration,
 }
 
-/// Runs the trial for `seed`, with `bug` switched on.
-pub(crate) fn trial(seed: u64, bug: Bug) -> Result<Outcome, SimError> {
+/// What the machine's system tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Setup {
+    /// Its boot.
+    pub(crate) boots: bool,
+    /// The ids of its files.
+    pub(crate) ids: bool,
+}
+
+impl Setup {
+    /// Both, as Linux, macOS and Windows do.
+    pub(crate) const DEFAULT: Self = Self {
+        boots: true,
+        ids: true,
+    };
+
+    /// Every setup, the default first.
+    pub(crate) const ALL: [Self; 4] = [
+        Self::DEFAULT,
+        Self {
+            boots: false,
+            ids: true,
+        },
+        Self {
+            boots: true,
+            ids: false,
+        },
+        Self {
+            boots: false,
+            ids: false,
+        },
+    ];
+}
+
+/// Runs the trial for `seed`, on a machine of `setup`, with `bug` switched on.
+pub(crate) fn trial(seed: u64, setup: Setup, bug: Bug) -> Result<Outcome, SimError> {
     let mut sim = SimBuilder::new(seed)
         .epoch(epoch())
         .mtime_granularity(Duration::from_secs(1))
         .executable_bit(seed % 4 != 3)
+        .boot_ids(setup.boots)
+        .file_ids(setup.ids)
         .tick(ms(1_000))
         .duration(Duration::from_hours(2))
         .build();
@@ -173,6 +213,7 @@ pub(crate) fn trial(seed: u64, bug: Bug) -> Result<Outcome, SimError> {
         command: sim.rng("command"),
         system: sim.rng("system"),
         bug,
+        setup,
         base: MemBase::new(),
         editing: false,
         quiet: false,
@@ -728,7 +769,7 @@ async fn run(env: &SimEnv, log: &Shared, quiet: bool, commit: bool) {
 }
 
 /// The end: once everything has settled, a status that is right, then one that reads
-/// nothing.
+/// nothing, or, on a system that can't tell its boot, trusts nothing.
 async fn finish(env: &SimEnv, log: &Shared) -> io::Result<()> {
     lock(log).quiet = true;
     while lock(log).editing {
@@ -744,10 +785,15 @@ async fn finish(env: &SimEnv, log: &Shared) -> io::Result<()> {
             .push("the last status but one failed".to_owned());
     }
     save(env, log, cache.clone()).await;
+    let boots = lock(log).setup.boots;
     match status_checked(env, log, &mut cache, true).await {
-        Some(status) if status.stats.read == 0 => {}
+        Some(status) if boots && status.stats.read == 0 => {}
+        Some(status) if !boots && status.stats.trusted == 0 => {}
         Some(status) => {
-            let what = format!("the last status read {} files", status.stats.read);
+            let what = format!(
+                "the last status read {} files and trusted {}",
+                status.stats.read, status.stats.trusted
+            );
             lock(log).violations.push(what);
         }
         None => lock(log)

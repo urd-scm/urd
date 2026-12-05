@@ -53,55 +53,79 @@
 //!
 //! # The rule of trust
 //!
-//! The cache keeps, for each file and link: its kind (file or link), size, modification
-//! time, content id, and `checked`, the reading of [`Env::now`](urd_env::Env::now) taken
-//! **before** its metadata was read for the reading that made the entry. A file is taken
-//! from the cache, and not read, only if all of these hold:
+//! The cache records the machine's **boot** in which its entries were read
+//! ([`Env::boot`](urd_env::Env::boot)), and keeps, for each file and link: its kind (file
+//! or link), size, modification time, **id** ([`Metadata::id`](urd_env::Metadata::id), if
+//! the system gives one), content id, and `checked`, the reading of
+//! [`Env::now`](urd_env::Env::now) taken **before** its metadata was read for the reading
+//! that made the entry. A file is taken from the cache, and not read, only if all of these
+//! hold:
 //!
-//! 1. it has the entry's kind, size and modification time;
-//! 2. the entry is **settled**: `checked ≥ modified + settle`, where `settle` is an option
+//! 1. the cache was read in the machine's current **boot**. When the system can't tell its
+//!    boot, or fails to, no entry is trusted;
+//! 2. the file has the entry's kind, size and modification time;
+//! 3. it is **the same file**: it has the entry's id. A file whose id can't be told now is
+//!    not the one an entry with an id describes, nor the reverse; an entry and a file that
+//!    both have none pass this rule, and rule 5 applies;
+//! 4. the entry is **settled**: `checked ≥ modified + settle`, where `settle` is an option
 //!    ([`Options::settle`]), two minutes by default;
-//! 3. the entry is settled after its **directory** too: `checked ≥ D + settle`, where `D`
-//!    is the modification time that the directory holding the file has now (the time its
-//!    entries last changed). If that time can't be told, as for files directly in a root
-//!    given as a link, the file is read.
+//! 5. **only where the entry or the file has no id**, the entry is settled after its
+//!    **directory** too: `checked ≥ D + settle`, where `D` is the modification time that the
+//!    directory holding the file has now (the time its entries last changed). If that time
+//!    can't be told, as for files directly in a root given as a link, the file is read.
 //!
 //! Otherwise the file is read and hashed, and its entry replaced, with a new `checked`.
-//! Entries of paths that are gone are dropped. Why this is enough:
+//! Entries of paths that are gone are dropped, and the cache records the boot of this
+//! status: after a boot that changed, every file is read once, and the next statuses trust
+//! what it read. Why this is enough:
 //!
 //! - **Two changes within one tick of the file system's clock** give the file one time.
 //!   If it was read long after its time, a later change gives it a later time: the clock
 //!   moved on by more than a tick. If it was read soon after its time, the entry is not
-//!   settled, and the file is read again next time.
-//! - **A power cut** can leave a file with the size and time that were recorded, and other
-//!   bytes: zeros, or an older content (see
-//!   [`Metadata::modified`](urd_env::Metadata::modified)). But systems write a file's
-//!   content to the disk within some tens of seconds of the change, whether or not anyone
-//!   syncs it, and `settle` is longer than that. So a settled entry was read when the
-//!   content of that time had been on its way to the disk for longer than the system waits.
-//!   An entry that is not settled is not trusted.
+//!   settled (rule 4), and the file is read again next time.
+//! - **A power cut, or a crash of the system,** can leave a file with the size and time
+//!   that were recorded and other bytes: zeros, or an older content. It can also do the
+//!   reverse: keep bytes written after the entry was read, and give the file back the time
+//!   it had at its last sync, the recorded one (see
+//!   [`Metadata::modified`](urd_env::Metadata::modified)). Nothing in the file tells either
+//!   from a file that never changed. But either changes the boot, and rule 1 then trusts
+//!   no entry read before.
+//! - **A system that can't tell its boot** (`Env::boot` fails) never trusts its cache:
+//!   every status reads every file. Nothing else tells whether a power cut came between two
+//!   statuses.
 //! - **A file renamed over another** keeps its own time: a file of the same size and time
-//!   as the one it replaced would pass rule 1. But a rename changes the entries of the
-//!   directory, and so its time, which rule 3 sees: a file is only trusted when its
-//!   directory's entries have not changed since `settle` before it was read.
+//!   as the one it replaced passes rule 2. Where files have ids, it fails rule 3: the two
+//!   files existed at the same time, so their ids differ. So does a whole directory moved
+//!   over or swapped with another: each of its files has another id than the one recorded
+//!   at its path. Where they have none, a rename changes the entries of the directory, and
+//!   so its time, which rule 5 sees: a file is only trusted when its directory's entries
+//!   have not changed since `settle` before it was read.
+//! - **An id taken again**: once a file is removed, a later file may get its id. The later
+//!   file was made after the entry was checked, which was at least `settle` after the
+//!   recorded time: its time is later, unless set on purpose (see below), and rule 2 sees
+//!   it.
 //! - **A time in the future** of [`Env::now`](urd_env::Env::now) is never settled. The file
 //!   system's clock and the machine's may disagree: every rule here only ever errs towards
 //!   reading the file.
 //!
-//! **The assumption, and the known limits.** This rests on an assumption about the system,
-//! not on a promise: that it writes a file's content, and a directory's entries with their
-//! time, to the disk within `settle` of a change. A system that holds unsynced data longer,
-//! and loses power, can make a trusted entry wrong. The rule also can't see a file whose
-//! time was set back on purpose to the recorded one with the same size (as some archive
-//! tools do), a whole directory moved over or swapped with another whose files have the
-//! same sizes and times (only the directory that holds a file is looked at, not the ones
-//! above it), nor a clock set back so far that a change lands on a recorded time. The file
-//! systems' times have a coarse resolution (up to two seconds), which makes the margin
-//! `settle` minus that resolution.
+//! **The known limits.** The boot is the machine's, and only the machine's
+//! ([`Env::boot`](urd_env::Env::boot) says so): a working copy on a disk that can lose its
+//! power on its own, as a removable drive pulled out or a file server that crashes, can
+//! lose writes while the machine runs on, and then a trusted entry can be wrong. The rule
+//! also can't see a file whose time was set back on purpose to the recorded one with the
+//! same size (as `cp -p`, `rsync -t` and archive tools do): over the same file, or, where
+//! files have ids, in place of one that was removed if the new file took its id. Where
+//! files have no ids, it can't see a whole directory moved over or swapped with another
+//! whose files have the same sizes and times (only the directory that holds a file is
+//! looked at, not the ones above it). Nor can it see a clock set back so far that a change
+//! lands on a recorded time. The file systems' times have a coarse resolution (up to two
+//! seconds), and the file system's clock may lag the machine's (on a file server): `settle`
+//! must exceed both together.
 //!
-//! Rule 3 has a cost: when a directory's entries change (a file created, removed or
-//! renamed in it), every file in it is read at each status during `settle`, and once more
-//! after.
+//! Rule 5 has a cost where files have no ids: when a directory's entries change (a file
+//! created, removed or renamed in it), every file in it is read at each status during
+//! `settle`, and once more after. Where they have ids, only the files that changed are
+//! read.
 //!
 //! # The cache file
 //!
@@ -180,9 +204,10 @@ impl Options {
         self
     }
 
-    /// How long after its last change, and its directory's, a file must have been read for
-    /// the cache to vouch for it. Longer than a system takes to write what it holds to
-    /// the disk: see the rule of trust in the [crate documentation](crate).
+    /// How long after its last change, and its directory's where files have no id, a file
+    /// must have been read for the cache to vouch for it. Longer than a tick of the file
+    /// system's clock and its lag behind the machine's: see the rule of trust in the [crate
+    /// documentation](crate).
     #[must_use]
     pub fn with_settle(mut self, settle: Duration) -> Self {
         self.settle = settle;
@@ -229,9 +254,17 @@ pub enum Bug {
     /// The cache vouches for a file on its kind, size and time alone: neither it nor its
     /// directory must have settled.
     TrustUnsettled,
-    /// The cache vouches for a file without looking at its directory's time, so a file
-    /// renamed over another of the same size and time passes for it.
+    /// The cache vouches for a file without looking at its directory's time, so that where
+    /// files have no id, a file renamed over another of the same size and time passes for
+    /// it.
     IgnoreDirectoryTime,
+    /// The cache vouches for entries read in another boot of the machine, or in a boot
+    /// that the system could not tell, so that what a power cut did to a file can pass for
+    /// what was read before it.
+    TrustOtherBoot,
+    /// The cache vouches for a file without comparing its id with the entry's, so that a
+    /// file renamed over another of the same size and time passes for it.
+    IgnoreFileId,
     /// A damaged cache file is partly trusted: its checksum is not checked, and what
     /// decodes before the damage is kept (with [`StatCache::load_with_bug`]).
     TrustDamagedCache,

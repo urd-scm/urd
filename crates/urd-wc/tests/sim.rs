@@ -124,9 +124,12 @@ fn a_file_changed_twice_in_one_tick_of_the_clock_is_seen() {
 }
 
 /// Writes `x` and `y`, of one size, in one second; once both are settled and trusted,
-/// renames `y` over `x`: what the next status says, with `bug`.
-fn renamed_over(bug: Bug) -> Status {
-    let builder = SimBuilder::new(1).mtime_granularity(Duration::from_secs(1));
+/// renames `y` over `x`: what the next status says, on a disk that gives files `ids` or
+/// none, with `bug`.
+fn renamed_over(ids: bool, bug: Bug) -> Status {
+    let builder = SimBuilder::new(1)
+        .mtime_granularity(Duration::from_secs(1))
+        .file_ids(ids);
     let mut machine = Machine::new(builder);
     let options = Options::default().with_bug(bug);
     machine.run(move |env| async move {
@@ -146,17 +149,87 @@ fn renamed_over(bug: Bug) -> Status {
 
 #[test]
 fn a_file_renamed_over_another_of_the_same_size_and_time_is_seen() {
-    let status = renamed_over(Bug::None);
-    assert_eq!(
-        status.changes,
-        [
-            modified("d/x", file(b"xxxx"), file(b"yyyy")),
-            removed("d/y", file(b"yyyy")),
-        ]
-    );
-    // Without the directory's time, the cache vouches for the old `x`.
-    let broken = renamed_over(Bug::IgnoreDirectoryTime);
-    assert_eq!(broken.changes, [removed("d/y", file(b"yyyy"))]);
+    let right = [
+        modified("d/x", file(b"xxxx"), file(b"yyyy")),
+        removed("d/y", file(b"yyyy")),
+    ];
+    let wrong = [removed("d/y", file(b"yyyy"))];
+    for ids in [true, false] {
+        assert_eq!(renamed_over(ids, Bug::None).changes, right, "ids {ids}");
+    }
+    // With ids, the id sees it, whatever the directory's time.
+    assert_eq!(renamed_over(true, Bug::IgnoreDirectoryTime).changes, right);
+    assert_eq!(renamed_over(true, Bug::IgnoreFileId).changes, wrong);
+    // Without, the directory's time does.
+    assert_eq!(renamed_over(false, Bug::IgnoreDirectoryTime).changes, wrong);
+}
+
+/// The files read by each of `statuses` statuses in a row, 10 seconds apart, in a
+/// directory of `files` settled files where an editor saves one of them before each: it
+/// writes the new content beside it, and renames it over the old. On a disk that gives
+/// files `ids`, or none.
+fn reads_while_a_directory_changes(files: usize, statuses: usize, ids: bool) -> Vec<u64> {
+    let builder = SimBuilder::new(1)
+        .mtime_granularity(Duration::from_secs(1))
+        .file_ids(ids);
+    let mut machine = Machine::with_tick(builder, Duration::from_secs(1));
+    machine.run(move |env| async move {
+        let wc = machine_wc(env, &Options::default());
+        let names: Vec<String> = (0..files).map(|n| format!("d/f{n}")).collect();
+        let all: Vec<(&str, urd_wc::FileState)> = names
+            .iter()
+            .map(|name| (name.as_str(), file(name.as_bytes())))
+            .collect();
+        let old = base(&all);
+        wc.mkdir("d");
+        let fs = wc.env.fs().clone();
+        let at: Vec<_> = names.iter().map(|name| wc.at(name)).collect();
+        wc.env
+            .blocking(move || {
+                for (path, sys) in names.iter().zip(&at) {
+                    support::write_file(&fs, sys, path.as_bytes()).unwrap();
+                }
+                // On the disk, as files written long ago are.
+                sync_tree(&fs, Path::new("/")).unwrap();
+            })
+            .await;
+        wc.settle().await;
+        let mut cache = StatCache::new();
+        let first = wc.status(&old, &ExcludeNothing, &mut cache).await;
+        assert_eq!((first.stats.read, first.changes.len()), (files as u64, 0));
+        let mut read = Vec::new();
+        for n in 0..statuses {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            wc.write("d/f0.new", format!("save {n}").as_bytes());
+            wc.rename("d/f0.new", "d/f0");
+            let status = wc.status(&old, &ExcludeNothing, &mut cache).await;
+            assert_eq!(status.changes.len(), 1);
+            read.push(status.stats.read);
+        }
+        read
+    })
+}
+
+#[test]
+fn with_ids_a_change_in_a_directory_makes_only_that_file_read() {
+    let with = reads_while_a_directory_changes(100, 20, true);
+    assert_eq!(with, [1; 20]);
+    // Without, the directory's time makes every file of it read again, at each status.
+    let without = reads_while_a_directory_changes(100, 20, false);
+    assert_eq!(without, [100; 20]);
+}
+
+/// The measure of what ids save, on a directory of 10,000 files, or as many as
+/// `URD_WC_FILES` says.
+#[test]
+#[ignore = "a measure: run it in release with --ignored --nocapture"]
+fn what_ids_save_in_a_directory_of_ten_thousand_files() {
+    let files = std::env::var("URD_WC_FILES").map_or(10_000, |files| files.parse().unwrap());
+    for ids in [true, false] {
+        let read = reads_while_a_directory_changes(files, 20, ids);
+        let total: u64 = read.iter().sum();
+        println!("{files} files, ids {ids}: {total} read by 20 statuses: {read:?}");
+    }
 }
 
 /// What a power cut did to `f` on one seed, and whether the status after it was right.
@@ -223,11 +296,140 @@ fn after_a_power_cut_a_file_with_its_recorded_size_and_time_and_other_bytes_is_s
         let after = power_cut(seed, Bug::None);
         assert!(after.right, "seed {seed}");
         dangerous += usize::from(after.same_time_other_bytes);
+        // Two rules see it, each alone: the boot changed, and the entry had not settled.
+        for bug in [Bug::TrustUnsettled, Bug::TrustOtherBoot] {
+            assert!(power_cut(seed, bug).right, "seed {seed}, {bug:?}");
+        }
     }
     assert!(dangerous > 0, "no seed made the dangerous case");
     println!("{dangerous} of 32 seeds kept the size and time with other bytes");
-    let caught = (0..32).any(|seed| !power_cut(seed, Bug::TrustUnsettled).right);
-    assert!(caught, "trusting unsettled entries went unseen");
+}
+
+/// What a power cut did to `f` on one seed, when it came after the cache had settled.
+struct AfterALateCut {
+    /// The cut kept bytes written after the entry was recorded, under the recorded time.
+    new_bytes_old_time: bool,
+    /// Whether the status after the cut was right.
+    right: bool,
+    /// The files it read.
+    read: u64,
+    /// Whether it was right with entries of another boot trusted.
+    right_across_boots: bool,
+}
+
+/// On a disk with one-second times: `f` is durable and settled in the cache, then
+/// overwritten with as many bytes, and the power is cut before anything syncs it.
+fn late_power_cut(seed: u64) -> AfterALateCut {
+    // Steps of a second: the minutes of settling cost little.
+    let builder = SimBuilder::new(seed).mtime_granularity(Duration::from_secs(1));
+    let mut machine = Machine::with_tick(builder, Duration::from_secs(1));
+    let old = base(&[("f", file(b"old content"))]);
+    let base_now = old.clone();
+    let (cache, recorded) = machine.run(move |env| async move {
+        let wc = machine_wc(env, &Options::default());
+        wc.write("f", b"old content");
+        sync_tree(wc.env.fs(), Path::new("/")).unwrap();
+        let recorded = wc.env.fs().metadata(&wc.at("f")).unwrap().modified;
+        tokio::time::sleep(Options::DEFAULT_SETTLE + Duration::from_secs(1)).await;
+        let mut cache = StatCache::new();
+        wc.status(&base_now, &ExcludeNothing, &mut cache).await;
+        let status = wc.status(&base_now, &ExcludeNothing, &mut cache).await;
+        assert_eq!((status.stats.read, status.stats.trusted), (0, 1));
+        wc.overwrite("f", b"new content");
+        (cache, recorded)
+    });
+    machine.crash();
+    machine.run(move |env| async move {
+        let now = env.fs().metadata(Path::new("/wc/f")).unwrap();
+        let bytes = machine_read(&env, "/wc/f");
+        let truth = truth(&env, &old).await;
+        let wc = machine_wc(env.clone(), &Options::default());
+        let status = wc.status(&old, &ExcludeNothing, &mut cache.clone()).await;
+        let broken = Options::default().with_bug(Bug::TrustOtherBoot);
+        let wc = machine_wc(env, &broken);
+        let across = wc.status(&old, &ExcludeNothing, &mut cache.clone()).await;
+        AfterALateCut {
+            new_bytes_old_time: now.modified == recorded
+                && now.len == 11
+                && bytes != b"old content",
+            right: status.changes == truth,
+            read: status.stats.read,
+            right_across_boots: across.changes == truth,
+        }
+    })
+}
+
+#[test]
+fn after_a_power_cut_new_bytes_under_the_recorded_time_are_seen() {
+    let mut dangerous = 0;
+    for seed in 0..32 {
+        let after = late_power_cut(seed);
+        assert!(after.right, "seed {seed}");
+        assert_eq!(after.read, 1, "seed {seed}");
+        if after.new_bytes_old_time {
+            dangerous += 1;
+            // Only the boot sees it: the entry vouches for the old bytes otherwise.
+            assert!(!after.right_across_boots, "seed {seed}");
+        }
+    }
+    assert!(dangerous > 0, "no seed made the dangerous case");
+    println!("{dangerous} of 32 seeds kept new bytes under the recorded time");
+}
+
+/// `f`, settled and trusted, then a status after the machine's process starts again
+/// without a power cut (`crash`: false), or after a power cut: the files it read, and
+/// whether it was right. On a machine that tells its boot if `boots`.
+fn after_a_restart(crash: bool, boots: bool) -> (u64, bool) {
+    let builder = SimBuilder::new(1)
+        .mtime_granularity(Duration::from_secs(1))
+        .boot_ids(boots);
+    let mut machine = Machine::with_tick(builder, Duration::from_secs(1));
+    let old = base(&[("f", file(b"content"))]);
+    let base_now = old.clone();
+    let cache = machine.run(move |env| async move {
+        let wc = machine_wc(env, &Options::default());
+        wc.write("f", b"content");
+        sync_tree(wc.env.fs(), Path::new("/")).unwrap();
+        wc.settle().await;
+        let mut cache = StatCache::new();
+        wc.status(&base_now, &ExcludeNothing, &mut cache).await;
+        let status = wc.status(&base_now, &ExcludeNothing, &mut cache).await;
+        let trusted = u64::from(boots);
+        assert_eq!(
+            (status.stats.read, status.stats.trusted),
+            (1 - trusted, trusted)
+        );
+        assert_eq!(cache.boot(), wc.env.boot().ok());
+        assert_eq!(cache.boot().is_some(), boots);
+        cache
+    });
+    if crash {
+        machine.crash();
+    } else {
+        machine.sim.restart(HOST).unwrap();
+    }
+    machine.run(move |env| async move {
+        let wc = machine_wc(env, &Options::default());
+        let mut cache = cache;
+        let status = wc.status(&old, &ExcludeNothing, &mut cache).await;
+        assert_eq!(cache.boot(), wc.env.boot().ok());
+        (
+            status.stats.read,
+            status.changes == truth(&wc.env, &old).await,
+        )
+    })
+}
+
+#[test]
+fn the_cache_vouches_across_a_restart_and_never_across_a_power_cut() {
+    assert_eq!(after_a_restart(false, true), (0, true));
+    assert_eq!(after_a_restart(true, true), (1, true));
+}
+
+#[test]
+fn a_system_that_cannot_tell_its_boot_never_trusts_its_cache() {
+    assert_eq!(after_a_restart(false, false), (1, true));
+    assert_eq!(after_a_restart(true, false), (1, true));
 }
 
 /// Appends a byte to `/wc/f` every millisecond, outside blocking work so that it takes no
