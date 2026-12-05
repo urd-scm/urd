@@ -11,12 +11,13 @@
 //! - The *system* stands for the operating system: every 5 to 20 seconds it syncs every
 //!   file and directory, so each change is on the disk within some thirty seconds. Nothing
 //!   else syncs the user's files.
-//! - The *command* runs at times from the seed, half of them right after an edit: it loads
-//!   the cache, asks for the status and saves the cache. Most times it asks the user to
-//!   wait meanwhile;
+//! - The *command* runs whenever the machine starts, before she edits anything, then at
+//!   times from the seed, half of them right after an edit: it loads the cache, asks for
+//!   the status and saves the cache. Most times it asks the user to wait meanwhile;
 //!   sometimes it commits, and the base becomes what the disk holds.
-//! - The *nemesis* cuts the power in both crash modes, restarts the process, makes the disk
-//!   fail for a while, and flips bytes of the cache file.
+//! - The *nemesis* cuts the power in both crash modes, at times from the seed or right
+//!   after the user's next overwrite, restarts the process, makes the disk fail for a
+//!   while, and flips bytes of the cache file.
 //!
 //! The invariants, checked by the machine as it goes:
 //! - every status that completes while no edit is in flight equals the truth, which the
@@ -117,6 +118,8 @@ struct Log {
     /// Edits made, and who waits for the next one.
     edits: u64,
     edited: Arc<Notify>,
+    /// Overwrites done, for the nemesis.
+    overwrites: u64,
     /// The path the user last edited, and where she last wrote several files at once.
     last: usize,
     generated: usize,
@@ -219,6 +222,7 @@ pub(crate) fn trial(seed: u64, setup: Setup, bug: Bug) -> Result<Outcome, SimErr
         quiet: false,
         edits: 0,
         edited: Arc::new(Notify::new()),
+        overwrites: 0,
         last: 0,
         generated: 0,
         saved: None,
@@ -290,6 +294,8 @@ async fn machine(env: SimEnv, log: Shared) -> io::Result<()> {
         fs.sync_dir(Path::new(ROOT))
     })
     .await?;
+    // When the machine starts again, she first asks what it holds.
+    run(&env, &log, true, false).await;
     tokio::spawn(system(env.clone(), log.clone()));
     tokio::spawn(user(env.clone(), log.clone()));
     command(env, log).await
@@ -579,10 +585,12 @@ async fn user(env: SimEnv, log: Shared) {
             tokio::time::sleep(ms(100)).await;
         }
         let fs = env.fs().clone();
-        let _ = env.blocking(move || apply(&fs, &edit)).await;
+        let overwrite = matches!(edit, Edit::Overwrite { .. });
+        let done = env.blocking(move || apply(&fs, &edit)).await.is_ok();
         let mut log = lock(&log);
         log.editing = false;
         log.edits += 1;
+        log.overwrites += u64::from(overwrite && done);
         log.edited.notify_waiters();
     }
 }
@@ -810,15 +818,46 @@ enum Undo {
     HealDisk,
 }
 
+/// Cuts the power of the machine, if it runs, in a crash mode from `rng`.
+fn cut(sim: &mut Sim<'_>, log: &Shared, rng: &mut SimRng) -> Result<(), SimError> {
+    let crash_mode = if rng.chance(0.5) {
+        CrashMode::AnySubset
+    } else {
+        CrashMode::Prefix
+    };
+    let faults = DiskFaults {
+        crash_mode,
+        ..sim.disk_faults(HOST)?
+    };
+    sim.set_disk_faults(HOST, faults)?;
+    if sim.is_running(HOST)? {
+        sim.crash(HOST)?;
+        lock(log).crashes += 1;
+    }
+    Ok(())
+}
+
 /// Acts for [`CHAOS`], from the seed.
 fn nemesis(sim: &mut Sim<'_>, log: &Shared) -> Result<(), SimError> {
     let mut rng = sim.rng("nemesis");
     let mut undo: Vec<(Duration, Undo)> = Vec::new();
+    // The overwrites the user had made when the nemesis chose to cut the power after the
+    // next one.
+    let mut armed: Option<u64> = None;
     let end = sim.elapsed() + CHAOS;
     let mut next = sim.elapsed() + rng.duration(ms(5_000), ms(60_000));
     while sim.elapsed() < end {
         sim.step()?;
         let now = sim.elapsed();
+
+        // An overwrite since the nemesis armed: the power is cut before the system can
+        // write it back.
+        if let Some(seen) = armed
+            && lock(log).overwrites > seen
+        {
+            armed = None;
+            cut(sim, log, &mut rng)?;
+        }
 
         // A machine that is down, crashed or stopped by a disk error, comes back.
         let scheduled = undo.iter().any(|&(_, action)| action == Undo::Restart);
@@ -848,22 +887,7 @@ fn nemesis(sim: &mut Sim<'_>, log: &Shared) -> Result<(), SimError> {
         next = now + rng.duration(ms(5_000), ms(60_000));
         match rng.below(16) {
             // The power is cut.
-            0..=4 => {
-                let crash_mode = if rng.chance(0.5) {
-                    CrashMode::AnySubset
-                } else {
-                    CrashMode::Prefix
-                };
-                let faults = DiskFaults {
-                    crash_mode,
-                    ..sim.disk_faults(HOST)?
-                };
-                sim.set_disk_faults(HOST, faults)?;
-                if sim.is_running(HOST)? {
-                    sim.crash(HOST)?;
-                    lock(log).crashes += 1;
-                }
-            }
+            0..=4 => cut(sim, log, &mut rng)?,
             // The process restarts.
             5..=7 => {
                 if sim.is_running(HOST)? {
@@ -890,7 +914,12 @@ fn nemesis(sim: &mut Sim<'_>, log: &Shared) -> Result<(), SimError> {
                 log.flipped |= flipped.is_some();
                 log.flips += u64::from(flipped.is_some());
             }
-            _ => {}
+            // The power will be cut right after the user's next overwrite.
+            _ => {
+                if armed.is_none() {
+                    armed = Some(lock(log).overwrites);
+                }
+            }
         }
     }
     Ok(())

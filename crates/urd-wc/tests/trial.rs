@@ -1,7 +1,9 @@
 //! The trial: a working copy under a person, an operating system, a command and a seeded
 //! nemesis keeps its invariants, and the trial catches each deliberate bug.
 //!
-//! `URD_WC_SEEDS` sets how many seeds each test tries (by default [`DEFAULT_SEEDS`]).
+//! `URD_WC_SEEDS` sets how many seeds each test tries (by default [`DEFAULT_SEEDS`]), and
+//! `URD_WC_SETUP` the one setup that the replay and the measurement try (its index in
+//! [`Setup::ALL`]; by default, the replay tries the first, the measurement every one).
 
 #![allow(
     clippy::unwrap_used,
@@ -25,22 +27,26 @@ fn seeds() -> u64 {
         .unwrap_or(DEFAULT_SEEDS)
 }
 
-/// Runs the trial without a bug on the seeds below [`seeds`] that are `part` modulo
-/// `parts`, and checks every invariant held.
+/// Runs the trial without a bug, on every setup, on the seeds below [`seeds`] that are
+/// `part` modulo `parts`, and checks every invariant held.
 fn sweep(part: u64, parts: u64) {
-    let (mut checked, mut trusted, mut read) = (0, 0, 0);
-    for seed in (0..seeds()).filter(|seed| seed % parts == part) {
-        let outcome = trial(seed, Setup::DEFAULT, Bug::None).unwrap();
-        if let Some(violation) = outcome.violations.first() {
-            panic!("seed {seed}: {violation}");
+    for setup in Setup::ALL {
+        let (mut checked, mut trusted, mut read) = (0, 0, 0);
+        for seed in (0..seeds()).filter(|seed| seed % parts == part) {
+            let outcome = trial(seed, setup, Bug::None).unwrap();
+            if let Some(violation) = outcome.violations.first() {
+                panic!("seed {seed} on {setup:?}: {violation}");
+            }
+            assert!(outcome.checked > 0, "seed {seed}: no status was checked");
+            // Only a system that tells its boot ever trusts its cache.
+            let serves = outcome.trusted > 0;
+            assert_eq!(serves, setup.boots, "seed {seed} on {setup:?}: trusted");
+            checked += outcome.checked;
+            trusted += outcome.trusted;
+            read += outcome.read;
         }
-        assert!(outcome.checked > 0, "seed {seed}: no status was checked");
-        assert!(outcome.trusted > 0, "seed {seed}: the cache never served");
-        checked += outcome.checked;
-        trusted += outcome.trusted;
-        read += outcome.read;
+        println!("{setup:?}: {checked} statuses checked; {trusted} files trusted, {read} read");
     }
-    println!("{checked} statuses checked; {trusted} files trusted, {read} read");
 }
 
 // The sweep, in four parts that run side by side.
@@ -93,19 +99,28 @@ macro_rules! caught {
 caught!(
     trusting_an_entry_before_it_settles_is_caught: TrustUnsettled on Setup::DEFAULT,
     ignoring_the_time_of_the_directory_is_caught: IgnoreDirectoryTime on NO_IDS,
+    trusting_an_entry_of_another_boot_is_caught: TrustOtherBoot on Setup::DEFAULT,
+    ignoring_the_id_of_a_file_is_caught: IgnoreFileId on Setup::DEFAULT,
     trusting_part_of_a_damaged_cache_is_caught: TrustDamagedCache on Setup::DEFAULT,
     saving_the_cache_without_a_sync_is_caught: SaveWithoutSync on Setup::DEFAULT,
     asking_the_filter_about_paths_of_the_base_is_caught: FilterBasePaths on Setup::DEFAULT,
     entering_a_link_to_a_directory_is_caught: FollowDirLinks on Setup::DEFAULT,
 );
 
-/// Replays the seed `URD_WC_SEED` and prints what broke, then its whole trace: one
-/// seed, one run, so a failure seen once is seen again.
+/// The setup that `URD_WC_SETUP` names, if any.
+fn chosen_setup() -> Option<Setup> {
+    let index: usize = std::env::var("URD_WC_SETUP").ok()?.parse().unwrap();
+    Some(Setup::ALL[index])
+}
+
+/// Replays the seed `URD_WC_SEED` on the chosen setup and prints what broke, then its whole
+/// trace: one seed, one run, so a failure seen once is seen again.
 #[test]
 #[ignore = "a replay, run on purpose"]
 fn replay_one_seed() {
     let seed = std::env::var("URD_WC_SEED").unwrap().parse().unwrap();
-    let outcome = trial(seed, Setup::DEFAULT, Bug::None).unwrap();
+    let setup = chosen_setup().unwrap_or(Setup::DEFAULT);
+    let outcome = trial(seed, setup, Bug::None).unwrap();
     for violation in &outcome.violations {
         println!("{violation}");
     }
@@ -125,35 +140,38 @@ fn replay_one_seed() {
 fn detection_rates_and_speed() {
     let started = std::time::Instant::now();
     let mut simulated = std::time::Duration::ZERO;
-    for bug in [
-        Bug::None,
-        Bug::TrustUnsettled,
-        Bug::IgnoreDirectoryTime,
-        Bug::TrustDamagedCache,
-        Bug::SaveWithoutSync,
-        Bug::FilterBasePaths,
-        Bug::FollowDirLinks,
-    ] {
-        let mut caught = Vec::new();
-        let (mut statuses, mut checked, mut crashes, mut flips, mut commits) = (0, 0, 0, 0, 0);
-        for seed in 0..seeds() {
-            let outcome = trial(seed, Setup::DEFAULT, bug).unwrap();
-            simulated += outcome.simulated;
-            statuses += outcome.statuses;
-            checked += outcome.checked;
-            crashes += outcome.crashes;
-            flips += outcome.flips;
-            commits += outcome.commits;
-            if !outcome.violations.is_empty() {
-                caught.push(seed);
+    let setups = chosen_setup().map_or_else(|| Setup::ALL.to_vec(), |setup| vec![setup]);
+    for setup in setups {
+        for bug in [
+            Bug::None,
+            Bug::TrustUnsettled,
+            Bug::IgnoreDirectoryTime,
+            Bug::TrustOtherBoot,
+            Bug::IgnoreFileId,
+            Bug::TrustDamagedCache,
+            Bug::SaveWithoutSync,
+            Bug::FilterBasePaths,
+            Bug::FollowDirLinks,
+        ] {
+            let mut caught = Vec::new();
+            let (mut statuses, mut checked, mut crashes) = (0, 0, 0);
+            for seed in 0..seeds() {
+                let outcome = trial(seed, setup, bug).unwrap();
+                simulated += outcome.simulated;
+                statuses += outcome.statuses;
+                checked += outcome.checked;
+                crashes += outcome.crashes;
+                if !outcome.violations.is_empty() {
+                    caught.push(seed);
+                }
             }
+            println!(
+                "{setup:?} {bug:?}: caught by {}/{} seeds {caught:?}; {statuses} statuses, \
+                 {checked} checked, {crashes} power cuts",
+                caught.len(),
+                seeds()
+            );
         }
-        println!(
-            "{bug:?}: caught by {}/{} seeds {caught:?}; {statuses} statuses, {checked} \
-             checked, {crashes} power cuts, {flips} flips, {commits} commits",
-            caught.len(),
-            seeds()
-        );
     }
     let real = started.elapsed();
     println!(
