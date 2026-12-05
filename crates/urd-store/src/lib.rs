@@ -50,6 +50,36 @@
 //! [`MemObjects`] is the reference model: when it and the promises disagree, one of them
 //! has a bug.
 //!
+//! # Typed helpers
+//!
+//! The rest of Urd thinks in objects, not in tags and bytes. [`ObjectBackendExt`], which
+//! every store has, puts and gets any [`Object`](urd_types::object::Object) as a value of
+//! its type, and contents by their [`ContentId`](urd_types::id::ContentId):
+//!
+//! ```
+//! use urd_store::{MemObjects, ObjectBackend, ObjectBackendExt, SetOnce, StoreError};
+//! use urd_types::changeset::{Changeset, Person, Timestamp};
+//!
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+//! let store = MemObjects::new();
+//!
+//! // An object is put, and found again by its id.
+//! let author = Person { name: "Ada".into(), email: "ada@example.com".into() };
+//! let changeset = Changeset::new(author, Timestamp { millis: 0, offset_minutes: 0 });
+//! let id = store.put_object(&changeset).await?;
+//! assert_eq!(store.get_object::<Changeset>(id).await?, Some(changeset));
+//!
+//! // A record is set once: the same value again is fine, another one is refused.
+//! let key = [b"generation/".as_slice(), id.hash().as_bytes()].concat();
+//! assert_eq!(store.set_record(key.clone(), b"1".to_vec()).await?, SetOnce::Stored);
+//! assert_eq!(store.set_record(key.clone(), b"1".to_vec()).await?, SetOnce::Same);
+//! let refused = store.set_record(key.clone(), b"2".to_vec()).await;
+//! assert!(matches!(refused, Err(StoreError::RecordConflict { .. })));
+//! assert_eq!(store.record(&key).await?, Some(b"1".to_vec()));
+//! # Ok::<(), StoreError>(())
+//! # }).unwrap();
+//! ```
+//!
 //! # A store that fails on purpose
 //!
 //! The code above a store must be right when the store fails half way. [`Faulty`] wraps
@@ -72,6 +102,7 @@ pub mod contract;
 mod error;
 mod faulty;
 mod mem;
+mod typed;
 
 pub use backend::{
     MAX_KEY_LEN, MAX_VALUE_LEN, ObjectBackend, Put, SetOnce, Stored, check_key, check_object,
@@ -80,3 +111,4 @@ pub use backend::{
 pub use error::StoreError;
 pub use faulty::{Call, Fault, Faulty, InjectedFault};
 pub use mem::{Counts, MemObjects};
+pub use typed::ObjectBackendExt;
