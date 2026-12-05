@@ -955,6 +955,40 @@ fn a_file_cut_to_nothing_then_written_never_shows_the_new_bytes_over_the_old_one
     }
 }
 
+#[test]
+fn any_subset_lands_a_write_whose_length_was_lost_only_where_a_lost_cut_left_bytes() {
+    // Over the durable file of 1000 bytes: `set_len(100)`, then a write over 50..500, neither
+    // synced. When the file comes back 1000 long, the cut was lost, and so was what the
+    // write added after it: its bytes may be on 50..100, which the file held all along,
+    // never on 100..500, which the cut had taken away.
+    let faults = DiskFaults {
+        crash_mode: CrashMode::AnySubset,
+        ..DiskFaults::default()
+    };
+    let mut landed = 0;
+    for seed in 0..SWEEP_SEEDS {
+        let sim = crash_after(seed, faults.clone(), |env| async move {
+            durable_old(&env)?;
+            let file = open_f(&env)?;
+            file.set_len(100)?;
+            file.write_all_at(&[b'n'; 450], 50)
+        });
+        let kept = read(&sim, "/d/f").unwrap();
+        if kept.len() == OLD.len() {
+            assert!(
+                kept[100..].iter().all(|&b| b == b's'),
+                "seed {seed}: new bytes past what the lost cut left: {}",
+                power_loss(&sim)
+            );
+            landed += usize::from(kept[50..100].contains(&b'n'));
+        }
+    }
+    assert!(
+        landed > 0,
+        "the write never landed on the bytes that the lost cut left"
+    );
+}
+
 // What a crash may still do: the disk is no kinder than a real one.
 
 #[test]
@@ -1355,6 +1389,156 @@ fn a_sync_that_returned_holds_when_the_process_stops_before_its_work_returns() {
             assert_eq!(boots.get(), 2);
             let (a, _) = a_and_b(&sim, "/d/a", Some("/d/b"));
             assert_eq!(a, A.len(), "{mode:?}, seed {seed}");
+        }
+    }
+}
+
+/// When the first event whose detail starts with `start` happened, if one did.
+fn time_of(sim: &Sim<'_>, start: &str) -> Option<Duration> {
+    sim.trace()
+        .events()
+        .iter()
+        .find(|event| event.detail.starts_with(start))
+        .map(|event| event.at)
+}
+
+#[test]
+fn an_operation_done_exactly_at_the_crash_was_issued() {
+    // With 10 ms an operation, the sync of A is done exactly 30 ms after the work started: a
+    // crash at that instant comes after it, so A is always there.
+    for mode in MODES {
+        for seed in 0..100 {
+            let mut sim = Sim::new(seed);
+            sim.host("h", |env| async move {
+                durable_files(&env, &["/d/a", "/d/b"])?;
+                let inside = env.clone();
+                env.blocking(move || write_sync_write(&inside, "/d/a", Some("/d/b")))
+                    .await?;
+                std::future::pending().await
+            })
+            .unwrap();
+            sim.set_disk_faults("h", steady_disk(mode)).unwrap();
+            // The work runs at once, then sleeps: its write of A shows when it started.
+            let started = loop {
+                sim.step().unwrap();
+                if let Some(at) = time_of(&sim, "write /d/a") {
+                    break at;
+                }
+            };
+            // Open, write A, sync.
+            let sync_done = started + ms(30);
+            while sim.elapsed() < sync_done {
+                sim.step().unwrap();
+            }
+            assert_eq!(sim.elapsed(), sync_done, "no step ends with the sync");
+            sim.crash("h").unwrap();
+            assert_eq!(
+                a_and_b(&sim, "/d/a", Some("/d/b")).0,
+                A.len(),
+                "{mode:?}, seed {seed}: {}",
+                power_loss(&sim)
+            );
+            assert_eq!(cuts(&sim), ["3/5"], "{mode:?}, seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn a_sync_that_makes_two_operations_of_a_work_durable_shows_it_issued_up_to_the_last() {
+    // The work `write F; write H; sync H; write F again` takes 10 ms an operation, and the
+    // crash at 5 ms comes before its first was done. But at 1 ms a sync of F outside blocking
+    // work made both writes to F durable: the second had been issued, so the sync of H
+    // before it had returned, and H is there.
+    for mode in MODES {
+        for seed in 0..100 {
+            let mut sim = Sim::new(seed);
+            sim.host("h", |env| async move {
+                durable_files(&env, &["/d/f", "/d/h"])?;
+                let other = env.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ms(1)).await;
+                    let f = other
+                        .fs()
+                        .open(Path::new("/d/f"), &OpenOptions::read_write())?;
+                    f.sync_data()
+                });
+                let open = |name: &str| env.fs().open(Path::new(name), &OpenOptions::read_write());
+                let (f, h) = (open("/d/f")?, open("/d/h")?);
+                env.blocking(move || {
+                    f.write_all_at(&A, 0)?;
+                    h.write_all_at(&B, 0)?;
+                    h.sync_data()?;
+                    f.write_all_at(&A, A.len() as u64)
+                })
+                .await?;
+                std::future::pending().await
+            })
+            .unwrap();
+            sim.set_disk_faults("h", steady_disk(mode)).unwrap();
+            sim.run_for(ms(5)).unwrap();
+            sim.crash("h").unwrap();
+            assert_eq!(
+                read(&sim, "/d/h").unwrap(),
+                B,
+                "{mode:?}, seed {seed}: {}",
+                power_loss(&sim)
+            );
+            assert_eq!(cuts(&sim), ["4/4"], "{mode:?}, seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn a_sync_of_a_later_work_that_had_returned_shows_an_earlier_work_issued() {
+    // Operations take 10 ms, syncs 2 ms. The first work, `write H; sync H; write F`, is cut
+    // at 5 ms, before its first operation was done. The second, begun at 1 ms, had synced F
+    // by 3 ms and still sleeps on a slow read: its sync had returned and made the write to F
+    // durable, so that write was issued, and the sync of H before it had returned.
+    let faults = |mode| DiskFaults {
+        min_latency: ms(10),
+        max_latency: ms(10),
+        min_sync_latency: ms(2),
+        max_sync_latency: ms(2),
+        crash_mode: mode,
+        ..DiskFaults::default()
+    };
+    for mode in MODES {
+        for seed in 0..100 {
+            let mut sim = Sim::new(seed);
+            sim.host("h", |env| async move {
+                durable_files(&env, &["/d/f", "/d/h"])?;
+                let open = |name: &str| env.fs().open(Path::new(name), &OpenOptions::read_write());
+                let (f, h) = (open("/d/f")?, open("/d/h")?);
+                let other = env.clone();
+                let synced = open("/d/f")?;
+                tokio::spawn(async move {
+                    tokio::time::sleep(ms(1)).await;
+                    other
+                        .blocking(move || {
+                            synced.sync_data()?;
+                            synced.len()
+                        })
+                        .await
+                });
+                env.blocking(move || {
+                    h.write_all_at(&B, 0)?;
+                    h.sync_data()?;
+                    f.write_all_at(&A, 0)
+                })
+                .await?;
+                std::future::pending().await
+            })
+            .unwrap();
+            sim.set_disk_faults("h", faults(mode)).unwrap();
+            sim.run_for(ms(5)).unwrap();
+            sim.crash("h").unwrap();
+            assert_eq!(
+                read(&sim, "/d/h").unwrap(),
+                B,
+                "{mode:?}, seed {seed}: {}",
+                power_loss(&sim)
+            );
+            assert_eq!(cuts(&sim), ["3/3", "1/2"], "{mode:?}, seed {seed}");
         }
     }
 }
