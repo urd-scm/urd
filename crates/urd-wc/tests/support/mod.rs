@@ -183,6 +183,21 @@ impl<E: Env> Wc<E> {
     }
 }
 
+/// Writes the file at `path` to hold `bytes`, making it if need be.
+pub(crate) fn write_file<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let options = OpenOptions {
+        truncate: true,
+        ..OpenOptions::create()
+    };
+    fs.open(path, &options)?.write_all_at(bytes, 0)
+}
+
+/// Writes `bytes` over the start of the file at `path`, which must exist.
+pub(crate) fn overwrite_file<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs.open(path, &OpenOptions::read_write())?
+        .write_all_at(bytes, 0)
+}
+
 /// Removes `path` and everything under it.
 pub(crate) fn remove_tree<F: Fs>(fs: &F, path: &Path) {
     match fs.metadata(path).unwrap().kind {
