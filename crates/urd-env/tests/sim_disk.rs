@@ -1477,10 +1477,11 @@ fn a_sync_that_makes_two_operations_of_a_work_durable_shows_it_issued_up_to_the_
             sim.set_disk_faults("h", steady_disk(mode)).unwrap();
             sim.run_for(ms(5)).unwrap();
             sim.crash("h").unwrap();
-            assert_eq!(
-                read(&sim, "/d/h").unwrap(),
-                B,
-                "{mode:?}, seed {seed}: {}",
+            let kept = read(&sim, "/d/h").unwrap();
+            assert!(
+                kept == B,
+                "{mode:?}, seed {seed}: H is {} bytes, not B; {}",
+                kept.len(),
                 power_loss(&sim)
             );
             assert_eq!(cuts(&sim), ["4/4"], "{mode:?}, seed {seed}");
@@ -1532,10 +1533,11 @@ fn a_sync_of_a_later_work_that_had_returned_shows_an_earlier_work_issued() {
             sim.set_disk_faults("h", faults(mode)).unwrap();
             sim.run_for(ms(5)).unwrap();
             sim.crash("h").unwrap();
-            assert_eq!(
-                read(&sim, "/d/h").unwrap(),
-                B,
-                "{mode:?}, seed {seed}: {}",
+            let kept = read(&sim, "/d/h").unwrap();
+            assert!(
+                kept == B,
+                "{mode:?}, seed {seed}: H is {} bytes, not B; {}",
+                kept.len(),
                 power_loss(&sim)
             );
             assert_eq!(cuts(&sim), ["3/3", "1/2"], "{mode:?}, seed {seed}");
@@ -1610,25 +1612,31 @@ fn check_crash_state(kept: &[u8], initial: &[u8], issued: &[FileOp]) -> Result<(
     }
     let pending = &issued[synced..];
 
-    // The length after a prefix of the pending operations, or at a sector boundary inside
-    // what a write added.
+    // The lengths that the first `q` pending operations leave, for each `q`: the length after
+    // them, or a sector boundary inside what the last of them, a write, added.
     let mut len = durable.len() as u64;
-    let mut lengths = BTreeSet::from([len]);
+    let mut ends = vec![len];
+    let mut lengths = vec![BTreeSet::from([len])];
     for &op in pending {
         let before = len;
-        if let FileOp::Write { offset, len: n, .. } = op {
-            let mut boundary = (offset.max(before) / SECTOR_SIZE + 1) * SECTOR_SIZE;
-            while boundary < offset + n {
-                lengths.insert(boundary);
-                boundary += SECTOR_SIZE;
-            }
-        }
         let mut image = vec![0; index(len)];
         apply_op(&mut image, op);
         len = image.len() as u64;
-        lengths.insert(len);
+        let mut left = BTreeSet::from([len]);
+        if let FileOp::Write { offset, len: n, .. } = op {
+            let mut boundary = (offset.max(before) / SECTOR_SIZE + 1) * SECTOR_SIZE;
+            while boundary < offset + n {
+                left.insert(boundary);
+                boundary += SECTOR_SIZE;
+            }
+        }
+        ends.push(len);
+        lengths.push(left);
     }
-    if !lengths.contains(&(kept.len() as u64)) {
+    let prefixes: Vec<usize> = (0..lengths.len())
+        .filter(|&q| lengths[q].contains(&(kept.len() as u64)))
+        .collect();
+    if prefixes.is_empty() {
         return Err(format!(
             "a length of {}, not one of {lengths:?}",
             kept.len()
@@ -1636,32 +1644,51 @@ fn check_crash_state(kept: &[u8], initial: &[u8], issued: &[FileOp]) -> Result<(
     }
 
     // Each byte is the durable one, a zero where the file had none or a pending change of
-    // length cut it, or a byte that a pending write put there. So a byte that nothing
-    // pending touched is the durable one.
-    for (i, &byte) in kept.iter().enumerate() {
-        let at = i as u64;
-        let mut allowed: BTreeSet<u8> = pending
-            .iter()
-            .filter_map(|&op| match op {
-                FileOp::Write { offset, len, byte } if offset <= at && at < offset + len => {
-                    Some(byte)
+    // length cut it, or a byte that a pending write put there: one of the first `q`, whose
+    // changes of length survived, anywhere it wrote; a later one only on bytes that the
+    // file held without a break since the `q`-th. So a byte that nothing pending touched is
+    // the durable one.
+    let bytes_after = |q: usize| -> Result<(), String> {
+        for (i, &byte) in kept.iter().enumerate() {
+            let at = i as u64;
+            let mut held = ends[q];
+            let mut allowed = BTreeSet::new();
+            for (j, &op) in pending.iter().enumerate() {
+                match op {
+                    FileOp::SetLen(to) if j >= q => held = held.min(to),
+                    FileOp::Write { offset, len, byte }
+                        if offset <= at && at < offset + len && (j < q || at < held) =>
+                    {
+                        allowed.insert(byte);
+                    }
+                    _ => {}
                 }
-                _ => None,
-            })
-            .collect();
-        let old = durable.get(i).copied();
-        allowed.extend(old);
-        let cut = pending
-            .iter()
-            .any(|&op| matches!(op, FileOp::SetLen(to) if to <= at));
-        if old.is_none() || cut {
-            allowed.insert(0);
+            }
+            let old = durable.get(i).copied();
+            allowed.extend(old);
+            let cut = pending
+                .iter()
+                .any(|&op| matches!(op, FileOp::SetLen(to) if to <= at));
+            if old.is_none() || cut {
+                allowed.insert(0);
+            }
+            if !allowed.contains(&byte) {
+                return Err(format!(
+                    "with the lengths of {q} operations, byte {i} is {byte}, not one of {allowed:?}"
+                ));
+            }
         }
-        if !allowed.contains(&byte) {
-            return Err(format!("byte {i} is {byte}, not one of {allowed:?}"));
-        }
+        Ok(())
+    };
+    let errors: Vec<String> = prefixes
+        .iter()
+        .filter_map(|&q| bytes_after(q).err())
+        .collect();
+    if errors.len() < prefixes.len() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
-    Ok(())
 }
 
 #[test]
