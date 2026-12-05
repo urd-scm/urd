@@ -6,9 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use urd_store::contract::{self, Promise};
+use urd_store::contract::{self, Outcome, Promise};
 use urd_store::{
-    MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce, StoreError, Stored, check_record,
+    MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce, StoreError, Stored, check_object,
+    check_record,
 };
 use urd_types::Hash;
 use urd_types::object::ObjectType;
@@ -41,9 +42,13 @@ enum Bug {
     /// the same value: of two tasks that set one key at once to different values, the one
     /// that loses says "same". One call at a time, it refuses another value.
     LosersSucceed,
+    /// `set_record` says "stored", and stores nothing.
+    ForgetsRecords,
+    /// `put` says "stored", and stores nothing.
+    ForgetsObjects,
 }
 
-const BUGS: [Bug; 10] = [
+const BUGS: [Bug; 12] = [
     Bug::AcceptsWrongIds,
     Bug::GetsANeighbour,
     Bug::OverwritesRecords,
@@ -54,6 +59,8 @@ const BUGS: [Bug; 10] = [
     Bug::CarriesTheRefusedValue,
     Bug::MisnamesLongValues,
     Bug::LosersSucceed,
+    Bug::ForgetsRecords,
+    Bug::ForgetsObjects,
 ];
 
 #[derive(Clone)]
@@ -94,6 +101,10 @@ impl ObjectBackend for Broken {
     async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
         let right = ty.hash(&bytes) == id;
         match self.bug {
+            Bug::ForgetsObjects => {
+                check_object(ty, id, &bytes)?;
+                return Ok(Put::Stored);
+            }
             Bug::AcceptsWrongIds if !right => {
                 let stored = Stored { ty, bytes };
                 return Ok(match self.side().objects.insert(id, stored) {
@@ -153,6 +164,7 @@ impl ObjectBackend for Broken {
         }
         check_record(&key, &value)?;
         match self.bug {
+            Bug::ForgetsRecords => return Ok(SetOnce::Stored),
             Bug::OverwritesRecords => {}
             Bug::BothWin if self.record(&key).await?.is_none() => {
                 // The read and the write are two steps, with a wait between them.
@@ -210,8 +222,10 @@ async fn check_refuses_each_broken_store() {
             | Bug::BothWin
             | Bug::CarriesTheRefusedValue
             | Bug::MisnamesLongValues
-            | Bug::LosersSucceed => Promise::SetOnce,
+            | Bug::LosersSucceed
+            | Bug::ForgetsRecords => Promise::SetOnce,
             Bug::HasEverything => Promise::Has,
+            Bug::ForgetsObjects => Promise::Durable,
             Bug::DedupesBytes | Bug::AlwaysStored => Promise::PutOnce,
         };
         match contract::check(async || Broken::new(bug)).await {
@@ -251,18 +265,56 @@ async fn the_model_refuses_each_broken_store() {
     }
 }
 
+/// Runs of one step from the seeds `0..200`, on `MemObjects` and on the store with `bug`:
+/// wherever `MemObjects` says it stored something (`stored`), the broken store must be
+/// refused. Returns the number of such seeds.
+async fn one_step_runs(bug: Bug, stored: Outcome) -> u64 {
+    let mut seeds = 0;
+    for seed in 0..200 {
+        let coverage = contract::agrees_with_model(MemObjects::new(), seed, 1).await;
+        if coverage.unwrap().count(stored) == 0 {
+            continue;
+        }
+        seeds += 1;
+        let answer = contract::agrees_with_model(Broken::new(bug), seed, 1).await;
+        assert!(
+            answer.is_err(),
+            "{bug:?}, seed {seed}: one step stored something, and a store that kept nothing \
+             passed"
+        );
+    }
+    seeds
+}
+
+#[tokio::test]
+async fn a_run_compares_at_the_end_what_it_wrote_and_never_read() {
+    // A long run reads back what it wrote sooner or later. A run of one step doesn't: only
+    // the comparison at the end can see that the store kept nothing.
+    for (bug, stored) in [
+        (Bug::ForgetsRecords, Outcome::SetStored),
+        (Bug::ForgetsObjects, Outcome::PutStored),
+    ] {
+        let seeds = one_step_runs(bug, stored).await;
+        assert!(seeds >= 10, "{bug:?}: only {seeds} seeds stored something");
+    }
+}
+
 #[tokio::test]
 async fn a_broken_store_passes_the_calls_its_bug_does_not_touch() {
     // Each broken store answers like `MemObjects` until its bug shows: a put, a get and a
-    // record on a new key are all fine.
+    // record on a new key are all fine, except that a store that forgets finds nothing.
     for bug in BUGS {
         let store = Broken::new(bug);
         let id = ObjectType::Content.hash(b"fine");
         let answer = store.put(ObjectType::Content, id, b"fine".to_vec()).await;
         assert_eq!(answer.unwrap(), Put::Stored, "{bug:?}");
-        assert_eq!(store.get(id).await.unwrap().unwrap().bytes, b"fine");
+        let found = store.get(id).await.unwrap().map(|stored| stored.bytes);
+        let kept = !matches!(bug, Bug::ForgetsObjects);
+        assert_eq!(found, kept.then(|| b"fine".to_vec()), "{bug:?}");
         let answer = store.set_record(b"k".to_vec(), b"v".to_vec()).await;
         assert_eq!(answer.unwrap(), SetOnce::Stored, "{bug:?}");
-        assert_eq!(store.record(b"k").await.unwrap(), Some(b"v".to_vec()));
+        let kept = !matches!(bug, Bug::ForgetsRecords);
+        let value = store.record(b"k").await.unwrap();
+        assert_eq!(value, kept.then(|| b"v".to_vec()), "{bug:?}");
     }
 }
