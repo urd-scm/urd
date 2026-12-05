@@ -94,3 +94,10 @@ path = "fuzz_targets/file_change_list_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "text_unified"
+path = "fuzz_targets/text_unified.rs"
+test = false
+doc = false
+bench = false
