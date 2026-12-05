@@ -1,5 +1,5 @@
-# Coverage-guided fuzz targets for the decoders of `urd-types` and the merge of `urd-text`,
-# run with `cargo fuzz` (libFuzzer). See README.md.
+# Coverage-guided fuzz targets for the decoders and the tree update of `urd-types` and the
+# merge of `urd-text`, run with `cargo fuzz` (libFuzzer). See README.md.
 #
 # This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
 # `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
@@ -98,6 +98,13 @@ bench = false
 [[bin]]
 name = "text_unified"
 path = "fuzz_targets/text_unified.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree_update"
+path = "fuzz_targets/tree_update.rs"
 test = false
 doc = false
 bench = false
