@@ -263,6 +263,45 @@
 //! names make no natural cut, so that its forced cuts all move, or one whose names all pass
 //! the hash test and whose entries all have one size.
 //!
+//! # Comparing
+//!
+//! [`tree::diff`](crate::tree::diff) compares two stored directories. It follows one law:
+//! **the items are exactly what comparing the two lists of entries gives**, one per name whose
+//! entry differs, in the order of names. An entry that is a directory on both sides, with two
+//! trees, is one item: the comparison does not go into it.
+//!
+//! **The skipping rule.** A comparison walks both layouts at once, each as a reader walks it,
+//! and merges what comes next on each side by key, as two sorted lists of entries are merged.
+//! What comes next on a side is an entry, or a pointer to a node not read yet, which stands for
+//! the entries below it: they start at its key. A pointer is read when its key is not after
+//! what comes next on the other side, the higher node first when two pointers have one key.
+//! And when what comes next on both sides is a pointer, at one key, to a node of the same level
+//! with the same id, **both are passed over, unread, with all below them**.
+//!
+//! Why it is right: the same id is the same bytes, so the entries below the two pointers are
+//! the same. Both sides are at the start of that node, so these entries come next on both
+//! sides, before all the others still to come, which are after them in order. Comparing them
+//! gives nothing, and leaves both sides where comparing the rest gives the rest of the items.
+//!
+//! What follows: in two valid layouts, a node both hold comes next on both sides at once,
+//! before either side has gone into it, and is passed over; a node only one of them holds is
+//! never below a node passed over, so it is read, once. So **a comparison reads exactly the
+//! nodes of each layout that the other does not hold**: nothing when the roots are equal, the
+//! two roots otherwise, and below them only where the layouts differ. Each layout is checked
+//! as it is read, as a reader checks it; what is passed over is not checked.
+//!
+//! **Cost.** Two versions of a directory hold the same nodes but near their differences. The
+//! cut rule decides each cut from one item's key and the size and count of its node so far,
+//! which start at zero at every node's start. So before a difference both versions cut in the
+//! same places. After it, the first cut both make, by chance the next natural cut, puts both
+//! at the start of a node at the same entry, and from there they cut alike up to the next
+//! difference: they fall into step again a node or two after it. Pointers to the same nodes
+//! are the same items, so each level above falls into step the same way. A difference then
+//! costs the nodes on its path, one per level on each side, and one more where it moved a cut:
+//! for two versions of a directory of depth `d` that differ by `k` entries far apart, about
+//! `2 × d × k` objects, fewer when differences share nodes. Two directories that share no node
+//! are read whole, as are two versions whose cuts never fall in step again (see "Updating").
+//!
 //! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
 //! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded
 //! [`TreeShard::Entries`]: crate::tree::TreeShard::Entries
@@ -275,6 +314,7 @@
 //! [`FileChangesBuilder`]: crate::changeset::FileChangesBuilder
 
 mod build;
+mod diff;
 mod read;
 #[cfg(test)]
 mod tests;
@@ -291,10 +331,11 @@ use crate::Hash;
 use crate::cbor::Value;
 use crate::changeset::ChangesetError;
 use crate::object::{self, ObjectError, ObjectType};
-use crate::path::MAX_PATH_LEN;
+use crate::path::{MAX_PATH_LEN, PathError};
 use crate::schema::{self, MapBuilder, MapReader};
 
 pub(crate) use build::{Builder, Built, Kept, Top};
+pub(crate) use diff::Compare;
 pub(crate) use read::{AsyncWalk, Walk, lookup, lookup_async, read_object};
 pub(crate) use update::update;
 
@@ -890,6 +931,106 @@ impl<E: std::error::Error + 'static> std::error::Error for UpdateError<E> {
             Self::Read(error) => Some(error),
             Self::Item { error, .. } => Some(error),
             Self::Absent { .. } | Self::OutOfOrder { .. } => None,
+        }
+    }
+}
+
+/// One of the two maps a comparison reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    /// The first: what was there before.
+    Before,
+    /// The second: what is there after.
+    After,
+}
+
+impl fmt::Display for Side {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Before => "before",
+            Self::After => "after",
+        })
+    }
+}
+
+/// What differs at one key between two maps: what each holds there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change<T> {
+    /// Only the second map holds it.
+    Added(T),
+    /// Only the first map holds it.
+    Removed(T),
+    /// Both hold it, and they differ.
+    Changed {
+        /// What the first map holds.
+        before: T,
+        /// What the second map holds.
+        after: T,
+    },
+}
+
+impl<T> Change<T> {
+    /// What the first map holds, if anything.
+    pub fn before(&self) -> Option<&T> {
+        match self {
+            Self::Removed(before) | Self::Changed { before, .. } => Some(before),
+            Self::Added(_) => None,
+        }
+    }
+
+    /// What the second map holds, if anything.
+    pub fn after(&self) -> Option<&T> {
+        match self {
+            Self::Added(after) | Self::Changed { after, .. } => Some(after),
+            Self::Removed(_) => None,
+        }
+    }
+}
+
+/// Why a comparison of two stored maps failed. A comparison gives nothing after its first
+/// error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffError<E> {
+    /// The store failed, with this error, passed through untouched.
+    Fetch(E),
+    /// An object of one side is missing, or not where the layout of that side puts it.
+    Read {
+        /// The side of the object.
+        side: Side,
+        /// What is wrong.
+        error: ReadError,
+    },
+    /// A file of the trees compared has a path longer than [`MAX_PATH_LEN`]: no tree built
+    /// from changesets has one. Only comparisons of whole trees give it.
+    Path(PathError),
+}
+
+impl<E> DiffError<E> {
+    /// The error of a reader of `side`.
+    pub(crate) fn of(side: Side, error: FetchError<E>) -> Self {
+        match error {
+            FetchError::Fetch(error) => Self::Fetch(error),
+            FetchError::Read(error) => Self::Read { side, error },
+        }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for DiffError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fetch(error) => write!(f, "fetching an object: {error}"),
+            Self::Read { side, error } => write!(f, "{side}: {error}"),
+            Self::Path(error) => write!(f, "a file of the trees has no valid path: {error}"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for DiffError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Fetch(error) => Some(error),
+            Self::Read { error, .. } => Some(error),
+            Self::Path(error) => Some(error),
         }
     }
 }

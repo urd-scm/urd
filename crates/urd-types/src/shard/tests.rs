@@ -10,7 +10,8 @@ use proptest::collection::btree_map;
 use proptest::prelude::*;
 
 use super::{
-    Fetch, Map, NewObject, Node, Params, Walk, encode_node, encoded_len, first_cut, lookup, now,
+    Change, Fetch, Map, NewObject, Node, Params, Walk, encode_node, encoded_len, first_cut, lookup,
+    now,
 };
 use crate::Hash;
 use crate::cbor::Value;
@@ -1061,6 +1062,126 @@ proptest! {
                 check_update(root, &store, &entries, &with_next);
             }
         }
+    }
+}
+
+// Comparisons of stored directories, against a comparison of their lists of entries.
+
+/// What comparing two lists of entries gives: one item per name whose entry differs.
+fn compare_lists(before: &[(Name, Entry)], after: &[(Name, Entry)]) -> Vec<(Name, Change<Entry>)> {
+    let before: BTreeMap<&Name, &Entry> =
+        before.iter().map(|(name, entry)| (name, entry)).collect();
+    let after: BTreeMap<&Name, &Entry> = after.iter().map(|(name, entry)| (name, entry)).collect();
+    let names: BTreeSet<&Name> = before.keys().chain(after.keys()).copied().collect();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let change = match (before.get(name), after.get(name)) {
+                (Some(&&a), Some(&&b)) if a == b => return None,
+                (Some(&&a), Some(&&b)) => Change::Changed {
+                    before: a,
+                    after: b,
+                },
+                (Some(&&a), None) => Change::Removed(a),
+                (None, Some(&&b)) => Change::Added(b),
+                (None, None) => return None,
+            };
+            Some((name.clone(), change))
+        })
+        .collect()
+}
+
+/// The nodes of a stored tree, its root included.
+fn nodes(root: Hash, store: &Store) -> BTreeSet<Hash> {
+    ranges(root, store).into_keys().chain([root]).collect()
+}
+
+/// Compares the trees `before` and `after` of `store` with the small constants, and returns
+/// the items and the hashes read, in order.
+fn run_diff(
+    before: Option<Hash>,
+    after: Option<Hash>,
+    store: &Store,
+) -> (Vec<(Name, Change<Entry>)>, Vec<Hash>) {
+    let mut fetch = Counting {
+        store,
+        asked: Vec::new(),
+    };
+    let mut diff = tree::diff_with(
+        TREE,
+        before.map(TreeId::from_hash),
+        after.map(TreeId::from_hash),
+        &mut fetch,
+    );
+    let mut items = Vec::new();
+    while let Some(item) = now(diff.next()) {
+        items.push(item.unwrap());
+    }
+    (items, fetch.asked)
+}
+
+/// A directory as the tests of comparisons see it: its root, if stored, and its entries.
+type Side<'a> = (Option<Hash>, &'a [(Name, Entry)]);
+
+/// Checks the laws of a comparison of two stored directories, both ways: the items are what
+/// comparing the two lists gives, and the objects read are exactly the nodes of each layout
+/// that the other does not hold, each once.
+fn check_diff((root_a, a): Side<'_>, (root_b, b): Side<'_>, store: &Store) {
+    let layout = |root: Option<Hash>| match root {
+        Some(root) => nodes(root, store),
+        None => BTreeSet::new(),
+    };
+    let (nodes_a, nodes_b) = (layout(root_a), layout(root_b));
+    for ((before, nodes_before, entries_before), (after, nodes_after, entries_after)) in [
+        ((root_a, &nodes_a, a), (root_b, &nodes_b, b)),
+        ((root_b, &nodes_b, b), (root_a, &nodes_a, a)),
+    ] {
+        let (items, read) = run_diff(before, after, store);
+        assert_eq!(items, compare_lists(entries_before, entries_after));
+        let distinct: BTreeSet<Hash> = read.iter().copied().collect();
+        assert_eq!(distinct.len(), read.len(), "an object read twice");
+        let expected: BTreeSet<Hash> = if before == after {
+            BTreeSet::new()
+        } else {
+            nodes_before
+                .symmetric_difference(nodes_after)
+                .copied()
+                .collect()
+        };
+        assert_eq!(
+            distinct, expected,
+            "not exactly the nodes one layout holds and the other does not"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn a_diff_of_two_versions_of_a_directory_is_the_diff_of_their_lists(
+        entries in tree_entries(400),
+        batch in batch(),
+    ) {
+        let edits = batch.edits(&entries);
+        let new = edited(&entries, &edits);
+        let (old, built) = (TreeMap::build(&entries), TreeMap::build(&new));
+        let mut store = store_of(&old.objects);
+        store.extend(store_of(&built.objects));
+        check_diff((old.root, &entries), (built.root, &new), &store);
+        // Against nothing, either way.
+        check_diff((None, &[]), (built.root, &new), &store);
+    }
+
+    #[test]
+    fn a_diff_of_two_unrelated_directories_is_the_diff_of_their_lists(
+        a in tree_entries(400),
+        b in tree_entries(400),
+    ) {
+        let (built_a, built_b) = (TreeMap::build(&a), TreeMap::build(&b));
+        let mut store = store_of(&built_a.objects);
+        store.extend(store_of(&built_b.objects));
+        check_diff((built_a.root, &a), (built_b.root, &b), &store);
     }
 }
 

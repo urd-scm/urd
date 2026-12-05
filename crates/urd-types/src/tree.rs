@@ -24,6 +24,9 @@
 //! form that takes a function returning the bytes at once: [`entries`], [`lookup`],
 //! [`Tree::read`], [`check_layout`].
 //!
+//! [`diff_async`] tells what differs between two stored directories, reading only the nodes
+//! of each layout that the other does not hold; [`diff`] is its form with a function.
+//!
 //! # Encoding
 //!
 //! A map {0: list of items, 1: level}, the list omitted when empty, the level when 0.
@@ -51,6 +54,7 @@
 //! pointers ([`TreeRoot::rollup`]).
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroU8;
 
@@ -62,8 +66,8 @@ use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::Name;
 use crate::schema;
 use crate::shard::{
-    self, AsyncWalk, BuildError, Builder, Built, Fetch, FetchError, LayoutError, Map, MapKind,
-    NewObject, Node, Params, ReadError, Ready, Role, UpdateError, Walk,
+    self, AsyncWalk, BuildError, Builder, Built, Change, Compare, DiffError, Fetch, FetchError,
+    LayoutError, Map, MapKind, NewObject, Node, Params, ReadError, Ready, Role, UpdateError, Walk,
 };
 
 /// The contents of a directory, by name. See the [module documentation](self).
@@ -683,6 +687,92 @@ pub fn update<F: Fetch, S: FnMut(NewObject)>(
 ) -> impl Future<Output = Result<TreeId, UpdateError<F::Error>>> {
     let edits = edits.into_iter().collect();
     update_with(Params::of(MapKind::Tree), root, edits, fetch, sink)
+}
+
+/// What differs between the directories `before` and `after`, read with `read`, which gives
+/// the bytes of an object from its hash: one item per name whose entry differs, in the order
+/// of names. `None` is the directory with no entry.
+///
+/// The items are exactly what comparing the two lists of entries gives. An entry that is a
+/// directory on both sides, with two trees, is one item, [`Change::Changed`]: this does not
+/// go into it.
+///
+/// It reads only the nodes of each layout that the other does not hold: nothing if the two
+/// ids are equal, and for two versions of one directory about one node per level and side
+/// for each difference (see "Comparing" in [`shard`]). It checks what it reads as
+/// [`entries`] does; what it does not read, it does not check. After an error, it gives
+/// nothing more.
+///
+/// The errors are [`DiffError::Read`], which says on which side an object is missing or
+/// wrong.
+pub fn diff<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    read: R,
+) -> TreeDiff<R> {
+    TreeDiff {
+        diff: diff_async(before, after, Ready(read)),
+    }
+}
+
+/// The iterator of [`diff`].
+pub struct TreeDiff<R> {
+    diff: AsyncTreeDiff<Ready<R>>,
+}
+
+impl<R: FnMut(Hash) -> Option<Vec<u8>>> Iterator for TreeDiff<R> {
+    type Item = Result<(Name, Change<Entry>), DiffError<Infallible>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        shard::now(self.diff.next())
+    }
+}
+
+/// What differs between the directories `before` and `after`, read from a store that may
+/// wait: as [`diff`], the same items, reading the same objects. An iterator can't wait, so
+/// the comparison is a type with an `async` [`next`](AsyncTreeDiff::next).
+pub fn diff_async<F: Fetch>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    fetch: F,
+) -> AsyncTreeDiff<F> {
+    diff_with(Params::of(MapKind::Tree), before, after, fetch)
+}
+
+/// [`diff_async`] with the constants `params`.
+pub(crate) fn diff_with<F: Fetch>(
+    params: Params,
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    fetch: F,
+) -> AsyncTreeDiff<F> {
+    AsyncTreeDiff {
+        compare: Compare::new(
+            params,
+            before.map(|id| id.hash()),
+            after.map(|id| id.hash()),
+        ),
+        fetch,
+    }
+}
+
+/// The comparison of [`diff_async`].
+pub struct AsyncTreeDiff<F> {
+    compare: Compare<TreeMap>,
+    fetch: F,
+}
+
+impl<F: Fetch> AsyncTreeDiff<F> {
+    /// The next name whose entry differs, and what each side holds there; `None` at the end.
+    /// After an error, `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::Fetch`] if the store fails, [`DiffError::Read`] if an object is missing
+    /// or the objects are not a valid layout, with the side of that object.
+    pub async fn next(&mut self) -> Option<Result<(Name, Change<Entry>), DiffError<F::Error>>> {
+        self.compare.next(&mut self.fetch).await
+    }
 }
 
 /// [`update`] with the constants `params`.
