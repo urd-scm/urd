@@ -39,8 +39,9 @@
 //!
 //! A node decodes alone as [`shard`](crate::shard) says, and also refuses two neighbours of
 //! which the first is changed, not deleted, and contains the second. The top node of a
-//! sharded list is a node of pointers with at least two of them: a reader checks that, since
-//! a node below the top may have one pointer.
+//! sharded list is a node of pointers, at least two, which carry more than [`LIMIT`] bytes of
+//! changes: a reader checks that, since a node below the top may have one pointer and few
+//! changes.
 //!
 //! **The patch id** of an inline list is the hash of its encoding, as it always was; of a
 //! sharded list, the hash of the bytes of its top node, envelope included

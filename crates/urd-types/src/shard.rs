@@ -94,7 +94,8 @@
 //!   most `LIMIT − largest item` bytes. With its envelope and the heads of its map and list,
 //!   no object passes 65,536 bytes;
 //! - a sharded map has at least two nodes at level 0, since its entries pass the limit that
-//!   bounds one node, and so its root has at least two pointers;
+//!   bounds one node, and so its root has at least two pointers, which carry more than
+//!   [`LIMIT`] bytes of entries;
 //! - every node but the last of its level ends at a cut (it is **closed**), and no node
 //!   contains a cut before its last item;
 //! - above level 0, a closed node holds at least two pointers (a forced cut needs more bytes
@@ -146,7 +147,8 @@
 //!   ([`ShardError::PointerAtLevelZero`], [`ShardError::EntryAboveLevelZero`]), and a pointer
 //!   counts at least one entry ([`ShardError::ZeroCount`]);
 //! - a shard or a file-change node is never empty ([`ShardError::Empty`]), and the root of a
-//!   sharded tree has at least two pointers ([`ShardError::TooFewPointers`]);
+//!   sharded tree has at least two pointers ([`ShardError::TooFewPointers`]), which carry more
+//!   than [`LIMIT`] bytes of entries ([`ShardError::TooSmall`]): a smaller map must be flat;
 //! - the sizes of the items sum to at most [`LIMIT`], in a flat map too
 //!   ([`ShardError::TooLarge`], and for inline file changes
 //!   [`ChangesetError::InlineTooLarge`]): a
@@ -165,10 +167,14 @@
 //! - that every node but the last of its level is **closed**: the cut rule ends it at its last
 //!   item. The last node of each level is the one the root reaches through last pointers only;
 //! - that a node's keys all come before the first key of the next pointer;
-//! - having read every entry of a sharded map, that their sizes pass [`LIMIT`]: a smaller map
-//!   must be flat;
-//! - for file changes, that the top node is a node of pointers with at least two of them,
-//!   which its type can't say, since a node below the top may hold one pointer.
+//! - for file changes, what the root of a tree shows alone: that the top node is a node of
+//!   pointers, at least two, which carry more than [`LIMIT`] bytes of changes. Its type can't
+//!   say it, since a node below the top may hold one pointer and few changes.
+//!
+//! The root alone shows that a sharded map is too large to be flat, so a lookup, which reads
+//! one node per level, refuses a map that should be flat as a whole read does. A whole read
+//! has checked, besides, that the root's pointers carry the size of the entries: each
+//! pointer carries the size of its node.
 //!
 //! So reading a whole map checks its whole layout. But the definition is simpler: **a layout
 //! is right exactly when building it again from its entries gives the same root**.
@@ -458,6 +464,12 @@ pub enum ShardError {
         /// The sum of the sizes of the items.
         size: usize,
     },
+    /// The root of a sharded tree whose pointers carry at most [`LIMIT`] bytes of entries: a
+    /// map this small is flat.
+    TooSmall {
+        /// The sum of the sizes of the entries the pointers carry, saturating.
+        size: u64,
+    },
     /// The cut rule ends the node before its last item.
     EarlyCut {
         /// The position of the item that ends the node, from 0.
@@ -493,6 +505,11 @@ impl fmt::Display for ShardError {
             Self::TooLarge { size } => write!(
                 f,
                 "items of {size} bytes in all, more than {LIMIT}: a map this large is sharded"
+            ),
+            Self::TooSmall { size } => write!(
+                f,
+                "a sharded root over entries of {size} bytes in all, at most {LIMIT}: a map \
+                 this small is flat"
             ),
             Self::EarlyCut { index } => {
                 write!(
@@ -628,8 +645,9 @@ pub enum LayoutError {
     NotClosed,
     /// A key of the node comes at or after the first key of the next pointer.
     OutOfOrder,
-    /// A sharded map whose entries fit in one object: it must be flat. For a list of file
-    /// changes, also a top node of level 0.
+    /// The top node of a list of file changes that holds changes (level 0), or pointers that
+    /// carry at most [`LIMIT`] bytes of changes: a list this small must be inline. A tree's
+    /// root shows it alone ([`ShardError::TooSmall`]).
     Flat,
     /// The top node of a list of file changes with one pointer: the node it names is the
     /// top.
@@ -738,13 +756,18 @@ pub(crate) fn node_from_value<M: Map>(
 pub(crate) enum Role {
     /// A whole map in one list: a flat tree, or the inline file changes of a changeset.
     Flat,
-    /// The root of a sharded tree: it has a level, and at least two pointers.
-    Root,
+    /// The root of a sharded tree: it has a level, and at least two pointers, which carry
+    /// more than [`LIMIT`] bytes of entries.
+    Root {
+        /// The sum of the sizes of the entries the pointers carry.
+        entries_size: u64,
+    },
     /// Any other node: a tree shard, or a node of a list of file changes.
     Node,
 }
 
-/// Checks the rules of one node that need only the keys and sizes of its items: not empty,
+/// Checks the rules of one node that need only the keys and sizes of its items, and for a
+/// root the size of the entries below it: not empty, a root not small enough to be flat,
 /// within the limit, and, but for a flat map, no early cut.
 pub(crate) fn check_node(
     params: Params,
@@ -753,9 +776,12 @@ pub(crate) fn check_node(
     items: &[(&[u8], usize)],
 ) -> Result<(), ShardError> {
     match role {
-        Role::Root if items.len() < 2 => return Err(ShardError::TooFewPointers),
+        Role::Root { .. } if items.len() < 2 => return Err(ShardError::TooFewPointers),
+        Role::Root { entries_size } if entries_size <= params.limit as u64 => {
+            return Err(ShardError::TooSmall { size: entries_size });
+        }
         Role::Node if items.is_empty() => return Err(ShardError::Empty),
-        Role::Flat | Role::Root | Role::Node => {}
+        Role::Flat | Role::Root { .. } | Role::Node => {}
     }
     let size = items.iter().map(|&(_, size)| size).sum();
     if size > params.limit {
