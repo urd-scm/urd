@@ -8,9 +8,10 @@ use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
-use urd_env::sim::{CrashMode, DiskFaults, SECTOR_SIZE, Sim, SimEnv, SimError};
+use urd_env::sim::{CrashMode, DiskFaults, SECTOR_SIZE, Sim, SimEnv, SimError, SimFile};
 use urd_env::{Env, File, Fs, OpenOptions};
 
 /// Runs `script` once on the host `h` of a simulation, then crashes the host and returns the
@@ -60,7 +61,7 @@ fn read(sim: &Sim<'_>, path: &str) -> Option<Vec<u8>> {
 }
 
 /// A directory `/d` and an empty file `/d/log`, both durable.
-fn durable_empty_log(env: &SimEnv) -> io::Result<urd_env::sim::SimFile> {
+fn durable_empty_log(env: &SimEnv) -> io::Result<SimFile> {
     let fs = env.fs();
     fs.create_dir_all(Path::new("/d"))?;
     fs.sync_dir(Path::new("/"))?;
@@ -84,9 +85,9 @@ fn synced_data_and_entries_survive_a_crash() {
 }
 
 #[test]
-fn a_sync_in_blocking_work_is_durable_only_once_the_work_returns() {
-    // A sync takes its time, and a crash meanwhile may lose what it syncs; once the call
-    // has returned, never. A sync outside blocking work counts at once (see above).
+fn a_sync_in_blocking_work_is_durable_only_once_it_has_returned() {
+    // A sync takes its time, and a crash meanwhile may lose what it syncs; once it has
+    // returned, never. A sync outside blocking work counts at once (see above).
     let faults = DiskFaults {
         min_sync_latency: Duration::from_millis(50),
         max_sync_latency: Duration::from_millis(50),
@@ -446,7 +447,7 @@ fn hosts_have_their_own_disks() {
 
 #[test]
 fn a_handle_from_before_a_crash_is_refused() {
-    let kept: Rc<RefCell<Option<(SimEnv, urd_env::sim::SimFile)>>> = Rc::default();
+    let kept: Rc<RefCell<Option<(SimEnv, SimFile)>>> = Rc::default();
     let stash = kept.clone();
     let mut sim = run_on_host(1, DiskFaults::default(), move |env| {
         let stash = stash.clone();
@@ -515,7 +516,7 @@ async fn setup_file(env: SimEnv) -> io::Result<()> {
     file.sync_data()
 }
 
-fn open_log(env: &SimEnv) -> urd_env::sim::SimFile {
+fn open_log(env: &SimEnv) -> SimFile {
     env.fs()
         .open(Path::new("/d/log"), &OpenOptions::read_write())
         .unwrap()
@@ -690,4 +691,525 @@ fn corruption_flips_one_durable_byte() {
         None,
         "missing"
     );
+}
+
+// ----- a crash inside blocking work, and lengths in order -----
+
+const fn ms(millis: u64) -> Duration {
+    Duration::from_millis(millis)
+}
+
+/// Both crash modes, for the tests that sweep them.
+const MODES: [CrashMode; 2] = [CrashMode::Prefix, CrashMode::AnySubset];
+
+/// The seeds of a sweep over the time of a crash.
+const SWEEP_SEEDS: u64 = 300;
+
+/// A disk whose operations take milliseconds, so that a crash at each step of the
+/// simulation falls at another point of a blocking work: 1 to 3 ms an operation, 2 to 6 ms
+/// a sync.
+fn slow_disk(mode: CrashMode) -> DiskFaults {
+    DiskFaults {
+        min_latency: ms(1),
+        max_latency: ms(3),
+        min_sync_latency: ms(2),
+        max_sync_latency: ms(6),
+        crash_mode: mode,
+        ..DiskFaults::default()
+    }
+}
+
+/// A disk whose operations, syncs included, take 10 ms each.
+fn steady_disk(mode: CrashMode) -> DiskFaults {
+    DiskFaults {
+        min_latency: ms(10),
+        max_latency: ms(10),
+        min_sync_latency: ms(10),
+        max_sync_latency: ms(10),
+        crash_mode: mode,
+        ..DiskFaults::default()
+    }
+}
+
+/// When a sweep cuts the power, for `seed`: each millisecond from 1 to 30 in turn, so
+/// that crashes fall all along a blocking work of [`slow_disk`], and after it.
+fn crash_time(seed: u64) -> Duration {
+    ms(1 + seed % 30)
+}
+
+/// Runs `setup` on the host `h`, outside blocking work, where it takes no time; then `work`
+/// as one blocking work, from the start of the simulation; cuts the power `crash_at` after
+/// the start, and returns the simulation, to look at what its disk kept.
+fn crash_during<S, W>(
+    seed: u64,
+    faults: DiskFaults,
+    setup: S,
+    work: W,
+    crash_at: Duration,
+) -> Sim<'static>
+where
+    S: Fn(&SimEnv) -> io::Result<()> + 'static,
+    W: Fn(&SimEnv) -> io::Result<()> + Send + Sync + 'static,
+{
+    let setup = Rc::new(setup);
+    let work = Arc::new(work);
+    let mut sim = Sim::new(seed);
+    sim.host("h", move |env| {
+        let (setup, work) = (setup.clone(), work.clone());
+        async move {
+            setup(&env)?;
+            let inside = env.clone();
+            env.blocking(move || work(&inside)).await?;
+            std::future::pending().await
+        }
+    })
+    .unwrap();
+    sim.set_disk_faults("h", faults).unwrap();
+    sim.run_for(crash_at).unwrap();
+    sim.crash("h").unwrap();
+    sim
+}
+
+/// The durable directory `/d`.
+fn durable_d(env: &SimEnv) -> io::Result<()> {
+    env.fs().create_dir_all(Path::new("/d"))?;
+    env.fs().sync_dir(Path::new("/"))
+}
+
+/// The durable directory `/d`, with a durable empty file at each of `names`.
+fn durable_files(env: &SimEnv, names: &[&str]) -> io::Result<()> {
+    durable_d(env)?;
+    for name in names {
+        let file = env.fs().open(Path::new(name), &OpenOptions::create_new())?;
+        file.sync_data()?;
+    }
+    env.fs().sync_dir(Path::new("/d"))
+}
+
+const A: [u8; 700] = [b'a'; 700];
+const B: [u8; 700] = [b'b'; 700];
+
+/// `write A; sync; write B` in blocking work: A in the file `a`, then B after A in the same
+/// file, or in the file `b`.
+fn write_sync_write(env: &SimEnv, a: &str, b: Option<&str>) -> io::Result<()> {
+    let fs = env.fs();
+    let file = fs.open(Path::new(a), &OpenOptions::read_write())?;
+    file.write_all_at(&A, 0)?;
+    file.sync_data()?;
+    match b {
+        None => file.write_all_at(&B, A.len() as u64),
+        Some(b) => fs
+            .open(Path::new(b), &OpenOptions::read_write())?
+            .write_all_at(&B, 0),
+    }
+}
+
+/// How many bytes of A and of B a crash left: A in the file `a`, B after it or in `b`.
+fn a_and_b(sim: &Sim<'_>, a: &str, b: Option<&str>) -> (usize, usize) {
+    let in_a = read(sim, a).unwrap();
+    let in_b = match b {
+        None => in_a.get(A.len()..).unwrap_or_default().to_vec(),
+        Some(b) => read(sim, b).unwrap(),
+    };
+    let count = |bytes: &[u8], byte| bytes.iter().map(|&x| usize::from(x == byte)).sum::<usize>();
+    (count(&in_a, b'a'), count(&in_b, b'b'))
+}
+
+#[test]
+fn a_write_after_a_sync_in_blocking_work_never_survives_without_what_the_sync_covered() {
+    // B is issued only once the sync of A has returned, so a crash never keeps B and loses
+    // A, wherever it cuts the work.
+    for b in [Some("/d/b"), None] {
+        for mode in MODES {
+            for seed in 0..SWEEP_SEEDS {
+                let sim = crash_during(
+                    seed,
+                    slow_disk(mode),
+                    |env| durable_files(env, &["/d/a", "/d/b"]),
+                    move |env| write_sync_write(env, "/d/a", b),
+                    crash_time(seed),
+                );
+                let (a, kept_b) = a_and_b(&sim, "/d/a", b);
+                assert!(
+                    kept_b == 0 || a == A.len(),
+                    "{mode:?}, B in {b:?}, seed {seed}: {kept_b} bytes of B with {a} of A"
+                );
+            }
+        }
+    }
+}
+
+const CONTENT: [u8; 1400] = [b'c'; 1400];
+
+#[test]
+fn a_file_renamed_into_place_after_its_sync_is_never_seen_without_its_content() {
+    for mode in MODES {
+        let mut seen = 0;
+        for seed in 0..SWEEP_SEEDS {
+            let sim = crash_during(
+                seed,
+                slow_disk(mode),
+                durable_d,
+                |env| {
+                    let fs = env.fs();
+                    let tmp = fs.open(Path::new("/d/tmp"), &OpenOptions::create_new())?;
+                    tmp.write_all_at(&CONTENT, 0)?;
+                    tmp.sync_data()?;
+                    fs.rename(Path::new("/d/tmp"), Path::new("/d/final"))?;
+                    fs.sync_dir(Path::new("/d"))
+                },
+                crash_time(seed),
+            );
+            let found = read(&sim, "/d/final");
+            assert!(
+                found.is_none() || found.as_deref() == Some(&CONTENT[..]),
+                "{mode:?}, seed {seed}: {:?} bytes in /d/final",
+                found.map(|bytes| bytes.len())
+            );
+            seen += usize::from(found.is_some());
+        }
+        assert!(seen > 0, "{mode:?}: the rename never survived");
+    }
+}
+
+const OLD: [u8; 1000] = [b's'; 1000];
+
+/// The durable directory `/d`, with the durable file `/d/f` holding [`OLD`].
+fn durable_old(env: &SimEnv) -> io::Result<()> {
+    durable_d(env)?;
+    let file = env
+        .fs()
+        .open(Path::new("/d/f"), &OpenOptions::create_new())?;
+    file.write_all_at(&OLD, 0)?;
+    file.sync_data()?;
+    env.fs().sync_dir(Path::new("/d"))
+}
+
+fn open_f(env: &SimEnv) -> io::Result<SimFile> {
+    env.fs().open(Path::new("/d/f"), &OpenOptions::read_write())
+}
+
+// What a crash may still do: the disk is no kinder than a real one.
+
+#[test]
+fn a_crash_in_write_sync_write_may_lose_both_keep_a_alone_or_keep_both() {
+    for mode in MODES {
+        let mut outcomes = BTreeSet::new();
+        for seed in 0..SWEEP_SEEDS {
+            let sim = crash_during(
+                seed,
+                slow_disk(mode),
+                |env| durable_files(env, &["/d/a", "/d/b"]),
+                |env| write_sync_write(env, "/d/a", Some("/d/b")),
+                crash_time(seed),
+            );
+            outcomes.insert(a_and_b(&sim, "/d/a", Some("/d/b")));
+        }
+        for wanted in [(0, 0), (A.len(), 0), (A.len(), B.len())] {
+            assert!(
+                outcomes.contains(&wanted),
+                "{mode:?}: {wanted:?} never happens: {outcomes:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn any_subset_may_keep_an_overwrite_and_lose_an_append_made_before_it() {
+    let mut seen = 0;
+    for seed in 0..SWEEP_SEEDS {
+        let sim = crash_during(
+            seed,
+            slow_disk(CrashMode::AnySubset),
+            durable_old,
+            |env| {
+                let file = open_f(env)?;
+                file.write_all_at(&[b'1'; 700], OLD.len() as u64)?;
+                file.write_all_at(&[b'2'; 100], 0)
+            },
+            crash_time(seed),
+        );
+        let kept = read(&sim, "/d/f").unwrap();
+        let overwritten = kept.len() == OLD.len()
+            && kept[..100] == [b'2'; 100]
+            && kept[100..].iter().all(|&b| b == b's');
+        seen += usize::from(overwritten);
+    }
+    assert!(seen > 0, "the overwrite never survives alone");
+}
+
+#[test]
+fn any_subset_may_keep_either_of_two_overwrites_both_or_none() {
+    let mut outcomes = BTreeSet::new();
+    for seed in 0..SWEEP_SEEDS {
+        let sim = crash_during(
+            seed,
+            slow_disk(CrashMode::AnySubset),
+            durable_old,
+            |env| {
+                let file = open_f(env)?;
+                // Neither crosses a sector boundary, so neither is torn.
+                file.write_all_at(&[b'1'; 100], 0)?;
+                file.write_all_at(&[b'2'; 100], 600)
+            },
+            crash_time(seed),
+        );
+        let kept = read(&sim, "/d/f").unwrap();
+        assert_eq!(kept.len(), OLD.len(), "seed {seed}");
+        let first = kept[..100] == [b'1'; 100];
+        let second = kept[600..700] == [b'2'; 100];
+        assert!(first || kept[..100] == OLD[..100], "seed {seed}");
+        assert!(second || kept[600..700] == OLD[600..700], "seed {seed}");
+        outcomes.insert((first, second));
+    }
+    assert_eq!(outcomes.len(), 4, "{outcomes:?}");
+}
+
+#[test]
+fn a_new_file_renamed_into_place_without_a_sync_of_its_directory_may_lose_the_rename() {
+    for mode in MODES {
+        let mut outcomes = BTreeSet::new();
+        for seed in 0..100 {
+            // Long after the work: the rename was issued.
+            let sim = crash_during(
+                seed,
+                slow_disk(mode),
+                durable_d,
+                |env| {
+                    let fs = env.fs();
+                    let tmp = fs.open(Path::new("/d/tmp"), &OpenOptions::create_new())?;
+                    tmp.write_all_at(&CONTENT, 0)?;
+                    tmp.sync_data()?;
+                    fs.rename(Path::new("/d/tmp"), Path::new("/d/final"))
+                },
+                ms(40),
+            );
+            let found = read(&sim, "/d/final");
+            assert!(
+                found.is_none() || found.as_deref() == Some(&CONTENT[..]),
+                "{mode:?}, seed {seed}"
+            );
+            outcomes.insert(found.is_some());
+        }
+        assert_eq!(outcomes, BTreeSet::from([false, true]), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_rename_may_survive_without_the_content_when_no_sync_of_the_file_came_before() {
+    // A real state, and a real bug of whoever relies on the rename alone.
+    for mode in MODES {
+        let mut emptied = 0;
+        for seed in 0..100 {
+            let sim = crash_during(
+                seed,
+                slow_disk(mode),
+                durable_d,
+                |env| {
+                    let fs = env.fs();
+                    let tmp = fs.open(Path::new("/d/tmp"), &OpenOptions::create_new())?;
+                    tmp.write_all_at(&CONTENT, 0)?;
+                    fs.rename(Path::new("/d/tmp"), Path::new("/d/final"))?;
+                    fs.sync_dir(Path::new("/d"))
+                },
+                ms(40),
+            );
+            let found = read(&sim, "/d/final").unwrap();
+            emptied += usize::from(found != CONTENT);
+        }
+        assert!(emptied > 0, "{mode:?}: the content always survived");
+    }
+}
+
+// Works in flight together, and the end of a process.
+
+/// The first power loss of the trace.
+fn power_loss(sim: &Sim<'_>) -> String {
+    sim.trace()
+        .events()
+        .iter()
+        .find(|event| event.detail.starts_with("power loss"))
+        .unwrap()
+        .detail
+        .clone()
+}
+
+/// Where the power loss of `sim` cut each blocking work in flight: `issued/operations`.
+fn cuts(sim: &Sim<'_>) -> Vec<String> {
+    let detail = power_loss(sim);
+    detail
+        .trim_start_matches("power loss: ")
+        .split("; ")
+        .filter(|part| part.starts_with("blocking work"))
+        .filter_map(|part| part.split(": ").nth(1))
+        .filter_map(|cut| cut.split(' ').next())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_power_loss_says_where_it_cut_the_work_in_flight() {
+    // Five operations of 10 ms each, from the start: the first three were done at 35 ms.
+    let sim = crash_during(
+        1,
+        steady_disk(CrashMode::Prefix),
+        |env| durable_files(env, &["/d/a", "/d/b"]),
+        |env| write_sync_write(env, "/d/a", Some("/d/b")),
+        ms(35),
+    );
+    assert_eq!(cuts(&sim), ["3/5"], "{}", power_loss(&sim));
+    assert_eq!(a_and_b(&sim, "/d/a", Some("/d/b")), (A.len(), 0));
+}
+
+#[test]
+fn works_that_sleep_at_the_same_time_are_each_cut_at_their_own_point() {
+    for mode in MODES {
+        let mut apart = 0;
+        for seed in 0..SWEEP_SEEDS {
+            let mut sim = Sim::new(seed);
+            sim.host("h", |env| async move {
+                durable_files(&env, &["/d/a1", "/d/b1", "/d/a2", "/d/b2"])?;
+                let second = env.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ms(3)).await;
+                    let inside = second.clone();
+                    second
+                        .blocking(move || write_sync_write(&inside, "/d/a2", Some("/d/b2")))
+                        .await
+                });
+                let inside = env.clone();
+                env.blocking(move || write_sync_write(&inside, "/d/a1", Some("/d/b1")))
+                    .await?;
+                std::future::pending().await
+            })
+            .unwrap();
+            sim.set_disk_faults("h", slow_disk(mode)).unwrap();
+            sim.run_for(crash_time(seed)).unwrap();
+            sim.crash("h").unwrap();
+            for (a, b) in [("/d/a1", "/d/b1"), ("/d/a2", "/d/b2")] {
+                let (in_a, in_b) = a_and_b(&sim, a, Some(b));
+                assert!(
+                    in_b == 0 || in_a == A.len(),
+                    "{mode:?}, seed {seed}: {in_b} bytes of {b} with {in_a} of {a}"
+                );
+            }
+            let cut = cuts(&sim);
+            apart += usize::from(cut.len() == 2 && cut[0] != cut[1]);
+        }
+        assert!(
+            apart > 0,
+            "{mode:?}: two works never cut at different points"
+        );
+    }
+}
+
+#[test]
+fn an_operation_that_another_sync_made_durable_was_issued_with_all_before_it() {
+    // The work `write A; sync; write B` takes 10 ms an operation. Another work syncs B's
+    // file, and returns, while the first still sleeps: B is durable, so it was issued, and
+    // so the sync of A had returned before.
+    for mode in MODES {
+        for seed in 0..100 {
+            let mut sim = Sim::new(seed);
+            sim.host("h", |env| async move {
+                durable_files(&env, &["/d/a", "/d/b"])?;
+                let other = env.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ms(1)).await;
+                    let fs = other.fs().clone();
+                    other
+                        .blocking(move || {
+                            let file = fs.open(Path::new("/d/b"), &OpenOptions::read_write())?;
+                            file.sync_data()
+                        })
+                        .await
+                });
+                let inside = env.clone();
+                env.blocking(move || write_sync_write(&inside, "/d/a", Some("/d/b")))
+                    .await?;
+                std::future::pending().await
+            })
+            .unwrap();
+            sim.set_disk_faults("h", steady_disk(mode)).unwrap();
+            // After the other work returned, before the sync of A had.
+            sim.run_for(ms(23 + seed % 6)).unwrap();
+            sim.crash("h").unwrap();
+            assert_eq!(
+                a_and_b(&sim, "/d/a", Some("/d/b")),
+                (A.len(), B.len()),
+                "{mode:?}, seed {seed}: {}",
+                power_loss(&sim)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_directory_change_made_after_one_that_was_never_issued_is_lost_with_it() {
+    // A work creates `/d/x` as its second operation, of 10 ms each; another renames it to
+    // `/d/y` in the meantime. A crash before the creation was issued loses the rename too.
+    for mode in MODES {
+        for seed in 0..100 {
+            let mut sim = Sim::new(seed);
+            sim.host("h", |env| async move {
+                durable_d(&env)?;
+                let other = env.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ms(1)).await;
+                    let fs = other.fs().clone();
+                    other
+                        .blocking(move || fs.rename(Path::new("/d/x"), Path::new("/d/y")))
+                        .await
+                });
+                let fs = env.fs().clone();
+                env.blocking(move || {
+                    fs.metadata(Path::new("/d"))?;
+                    fs.open(Path::new("/d/x"), &OpenOptions::create_new())
+                })
+                .await?;
+                std::future::pending().await
+            })
+            .unwrap();
+            sim.set_disk_faults("h", steady_disk(mode)).unwrap();
+            sim.run_for(ms(13 + seed % 6)).unwrap();
+            sim.crash("h").unwrap();
+            assert_eq!(read(&sim, "/d/y"), None, "{mode:?}, seed {seed}");
+            assert_eq!(read(&sim, "/d/x"), None, "{mode:?}, seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn a_sync_that_returned_holds_when_the_process_stops_before_its_work_returns() {
+    // A process that stops, here a restart, leaves the machine running: the work in flight
+    // had issued its operations, and its syncs hold through a later crash.
+    for mode in MODES {
+        for seed in 0..100 {
+            let boots = Rc::new(Cell::new(0));
+            let counter = boots.clone();
+            let mut sim = Sim::new(seed);
+            sim.host("h", move |env| {
+                counter.set(counter.get() + 1);
+                let first = counter.get() == 1;
+                async move {
+                    if first {
+                        durable_files(&env, &["/d/a", "/d/b"])?;
+                        let inside = env.clone();
+                        env.blocking(move || write_sync_write(&inside, "/d/a", Some("/d/b")))
+                            .await?;
+                    }
+                    std::future::pending().await
+                }
+            })
+            .unwrap();
+            sim.set_disk_faults("h", slow_disk(mode)).unwrap();
+            sim.run_for(crash_time(seed)).unwrap();
+            sim.restart("h").unwrap();
+            sim.run_for(ms(5)).unwrap();
+            sim.crash("h").unwrap();
+            assert_eq!(boots.get(), 2);
+            let (a, _) = a_and_b(&sim, "/d/a", Some("/d/b"));
+            assert_eq!(a, A.len(), "{mode:?}, seed {seed}");
+        }
+    }
 }

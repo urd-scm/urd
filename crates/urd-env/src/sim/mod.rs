@@ -46,9 +46,11 @@
 //! # What the simulation does not model
 //!
 //! A bug that needs one of these to show will not be found here:
-//! - **Blocking work is one indivisible step.** [`Env::blocking`] runs its work inline, from
-//!   start to end, so two pieces of blocking work never interleave, and races between them,
-//!   or between them and async tasks, are not explored.
+//! - **Blocking work is one indivisible step for other tasks.** [`Env::blocking`] runs its
+//!   work inline, from start to end, so two pieces of blocking work never interleave, other
+//!   tasks see all of a work at once, and races between them, or between them and async
+//!   tasks, are not explored. Only a crash sees a work under way: it cuts the work where
+//!   its disk time had got to (see [`DiskFaults`]).
 //! - **No real parallelism.** Everything runs on one thread; interleavings happen only at
 //!   `.await` points.
 //! - **One journal per host for directory changes.** A sync of one directory makes durable
@@ -112,6 +114,7 @@ mod locks;
 mod net;
 mod rng;
 mod trace;
+mod work;
 
 use std::fmt;
 use std::future::Future;
@@ -129,6 +132,7 @@ pub use trace::{Event, EventKind, Trace};
 use crate::Env;
 use disk::{Cost, Disk, SyncPoint};
 use locks::{Holder, Locks};
+use work::Works;
 
 /// Why a simulation failed, or a harness call was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,12 +190,9 @@ struct HostState {
     faults: DiskFaults,
     /// Bumped at each crash and boot, to refuse the handles of a previous life.
     generation: u64,
-    /// Disk time spent and not yet slept: see [`Env::blocking`].
-    latency_due: Duration,
-    /// Set while blocking work runs, when syncs wait for the work's end to take effect.
-    in_blocking: bool,
-    /// The syncs of the blocking work that runs, or sleeps.
-    syncs_due: Vec<SyncPoint>,
+    /// The blocking work that runs, and the work that sleeps its disk time: see
+    /// [`Env::blocking`].
+    works: Works,
     /// Set while turmoil drops the host's runtime.
     tearing_down: bool,
     /// The file locks of this life: memory of the process, gone with it.
@@ -200,13 +201,13 @@ struct HostState {
 
 impl HostState {
     /// Ends this life of the host: its handles go stale, and its locks are released.
-    /// Returns those, in the order they were taken, for the trace.
+    /// Returns those, in the order they were taken, for the trace. The process is gone, not
+    /// the machine, so its blocking work in flight had issued its operations, and its syncs
+    /// hold. A crash takes that work before, to cut it.
     #[must_use]
     fn end_life(&mut self) -> Vec<(u64, Holder)> {
         self.generation += 1;
-        self.latency_due = Duration::ZERO;
-        self.in_blocking = false;
-        self.syncs_due.clear();
+        self.works.finish_all(&mut self.disk);
         self.locks.release_all()
     }
 }
@@ -297,18 +298,16 @@ pub(crate) struct DiskCtx<'a> {
     locks: &'a mut Locks,
     rng: &'a mut SimRng,
     faults: &'a DiskFaults,
-    /// Where syncs wait for the end of the blocking work; `None` outside blocking work.
-    syncs_due: Option<&'a mut Vec<SyncPoint>>,
+    /// The sync the operation made, which takes effect when it returns.
+    synced: Option<SyncPoint>,
     injected: bool,
 }
 
 impl DiskCtx<'_> {
-    /// Makes `point` durable: once the blocking work returns, or now outside blocking work.
+    /// Makes `point` durable when the operation returns: at once outside blocking work,
+    /// once its time has passed inside.
     fn sync(&mut self, point: SyncPoint) {
-        match &mut self.syncs_due {
-            Some(due) => due.push(point),
-            None => self.disk.commit(point),
-        }
+        self.synced = Some(point);
     }
 
     fn inject(&mut self, probability: f64, what: &'static str) -> io::Result<()> {
@@ -388,21 +387,31 @@ impl HostHandle {
             return Err(stale());
         }
         host.disk.set_now(now);
+        let number = host.disk.begin();
         // Only blocking work sleeps: outside it, an operation takes no simulated time.
-        if host.in_blocking {
+        let latency = host.works.is_running().then(|| {
             let (min, max) = host.faults.latency(cost);
-            host.latency_due += host.disk_rng.duration(min, max);
-        }
+            host.disk_rng.duration(min, max)
+        });
         let mut ctx = DiskCtx {
             disk: &mut host.disk,
             locks: &mut host.locks,
             rng: &mut host.disk_rng,
             faults: &host.faults,
-            syncs_due: host.in_blocking.then_some(&mut host.syncs_due),
+            synced: None,
             injected: false,
         };
         let result = op(&mut ctx);
-        let kind = if ctx.injected {
+        let (injected, synced) = (ctx.injected, ctx.synced);
+        match latency {
+            Some(latency) => host.works.record(number, latency, synced),
+            None => {
+                if let Some(point) = synced {
+                    host.works.commit(&mut host.disk, point);
+                }
+            }
+        }
+        let kind = if injected {
             EventKind::Fault
         } else {
             EventKind::Disk
@@ -458,37 +467,29 @@ impl HostHandle {
             .map(f)
     }
 
-    /// Runs `work` as blocking work: its syncs wait for [`Self::finish_blocking`].
-    fn run_blocking<T>(&self, work: impl FnOnce() -> T) -> T {
+    /// Runs `work` as blocking work: its operations take time, and its syncs wait for
+    /// [`Self::finish_blocking`]. Returns its value, and its number and disk time, to sleep.
+    fn run_blocking<T>(&self, work: impl FnOnce() -> T) -> (T, Option<(u64, Duration)>) {
         struct Running<'a>(&'a HostHandle);
         impl Drop for Running<'_> {
             fn drop(&mut self) {
-                self.0.with_host(|h| h.in_blocking = false);
+                // The work still runs here only if it panicked: what it did is done.
+                self.0.with_host(|h| h.works.abandon(&mut h.disk));
             }
         }
-        self.with_host(|h| h.in_blocking = true);
-        let _running = Running(self);
-        work()
+        let now = lock(&self.shared).time();
+        self.with_host(|h| h.works.begin(now));
+        let running = Running(self);
+        let value = work();
+        let slept = self.with_host(|h| h.works.sleep()).flatten();
+        drop(running);
+        (value, slept)
     }
 
-    /// The disk time the blocking work spent, and its syncs.
-    fn take_blocking(&self) -> (Duration, Vec<SyncPoint>) {
-        self.with_host(|h| {
-            (
-                std::mem::take(&mut h.latency_due),
-                std::mem::take(&mut h.syncs_due),
-            )
-        })
-        .unwrap_or_default()
-    }
-
-    /// Makes the syncs of blocking work durable, if the host hasn't crashed meanwhile.
-    fn finish_blocking(&self, syncs: Vec<SyncPoint>) {
-        self.with_host(|h| {
-            for point in syncs {
-                h.disk.commit(point);
-            }
-        });
+    /// The blocking work `id` slept its disk time and returns: its syncs take effect, if
+    /// the host hasn't crashed meanwhile.
+    fn finish_blocking(&self, id: u64) {
+        self.with_host(|h| h.works.wake(id, &mut h.disk));
     }
 }
 
@@ -578,9 +579,11 @@ impl Env for SimEnv {
         &self.net
     }
 
-    /// Runs `work` inline, then sleeps for the latency of the disk operations it made. The
-    /// syncs it made take effect after the sleep, when the call returns: a crash during the
-    /// sleep may lose what they sync.
+    /// Runs `work` inline, then sleeps for the latency of the disk operations it made, one
+    /// after the other. Other tasks see all of it at once. Its syncs take effect when the
+    /// call returns, after the sleep; a crash during the sleep cuts the work where its time
+    /// had got to: the operations before were issued, and the syncs among them had
+    /// returned; the others never were.
     fn blocking<T, F>(&self, work: F) -> impl Future<Output = T> + Send
     where
         F: FnOnce() -> T + Send + 'static,
@@ -588,14 +591,14 @@ impl Env for SimEnv {
     {
         let handle = self.handle().clone();
         async move {
-            let value = handle.run_blocking(work);
-            let (due, syncs) = handle.take_blocking();
-            if due.is_zero() {
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(due).await;
+            let (value, slept) = handle.run_blocking(work);
+            match slept {
+                Some((_, due)) if !due.is_zero() => tokio::time::sleep(due).await,
+                _ => tokio::task::yield_now().await,
             }
-            handle.finish_blocking(syncs);
+            if let Some((id, _)) = slept {
+                handle.finish_blocking(id);
+            }
             value
         }
     }
@@ -786,9 +789,7 @@ impl<'a> Sim<'a> {
             disk,
             faults: DiskFaults::default(),
             generation: 0,
-            latency_due: Duration::ZERO,
-            in_blocking: false,
-            syncs_due: Vec::new(),
+            works: Works::default(),
             tearing_down: false,
             locks: Locks::default(),
         });
@@ -933,9 +934,10 @@ impl<'a> Sim<'a> {
         Ok(self.inner.is_host_running(name))
     }
 
-    /// Cuts the power of the host `name`: its software stops, its connections drop, and its
-    /// disk keeps what is durable and what the seed lets survive of the rest (see
-    /// [`DiskFaults`]). It stays down until [`Sim::restart`].
+    /// Cuts the power of the host `name`: its software stops, its connections drop, its
+    /// blocking work in flight is cut where its disk time had got to, and its disk keeps
+    /// what is durable and what the seed lets survive of the rest (see [`DiskFaults`]). It
+    /// stays down until [`Sim::restart`].
     ///
     /// # Errors
     ///
@@ -945,19 +947,27 @@ impl<'a> Sim<'a> {
         self.tear_down(id, |inner| inner.crash(name));
         let mut guard = lock(&self.shared);
         let state = &mut *guard;
+        let now = state.time();
         let host = &mut state.hosts[id];
+        // Taken before the end of the life, which would let it finish: a crash cuts the
+        // blocking work in flight.
+        let works = host.works.take();
         let released = host.end_life();
         let mode = host.faults.crash_mode;
-        let report = host
-            .disk
-            .crash(&mut host.disk_rng, &mut host.times_rng, mode);
-        state.record(id, EventKind::Fault, format!("power loss: {report}"));
+        let (never_issued, mut report) = work::cut(works, now, &mut host.disk);
+        report.push(
+            host.disk
+                .crash(&never_issued, &mut host.disk_rng, &mut host.times_rng, mode),
+        );
+        let detail = format!("power loss: {}", report.join("; "));
+        state.record(id, EventKind::Fault, detail);
         state.record_released(id, released);
         Ok(())
     }
 
     /// Starts the software of the host `name` again. On a running host, this is a process
-    /// restart: the disk keeps everything, synced or not.
+    /// restart: the disk keeps everything, synced or not, and the blocking work in flight
+    /// had done its operations, its syncs included.
     ///
     /// # Errors
     ///

@@ -14,13 +14,23 @@
 //! - [`Fs::sync_dir`](crate::Fs::sync_dir) makes durable every journaled change up to the
 //!   last one that touches the directory, as a journaling file system commits its journal in
 //!   order. A change to another directory made earlier becomes durable with it.
-//! - A sync takes effect when it **returns**: inside [`Env::blocking`](crate::Env::blocking)
-//!   work, that is once the work has slept its disk time. A crash before may lose what it
-//!   syncs, as during a real `fsync`. Outside blocking work, a sync takes effect at once.
+//! - A sync takes effect when it **returns**: outside blocking work, at once. Inside
+//!   [`Env::blocking`](crate::Env::blocking) work, the operations happen one after the
+//!   other while the work sleeps its disk time, each taking the latency drawn for it, and a
+//!   sync returns when its own time has passed, even if the work never ends.
+//! - A crash during that sleep **cuts the work** where its time had got to. The operations
+//!   whose time had fully passed were issued, and the syncs among them had returned: what
+//!   they cover is durable. The others were never issued: nothing of them survives, in
+//!   data, in the journal, in lengths or in times, and a sync among them does nothing. An
+//!   operation that a sync made durable before the crash was issued, and so was everything
+//!   before it in its work. Each work that sleeps is cut at its own point; other tasks
+//!   still saw all of it at once.
 //! - A **crash** keeps every durable thing. Of the journal, it keeps a prefix chosen by the
-//!   seed. Of each file's pending operations, it keeps a prefix too, and may tear the last
-//!   kept write at a sector boundary; in the harder [`CrashMode::AnySubset`], it keeps any
-//!   subset, and may tear any write it keeps.
+//!   seed, which ends before the first change that was never issued. Of each file's pending
+//!   operations, up to the first that was never issued (whatever came after it came
+//!   later), it keeps a prefix too, and may tear the last kept write at a sector boundary;
+//!   in the harder [`CrashMode::AnySubset`], it keeps any subset, and may tear any write it
+//!   keeps.
 //! - Then, if a file was longer just before the crash than what survived of it, the crash
 //!   may leave a **zero tail**: with the probability [`ZERO_TAIL_CHANCE`], the seed extends
 //!   the file with zeros, to a length between the two. Some file systems make a file's new
@@ -29,8 +39,9 @@
 //!   follows a file whose operations were all synced.
 //! - Then, a file that had pending operations gets a **modification time** the seed picks
 //!   (from its own random stream, so that the choice shifts no other): the time of its last
-//!   synced operation, or the time any pending operation gave it, the latest included,
-//!   whatever survived of them. A file without pending operations keeps its time.
+//!   synced operation, or the time any pending operation that was issued gave it, the
+//!   latest included, whatever survived of them. A file without pending operations keeps
+//!   its time.
 //! - Then the live state becomes the durable state. A directory keeps its modification
 //!   time, even if the crash undid changes to its entries.
 //!
@@ -52,8 +63,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -107,8 +119,10 @@ pub struct DiskFaults {
     /// The shortest time an operation other than a sync takes.
     ///
     /// Disk time passes only inside [`Env::blocking`](crate::Env::blocking) work, which
-    /// sleeps the sum of its operations' times once it returns, as a thread blocked on the
-    /// disk would hold its caller. Outside blocking work, operations take no time.
+    /// sleeps the sum of its operations' times once it has run, as a thread blocked on the
+    /// disk would hold its caller. Its operations happen one after the other over that
+    /// time, and a crash cuts it where it had got to. Outside blocking work, operations take
+    /// no time.
     pub min_latency: Duration,
     /// The longest time an operation other than a sync takes. Each takes a time in between,
     /// chosen by the seed. Note that tokio's timers round a sleep up to a whole millisecond.
@@ -223,10 +237,12 @@ impl FileNode {
     }
 }
 
-/// An operation not yet synced, and the modification time it gave the file.
+/// An operation not yet synced, the modification time it gave the file, and the number of
+/// the disk operation that made it (see [`Disk::begin`]).
 struct Pending {
     op: DataOp,
     modified: SystemTime,
+    number: u64,
 }
 
 /// A symbolic link. Its target never changes.
@@ -297,6 +313,13 @@ enum MetaOp {
     },
 }
 
+/// A change in the journal, and the number of the disk operation that made it (see
+/// [`Disk::begin`]).
+struct Logged {
+    op: MetaOp,
+    number: u64,
+}
+
 impl MetaOp {
     fn touches(&self, dir: NodeId) -> bool {
         match self {
@@ -328,9 +351,11 @@ impl MetaOp {
 pub(crate) struct Disk {
     nodes: BTreeMap<NodeId, Node>,
     next_id: NodeId,
-    journal: Vec<MetaOp>,
+    journal: Vec<Logged>,
     /// How many changes ever left the journal: the number of the first one in it.
     journal_consumed: u64,
+    /// The number of the operation under way: every change it makes carries it.
+    number: u64,
     /// The wall-clock time of the operation under way: see [`Disk::set_now`].
     now: SystemTime,
     /// What modification times are rounded down to.
@@ -459,6 +484,7 @@ impl Disk {
             next_id: ROOT + 1,
             journal: Vec::new(),
             journal_consumed: 0,
+            number: 0,
             now,
             granularity,
             executable_bit,
@@ -468,6 +494,21 @@ impl Disk {
     /// Sets the wall-clock time of the operations that follow.
     pub(crate) fn set_now(&mut self, now: SystemTime) {
         self.now = now;
+    }
+
+    /// Begins an operation, and returns its number: the changes it makes carry it, so that
+    /// a crash can tell which operation made each, and drop those never issued.
+    pub(crate) fn begin(&mut self) -> u64 {
+        self.number += 1;
+        self.number
+    }
+
+    /// Puts `op` in the journal, as a change of the operation under way.
+    fn log(&mut self, op: MetaOp) {
+        self.journal.push(Logged {
+            op,
+            number: self.number,
+        });
     }
 
     /// The modification time a change made now gives.
@@ -636,7 +677,7 @@ impl Disk {
         let id = self.new_node(node);
         self.dir_mut(dir)?.live.insert(name.clone(), id);
         self.touch_dir(dir);
-        self.journal.push(MetaOp::Link {
+        self.log(MetaOp::Link {
             dir,
             name,
             node: id,
@@ -804,7 +845,7 @@ impl Disk {
         self.dir_mut(to_dir)?.live.insert(to_name.clone(), node);
         self.touch_dir(from_dir);
         self.touch_dir(to_dir);
-        self.journal.push(MetaOp::Rename {
+        self.log(MetaOp::Rename {
             from_dir,
             from_name,
             to_dir,
@@ -851,7 +892,7 @@ impl Disk {
         }
         self.dir_mut(dir)?.live.remove(&name);
         self.touch_dir(dir);
-        self.journal.push(MetaOp::Unlink { dir, name, node });
+        self.log(MetaOp::Unlink { dir, name, node });
         self.collect_garbage();
         Ok(())
     }
@@ -933,7 +974,7 @@ impl Disk {
         }
         if self.executable_bit {
             self.file_mut(node)?.executable = executable;
-            self.journal.push(MetaOp::SetExecutable {
+            self.log(MetaOp::SetExecutable {
                 dir,
                 node,
                 executable,
@@ -954,7 +995,7 @@ impl Disk {
         let upto = self
             .journal
             .iter()
-            .rposition(|op| op.touches(id))
+            .rposition(|change| change.op.touches(id))
             .map_or(0, |last| last + 1);
         Ok(SyncPoint::Journal {
             through: self.journal_consumed + upto as u64,
@@ -971,8 +1012,10 @@ impl Disk {
     }
 
     /// Makes durable what `point` covers and is still pending: a crash since may have taken
-    /// it, and another sync made it durable already.
-    pub(crate) fn commit(&mut self, point: SyncPoint) {
+    /// it, and another sync made it durable already. Returns the numbers of the operations
+    /// whose changes it made durable, in increasing order.
+    pub(crate) fn commit(&mut self, point: SyncPoint) -> Vec<u64> {
+        let mut made = Vec::new();
         match point {
             SyncPoint::File { node, through } => {
                 if let Ok(FileNode {
@@ -989,6 +1032,7 @@ impl Disk {
                     for done in pending.drain(..count) {
                         apply_part(durable, &done.op, None);
                         *durable_modified = done.modified;
+                        made.push(done.number);
                     }
                     *consumed += count as u64;
                 }
@@ -997,14 +1041,16 @@ impl Disk {
                 let count = usize::try_from(through.saturating_sub(self.journal_consumed))
                     .unwrap_or(usize::MAX)
                     .min(self.journal.len());
-                let committed: Vec<MetaOp> = self.journal.drain(..count).collect();
-                for op in &committed {
-                    self.apply_durable(op);
+                let committed: Vec<Logged> = self.journal.drain(..count).collect();
+                for change in &committed {
+                    self.apply_durable(&change.op);
+                    made.push(change.number);
                 }
                 self.journal_consumed += count as u64;
                 self.collect_garbage();
             }
         }
+        made
     }
 
     fn apply_durable(&mut self, op: &MetaOp) {
@@ -1094,7 +1140,7 @@ impl Disk {
             .checked_add(data.len() as u64)
             .ok_or_else(|| error(io::ErrorKind::InvalidInput, "the write ends past 2^64"))?;
         self.check_growth(id, end.max(self.len(id)?), capacity)?;
-        let now = self.stamp();
+        let (now, number) = (self.stamp(), self.number);
         let file = self.file_mut(id)?;
         apply_write(&mut file.live, offset, data)?;
         // Writing nothing changes nothing, as on the real systems.
@@ -1107,6 +1153,7 @@ impl Disk {
                 data: data.to_vec(),
             },
             modified: file.modified,
+            number,
         });
         Ok(())
     }
@@ -1118,13 +1165,14 @@ impl Disk {
         capacity: Option<u64>,
     ) -> io::Result<()> {
         self.check_growth(id, len, capacity)?;
-        let now = self.stamp();
+        let (now, number) = (self.stamp(), self.number);
         let file = self.file_mut(id)?;
         resize(&mut file.live, len)?;
         file.modified = now;
         file.pending.push(Pending {
             op: DataOp::SetLen(len),
             modified: now,
+            number,
         });
         Ok(())
     }
@@ -1166,21 +1214,35 @@ impl Disk {
     /// A power loss: keeps what is durable and what the seed lets survive of the rest, then
     /// makes the live state the durable state. Returns what happened, for the trace.
     ///
+    /// The operations whose numbers are in `never_issued` never happened (see the module
+    /// `work`): of the journal, and of each file's pending operations, nothing survives
+    /// from the first of them on, since what came after came later.
+    ///
     /// `rng` decides what survives of the journal and of the data, and `times_rng` the
     /// modification times, so that drawing times shifts none of the other choices.
     pub(crate) fn crash(
         &mut self,
+        never_issued: &[RangeInclusive<u64>],
         rng: &mut SimRng,
         times_rng: &mut SimRng,
         mode: CrashMode,
     ) -> String {
+        let issued = |number: u64| !never_issued.iter().any(|ops| ops.contains(&number));
         let journal = std::mem::take(&mut self.journal);
         self.journal_consumed += journal.len() as u64;
-        let kept = rng.index(journal.len() + 1);
-        for op in &journal[..kept] {
-            self.apply_durable(op);
+        let upto = journal
+            .iter()
+            .position(|change| !issued(change.number))
+            .unwrap_or(journal.len());
+        let kept = rng.index(upto + 1);
+        for change in &journal[..kept] {
+            self.apply_durable(&change.op);
         }
-        let mut report = vec![format!("kept {kept}/{} directory changes", journal.len())];
+        let mut changes = format!("kept {kept}/{upto} directory changes");
+        if upto < journal.len() {
+            let _ = write!(changes, ", {} after the cut", journal.len() - upto);
+        }
+        let mut report = vec![changes];
 
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in ids {
@@ -1190,18 +1252,27 @@ impl Disk {
             if !file.pending.is_empty() {
                 let pending = std::mem::take(&mut file.pending);
                 file.consumed += pending.len() as u64;
-                let outcome = survive(&mut file.durable, &pending, rng, mode);
-                let tail = match zero_tail(&mut file.durable, file.live.len(), rng) {
-                    Some((from, to)) => format!(", zero tail {from}..{to}"),
-                    None => String::new(),
-                };
-                // The time of the last synced operation, or of any pending one.
-                let pick = times_rng.index(pending.len() + 1);
-                if let Some(chosen) = pick.checked_sub(1).and_then(|i| pending.get(i)) {
-                    file.durable_modified = chosen.modified;
+                let upto = pending
+                    .iter()
+                    .position(|op| !issued(op.number))
+                    .unwrap_or(pending.len());
+                let mut parts = Vec::new();
+                if upto > 0 {
+                    parts.push(survive(&mut file.durable, &pending[..upto], rng, mode));
+                    if let Some((from, to)) = zero_tail(&mut file.durable, file.live.len(), rng) {
+                        parts.push(format!("zero tail {from}..{to}"));
+                    }
+                    // The time of the last synced operation, or of any pending one.
+                    let pick = times_rng.index(upto + 1);
+                    if let Some(chosen) = pick.checked_sub(1).and_then(|i| pending.get(i)) {
+                        file.durable_modified = chosen.modified;
+                    }
+                    parts.push(format!("modified {pick}/{upto}"));
                 }
-                let times = format!(", modified {pick}/{}", pending.len());
-                report.push(format!("node {id}: {outcome}{tail}{times}"));
+                if upto < pending.len() {
+                    parts.push(format!("{} after the cut", pending.len() - upto));
+                }
+                report.push(format!("node {id}: {}", parts.join(", ")));
             }
             file.live.clone_from(&file.durable);
             file.modified = file.durable_modified;
@@ -1222,8 +1293,8 @@ impl Disk {
     fn collect_garbage(&mut self) {
         let mut reachable = std::collections::BTreeSet::new();
         let mut stack = vec![ROOT];
-        for op in &self.journal {
-            stack.extend(op.nodes());
+        for change in &self.journal {
+            stack.extend(change.op.nodes());
         }
         for (&id, node) in &self.nodes {
             if let Node::File(file) = node
