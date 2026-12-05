@@ -291,11 +291,17 @@ pub(crate) struct Machine {
 }
 
 impl Machine {
+    /// A machine whose simulation steps by 10 ms.
     pub(crate) fn new(builder: SimBuilder) -> Self {
+        Self::with_tick(builder, Duration::from_millis(10))
+    }
+
+    /// A machine whose simulation steps by `tick`.
+    pub(crate) fn with_tick(builder: SimBuilder, tick: Duration) -> Self {
         let mut sim = builder
             .epoch(epoch())
             .duration(Duration::from_hours(24))
-            .tick(Duration::from_millis(10))
+            .tick(tick)
             .build();
         let next: Rc<RefCell<Option<Script>>> = Rc::default();
         let done = Rc::new(Cell::new(false));

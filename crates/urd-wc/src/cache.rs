@@ -12,14 +12,17 @@
 //! renamed over it, and the directory synced.
 //!
 //! The layout is private to this crate and may change at any version; nothing else reads
-//! it. Version 1, all numbers little-endian:
+//! it. A file of another version, older ones included, is an empty cache. Version 2, all
+//! numbers little-endian, where *maybe 16* is `u8` 0 then 16 zero bytes for none, or `u8` 1
+//! then the 16 bytes:
 //!
 //! | Part | Bytes |
 //! |---|---|
 //! | magic | `urd-stat` (8) |
 //! | version | `u32` |
+//! | boot in which the entries were read | maybe 16 |
 //! | number of entries | `u64` |
-//! | each entry, in the order of paths | path length `u16`, path (UTF-8), kind `u8` (0: file, 1: link), length `u64`, modified (seconds `i64` and nanoseconds `u32` from the Unix epoch), size `u64`, content id (32), checked (as modified) |
+//! | each entry, in the order of paths | path length `u16`, path (UTF-8), kind `u8` (0: file, 1: link), length `u64`, modified (seconds `i64` and nanoseconds `u32` from the Unix epoch), file id (maybe 16), size `u64`, content id (32), checked (as modified) |
 //! | checksum | the BLAKE3 hash of every byte before it (32) |
 
 use std::collections::BTreeMap;
@@ -27,7 +30,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use urd_env::{EntryKind, Env, File, Fs, Metadata, OpenOptions};
+use urd_env::{Boot, EntryKind, Env, File, FileId, Fs, Metadata, OpenOptions};
 use urd_types::hash::{Domain, Hash};
 use urd_types::id::ContentId;
 use urd_types::path::RepoPath;
@@ -42,6 +45,9 @@ use crate::Planted;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatCache {
     entries: BTreeMap<RepoPath, Entry>,
+    /// The boot of the machine in which the entries were read; `None` if the system could
+    /// not tell it.
+    boot: Option<Boot>,
 }
 
 /// What the system says of a file without reading it, as far as the rule of trust looks.
@@ -50,6 +56,7 @@ pub(crate) struct Stat {
     pub(crate) kind: EntryKind,
     pub(crate) len: u64,
     pub(crate) modified: SystemTime,
+    pub(crate) id: Option<FileId>,
 }
 
 impl From<&Metadata> for Stat {
@@ -58,6 +65,7 @@ impl From<&Metadata> for Stat {
             kind: found.kind,
             len: found.len,
             modified: found.modified,
+            id: found.id,
         }
     }
 }
@@ -71,6 +79,8 @@ pub(crate) struct Entry {
     pub(crate) len: u64,
     /// Its modification time.
     pub(crate) modified: SystemTime,
+    /// Its id, if the system gave one.
+    pub(crate) id: Option<FileId>,
     /// What it held.
     pub(crate) content: ContentId,
     /// The size of what it held.
@@ -81,9 +91,10 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    /// Whether this entry vouches for the file that `found` describes now, in a directory
-    /// whose entries last changed at `dir_modified` (`None`: unknown), so that the file
-    /// need not be read: the rule of trust of the crate documentation.
+    /// Whether this entry, of a cache read in the machine's current boot, vouches for the
+    /// file that `found` describes now, in a directory whose entries last changed at
+    /// `dir_modified` (`None`: unknown), so that the file need not be read: rules 2 to 5 of
+    /// the rule of trust in the crate documentation.
     pub(crate) fn vouches_for(
         &self,
         found: &Stat,
@@ -102,10 +113,14 @@ impl Entry {
         if planted!(bug, TrustUnsettled) {
             return true;
         }
+        // Both without an id count as the same: then the directory's time decides.
+        if found.id != self.id && !planted!(bug, IgnoreFileId) {
+            return false;
+        }
         if !self.checked_after(self.modified, settle) {
             return false;
         }
-        if planted!(bug, IgnoreDirectoryTime) {
+        if self.id.is_some() && found.id.is_some() || planted!(bug, IgnoreDirectoryTime) {
             return true;
         }
         dir_modified.is_some_and(|dir| self.checked_after(dir, settle))
@@ -140,12 +155,26 @@ impl StatCache {
         self.entries.contains_key(path)
     }
 
+    /// The boot of the machine in which its entries were read, if the system could tell it.
+    pub fn boot(&self) -> Option<Boot> {
+        self.boot
+    }
+
+    /// Whether its entries may vouch for anything in the boot `now` (`None`: the system
+    /// can't tell it): only if they were read in that same boot. Rule 1 of the rule of trust
+    /// in the crate documentation.
+    pub(crate) fn read_in(&self, now: Option<Boot>, bug: Planted) -> bool {
+        now.is_some() && now == self.boot || planted!(bug, TrustOtherBoot)
+    }
+
     pub(crate) fn get(&self, path: &RepoPath) -> Option<&Entry> {
         self.entries.get(path)
     }
 
-    pub(crate) fn replace(&mut self, entries: BTreeMap<RepoPath, Entry>) {
+    /// Replaces the entries by `entries`, read in `boot`.
+    pub(crate) fn replace(&mut self, entries: BTreeMap<RepoPath, Entry>, boot: Option<Boot>) {
         self.entries = entries;
+        self.boot = boot;
     }
 
     /// The cache kept in the file at `path`. A missing file, or one that is cut short,
@@ -172,10 +201,10 @@ impl StatCache {
         let fs = env.fs().clone();
         let path = path.to_path_buf();
         let bytes = env.blocking(move || read_whole(&fs, &path)).await?;
-        let entries = bytes.and_then(|bytes| decode(&bytes, bug));
-        Ok(Self {
-            entries: entries.unwrap_or_default(),
-        })
+        let (boot, entries) = bytes
+            .and_then(|bytes| decode(&bytes, bug))
+            .unwrap_or_default();
+        Ok(Self { entries, boot })
     }
 
     /// Keeps the cache in the file at `path`, replacing it atomically and durably: a crash
@@ -206,7 +235,7 @@ impl StatCache {
     }
 
     async fn save_planted<E: Env>(&self, env: &E, path: &Path, bug: Planted) -> io::Result<()> {
-        let bytes = encode(&self.entries);
+        let bytes = encode(self.boot, &self.entries);
         let (temp, dir) = save_paths(path)?;
         let sync = !planted!(bug, SaveWithoutSync);
         let (fs, path) = (env.fs().clone(), path.to_path_buf());
@@ -264,11 +293,11 @@ fn read_whole<F: Fs>(fs: &F, path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 const MAGIC: [u8; 8] = *b"urd-stat";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
-/// The bytes of a file that keeps `entries`. An entry whose times can't be written (more
-/// than 2^63 seconds from 1970) is left out: it will be read again.
-fn encode(entries: &BTreeMap<RepoPath, Entry>) -> Vec<u8> {
+/// The bytes of a file that keeps `entries`, read in `boot`. An entry whose times can't be
+/// written (more than 2^63 seconds from 1970) is left out: it will be read again.
+fn encode(boot: Option<Boot>, entries: &BTreeMap<RepoPath, Entry>) -> Vec<u8> {
     let mut body = Vec::new();
     let mut count: u64 = 0;
     for (path, entry) in entries {
@@ -284,14 +313,16 @@ fn encode(entries: &BTreeMap<RepoPath, Entry>) -> Vec<u8> {
         body.push(u8::from(entry.link));
         body.extend_from_slice(&entry.len.to_le_bytes());
         push_time(&mut body, modified);
+        push_maybe(&mut body, entry.id.map(FileId::to_bytes));
         body.extend_from_slice(&entry.size.to_le_bytes());
         body.extend_from_slice(entry.content.hash().as_bytes());
         push_time(&mut body, checked);
         count += 1;
     }
-    let mut out = Vec::with_capacity(MAGIC.len() + 12 + body.len() + Hash::LEN);
+    let mut out = Vec::with_capacity(MAGIC.len() + 4 + 17 + 8 + body.len() + Hash::LEN);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
+    push_maybe(&mut out, boot.map(Boot::to_bytes));
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&body);
     let checksum = Hash::of(Domain::Content, &out);
@@ -302,6 +333,12 @@ fn encode(entries: &BTreeMap<RepoPath, Entry>) -> Vec<u8> {
 fn push_time(out: &mut Vec<u8>, (secs, nanos): (i64, u32)) {
     out.extend_from_slice(&secs.to_le_bytes());
     out.extend_from_slice(&nanos.to_le_bytes());
+}
+
+/// Writes *maybe 16*: a tag, then the bytes, or zeros for none.
+fn push_maybe(out: &mut Vec<u8>, bytes: Option<[u8; 16]>) {
+    out.push(u8::from(bytes.is_some()));
+    out.extend_from_slice(&bytes.unwrap_or_default());
 }
 
 /// `time` as whole seconds from the Unix epoch, rounded down, and nanoseconds past them.
@@ -330,6 +367,9 @@ fn time_from((secs, nanos): (i64, u32)) -> Option<SystemTime> {
     };
     whole?.checked_add(Duration::from_nanos(u64::from(nanos)))
 }
+
+/// What [`Reader::maybe`] found when it is neither none (with zeros) nor some.
+struct Damaged;
 
 /// Reads a file's bytes in order.
 struct Reader<'a> {
@@ -360,6 +400,15 @@ impl<'a> Reader<'a> {
         time_from((secs, nanos))
     }
 
+    /// Reads *maybe 16*: the bytes, or none.
+    fn maybe(&mut self) -> Result<Option<[u8; 16]>, Damaged> {
+        match (self.array::<1>(), self.array::<16>()) {
+            (Some([0]), Some(bytes)) if bytes == [0; 16] => Ok(None),
+            (Some([1]), Some(bytes)) => Ok(Some(bytes)),
+            _ => Err(Damaged),
+        }
+    }
+
     fn entry(&mut self) -> Option<(RepoPath, Entry)> {
         let len = u16::from_le_bytes(self.array()?);
         let path = std::str::from_utf8(self.take(usize::from(len))?).ok()?;
@@ -371,6 +420,7 @@ impl<'a> Reader<'a> {
         };
         let len = self.u64()?;
         let modified = self.time()?;
+        let id = self.maybe().ok()?.map(FileId::from_bytes);
         let size = self.u64()?;
         let content = ContentId::from_hash(Hash::from_bytes(self.array()?));
         let checked = self.time()?;
@@ -378,6 +428,7 @@ impl<'a> Reader<'a> {
             link,
             len,
             modified,
+            id,
             content,
             size,
             checked,
@@ -386,9 +437,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The entries kept in `bytes`, or `None` if they are not a whole, undamaged file of this
-/// version.
-fn decode(bytes: &[u8], bug: Planted) -> Option<BTreeMap<RepoPath, Entry>> {
+/// The boot and the entries kept in `bytes`, or `None` if they are not a whole, undamaged
+/// file of this version.
+fn decode(bytes: &[u8], bug: Planted) -> Option<(Option<Boot>, BTreeMap<RepoPath, Entry>)> {
     let partial = planted!(bug, TrustDamagedCache);
     let body = if partial {
         bytes
@@ -403,21 +454,22 @@ fn decode(bytes: &[u8], bug: Planted) -> Option<BTreeMap<RepoPath, Entry>> {
     if reader.array()? != MAGIC || u32::from_le_bytes(reader.array()?) != VERSION {
         return None;
     }
+    let boot = reader.maybe().ok()?.map(Boot::from_bytes);
     let count = reader.u64()?;
     let mut entries = BTreeMap::new();
     let mut last: Option<RepoPath> = None;
     for _ in 0..count {
         let Some((path, entry)) = reader.entry() else {
             // Whatever came before the damage, with the deliberate bug.
-            return partial.then_some(entries);
+            return partial.then_some((boot, entries));
         };
         if last.as_ref().is_some_and(|last| *last >= path) {
-            return partial.then_some(entries);
+            return partial.then_some((boot, entries));
         }
         last = Some(path.clone());
         entries.insert(path, entry);
     }
-    (partial || reader.bytes.is_empty()).then_some(entries)
+    (partial || reader.bytes.is_empty()).then_some((boot, entries))
 }
 
 #[cfg(test)]
@@ -433,6 +485,7 @@ mod tests {
             link: n % 2 == 1,
             len: u64::from(n) * 1000,
             modified: at(1_700_000_000 + u64::from(n), 123_456_789),
+            id: (!n.is_multiple_of(3)).then(|| FileId::from_bytes([n; 16])),
             content: ContentId::of(&[n]),
             size: u64::from(n) * 1000 + 1,
             checked: at(1_700_000_200, u32::from(n)),
@@ -447,12 +500,68 @@ mod tests {
             .collect()
     }
 
+    fn boot(n: u8) -> Boot {
+        Boot::from_bytes([n; 16])
+    }
+
     #[test]
     fn a_cache_reads_back_as_written() {
-        let entries = sample();
-        assert_eq!(decode(&encode(&entries), Planted::default()), Some(entries));
-        let empty = BTreeMap::new();
-        assert_eq!(decode(&encode(&empty), Planted::default()), Some(empty));
+        for boot in [None, Some(boot(0)), Some(boot(u8::MAX))] {
+            let entries = sample();
+            let bytes = encode(boot, &entries);
+            assert_eq!(decode(&bytes, Planted::default()), Some((boot, entries)));
+            let empty = BTreeMap::new();
+            let bytes = encode(boot, &empty);
+            assert_eq!(decode(&bytes, Planted::default()), Some((boot, empty)));
+        }
+    }
+
+    #[test]
+    fn a_cache_vouches_only_in_the_boot_it_was_read_in() {
+        let none = Planted::default();
+        let mut cache = StatCache::new();
+        cache.replace(sample(), Some(boot(7)));
+        assert!(cache.read_in(Some(boot(7)), none));
+        assert!(!cache.read_in(Some(boot(8)), none));
+        // A system that can't tell its boot trusts nothing.
+        assert!(!cache.read_in(None, none));
+        // Nor does a cache read where the boot could not be told.
+        cache.replace(sample(), None);
+        assert!(!cache.read_in(None, none));
+        assert!(!cache.read_in(Some(boot(7)), none));
+        assert!(!StatCache::new().read_in(Some(boot(7)), none));
+    }
+
+    /// The bytes of the file that keeps one link at `f` and one file at `g`, read in a boot.
+    fn frozen() -> Vec<u8> {
+        let mut expected = b"urd-stat".to_vec();
+        expected.extend_from_slice(&[2, 0, 0, 0]);
+        // The boot.
+        expected.push(1);
+        expected.extend_from_slice(&[6; 16]);
+        expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
+        // `f`: a link of 2 bytes, modified 3 s 4 ns after 1970, with an id.
+        expected.extend_from_slice(&[1, 0, b'f', 1]);
+        expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0]);
+        expected.push(1);
+        expected.extend_from_slice(&[9; 16]);
+        expected.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[7; 32]);
+        // One second and one nanosecond before 1970: -2 s, then 999 999 999 ns.
+        expected.extend_from_slice(&(-2_i64).to_le_bytes());
+        expected.extend_from_slice(&999_999_999_u32.to_le_bytes());
+        // `g`: a file of 256 bytes, modified at 1970, with no id.
+        expected.extend_from_slice(&[1, 0, b'g', 0]);
+        expected.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0; 12]);
+        expected.extend_from_slice(&[0; 17]);
+        expected.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[8; 32]);
+        expected.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let checksum = Hash::of(Domain::Content, &expected);
+        expected.extend_from_slice(checksum.as_bytes());
+        expected
     }
 
     #[test]
@@ -464,26 +573,46 @@ mod tests {
                 link: true,
                 len: 2,
                 modified: at(3, 4),
+                id: Some(FileId::from_bytes([9; 16])),
                 content: ContentId::from_hash(Hash::from_bytes([7; 32])),
                 size: 5,
                 checked: UNIX_EPOCH - Duration::new(1, 1),
             },
         );
-        let bytes = encode(&entries);
-        let mut expected = b"urd-stat".to_vec();
-        expected.extend_from_slice(&[1, 0, 0, 0]);
-        expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
-        expected.extend_from_slice(&[1, 0, b'f', 1]);
-        expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
-        expected.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0]);
-        expected.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0]);
-        expected.extend_from_slice(&[7; 32]);
-        // One second and one nanosecond before 1970: -2 s, then 999 999 999 ns.
-        expected.extend_from_slice(&(-2_i64).to_le_bytes());
-        expected.extend_from_slice(&999_999_999_u32.to_le_bytes());
-        let checksum = Hash::of(Domain::Content, &expected);
-        expected.extend_from_slice(checksum.as_bytes());
-        assert_eq!(bytes, expected);
+        entries.insert(
+            RepoPath::new("g").unwrap(),
+            Entry {
+                link: false,
+                len: 256,
+                modified: UNIX_EPOCH,
+                id: None,
+                content: ContentId::from_hash(Hash::from_bytes([8; 32])),
+                size: 256,
+                checked: at(10, 0),
+            },
+        );
+        assert_eq!(encode(Some(boot(6)), &entries), frozen());
+        assert_eq!(
+            decode(&frozen(), Planted::default()),
+            Some((Some(boot(6)), entries))
+        );
+    }
+
+    #[test]
+    fn a_file_of_version_1_is_no_cache() {
+        // The bytes of version 1, which kept no boot and no id, for one file `f`.
+        let mut old = b"urd-stat".to_vec();
+        old.extend_from_slice(&[1, 0, 0, 0]);
+        old.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+        old.extend_from_slice(&[1, 0, b'f', 0]);
+        old.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
+        old.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0]);
+        old.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
+        old.extend_from_slice(&[7; 32]);
+        old.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let checksum = Hash::of(Domain::Content, &old);
+        old.extend_from_slice(checksum.as_bytes());
+        assert_eq!(decode(&old, Planted::default()), None);
     }
 
     #[test]
@@ -503,7 +632,7 @@ mod tests {
 
     #[test]
     fn a_file_cut_short_anywhere_is_no_cache() {
-        let bytes = encode(&sample());
+        let bytes = encode(Some(boot(3)), &sample());
         for len in 0..bytes.len() {
             assert_eq!(
                 decode(&bytes[..len], Planted::default()),
@@ -515,7 +644,7 @@ mod tests {
 
     #[test]
     fn a_file_with_any_byte_changed_is_no_cache() {
-        let bytes = encode(&sample());
+        let bytes = encode(Some(boot(3)), &sample());
         for at in 0..bytes.len() {
             let mut damaged = bytes.clone();
             damaged[at] ^= 0x10;
@@ -523,19 +652,37 @@ mod tests {
         }
     }
 
+    /// `bytes` with the byte at `at` set to `value`, and a checksum that matches.
+    fn changed(mut bytes: Vec<u8>, at: usize, value: u8) -> Vec<u8> {
+        bytes[at] = value;
+        let body = bytes.len() - Hash::LEN;
+        let checksum = Hash::of(Domain::Content, &bytes[..body]);
+        bytes[body..].copy_from_slice(checksum.as_bytes());
+        bytes
+    }
+
     #[test]
     fn a_file_of_another_version_or_kind_is_no_cache() {
-        let mut other = encode(&sample());
-        other[8] = 2;
-        let body = other.len() - Hash::LEN;
-        let checksum = Hash::of(Domain::Content, &other[..body]);
-        other[body..].copy_from_slice(checksum.as_bytes());
-        assert_eq!(decode(&other, Planted::default()), None);
-        assert_eq!(decode(b"", Planted::default()), None);
-        assert_eq!(decode(&[0; 100], Planted::default()), None);
-        let mut longer = encode(&sample());
+        let none = Planted::default();
+        for version in [0, 1, 3] {
+            let other = changed(frozen(), 8, version);
+            assert_eq!(decode(&other, none), None, "version {version}");
+        }
+        // The boot is there or not, and none is all zeros.
+        let odd_boot = changed(frozen(), 12, 2);
+        assert_eq!(decode(&odd_boot, none), None);
+        let no_boot_but_bytes = changed(frozen(), 12, 0);
+        assert_eq!(decode(&no_boot_but_bytes, none), None);
+        // So is the id of the first entry, `f`.
+        let id = MAGIC.len() + 4 + 17 + 8 + 2 + 1 + 1 + 8 + 12;
+        assert_eq!(frozen()[id..=id + 16], [[1].as_slice(), &[9; 16]].concat());
+        assert_eq!(decode(&changed(frozen(), id, 0), none), None);
+        assert_eq!(decode(&changed(frozen(), id, 2), none), None);
+        assert_eq!(decode(b"", none), None);
+        assert_eq!(decode(&[0; 100], none), None);
+        let mut longer = frozen();
         longer.push(0);
-        assert_eq!(decode(&longer, Planted::default()), None);
+        assert_eq!(decode(&longer, none), None);
     }
 
     #[test]
@@ -543,8 +690,8 @@ mod tests {
         // Two entries, written by hand in the wrong order, with a good checksum.
         let one: BTreeMap<_, _> = [(RepoPath::new("b").unwrap(), entry(1))].into();
         let two: BTreeMap<_, _> = [(RepoPath::new("a").unwrap(), entry(2))].into();
-        let (one, two) = (encode(&one), encode(&two));
-        let header = MAGIC.len() + 4;
+        let (one, two) = (encode(None, &one), encode(None, &two));
+        let header = MAGIC.len() + 4 + 17;
         let mut bytes = one[..header].to_vec();
         bytes.extend_from_slice(&2_u64.to_le_bytes());
         bytes.extend_from_slice(&one[header + 8..one.len() - Hash::LEN]);
@@ -564,12 +711,14 @@ mod tests {
             },
             len: entry.len,
             modified: entry.modified + shift,
+            id: entry.id,
         }
     }
 
     const SETTLE: Duration = Duration::from_secs(120);
 
-    /// An entry of a file modified at second 1000, checked at second `checked`.
+    /// An entry of a file without an id, modified at second 1000, checked at second
+    /// `checked`.
     fn checked_at(checked: u64) -> Entry {
         Entry {
             modified: at(1000, 0),
@@ -619,5 +768,34 @@ mod tests {
         odd.modified = far;
         let now = seen(&odd, Duration::ZERO);
         assert!(!odd.vouches_for(&now, dir, Duration::MAX, none));
+    }
+
+    #[test]
+    fn an_entry_with_an_id_vouches_only_for_that_file_whatever_its_directory() {
+        let none = Planted::default();
+        let id = |n| Some(FileId::from_bytes([n; 16]));
+        let entry = Entry {
+            id: id(1),
+            ..checked_at(1120)
+        };
+        let now = seen(&entry, Duration::ZERO);
+        // The same file: the directory's time is not looked at.
+        assert!(entry.vouches_for(&now, Some(at(5000, 0)), SETTLE, none));
+        assert!(entry.vouches_for(&now, None, SETTLE, none));
+        // Still settled after its own time only.
+        let unsettled = Entry {
+            id: id(1),
+            ..checked_at(1119)
+        };
+        assert!(!unsettled.vouches_for(&now, Some(at(0, 0)), SETTLE, none));
+        // Another file, or one whose id can't be told now, is read.
+        let dir = Some(at(0, 0));
+        for other in [id(2), None] {
+            let found = Stat { id: other, ..now };
+            assert!(!entry.vouches_for(&found, dir, SETTLE, none), "{other:?}");
+        }
+        // An entry without an id never vouches for a file that has one.
+        let found = Stat { id: id(1), ..now };
+        assert!(!checked_at(1120).vouches_for(&found, dir, SETTLE, none));
     }
 }

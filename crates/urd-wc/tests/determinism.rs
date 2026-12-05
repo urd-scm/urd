@@ -8,7 +8,7 @@
 
 mod support;
 
-use support::trial::trial;
+use support::trial::{Setup, trial};
 use urd_env::sim::Trace;
 use urd_wc::Bug;
 
@@ -26,8 +26,8 @@ fn difference(a: &Trace, b: &Trace) -> String {
 
 #[test]
 fn one_seed_gives_one_trial() {
-    let first = trial(7, Bug::None).unwrap();
-    let second = trial(7, Bug::None).unwrap();
+    let first = trial(7, Setup::DEFAULT, Bug::None).unwrap();
+    let second = trial(7, Setup::DEFAULT, Bug::None).unwrap();
     assert_eq!(
         first.trace.digest(),
         second.trace.digest(),
@@ -41,7 +41,7 @@ fn one_seed_gives_one_trial() {
 
 #[test]
 fn different_seeds_give_different_trials() {
-    let a = trial(1, Bug::None).unwrap();
-    let b = trial(2, Bug::None).unwrap();
+    let a = trial(1, Setup::DEFAULT, Bug::None).unwrap();
+    let b = trial(2, Setup::DEFAULT, Bug::None).unwrap();
     assert_ne!(a.trace.digest(), b.trace.digest());
 }
