@@ -97,23 +97,16 @@ fn group(changes: Vec<Hunk>, old_len: u32, new_len: u32, context: u32) -> Option
     }
 
     let mut hunks = Vec::with_capacity(groups.len());
-    // Where the previous hunk's last change ended in the old file.
-    let mut previous_end = 0;
-    let mut groups = groups.into_iter().peekable();
-    while let Some(changes) = groups.next() {
+    for changes in groups {
         let (first, last) = (changes.first()?, changes.last()?);
-        // The unchanged lines before the first change, back to the previous change or the
-        // start of the file, and after the last change, up to the next change or the end
-        // of the file. The two files have the same number of each.
-        let lead = context.min(first.before.start.checked_sub(previous_end)?);
-        let next_start = match groups.peek().and_then(|next| next.first()) {
-            Some(next) => next.before.start,
-            None => old_len,
-        };
-        let trail = context.min(next_start.checked_sub(last.before.end)?);
+        // Up to `context` unchanged lines before the first change and after the last one:
+        // fewer only at the start and at the end of the file. They never reach the changes
+        // of another hunk, since more than `2 × context` unchanged lines lie between two
+        // hunks. The two files have the same number of each.
+        let lead = context.min(first.before.start);
+        let trail = context.min(old_len.checked_sub(last.before.end)?);
         let before = first.before.start.checked_sub(lead)?..last.before.end.checked_add(trail)?;
         let after = first.after.start.checked_sub(lead)?..last.after.end.checked_add(trail)?;
-        previous_end = last.before.end;
         hunks.push(UnifiedHunk {
             before,
             after,
