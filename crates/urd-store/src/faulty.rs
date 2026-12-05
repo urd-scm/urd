@@ -16,7 +16,10 @@ use crate::{ObjectBackend, Put, SetOnce, StoreError, Stored};
 /// A test tells it which calls to come fail, and how: by their number, counted from when
 /// the fault is chosen ([`fail_nth`](Self::fail_nth)), or by a predicate on the call
 /// ([`fail_when`](Self::fail_when)). There is no randomness inside: the test decides.
-/// Calls that are not chosen go through untouched.
+/// Calls that are not chosen go through untouched. When several faults to come apply to
+/// one call, the first chosen wins: it fails the call, and the others wait for the next
+/// calls they apply to. A fault is forgotten once it has failed as many calls as it was
+/// told.
 ///
 /// A fault is [`Fault::Before`], when the call fails and nothing happened, or
 /// [`Fault::After`], when the call happened in the store below and the caller gets an error
@@ -128,7 +131,7 @@ struct Faults {
     calls: u64,
     /// The number of calls failed.
     injected: u64,
-    /// The faults to come, the first that applies wins.
+    /// The faults to come, in the order they were chosen: the first that applies wins.
     rules: Vec<Rule>,
 }
 
