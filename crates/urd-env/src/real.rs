@@ -103,13 +103,11 @@ impl Env for RealEnv {
         getrandom::fill(buf).map_err(io::Error::from)
     }
 
-    /// Read once per process: a process never outlives its boot.
+    /// Read once per process, as a process never outlives its boot, or again after a reading
+    /// that failed.
     fn boot(&self) -> io::Result<Boot> {
-        static BOOT: OnceLock<Result<Boot, (io::ErrorKind, String)>> = OnceLock::new();
-        match BOOT.get_or_init(|| read_boot().map_err(|err| (err.kind(), err.to_string()))) {
-            Ok(boot) => Ok(*boot),
-            Err((kind, why)) => Err(io::Error::new(*kind, why.clone())),
-        }
+        static KNOWN: OnceLock<Result<Boot, String>> = OnceLock::new();
+        remembered(&KNOWN, read_boot)
     }
 
     fn fs(&self) -> &RealFs {
@@ -139,6 +137,28 @@ impl Env for RealEnv {
             },
         }
     }
+}
+
+/// What `read` says, kept in `known` if it can't change: a boot, or that the system can't
+/// tell it ([`io::ErrorKind::Unsupported`], kept with its message). Any other error is
+/// returned as it is, and the next call reads again.
+fn remembered(
+    known: &OnceLock<Result<Boot, String>>,
+    read: impl FnOnce() -> io::Result<Boot>,
+) -> io::Result<Boot> {
+    let kept = match known.get() {
+        Some(kept) => kept,
+        None => match read() {
+            // If another thread kept an answer meanwhile, its answer is the one.
+            Ok(boot) => known.get_or_init(|| Ok(boot)),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                known.get_or_init(|| Err(err.to_string()))
+            }
+            Err(err) => return Err(err),
+        },
+    };
+    kept.clone()
+        .map_err(|why| io::Error::new(io::ErrorKind::Unsupported, why))
 }
 
 /// The boot of this machine, as its system tells it.
@@ -699,6 +719,42 @@ impl Listener for RealListener {
 
     fn local_port(&self) -> io::Result<u16> {
         Ok(self.inner.local_addr()?.port())
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+
+    fn boot(byte: u8) -> Boot {
+        Boot::from_bytes([byte; 16])
+    }
+
+    #[test]
+    fn a_boot_is_kept_and_a_failed_reading_is_not() {
+        let known = OnceLock::new();
+        let failed = remembered(&known, || Err(io::Error::other("cut short")));
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::Other);
+        assert_eq!(
+            remembered(&known, || Ok(boot(1))).unwrap(),
+            boot(1),
+            "read again"
+        );
+        let kept = remembered(&known, || Err(io::Error::other("never read")));
+        assert_eq!(kept.unwrap(), boot(1), "kept");
+        assert_eq!(remembered(&known, || Ok(boot(2))).unwrap(), boot(1), "kept");
+    }
+
+    #[test]
+    fn a_system_that_cannot_tell_is_kept_with_its_reason() {
+        let known = OnceLock::new();
+        let unsupported = || Err(io::Error::new(io::ErrorKind::Unsupported, "no boot here"));
+        let first = remembered(&known, unsupported).unwrap_err();
+        let kept = remembered(&known, || Ok(boot(1))).unwrap_err();
+        for err in [first, kept] {
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(err.to_string(), "no boot here");
+        }
     }
 }
 
