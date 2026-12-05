@@ -15,6 +15,7 @@
 //! | monotonic time, timers | `tokio::time`, directly: the simulation pauses and drives it |
 //! | tasks | `tokio::spawn`, directly |
 //! | wall-clock time | [`Env::now`] |
+//! | the boot of the machine | [`Env::boot`] |
 //! | randomness | [`Env::fill_random`] |
 //! | network | [`Env::net`] |
 //! | files and directories | [`Env::fs`] |
@@ -45,7 +46,8 @@
 //! reads symbolic links, and sets the executable bit. The three systems differ there, and
 //! each operation says how: Windows keeps no executable bit, and may refuse to make links;
 //! times are as coarse as the file system keeps them. After a crash, metadata promises
-//! little: see [`Metadata::modified`] and [`Fs::set_executable`].
+//! little: see [`Metadata::modified`] and [`Fs::set_executable`]. [`Env::boot`] tells
+//! whether such a crash may have happened since an earlier reading.
 //!
 //! # One holder at a time
 //!
@@ -111,6 +113,41 @@ pub trait Env: Clone + Send + Sync + 'static {
     /// The network.
     fn net(&self) -> &Self::Net;
 
+    /// The run of the machine's system that this process runs in: its boot.
+    ///
+    /// It tells whether writes that were not synced may have been lost since an earlier
+    /// reading. A cache of what files hold, for one, records it with its entries: a file whose
+    /// length and time still match an entry may yet have lost content in a crash since (see
+    /// [`Metadata::modified`]), and only a boot that changed says that such a crash may have
+    /// happened. Then no entry can be trusted.
+    ///
+    /// # Promises
+    ///
+    /// - Two readings are equal if the machine's system ran without a stop between them. A
+    ///   process that ends and starts again reads the same boot; so does one on a machine that
+    ///   sleeps and wakes.
+    /// - After anything that can lose writes that were not synced (a power cut, a crash of the
+    ///   system, a restart of the machine), a reading differs from every reading made before.
+    /// - Readings on two machines differ.
+    /// - It is not a secret, and not random enough to be one.
+    /// - It is cheap after the first call: a process never outlives its boot, so it reads it
+    ///   once.
+    ///
+    /// # On each system
+    ///
+    /// - **Linux**: the text of `/proc/sys/kernel/random/boot_id`, which the kernel draws at
+    ///   random once per boot.
+    /// - **Windows**, and every other system: none. Windows keeps no identity of its boot that
+    ///   a program can read safely; a boot time computed from its clocks moves when they are
+    ///   set, and may differ by a tick from one reading to the next.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::Unsupported`] when the system can't tell: never a constant, never a
+    /// guess. Another error if reading it failed. A caller treats any error as another boot:
+    /// nothing it recorded may be trusted then.
+    fn boot(&self) -> io::Result<Boot>;
+
     /// Runs `work`, which may block, without blocking the async tasks around it.
     ///
     /// All file operations go through here. The real implementation runs `work` on tokio's
@@ -130,6 +167,24 @@ pub trait Env: Clone + Send + Sync + 'static {
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static;
+}
+
+/// One run of a machine's system, from its start to its stop: see [`Env::boot`].
+///
+/// Its 16 bytes may be stored, next to what must not be trusted across a crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Boot([u8; 16]);
+
+impl Boot {
+    /// The boot whose bytes are `bytes`, as [`Boot::to_bytes`] gave them.
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    /// Its bytes, to store.
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
 }
 
 /// The open file of the environment `E`: short for `<E::Fs as Fs>::File`.
@@ -519,7 +574,8 @@ pub struct Metadata {
     /// since its last [`File::sync_data`], the latest one included, whatever survived of
     /// those changes: it can have the length and the time that a program saw before the
     /// crash, and other content. So a length and a time recorded before a crash prove
-    /// nothing about content that was not synced before they were recorded.
+    /// nothing about content that was not synced before they were recorded. To know whether
+    /// such a crash may have happened since, record [`Env::boot`] with them, and compare.
     ///
     /// The other way is harmless but real: [`File::sync_data`] makes the content durable,
     /// not always the time, so after a crash a synced file may show an older time.

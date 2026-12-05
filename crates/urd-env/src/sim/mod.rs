@@ -107,6 +107,9 @@
 //! - **A locked file can still be read and written** by anyone, where Windows forbids it
 //!   while another handle holds the lock. A lock file holds no content, so this never shows
 //!   in code that keeps to the contract.
+//! - **No machine sleeps.** A host runs, restarts its software, or loses its power. A real
+//!   machine that sleeps and wakes keeps its boot and what it had not synced, as a host that
+//!   runs on does, but its clocks jump forward when it wakes.
 //!
 //! # File locks
 //!
@@ -116,6 +119,14 @@
 //! creation. Taking a lock costs the time of a plain operation and fails as an
 //! [`Fs::open`](crate::Fs::open) that creates the file does. The trace shows each try,
 //! whether it was taken or refused, and each release.
+//!
+//! # Boots
+//!
+//! Each host has a boot ([`Env::boot`]): a function of the seed, the host's name and the
+//! number of power losses it had. So [`Sim::crash`] changes it, and nothing else does: not a
+//! restart of its software, not the end of it. Reading it draws from no random stream and
+//! traces nothing, so it changes no run. [`SimBuilder::boot_ids`] makes systems that can't
+//! tell their boot, as Windows.
 
 mod disk;
 mod fs;
@@ -138,7 +149,7 @@ pub use net::{SimListener, SimNet, SimStream};
 pub use rng::SimRng;
 pub use trace::{Event, EventKind, Trace};
 
-use crate::Env;
+use crate::{Boot, Env};
 use disk::{Cost, Disk, SyncPoint};
 use locks::{Holder, Locks};
 use work::Works;
@@ -178,6 +189,8 @@ struct State {
     mtime_granularity: Duration,
     /// Whether the disks keep an executable bit.
     executable_bit: bool,
+    /// Whether the hosts' systems tell their boot.
+    boot_ids: bool,
     hosts: Vec<HostState>,
     trace: Trace,
     /// The simulated time at the last step, for events outside any host's turn.
@@ -199,6 +212,8 @@ struct HostState {
     faults: DiskFaults,
     /// Bumped at each crash and boot, to refuse the handles of a previous life.
     generation: u64,
+    /// How many times its power was cut: each starts a new boot (see [`Env::boot`]).
+    power_losses: u64,
     /// The blocking work that runs, and the work that sleeps its disk time: see
     /// [`Env::blocking`].
     works: Works,
@@ -580,6 +595,27 @@ impl Env for SimEnv {
         Ok(())
     }
 
+    /// Derived from the seed, the host's name and the number of power losses it had, without
+    /// drawing from any stream or tracing anything.
+    fn boot(&self) -> io::Result<Boot> {
+        let state = lock(&self.handle().shared);
+        let host = state
+            .hosts
+            .get(self.handle().host)
+            .filter(|h| h.generation == self.handle().generation)
+            .ok_or_else(stale)?;
+        if !state.boot_ids {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this simulated system keeps no identity of its boot",
+            ));
+        }
+        let label = format!("host {} boot {}", host.name, host.power_losses);
+        let mut bytes = [0; 16];
+        SimRng::derive(state.seed, &label).fill(&mut bytes);
+        Ok(Boot::from_bytes(bytes))
+    }
+
     fn fs(&self) -> &SimFs {
         &self.fs
     }
@@ -625,6 +661,7 @@ pub struct SimBuilder {
     random_order: bool,
     mtime_granularity: Duration,
     executable_bit: bool,
+    boot_ids: bool,
 }
 
 impl SimBuilder {
@@ -643,6 +680,7 @@ impl SimBuilder {
             random_order: false,
             mtime_granularity: Duration::from_nanos(1),
             executable_bit: true,
+            boot_ids: true,
         }
     }
 
@@ -702,6 +740,15 @@ impl SimBuilder {
         self
     }
 
+    /// Whether the hosts' systems tell their boot ([`Env::boot`]), as Linux and macOS do (the
+    /// default), or not, as Windows: then [`Env::boot`] fails with
+    /// [`io::ErrorKind::Unsupported`], so that a caller's way around it can be tried.
+    #[must_use]
+    pub fn boot_ids(mut self, on: bool) -> Self {
+        self.boot_ids = on;
+        self
+    }
+
     /// The simulation.
     pub fn build<'a>(self) -> Sim<'a> {
         let mut builder = turmoil::Builder::new();
@@ -721,6 +768,7 @@ impl SimBuilder {
             epoch: self.epoch,
             mtime_granularity: self.mtime_granularity,
             executable_bit: self.executable_bit,
+            boot_ids: self.boot_ids,
             hosts: Vec::new(),
             trace: Trace::default(),
             harness_elapsed: Duration::ZERO,
@@ -798,6 +846,7 @@ impl<'a> Sim<'a> {
             disk,
             faults: DiskFaults::default(),
             generation: 0,
+            power_losses: 0,
             works: Works::default(),
             tearing_down: false,
             locks: Locks::default(),
@@ -958,6 +1007,7 @@ impl<'a> Sim<'a> {
         let state = &mut *guard;
         let now = state.time();
         let host = &mut state.hosts[id];
+        host.power_losses += 1;
         // Taken before the end of the life, which would let it finish: a crash cuts the
         // blocking work in flight.
         let works = host.works.take();
