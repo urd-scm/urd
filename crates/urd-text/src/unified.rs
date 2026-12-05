@@ -49,8 +49,9 @@ pub struct Unified<'a> {
 /// The unified diff of `before` and `after`, with `context` unchanged lines around each
 /// change.
 ///
-/// The changes are those of [`diff`]. Any `context` is accepted: 0 shows the changes alone,
-/// and [`u32::MAX`] shows the whole files around them. The result is a function of the two
+/// The changes are those of [`diff`]. Any `context` is accepted: 0 shows the changes alone
+/// (`git apply` must be given `--unidiff-zero` to apply such a diff), and [`u32::MAX`]
+/// shows the whole files around them. The result is a function of the two
 /// files and `context` alone. See the [crate documentation](crate#unified-diffs) for the
 /// grouping and the format.
 pub fn unified<'a>(before: &Lines<'a>, after: &Lines<'a>, context: u32) -> Unified<'a> {
