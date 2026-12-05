@@ -165,6 +165,29 @@ async fn a_predicate_chooses_calls_and_others_go_through() {
 }
 
 #[tokio::test]
+async fn of_two_faults_that_apply_to_a_call_the_first_chosen_wins() {
+    let store = Faulty::new(MemObjects::new());
+    let puts = |call: &Call<'_>| matches!(call, Call::Put { .. });
+    store.fail_when(Fault::Before, 1, puts);
+    store.fail_when(Fault::After, 1, puts);
+    let (ty, id, bytes) = content(b"chosen twice");
+
+    // Both apply to the first put: the one chosen first fails it, before.
+    let error = store.put(ty, id, bytes.clone()).await.unwrap_err();
+    assert_eq!(injected(&error).unwrap().fault, Fault::Before);
+    assert!(!store.inner().has(id).await.unwrap());
+
+    // That one is used up, so the other fails the next put, after.
+    let error = store.put(ty, id, bytes.clone()).await.unwrap_err();
+    assert_eq!(injected(&error).unwrap().fault, Fault::After);
+    assert!(store.inner().has(id).await.unwrap());
+
+    // Both are used up.
+    assert_eq!(store.put(ty, id, bytes).await.unwrap(), Put::AlreadyThere);
+    assert_eq!(store.faults(), 2);
+}
+
+#[tokio::test]
 async fn the_predicate_sees_the_call() {
     let store = Faulty::new(MemObjects::new());
     store.fail_when(Fault::Before, u64::MAX, |call| match call {
