@@ -68,6 +68,13 @@ pub const MAX_VALUE_LEN: usize = 64 << 10;
 ///
 /// The methods return futures that are `Send`, written out rather than as `async fn`, so
 /// that a store can be used from spawned tasks.
+///
+/// # When a call happens
+///
+/// A store may do the work of a call as soon as its method is called, or only when the
+/// future is polled: [`MemObjects`](crate::MemObjects) does it at once. So a call whose
+/// future is dropped, polled or not, may have happened, whole or not at all, as after a
+/// failure (promise 8): never build a future you don't mean to await.
 pub trait ObjectBackend: Clone + Send + Sync + 'static {
     /// Stores the object `bytes` of type `ty`, whose id is `id` (promises 1 to 3).
     ///
