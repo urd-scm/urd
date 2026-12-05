@@ -54,8 +54,10 @@
 //!
 //! With the `contract` feature, the `contract` module holds the tests every implementation
 //! must pass, so that the crates that implement the trait run them in their own tests:
-//! `contract::check` tests each promise that one process can observe. It is `async` and
-//! brings no runtime of its own, so a simulated runtime can run it too.
+//! `contract::check` tests each promise that one process can observe, and
+//! `contract::agrees_with_model` compares the store with a [`MemObjects`] on calls drawn
+//! from a seed. Both are `async` and bring no runtime of their own, so a simulated runtime
+//! can run them too.
 
 mod backend;
 #[cfg(feature = "contract")]

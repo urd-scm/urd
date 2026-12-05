@@ -28,15 +28,18 @@ enum Bug {
     /// `set_record` reads the key, waits, then writes: of two tasks that set one key at
     /// once to different values, both win.
     BothWin,
+    /// `put` and `set_record` say "stored" when the object or the value was there already.
+    AlwaysStored,
 }
 
-const BUGS: [Bug; 6] = [
+const BUGS: [Bug; 7] = [
     Bug::AcceptsWrongIds,
     Bug::GetsANeighbour,
     Bug::OverwritesRecords,
     Bug::HasEverything,
     Bug::DedupesBytes,
     Bug::BothWin,
+    Bug::AlwaysStored,
 ];
 
 #[derive(Clone)]
@@ -90,10 +93,16 @@ impl ObjectBackend for Broken {
             _ => {}
         }
         let answer = self.inner.put(ty, id, bytes.clone()).await;
-        if let Ok(Put::Stored) = answer {
-            let mut side = self.side();
-            side.ids.push(id);
-            side.bytes.insert(bytes);
+        match answer {
+            Ok(Put::Stored) => {
+                let mut side = self.side();
+                side.ids.push(id);
+                side.bytes.insert(bytes);
+            }
+            Ok(Put::AlreadyThere) if matches!(self.bug, Bug::AlwaysStored) => {
+                return Ok(Put::Stored);
+            }
+            _ => {}
         }
         answer
     }
@@ -132,6 +141,12 @@ impl ObjectBackend for Broken {
                 // The read and the write are two steps, with a wait between them.
                 tokio::task::yield_now().await;
             }
+            Bug::AlwaysStored => {
+                return match self.inner.set_record(key, value).await {
+                    Ok(SetOnce::Same) => Ok(SetOnce::Stored),
+                    answer => answer,
+                };
+            }
             _ => return self.inner.set_record(key, value).await,
         }
         match self.inner.set_record(key.clone(), value.clone()).await {
@@ -158,7 +173,7 @@ async fn check_refuses_each_broken_store() {
             Bug::GetsANeighbour => Promise::Exact,
             Bug::OverwritesRecords | Bug::BothWin => Promise::SetOnce,
             Bug::HasEverything => Promise::Has,
-            Bug::DedupesBytes => Promise::PutOnce,
+            Bug::DedupesBytes | Bug::AlwaysStored => Promise::PutOnce,
         };
         match contract::check(async || Broken::new(bug)).await {
             Ok(()) => panic!("check passed a store with the bug {bug:?}"),
@@ -166,6 +181,22 @@ async fn check_refuses_each_broken_store() {
                 assert_eq!(violation.promise(), expected, "{bug:?}: {violation}");
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn the_model_refuses_each_broken_store() {
+    for bug in BUGS {
+        let mut refused = 0;
+        for seed in 0..20 {
+            if let Err(violation) = contract::agrees_with_model(Broken::new(bug), seed, 300).await {
+                let message = violation.message();
+                assert!(message.starts_with(&format!("seed {seed}, ")), "{message}");
+                refused += 1;
+            }
+        }
+        // Every bug is common enough to show in every run of 300 steps.
+        assert_eq!(refused, 20, "{bug:?}: refused by {refused} seeds of 20");
     }
 }
 

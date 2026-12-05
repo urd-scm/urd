@@ -3,40 +3,55 @@
 //! Built with the `contract` feature, so that the crates that implement the trait run the
 //! same tests in theirs: they take `urd-store` as a dev-dependency with this feature.
 //!
-//! [`check`] tests every promise of [`ObjectBackend`] that one process can observe, each
-//! group on a new, empty store. Promise 1 only as "a later `get` finds it": what a crash
-//! keeps is each implementation's business, and so are a damaged copy (promise 4) and a
-//! failure half way (promise 8).
+//! - [`check`] tests every promise of [`ObjectBackend`] that one process can observe, each
+//!   group on a new, empty store. Promise 1 only as "a later `get` finds it": what a crash
+//!   keeps is each implementation's business, and so are a damaged copy (promise 4) and a
+//!   failure half way (promise 8).
+//! - [`agrees_with_model`] draws calls from a seed (puts of new and old objects, wrong
+//!   ids, reads of present and absent ids and keys, records set to the same and to other
+//!   values, keys and values outside the limits, some calls made at once) and applies them
+//!   to the store and to a [`MemObjects`]. Every answer must agree, and so must what each
+//!   holds at the end. It counts the kinds of calls and answers it met in a [`Coverage`].
 //!
-//! It returns a [`Violation`], which names the promise broken, rather than panic. It is
-//! `async` and brings no runtime: the caller awaits it in its own, real or simulated.
+//! Both return a [`Violation`], which names the promise broken, rather than panic. Both
+//! are `async` and bring no runtime: the caller awaits them in its own, real or simulated.
+//! The numbers are drawn by a small generator written here, so the feature brings no
+//! dependency.
 //!
 //! # Calls made at once
 //!
 //! Nothing here spawns a task. Calls made "at once" are futures, each on its own clone of
-//! the store, that one task polls in turn, in a fixed order, until all are done. A store
-//! that awaits inside its calls (a disk, a lock, a network) sees them interleave at each
-//! `.await`, and a run is always the same. A store whose calls never wait sees them one
-//! after the other, which is one of the orders they could take.
+//! the store, that one task polls in turn, in an order fixed by [`check`] or drawn from
+//! the seed by [`agrees_with_model`], until all are done. A store that awaits inside its
+//! calls (a disk, a lock, a network) sees them interleave at each `.await`, and a run is a
+//! function of its seed. A store whose calls never wait sees them one after the other,
+//! which is one of the orders they could take.
 //!
 //! The answers to calls made at once must be those of the same calls made one at a time,
 //! in some order (promise 9), except that of several equal writes, more than one may say
-//! `Stored` (promises 3 and 6).
+//! `Stored` (promises 3 and 6). [`agrees_with_model`] tries every order of the calls on
+//! the model, until one gives the answers the store gave; a step holds four calls at most,
+//! so 24 orders.
 //!
 //! # Example
 //!
 //! ```
 //! use urd_store::MemObjects;
-//! use urd_store::contract;
+//! use urd_store::contract::{self, Outcome};
 //!
 //! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
 //! contract::check(async || MemObjects::new()).await?;
+//!
+//! let coverage = contract::agrees_with_model(MemObjects::new(), 7, 300).await?;
+//! assert_eq!(coverage.missing(), []);
+//! assert!(coverage.count(Outcome::RecordRace) > 0);
 //! # Ok::<(), contract::Violation>(())
 //! # }).unwrap();
 //! ```
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -45,7 +60,10 @@ use urd_types::Hash;
 use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::object::ObjectType;
 
-use crate::{MAX_KEY_LEN, MAX_VALUE_LEN, ObjectBackend, Put, SetOnce, StoreError, Stored};
+use crate::{
+    MAX_KEY_LEN, MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce, StoreError, Stored,
+    check_key,
+};
 
 /// A promise of [`ObjectBackend`] that the contract can observe, numbered as in its
 /// documentation. Promise 8, about failures, needs a store that fails, and is not here.
@@ -886,6 +904,856 @@ impl<T> Future for AtOnce<'_, T> {
         } else {
             Poll::Pending
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// `agrees_with_model`
+// ---------------------------------------------------------------------------------------
+
+/// A kind of call and answer that [`agrees_with_model`] can draw. [`Coverage`] counts them,
+/// so that a test can check a run reached each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// A `put` stored the object.
+    PutStored,
+    /// A `put` found the object there already.
+    PutAlreadyThere,
+    /// A `put` was refused for a wrong id.
+    PutWrongId,
+    /// A `get` found the object.
+    GetFound,
+    /// A `get` found nothing.
+    GetAbsent,
+    /// A `has` said yes.
+    HasTrue,
+    /// A `has` said no.
+    HasFalse,
+    /// A `set_record` stored the value.
+    SetStored,
+    /// A `set_record` found the same value there.
+    SetSame,
+    /// A `set_record` found another value there.
+    SetConflict,
+    /// A `record` found a value.
+    RecordFound,
+    /// A `record` found nothing.
+    RecordAbsent,
+    /// A key outside the limits was refused.
+    KeyRefused,
+    /// A value too long was refused.
+    ValueRefused,
+    /// Several calls were made at once.
+    AtOnce,
+    /// Several calls at once put one object that was not there.
+    PutRace,
+    /// Several calls at once set one key that had no value to different values.
+    RecordRace,
+}
+
+impl Outcome {
+    /// Every outcome.
+    pub const ALL: [Self; 17] = [
+        Self::PutStored,
+        Self::PutAlreadyThere,
+        Self::PutWrongId,
+        Self::GetFound,
+        Self::GetAbsent,
+        Self::HasTrue,
+        Self::HasFalse,
+        Self::SetStored,
+        Self::SetSame,
+        Self::SetConflict,
+        Self::RecordFound,
+        Self::RecordAbsent,
+        Self::KeyRefused,
+        Self::ValueRefused,
+        Self::AtOnce,
+        Self::PutRace,
+        Self::RecordRace,
+    ];
+}
+
+/// How often a run of [`agrees_with_model`] met each [`Outcome`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Coverage {
+    counts: BTreeMap<Outcome, u64>,
+}
+
+impl Coverage {
+    /// How often the run met `outcome`.
+    pub fn count(&self, outcome: Outcome) -> u64 {
+        self.counts.get(&outcome).copied().unwrap_or(0)
+    }
+
+    /// The outcomes the run never met.
+    pub fn missing(&self) -> Vec<Outcome> {
+        Outcome::ALL
+            .into_iter()
+            .filter(|&outcome| self.count(outcome) == 0)
+            .collect()
+    }
+
+    /// Adds the counts of `other` to these.
+    pub fn add(&mut self, other: &Self) {
+        for (&outcome, &count) in &other.counts {
+            let total = self.counts.entry(outcome).or_insert(0);
+            *total = total.saturating_add(count);
+        }
+    }
+
+    fn note(&mut self, outcome: Outcome) {
+        let total = self.counts.entry(outcome).or_insert(0);
+        *total = total.saturating_add(1);
+    }
+}
+
+/// Applies `steps` steps drawn from `seed` to `store` and to a new [`MemObjects`], and
+/// checks that every answer agrees, and that at the end both hold the same objects and
+/// records under every id and key the run named. `store` must be empty.
+///
+/// A step is one call, or a few made at once. The run is a function of `seed`: the same
+/// seed draws the same calls, in the same order, and makes them at once in the same
+/// order.
+///
+/// # Errors
+///
+/// The first [`Violation`] found, with the seed and the step.
+pub async fn agrees_with_model<B: ObjectBackend>(
+    store: B,
+    seed: u64,
+    steps: usize,
+) -> Result<Coverage, Violation> {
+    let model = MemObjects::new();
+    let mut world = World::new(seed);
+    let mut coverage = Coverage::default();
+    for step in 0..steps {
+        let calls = world.step();
+        let order = world.order(calls.len());
+        let clones: Vec<B> = calls.iter().map(|_| store.clone()).collect();
+        let pending = clones
+            .iter()
+            .zip(&calls)
+            .map(|(clone, call)| boxed(call.run(clone)))
+            .collect();
+        let answers = at_once(pending, &order).await;
+
+        let before = Before::read(&model, &calls).await;
+        let Some(serial) = before.serial_order(&calls, &answers).await else {
+            return Err(disagreement(seed, step, &calls, &order, &answers, &before).await);
+        };
+        for &i in &serial {
+            if let Some(call) = calls.get(i) {
+                call.run(&model).await;
+            }
+        }
+        coverage.note_step(&calls, &answers, &before);
+    }
+    same_holdings(&store, &model, &world, seed).await?;
+    Ok(coverage)
+}
+
+/// Builds the violation for a step whose answers no order of its calls gives.
+async fn disagreement(
+    seed: u64,
+    step: usize,
+    calls: &[Call],
+    order: &[usize],
+    answers: &[Answer],
+    before: &Before,
+) -> Violation {
+    if let ([call], [answer]) = (calls, answers) {
+        let expected = call.run(&before.restore().await).await;
+        return Violation::new(
+            call.promise(answer, &expected),
+            format!("seed {seed}, step {step}: {call} answered {answer}, and the model {expected}"),
+        );
+    }
+    let mut message = format!(
+        "seed {seed}, step {step}: no order of these calls, made at once and polled in the \
+         order {order:?}, gives their answers in the model:"
+    );
+    for (call, answer) in calls.iter().zip(answers) {
+        // Writing to a `String` can't fail.
+        let _ = write!(message, "\n  {call} answered {answer}");
+    }
+    Violation::new(Promise::Concurrent, message)
+}
+
+/// Checks that `store` and `model` answer `get`, `has` and `record` alike for every id
+/// and key the run named.
+async fn same_holdings<B: ObjectBackend>(
+    store: &B,
+    model: &MemObjects,
+    world: &World,
+    seed: u64,
+) -> Result<(), Violation> {
+    for &id in &world.ids {
+        for call in [Call::Get(id), Call::Has(id)] {
+            let (answer, expected) = (call.run(store).await, call.run(model).await);
+            ensure!(
+                answer.agrees(&expected, false),
+                call.promise(&answer, &expected),
+                "seed {seed}, at the end: {call} answered {answer}, and the model {expected}"
+            );
+        }
+    }
+    for key in &world.keys {
+        let call = Call::Record(key.clone());
+        let (answer, expected) = (call.run(store).await, call.run(model).await);
+        ensure!(
+            answer.agrees(&expected, false),
+            Promise::SetOnce,
+            "seed {seed}, at the end: {call} answered {answer}, and the model {expected}"
+        );
+    }
+    Ok(())
+}
+
+/// A call to a store.
+#[derive(Clone)]
+enum Call {
+    Put {
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    },
+    Get(Hash),
+    Has(Hash),
+    Set {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Record(Vec<u8>),
+}
+
+/// The answer to a [`Call`].
+enum Answer {
+    Put(Result<Put, StoreError>),
+    Get(Result<Option<Stored>, StoreError>),
+    Has(Result<bool, StoreError>),
+    Set(Result<SetOnce, StoreError>),
+    Record(Result<Option<Vec<u8>>, StoreError>),
+}
+
+impl Call {
+    async fn run<B: ObjectBackend>(&self, store: &B) -> Answer {
+        match self {
+            Self::Put { ty, id, bytes } => Answer::Put(store.put(*ty, *id, bytes.clone()).await),
+            Self::Get(id) => Answer::Get(store.get(*id).await),
+            Self::Has(id) => Answer::Has(store.has(*id).await),
+            Self::Set { key, value } => {
+                Answer::Set(store.set_record(key.clone(), value.clone()).await)
+            }
+            Self::Record(key) => Answer::Record(store.record(key).await),
+        }
+    }
+
+    /// The id or the key this call reads or writes, if any thing can be there.
+    fn target(&self) -> Option<Target> {
+        match self {
+            Self::Put { id, .. } | Self::Get(id) | Self::Has(id) => Some(Target::Object(*id)),
+            Self::Set { key, .. } | Self::Record(key) => {
+                check_key(key).ok().map(|()| Target::Record(key.clone()))
+            }
+        }
+    }
+
+    /// The promise an answer to this call breaks, if the model answers `expected`.
+    fn promise(&self, answer: &Answer, expected: &Answer) -> Promise {
+        match (self, answer, expected) {
+            (Self::Put { .. }, Answer::Put(Err(_)), _)
+            | (Self::Put { .. }, _, Answer::Put(Err(_))) => Promise::Checked,
+            (Self::Put { .. }, ..) => Promise::PutOnce,
+            (Self::Get(_), Answer::Get(Ok(None) | Err(_)), Answer::Get(Ok(Some(_)))) => {
+                Promise::Durable
+            }
+            (Self::Get(_), ..) => Promise::Exact,
+            (Self::Has(_), ..) => Promise::Has,
+            (Self::Set { .. }, ..) => Promise::SetOnce,
+            (Self::Record(_), ..) => Promise::Record,
+        }
+    }
+}
+
+/// What a call reads or writes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Target {
+    Object(Hash),
+    Record(Vec<u8>),
+}
+
+impl fmt::Display for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Put { ty, id, bytes: b } => {
+                write!(f, "put({ty:?}, {}, {})", short(*id), bytes(b))
+            }
+            Self::Get(id) => write!(f, "get({})", short(*id)),
+            Self::Has(id) => write!(f, "has({})", short(*id)),
+            Self::Set { key, value } => {
+                write!(f, "set_record({}, {})", bytes(key), bytes(value))
+            }
+            Self::Record(key) => write!(f, "record({})", bytes(key)),
+        }
+    }
+}
+
+impl Answer {
+    /// Whether the store's answer `self` agrees with the model's answer `expected`. When
+    /// the call wrote something that was not there before its step (`fresh`), the store
+    /// may say `Stored` where the model, which made the calls one at a time, says it was
+    /// there: several equal writes at once may each store it.
+    fn agrees(&self, expected: &Self, fresh: bool) -> bool {
+        match (self, expected) {
+            (Self::Put(Ok(Put::Stored)), Self::Put(Ok(Put::AlreadyThere)))
+            | (Self::Set(Ok(SetOnce::Stored)), Self::Set(Ok(SetOnce::Same))) => fresh,
+            (Self::Put(a), Self::Put(b)) => same(a, b),
+            (Self::Get(a), Self::Get(b)) => same(a, b),
+            (Self::Has(a), Self::Has(b)) => same(a, b),
+            (Self::Set(a), Self::Set(b)) => same(a, b),
+            (Self::Record(a), Self::Record(b)) => same(a, b),
+            _ => false,
+        }
+    }
+
+    fn outcome(&self) -> Option<Outcome> {
+        Some(match self {
+            Self::Put(Ok(Put::Stored)) => Outcome::PutStored,
+            Self::Put(Ok(Put::AlreadyThere)) => Outcome::PutAlreadyThere,
+            Self::Put(Err(StoreError::WrongId { .. })) => Outcome::PutWrongId,
+            Self::Get(Ok(Some(_))) => Outcome::GetFound,
+            Self::Get(Ok(None)) => Outcome::GetAbsent,
+            Self::Has(Ok(true)) => Outcome::HasTrue,
+            Self::Has(Ok(false)) => Outcome::HasFalse,
+            Self::Set(Ok(SetOnce::Stored)) => Outcome::SetStored,
+            Self::Set(Ok(SetOnce::Same)) => Outcome::SetSame,
+            Self::Set(Err(StoreError::RecordConflict { .. })) => Outcome::SetConflict,
+            Self::Record(Ok(Some(_))) => Outcome::RecordFound,
+            Self::Record(Ok(None)) => Outcome::RecordAbsent,
+            Self::Set(Err(StoreError::InvalidKey { .. }))
+            | Self::Record(Err(StoreError::InvalidKey { .. })) => Outcome::KeyRefused,
+            Self::Set(Err(StoreError::ValueTooLong { .. })) => Outcome::ValueRefused,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::Put(answer) => result(answer, |put| format!("{put:?}")),
+            Self::Get(answer) => result(answer, |object| found(object.as_ref())),
+            Self::Has(answer) => result(answer, ToString::to_string),
+            Self::Set(answer) => result(answer, |set| format!("{set:?}")),
+            Self::Record(answer) => result(answer, |value| value_or_nothing(value.as_deref())),
+        };
+        f.write_str(&text)
+    }
+}
+
+/// Whether two results are equal; errors are equal when they are the same refusal, with
+/// the same details. A failure of the store is never equal to anything.
+fn same<T: PartialEq>(a: &Result<T, StoreError>, b: &Result<T, StoreError>) -> bool {
+    match (a, b) {
+        (Ok(a), Ok(b)) => a == b,
+        (Err(a), Err(b)) => same_error(a, b),
+        _ => false,
+    }
+}
+
+fn same_error(a: &StoreError, b: &StoreError) -> bool {
+    matches!((Refusal::of(a), Refusal::of(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// A refusal with its details, which can be compared; a failure of the store is none.
+#[derive(PartialEq)]
+enum Refusal<'a> {
+    WrongId(ObjectType, Hash, Hash),
+    ObjectTooLong(ObjectType, Hash, usize),
+    InvalidKey(usize),
+    ValueTooLong(&'a [u8], usize),
+    RecordConflict(&'a [u8], &'a [u8]),
+}
+
+impl<'a> Refusal<'a> {
+    fn of(error: &'a StoreError) -> Option<Self> {
+        Some(match error {
+            StoreError::WrongId { ty, given, actual } => Self::WrongId(*ty, *given, *actual),
+            StoreError::ObjectTooLong { ty, id, len } => Self::ObjectTooLong(*ty, *id, *len),
+            StoreError::InvalidKey { len } => Self::InvalidKey(*len),
+            StoreError::ValueTooLong { key, len } => Self::ValueTooLong(key, *len),
+            StoreError::RecordConflict { key, existing } => Self::RecordConflict(key, existing),
+            _ => return None,
+        })
+    }
+}
+
+/// What the model holds, before a step, under each id and key the step's calls name.
+struct Before {
+    objects: Vec<(Hash, Option<Stored>)>,
+    records: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+impl Before {
+    async fn read(model: &MemObjects, calls: &[Call]) -> Self {
+        let targets: BTreeSet<Target> = calls.iter().filter_map(Call::target).collect();
+        let mut before = Self {
+            objects: Vec::new(),
+            records: Vec::new(),
+        };
+        for target in targets {
+            match target {
+                Target::Object(id) => {
+                    let object = model.get(id).await.ok().flatten();
+                    before.objects.push((id, object));
+                }
+                Target::Record(key) => {
+                    let value = model.record(&key).await.ok().flatten();
+                    before.records.push((key, value));
+                }
+            }
+        }
+        before
+    }
+
+    /// A new model that holds what this one saw.
+    async fn restore(&self) -> MemObjects {
+        let model = MemObjects::new();
+        for (id, object) in &self.objects {
+            if let Some(object) = object {
+                let _ = model.put(object.ty, *id, object.bytes.clone()).await;
+            }
+        }
+        for (key, value) in &self.records {
+            if let Some(value) = value {
+                let _ = model.set_record(key.clone(), value.clone()).await;
+            }
+        }
+        model
+    }
+
+    /// Whether `call` writes something that was not there before the step.
+    fn fresh(&self, call: &Call) -> bool {
+        match call {
+            Call::Put { id, .. } => self
+                .objects
+                .iter()
+                .any(|(i, object)| i == id && object.is_none()),
+            Call::Set { key, .. } => self
+                .records
+                .iter()
+                .any(|(k, value)| k == key && value.is_none()),
+            _ => false,
+        }
+    }
+
+    /// An order in which the model, made to hold what this one saw, gives `answers` to
+    /// `calls` made one at a time, if there is one. Tries every order.
+    async fn serial_order(&self, calls: &[Call], answers: &[Answer]) -> Option<Vec<usize>> {
+        for order in permutations(calls.len()) {
+            let model = self.restore().await;
+            let mut agree = true;
+            for &i in &order {
+                let (Some(call), Some(answer)) = (calls.get(i), answers.get(i)) else {
+                    return None;
+                };
+                if !answer.agrees(&call.run(&model).await, self.fresh(call)) {
+                    agree = false;
+                    break;
+                }
+            }
+            if agree {
+                return Some(order);
+            }
+        }
+        None
+    }
+}
+
+/// Every order of `0..n`.
+fn permutations(n: usize) -> Vec<Vec<usize>> {
+    let mut all = vec![Vec::new()];
+    for next in 0..n {
+        all = all
+            .into_iter()
+            .flat_map(|order: Vec<usize>| {
+                (0..=order.len()).map(move |at| {
+                    let mut longer = order.clone();
+                    longer.insert(at, next);
+                    longer
+                })
+            })
+            .collect();
+    }
+    all
+}
+
+impl Coverage {
+    fn note_step(&mut self, calls: &[Call], answers: &[Answer], before: &Before) {
+        for outcome in answers.iter().filter_map(Answer::outcome) {
+            self.note(outcome);
+        }
+        if calls.len() < 2 {
+            return;
+        }
+        self.note(Outcome::AtOnce);
+        let mut puts: BTreeMap<Hash, usize> = BTreeMap::new();
+        let mut sets: BTreeMap<&[u8], BTreeSet<&[u8]>> = BTreeMap::new();
+        for (call, answer) in calls.iter().zip(answers) {
+            match (call, answer) {
+                (Call::Put { id, .. }, Answer::Put(Ok(_))) if before.fresh(call) => {
+                    *puts.entry(*id).or_insert(0) += 1;
+                }
+                (
+                    Call::Set { key, value },
+                    Answer::Set(Ok(_) | Err(StoreError::RecordConflict { .. })),
+                ) if before.fresh(call) => {
+                    sets.entry(key).or_default().insert(value);
+                }
+                _ => {}
+            }
+        }
+        if puts.values().any(|&n| n > 1) {
+            self.note(Outcome::PutRace);
+        }
+        if sets.values().any(|values| values.len() > 1) {
+            self.note(Outcome::RecordRace);
+        }
+    }
+}
+
+/// The calls a run draws from, and every id and key they named.
+struct World {
+    rng: Rng,
+    types: Vec<ObjectType>,
+    /// Every object drawn so far, put or not.
+    objects: Vec<Object>,
+    /// Every valid key drawn so far.
+    keys: BTreeSet<Vec<u8>>,
+    /// The same, in the order they were drawn, to draw from.
+    key_list: Vec<Vec<u8>>,
+    /// Every id a call named, and every id the bytes of a put have.
+    ids: BTreeSet<Hash>,
+}
+
+impl World {
+    fn new(seed: u64) -> Self {
+        Self {
+            rng: Rng(seed),
+            types: object_types(),
+            objects: Vec::new(),
+            keys: BTreeSet::new(),
+            key_list: Vec::new(),
+            ids: BTreeSet::new(),
+        }
+    }
+
+    /// The calls of the next step: one call, or two to four made at once.
+    fn step(&mut self) -> Vec<Call> {
+        let calls = if self.rng.percent() < 75 {
+            vec![self.call()]
+        } else {
+            let n = 2 + self.rng.below(3);
+            match self.rng.below(3) {
+                0 => self.record_race(n),
+                1 => self.put_race(n),
+                _ => (0..n).map(|_| self.call()).collect(),
+            }
+        };
+        for call in &calls {
+            match call {
+                Call::Put { ty, id, bytes } => {
+                    self.ids.insert(*id);
+                    self.ids.insert(ty.hash(bytes));
+                }
+                Call::Get(id) | Call::Has(id) => {
+                    self.ids.insert(*id);
+                }
+                Call::Set { key, .. } | Call::Record(key) => {
+                    if check_key(key).is_ok() && self.keys.insert(key.clone()) {
+                        self.key_list.push(key.clone());
+                    }
+                }
+            }
+        }
+        calls
+    }
+
+    /// An order in which to poll `n` calls made at once.
+    fn order(&mut self, n: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            order.swap(i, self.rng.below(i + 1));
+        }
+        order
+    }
+
+    /// One call of any kind.
+    fn call(&mut self) -> Call {
+        match self.rng.percent() {
+            0..18 => self.put(true),
+            18..30 => self.put(false),
+            30..36 => self.wrong_put(),
+            36..48 => Call::Get(self.read_id()),
+            48..58 => Call::Has(self.read_id()),
+            58..76 => Call::Set {
+                key: self.key(),
+                value: self.value(),
+            },
+            76..92 => Call::Record(self.key()),
+            92..96 => {
+                let key = if self.rng.below(2) == 0 {
+                    Vec::new()
+                } else {
+                    vec![b'k'; MAX_KEY_LEN + 1]
+                };
+                if self.rng.below(2) == 0 {
+                    Call::Record(key)
+                } else {
+                    let value = self.value();
+                    Call::Set { key, value }
+                }
+            }
+            _ => Call::Set {
+                key: self.key(),
+                value: vec![b'v'; MAX_VALUE_LEN + 1],
+            },
+        }
+    }
+
+    /// `n` sets of one key, most often to different values, and maybe a read of it.
+    fn record_race(&mut self, n: usize) -> Vec<Call> {
+        let key = if self.rng.below(3) == 0 {
+            self.key()
+        } else {
+            self.new_key()
+        };
+        let mut calls: Vec<Call> = (0..n)
+            .map(|_| Call::Set {
+                key: key.clone(),
+                value: self.value(),
+            })
+            .collect();
+        if self.rng.below(2) == 0
+            && let Some(last) = calls.last_mut()
+        {
+            *last = Call::Record(key);
+        }
+        calls
+    }
+
+    /// `n - 1` puts of one object, most often a new one, and a read of it.
+    fn put_race(&mut self, n: usize) -> Vec<Call> {
+        let object = if self.rng.below(5) == 0 {
+            self.old_object()
+        } else {
+            self.new_object()
+        };
+        let mut calls: Vec<Call> = (1..n)
+            .map(|_| Call::Put {
+                ty: object.ty,
+                id: object.id,
+                bytes: object.bytes.clone(),
+            })
+            .collect();
+        calls.push(if self.rng.below(2) == 0 {
+            Call::Get(object.id)
+        } else {
+            Call::Has(object.id)
+        });
+        calls
+    }
+
+    /// A put of a new object, or of one drawn before.
+    fn put(&mut self, new: bool) -> Call {
+        let object = if new {
+            self.new_object()
+        } else {
+            self.old_object()
+        };
+        Call::Put {
+            ty: object.ty,
+            id: object.id,
+            bytes: object.bytes,
+        }
+    }
+
+    /// A put whose bytes don't hash to its id.
+    fn wrong_put(&mut self) -> Call {
+        let object = self.old_object();
+        let random = Hash::from_bytes(self.rng.array());
+        let id = match self.rng.below(4) {
+            0 => {
+                let mut other = object.bytes.clone();
+                other.push(1);
+                object.ty.hash(&other)
+            }
+            1 => self
+                .other_type(object.ty)
+                .map_or(random, |ty| ty.hash(&object.bytes)),
+            2 => random,
+            _ => self
+                .objects
+                .iter()
+                .map(|o| o.id)
+                .find(|&id| id != object.id)
+                .unwrap_or(random),
+        };
+        Call::Put {
+            ty: object.ty,
+            id,
+            bytes: object.bytes,
+        }
+    }
+
+    /// An id to read: most often one of an object drawn before, put or not.
+    fn read_id(&mut self) -> Hash {
+        match self.rng.percent() {
+            0..70 => self.old_object().id,
+            70..85 => Hash::from_bytes(self.rng.array()),
+            _ => {
+                let object = self.old_object();
+                self.other_type(object.ty)
+                    .map_or(object.id, |ty| ty.hash(&object.bytes))
+            }
+        }
+    }
+
+    fn other_type(&mut self, ty: ObjectType) -> Option<ObjectType> {
+        let others: Vec<ObjectType> = self.types.iter().copied().filter(|&t| t != ty).collect();
+        self.rng.pick(&others).copied()
+    }
+
+    /// A new object: random bytes, or the bytes of an object drawn before under another
+    /// type.
+    fn new_object(&mut self) -> Object {
+        let ty = self.rng.pick(&self.types).copied();
+        let ty = ty.unwrap_or(ObjectType::Content);
+        let bytes = match self.rng.pick(&self.objects) {
+            Some(object) if self.rng.percent() < 30 => object.bytes.clone(),
+            _ => self.bytes(),
+        };
+        let object = Object::new(ty, bytes);
+        self.objects.push(object.clone());
+        object
+    }
+
+    fn old_object(&mut self) -> Object {
+        match self.rng.pick(&self.objects) {
+            Some(object) => object.clone(),
+            None => self.new_object(),
+        }
+    }
+
+    /// Bytes for an object: often short and from a tiny alphabet, so that some repeat.
+    fn bytes(&mut self) -> Vec<u8> {
+        match self.rng.percent() {
+            0..5 => Vec::new(),
+            5..35 => (0..=self.rng.below(3))
+                .map(|_| if self.rng.below(2) == 0 { b'a' } else { b'b' })
+                .collect(),
+            35..85 => {
+                let len = 1 + self.rng.below(40);
+                self.rng.bytes(len)
+            }
+            _ => {
+                let len = 41 + self.rng.below(2000);
+                self.rng.bytes(len)
+            }
+        }
+    }
+
+    /// A key: most often one drawn before.
+    fn key(&mut self) -> Vec<u8> {
+        if self.rng.percent() < 60
+            && let Some(key) = self.rng.pick(&self.key_list)
+        {
+            return key.clone();
+        }
+        self.new_key()
+    }
+
+    /// A key drawn now: one to four bytes from a tiny alphabet, or rarely the longest.
+    fn new_key(&mut self) -> Vec<u8> {
+        const ALPHABET: [u8; 5] = [0, 1, b'a', b'b', 0xff];
+        if self.rng.percent() < 3 {
+            let mut key = vec![b'k'; MAX_KEY_LEN];
+            if let Some(last) = key.last_mut() {
+                *last = b'0' + u8::try_from(self.rng.below(10)).unwrap_or(0);
+            }
+            return key;
+        }
+        (0..=self.rng.below(4))
+            .map(|_| self.rng.pick(&ALPHABET).copied().unwrap_or(0))
+            .collect()
+    }
+
+    /// A value: most often one of a few, so that equal and other values both come.
+    fn value(&mut self) -> Vec<u8> {
+        match self.rng.below(8) {
+            0 => Vec::new(),
+            1 | 2 => b"a".to_vec(),
+            3 => b"b".to_vec(),
+            4 => b"aa".to_vec(),
+            5 => {
+                let len = 1 + self.rng.below(200);
+                self.rng.bytes(len)
+            }
+            6 => vec![b'v'; 1000],
+            _ if self.rng.percent() < 10 => vec![b'v'; MAX_VALUE_LEN],
+            _ => b"c".to_vec(),
+        }
+    }
+}
+
+/// A small generator of numbers (`SplitMix64`), so that the contract brings no dependency.
+/// Not for anything but drawing tests.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A number below `n`, or 0 if `n` is 0.
+    fn below(&mut self, n: usize) -> usize {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        if n == 0 {
+            return 0;
+        }
+        usize::try_from(self.next() % n).unwrap_or(0)
+    }
+
+    /// A number below 100.
+    fn percent(&mut self) -> u64 {
+        self.next() % 100
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> Option<&'a T> {
+        items.get(self.below(items.len()))
+    }
+
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(len + 8);
+        while bytes.len() < len {
+            bytes.extend_from_slice(&self.next().to_le_bytes());
+        }
+        bytes.truncate(len);
+        bytes
+    }
+
+    fn array(&mut self) -> [u8; Hash::LEN] {
+        let mut array = [0; Hash::LEN];
+        for chunk in array.chunks_mut(8) {
+            chunk.copy_from_slice(&self.next().to_le_bytes()[..chunk.len()]);
+        }
+        array
     }
 }
 
