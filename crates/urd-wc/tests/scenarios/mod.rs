@@ -211,9 +211,8 @@ pub(crate) async fn the_executable_bit<E: Env>(wc: &Wc<E>) {
     wc.write("new", b"n");
     wc.set_executable("flip", true);
     wc.set_executable("new", true);
-    let status = wc
-        .status(&old, &ExcludeNothing, &mut StatCache::new())
-        .await;
+    let mut cache = StatCache::new();
+    let status = wc.status(&old, &ExcludeNothing, &mut cache).await;
     if bit {
         assert_eq!(
             status.changes,
@@ -226,6 +225,17 @@ pub(crate) async fn the_executable_bit<E: Env>(wc: &Wc<E>) {
     } else {
         println!("no executable bit here: the kinds come from the base");
         assert_eq!(status.changes, [added("new", file(b"n"))]);
+    }
+
+    // The bit is the file's own even where the cache vouches for its content.
+    wc.settle().await;
+    wc.status(&old, &ExcludeNothing, &mut cache).await;
+    wc.set_executable("plain", true);
+    let status = wc.status(&old, &ExcludeNothing, &mut cache).await;
+    assert_eq!(status.stats.read, 0);
+    if bit {
+        assert_eq!(status.changes.len(), 4);
+        assert_eq!(status.changes[2], modified("plain", file(b"p"), exe(b"p")));
     }
 }
 
