@@ -512,7 +512,8 @@ fn refuses_a_shard_with_a_cut_before_its_last_item() {
 
 #[test]
 fn refuses_a_root_with_a_cut_before_its_last_item() {
-    // Pointers named from a counter, until the cut rule of level 1 ends a node.
+    // Pointers named from a counter, until the cut rule of level 1 ends a node. Each one
+    // carries more than the limit of entries, as any two in a root must.
     let mut cutter = Cutter::new(MapKind::Tree, 1);
     let mut pointers = Vec::new();
     for i in 0.. {
@@ -967,20 +968,71 @@ fn a_shard_may_not_end_with_the_first_name_of_the_next() {
 
 #[test]
 fn a_sharded_tree_must_be_too_large_to_be_flat() {
-    // Two shards, each valid, the first closed: but their entries fit in one object.
+    // Two shards, each valid, the first closed, and pointers that carry their totals: but
+    // their entries fit in one object. The root alone shows it.
     let (entries, _) = entries_to_first_cut();
     let mut store = Store::new();
     let first = put_shard(&mut store, entries.into_iter().collect());
     let second = put_shard(&mut store, BTreeMap::from([(name("z"), file(0x22, 0))]));
+    let size = first.entries_size + second.entries_size;
+    assert!(size <= LIMIT as u64);
     let id = put_root(&mut store, level(1), vec![first, second]);
+    let refused = ObjectError::Shard(ShardError::TooSmall { size });
     assert_eq!(
-        read_all(id, &store),
-        Err(ReadError::Layout {
-            hash: id.hash(),
-            error: LayoutError::Flat
-        })
+        TreeRoot::from_bytes(&store[&id.hash()]),
+        Err(refused.clone())
     );
-    assert!(tree::check_layout(id, reader(&store)).is_err());
+    let error = Err(ReadError::Object {
+        hash: id.hash(),
+        error: refused,
+    });
+    assert_eq!(read_all(id, &store), error);
+    assert_eq!(
+        tree::check_layout(id, reader(&store)),
+        error.clone().map(|_| ())
+    );
+    // A lookup refuses it too, having read the root only.
+    let mut reads = 0;
+    let found = tree::lookup(id, "z", |hash| {
+        reads += 1;
+        store.get(&hash).cloned()
+    });
+    assert_eq!(found, error.map(|_: Tree| None));
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn a_sharded_root_must_carry_more_than_the_limit_of_entries() {
+    // Two pointers, valid in all else. The root alone is refused when the sizes they carry
+    // sum to the limit or less, and decodes when they sum to more.
+    let root = |sizes: [u64; 2]| {
+        let root = TreeRoot::Sharded {
+            level: level(1),
+            pointers: vec![
+                pointer("a", 0x33, (1, 0, 5), 1, sizes[0]),
+                pointer("b", 0x34, (1, 0, 5), 1, sizes[1]),
+            ],
+        };
+        TreeRoot::from_bytes(&root.to_bytes())
+    };
+    let limit = LIMIT as u64;
+    for sizes in [[limit - 43, 43], [0, limit], [43, 43], [0, 0]] {
+        let size = sizes[0] + sizes[1];
+        assert_eq!(
+            root(sizes),
+            Err(ObjectError::Shard(ShardError::TooSmall { size })),
+            "{sizes:?}"
+        );
+    }
+    // The sum saturates: sizes that would wrap around to less than the limit pass it.
+    for sizes in [
+        [limit - 42, 43],
+        [limit + 1, 0],
+        [u64::MAX, limit],
+        [u64::MAX; 2],
+    ] {
+        assert!(root(sizes).is_ok(), "{sizes:?}");
+    }
 }
 
 #[test]

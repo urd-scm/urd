@@ -9,7 +9,7 @@
 use std::borrow::Borrow;
 use std::vec;
 
-use super::{EntryOf, LayoutError, Map, Node, Params, ReadError, encoded_len, first_cut};
+use super::{EntryOf, LayoutError, Map, Node, Params, ReadError, entries_size, first_cut};
 use crate::Hash;
 use crate::object::ObjectType;
 
@@ -27,8 +27,9 @@ pub(crate) fn fetch<R: FnMut(Hash) -> Option<Vec<u8>>>(
     }
 }
 
-/// Reads and decodes the object a root id names. If the map is never flat, checks that the
-/// root has a level and two pointers: a node of the same type may have neither.
+/// Reads and decodes the object a root id names. If the map is never flat, checks what the
+/// root of a tree shows alone, since a node of the same type may break it: that the root has
+/// a level and two pointers, which carry more than the limit of entries.
 fn load_root<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>>(
     params: Params,
     root: Hash,
@@ -42,6 +43,11 @@ fn load_root<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>>(
         Node::Entries(_) if !M::FLAT_ROOT => wrong(LayoutError::Flat),
         Node::Pointers(_, pointers) if !M::FLAT_ROOT && pointers.len() < 2 => {
             wrong(LayoutError::TooFewPointers)
+        }
+        Node::Pointers(_, pointers)
+            if !M::FLAT_ROOT && entries_size::<M>(pointers) <= params.limit as u64 =>
+        {
+            wrong(LayoutError::Flat)
         }
         Node::Entries(_) | Node::Pointers(..) => Ok(node),
     }
@@ -189,10 +195,6 @@ pub(crate) struct Walk<M: Map, R> {
     root: Hash,
     /// `None` until the root is read.
     stack: Option<Vec<Frame<M>>>,
-    /// Whether the root has pointers.
-    sharded: bool,
-    /// The sum of the sizes of the entries given so far, counted until it passes the limit.
-    seen: usize,
     /// Set after the last entry or the first error.
     done: bool,
 }
@@ -205,8 +207,6 @@ impl<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>> Walk<M, R> {
             read,
             root,
             stack: None,
-            sharded: false,
-            seen: 0,
             done: false,
         }
     }
@@ -217,20 +217,15 @@ impl<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>> Walk<M, R> {
             stack
         } else {
             let root = load_root::<M, R>(self.params, self.root, &mut self.read)?;
-            self.sharded = matches!(root, Node::Pointers(..));
             self.stack.insert(vec![Frame::new(root, true, None)])
         };
         loop {
             let step: Step<M> = match stack.last_mut() {
-                None => {
-                    if self.sharded && self.seen <= self.params.limit {
-                        return Err(ReadError::Layout {
-                            hash: self.root,
-                            error: LayoutError::Flat,
-                        });
-                    }
-                    return Ok(None);
-                }
+                // The flat rule needs no check here. Each pointer read was checked to carry the
+                // size of its node, which a node of level 0 measures and a node above sums from
+                // its pointers: so the root's pointers carry the size of all the entries, and a
+                // sharded root that carries at most the limit was refused.
+                None => return Ok(None),
                 Some(Frame::Entries(entries)) => match entries.next() {
                     Some((key, value)) => Step::Give(key, value),
                     None => Step::Pop,
@@ -260,12 +255,7 @@ impl<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>> Walk<M, R> {
                 },
             };
             match step {
-                Step::Give(key, value) => {
-                    if self.sharded && self.seen <= self.params.limit {
-                        self.seen += encoded_len(&M::entry_value(&key, &value));
-                    }
-                    return Ok(Some((key, value)));
-                }
+                Step::Give(key, value) => return Ok(Some((key, value))),
                 Step::Pop => {
                     stack.pop();
                 }

@@ -169,7 +169,9 @@ fn put_node(store: &mut Store, list: &FileChangeList) -> FileChangePointer {
         FileChangeList::Pointers { pointers, .. } => (
             pointers[0].first.clone(),
             pointers.iter().map(|p| p.count).sum(),
-            pointers.iter().map(|p| p.entries_size).sum(),
+            pointers
+                .iter()
+                .fold(0, |sum: u64, p| sum.saturating_add(p.entries_size)),
         ),
     };
     FileChangePointer {
@@ -795,14 +797,63 @@ fn a_sharded_list_must_be_too_large_to_be_inline() {
         &FileChangeList::Changes(BTreeMap::from([(path("z"), file(1, 1))])),
     );
     let top = put_top(&mut store, 1, vec![first, second]);
+    let error = Err(ReadError::Layout {
+        hash: top.hash(),
+        error: LayoutError::Flat,
+    });
+    assert_eq!(read_all(top, &store), error);
     assert_eq!(
-        read_all(top, &store),
-        Err(ReadError::Layout {
-            hash: top.hash(),
-            error: LayoutError::Flat
-        })
+        changeset::check_file_changes(&[], top, reader(&store)),
+        error.clone().map(|_| ())
     );
-    assert!(changeset::check_file_changes(&[], top, reader(&store)).is_err());
+    // A lookup refuses it too, having read the top node only.
+    let mut reads = 0;
+    let found = changeset::lookup_file_change(top, &path("z"), |hash| {
+        reads += 1;
+        store.get(&hash).cloned()
+    });
+    assert_eq!(found, error.map(|_: Changes| None));
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn a_top_node_must_carry_more_than_the_limit_of_changes() {
+    // The nodes below are not stored: a reader decides at the top node, which decodes alone,
+    // since a node below the top may count so few changes.
+    let top_with = |sizes: [u64; 2]| {
+        let mut store = Store::new();
+        let pointers = vec![
+            pointer("a", 0x33, 1, sizes[0]),
+            pointer("b", 0x34, 1, sizes[1]),
+        ];
+        let top = put_top(&mut store, 1, pointers);
+        assert!(FileChangeList::from_bytes(&store[&top.hash()]).is_ok());
+        (top, store)
+    };
+    let limit = LIMIT as u64;
+    for sizes in [[limit - 43, 43], [0, limit], [43, 43]] {
+        let (top, store) = top_with(sizes);
+        let error = Err(ReadError::Layout {
+            hash: top.hash(),
+            error: LayoutError::Flat,
+        });
+        assert_eq!(read_all(top, &store), error, "{sizes:?}");
+        assert_eq!(
+            changeset::lookup_file_change(top, &path("a"), reader(&store)),
+            error.map(|_: Changes| None)
+        );
+    }
+    // Past the limit, the reader goes on to the first node, which is missing. The sum
+    // saturates: sizes that would wrap around to less than the limit pass it.
+    for sizes in [[limit - 42, 43], [u64::MAX, limit], [u64::MAX; 2]] {
+        let (top, store) = top_with(sizes);
+        let missing = Err(ReadError::Missing(Hash::from_bytes([0x33; 32])));
+        assert_eq!(read_all(top, &store), missing, "{sizes:?}");
+        assert_eq!(
+            changeset::lookup_file_change(top, &path("a"), reader(&store)),
+            missing.map(|_: Changes| None)
+        );
+    }
 }
 
 #[test]

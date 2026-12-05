@@ -29,7 +29,7 @@
 //! | Object | Tag | Level | Items |
 //! |---|---|---|---|
 //! | [`TreeRoot::Flat`] | `0x20` | 0 | entries, sorted by name |
-//! | [`TreeRoot::Sharded`] | `0x20` | 1 and up | at least two pointers, sorted by first name |
+//! | [`TreeRoot::Sharded`] | `0x20` | 1 and up | at least two pointers, sorted by first name, which carry more than [`LIMIT`](crate::shard::LIMIT) bytes of entries |
 //! | [`TreeShard::Entries`] | `0x21` | 0 | entries, sorted by name |
 //! | [`TreeShard::Pointers`] | `0x21` | 1 and up | pointers, sorted by first name |
 //!
@@ -208,7 +208,8 @@ pub enum TreeRoot {
     Sharded {
         /// The level of the root: 1 above the shards it points to.
         level: NonZeroU8,
-        /// At least two pointers, sorted by first name.
+        /// At least two pointers, sorted by first name, which carry more than
+        /// [`LIMIT`](crate::shard::LIMIT) bytes of entries: a smaller directory is flat.
         pointers: Vec<TreePointer>,
     },
 }
@@ -244,7 +245,9 @@ impl TreeRoot {
             Self::Sharded { level, pointers } => {
                 shard::check_pointers::<TreeMap>(pointers)?;
                 let items = shard::pointer_items::<TreeMap>(pointers);
-                shard::check_node(params, Role::Root, level.get(), &items)?;
+                let entries_size = shard::entries_size::<TreeMap>(pointers);
+                let role = Role::Root { entries_size };
+                shard::check_node(params, role, level.get(), &items)?;
             }
         }
         Ok(root)
