@@ -28,8 +28,10 @@
 //!   `kern.bootsessionuuid` on macOS, through the `sysctl` crate, as `std` reads no sysctl.
 //!   Windows has none that meets the promises of [`Env::boot`], which fails there with
 //!   [`io::ErrorKind::Unsupported`]. It is read once per process.
-//! - **File ids** are the device and the inode number on Unix, from `std`; none elsewhere
-//!   for now.
+//! - **File ids** are the device and the inode number on Unix, from `std`. On Windows, the
+//!   serial number of the volume and the index of the file, from `GetFileInformationByHandle`
+//!   through the `winapi-util` crate, as `std` keeps them unstable: [`Fs::metadata`] opens
+//!   the entry itself to read them, as `std` does to read the rest.
 //! - **Errors** are the system's own, except where the systems disagree on an error that
 //!   the contract names: [`Fs::read_link`] and [`Fs::set_executable`] look at what is at
 //!   the path first, so that they fail the same way everywhere.
@@ -336,8 +338,15 @@ impl Fs for RealFs {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
-        let found = std::fs::symlink_metadata(path)?;
-        describe(&found, id_of(&found))
+        #[cfg(windows)]
+        {
+            windows_metadata(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let found = std::fs::symlink_metadata(path)?;
+            describe(&found, id_of(&found))
+        }
     }
 
     fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
@@ -483,10 +492,55 @@ fn id_of(found: &std::fs::Metadata) -> Option<FileId> {
     Some(FileId::new(found.dev(), found.ino()))
 }
 
-/// None elsewhere, for now.
-#[cfg(not(unix))]
+/// None on systems that are neither Unix nor Windows.
+#[cfg(not(any(unix, windows)))]
 fn id_of(_found: &std::fs::Metadata) -> Option<FileId> {
     None
+}
+
+/// What is at `path` on Windows, its last name not followed, with its id.
+///
+/// `std` reads the rest of it the same way: it opens the entry itself, a link included,
+/// without the right to read or write it. A file open without sharing, as the paging file,
+/// or one that refuses even this, is read from its directory instead, which tells no id.
+#[cfg(windows)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the real file system is where std::fs is called"
+)]
+fn windows_metadata(path: &Path) -> io::Result<Metadata> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // FILE_FLAG_BACKUP_SEMANTICS, to open a directory, and FILE_FLAG_OPEN_REPARSE_POINT, to
+    // open a link rather than its target.
+    const FLAGS: u32 = 0x0200_0000 | 0x0020_0000;
+    let opened = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FLAGS)
+        .open(path);
+    match opened {
+        Ok(file) => describe(&file.metadata()?, windows_id(&file)?),
+        // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
+        Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) => {
+            describe(&std::fs::symlink_metadata(path)?, None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// The id of the open `file` on Windows: the serial number of its volume and its index.
+#[cfg(windows)]
+#[allow(
+    clippy::disallowed_types,
+    reason = "the real file system is where std::fs is called"
+)]
+fn windows_id(file: &std::fs::File) -> io::Result<Option<FileId>> {
+    let found = winapi_util::file::information(file)?;
+    Ok(match found.file_index() {
+        // No index; or, from ReFS, one that does not fit in 64 bits.
+        0 | u64::MAX => None,
+        index => Some(FileId::new(found.volume_serial_number(), index)),
+    })
 }
 
 fn entry_kind(kind: std::fs::FileType) -> EntryKind {
@@ -573,7 +627,11 @@ impl crate::File for RealFile {
 
     fn metadata(&self) -> io::Result<Metadata> {
         let found = self.file.metadata()?;
-        describe(&found, id_of(&found))
+        #[cfg(windows)]
+        let id = windows_id(&self.file)?;
+        #[cfg(not(windows))]
+        let id = id_of(&found);
+        describe(&found, id)
     }
 }
 

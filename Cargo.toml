@@ -21,6 +21,7 @@ tokio ={ version = "1.54.1", default-features = false }
 turmoil = "0.7.2"
 urd-env = { path = "crates/urd-env" }
 urd-types = { path = "crates/urd-types" }
+winapi-util = "0.1.11"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
