@@ -117,8 +117,12 @@ pub trait Env: Clone + Send + Sync + 'static {
     /// blocking threads, and must be awaited inside a tokio runtime. The simulation runs it
     /// inline, then sleeps, in simulated time, for as long as its disk operations took.
     ///
-    /// In the simulation, `work` is one indivisible step: two pieces of blocking work never
-    /// interleave, so races between them are not explored there.
+    /// In the simulation, `work` is one indivisible step for other tasks: two pieces of
+    /// blocking work never interleave, so races between them are not explored there. Only a
+    /// crash sees a work under way, and cuts it where its disk time had got to.
+    ///
+    /// A sync inside `work` holds once it has returned, even if `work` never does: a crash
+    /// after it, before `work` ends, keeps what it covered, as on a real system.
     ///
     /// `work` runs when the future is first polled. If `work` panics, the panic resumes in
     /// the caller.
@@ -188,7 +192,9 @@ pub type StreamOf<E> = <<E as Env>::Net as Net>::Stream;
 /// A change is only sure to survive a crash once it is synced: a file's content and length
 /// by [`File::sync_data`], and a directory's entries (files and links created, renamed or
 /// removed in it) by [`Fs::sync_dir`]. A new file needs both: the data, and the entry in its
-/// directory. Metadata promises less: see [`Metadata::modified`] and [`Fs::set_executable`].
+/// directory. A sync holds as soon as it has returned, even inside [`Env::blocking`] work
+/// that a crash stops before it ends. Metadata promises less: see [`Metadata::modified`] and
+/// [`Fs::set_executable`].
 ///
 /// # Symbolic links
 ///
@@ -463,6 +469,9 @@ pub trait File: Send + Sync + 'static {
     fn set_len(&self, len: u64) -> io::Result<()>;
 
     /// Makes the file's content and length durable.
+    ///
+    /// It holds once it has returned, even if the [`Env::blocking`] work it is in never
+    /// does. Until then, a crash may keep any part of what it covers, or none.
     ///
     /// After an error, assume nothing about what is durable: the safe reaction is to stop
     /// and recover from what the disk holds.
