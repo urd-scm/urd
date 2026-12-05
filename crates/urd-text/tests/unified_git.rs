@@ -144,6 +144,12 @@ fn check_with_git<'c>(cases: impl IntoIterator<Item = (String, &'c [u8], &'c [u8
         )
         .to_bytes();
         let Some(applied) = git_apply(&scratch, before, &diff, context) else {
+            // A machine without git skips the test; continuous integration must not, or
+            // the test would pass there without having run.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "git is not installed, and CI is set: the diffs must be given to git apply"
+            );
             eprintln!("git is not installed: the diffs were not given to git apply");
             return;
         };
