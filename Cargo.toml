@@ -40,3 +40,8 @@ must_use_candidate = "allow"
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
+
+# The tests of urd-meta run redb at every step: unoptimized, one of its commits takes
+# milliseconds. Its debug assertions stay on.
+[profile.dev.package.redb]
+opt-level = 3
