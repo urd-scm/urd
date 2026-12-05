@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use urd_env::sim::{CrashMode, DiskFaults, SECTOR_SIZE, Sim, SimEnv, SimError, SimFile};
+use urd_env::sim::{CrashMode, DiskFaults, SECTOR_SIZE, Sim, SimEnv, SimError, SimFile, SimRng};
 use urd_env::{Env, File, Fs, OpenOptions};
 
 /// Runs `script` once on the host `h` of a simulation, then crashes the host and returns the
@@ -115,7 +115,7 @@ fn a_sync_in_blocking_work_is_durable_only_once_it_has_returned() {
                 // Lost, the file may still have grown, with zeros (see below).
                 let synced = kept == b"data";
                 assert!(
-                    synced || (kept.len() <= 4 && kept.iter().all(|&b| b == 0)),
+                    synced || kept.is_empty() || kept == [0; 4],
                     "seed {seed}: {kept:?}"
                 );
                 lost += usize::from(!synced);
@@ -235,12 +235,15 @@ async fn synced_then_unsynced_appends(env: SimEnv) -> io::Result<()> {
 }
 
 #[test]
-fn a_crash_may_leave_a_zero_filled_tail_up_to_the_live_length() {
+fn a_crash_may_leave_the_length_ahead_of_the_data_with_zeros_after_it() {
     // Some file systems make a file's new length durable before its data: after a crash,
-    // the file may be longer than what survived of its writes, with zeros in the rest.
-    let live_len = SYNCED.len() + WRITES * WRITE_LEN;
+    // the file may be longer than what survived of its writes, with zeros in the rest. Its
+    // length is still one that its writes gave it, in order, or a sector boundary inside the
+    // last of them.
+    let ends: Vec<usize> = (0..=WRITES).map(|i| SYNCED.len() + i * WRITE_LEN).collect();
+    let sector = usize::try_from(SECTOR_SIZE).unwrap();
     let crashes = 300;
-    for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
+    for mode in MODES {
         let faults = DiskFaults {
             crash_mode: mode,
             ..DiskFaults::default()
@@ -254,25 +257,25 @@ fn a_crash_may_leave_a_zero_filled_tail_up_to_the_live_length() {
                 "{mode:?}, seed {seed}: the synced bytes, as they were"
             );
             assert!(
-                kept.len() <= live_len,
-                "{mode:?}, seed {seed}: {} bytes, longer than the file ever was",
+                kept.len() <= ends[WRITES]
+                    && (ends.contains(&kept.len()) || kept.len().is_multiple_of(sector)),
+                "{mode:?}, seed {seed}: a length of {}, that no write gave",
                 kept.len()
             );
+            // The writes whose change of length survived: those that start before the end.
+            let lengths = ends[..WRITES]
+                .iter()
+                .filter(|&&start| start < kept.len())
+                .count();
+            assert!(
+                power_loss(&sim).contains(&format!("lengths of {lengths}/{WRITES}")),
+                "{mode:?}, seed {seed}: the trace says how many lengths survived: {}",
+                power_loss(&sim)
+            );
             // Every byte written is not zero, so what survived ends at the last byte that
-            // is not zero, and only a zero tail can follow it.
+            // is not zero, and only zeros can follow it.
             let survived = kept.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-            let reported = sim.trace().events().iter().any(|event| {
-                event
-                    .to_string()
-                    .contains(&format!("zero tail {survived}..{}", kept.len()))
-            });
-            if survived < kept.len() {
-                tails += 1;
-                assert!(
-                    reported,
-                    "{mode:?}, seed {seed}: the trace reports the tail"
-                );
-            }
+            tails += u64::from(survived < kept.len());
         }
         assert!(
             0 < tails && tails < crashes,
@@ -282,8 +285,8 @@ fn a_crash_may_leave_a_zero_filled_tail_up_to_the_live_length() {
 }
 
 #[test]
-fn a_zero_tail_never_follows_synced_data() {
-    for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
+fn a_crash_changes_nothing_of_a_file_whose_operations_were_all_synced() {
+    for mode in MODES {
         let faults = DiskFaults {
             crash_mode: mode,
             ..DiskFaults::default()
@@ -299,12 +302,8 @@ fn a_zero_tail_never_follows_synced_data() {
                 SYNCED,
                 "{mode:?}, seed {seed}"
             );
-            let tail = sim
-                .trace()
-                .events()
-                .iter()
-                .any(|event| event.to_string().contains("zero tail"));
-            assert!(!tail, "{mode:?}, seed {seed}");
+            let detail = power_loss(&sim);
+            assert!(!detail.contains("node"), "{mode:?}, seed {seed}: {detail}");
         }
     }
 }
@@ -889,6 +888,73 @@ fn open_f(env: &SimEnv) -> io::Result<SimFile> {
     env.fs().open(Path::new("/d/f"), &OpenOptions::read_write())
 }
 
+#[test]
+fn a_file_made_longer_then_written_has_its_old_length_or_its_new_one_after_a_crash() {
+    for mode in MODES {
+        let mut lengths = BTreeSet::new();
+        for seed in 0..SWEEP_SEEDS {
+            let sim = crash_during(
+                seed,
+                slow_disk(mode),
+                durable_old,
+                |env| {
+                    let file = open_f(env)?;
+                    file.set_len(3000)?;
+                    file.write_all_at(&[b'x'; 1000], 1000)?;
+                    file.write_all_at(&[b'y'; 1000], 2000)
+                },
+                crash_time(seed),
+            );
+            let kept = read(&sim, "/d/f").unwrap();
+            assert!(
+                kept.len() == OLD.len() || kept.len() == 3000,
+                "{mode:?}, seed {seed}: a length of {}",
+                kept.len()
+            );
+            if kept.len() == OLD.len() {
+                assert_eq!(
+                    kept, OLD,
+                    "{mode:?}, seed {seed}: the old length, new bytes"
+                );
+            }
+            lengths.insert(kept.len());
+        }
+        assert_eq!(lengths, BTreeSet::from([1000, 3000]), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_file_cut_to_nothing_then_written_never_shows_the_new_bytes_over_the_old_ones() {
+    for mode in MODES {
+        let mut outcomes = BTreeSet::new();
+        for seed in 0..SWEEP_SEEDS {
+            let sim = crash_during(
+                seed,
+                slow_disk(mode),
+                durable_old,
+                |env| {
+                    let file = open_f(env)?;
+                    file.set_len(0)?;
+                    file.write_all_at(&[b'n'; 300], 0)
+                },
+                crash_time(seed),
+            );
+            let kept = read(&sim, "/d/f").unwrap();
+            let (new, old) = (kept.contains(&b'n'), kept.contains(&b's'));
+            assert!(
+                !(new && old),
+                "{mode:?}, seed {seed}: new bytes over the old ones, {} long",
+                kept.len()
+            );
+            outcomes.insert((new, old));
+        }
+        assert!(
+            outcomes.contains(&(true, false)) && outcomes.contains(&(false, true)),
+            "{mode:?}: {outcomes:?}"
+        );
+    }
+}
+
 // What a crash may still do: the disk is no kinder than a real one.
 
 #[test]
@@ -911,6 +977,85 @@ fn a_crash_in_write_sync_write_may_lose_both_keep_a_alone_or_keep_both() {
                 "{mode:?}: {wanted:?} never happens: {outcomes:?}"
             );
         }
+    }
+}
+
+/// What a crash left of one write of [`CONTENT`] at the start of an empty file: how many of
+/// its bytes are there, and the length. Checks that only zeros follow its bytes, and that
+/// both end where the write did or at a sector boundary inside it.
+fn content_and_length(kept: &[u8]) -> (usize, usize) {
+    let data = kept.iter().take_while(|&&b| b == b'c').count();
+    assert!(
+        kept[data..].iter().all(|&b| b == 0),
+        "not zeros after the data"
+    );
+    let sector = usize::try_from(SECTOR_SIZE).unwrap();
+    for end in [data, kept.len()] {
+        assert!(
+            end == CONTENT.len() || end % sector == 0,
+            "an end at {end}, neither the write's nor a sector boundary"
+        );
+    }
+    (data, kept.len())
+}
+
+#[test]
+fn a_write_whose_sync_did_not_return_may_be_lost_kept_or_torn() {
+    for mode in MODES {
+        let mut outcomes = BTreeSet::new();
+        for seed in 0..SWEEP_SEEDS {
+            let sim = crash_during(
+                seed,
+                slow_disk(mode),
+                |env| durable_files(env, &["/d/a"]),
+                |env| {
+                    let file = env
+                        .fs()
+                        .open(Path::new("/d/a"), &OpenOptions::read_write())?;
+                    file.write_all_at(&CONTENT, 0)?;
+                    file.sync_data()
+                },
+                crash_time(seed),
+            );
+            outcomes.insert(content_and_length(&read(&sim, "/d/a").unwrap()));
+        }
+        let lost = outcomes.contains(&(0, 0));
+        let kept = outcomes.contains(&(CONTENT.len(), CONTENT.len()));
+        // Its bytes stop at a sector boundary, and so may its length.
+        let torn = outcomes
+            .iter()
+            .any(|&(data, _)| 0 < data && data < CONTENT.len());
+        assert!(lost && kept && torn, "{mode:?}: {outcomes:?}");
+    }
+}
+
+#[test]
+fn an_appended_write_may_be_lost_kept_torn_or_only_its_length_kept() {
+    for mode in MODES {
+        let mut outcomes = BTreeSet::new();
+        for seed in 0..SWEEP_SEEDS {
+            let sim = crash_during(
+                seed,
+                slow_disk(mode),
+                |env| durable_files(env, &["/d/a"]),
+                |env| {
+                    let file = env
+                        .fs()
+                        .open(Path::new("/d/a"), &OpenOptions::read_write())?;
+                    file.write_all_at(&CONTENT, 0)
+                },
+                crash_time(seed),
+            );
+            outcomes.insert(content_and_length(&read(&sim, "/d/a").unwrap()));
+        }
+        let all = CONTENT.len();
+        let lost = outcomes.contains(&(0, 0));
+        let kept = outcomes.contains(&(all, all));
+        let torn = outcomes
+            .iter()
+            .any(|&(data, len)| data == len && 0 < len && len < all);
+        let zeros = outcomes.contains(&(0, all));
+        assert!(lost && kept && torn && zeros, "{mode:?}: {outcomes:?}");
     }
 }
 
@@ -1212,4 +1357,206 @@ fn a_sync_that_returned_holds_when_the_process_stops_before_its_work_returns() {
             assert_eq!(a, A.len(), "{mode:?}, seed {seed}");
         }
     }
+}
+
+// The law, over random operations.
+
+/// An operation of a random script on one file. A write puts the same byte everywhere.
+#[derive(Clone, Copy, Debug)]
+enum FileOp {
+    Write { offset: u64, len: u64, byte: u8 },
+    SetLen(u64),
+    Sync,
+}
+
+fn index(at: u64) -> usize {
+    usize::try_from(at).unwrap()
+}
+
+/// Applies `op` to `image`, as a live file does.
+fn apply_op(image: &mut Vec<u8>, op: FileOp) {
+    match op {
+        FileOp::Write { offset, len, byte } => {
+            let end = index(offset + len);
+            if image.len() < end {
+                image.resize(end, 0);
+            }
+            image[index(offset)..end].fill(byte);
+        }
+        FileOp::SetLen(len) => image.resize(index(len), 0),
+        FileOp::Sync => {}
+    }
+}
+
+fn run_op(file: &SimFile, op: FileOp) -> io::Result<()> {
+    match op {
+        FileOp::Write { offset, len, byte } => file.write_all_at(&vec![byte; index(len)], offset),
+        FileOp::SetLen(len) => file.set_len(len),
+        FileOp::Sync => file.sync_data(),
+    }
+}
+
+/// One to six operations: writes up to 4300 bytes into the file, changes of length up and
+/// down, syncs.
+fn random_ops(rng: &mut SimRng) -> Vec<FileOp> {
+    (0..=rng.below(6))
+        .map(|_| match rng.below(10) {
+            0..=4 => FileOp::Write {
+                offset: rng.below(3000),
+                len: 1 + rng.below(1300),
+                byte: u8::try_from(1 + rng.below(255)).unwrap(),
+            },
+            5..=7 => FileOp::SetLen(rng.below(3500)),
+            _ => FileOp::Sync,
+        })
+        .collect()
+}
+
+/// Checks that `kept` is a state that a crash may leave of a file whose durable image was
+/// `initial`, and whose operations since were `issued`, in order.
+fn check_crash_state(kept: &[u8], initial: &[u8], issued: &[FileOp]) -> Result<(), String> {
+    // A sync that returned made durable everything before it; the rest is pending.
+    let synced = issued
+        .iter()
+        .rposition(|op| matches!(op, FileOp::Sync))
+        .map_or(0, |at| at + 1);
+    let mut durable = initial.to_vec();
+    for &op in &issued[..synced] {
+        apply_op(&mut durable, op);
+    }
+    let pending = &issued[synced..];
+
+    // The length after a prefix of the pending operations, or at a sector boundary inside
+    // what a write added.
+    let mut len = durable.len() as u64;
+    let mut lengths = BTreeSet::from([len]);
+    for &op in pending {
+        let before = len;
+        if let FileOp::Write { offset, len: n, .. } = op {
+            let mut boundary = (offset.max(before) / SECTOR_SIZE + 1) * SECTOR_SIZE;
+            while boundary < offset + n {
+                lengths.insert(boundary);
+                boundary += SECTOR_SIZE;
+            }
+        }
+        let mut image = vec![0; index(len)];
+        apply_op(&mut image, op);
+        len = image.len() as u64;
+        lengths.insert(len);
+    }
+    if !lengths.contains(&(kept.len() as u64)) {
+        return Err(format!(
+            "a length of {}, not one of {lengths:?}",
+            kept.len()
+        ));
+    }
+
+    // Each byte is the durable one, a zero where the file had none or a pending change of
+    // length cut it, or a byte that a pending write put there. So a byte that nothing
+    // pending touched is the durable one.
+    for (i, &byte) in kept.iter().enumerate() {
+        let at = i as u64;
+        let mut allowed: BTreeSet<u8> = pending
+            .iter()
+            .filter_map(|&op| match op {
+                FileOp::Write { offset, len, byte } if offset <= at && at < offset + len => {
+                    Some(byte)
+                }
+                _ => None,
+            })
+            .collect();
+        let old = durable.get(i).copied();
+        allowed.extend(old);
+        let cut = pending
+            .iter()
+            .any(|&op| matches!(op, FileOp::SetLen(to) if to <= at));
+        if old.is_none() || cut {
+            allowed.insert(0);
+        }
+        if !allowed.contains(&byte) {
+            return Err(format!("byte {i} is {byte}, not one of {allowed:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn after_a_crash_a_file_has_a_length_and_bytes_that_its_operations_gave_it_in_order() {
+    let seeds = 200;
+    let mut inside = 0;
+    for mode in MODES {
+        for seed in 0..seeds {
+            let mut sim = Sim::new(seed);
+            let mut rng = sim.rng("script");
+            let initial: Vec<u8> = (0..rng.below(2000))
+                .map(|i| u8::try_from(1 + i % 251).unwrap())
+                .collect();
+            // Most works are blocking work; some run outside it, where they take no time.
+            let works: Vec<(bool, Vec<FileOp>)> = (0..=rng.below(5))
+                .map(|_| (rng.below(5) > 0, random_ops(&mut rng)))
+                .collect();
+            let all: Vec<FileOp> = works.iter().flat_map(|(_, ops)| ops.clone()).collect();
+            let crash_at = ms(1 + rng.below(60));
+            // How many operations had started, and how many had surely returned.
+            let started = Rc::new(Cell::new(0));
+            let done = Rc::new(Cell::new(0));
+            let (content, script, begun, ended) =
+                (initial.clone(), works, started.clone(), done.clone());
+            sim.host("h", move |env| {
+                let (content, script) = (content.clone(), script.clone());
+                let (begun, ended) = (begun.clone(), ended.clone());
+                async move {
+                    durable_d(&env)?;
+                    let file = env
+                        .fs()
+                        .open(Path::new("/d/f"), &OpenOptions::create_new())?;
+                    file.write_all_at(&content, 0)?;
+                    file.sync_data()?;
+                    env.fs().sync_dir(Path::new("/d"))?;
+                    let file = Arc::new(file);
+                    for (blocking, ops) in script {
+                        begun.set(begun.get() + ops.len());
+                        if blocking {
+                            let file = file.clone();
+                            env.blocking(move || ops.iter().try_for_each(|&op| run_op(&file, op)))
+                                .await?;
+                        } else {
+                            ops.iter().try_for_each(|&op| run_op(&file, op))?;
+                        }
+                        ended.set(begun.get());
+                    }
+                    std::future::pending().await
+                }
+            })
+            .unwrap();
+            let faults = DiskFaults {
+                min_latency: Duration::from_micros(500),
+                max_latency: ms(3),
+                min_sync_latency: ms(1),
+                max_sync_latency: ms(8),
+                crash_mode: mode,
+                ..DiskFaults::default()
+            };
+            sim.set_disk_faults("h", faults).unwrap();
+            sim.run_for(crash_at).unwrap();
+            sim.crash("h").unwrap();
+
+            let kept = read(&sim, "/d/f").unwrap();
+            let (from, to) = (done.get(), started.get());
+            inside += usize::from(from < to);
+            // The crash cut the work in flight somewhere: some cut must explain the state.
+            let errors: Vec<String> = (from..=to)
+                .filter_map(|cut| check_crash_state(&kept, &initial, &all[..cut]).err())
+                .collect();
+            assert!(
+                errors.len() <= to - from,
+                "{mode:?}, seed {seed}: cut between {from} and {to} of {all:?}: {errors:?}"
+            );
+        }
+    }
+    let runs = 2 * usize::try_from(seeds).unwrap();
+    assert!(
+        inside > runs / 4,
+        "only {inside} of {runs} crashes fell inside blocking work"
+    );
 }

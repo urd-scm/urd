@@ -25,18 +25,27 @@
 //!   operation that a sync made durable before the crash was issued, and so was everything
 //!   before it in its work. Each work that sleeps is cut at its own point; other tasks
 //!   still saw all of it at once.
-//! - A **crash** keeps every durable thing. Of the journal, it keeps a prefix chosen by the
-//!   seed, which ends before the first change that was never issued. Of each file's pending
-//!   operations, up to the first that was never issued (whatever came after it came
-//!   later), it keeps a prefix too, and may tear the last kept write at a sector boundary;
-//!   in the harder [`CrashMode::AnySubset`], it keeps any subset, and may tear any write it
-//!   keeps.
-//! - Then, if a file was longer just before the crash than what survived of it, the crash
-//!   may leave a **zero tail**: with the probability [`ZERO_TAIL_CHANCE`], the seed extends
-//!   the file with zeros, to a length between the two. Some file systems make a file's new
-//!   length durable before its data, so a power cut leaves the part that never landed as
-//!   zeros. A zero tail never shortens a file, never changes a byte that survived, and never
-//!   follows a file whose operations were all synced.
+//! - A **crash** keeps every durable thing, and what the seed lets survive of the rest. Of
+//!   the journal, a prefix, which ends before the first change that was never issued. Of
+//!   each file's pending operations, up to the first that was never issued (whatever came
+//!   after it came later):
+//!   - **Lengths survive in order.** The seed picks how many of the operations, a prefix,
+//!     keep their effect on the length: replayed in order, a change of length cuts the file
+//!     or extends it with zeros, and a write past the end extends it. If the last of them
+//!     is a write that made the file longer, the length may stop at a sector boundary
+//!     inside what it added: a torn write.
+//!   - **Bytes survive within the lengths.** In [`CrashMode::Prefix`], the bytes of a
+//!     prefix of the operations, the last write possibly torn at a sector boundary: usually
+//!     the prefix whose lengths survived, now and then a shorter one (see
+//!     [`ZERO_TAIL_CHANCE`]). In the harder [`CrashMode::AnySubset`], the bytes of any
+//!     subset of the writes, each possibly torn; but a write whose change of length was
+//!     lost lands only on bytes that the file held without a break since: never past the
+//!     length that survived, never on bytes that a later change of length, lost too, had
+//!     cut. A write whose bytes did not survive leaves what was there: the old bytes, or
+//!     zeros where the file had none.
+//!
+//!   So a file's length after a crash is always one that its operations gave it, in order,
+//!   or a sector boundary inside the last extension that survived.
 //! - Then, a file that had pending operations gets a **modification time** the seed picks
 //!   (from its own random stream, so that the choice shifts no other): the time of its last
 //!   synced operation, or the time any pending operation that was issued gave it, the
@@ -47,7 +56,9 @@
 //!
 //! So a new file or link may vanish unless its directory was synced, an unsynced rename may
 //! be undone (but never half done), unsynced data may be lost, cut, followed by zeros or, in
-//! the harder mode, holed, and a file may keep the time of writes it lost.
+//! the harder mode, holed, and a file may keep the time of writes it lost. All of this
+//! assumes a file system that logs its changes of length and of directories in order, as a
+//! journaling one does.
 //!
 //! # Times
 //!
@@ -79,24 +90,33 @@ pub const SECTOR_SIZE: u64 = 512;
 /// operation fails, which also ends a loop of links.
 pub const LINK_LIMIT: u32 = 40;
 
-/// The probability that a crash leaves a **zero tail** after a file.
+/// The probability that a crash leaves a **zero tail** after a file, in
+/// [`CrashMode::Prefix`].
 ///
-/// When a file was longer just before a crash than what survived of its unsynced
-/// operations, the crash may extend what survived with zeros, to a length between the two
-/// that the seed picks. Some file systems make a file's new length durable before its data,
-/// and a power cut then leaves the part that never landed as zeros. A zero tail never
-/// shortens a file, never changes a byte that survived, and never follows a file whose
-/// operations were all synced. It happens in both [`CrashMode`]s.
+/// A crash keeps the changes of length of a prefix of a file's unsynced operations, and the
+/// bytes of a prefix too: usually the same. With this probability, the prefix of the bytes
+/// is shorter, and the seed picks it: the length went ahead of the data, and the part that
+/// never landed reads as zeros. Some file systems make a file's new length durable before
+/// its data, and a power cut then leaves such zeros. A zero tail never makes a file longer
+/// than its operations made it, and never follows a file whose operations were all synced.
+/// In [`CrashMode::AnySubset`], each write keeps its bytes or not, which leaves such zeros
+/// anyway.
 pub const ZERO_TAIL_CHANCE: f64 = 0.25;
 
 /// What a crash keeps of the operations not yet synced.
+///
+/// In both modes, directory changes and the changes of length of each file survive as a
+/// prefix of the order they were made in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CrashMode {
-    /// A prefix of each file's pending operations, the last kept write possibly torn.
+    /// The bytes of a prefix of each file's pending operations, the last write possibly
+    /// torn: the prefix whose lengths survived, or now and then a shorter one (see
+    /// [`ZERO_TAIL_CHANCE`]).
     #[default]
     Prefix,
-    /// Any subset of each file's pending operations, any kept write possibly torn. Directory
-    /// changes still survive as a prefix.
+    /// The bytes of any subset of each file's pending writes, any of them possibly torn. A
+    /// write whose change of length was lost lands only on bytes that the file held without
+    /// a break since.
     AnySubset,
 }
 
@@ -1030,7 +1050,7 @@ impl Disk {
                         .unwrap_or(usize::MAX)
                         .min(pending.len());
                     for done in pending.drain(..count) {
-                        apply_part(durable, &done.op, None);
+                        apply(durable, &done.op);
                         *durable_modified = done.modified;
                         made.push(done.number);
                     }
@@ -1259,9 +1279,6 @@ impl Disk {
                 let mut parts = Vec::new();
                 if upto > 0 {
                     parts.push(survive(&mut file.durable, &pending[..upto], rng, mode));
-                    if let Some((from, to)) = zero_tail(&mut file.durable, file.live.len(), rng) {
-                        parts.push(format!("zero tail {from}..{to}"));
-                    }
                     // The time of the last synced operation, or of any pending one.
                     let pick = times_rng.index(upto + 1);
                     if let Some(chosen) = pick.checked_sub(1).and_then(|i| pending.get(i)) {
@@ -1315,63 +1332,101 @@ impl Disk {
     }
 }
 
-/// Applies the operations of `pending` that survive a crash to `durable`, and says what
-/// happened.
+/// Applies to `durable`, a file's durable image, what a crash keeps of its pending
+/// operations `pending`, and says what it kept.
+///
+/// Changes of length survive in order: those of a prefix of the operations, the first
+/// `lengths`, the last possibly torn inside what it added. The bytes of a write survive
+/// within those lengths; a write after them lands only on bytes that the file held without
+/// a break since. See "The model" in the module's documentation.
 fn survive(
     durable: &mut Vec<u8>,
     pending: &[Pending],
     rng: &mut SimRng,
     mode: CrashMode,
 ) -> String {
-    let mut kept = 0;
-    let mut torn = Vec::new();
-    match mode {
-        CrashMode::Prefix => {
-            let count = rng.index(pending.len() + 1);
-            for (i, Pending { op, .. }) in pending[..count].iter().enumerate() {
-                let last = i + 1 == count;
-                let cut = if last { tear(op, rng) } else { None };
-                apply_part(durable, op, cut);
-                kept += 1;
-                torn.extend(cut);
+    let count = pending.len();
+    let lengths = rng.index(count + 1);
+    // In `Prefix`, the bytes of the first `bytes` operations survive: usually of all those
+    // whose lengths did; sometimes fewer, the length having gone ahead of the data.
+    let bytes = if mode == CrashMode::Prefix && lengths > 0 && rng.chance(ZERO_TAIL_CHANCE) {
+        rng.index(lengths)
+    } else {
+        lengths
+    };
+    // The writes whose bytes survived, and where each was torn.
+    let mut landed = Vec::new();
+    let mut length_before_last = durable.len() as u64;
+    for (i, Pending { op, .. }) in pending[..lengths].iter().enumerate() {
+        length_before_last = durable.len() as u64;
+        apply_length(durable, op);
+        let DataOp::Write { offset, .. } = op else {
+            continue;
+        };
+        let (lands, may_tear) = match mode {
+            // Only the last write of the prefix may be torn.
+            CrashMode::Prefix => (i < bytes, i + 1 == bytes),
+            CrashMode::AnySubset => (rng.chance(0.5), true),
+        };
+        if lands {
+            let cut = if may_tear {
+                tear(op, *offset, rng)
+            } else {
+                None
+            };
+            if apply_bytes(durable, op, cut, u64::MAX) {
+                landed.push((i, cut));
             }
         }
-        CrashMode::AnySubset => {
-            for Pending { op, .. } in pending {
-                if rng.chance(0.5) {
-                    let cut = tear(op, rng);
-                    apply_part(durable, op, cut);
-                    kept += 1;
-                    torn.extend(cut);
+    }
+    let length_cut = lengths
+        .checked_sub(1)
+        .and_then(|last| tear(&pending[last].op, length_before_last, rng));
+    if mode == CrashMode::AnySubset {
+        // A write whose change of length was lost lands only on bytes that the file held
+        // without a break since the last change of length that survived: never past its
+        // length then, never on what a later change of length, lost too, had cut. Its other
+        // bytes went to blocks that the file never got.
+        let mut held = durable.len() as u64;
+        for (i, Pending { op, .. }) in pending.iter().enumerate().skip(lengths) {
+            match op {
+                DataOp::SetLen(len) => held = held.min(*len),
+                DataOp::Write { offset, .. } => {
+                    if *offset < held && rng.chance(0.5) {
+                        let cut = tear(op, *offset, rng);
+                        if apply_bytes(durable, op, cut, held) {
+                            landed.push((i, cut));
+                        }
+                    }
                 }
             }
         }
     }
-    let mut outcome = vec![format!("kept {kept}/{} operations", pending.len())];
-    outcome.extend(torn.iter().map(|cut| format!("torn at {cut}")));
-    outcome.join(", ")
-}
-
-/// Maybe extends `durable`, what survived of a file, with zeros, as far as `live_len`, its
-/// length before the crash (see [`ZERO_TAIL_CHANCE`]). Returns the range of zeros.
-fn zero_tail(durable: &mut Vec<u8>, live_len: usize, rng: &mut SimRng) -> Option<(usize, usize)> {
-    let survived = durable.len();
-    if live_len <= survived || !rng.chance(ZERO_TAIL_CHANCE) {
-        return None;
+    let mut report = format!("lengths of {lengths}/{count}");
+    if let Some(cut) = length_cut {
+        durable.truncate(usize::try_from(cut).unwrap_or(usize::MAX));
+        let _ = write!(report, " torn at {cut}");
     }
-    let len = survived + 1 + rng.index(live_len - survived);
-    durable.resize(len, 0);
-    Some((survived, len))
+    let landed: Vec<String> = landed
+        .iter()
+        .map(|&(i, cut)| match cut {
+            Some(cut) => format!("{} torn at {cut}", i + 1),
+            None => (i + 1).to_string(),
+        })
+        .collect();
+    report + &format!(", bytes of [{}]", landed.join(", "))
 }
 
-/// Whether to tear the write `op`, and where: half the time, at a sector boundary strictly
-/// inside it, if it crosses one.
-fn tear(op: &DataOp, rng: &mut SimRng) -> Option<u64> {
+/// Where to tear the write `op`, if at all: half the time, at a sector boundary strictly
+/// inside it and past `above`, if there is one. With `above` at the write's offset, that is
+/// any boundary inside the write; at the length of the file before it, any boundary inside
+/// what it added.
+fn tear(op: &DataOp, above: u64, rng: &mut SimRng) -> Option<u64> {
     let DataOp::Write { offset, data } = op else {
         return None;
     };
-    let end = offset + data.len() as u64;
-    let first = (offset / SECTOR_SIZE + 1) * SECTOR_SIZE;
+    let end = offset.saturating_add(data.len() as u64);
+    let first = ((*offset).max(above) / SECTOR_SIZE + 1) * SECTOR_SIZE;
     if first >= end || !rng.chance(0.5) {
         return None;
     }
@@ -1379,24 +1434,52 @@ fn tear(op: &DataOp, rng: &mut SimRng) -> Option<u64> {
     Some(first + rng.below(boundaries) * SECTOR_SIZE)
 }
 
-/// Applies `op`, or only its bytes before the absolute offset `cut`.
-fn apply_part(image: &mut Vec<u8>, op: &DataOp, cut: Option<u64>) {
-    let result = match (op, cut) {
-        (DataOp::Write { offset, data }, Some(cut)) => {
-            let keep = usize::try_from(cut - offset).unwrap_or(data.len());
-            apply_write(image, *offset, &data[..keep.min(data.len())])
-        }
-        _ => apply(image, op),
-    };
+/// The length of a file of length `len` after `op`: a write that goes past the end extends
+/// it.
+fn length_after(len: u64, op: &DataOp) -> u64 {
+    match op {
+        DataOp::Write { offset, data } => len.max(offset.saturating_add(data.len() as u64)),
+        DataOp::SetLen(to) => *to,
+    }
+}
+
+/// Applies the change of length of `op` alone: a cut, or an extension with zeros.
+fn apply_length(image: &mut Vec<u8>, op: &DataOp) {
+    let result = resize(image, length_after(image.len() as u64, op));
     // Every operation was applied to the live image before, so it fits in memory.
     debug_assert!(result.is_ok());
 }
 
-fn apply(image: &mut Vec<u8>, op: &DataOp) -> io::Result<()> {
-    match op {
+/// Puts the bytes of the write `op` into `image`, those before the absolute offset `cut` if
+/// it is torn, and before `limit`; never past the end of `image`, whose length it leaves.
+/// Returns whether any byte landed.
+fn apply_bytes(image: &mut [u8], op: &DataOp, cut: Option<u64>, limit: u64) -> bool {
+    let DataOp::Write { offset, data } = op else {
+        return false;
+    };
+    let end = offset
+        .saturating_add(data.len() as u64)
+        .min(cut.unwrap_or(u64::MAX))
+        .min(limit)
+        .min(image.len() as u64);
+    let (Ok(start), Ok(end)) = (usize::try_from(*offset), usize::try_from(end)) else {
+        return false;
+    };
+    if end <= start {
+        return false;
+    }
+    image[start..end].copy_from_slice(&data[..end - start]);
+    true
+}
+
+/// Applies `op` whole, as a sync makes it durable.
+fn apply(image: &mut Vec<u8>, op: &DataOp) {
+    let result = match op {
         DataOp::Write { offset, data } => apply_write(image, *offset, data),
         DataOp::SetLen(len) => resize(image, *len),
-    }
+    };
+    // Every operation was applied to the live image before, so it fits in memory.
+    debug_assert!(result.is_ok());
 }
 
 fn apply_write(image: &mut Vec<u8>, offset: u64, data: &[u8]) -> io::Result<()> {
