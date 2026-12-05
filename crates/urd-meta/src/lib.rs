@@ -104,17 +104,30 @@
 //!   of one task apply in the order of its calls.
 //! - Many tasks may call a store at once.
 //!
-//! [`MemMeta`] is the store in memory, and the reference model of the rules.
+//! # The stores
+//!
+//! - [`MemMeta`] keeps the state in memory, and nothing is durable. It is the reference model
+//!   of the rules, and the store to use in tests.
+//! - [`LocalMeta`] keeps it in one file on disk, through the environment of `urd-env`, so
+//!   that it runs alike on a real disk and in the simulation. Transactions that wait together
+//!   are grouped into one durable commit. After any error of the disk it is **poisoned**:
+//!   every later call fails with [`MetaError::Poisoned`] until it is opened again, which finds
+//!   every transaction that was answered.
+//!
+//! Both run the same code for the rules, and give the same answers to the same calls.
 
 use std::future::Future;
 
+mod backend;
 mod error;
+mod local;
 mod machine;
 mod mem;
 mod read;
 mod txn;
 
 pub use error::MetaError;
+pub use local::{LOCAL_FILE, LocalMeta, LocalOptions};
 pub use mem::MemMeta;
 pub use read::{Entry, KeyRange, Read};
 pub use txn::{
