@@ -1,6 +1,6 @@
 [package]
 name = "urd-text"
-description = "Text files as lines: line diff, three-way merge, and conflict markers."
+description = "Text files as lines: line diff, unified diffs, three-way merge, and conflict markers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
