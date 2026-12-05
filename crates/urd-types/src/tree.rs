@@ -51,6 +51,7 @@
 //! pointers ([`TreeRoot::rollup`]).
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::num::NonZeroU8;
 
 use crate::Hash;
@@ -62,7 +63,7 @@ use crate::path::Name;
 use crate::schema;
 use crate::shard::{
     self, AsyncWalk, BuildError, Builder, Built, Fetch, FetchError, LayoutError, Map, MapKind,
-    NewObject, Node, Params, ReadError, Ready, Role, Walk,
+    NewObject, Node, Params, ReadError, Ready, Role, UpdateError, Walk,
 };
 
 /// The contents of a directory, by name. See the [module documentation](self).
@@ -649,6 +650,54 @@ pub(crate) async fn check_layout_async_with<F: Fetch>(
         }
         .into())
     }
+}
+
+/// Applies `edits` to the tree whose id is `root`, read from a store that may wait, and
+/// returns the id of the result: the id that [`Tree::build`] gives for the new entries,
+/// whatever the old tree was and whatever edits led to it.
+///
+/// An edit `(name, Some(entry))` puts `entry` at `name`, new or in place of the entry there;
+/// `(name, None)` removes `name`. Edits come sorted by name, each name once.
+///
+/// Every object of the new layout that the update makes goes to `sink`, the root last, and
+/// no other. A node of the old layout that the new one keeps whole is not given again, and
+/// is not read unless an edit falls in its range of names. See "Updating" in [`shard`] for
+/// what an update reads and makes: for a sharded tree of depth `d`, about `d` objects of
+/// each per edit. With no edits, it reads the root only, and returns `root`.
+///
+/// The old layout is checked on the way down as a reader checks it; what the update does
+/// not read, it does not check.
+///
+/// # Errors
+///
+/// Before reading anything: [`UpdateError::OutOfOrder`] for edits out of order or a name
+/// twice, [`UpdateError::Item`] for an entry the rule does not bound. Then
+/// [`UpdateError::Fetch`] if the store fails, [`UpdateError::Read`] if an object read is
+/// missing or wrong, [`UpdateError::Absent`] for a name to remove that the tree does not
+/// have. Nothing reaches the sink when an update fails.
+pub fn update<F: Fetch, S: FnMut(NewObject)>(
+    root: TreeId,
+    edits: impl IntoIterator<Item = (Name, Option<Entry>)>,
+    fetch: F,
+    sink: S,
+) -> impl Future<Output = Result<TreeId, UpdateError<F::Error>>> {
+    let edits = edits.into_iter().collect();
+    update_with(Params::of(MapKind::Tree), root, edits, fetch, sink)
+}
+
+/// [`update`] with the constants `params`.
+pub(crate) async fn update_with<F: Fetch, S: FnMut(NewObject)>(
+    params: Params,
+    root: TreeId,
+    edits: Vec<(Name, Option<Entry>)>,
+    mut fetch: F,
+    mut sink: S,
+) -> Result<TreeId, UpdateError<F::Error>> {
+    let updated = shard::update::<TreeMap, F>(params, root.hash(), edits, &mut fetch).await?;
+    for object in updated.objects {
+        sink(object);
+    }
+    Ok(TreeId::from_hash(updated.root))
 }
 
 /// Trees, as the code shared by sharded maps sees them.
