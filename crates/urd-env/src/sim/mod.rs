@@ -51,6 +51,11 @@
 //!   tasks see all of a work at once, and races between them, or between them and async
 //!   tasks, are not explored. Only a crash sees a work under way: it cuts the work where
 //!   its disk time had got to (see [`DiskFaults`]).
+//! - **The file system logs its changes in order.** A crash keeps the changes to
+//!   directories, and each file's changes of length, as a prefix of the order they were
+//!   made in, as every journaling file system does. A file system without a journal can
+//!   leave more, such as a file longer than any of its writes made it with what they
+//!   wrote lost; it is not simulated.
 //! - **No real parallelism.** Everything runs on one thread; interleavings happen only at
 //!   `.await` points.
 //! - **One journal per host for directory changes.** A sync of one directory makes durable
