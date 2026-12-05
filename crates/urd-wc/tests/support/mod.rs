@@ -6,6 +6,7 @@
 pub(crate) mod oracle;
 
 use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use urd_env::sim::{DiskFaults, Sim, SimBuilder, SimEnv};
-use urd_env::{EntryKind, Env, File, Fs, OpenOptions};
+use urd_env::{EntryKind, Env, File, Fs, OpenOptions, RealEnv};
 use urd_types::changeset::FileKind;
 use urd_types::path::RepoPath;
 use urd_wc::{Change, FileState, Filter, MemBase, Options, StatCache, Status, StatusError};
@@ -195,6 +196,40 @@ pub(crate) fn remove_tree<F: Fs>(fs: &F, path: &Path) {
     }
 }
 
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// Runs `test` on a working copy on the real disk, in a new temporary directory removed
+/// after, with a `settle` of zero: real times are coarse.
+pub(crate) fn with_real_wc<F, Fut>(test: F)
+where
+    F: FnOnce(Wc<RealEnv>) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let env = RealEnv::new();
+    let mut name = String::from("urd-wc-");
+    for byte in env.random_u64().unwrap().to_le_bytes() {
+        write!(name, "{byte:02x}").unwrap();
+    }
+    let root: PathBuf = std::env::temp_dir().join(name);
+    env.fs().create_dir_all(&root).unwrap();
+    let wc = Wc {
+        env: env.clone(),
+        root: root.clone(),
+        options: Options::default().with_settle(Duration::ZERO),
+        wait: Duration::ZERO,
+    };
+    let runtime = runtime();
+    runtime.block_on(test(wc));
+    drop(runtime);
+    remove_tree(env.fs(), &root);
+}
+
 /// Runs `script` as a client of a simulation from `builder`, and fails if it fails.
 pub(crate) fn in_sim<F, Fut>(builder: SimBuilder, script: F)
 where
@@ -264,6 +299,17 @@ impl Machine {
         })
         .unwrap();
         Self { sim, next, done }
+    }
+
+    /// Starts `script` in the machine's process, and returns at once: the caller steps
+    /// the simulation.
+    pub(crate) fn start<F, Fut>(&mut self, script: F)
+    where
+        F: FnOnce(SimEnv) -> Fut + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        *self.next.borrow_mut() = Some(Box::new(move |env| Box::pin(script(env))));
+        self.done.set(false);
     }
 
     /// Runs `script` in the machine's process, and returns what it returns.
