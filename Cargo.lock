@@ -870,6 +870,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-wc"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "tokio",
+ "urd-env",
+ "urd-types",
+ "urd-wc",
+]
+
+[[package]]
 name = "wait-timeout"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
