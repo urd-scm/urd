@@ -23,6 +23,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-segstore/**"
 
+"area: store":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-store/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
