@@ -19,6 +19,11 @@ getrandom = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["net", "rt"] }
 turmoil = { workspace = true, optional = true }
 
+# The boot of the machine (`Env::boot`): `std` reads no sysctl, and the workspace allows no
+# unsafe code to call `sysctlbyname` directly.
+[target.'cfg(target_os = "macos")'.dependencies]
+sysctl.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
 urd-types.workspace = true

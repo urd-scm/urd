@@ -137,6 +137,8 @@ pub trait Env: Clone + Send + Sync + 'static {
     ///
     /// - **Linux**: the text of `/proc/sys/kernel/random/boot_id`, which the kernel draws at
     ///   random once per boot.
+    /// - **macOS**: the sysctl `kern.bootsessionuuid`, which the kernel draws at random when
+    ///   it starts. Apple does not document it.
     /// - **Windows**, and every other system: none. Windows keeps no identity of its boot that
     ///   a program can read safely; a boot time computed from its clocks moves when they are
     ///   set, and may differ by a tick from one reading to the next.
