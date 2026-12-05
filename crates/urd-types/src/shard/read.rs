@@ -5,40 +5,60 @@
 //! says, whether the node is the last of its level (it was reached through last pointers
 //! only), and the first key of the next node, if any: everything needed to check that the
 //! node has its place in the layout.
+//!
+//! Each reader is written once, `async`, over a [`Fetch`]. The readers that take a function
+//! returning the bytes at once run the same code with a [`Ready`] store, whose futures are
+//! ready at their first poll.
 
 use std::borrow::Borrow;
 use std::vec;
 
-use super::{EntryOf, LayoutError, Map, Node, Params, ReadError, entries_size, first_cut};
+use super::{
+    EntryOf, Fetch, FetchError, LayoutError, Map, Node, Params, ReadError, Ready, entries_size,
+    first_cut, infallible, now,
+};
 use crate::Hash;
 use crate::object::ObjectType;
 
-/// The bytes of the object `hash`, checked against it.
-pub(crate) fn fetch<R: FnMut(Hash) -> Option<Vec<u8>>>(
+/// The bytes of the object `hash`, fetched and checked against it.
+pub(crate) async fn fetch_object<F: Fetch>(
+    fetch: &mut F,
+    hash: Hash,
+    ty: ObjectType,
+) -> Result<Vec<u8>, FetchError<F::Error>> {
+    let bytes = fetch
+        .fetch(hash)
+        .await
+        .map_err(FetchError::Fetch)?
+        .ok_or(ReadError::Missing(hash))?;
+    if ty.hash(&bytes) == hash {
+        Ok(bytes)
+    } else {
+        Err(ReadError::WrongHash(hash).into())
+    }
+}
+
+/// [`fetch_object`] from a function that has the bytes at hand.
+pub(crate) fn read_object<R: FnMut(Hash) -> Option<Vec<u8>>>(
     read: &mut R,
     hash: Hash,
     ty: ObjectType,
 ) -> Result<Vec<u8>, ReadError> {
-    let bytes = read(hash).ok_or(ReadError::Missing(hash))?;
-    if ty.hash(&bytes) == hash {
-        Ok(bytes)
-    } else {
-        Err(ReadError::WrongHash(hash))
-    }
+    now(fetch_object(&mut Ready(read), hash, ty)).map_err(infallible)
 }
 
 /// Reads and decodes the object a root id names. If the map is never flat, checks what the
 /// root of a tree shows alone, since a node of the same type may break it: that the root has
 /// a level and two pointers, which carry more than the limit of entries.
-fn load_root<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>>(
+pub(crate) async fn load_root<M: Map, F: Fetch>(
     params: Params,
     root: Hash,
-    read: &mut R,
-) -> Result<Node<M>, ReadError> {
-    let bytes = fetch(read, root, M::ROOT_TYPE)?;
+    fetch: &mut F,
+) -> Result<Node<M>, FetchError<F::Error>> {
+    let bytes = fetch_object(fetch, root, M::ROOT_TYPE).await?;
     let node =
         M::decode_root(&bytes, params).map_err(|error| ReadError::Object { hash: root, error })?;
-    let wrong = |error| Err(ReadError::Layout { hash: root, error });
+    let wrong = |error| Err(ReadError::Layout { hash: root, error }.into());
     match &node {
         Node::Entries(_) if !M::FLAT_ROOT => wrong(LayoutError::Flat),
         Node::Pointers(_, pointers) if !M::FLAT_ROOT && pointers.len() < 2 => {
@@ -54,27 +74,27 @@ fn load_root<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>>(
 }
 
 /// Where a node sits, as the walk from the root knows it.
-struct Place<'a, K> {
+pub(crate) struct Place<'a, K> {
     /// The level of the node holding the pointer.
-    parent_level: u8,
+    pub(crate) parent_level: u8,
     /// Whether the node is the last of its level.
-    last: bool,
+    pub(crate) last: bool,
     /// The first key of the next node of the level, if any.
-    upper: Option<&'a K>,
+    pub(crate) upper: Option<&'a K>,
 }
 
 /// Reads the node a pointer names, and checks it against the pointer and its place.
-fn descend<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>>(
+pub(crate) async fn descend<M: Map, F: Fetch>(
     params: Params,
-    read: &mut R,
+    fetch: &mut F,
     pointer: &M::Pointer,
     place: &Place<'_, M::Key>,
-) -> Result<Node<M>, ReadError> {
+) -> Result<Node<M>, FetchError<F::Error>> {
     let hash = M::id(pointer);
-    let bytes = fetch(read, hash, M::SHARD_TYPE)?;
+    let bytes = fetch_object(fetch, hash, M::SHARD_TYPE).await?;
     let node =
         M::decode_shard(&bytes, params).map_err(|error| ReadError::Object { hash, error })?;
-    let wrong = |error| Err(ReadError::Layout { hash, error });
+    let wrong = |error| Err(ReadError::Layout { hash, error }.into());
 
     // A node with pointers has a level of at least 1.
     let expected = place.parent_level.saturating_sub(1);
@@ -110,19 +130,19 @@ fn descend<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>>(
 
 /// Finds the entry `key` of the map whose root is `root`, reading one node per level and
 /// checking each against the pointer to it.
-pub(crate) fn lookup<M, Q, R>(
+pub(crate) async fn lookup_async<M, Q, F>(
     params: Params,
     root: Hash,
     key: &Q,
-    mut read: R,
-) -> Result<Option<M::Value>, ReadError>
+    mut fetch: F,
+) -> Result<Option<M::Value>, FetchError<F::Error>>
 where
     M: Map,
     M::Key: Borrow<Q>,
     Q: Ord + ?Sized,
-    R: FnMut(Hash) -> Option<Vec<u8>>,
+    F: Fetch,
 {
-    let mut node = load_root::<M, R>(params, root, &mut read)?;
+    let mut node = load_root::<M, F>(params, root, &mut fetch).await?;
     let mut last = true;
     let mut upper: Option<M::Key> = None;
     loop {
@@ -148,8 +168,30 @@ where
             last,
             upper: upper.as_ref(),
         };
-        node = descend::<M, R>(params, &mut read, pointer, &place)?;
+        node = descend::<M, F>(params, &mut fetch, pointer, &place).await?;
     }
+}
+
+/// [`lookup_async`] with a function that has the bytes at hand.
+pub(crate) fn lookup<M, Q, R>(
+    params: Params,
+    root: Hash,
+    key: &Q,
+    read: R,
+) -> Result<Option<M::Value>, ReadError>
+where
+    M: Map,
+    M::Key: Borrow<Q>,
+    Q: Ord + ?Sized,
+    R: FnMut(Hash) -> Option<Vec<u8>>,
+{
+    now(lookup_async::<M, Q, Ready<R>>(
+        params,
+        root,
+        key,
+        Ready(read),
+    ))
+    .map_err(infallible)
 }
 
 /// One node on the path from the root to the entries being read.
@@ -188,10 +230,12 @@ enum Step<M: Map> {
     Descend(M::Pointer, u8, bool, Option<M::Key>),
 }
 
-/// The entries of a map in order, read from its root. It holds one node per level.
-pub(crate) struct Walk<M: Map, R> {
+/// The entries of a map in order, read from its root through a [`Fetch`]. It holds one node
+/// per level. An iterator can't wait, so this is a type with an `async` [`next`](Self::next);
+/// [`Walk`] is the iterator over it.
+pub(crate) struct AsyncWalk<M: Map, F> {
     params: Params,
-    read: R,
+    fetch: F,
     root: Hash,
     /// `None` until the root is read.
     stack: Option<Vec<Frame<M>>>,
@@ -199,24 +243,36 @@ pub(crate) struct Walk<M: Map, R> {
     done: bool,
 }
 
-impl<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>> Walk<M, R> {
+impl<M: Map, F: Fetch> AsyncWalk<M, F> {
     /// A walk over the map whose root is `root`.
-    pub(crate) fn new(params: Params, root: Hash, read: R) -> Self {
+    pub(crate) fn new(params: Params, root: Hash, fetch: F) -> Self {
         Self {
             params,
-            read,
+            fetch,
             root,
             stack: None,
             done: false,
         }
     }
 
+    /// The next entry, `None` at the end. After an error, `None`.
+    pub(crate) async fn next(&mut self) -> Option<Result<EntryOf<M>, FetchError<F::Error>>> {
+        if self.done {
+            return None;
+        }
+        let step = self.step().await;
+        if !matches!(step, Ok(Some(_))) {
+            self.done = true;
+        }
+        step.transpose()
+    }
+
     /// The next entry, or `None` at the end.
-    fn step(&mut self) -> Result<Option<EntryOf<M>>, ReadError> {
+    async fn step(&mut self) -> Result<Option<EntryOf<M>>, FetchError<F::Error>> {
         let stack = if let Some(stack) = &mut self.stack {
             stack
         } else {
-            let root = load_root::<M, R>(self.params, self.root, &mut self.read)?;
+            let root = load_root::<M, F>(self.params, self.root, &mut self.fetch).await?;
             self.stack.insert(vec![Frame::new(root, true, None)])
         };
         loop {
@@ -265,10 +321,26 @@ impl<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>> Walk<M, R> {
                         last,
                         upper: upper.as_ref(),
                     };
-                    let node = descend::<M, R>(self.params, &mut self.read, &pointer, &place)?;
+                    let node =
+                        descend::<M, F>(self.params, &mut self.fetch, &pointer, &place).await?;
                     stack.push(Frame::new(node, last, upper));
                 }
             }
+        }
+    }
+}
+
+/// The entries of a map in order, read from its root with a function that has the bytes at
+/// hand: an [`AsyncWalk`] whose every step is ready at once.
+pub(crate) struct Walk<M: Map, R> {
+    walk: AsyncWalk<M, Ready<R>>,
+}
+
+impl<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>> Walk<M, R> {
+    /// A walk over the map whose root is `root`.
+    pub(crate) fn new(params: Params, root: Hash, read: R) -> Self {
+        Self {
+            walk: AsyncWalk::new(params, root, Ready(read)),
         }
     }
 }
@@ -277,13 +349,6 @@ impl<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>> Iterator for Walk<M, R> {
     type Item = Result<EntryOf<M>, ReadError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
-            return None;
-        }
-        let step = self.step();
-        if !matches!(step, Ok(Some(_))) {
-            self.done = true;
-        }
-        step.transpose()
+        now(self.walk.next()).map(|entry| entry.map_err(infallible))
     }
 }

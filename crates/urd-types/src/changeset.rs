@@ -88,9 +88,10 @@ use crate::schema::{self, MapBuilder, MapReader};
 use crate::shard::{LIMIT, ReadError};
 
 pub use list::{
-    BuiltFileChanges, FileChangeEntries, FileChangeList, FileChangePointer, FileChangeRules,
-    FileChanges, FileChangesBuilder, check_file_changes, file_change_size, file_changes,
-    lookup_file_change,
+    AsyncFileChangeEntries, BuiltFileChanges, FileChangeEntries, FileChangeList, FileChangePointer,
+    FileChangeRules, FileChanges, FileChangesBuilder, check_file_changes, check_file_changes_async,
+    file_change_size, file_changes, file_changes_async, lookup_file_change,
+    lookup_file_change_async,
 };
 #[cfg(test)]
 pub(crate) use list::{FileChangeMap, check_file_changes_with};
