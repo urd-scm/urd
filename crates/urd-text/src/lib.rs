@@ -1,9 +1,10 @@
-//! Text files as lines: the line diff, the three-way merge, and conflict markers.
+//! Text files as lines: the line diff, unified diffs, the three-way merge, and conflict
+//! markers.
 //!
 //! A file changed on both sides of a merge needs a three-way merge: given the common
 //! ancestor (the *base*) and two new versions (*left* and *right*), make the version that
 //! holds both sets of edits, or say exactly where they collide. This crate does that, line
-//! by line.
+//! by line. It also shows what changed between two versions of a file, as a unified diff.
 //!
 //! It knows only bytes. It reads no file and knows nothing of changesets or trees:
 //! bytes go in, a value comes out. The bytes may come from anyone, so every function here
@@ -162,15 +163,74 @@
 //!   rendering changes what the files hold, and only inside a conflict.
 //!
 //! Rendering goes one way: nothing here reads markers back.
+//!
+//! # Unified diffs
+//!
+//! [`unified`]`(before, after, context)` shows the changes of [`diff`] with the unchanged
+//! lines around them, grouped into [`UnifiedHunk`]s. [`Unified::write_to`] writes them in
+//! the format of `diff -u`, the one that `patch`, `git apply` and review tools read. The
+//! output is a function of the two files and `context` alone.
+//!
+//! The output is the hunks and nothing else. The two lines that name the files (`--- a/x`
+//! and `+++ b/x`), and anything about renames, modes or binary files, are for the caller to
+//! write before it: only the caller knows paths. Two equal files give no hunk, and the
+//! empty output.
+//!
+//! ```text
+//! @@ -3,7 +3,8 @@
+//!  unchanged
+//! -removed
+//! +added
+//! +added
+//!  unchanged
+//! ```
+//!
+//! - **Hunks.** Each change is shown with up to `context` unchanged lines before it and up
+//!   to `context` after it: [`CONTEXT`] (3) by default, and any `u32`, 0 included. Two
+//!   changes with at most `2 × context` unchanged lines between them are in the same hunk;
+//!   with more, they are in two. So a hunk starts and ends with exactly `context` unchanged
+//!   lines, or fewer where a file starts or ends there, and at least one line that no hunk
+//!   shows lies between two hunks. Hunks are written in the order of the files.
+//! - **The header** of a hunk is `@@ -S,L +S,L @@` followed by `\n`. The first pair is for
+//!   the old file, the second for the new one. `L` is how many lines of that file the hunk
+//!   holds: its unchanged and removed lines for the old file, its unchanged and added lines
+//!   for the new one. `S` is the number of the hunk's first line in that file, counting
+//!   from 1. Numbers are in decimal, without a sign or leading zeros.
+//!   - When `L` is 1, `,L` is left out: `@@ -3 +3,2 @@`.
+//!   - When `L` is 0, `S` is the number of the line *before* the hunk, 0 at the start of
+//!     the file: `@@ -0,0 +1,3 @@` makes a file of three lines from an empty one, and
+//!     `@@ -5,0 +6 @@` adds a line after line 5.
+//! - **The lines** of the hunk follow its header: each is one byte, then the line's bytes
+//!   as they are, its newline included. The byte is a space for an unchanged line, `-` for
+//!   a removed line and `+` for an added one. For each change in turn come the unchanged
+//!   lines before it, then its removed lines, then its added lines; after the last change
+//!   come the unchanged lines after it. So the lines of each file appear in their order, and
+//!   where lines are replaced the removed ones come first. A hunk ends when the lines of
+//!   both files are all there: the unchanged lines count for both files, the removed lines
+//!   for the old one and the added lines for the new one.
+//! - **A last line without a newline** is written with a `\n` added, then the line
+//!   `\ No newline at end of file` and its `\n`, which counts for neither file. Only the
+//!   last line of a file can lack a newline, so the marker can follow a removed line, an
+//!   added line, both, or an unchanged line when both files end with the same line and
+//!   neither ends with a newline. It is always in English.
+//! - **Bytes pass as they are.** Nothing is decoded and nothing is escaped: `\r`, NUL and
+//!   bytes that are not UTF-8 are written unchanged, and a line that starts with `-`, `+`,
+//!   `@` or `\` is no trouble, since it comes after its own first byte. Whether a file is
+//!   text is the caller's question ([`is_text`]): `unified` accepts any bytes.
+//!
+//! [`Unified::write_to`] writes hunk by hunk, a line at a time, so a diff larger than
+//! memory can go to a pipe.
 
 mod diff;
 mod error;
 mod lines;
 mod merge;
 mod render;
+mod unified;
 
 pub use diff::{Hunk, diff};
 pub use error::TextError;
 pub use lines::{Lines, MAX_LINES, TEXT_PROBE_LEN, is_text};
 pub use merge::{Chunk, Kind, Merge, merge};
 pub use render::Labels;
+pub use unified::{CONTEXT, Unified, UnifiedHunk, unified};
