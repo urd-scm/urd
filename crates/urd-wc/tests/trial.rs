@@ -11,7 +11,7 @@
 
 mod support;
 
-use support::trial::trial;
+use support::trial::{Setup, trial};
 use urd_wc::Bug;
 
 /// The seeds each test tries by default: enough to catch every bug, few enough to keep the
@@ -30,7 +30,7 @@ fn seeds() -> u64 {
 fn sweep(part: u64, parts: u64) {
     let (mut checked, mut trusted, mut read) = (0, 0, 0);
     for seed in (0..seeds()).filter(|seed| seed % parts == part) {
-        let outcome = trial(seed, Bug::None).unwrap();
+        let outcome = trial(seed, Setup::DEFAULT, Bug::None).unwrap();
         if let Some(violation) = outcome.violations.first() {
             panic!("seed {seed}: {violation}");
         }
@@ -64,20 +64,26 @@ fn the_invariants_hold_over_a_seed_sweep_part_4() {
     sweep(3, 4);
 }
 
-/// The first seed whose trial breaks an invariant with `bug`, and how.
-fn caught(bug: Bug) -> Option<(u64, String)> {
+/// The first seed whose trial on `setup` breaks an invariant with `bug`, and how.
+fn caught(setup: Setup, bug: Bug) -> Option<(u64, String)> {
     (0..seeds()).find_map(|seed| {
-        let outcome = trial(seed, bug).unwrap();
+        let outcome = trial(seed, setup, bug).unwrap();
         outcome.violations.into_iter().next().map(|v| (seed, v))
     })
 }
 
+/// A system that tells no file ids: there, the directory's time is what sees a rename.
+const NO_IDS: Setup = Setup {
+    boots: true,
+    ids: false,
+};
+
 macro_rules! caught {
-    ($($test:ident: $bug:ident),* $(,)?) => {
+    ($($test:ident: $bug:ident on $setup:expr),* $(,)?) => {
         $(
             #[test]
             fn $test() {
-                let (seed, violation) = caught(Bug::$bug).expect("not caught");
+                let (seed, violation) = caught($setup, Bug::$bug).expect("not caught");
                 println!("caught by seed {seed}: {violation}");
             }
         )*
@@ -85,12 +91,12 @@ macro_rules! caught {
 }
 
 caught!(
-    trusting_an_entry_before_it_settles_is_caught: TrustUnsettled,
-    ignoring_the_time_of_the_directory_is_caught: IgnoreDirectoryTime,
-    trusting_part_of_a_damaged_cache_is_caught: TrustDamagedCache,
-    saving_the_cache_without_a_sync_is_caught: SaveWithoutSync,
-    asking_the_filter_about_paths_of_the_base_is_caught: FilterBasePaths,
-    entering_a_link_to_a_directory_is_caught: FollowDirLinks,
+    trusting_an_entry_before_it_settles_is_caught: TrustUnsettled on Setup::DEFAULT,
+    ignoring_the_time_of_the_directory_is_caught: IgnoreDirectoryTime on NO_IDS,
+    trusting_part_of_a_damaged_cache_is_caught: TrustDamagedCache on Setup::DEFAULT,
+    saving_the_cache_without_a_sync_is_caught: SaveWithoutSync on Setup::DEFAULT,
+    asking_the_filter_about_paths_of_the_base_is_caught: FilterBasePaths on Setup::DEFAULT,
+    entering_a_link_to_a_directory_is_caught: FollowDirLinks on Setup::DEFAULT,
 );
 
 /// Replays the seed `URD_WC_SEED` and prints what broke, then its whole trace: one
@@ -99,7 +105,7 @@ caught!(
 #[ignore = "a replay, run on purpose"]
 fn replay_one_seed() {
     let seed = std::env::var("URD_WC_SEED").unwrap().parse().unwrap();
-    let outcome = trial(seed, Bug::None).unwrap();
+    let outcome = trial(seed, Setup::DEFAULT, Bug::None).unwrap();
     for violation in &outcome.violations {
         println!("{violation}");
     }
@@ -131,7 +137,7 @@ fn detection_rates_and_speed() {
         let mut caught = Vec::new();
         let (mut statuses, mut checked, mut crashes, mut flips, mut commits) = (0, 0, 0, 0, 0);
         for seed in 0..seeds() {
-            let outcome = trial(seed, bug).unwrap();
+            let outcome = trial(seed, Setup::DEFAULT, bug).unwrap();
             simulated += outcome.simulated;
             statuses += outcome.statuses;
             checked += outcome.checked;
