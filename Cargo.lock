@@ -729,6 +729,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-store"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "tokio",
+ "urd-store",
+ "urd-types",
+]
+
+[[package]]
 name = "urd-text"
 version = "0.0.0"
 dependencies = [

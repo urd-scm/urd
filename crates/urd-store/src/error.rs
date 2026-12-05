@@ -1,0 +1,131 @@
+//! The one error type of every store.
+
+use std::error::Error;
+use std::fmt;
+use std::sync::Arc;
+
+use urd_types::Hash;
+use urd_types::object::ObjectType;
+
+/// Why a store did not do what it was asked.
+///
+/// The variants fall in two groups, so that a caller can tell "you asked for something
+/// wrong" from "the store is in trouble":
+///
+/// - **Refusals**: the call broke a rule of the store ([`WrongId`](Self::WrongId),
+///   [`ObjectTooLong`](Self::ObjectTooLong), [`InvalidKey`](Self::InvalidKey),
+///   [`ValueTooLong`](Self::ValueTooLong), [`RecordConflict`](Self::RecordConflict)).
+///   Nothing happened, and asking again gives the same refusal.
+///   [`is_refusal`](Self::is_refusal) is true for these, and only these.
+/// - **A failure** of the store itself ([`Failed`](Self::Failed)): a disk, a network. The
+///   call may or may not have happened, never in part, and doing it again is safe.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// `put` was given bytes that, under the type given, hash to another id than the one
+    /// given.
+    WrongId {
+        /// The type given.
+        ty: ObjectType,
+        /// The id given.
+        given: Hash,
+        /// The id the bytes have under that type.
+        actual: Hash,
+    },
+    /// `put` was given an object longer than
+    /// [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN).
+    ObjectTooLong {
+        /// The type given.
+        ty: ObjectType,
+        /// The id given.
+        id: Hash,
+        /// The length of the object, in bytes.
+        len: usize,
+    },
+    /// A record key that is empty or longer than [`MAX_KEY_LEN`](crate::MAX_KEY_LEN).
+    InvalidKey {
+        /// The length of the key, in bytes.
+        len: usize,
+    },
+    /// A record value longer than [`MAX_VALUE_LEN`](crate::MAX_VALUE_LEN).
+    ValueTooLong {
+        /// The key.
+        key: Vec<u8>,
+        /// The length of the value, in bytes.
+        len: usize,
+    },
+    /// `set_record` on a key that holds another value. Records are set once: two values
+    /// for one key mean that two computations of the same fact disagree.
+    RecordConflict {
+        /// The key.
+        key: Vec<u8>,
+        /// The value the key already holds, which stays.
+        existing: Vec<u8>,
+    },
+    /// The store failed: its disk, its network, or anything else below it. The cause says
+    /// what.
+    Failed(Arc<dyn Error + Send + Sync + 'static>),
+}
+
+impl StoreError {
+    /// A [failure](Self::Failed) of the store, caused by `cause`.
+    pub fn failed(cause: impl Into<Box<dyn Error + Send + Sync + 'static>>) -> Self {
+        Self::Failed(Arc::from(cause.into()))
+    }
+
+    /// Whether the call was refused for breaking a rule of the store: then nothing
+    /// happened, and asking again gives the same refusal. False for a failure of the store.
+    pub const fn is_refusal(&self) -> bool {
+        match self {
+            Self::WrongId { .. }
+            | Self::ObjectTooLong { .. }
+            | Self::InvalidKey { .. }
+            | Self::ValueTooLong { .. }
+            | Self::RecordConflict { .. } => true,
+            Self::Failed(_) => false,
+        }
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongId { ty, given, actual } => write!(
+                f,
+                "a {ty:?} was given as {given}, but its bytes hash to {actual}"
+            ),
+            Self::ObjectTooLong { ty, id, len } => write!(
+                f,
+                "{ty:?} {id} is {len} bytes long, more than the largest object, {} bytes",
+                urd_types::frame::MAX_PAYLOAD_LEN
+            ),
+            Self::InvalidKey { len } => write!(
+                f,
+                "a record key is 1 to {} bytes long, not {len}",
+                crate::MAX_KEY_LEN
+            ),
+            Self::ValueTooLong { key, len } => write!(
+                f,
+                "the value of record \"{}\" is {len} bytes long, more than {} bytes",
+                key.escape_ascii(),
+                crate::MAX_VALUE_LEN
+            ),
+            Self::RecordConflict { key, existing } => write!(
+                f,
+                "record \"{}\" already holds another value, of {} bytes",
+                key.escape_ascii(),
+                existing.len()
+            ),
+            Self::Failed(cause) => write!(f, "the store failed: {cause}"),
+        }
+    }
+}
+
+impl Error for StoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Failed(cause) => Some(&**cause),
+            _ => None,
+        }
+    }
+}
