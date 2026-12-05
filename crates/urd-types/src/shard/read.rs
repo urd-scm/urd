@@ -81,7 +81,7 @@ fn descend<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>>(
     if node.first_key() != Some(M::first(pointer)) {
         return wrong(LayoutError::FirstKey);
     }
-    if node.totals() != M::totals(pointer) {
+    if node.totals() != M::totals(pointer) || node.entries_size() != M::entries_size(pointer) {
         return wrong(LayoutError::Totals);
     }
     if !place.last {

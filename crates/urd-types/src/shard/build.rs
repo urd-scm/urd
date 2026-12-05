@@ -19,8 +19,12 @@ use crate::cbor::Value;
 struct Item<M: Map> {
     key: M::Key,
     value: Value,
+    /// The size of the item itself.
     size: usize,
+    /// The totals of the entries below it, or of the entry.
     totals: M::Totals,
+    /// The sum of the sizes of the entries below it, or the size of the entry.
+    entries_size: u64,
 }
 
 /// The state of one level.
@@ -102,6 +106,7 @@ impl<M: Map, S: FnMut(NewObject)> Builder<M, S> {
             value: encoded,
             size,
             totals,
+            entries_size: size as u64,
         };
         if let Some(flat) = &mut self.flat {
             self.flat_size += size;
@@ -155,6 +160,9 @@ impl<M: Map, S: FnMut(NewObject)> Builder<M, S> {
         let totals = items
             .iter()
             .fold(M::Totals::default(), |sum, item| M::add(sum, item.totals));
+        let entries_size = items
+            .iter()
+            .fold(0, |sum: u64, item| sum.saturating_add(item.entries_size));
         let values = items.into_iter().map(|item| item.value).collect();
         let bytes = encode_node(M::SHARD_TYPE, number, values);
         let hash = M::SHARD_TYPE.hash(&bytes);
@@ -163,12 +171,13 @@ impl<M: Map, S: FnMut(NewObject)> Builder<M, S> {
             hash,
             bytes,
         });
-        let value = M::pointer_value(&M::pointer(first.clone(), hash, totals));
+        let value = M::pointer_value(&M::pointer(first.clone(), hash, totals, entries_size));
         Item {
             key: first,
             size: encoded_len(&value),
             value,
             totals,
+            entries_size,
         }
     }
 

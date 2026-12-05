@@ -35,17 +35,18 @@
 //!
 //! An item is a list:
 //!
-//! | Item                | Encoding                                              |
-//! |---------------------|-------------------------------------------------------|
-//! | regular file        | `[name, 0, content id, size]`                         |
-//! | executable file     | `[name, 1, content id, size]`                         |
-//! | symlink             | `[name, 2, content id, size]`                         |
-//! | directory           | `[name, 3, tree id, files, dirs, bytes]`              |
-//! | pointer to a shard  | `[first name, 4, shard id, files, dirs, bytes, count]` |
+//! | Item                | Encoding                                                     |
+//! |---------------------|--------------------------------------------------------------|
+//! | regular file        | `[name, 0, content id, size]`                                |
+//! | executable file     | `[name, 1, content id, size]`                                |
+//! | symlink             | `[name, 2, content id, size]`                                |
+//! | directory           | `[name, 3, tree id, files, dirs, bytes]`                     |
+//! | pointer to a shard  | `[first name, 4, shard id, files, dirs, bytes, count, size]` |
 //!
 //! A pointer's `files`, `dirs` and `bytes` are the totals of the entries below it, summed as
-//! [`Tree::rollup`] sums them; `count` is their number. So the totals of a sharded directory
-//! are the sums over its root's pointers ([`TreeRoot::rollup`]).
+//! [`Tree::rollup`] sums them; `count` is their number, and `size` the sum of their sizes
+//! ([`entry_size`]). So the totals of a sharded directory are the sums over its root's
+//! pointers ([`TreeRoot::rollup`]).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU8;
@@ -372,6 +373,9 @@ pub struct TreePointer {
     pub rollup: Rollup,
     /// The number of entries below.
     pub count: u64,
+    /// The sum of the sizes of the entries below: the lengths of their encodings, as
+    /// [`entry_size`] gives them, saturating.
+    pub entries_size: u64,
 }
 
 impl TreePointer {
@@ -606,12 +610,13 @@ impl Map for TreeMap {
         totals.count
     }
 
-    fn pointer(first: Name, id: Hash, totals: Totals) -> TreePointer {
+    fn pointer(first: Name, id: Hash, totals: Totals, size: u64) -> TreePointer {
         TreePointer {
             first,
             shard: TreeShardId::from_hash(id),
             rollup: totals.rollup,
             count: totals.count,
+            entries_size: size,
         }
     }
 
@@ -628,6 +633,10 @@ impl Map for TreeMap {
             rollup: pointer.rollup,
             count: pointer.count,
         }
+    }
+
+    fn entries_size(pointer: &TreePointer) -> u64 {
+        pointer.entries_size
     }
 
     fn pointer_value(pointer: &TreePointer) -> Value {
@@ -734,12 +743,13 @@ fn pointer_value(pointer: &TreePointer) -> Value {
         Value::Unsigned(pointer.rollup.dirs),
         Value::Unsigned(pointer.rollup.bytes),
         Value::Unsigned(pointer.count),
+        Value::Unsigned(pointer.entries_size),
     ])
 }
 
 fn pointer_from_value(value: Value) -> Result<TreePointer, ObjectError> {
     const WHAT: &str = "tree pointer";
-    let [first, code, shard, files, dirs, bytes, count] = schema::tuple(value, WHAT)?;
+    let [first, code, shard, files, dirs, bytes, count, size] = schema::tuple(value, WHAT)?;
     if code != Value::Unsigned(POINTER) {
         return Err(ObjectError::Malformed(WHAT));
     }
@@ -752,5 +762,6 @@ fn pointer_from_value(value: Value) -> Result<TreePointer, ObjectError> {
             bytes: schema::unsigned(&bytes, "rollup")?,
         },
         count: schema::unsigned(&count, "tree pointer count")?,
+        entries_size: schema::unsigned(&size, "tree pointer size")?,
     })
 }

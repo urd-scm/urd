@@ -55,13 +55,20 @@ fn file(byte: u8, size: u64) -> Entry {
     }
 }
 
-fn pointer(first: &str, byte: u8, rollup: (u64, u64, u64), count: u64) -> TreePointer {
+fn pointer(
+    first: &str,
+    byte: u8,
+    rollup: (u64, u64, u64),
+    count: u64,
+    entries_size: u64,
+) -> TreePointer {
     let (files, dirs, bytes) = rollup;
     TreePointer {
         first: name(first),
         shard: TreeShardId::from_hash(Hash::from_bytes([byte; 32])),
         rollup: Rollup { files, dirs, bytes },
         count,
+        entries_size,
     }
 }
 
@@ -146,7 +153,16 @@ fn put_shard(store: &mut Store, entries: BTreeMap<Name, Entry>) -> TreePointer {
         shard: TreeShardId::from_hash(hash),
         rollup: tree.rollup(),
         count: tree.entries.len() as u64,
+        entries_size: entries_size(&tree) as u64,
     }
+}
+
+/// The sum of the sizes of the entries of a tree.
+fn entries_size(tree: &Tree) -> usize {
+    tree.entries
+        .iter()
+        .map(|(name, entry)| tree::entry_size(name, entry))
+        .sum()
 }
 
 /// Stores a root and returns its id.
@@ -187,18 +203,20 @@ fn a_shard_of_level_one_lists_pointers() {
     let shard = TreeShard::Pointers {
         level: level(1),
         pointers: vec![
-            pointer("a", 0x33, (2, 1, 500), 3),
-            pointer("b", 0x34, (1, 0, 10), 1),
+            pointer("a", 0x33, (2, 1, 500), 3, 129),
+            pointer("b", 0x34, (1, 0, 10), 1, 43),
         ],
     };
     let bytes = hex(
         "21 01                                     tag 0x21, format version 1
          a2                                        a map of two fields
            00 82                                   0: a list of two pointers
-             87 6161 04 5820 {33*32} 02 01 1901f4 03
-                       [first name \"a\", type 4, shard id, files 2, dirs 1, bytes 500, count 3]
-             87 6162 04 5820 {34*32} 01 00 0a 01
-                       [first name \"b\", type 4, shard id, files 1, dirs 0, bytes 10, count 1]
+             88 6161 04 5820 {33*32} 02 01 1901f4 03 1881
+                       [first name \"a\", type 4, shard id, files 2, dirs 1, bytes 500, count 3,
+                        size 129]
+             88 6162 04 5820 {34*32} 01 00 0a 01 182b
+                       [first name \"b\", type 4, shard id, files 1, dirs 0, bytes 10, count 1,
+                        size 43]
            01 01                                   1: level 1",
     );
     assert_eq!(shard.to_bytes(), bytes);
@@ -212,18 +230,19 @@ fn the_root_of_a_sharded_tree_keeps_the_tree_tag() {
     let root = TreeRoot::Sharded {
         level: level(2),
         pointers: vec![
-            pointer("a", 0x44, (100_000, 3, 1 << 32), 100_003),
-            pointer("m", 0x45, (7, 0, 1_000), 7),
+            pointer("a", 0x44, (100_000, 3, 1 << 32), 100_003, 4_500_000),
+            pointer("m", 0x45, (7, 0, 1_000), 7, 301),
         ],
     };
     let bytes = hex(
         "20 01                                     tag 0x20 (a tree), format version 1
          a2                                        a map of two fields
            00 82                                   0: a list of two pointers
-             87 6161 04 5820 {44*32} 1a000186a0 03 1b0000000100000000 1a000186a3
-                 [\"a\", 4, shard id, files 100,000, dirs 3, bytes 2^32, count 100,003]
-             87 616d 04 5820 {45*32} 07 00 1903e8 07
-                 [\"m\", 4, shard id, files 7, dirs 0, bytes 1,000, count 7]
+             88 6161 04 5820 {44*32} 1a000186a0 03 1b0000000100000000 1a000186a3 1a0044aa20
+                 [\"a\", 4, shard id, files 100,000, dirs 3, bytes 2^32, count 100,003,
+                  size 4,500,000]
+             88 616d 04 5820 {45*32} 07 00 1903e8 07 19012d
+                 [\"m\", 4, shard id, files 7, dirs 0, bytes 1,000, count 7, size 301]
            01 02                                   1: level 2",
     );
     assert_eq!(root.to_bytes(), bytes);
@@ -276,13 +295,14 @@ fn the_largest_items_fit_their_bound() {
             bytes: u64::MAX,
         },
         count: u64::MAX,
+        entries_size: u64::MAX,
     };
     // 1 (list head) + 257 (name) + 1 (type) + 34 (id) + 3 × 9 (totals).
     assert_eq!(tree::entry_size(&long, &largest_entry), 320);
-    // The same, with a fourth total: the count.
-    assert_eq!(largest_pointer.size(), 329);
+    // The same, with two more totals: the count and the size.
+    assert_eq!(largest_pointer.size(), 338);
     assert!(320 <= MapKind::Tree.largest_item());
-    assert!(329 <= MapKind::Tree.largest_item());
+    assert!(338 <= MapKind::Tree.largest_item());
     let largest_file = Entry::File {
         content: ContentId::from_hash(Hash::from_bytes([0xff; 32])),
         size: u64::MAX,
@@ -302,8 +322,8 @@ fn rejects_root(bytes: &str) -> ObjectError {
 }
 
 const ENTRY_A: &str = "84 6161 00 5820 {22*32} 05";
-const POINTER_A: &str = "87 6161 04 5820 {33*32} 01 00 05 01";
-const POINTER_B: &str = "87 6162 04 5820 {34*32} 01 00 05 01";
+const POINTER_A: &str = "88 6161 04 5820 {33*32} 01 00 05 01 182b";
+const POINTER_B: &str = "88 6162 04 5820 {34*32} 01 00 05 01 182b";
 
 #[test]
 fn refuses_a_level_out_of_range() {
@@ -343,18 +363,30 @@ fn refuses_items_of_the_wrong_kind_for_the_level() {
         rejects_root(&format!("20 01 a2 00 82 {ENTRY_A} {POINTER_B} 01 01")),
         ObjectError::Shard(ShardError::EntryAboveLevelZero)
     );
-    // A pointer of the wrong shape is malformed, at any level.
-    assert!(matches!(
-        rejects_shard("21 01 a2 00 81 86 6161 04 5820 {33*32} 01 00 05 01 01"),
-        ObjectError::Malformed(_)
-    ));
+    // A pointer of the wrong shape is malformed, at any level: one total short, without its
+    // size, or with one more element.
+    for pointer in [
+        "86 6161 04 5820 {33*32} 01 00 05",
+        "87 6161 04 5820 {33*32} 01 00 05 01",
+        "89 6161 04 5820 {33*32} 01 00 05 01 182b 00",
+    ] {
+        for shard in [
+            format!("21 01 a2 00 81 {pointer} 01 01"),
+            format!("21 01 a1 00 81 {pointer}"),
+        ] {
+            assert!(
+                matches!(rejects_shard(&shard), ObjectError::Malformed(_)),
+                "{shard}"
+            );
+        }
+    }
 }
 
 #[test]
 fn refuses_a_pointer_that_counts_nothing() {
     assert_eq!(
         rejects_shard(&format!(
-            "21 01 a2 00 82 {POINTER_A} 87 6162 04 5820 {{34*32}} 01 00 05 00 01 01"
+            "21 01 a2 00 82 {POINTER_A} 88 6162 04 5820 {{34*32}} 01 00 05 00 182b 01 01"
         )),
         ObjectError::Shard(ShardError::ZeroCount)
     );
@@ -420,12 +452,6 @@ fn a_tree_is_flat_exactly_when_its_entries_fit_the_limit() {
         entries.insert(long, file(0x22, 0));
         Tree { entries }
     };
-    let entries_size = |tree: &Tree| -> usize {
-        tree.entries
-            .iter()
-            .map(|(name, entry)| tree::entry_size(name, entry))
-            .sum()
-    };
 
     // At the limit: flat. The tree is one object, and it decodes.
     let at_limit = sized(30);
@@ -490,7 +516,7 @@ fn refuses_a_root_with_a_cut_before_its_last_item() {
     let mut cutter = Cutter::new(MapKind::Tree, 1);
     let mut pointers = Vec::new();
     for i in 0.. {
-        let p = pointer(&format!("p{i:04}"), 0x33, (1, 0, 5), 1);
+        let p = pointer(&format!("p{i:04}"), 0x33, (1, 0, 5), 1, 70_000);
         let cut = cutter.push(p.first.as_str().as_bytes(), p.size()).unwrap();
         pointers.push(p);
         if cut {
@@ -503,7 +529,7 @@ fn refuses_a_root_with_a_cut_before_its_last_item() {
         pointers: pointers.clone(),
     };
     assert!(TreeRoot::from_bytes(&root.to_bytes()).is_ok());
-    pointers.push(pointer("q", 0x33, (1, 0, 5), 1));
+    pointers.push(pointer("q", 0x33, (1, 0, 5), 1, 70_000));
     let root = TreeRoot::Sharded {
         level: level(1),
         pointers,
@@ -688,13 +714,15 @@ fn layout_error(result: Result<Tree, ReadError>) -> LayoutError {
 }
 
 #[test]
-fn a_pointer_must_carry_the_count_and_totals_of_its_shard() {
+fn a_pointer_must_carry_the_count_totals_and_size_of_its_shard() {
     let (_, _, mut store, pointers) = two_levels();
     for edit in [
         |p: &mut TreePointer| p.count += 1,
         |p: &mut TreePointer| p.rollup.bytes += 1,
         |p: &mut TreePointer| p.rollup.files -= 1,
         |p: &mut TreePointer| p.rollup.dirs += 1,
+        |p: &mut TreePointer| p.entries_size += 1,
+        |p: &mut TreePointer| p.entries_size -= 1,
     ] {
         let mut tampered = pointers.clone();
         edit(&mut tampered[1]);
@@ -708,6 +736,40 @@ fn a_pointer_must_carry_the_count_and_totals_of_its_shard() {
             })
         );
         assert!(tree::check_layout(id, reader(&store)).is_err());
+    }
+}
+
+#[test]
+fn a_pointer_to_a_shard_of_pointers_must_carry_the_size_below_it() {
+    // Three levels: the root's pointers name shards of pointers, whose size is the sum of
+    // the sizes their own pointers carry.
+    let tree = generated(20_000);
+    let (id, objects) = build(&tree);
+    let mut store = store_of(&objects);
+    let (root_level, pointers) = sharded_root(&store, id);
+    assert_eq!(root_level.get(), 2);
+    let TreeShard::Pointers {
+        pointers: below, ..
+    } = TreeShard::from_bytes(&store[&pointers[1].shard.hash()]).unwrap()
+    else {
+        panic!("expected a shard of pointers");
+    };
+    let sum: u64 = below.iter().map(|pointer| pointer.entries_size).sum();
+    assert_eq!(pointers[1].entries_size, sum);
+    for size in [sum - 1, sum + 1] {
+        let mut tampered = pointers.clone();
+        tampered[1].entries_size = size;
+        let id = put_root(&mut store, root_level, tampered);
+        let error = Err(ReadError::Layout {
+            hash: pointers[1].shard.hash(),
+            error: LayoutError::Totals,
+        });
+        assert_eq!(read_all(id, &store), error);
+        // A lookup through that pointer sees it too.
+        assert_eq!(
+            tree::lookup(id, below[0].first.as_str(), reader(&store)),
+            error.map(|_: Tree| None)
+        );
     }
 }
 
@@ -974,12 +1036,7 @@ fn cuts_by_definition(level: u8, items: &[(Vec<u8>, usize)]) -> Vec<Range<usize>
 /// Builds `tree` level by level, from the definition, and returns its id and objects.
 fn build_by_definition(tree: &Tree) -> (TreeId, Store) {
     let mut store = Store::new();
-    let size: usize = tree
-        .entries
-        .iter()
-        .map(|(name, entry)| tree::entry_size(name, entry))
-        .sum();
-    if size <= 65_472 {
+    if entries_size(tree) <= 65_472 {
         let bytes = TreeRoot::Flat(tree.clone()).to_bytes();
         return (
             TreeId::from_hash(put(&mut store, ObjectType::Tree, bytes)),
@@ -1020,6 +1077,7 @@ fn build_by_definition(tree: &Tree) -> (TreeId, Store) {
                     rollup.bytes += pointer.rollup.bytes;
                 }
                 let count = node.iter().map(|pointer| pointer.count).sum();
+                let entries_size = node.iter().map(|pointer| pointer.entries_size).sum();
                 let first = node[0].first.clone();
                 let shard = TreeShard::Pointers {
                     level: level(number),
@@ -1031,6 +1089,7 @@ fn build_by_definition(tree: &Tree) -> (TreeId, Store) {
                     shard: TreeShardId::from_hash(hash),
                     rollup,
                     count,
+                    entries_size,
                 }
             })
             .collect();
@@ -1078,7 +1137,7 @@ fn the_layout_of_a_generated_directory_is_frozen() {
     // If one of these changes, the rule or an encoding changed: a format break.
     assert_eq!(
         id.to_string(),
-        "f5cc62f7eeee58d47cc2267363595a7fb3fa0eef2e96509c3d1e35be89c8d043"
+        "efa4279b4e2c46b9010db007ff325382c9c1cca5399af9945daf3b878c469c13"
     );
     assert_eq!(objects.len(), 90);
     assert_eq!(depth(&store, id), 3);
