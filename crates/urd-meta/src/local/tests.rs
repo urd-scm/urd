@@ -53,7 +53,9 @@ fn making_a_store_commits_its_first_state_in_two_phases() {
         meta.close().await.unwrap();
     });
     let syncs = |dir: &str| {
-        let sync = format!("sync /{dir}/{NEW_FILE} ->");
+        // The path as the store joins it: the separator is the system's.
+        let file = Path::new("/").join(dir).join(NEW_FILE);
+        let sync = format!("sync {} ->", file.display());
         trace
             .events()
             .iter()
