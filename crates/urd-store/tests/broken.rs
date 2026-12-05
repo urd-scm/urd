@@ -37,9 +37,13 @@ enum Bug {
     CarriesTheRefusedValue,
     /// `set_record` of a value too long is refused as if its key were invalid.
     MisnamesLongValues,
+    /// `set_record` reads the key, waits, then writes, and takes a conflict met then for
+    /// the same value: of two tasks that set one key at once to different values, the one
+    /// that loses says "same". One call at a time, it refuses another value.
+    LosersSucceed,
 }
 
-const BUGS: [Bug; 9] = [
+const BUGS: [Bug; 10] = [
     Bug::AcceptsWrongIds,
     Bug::GetsANeighbour,
     Bug::OverwritesRecords,
@@ -49,6 +53,7 @@ const BUGS: [Bug; 9] = [
     Bug::AlwaysStored,
     Bug::CarriesTheRefusedValue,
     Bug::MisnamesLongValues,
+    Bug::LosersSucceed,
 ];
 
 #[derive(Clone)]
@@ -159,6 +164,13 @@ impl ObjectBackend for Broken {
                     answer => answer,
                 };
             }
+            Bug::LosersSucceed if self.record(&key).await?.is_none() => {
+                tokio::task::yield_now().await;
+                return match self.inner.set_record(key, value).await {
+                    Err(StoreError::RecordConflict { .. }) => Ok(SetOnce::Same),
+                    answer => answer,
+                };
+            }
             Bug::CarriesTheRefusedValue => {
                 return match self.inner.set_record(key, value.clone()).await {
                     Err(StoreError::RecordConflict { key, .. }) => {
@@ -197,7 +209,8 @@ async fn check_refuses_each_broken_store() {
             Bug::OverwritesRecords
             | Bug::BothWin
             | Bug::CarriesTheRefusedValue
-            | Bug::MisnamesLongValues => Promise::SetOnce,
+            | Bug::MisnamesLongValues
+            | Bug::LosersSucceed => Promise::SetOnce,
             Bug::HasEverything => Promise::Has,
             Bug::DedupesBytes | Bug::AlwaysStored => Promise::PutOnce,
         };
