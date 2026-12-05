@@ -296,11 +296,9 @@ fn read_boot() -> io::Result<Boot> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn boot_from_uuid(text: &str) -> io::Result<Boot> {
     if text.trim().is_empty() {
-        // As macOS says before its kernel has drawn one.
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the system gives no boot yet",
-        ));
+        // As macOS says before its kernel has drawn one: a later reading may give it, so
+        // this is not a system that can't tell, which a process would keep for its life.
+        return Err(io::Error::other("the system gives no boot yet"));
     }
     match parse_uuid(text) {
         Some(bytes) if bytes != [0; 16] => Ok(Boot::from_bytes(bytes)),
@@ -934,10 +932,18 @@ mod tests {
             let err = boot_from_uuid(text).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{text:?}");
         }
-        // A constant, or nothing yet: the system can't tell.
-        for text in ["00000000-0000-0000-0000-000000000000", "", "\n"] {
+        // A constant: the system can't tell.
+        let err = boot_from_uuid("00000000-0000-0000-0000-000000000000").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        // Nothing yet: a later reading may give it, so this is not a system that can't tell,
+        // and it is not kept as one.
+        for text in ["", "\n"] {
             let err = boot_from_uuid(text).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{text:?}");
+            assert_ne!(err.kind(), io::ErrorKind::Unsupported, "{text:?}");
+            let known = OnceLock::new();
+            remembered(&known, || boot_from_uuid(text)).unwrap_err();
+            let later = Boot::from_bytes(bytes);
+            assert_eq!(remembered(&known, || Ok(later)).unwrap(), later, "{text:?}");
         }
     }
 
