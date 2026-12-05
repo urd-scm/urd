@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use urd_types::Hash;
-use urd_types::object::ObjectType;
+use urd_types::object::{ObjectError, ObjectType};
 
 /// Why a store did not do what it was asked.
 ///
@@ -62,6 +62,24 @@ pub enum StoreError {
         /// The value the key already holds, which stays.
         existing: Vec<u8>,
     },
+    /// The id names an object of another type than the one asked for.
+    WrongType {
+        /// The id.
+        id: Hash,
+        /// The type asked for.
+        expected: ObjectType,
+        /// The type of the object the store holds.
+        found: ObjectType,
+    },
+    /// The id names an object of the type asked for, whose bytes don't decode as one.
+    Undecodable {
+        /// The id.
+        id: Hash,
+        /// The type.
+        ty: ObjectType,
+        /// Why the bytes don't decode.
+        error: ObjectError,
+    },
     /// The store failed: its disk, its network, or anything else below it. The cause says
     /// what.
     Failed(Arc<dyn Error + Send + Sync + 'static>),
@@ -74,7 +92,8 @@ impl StoreError {
     }
 
     /// Whether the call was refused for breaking a rule of the store: then nothing
-    /// happened, and asking again gives the same refusal. False for a failure of the store.
+    /// happened, and asking again gives the same refusal. False for a failure of the store
+    /// and for damage.
     pub const fn is_refusal(&self) -> bool {
         match self {
             Self::WrongId { .. }
@@ -82,7 +101,7 @@ impl StoreError {
             | Self::InvalidKey { .. }
             | Self::ValueTooLong { .. }
             | Self::RecordConflict { .. } => true,
-            Self::Failed(_) => false,
+            Self::WrongType { .. } | Self::Undecodable { .. } | Self::Failed(_) => false,
         }
     }
 }
@@ -116,6 +135,14 @@ impl fmt::Display for StoreError {
                 key.escape_ascii(),
                 existing.len()
             ),
+            Self::WrongType {
+                id,
+                expected,
+                found,
+            } => write!(f, "object {id} is a {found:?}, not a {expected:?}"),
+            Self::Undecodable { id, ty, error } => {
+                write!(f, "object {id} does not decode as a {ty:?}: {error}")
+            }
             Self::Failed(cause) => write!(f, "the store failed: {cause}"),
         }
     }
@@ -124,6 +151,7 @@ impl fmt::Display for StoreError {
 impl Error for StoreError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Undecodable { error, .. } => Some(error),
             Self::Failed(cause) => Some(&**cause),
             _ => None,
         }
