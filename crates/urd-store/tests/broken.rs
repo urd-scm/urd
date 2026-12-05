@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use urd_store::contract::{self, Promise};
-use urd_store::{MemObjects, ObjectBackend, Put, SetOnce, StoreError, Stored, check_record};
+use urd_store::{
+    MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce, StoreError, Stored, check_record,
+};
 use urd_types::Hash;
 use urd_types::object::ObjectType;
 
@@ -30,9 +32,14 @@ enum Bug {
     BothWin,
     /// `put` and `set_record` say "stored" when the object or the value was there already.
     AlwaysStored,
+    /// `set_record` on a key that holds another value is refused with a conflict that
+    /// carries the value refused, not the one that stays.
+    CarriesTheRefusedValue,
+    /// `set_record` of a value too long is refused as if its key were invalid.
+    MisnamesLongValues,
 }
 
-const BUGS: [Bug; 7] = [
+const BUGS: [Bug; 9] = [
     Bug::AcceptsWrongIds,
     Bug::GetsANeighbour,
     Bug::OverwritesRecords,
@@ -40,6 +47,8 @@ const BUGS: [Bug; 7] = [
     Bug::DedupesBytes,
     Bug::BothWin,
     Bug::AlwaysStored,
+    Bug::CarriesTheRefusedValue,
+    Bug::MisnamesLongValues,
 ];
 
 #[derive(Clone)]
@@ -134,6 +143,9 @@ impl ObjectBackend for Broken {
     }
 
     async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
+        if matches!(self.bug, Bug::MisnamesLongValues) && value.len() > MAX_VALUE_LEN {
+            return Err(StoreError::InvalidKey { len: key.len() });
+        }
         check_record(&key, &value)?;
         match self.bug {
             Bug::OverwritesRecords => {}
@@ -144,6 +156,17 @@ impl ObjectBackend for Broken {
             Bug::AlwaysStored => {
                 return match self.inner.set_record(key, value).await {
                     Ok(SetOnce::Same) => Ok(SetOnce::Stored),
+                    answer => answer,
+                };
+            }
+            Bug::CarriesTheRefusedValue => {
+                return match self.inner.set_record(key, value.clone()).await {
+                    Err(StoreError::RecordConflict { key, .. }) => {
+                        Err(StoreError::RecordConflict {
+                            key,
+                            existing: value,
+                        })
+                    }
                     answer => answer,
                 };
             }
@@ -171,7 +194,10 @@ async fn check_refuses_each_broken_store() {
         let expected = match bug {
             Bug::AcceptsWrongIds => Promise::Checked,
             Bug::GetsANeighbour => Promise::Exact,
-            Bug::OverwritesRecords | Bug::BothWin => Promise::SetOnce,
+            Bug::OverwritesRecords
+            | Bug::BothWin
+            | Bug::CarriesTheRefusedValue
+            | Bug::MisnamesLongValues => Promise::SetOnce,
             Bug::HasEverything => Promise::Has,
             Bug::DedupesBytes | Bug::AlwaysStored => Promise::PutOnce,
         };
@@ -182,6 +208,18 @@ async fn check_refuses_each_broken_store() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn check_finds_a_wrong_conflict_at_the_first_one() {
+    // What the error carries is part of the promise, so the first conflict, one call at a
+    // time, must be refused already; a race shows the bug too, but later.
+    let store = async || Broken::new(Bug::CarriesTheRefusedValue);
+    let violation = contract::check(store).await.unwrap_err();
+    assert_eq!(violation.promise(), Promise::SetOnce, "{violation}");
+    let message = violation.message();
+    assert!(message.contains("on a key that holds"), "{message}");
+    assert!(!message.contains("race"), "{message}");
 }
 
 #[tokio::test]
