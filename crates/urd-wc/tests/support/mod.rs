@@ -4,6 +4,7 @@
 #![allow(dead_code, reason = "each test crate uses a part of the support")]
 
 pub(crate) mod oracle;
+pub(crate) mod trial;
 
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
