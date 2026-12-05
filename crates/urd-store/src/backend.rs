@@ -1,0 +1,215 @@
+//! The trait of a store of objects, and the rules every implementation applies alike.
+
+use std::future::Future;
+
+use urd_types::Hash;
+use urd_types::frame::MAX_PAYLOAD_LEN;
+use urd_types::object::ObjectType;
+
+use crate::StoreError;
+
+/// The longest record key, in bytes. A key is 1 to `MAX_KEY_LEN` bytes long.
+pub const MAX_KEY_LEN: usize = 1024;
+
+/// The longest record value, in bytes (64 KiB). A value may be empty.
+pub const MAX_VALUE_LEN: usize = 64 << 10;
+
+/// A store of objects and set-once records: what the rest of Urd asks of a store, wherever
+/// it keeps its bytes.
+///
+/// A store holds **objects**, `(type, bytes)` named by their hash
+/// [`ty.hash(bytes)`](ObjectType::hash), and **records**, `key → value` byte strings
+/// written once. Nothing is ever removed or changed. See the [crate
+/// documentation](crate) for the model.
+///
+/// # The promises
+///
+/// Every implementation keeps these, and [`contract`](crate#the-contract) tests each one
+/// that a single process can observe. [`MemObjects`](crate::MemObjects) is the reference:
+/// when it and this list disagree, one of them has a bug.
+///
+/// 1. **[`put`](Self::put) returns once the object is durable.** After `Ok`, every later
+///    [`get`](Self::get) finds it, whatever happens to the process or the machine.
+/// 2. **`put` checks the object.** If `ty.hash(&bytes) != id`, it fails with
+///    [`StoreError::WrongId`], which gives both ids, and stores nothing. An object longer
+///    than [`MAX_PAYLOAD_LEN`] is refused too, with [`StoreError::ObjectTooLong`]. When
+///    both are wrong, either error may come.
+/// 3. **`put` of an object that is there already stores nothing and says so**:
+///    [`Put::AlreadyThere`]. Many tasks may put the same object at once: all succeed, and
+///    at least one of them gets [`Put::Stored`]; whether the others get `Stored` or
+///    `AlreadyThere` is up to the store.
+/// 4. **`get` returns the object or nothing, never other bytes**: what it returns hashes
+///    to the id it was asked for, under the type it returns. A store that finds its copy
+///    damaged returns an error, not the bytes and not "absent".
+/// 5. **[`has`](Self::has) is true exactly when `get` would return the object.** It may be
+///    cheaper than `get`.
+/// 6. **[`set_record`](Self::set_record) sets a key once.** On a missing key it stores the
+///    value, returns once the value is durable, and says [`SetOnce::Stored`]. On a key
+///    that holds the same value, it stores nothing and says [`SetOnce::Same`]. On a key
+///    that holds **another** value, it fails with [`StoreError::RecordConflict`], which
+///    carries the key and the value already there, and changes nothing. Of several tasks
+///    that set one key at once to different values, exactly one wins; the others get that
+///    error. Of several that set it at once to one value, all succeed and at least one
+///    gets `Stored`. A key that is empty or longer than [`MAX_KEY_LEN`] is refused with
+///    [`StoreError::InvalidKey`], a value longer than [`MAX_VALUE_LEN`] with
+///    [`StoreError::ValueTooLong`].
+/// 7. **[`record`](Self::record) returns the value or nothing.** An empty value is a value,
+///    not nothing. A key outside the limits of promise 6 is refused with
+///    [`StoreError::InvalidKey`], since no record can have it.
+/// 8. **After an error other than a refusal** ([`StoreError::is_refusal`]: promises 2 and
+///    6, and the limits), the call may or may not have happened, but never in part. Doing
+///    it again is always safe: every write here is idempotent. After a refusal, nothing
+///    happened.
+/// 9. **Many tasks may call a store at once, and clones share one store.** The answers to
+///    calls made at once are those the calls would get one at a time, in some order,
+///    except for which of several equal writes says `Stored` (promises 3 and 6).
+///
+/// # Why the futures are `Send`
+///
+/// The methods return futures that are `Send`, written out rather than as `async fn`, so
+/// that a store can be used from spawned tasks.
+pub trait ObjectBackend: Clone + Send + Sync + 'static {
+    /// Stores the object `bytes` of type `ty`, whose id is `id` (promises 1 to 3).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::WrongId`] if `ty.hash(&bytes)` is not `id`,
+    /// [`StoreError::ObjectTooLong`] if `bytes` is longer than [`MAX_PAYLOAD_LEN`], and
+    /// [`StoreError::Failed`] if the store fails.
+    fn put(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send;
+
+    /// The object named `id`, or `None` if the store doesn't hold it (promise 4).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails, or finds its copy damaged.
+    fn get(&self, id: Hash) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send;
+
+    /// Whether the store holds the object named `id`: exactly when [`get`](Self::get)
+    /// would return it (promise 5).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails.
+    fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Sets the record `key` to `value`, once (promise 6).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::RecordConflict`] if `key` holds another value,
+    /// [`StoreError::InvalidKey`] and [`StoreError::ValueTooLong`] outside the limits, and
+    /// [`StoreError::Failed`] if the store fails.
+    fn set_record(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send;
+
+    /// The value of the record `key`, or `None` if it has none (promise 7).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidKey`] if no record can have `key`, and [`StoreError::Failed`]
+    /// if the store fails.
+    fn record(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+}
+
+/// What [`put`](ObjectBackend::put) did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Put {
+    /// The object was not there: it is now, durably.
+    Stored,
+    /// The object was there already; nothing was stored.
+    AlreadyThere,
+}
+
+/// What [`set_record`](ObjectBackend::set_record) did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SetOnce {
+    /// The key had no value: it has this one now, durably.
+    Stored,
+    /// The key held this same value already; nothing was stored.
+    Same,
+}
+
+/// An object, as [`get`](ObjectBackend::get) returns it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Stored {
+    /// Its type.
+    pub ty: ObjectType,
+    /// Its bytes, which hash to its id under its type.
+    pub bytes: Vec<u8>,
+}
+
+/// Shows the type and the length, not the bytes, which may be megabytes.
+impl std::fmt::Debug for Stored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Stored({:?}, {} bytes)", self.ty, self.bytes.len())
+    }
+}
+
+/// Checks an object given to [`put`](ObjectBackend::put) as promise 2 says: its length
+/// first, which costs nothing, then its hash. Every implementation calls this before
+/// storing anything, so that all refuse alike.
+///
+/// # Errors
+///
+/// [`StoreError::ObjectTooLong`], then [`StoreError::WrongId`].
+pub fn check_object(ty: ObjectType, id: Hash, bytes: &[u8]) -> Result<(), StoreError> {
+    // A `u32` fits in a `usize` on every platform Urd runs on.
+    let max = usize::try_from(MAX_PAYLOAD_LEN).unwrap_or(usize::MAX);
+    if bytes.len() > max {
+        return Err(StoreError::ObjectTooLong {
+            ty,
+            id,
+            len: bytes.len(),
+        });
+    }
+    let actual = ty.hash(bytes);
+    if actual != id {
+        return Err(StoreError::WrongId {
+            ty,
+            given: id,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+/// Checks a record key against the limits of promise 6.
+///
+/// # Errors
+///
+/// [`StoreError::InvalidKey`] if `key` is empty or longer than [`MAX_KEY_LEN`].
+pub fn check_key(key: &[u8]) -> Result<(), StoreError> {
+    if key.is_empty() || key.len() > MAX_KEY_LEN {
+        return Err(StoreError::InvalidKey { len: key.len() });
+    }
+    Ok(())
+}
+
+/// Checks a record given to [`set_record`](ObjectBackend::set_record) against the limits of
+/// promise 6: the key first, then the value.
+///
+/// # Errors
+///
+/// [`StoreError::InvalidKey`], then [`StoreError::ValueTooLong`].
+pub fn check_record(key: &[u8], value: &[u8]) -> Result<(), StoreError> {
+    check_key(key)?;
+    if value.len() > MAX_VALUE_LEN {
+        return Err(StoreError::ValueTooLong {
+            key: key.to_vec(),
+            len: value.len(),
+        });
+    }
+    Ok(())
+}

@@ -1,0 +1,62 @@
+//! What Urd asks of a store of objects.
+//!
+//! Nearly everything a repository holds is **immutable and named by its hash**: file
+//! contents, changesets, trees. Two stores can never disagree about the bytes behind a
+//! hash, only about whether they have them. So the code above the store doesn't need to
+//! know where objects live (in memory in its tests, in files on a laptop, on several
+//! machines on a server): it talks to the [`ObjectBackend`] trait, which this crate
+//! defines, with [`MemObjects`], the simplest store that keeps its promises.
+//!
+//! This crate reads no file, opens no connection and reads no clock.
+//!
+//! # The model
+//!
+//! A store is **one keyspace** with two kinds of things in it. Nothing is ever removed or
+//! changed.
+//!
+//! - **Objects.** An object is `(type, bytes)`, named by its id,
+//!   [`type.hash(bytes)`](urd_types::object::ObjectType::hash). Types hash in separate
+//!   domains, so an id says which type it is of, and two types never share an id. An
+//!   object is at most [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN) bytes long.
+//! - **Set-once records.** A record is `key → value`, both byte strings: a small fact
+//!   that is written once and never changes, found again by a name rather than a hash,
+//!   such as "the tree of changeset X is T". A key is 1 to [`MAX_KEY_LEN`] bytes long, a
+//!   value at most [`MAX_VALUE_LEN`]. The store knows no schema: the layers above choose
+//!   key prefixes as their tables. Recomputing a record always gives the same value: that
+//!   is why writing it once is enough, and why a second write with **another** value is a
+//!   bug somewhere, never something to settle.
+//!
+//! Objects and records live apart: a record whose key is the bytes of an id says nothing
+//! about that object.
+//!
+//! # The promises
+//!
+//! Every [`ObjectBackend`] keeps nine promises, which its documentation spells out:
+//!
+//! 1. `put` returns once the object is durable: every later `get` finds it.
+//! 2. `put` checks that the bytes hash to the id, under the type, and the length; if not,
+//!    it stores nothing.
+//! 3. `put` of an object that is there already stores nothing and says so; many tasks may
+//!    put one object at once, and all succeed.
+//! 4. `get` returns the object or nothing, never other bytes; a damaged copy is an error.
+//! 5. `has` is true exactly when `get` would return the object.
+//! 6. `set_record` sets a key once: the same value again is fine, another one is an error
+//!    that carries the value already there; of tasks that race, exactly one wins.
+//! 7. `record` returns the value or nothing.
+//! 8. After an error other than a refusal, the call may or may not have happened, never in
+//!    part, and doing it again is safe.
+//! 9. Many tasks may call a store at once, and clones share one store.
+//!
+//! [`MemObjects`] is the reference model: when it and the promises disagree, one of them
+//! has a bug.
+
+mod backend;
+mod error;
+mod mem;
+
+pub use backend::{
+    MAX_KEY_LEN, MAX_VALUE_LEN, ObjectBackend, Put, SetOnce, Stored, check_key, check_object,
+    check_record,
+};
+pub use error::StoreError;
+pub use mem::{Counts, MemObjects};

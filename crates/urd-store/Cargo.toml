@@ -1,0 +1,26 @@
+[package]
+name = "urd-store"
+description = "What Urd asks of a store of objects: the trait, a store in memory, typed helpers, and the tests every store must pass."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# The tests every implementation of the store trait must pass, for the crates that
+# implement it to run in their own tests. Off by default: it is test code.
+contract = []
+
+[dependencies]
+urd-types.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+# The tests always run the contract, whatever features the build asks for.
+urd-store = { path = ".", features = ["contract"] }
+
+[lints]
+workspace = true
