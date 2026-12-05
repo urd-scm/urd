@@ -110,6 +110,8 @@
 //! - **No machine sleeps.** A host runs, restarts its software, or loses its power. A real
 //!   machine that sleeps and wakes keeps its boot and what it had not synced, as a host that
 //!   runs on does, but its clocks jump forward when it wakes.
+//! - **Only a power loss changes a boot.** On Windows a logoff changes it too, without
+//!   losing any write.
 //! - **A file's id is never given again**, even after the file is gone. A real file system
 //!   gives a removed file's id to a later file, so a matching id says nothing on its own
 //!   (see [`Metadata::id`](crate::Metadata::id)); here code that wrongly trusts it is never
@@ -130,7 +132,7 @@
 //! number of power losses it had. So [`Sim::crash`] changes it, and nothing else does: not a
 //! restart of its software, not the end of it. Reading it draws from no random stream and
 //! traces nothing, so it changes no run. [`SimBuilder::boot_ids`] makes systems that can't
-//! tell their boot, as Windows.
+//! tell their boot.
 //!
 //! # File ids
 //!
@@ -764,8 +766,8 @@ impl SimBuilder {
         self
     }
 
-    /// Whether the hosts' systems tell their boot ([`Env::boot`]), as Linux and macOS do (the
-    /// default), or not, as Windows: then [`Env::boot`] fails with
+    /// Whether the hosts' systems tell their boot ([`Env::boot`]), as Linux, macOS and Windows
+    /// do (the default), or not, as other systems: then [`Env::boot`] fails with
     /// [`io::ErrorKind::Unsupported`], so that a caller's way around it can be tried.
     #[must_use]
     pub fn boot_ids(mut self, on: bool) -> Self {
