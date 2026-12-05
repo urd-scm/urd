@@ -93,6 +93,21 @@ caught!(
     entering_a_link_to_a_directory_is_caught: FollowDirLinks,
 );
 
+/// Replays the seed `URD_WC_SEED` and prints what broke, then its whole trace: one
+/// seed, one run, so a failure seen once is seen again.
+#[test]
+#[ignore = "a replay, run on purpose"]
+fn replay_one_seed() {
+    let seed = std::env::var("URD_WC_SEED").unwrap().parse().unwrap();
+    let outcome = trial(seed, Bug::None).unwrap();
+    for violation in &outcome.violations {
+        println!("{violation}");
+    }
+    for event in outcome.trace.events() {
+        println!("{event}");
+    }
+}
+
 /// How often each bug is caught over the seeds, and how fast the simulation runs. A
 /// measurement, not a check: run it in release, with `--ignored --nocapture`.
 #[test]
