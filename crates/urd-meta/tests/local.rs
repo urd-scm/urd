@@ -616,9 +616,7 @@ fn creating_a_store_survives_a_power_cut_at_any_moment() {
     for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
         for seed in 0..4 {
             for steps in 1..60 {
-                let mut sim = SimBuilder::new(seed)
-                    .tick(Duration::from_micros(100))
-                    .build();
+                let mut sim = Sim::new(seed);
                 let boots = Boots::default();
                 let record = boots.clone();
                 sim.host(HOST, move |env: SimEnv| {
