@@ -147,8 +147,8 @@ pub trait Env: Clone + Send + Sync + 'static {
     /// # Errors
     ///
     /// [`io::ErrorKind::Unsupported`] when the system can't tell: never a constant, never a
-    /// guess. Another error if reading it failed. A caller treats any error as another boot:
-    /// nothing it recorded may be trusted then.
+    /// guess. Another error if reading it failed, and the next call may succeed. A caller
+    /// treats any error as another boot: nothing it recorded may be trusted then.
     fn boot(&self) -> io::Result<Boot>;
 
     /// Runs `work`, which may block, without blocking the async tasks around it.
