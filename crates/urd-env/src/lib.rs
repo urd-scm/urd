@@ -134,6 +134,12 @@ pub trait Env: Clone + Send + Sync + 'static {
     /// - It is cheap after the first call: a process never outlives its boot, so it reads it
     ///   once.
     ///
+    /// It is the boot of this machine, and of nothing else. A disk that loses its power on its
+    /// own, as a removable drive pulled out, or a file server that crashes, can lose writes
+    /// that were not synced while this machine runs on, and the boot stays the same: a cache
+    /// of files on such a disk may then trust a length and a time whose content was lost,
+    /// unless it synced each file before recording it.
+    ///
     /// # On each system
     ///
     /// - **Linux**: the text of `/proc/sys/kernel/random/boot_id`, which the kernel draws at
