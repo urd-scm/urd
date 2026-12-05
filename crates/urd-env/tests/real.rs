@@ -116,7 +116,7 @@ fn the_boot_meets_the_contract() {
         std::env::consts::OS
     )
     .unwrap();
-    let expected = cfg!(target_os = "linux");
+    let expected = cfg!(any(target_os = "linux", target_os = "macos"));
     assert_eq!(boot.is_some(), expected, "a boot where the system tells it");
     assert_eq!(RealEnv::new().boot().ok(), boot, "another environment");
 }

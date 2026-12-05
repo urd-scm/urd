@@ -24,9 +24,10 @@
 //! - **File locks** are `flock` on Unix and `LockFileEx` on Windows, both from `std`, each
 //!   on a file opened for that lock alone. Dropping a lock unlocks the file before closing
 //!   it, as Windows may release the lock of a closed file late.
-//! - **The boot** is the text of `/proc/sys/kernel/random/boot_id` on Linux, and none
-//!   elsewhere for now ([`Env::boot`] fails with [`io::ErrorKind::Unsupported`]). It is read
-//!   once per process.
+//! - **The boot** is the text of `/proc/sys/kernel/random/boot_id` on Linux, and the sysctl
+//!   `kern.bootsessionuuid` on macOS, through the `sysctl` crate, as `std` reads no sysctl.
+//!   Windows has none that meets the promises of [`Env::boot`], which fails there with
+//!   [`io::ErrorKind::Unsupported`]. It is read once per process.
 //! - **Errors** are the system's own, except where the systems disagree on an error that
 //!   the contract names: [`Fs::read_link`] and [`Fs::set_executable`] look at what is at
 //!   the path first, so that they fail the same way everywhere.
@@ -151,8 +152,26 @@ fn read_boot() -> io::Result<Boot> {
     boot_from_uuid(&text)
 }
 
+/// The boot of this machine, as its system tells it.
+#[cfg(target_os = "macos")]
+fn read_boot() -> io::Result<Boot> {
+    // The kernel draws it at random when it starts. Read with `sysctlbyname`, as a string.
+    let name = "kern.bootsessionuuid";
+    let read = <sysctl::Ctl as sysctl::Sysctl>::new_with_type(name, sysctl::CtlType::String, "")
+        .and_then(|ctl| sysctl::Sysctl::value_string(&ctl));
+    match read {
+        Ok(text) => boot_from_uuid(&text),
+        Err(sysctl::SysctlError::NotFound(_)) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this system has no kern.bootsessionuuid",
+        )),
+        Err(sysctl::SysctlError::IoError(err)) => Err(err),
+        Err(err) => Err(io::Error::other(err)),
+    }
+}
+
 /// No boot elsewhere.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_boot() -> io::Result<Boot> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -161,8 +180,15 @@ fn read_boot() -> io::Result<Boot> {
 }
 
 /// The boot named by `text`, a UUID such as `6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fe9`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn boot_from_uuid(text: &str) -> io::Result<Boot> {
+    if text.trim().is_empty() {
+        // As macOS says before its kernel has drawn one.
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the system gives no boot yet",
+        ));
+    }
     match parse_uuid(text) {
         Some(bytes) if bytes != [0; 16] => Ok(Boot::from_bytes(bytes)),
         // A constant, which a boot must never be.
@@ -179,7 +205,7 @@ fn boot_from_uuid(text: &str) -> io::Result<Boot> {
 
 /// The 16 bytes of the UUID written in `text`, in either case, with white space around it
 /// such as the newline that ends a line.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     let text = text.trim().as_bytes();
     if text.len() != 36 {
@@ -623,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn a_boot_is_read_from_a_uuid_and_nothing_else() {
         let bytes = [
             0x6f, 0xd5, 0xa4, 0x4b, 0x35, 0xf4, 0x4a, 0xd4, 0xa9, 0xb9, 0x6b, 0x9b, 0xe1, 0x3e,
@@ -638,7 +664,6 @@ mod tests {
             assert_eq!(boot_from_uuid(text).unwrap().to_bytes(), bytes);
         }
         for text in [
-            "",
             "6fd5a44b35f44ad4a9b96b9be13e1fe9",
             "6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fe",
             "6fd5a44b-35f4-4ad4-a9b9-6b9be13e1fe99",
@@ -651,8 +676,11 @@ mod tests {
             let err = boot_from_uuid(text).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{text:?}");
         }
-        let nil = boot_from_uuid("00000000-0000-0000-0000-000000000000").unwrap_err();
-        assert_eq!(nil.kind(), io::ErrorKind::Unsupported, "a constant");
+        // A constant, or nothing yet: the system can't tell.
+        for text in ["00000000-0000-0000-0000-000000000000", "", "\n"] {
+            let err = boot_from_uuid(text).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{text:?}");
+        }
     }
 
     #[test]
