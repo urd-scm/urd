@@ -1,7 +1,9 @@
 //! The engine against a model: a naive repository of maps, which knows nothing of stores.
 //! Random sequences of calls, with batches broken in each way, on several workspaces, and
 //! every read; the engine must give the same answers, and the same refusals, naming the
-//! same changeset, path and rule.
+//! same changeset, path and rule. And the questions on history and on what changed, each
+//! answered by its definition: ancestors by a search, ranges as sets, differences as the
+//! files of two maps; asked a page at a time, and read whole in pages of every size.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
@@ -10,21 +12,23 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
-use common::files::{File, Files, apply, children};
+use common::files::{File, Files, apply, children, differ};
+use common::history::History;
 use common::rules::check_rules;
 use common::{MemEngine, Repo, build_changes, changeset, content, path, put_all, refused, run};
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use urd_engine::{
-    ChangesetRefusal, Created, Error, Listing, MAX_LISTING, Refusal, RepoApi, Workspace,
-    WorkspaceName,
+    ChangesPage, ChangesetRefusal, Created, Error, FilesPage, Found, HistoryPage, HistoryRange,
+    Listing, MAX_LISTING, MAX_MATCHES, MAX_PAGE, Refusal, RepoApi, Workspace, WorkspaceName,
 };
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind};
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId};
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix};
 use urd_types::object::Object;
 use urd_types::path::{Name, RepoPath};
-use urd_types::tree::Entry;
+use urd_types::shard::Change as FileDiff;
+use urd_types::tree::{Entry, File as TreeFile};
 
 /// The paths the changes are made at: nested, so that every rule of the tree can break.
 const PATHS: &[&str] = &["a", "b", "d/c", "d/e", "d/e/f", "g/h"];
@@ -32,6 +36,18 @@ const PATHS: &[&str] = &["a", "b", "d/c", "d/e", "d/e/f", "g/h"];
 const DIRS: &[&str] = &["d", "d/e", "g", "a", "big", "x"];
 /// The names a listing starts after.
 const AFTER: &[&str] = &["a", "c", "d", "e", "f00100", "z"];
+/// The paths a page of changes starts after: some changed, some between them, some below the
+/// large changeset's.
+const AFTER_PATHS: &[&str] = &[
+    "a",
+    "b",
+    "c",
+    "d/e",
+    "d/e/f",
+    "big/f00999",
+    "big/f01999",
+    "z",
+];
 /// The workspaces.
 const WORKSPACES: &[&str] = &["default", "w1", "w2"];
 /// The contents numbered below `CONTENTS`: the first `FIRST` and the large changeset's are put
@@ -118,6 +134,100 @@ enum Op {
         after: Option<usize>,
         limit: usize,
     },
+    /// The changesets whose ids start with the first `digits` digits of a changeset's.
+    Find {
+        at: Pick,
+        digits: usize,
+    },
+    History {
+        include: Vec<Pick>,
+        exclude: Vec<Pick>,
+        limit: Limit,
+    },
+    /// A range of history read whole, in pages chained through their rests.
+    PagedHistory {
+        include: Vec<Pick>,
+        exclude: Vec<Pick>,
+        size: Size,
+    },
+    Ancestor {
+        a: Pick,
+        b: Pick,
+    },
+    Bases {
+        a: Pick,
+        b: Pick,
+    },
+    FirstParent {
+        at: Pick,
+        n: u64,
+    },
+    FileChanges {
+        at: Pick,
+        after: Option<usize>,
+        limit: Limit,
+    },
+    /// The file changes of a changeset read whole, in pages chained through their last
+    /// paths.
+    PagedChanges {
+        at: Pick,
+        size: Size,
+    },
+    ChangedFiles {
+        from: Option<Pick>,
+        to: Option<Pick>,
+        after: Option<usize>,
+        limit: Limit,
+    },
+    /// The files that differ between two changesets read whole, in pages chained through
+    /// their last paths.
+    PagedFiles {
+        from: Option<Pick>,
+        to: Option<Pick>,
+        size: Size,
+    },
+}
+
+/// The limit of a page asked for.
+#[derive(Clone, Copy, Debug)]
+enum Limit {
+    /// 0: refused.
+    Zero,
+    Small(usize),
+    /// More than a page may hold: cut to one.
+    Huge,
+}
+
+impl Limit {
+    fn value(self) -> usize {
+        match self {
+            Self::Zero => 0,
+            Self::Small(n) => n,
+            Self::Huge => usize::MAX,
+        }
+    }
+}
+
+/// The size of the pages an answer is read whole in.
+#[derive(Clone, Copy, Debug)]
+enum Size {
+    Small(usize),
+    /// The largest size that divides the length of the answer and is at most its share of
+    /// 2 or more: the pages, two or more, end with one exactly full.
+    Exact(usize),
+}
+
+impl Size {
+    /// The size for an answer of `len` items.
+    fn of(self, len: usize) -> usize {
+        match self {
+            Self::Small(n) => n,
+            Self::Exact(parts) => (1..=len.div_ceil(parts).max(1))
+                .rev()
+                .find(|d| len.is_multiple_of(*d))
+                .unwrap_or(1),
+        }
+    }
 }
 
 fn pick() -> impl Strategy<Value = Pick> {
@@ -200,6 +310,58 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+fn limit() -> impl Strategy<Value = Limit> {
+    prop_oneof![
+        1 => Just(Limit::Zero),
+        8 => (1..6_usize).prop_map(Limit::Small),
+        1 => Just(Limit::Huge),
+    ]
+}
+
+fn size() -> impl Strategy<Value = Size> {
+    prop_oneof![
+        2 => (1..5_usize).prop_map(Size::Small),
+        3 => (2..5_usize).prop_map(Size::Exact),
+    ]
+}
+
+/// The calls that make a history, and the questions on it.
+fn question() -> impl Strategy<Value = Op> {
+    let picks = || prop::collection::vec(pick(), 0..3);
+    let side = || prop::option::weighted(0.9, pick());
+    let after = || prop::option::of(0..AFTER_PATHS.len());
+    // Mostly one digit, so that several changesets share it.
+    let digits = || prop_oneof![3 => Just(1_usize), 1 => 2..4_usize, 1 => 4..65_usize];
+    prop_oneof![
+        4 => prop::collection::vec(0..CONTENTS + 1, 1..6).prop_map(Op::Put),
+        1 => prop::option::weighted(0.5, 0..8_usize).prop_map(Op::PutNodes),
+        12 => (
+            0..WORKSPACES.len(),
+            prop::collection::vec(spec(), 1..4),
+        )
+            .prop_map(|(workspace, batch)| Op::Create {
+                workspace,
+                batch,
+                expected: Expected::Current,
+            }),
+        4 => (pick(), digits()).prop_map(|(at, digits)| Op::Find { at, digits }),
+        3 => (picks(), picks(), limit())
+            .prop_map(|(include, exclude, limit)| Op::History { include, exclude, limit }),
+        4 => (picks(), picks(), size())
+            .prop_map(|(include, exclude, size)| Op::PagedHistory { include, exclude, size }),
+        2 => (pick(), pick()).prop_map(|(a, b)| Op::Ancestor { a, b }),
+        2 => (pick(), pick()).prop_map(|(a, b)| Op::Bases { a, b }),
+        2 => (pick(), 0..6_u64).prop_map(|(at, n)| Op::FirstParent { at, n }),
+        2 => (pick(), after(), limit())
+            .prop_map(|(at, after, limit)| Op::FileChanges { at, after, limit }),
+        3 => (pick(), size()).prop_map(|(at, size)| Op::PagedChanges { at, size }),
+        2 => (side(), side(), after(), limit())
+            .prop_map(|(from, to, after, limit)| Op::ChangedFiles { from, to, after, limit }),
+        3 => (side(), side(), size())
+            .prop_map(|(from, to, size)| Op::PagedFiles { from, to, size }),
+    ]
+}
+
 /// The large changeset's changes, its list and the list's nodes, the top one last.
 struct Big {
     changes: BTreeMap<RepoPath, FileChange>,
@@ -249,6 +411,10 @@ struct Model {
     known: BTreeMap<ChangesetId, (Files, Changeset)>,
     /// The known changesets, in the order they became known.
     order: Vec<ChangesetId>,
+    /// Their parents.
+    history: History,
+    /// The changes each known changeset lists, in the order of paths.
+    listed: BTreeMap<ChangesetId, Vec<(RepoPath, FileChange)>>,
     workspaces: BTreeMap<String, (Option<ChangesetId>, u64)>,
     /// The last batch that moved the head of each workspace.
     sent: BTreeMap<String, Vec<Vec<u8>>>,
@@ -447,9 +613,98 @@ impl Model {
             .first()
             .map_or_else(Files::default, |p| self.known[p].0.clone());
         let files = apply(&base, &changes).map_err(|r| refuse(ChangesetRefusal::Tree(r)))?;
+        assert!(self.history.add(id, &changeset.parents));
+        self.listed.insert(id, changes.into_iter().collect());
         self.known.insert(id, (files, changeset));
         self.order.push(id);
         Ok(id)
+    }
+
+    /// The first of `ids` the model does not know.
+    fn first_unknown<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a ChangesetId>,
+    ) -> Option<ChangesetId> {
+        ids.into_iter()
+            .copied()
+            .find(|id| !self.known.contains_key(id))
+    }
+
+    /// What a search for `prefix` finds, by filtering every known changeset: the keys of
+    /// the map are in the order of ids.
+    fn find(&self, prefix: &IdPrefix) -> Found {
+        let matches: Vec<_> = self
+            .known
+            .keys()
+            .copied()
+            .filter(|id| prefix.matches(&id.hash()))
+            .collect();
+        match matches.as_slice() {
+            [] => Found::None,
+            [id] => Found::One(*id),
+            _ => Found::Several {
+                first: matches[..matches.len().min(MAX_MATCHES)].to_vec(),
+                more: matches.len() > MAX_MATCHES,
+            },
+        }
+    }
+
+    /// The whole range `include` minus `exclude`, or why a page of it of `limit` is
+    /// refused: the limit first, then the first unknown changeset, of `exclude` first.
+    fn range(
+        &self,
+        include: &[ChangesetId],
+        exclude: &[ChangesetId],
+        limit: usize,
+    ) -> Result<Vec<ChangesetId>, Error> {
+        if limit == 0 {
+            return Err(Error::Refused(Refusal::ZeroLimit));
+        }
+        if let Some(id) = self.first_unknown(exclude.iter().chain(include)) {
+            return Err(Error::Unknown(id));
+        }
+        Ok(self.history.range(include, exclude))
+    }
+
+    /// The changes `at` lists after `after`, or why a page of them of `limit` is refused.
+    fn changes(
+        &self,
+        at: ChangesetId,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<Vec<(RepoPath, FileChange)>, Error> {
+        if limit == 0 {
+            return Err(Error::Refused(Refusal::ZeroLimit));
+        }
+        let listed = self.listed.get(&at).ok_or(Error::Unknown(at))?;
+        Ok(listed
+            .iter()
+            .filter(|(path, _)| after.is_none_or(|after| path > after))
+            .cloned()
+            .collect())
+    }
+
+    /// The files that differ from `from` to `to` after `after`, or why a page of them of
+    /// `limit` is refused.
+    fn files(
+        &self,
+        from: Option<ChangesetId>,
+        to: Option<ChangesetId>,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<Vec<(RepoPath, FileDiff<TreeFile>)>, Error> {
+        if limit == 0 {
+            return Err(Error::Refused(Refusal::ZeroLimit));
+        }
+        if let Some(id) = self.first_unknown(from.iter().chain(&to)) {
+            return Err(Error::Unknown(id));
+        }
+        let files =
+            |id: Option<ChangesetId>| id.map_or_else(Files::new, |id| self.known[&id].0.clone());
+        Ok(differ(&files(from), &files(to))
+            .into_iter()
+            .filter(|(path, _)| after.is_none_or(|after| path > after))
+            .collect())
     }
 
     fn entry(&self, at: ChangesetId, at_path: &RepoPath) -> Result<Option<Entry>, ChangesetId> {
@@ -598,6 +853,300 @@ async fn put_nodes(engine: &MemEngine, model: &mut Model, big: &Big, skip: Optio
     model.nodes.extend(ids);
 }
 
+/// Compares an error of the engine with the model's: the same refusal, or the same unknown
+/// changeset.
+fn same_error<T: std::fmt::Debug>(found: &Result<T, Error>, expected: &Error) {
+    match (found, expected) {
+        (Err(Error::Refused(found)), Error::Refused(expected)) => assert_eq!(found, expected),
+        (Err(Error::Unknown(found)), Error::Unknown(expected)) => assert_eq!(found, expected),
+        (found, expected) => panic!("{found:?}, not {expected:?}"),
+    }
+}
+
+/// The first page of `all` asked with `limit`, cut to a page, and whether more follow.
+fn first_page<T: Clone>(all: &[T], limit: usize) -> (Vec<T>, bool) {
+    let cut = limit.min(MAX_PAGE);
+    (all[..all.len().min(cut)].to_vec(), all.len() > cut)
+}
+
+/// The ids of a page of history.
+fn page_ids(page: &HistoryPage) -> Vec<ChangesetId> {
+    page.changesets.iter().map(|(id, _)| *id).collect()
+}
+
+/// Asks a page of history, and compares it with the model's, its rest read whole.
+async fn check_history(
+    engine: &MemEngine,
+    model: &Model,
+    include: &[ChangesetId],
+    exclude: &[ChangesetId],
+    limit: usize,
+    seen: &Seen,
+) {
+    let found = engine.history(include, exclude, limit).await;
+    let all = match model.range(include, exclude, limit) {
+        Err(error) => {
+            same_error(&found, &error);
+            note(seen, error_kind("history", &error));
+            return;
+        }
+        Ok(all) => all,
+    };
+    let page = found.unwrap();
+    let (first, more) = first_page(&all, limit);
+    assert_eq!(page_ids(&page), first, "{include:?} - {exclude:?}");
+    for (id, changeset) in &page.changesets {
+        assert_eq!(*changeset, model.known[id].1);
+    }
+    assert_eq!(page.rest.is_some(), more, "{include:?} - {exclude:?}");
+    if let Some(rest) = page.rest {
+        note(seen, "history: a rest");
+        let rest = read_history(engine, &rest, MAX_PAGE).await;
+        assert_eq!(rest, all[first.len()..]);
+    }
+}
+
+/// The range `range` read whole in pages of `size`, chained through their rests: each page
+/// with a rest is full.
+async fn read_history(engine: &MemEngine, range: &HistoryRange, size: usize) -> Vec<ChangesetId> {
+    let mut all = Vec::new();
+    let mut range = range.clone();
+    loop {
+        let page = engine
+            .history(&range.include, &range.exclude, size)
+            .await
+            .unwrap();
+        all.extend(page_ids(&page));
+        let Some(rest) = page.rest else {
+            return all;
+        };
+        assert_eq!(
+            page.changesets.len(),
+            size.min(MAX_PAGE),
+            "a page with a rest is full"
+        );
+        range = rest;
+    }
+}
+
+/// Reads the range `include` minus `exclude` whole, in pages of a size of `size`, chained
+/// through their rests: each page is the next part of the model's range, full unless it is
+/// the last, and only the last has no rest.
+async fn check_paged_history(
+    engine: &MemEngine,
+    model: &Model,
+    include: &[ChangesetId],
+    exclude: &[ChangesetId],
+    size: Size,
+    seen: &Seen,
+) {
+    let all = match model.range(include, exclude, 1) {
+        Ok(all) => all,
+        Err(error) => {
+            same_error(&engine.history(include, exclude, 1).await, &error);
+            return;
+        }
+    };
+    let size = size.of(all.len());
+    note_last_page(seen, "history: the last page exactly full", all.len(), size);
+    let mut range = HistoryRange {
+        include: include.to_vec(),
+        exclude: exclude.to_vec(),
+    };
+    let mut given = 0;
+    loop {
+        let page = engine
+            .history(&range.include, &range.exclude, size)
+            .await
+            .unwrap();
+        let (expected, more) = first_page(&all[given..], size);
+        assert_eq!(page_ids(&page), expected, "after {given} of {all:?}");
+        assert_eq!(page.rest.is_some(), more, "after {given} of {all:?}");
+        if more {
+            note(seen, "history: a rest");
+        }
+        given += expected.len();
+        match page.rest {
+            Some(rest) => range = rest,
+            None => break,
+        }
+    }
+    assert_eq!(given, all.len());
+}
+
+/// Notes `kind` if the last page of an answer of `len` items in pages of `size` is exactly
+/// full, and there are two pages or more.
+fn note_last_page(seen: &Seen, kind: &'static str, len: usize, size: usize) {
+    let size = size.min(MAX_PAGE);
+    if len > size && len.is_multiple_of(size) {
+        note(seen, kind);
+    }
+}
+
+/// Asks a page of the changes `at` lists, and compares it with the model's.
+async fn check_changes(
+    engine: &MemEngine,
+    model: &Model,
+    at: ChangesetId,
+    after: Option<&RepoPath>,
+    limit: usize,
+    seen: &Seen,
+) {
+    let found = engine.file_changes(at, after, limit).await;
+    match model.changes(at, after, limit) {
+        Err(error) => {
+            same_error(&found, &error);
+            note(seen, error_kind("changes", &error));
+        }
+        Ok(all) => {
+            let (changes, more) = first_page(&all, limit);
+            assert_eq!(
+                found.unwrap(),
+                ChangesPage { changes, more },
+                "{at} after {after:?}"
+            );
+            if more {
+                note(seen, "changes: more");
+            }
+        }
+    }
+}
+
+/// Reads the changes `at` lists whole, in pages chained through their last paths: each page
+/// is the next part of the model's list, full unless it is the last, and only the last says
+/// that nothing follows.
+async fn check_paged_changes(
+    engine: &MemEngine,
+    model: &Model,
+    at: ChangesetId,
+    size: Size,
+    seen: &Seen,
+) {
+    let all = match model.changes(at, None, 1) {
+        Ok(all) => all,
+        Err(error) => {
+            same_error(&engine.file_changes(at, None, 1).await, &error);
+            return;
+        }
+    };
+    let size = size.of(all.len());
+    note_last_page(seen, "changes: the last page exactly full", all.len(), size);
+    let mut after: Option<RepoPath> = None;
+    let mut given = 0;
+    loop {
+        let page = engine.file_changes(at, after.as_ref(), size).await.unwrap();
+        let (changes, more) = first_page(&all[given..], size);
+        given += changes.len();
+        assert_eq!(page, ChangesPage { changes, more }, "{at} after {after:?}");
+        if !page.more {
+            break;
+        }
+        note(seen, "changes: more");
+        after = page.changes.last().map(|(path, _)| path.clone());
+    }
+    assert_eq!(given, all.len());
+}
+
+/// Asks a page of the files that differ from `from` to `to`, and compares it with the
+/// model's.
+async fn check_files(
+    engine: &MemEngine,
+    model: &Model,
+    from: Option<ChangesetId>,
+    to: Option<ChangesetId>,
+    after: Option<&RepoPath>,
+    limit: usize,
+    seen: &Seen,
+) {
+    let found = engine.changed_files(from, to, after, limit).await;
+    match model.files(from, to, after, limit) {
+        Err(error) => {
+            same_error(&found, &error);
+            note(seen, error_kind("files", &error));
+        }
+        Ok(all) => {
+            let (files, more) = first_page(&all, limit);
+            let page = found.unwrap();
+            assert_eq!(
+                page,
+                FilesPage { files, more },
+                "{from:?} to {to:?} after {after:?}"
+            );
+            if more {
+                note(seen, "files: more");
+            }
+            if from == to && from.is_some() {
+                note(seen, "files: one changeset twice");
+            }
+            if from.is_none() != to.is_none() && !page.files.is_empty() {
+                note(seen, "files: from or to no tree");
+            }
+        }
+    }
+}
+
+/// Reads the files that differ from `from` to `to` whole, in pages chained through their
+/// last paths, as [`check_paged_changes`] reads changes.
+async fn check_paged_files(
+    engine: &MemEngine,
+    model: &Model,
+    from: Option<ChangesetId>,
+    to: Option<ChangesetId>,
+    size: Size,
+    seen: &Seen,
+) {
+    let all = match model.files(from, to, None, 1) {
+        Ok(all) => all,
+        Err(error) => {
+            same_error(&engine.changed_files(from, to, None, 1).await, &error);
+            return;
+        }
+    };
+    let size = size.of(all.len());
+    note_last_page(seen, "files: the last page exactly full", all.len(), size);
+    if from.is_none() != to.is_none() && !all.is_empty() {
+        note(seen, "files: from or to no tree");
+    }
+    let mut after: Option<RepoPath> = None;
+    let mut given = 0;
+    loop {
+        let page = engine
+            .changed_files(from, to, after.as_ref(), size)
+            .await
+            .unwrap();
+        let (files, more) = first_page(&all[given..], size);
+        given += files.len();
+        assert_eq!(
+            page,
+            FilesPage { files, more },
+            "{from:?} to {to:?} after {after:?}"
+        );
+        if !page.more {
+            break;
+        }
+        note(seen, "files: more");
+        after = page.files.last().map(|(path, _)| path.clone());
+    }
+    assert_eq!(given, all.len());
+}
+
+/// Counts an outcome of a question.
+fn note(seen: &Seen, kind: &'static str) {
+    *seen.lock().unwrap().entry(kind).or_default() += 1;
+}
+
+/// The kind of an error of a question on `what`.
+fn error_kind(what: &'static str, error: &Error) -> &'static str {
+    match (what, error) {
+        ("history", Error::Unknown(_)) => "history: an unknown changeset",
+        ("history", _) => "history: a limit of 0",
+        ("changes", Error::Unknown(_)) => "changes: an unknown changeset",
+        ("changes", _) => "changes: a limit of 0",
+        (_, Error::Unknown(_)) => "files: an unknown changeset",
+        _ => "files: a limit of 0",
+    }
+}
+
 /// How many times each kind of outcome was seen.
 type Seen = Mutex<BTreeMap<&'static str, usize>>;
 
@@ -694,11 +1243,143 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
                 let at = model.pick(&at);
                 check_list(engine, &model, at, dir.as_ref(), after.as_ref(), limit).await;
             }
+            question => ask(engine, &model, question, seen).await,
         }
     }
     let state = check_rules(&repo.objects, &repo.meta).await.unwrap();
     let heads: BTreeMap<_, _> = state.workspaces.into_iter().collect();
     assert_eq!(heads, model.workspaces);
+}
+
+/// Asks the engine `question`, and compares its answer with the model's.
+async fn ask(engine: &MemEngine, model: &Model, question: Op, seen: &Seen) {
+    match question {
+        Op::FileChanges { .. }
+        | Op::PagedChanges { .. }
+        | Op::ChangedFiles { .. }
+        | Op::PagedFiles { .. } => ask_changes(engine, model, question, seen).await,
+        question => ask_history(engine, model, question, seen).await,
+    }
+}
+
+/// Asks the engine `question`, on history, and compares its answer with the model's.
+async fn ask_history(engine: &MemEngine, model: &Model, question: Op, seen: &Seen) {
+    match question {
+        Op::Find { at, digits } => {
+            let text = model.pick(&at).hash().to_string();
+            let prefix: IdPrefix = text[..digits].parse().unwrap();
+            let found = engine.find_changesets(&prefix).await.unwrap();
+            let expected = model.find(&prefix);
+            note(
+                seen,
+                match &expected {
+                    Found::None => "find: none",
+                    Found::One(_) => "find: one",
+                    Found::Several { .. } => "find: several",
+                },
+            );
+            assert_eq!(found, expected, "{prefix}");
+        }
+        Op::History {
+            include,
+            exclude,
+            limit,
+        } => {
+            let include: Vec<_> = include.iter().map(|p| model.pick(p)).collect();
+            let exclude: Vec<_> = exclude.iter().map(|p| model.pick(p)).collect();
+            check_history(engine, model, &include, &exclude, limit.value(), seen).await;
+        }
+        Op::PagedHistory {
+            include,
+            exclude,
+            size,
+        } => {
+            let include: Vec<_> = include.iter().map(|p| model.pick(p)).collect();
+            let exclude: Vec<_> = exclude.iter().map(|p| model.pick(p)).collect();
+            check_paged_history(engine, model, &include, &exclude, size, seen).await;
+        }
+        Op::Ancestor { a, b } => {
+            let (a, b) = (model.pick(&a), model.pick(&b));
+            let found = engine.is_ancestor(a, b).await;
+            if let Some(id) = model.first_unknown([&a, &b]) {
+                same_error(&found, &Error::Unknown(id));
+            } else {
+                let expected = model.history.is_ancestor(a, b);
+                note(
+                    seen,
+                    if expected {
+                        "ancestor: yes"
+                    } else {
+                        "ancestor: no"
+                    },
+                );
+                assert_eq!(found.unwrap(), expected);
+            }
+        }
+        Op::Bases { a, b } => {
+            let (a, b) = (model.pick(&a), model.pick(&b));
+            let found = engine.merge_bases(a, b).await;
+            if let Some(id) = model.first_unknown([&a, &b]) {
+                same_error(&found, &Error::Unknown(id));
+            } else {
+                let expected = model.history.merge_bases(a, b);
+                note(
+                    seen,
+                    match expected.len() {
+                        0 => "merge bases: none",
+                        1 => "merge bases: one",
+                        _ => "merge bases: several",
+                    },
+                );
+                assert_eq!(found.unwrap(), expected);
+            }
+        }
+        Op::FirstParent { at, n } => {
+            let at = model.pick(&at);
+            let found = engine.first_parent_ancestor(at, n).await;
+            if let Some(id) = model.first_unknown([&at]) {
+                same_error(&found, &Error::Unknown(id));
+            } else {
+                let expected = model.history.first_parent_ancestor(at, n);
+                if expected.is_none() {
+                    note(seen, "first parent: past the root");
+                }
+                assert_eq!(found.unwrap(), expected);
+            }
+        }
+        other => panic!("not a question on history: {other:?}"),
+    }
+}
+
+/// Asks the engine `question`, on what changed, and compares its answer with the model's.
+async fn ask_changes(engine: &MemEngine, model: &Model, question: Op, seen: &Seen) {
+    match question {
+        Op::FileChanges { at, after, limit } => {
+            let at = model.pick(&at);
+            let after = after.map(|a| path(AFTER_PATHS[a]));
+            check_changes(engine, model, at, after.as_ref(), limit.value(), seen).await;
+        }
+        Op::PagedChanges { at, size } => {
+            check_paged_changes(engine, model, model.pick(&at), size, seen).await;
+        }
+        Op::ChangedFiles {
+            from,
+            to,
+            after,
+            limit,
+        } => {
+            let from = from.map(|p| model.pick(&p));
+            let to = to.map(|p| model.pick(&p));
+            let after = after.map(|a| path(AFTER_PATHS[a]));
+            check_files(engine, model, from, to, after.as_ref(), limit.value(), seen).await;
+        }
+        Op::PagedFiles { from, to, size } => {
+            let from = from.map(|p| model.pick(&p));
+            let to = to.map(|p| model.pick(&p));
+            check_paged_files(engine, model, from, to, size, seen).await;
+        }
+        other => panic!("not a question on what changed: {other:?}"),
+    }
 }
 
 /// The kind of an outcome, to count them.
@@ -758,6 +1439,56 @@ fn the_engine_answers_as_the_model() {
     let seen = seen.lock().unwrap();
     eprintln!("the outcomes of the creations: {seen:#?}");
     for kind in KINDS {
+        assert!(seen.contains_key(kind), "never: {kind}");
+    }
+}
+
+/// Every outcome of a question the model must see. Several merge bases need a criss-cross
+/// of merges, which random parents seldom make: the tests by hand have one.
+const QUESTION_KINDS: &[&str] = &[
+    "find: none",
+    "find: one",
+    "find: several",
+    "history: a rest",
+    "history: the last page exactly full",
+    "history: an unknown changeset",
+    "history: a limit of 0",
+    "ancestor: yes",
+    "ancestor: no",
+    "merge bases: none",
+    "merge bases: one",
+    "first parent: past the root",
+    "changes: more",
+    "changes: the last page exactly full",
+    "changes: an unknown changeset",
+    "changes: a limit of 0",
+    "files: more",
+    "files: the last page exactly full",
+    "files: one changeset twice",
+    "files: from or to no tree",
+    "files: an unknown changeset",
+    "files: a limit of 0",
+];
+
+#[test]
+fn the_engine_answers_questions_as_the_model() {
+    let seen = Seen::default();
+    let config = ProptestConfig {
+        cases: 64,
+        ..ProptestConfig::default()
+    };
+    let mut runner = TestRunner::new(config);
+    let ops = prop::collection::vec(question(), 10..60);
+    let result = runner.run(&ops, |ops| {
+        run(check(ops, &seen));
+        Ok(())
+    });
+    if let Err(error) = result {
+        panic!("{error}");
+    }
+    let seen = seen.lock().unwrap();
+    eprintln!("the outcomes of the questions: {seen:#?}");
+    for kind in QUESTION_KINDS {
         assert!(seen.contains_key(kind), "never: {kind}");
     }
 }
