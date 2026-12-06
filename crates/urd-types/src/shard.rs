@@ -359,6 +359,8 @@
 //! per level on each side, and from there the comparison reads what the whole comparison reads
 //! for the same items. Read in pages, each starting after the last name of the page before, a
 //! comparison reads what it reads whole, and at most one node per level on each side per page.
+//! A page that comes back short has looked to the end for more: that is the last one. A page
+//! asked for after it would give nothing, and read again what it read past its last item.
 //!
 //! [`tree::diff_files_after`](crate::tree::diff_files_after) gives the items of a comparison
 //! of two trees after a path. In the two directories of each name of the path, from the top
