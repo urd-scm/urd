@@ -15,13 +15,17 @@
 mod histories;
 mod sources;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use proptest::prelude::*;
 use urd_graph::Graph;
-use urd_graph::stored::{NewRecordError, Record, Records, new_record};
+use urd_graph::stored::{
+    NewRecordError, Record, Records, first_parent_ancestor, is_ancestor, merge_bases, new_record,
+};
 use urd_types::id::ChangesetId;
 
 use histories::{
-    Case, case, criss_cross, line, merge_heavy, octopus, several_roots, side_branches,
+    Case, Model, case, criss_cross, line, merge_heavy, octopus, several_roots, side_branches,
 };
 use sources::{Map, Strict, now, stored};
 
@@ -105,11 +109,109 @@ fn check_graph_source(case: &Case, graph: &Graph) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// The nodes to query for: all of a small history, some of a larger one.
+fn query_nodes(case: &Case) -> Vec<ChangesetId> {
+    if case.ids.len() <= 64 {
+        case.ids.clone()
+    } else {
+        (0..16).map(|k| case.pick(k)).collect()
+    }
+}
+
+/// Pairs of nodes to query for: all pairs of a small history, some of a larger one.
+fn query_pairs(case: &Case) -> Vec<(ChangesetId, ChangesetId)> {
+    if case.ids.len() <= 20 {
+        let ids = &case.ids;
+        ids.iter()
+            .flat_map(|&a| ids.iter().map(move |&b| (a, b)))
+            .collect()
+    } else {
+        (0..32).map(|k| (case.pick(k), case.pick(k + 32))).collect()
+    }
+}
+
+/// `is_ancestor(a, b)` over the records is the dense graph's answer, and whether `a` is
+/// among the ancestors of `b`.
+fn check_is_ancestor(
+    case: &Case,
+    graph: &Graph,
+    model: &Model,
+    map: &Map,
+) -> Result<(), TestCaseError> {
+    for b in query_nodes(case) {
+        let ancestors = model.ancestors(&[b]);
+        for &a in &case.ids {
+            let answer = now(is_ancestor(Strict::new(map), a, b)).unwrap();
+            prop_assert_eq!(answer, graph.is_ancestor(a, b).unwrap());
+            prop_assert_eq!(
+                answer,
+                ancestors.contains(&a),
+                "is_ancestor({:?}, {:?})",
+                a,
+                b
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `first_parent_ancestor(id, n)` over the records is the dense graph's answer, and the
+/// node `n` steps down the first-parent chain.
+fn check_first_parent_ancestor(
+    case: &Case,
+    graph: &Graph,
+    model: &Model,
+    map: &Map,
+) -> Result<(), TestCaseError> {
+    for id in query_nodes(case) {
+        let chain = model.first_parent_chain(id);
+        let len = chain.len() as u64;
+        for n in (0..=len).chain([u64::from(u32::MAX), u64::MAX]) {
+            let answer = now(first_parent_ancestor(Strict::new(map), id, n)).unwrap();
+            prop_assert_eq!(answer, graph.first_parent_ancestor(id, n).unwrap());
+            let expected = usize::try_from(n).ok().and_then(|n| chain.get(n).copied());
+            prop_assert_eq!(answer, expected, "{:?}~{}", id, n);
+        }
+    }
+    Ok(())
+}
+
+/// `merge_bases(a, b)` over the records is the dense graph's answer, and every maximal
+/// common ancestor, in result order.
+fn check_merge_bases(
+    case: &Case,
+    graph: &Graph,
+    model: &Model,
+    map: &Map,
+) -> Result<(), TestCaseError> {
+    let ancestors: BTreeMap<ChangesetId, BTreeSet<ChangesetId>> = case
+        .ids
+        .iter()
+        .map(|&id| (id, model.ancestors(&[id])))
+        .collect();
+    for (a, b) in query_pairs(case) {
+        let answer = now(merge_bases(Strict::new(map), a, b)).unwrap();
+        prop_assert_eq!(&answer, &graph.merge_bases(a, b).unwrap());
+        prop_assert_eq!(
+            &answer,
+            &model.merge_bases(&ancestors, a, b),
+            "merge_bases({:?}, {:?})",
+            a,
+            b
+        );
+    }
+    Ok(())
+}
+
 /// Every check, on one generated case.
 fn check(case: &Case) -> Result<(), TestCaseError> {
     let graph = case.graph();
+    let model = case.model();
     check_graph_source(case, &graph)?;
-    check_new_records(case, &graph)?;
+    let map = check_new_records(case, &graph)?;
+    check_is_ancestor(case, &graph, &model, &map)?;
+    check_first_parent_ancestor(case, &graph, &model, &map)?;
+    check_merge_bases(case, &graph, &model, &map)?;
     Ok(())
 }
 
@@ -181,8 +283,11 @@ fn duplicate_parents_are_refused() {
 fn the_futures_are_send_when_the_source_is() {
     fn send<T: Send>(_: &T) {}
     let graph = Graph::new();
-    let mut map = Map::default();
+    let map = Map::default();
+    let id = ChangesetId::of(b"any");
     send(&new_record(&graph, &[]));
-    send(&new_record(&mut map, &[]));
     send(&new_record(Strict::new(&map), &[]));
+    send(&is_ancestor(&graph, id, id));
+    send(&first_parent_ancestor(&map, id, 1));
+    send(&merge_bases(&graph, id, id));
 }
