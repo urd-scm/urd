@@ -3,10 +3,11 @@
 
 use std::future::Future;
 
-use urd_types::changeset::Changeset;
+use urd_types::changeset::{Changeset, FileChange};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix};
 use urd_types::path::{Name, RepoPath};
-use urd_types::tree::Entry;
+use urd_types::shard::Change;
+use urd_types::tree::{Entry, File};
 
 use crate::{Error, WorkspaceName};
 
@@ -101,6 +102,25 @@ pub struct HistoryPage {
     /// The range of the changesets that follow the page, in the same order, as
     /// [`RepoApi::history`] takes it: `None` when the page ends the range.
     pub rest: Option<HistoryRange>,
+}
+
+/// A page of the file changes a changeset lists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangesPage {
+    /// The changes, in the order of paths.
+    pub changes: Vec<(RepoPath, FileChange)>,
+    /// Whether more changes follow the last one: the next page starts after its path.
+    pub more: bool,
+}
+
+/// A page of the files that differ between two changesets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilesPage {
+    /// The files, in the order of paths: each added, removed, or changed, with what each
+    /// side holds there.
+    pub files: Vec<(RepoPath, Change<File>)>,
+    /// Whether more files follow the last one: the next page starts after its path.
+    pub more: bool,
 }
 
 /// The interface every caller reaches a repository through: the command line on a local
@@ -361,4 +381,49 @@ pub trait RepoApi: Send + Sync {
         of: ChangesetId,
         n: u64,
     ) -> impl Future<Output = Result<Option<ChangesetId>, Error>> + Send;
+
+    /// A page of the file changes changeset `of` lists, in the order of paths, of the
+    /// paths after `after` if given, at most `limit`, cut to [`MAX_PAGE`]; and whether more
+    /// follow.
+    ///
+    /// A list held in the changeset is read with it. A sharded list is read from its top
+    /// node down to the page: one node per level to find its place, then the nodes of the
+    /// page.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Unknown`] if `of` is not known; [`Error::Failed`] if a store fails;
+    /// [`Error::Damaged`] if the changeset or a node of its list is missing or wrong.
+    fn file_changes(
+        &self,
+        of: ChangesetId,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> impl Future<Output = Result<ChangesPage, Error>> + Send;
+
+    /// A page of the files that differ between the trees of `from` and `to`, in the order
+    /// of paths, of the paths after `after` if given, at most `limit`, cut to [`MAX_PAGE`];
+    /// and whether more follow. `None` stands for a tree of no file: from `None`, every
+    /// file is added. A file is changed when its contents, its size or its kind differ; a
+    /// path that is a file on one side and a directory on the other gives the file, added
+    /// or removed, and the files below it.
+    ///
+    /// It reads the nodes of the two trees where they differ, in proportion to the files
+    /// that differ and to the depth of the trees, and one node per level to find the place
+    /// of a page. The same changeset twice differs in nothing, and reads no tree.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Unknown`] for the first of `from` and `to` that is not known;
+    /// [`Error::Failed`] if a store fails; [`Error::Damaged`] if a tree is missing or wrong
+    /// ([`Damage::Diff`](crate::Damage::Diff) says which side).
+    fn changed_files(
+        &self,
+        from: Option<ChangesetId>,
+        to: Option<ChangesetId>,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> impl Future<Output = Result<FilesPage, Error>> + Send;
 }

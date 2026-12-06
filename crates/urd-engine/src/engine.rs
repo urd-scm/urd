@@ -21,8 +21,8 @@ use crate::state::{
     workspace_key,
 };
 use crate::{
-    Created, Damage, Error, Found, HistoryPage, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS,
-    MAX_LISTING, OpenError, Refusal, RepoApi, Workspace, WorkspaceName,
+    ChangesPage, Created, Damage, Error, FilesPage, Found, HistoryPage, Listing, MAX_BATCH,
+    MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Refusal, RepoApi, Workspace, WorkspaceName,
 };
 
 /// The most bytes of an unknown format that [`OpenError::UnknownFormat`] carries.
@@ -260,7 +260,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     }
 
     /// The tree of changeset `at`, which must be known.
-    async fn tree_at(&self, at: ChangesetId) -> Result<TreeId, Error> {
+    pub(crate) async fn tree_at(&self, at: ChangesetId) -> Result<TreeId, Error> {
         match self.known(at).await? {
             Known::Indexed | Known::Unindexed => self.tree_of(at).await,
             Known::No => Err(Error::Unknown(at)),
@@ -268,7 +268,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     }
 
     /// The changeset `id` if it is known.
-    async fn changeset(&self, id: ChangesetId) -> Result<Option<Changeset>, Error> {
+    pub(crate) async fn changeset(&self, id: ChangesetId) -> Result<Option<Changeset>, Error> {
         if self.known(id).await? == Known::No {
             return Ok(None);
         }
@@ -465,5 +465,24 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         n: u64,
     ) -> Result<Option<ChangesetId>, Error> {
         crate::query::first_parent_ancestor(self, of, n).await
+    }
+
+    async fn file_changes(
+        &self,
+        of: ChangesetId,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<ChangesPage, Error> {
+        crate::query::file_changes(self, of, after, limit).await
+    }
+
+    async fn changed_files(
+        &self,
+        from: Option<ChangesetId>,
+        to: Option<ChangesetId>,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<FilesPage, Error> {
+        crate::query::changed_files(self, from, to, after, limit).await
     }
 }

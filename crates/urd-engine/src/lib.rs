@@ -19,11 +19,12 @@
 //! are one repository.
 //!
 //! The interface holds contents, workspaces, creating changesets and the reads that show
-//! what was created; and the questions on history: changesets found by the first digits
-//! of their ids, ranges of history in pages, ancestry, merge bases and first parents. Not
-//! here yet: differences; references, landing, rebasing, merging, undo (the log of each workspace is written, nothing reads it
-//! back yet), snapshots, policies on paths, signatures (stored as given, never verified),
-//! access control.
+//! what was created; the questions on history: changesets found by the first digits of
+//! their ids, ranges of history in pages, ancestry, merge bases and first parents; and what
+//! changed: the file changes of a changeset, and the files that differ between two. Not
+//! here yet: references, landing, rebasing, merging, undo (the log of each workspace is
+//! written, nothing reads it back yet), snapshots, policies on paths, signatures (stored as
+//! given, never verified), access control.
 //!
 //! # The model
 //!
@@ -204,6 +205,25 @@
 //! never an unknown changeset: every ancestor of a known changeset is known. A question
 //! that names several changesets names the first unknown one: for a range, the side it
 //! stops at first, then the side it starts from, each in its order.
+//!
+//! # What changed
+//!
+//! [`RepoApi::file_changes`] gives the changes a changeset lists, as it lists them, and
+//! [`RepoApi::changed_files`] the files that differ between the trees of two changesets
+//! (or the tree of no file), each added, removed or changed with what each side holds.
+//! Both come in pages of at most [`MAX_PAGE`], in the order of paths, and a page starts
+//! **after** a path: the next page starts after the last path of the page before, and a
+//! caller keeps nothing else. Whether more follow is known, not guessed: a page of exactly
+//! the items left says that none follow.
+//!
+//! A list held in its changeset costs the changeset. A sharded list costs one node per
+//! level to find the place of a page, then the nodes of the page. A comparison reads the
+//! known changesets' trees from their records, then only the nodes where the two trees
+//! differ: in proportion to the files that differ and to the depth of the trees, never to
+//! their size, and one node per level of each tree to find the place of a page. The same
+//! changeset twice differs in nothing, and costs the look that it is known. A node missing
+//! or wrong is damage: of the list ([`Damage::ChangeList`]), or of the comparison, with the
+//! side it was found on ([`Damage::Diff`]).
 
 /// Whether the engine `$engine` has the deliberate bug `$bug`: always `false` without the
 /// feature `bugs`.
@@ -235,8 +255,8 @@ mod query;
 pub mod state;
 
 pub use api::{
-    Created, Found, HistoryPage, HistoryRange, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS,
-    MAX_LISTING, MAX_MATCHES, MAX_PAGE, MAX_RANGE, RepoApi, Workspace,
+    ChangesPage, Created, FilesPage, Found, HistoryPage, HistoryRange, Listing, MAX_BATCH,
+    MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE, MAX_RANGE, RepoApi, Workspace,
 };
 #[cfg(feature = "bugs")]
 pub use bug::Bug;

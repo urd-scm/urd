@@ -1,5 +1,6 @@
 //! Why a call failed: values a caller acts on without reading text.
 
+use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::fmt;
 
@@ -9,7 +10,7 @@ use urd_store::StoreError;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
 use urd_types::object::ObjectError;
 use urd_types::path::RepoPath;
-use urd_types::shard::ReadError;
+use urd_types::shard::{DiffError, ReadError};
 
 use crate::Workspace;
 use crate::state::StateError;
@@ -206,6 +207,16 @@ pub enum Damage {
     IndexKey {
         /// The key.
         key: Vec<u8>,
+    },
+    /// A comparison of two trees found a node missing or wrong on one side, or a file whose
+    /// path is longer than a path can be.
+    Diff {
+        /// The tree compared from: `None` for the tree of no file.
+        before: Option<TreeId>,
+        /// The tree compared to.
+        after: Option<TreeId>,
+        /// What the comparison found: the side, and the node at fault.
+        error: DiffError<Infallible>,
     },
 }
 
@@ -431,6 +442,16 @@ impl fmt::Display for Damage {
                 "the key \"{}\" of the index of changesets is not that of an id",
                 key.escape_ascii()
             ),
+            Self::Diff {
+                before,
+                after,
+                error,
+            } => write!(
+                f,
+                "the comparison of {} with {}: {error}",
+                Tree(*before),
+                Tree(*after)
+            ),
         }
     }
 }
@@ -444,6 +465,19 @@ impl StdError for Damage {
             Self::Objects(error) => Some(error),
             Self::Meta(error) => Some(error),
             Self::IndexKey { .. } => None,
+            Self::Diff { error, .. } => Some(error),
+        }
+    }
+}
+
+/// A tree in a message: its root, or the tree of no file.
+struct Tree(Option<TreeId>);
+
+impl fmt::Display for Tree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(root) => write!(f, "the tree {root}"),
+            None => f.write_str("the tree of no file"),
         }
     }
 }
