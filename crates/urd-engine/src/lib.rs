@@ -1,0 +1,177 @@
+//! The one door to a repository.
+//!
+//! The crates below store an object, keep a small state under conditions, derive a tree and
+//! answer questions on the graph. None of them knows what a repository is: that a changeset
+//! enters only with its parents and its files' contents, that a workspace's head moves only
+//! under a condition, that a crash between the two leaves nothing half done. This crate
+//! knows it, and every way of reaching a repository goes through its interface,
+//! [`RepoApi`]: the command line on a local repository today, a server's handlers and a
+//! client across a network later. No caller knows whether the engine runs in its own
+//! process: the interface takes and gives plain values, never a handle on a store.
+//!
+//! [`Engine`] implements it over two store interfaces, a store of objects
+//! ([`ObjectBackend`](urd_store::ObjectBackend)) and a metadata store
+//! ([`MetaBackend`](urd_meta::MetaBackend)), and a clock ([`Env`](urd_env::Env)). It has no
+//! notion of where the stores are: the same engine runs over the stores in memory in its
+//! tests and over a directory of `urd-local`. It reads the clock for the time of a log
+//! entry, and nothing else of the environment: no file, no network, no randomness, no task
+//! spawned. It keeps nothing of its own between two calls: two engines over the same stores
+//! are one repository.
+//!
+//! This is the first slice of the interface: contents, workspaces, creating changesets, and
+//! the reads that show what was created. Not here yet: listings of history, differences,
+//! ids found by their first characters, ancestry; references, landing, rebasing, merging,
+//! undo (the log of each workspace is written, nothing reads it back yet), snapshots,
+//! policies on paths, signatures (stored as given, never verified), access control.
+//!
+//! # The model
+//!
+//! - A **repository** is a store of objects and a metadata store.
+//! - A changeset is **known** when its object is stored **and** its derived values are: its
+//!   tree ([`RootTree`](urd_derive::RootTree)) and its graph record
+//!   ([`GraphRecord`](urd_derive::GraphRecord)). The rules of derived values (see
+//!   [`urd_derive`]) make this hold for every ancestor too. Only known changesets are ever
+//!   named by the state.
+//! - A **workspace** is a name ([`WorkspaceName`]) and a head: a known changeset, or none in
+//!   a repository without history. Its **version** is the version the metadata store gives
+//!   its key: the revision of the transaction that last wrote it. A head moves only by a
+//!   transaction conditional on that version.
+//! - A repository starts with one workspace, [`default`](WorkspaceName::DEFAULT), with no
+//!   head. A creation that expects version 0 makes a workspace of another name.
+//!
+//! # The state
+//!
+//! The engine keeps its state in the metadata store, under four prefixes of keys it owns
+//! (a store of objects may keep its records in the same metadata store, under another
+//! prefix). The [`state`] module gives the keys and the bytes:
+//!
+//! | Key | Value | Written |
+//! |---|---|---|
+//! | `engine/format` | the ASCII bytes `1` | once, by [`Engine::init`] |
+//! | `ws/<name>` | the workspace: canonical CBOR, the map `{0: head}` with the 32 bytes of the head's id, the empty map (`a0`) when there is none | by `init`, and by each move |
+//! | `wslog/<name>/`, then 8 bytes: the revision of the transaction, big-endian | one move: the map `{0: head before, 1: head after, 2: time in milliseconds since the Unix epoch, 3: cause}`, a head left out when there was none; cause `0` = made, `1` = changesets created | in the transaction of each move |
+//! | `idx/cs/`, then the 32 bytes of a changeset's id | empty | once the changeset is known, before a head moves to it or past it |
+//!
+//! Decoding is strict: bytes that are not canonical, an unknown key of a map, a field of the
+//! wrong type and an unknown cause are refused, with the key ([`state::StateError`]).
+//!
+//! - [`Engine::init`] is one transaction: if `engine/format` is absent, put it, put
+//!   `ws/default`, and append its first log entry. Run again, it changes nothing and says
+//!   the repository was there ([`Initialised::WasThere`]).
+//! - [`Engine::open`] reads `engine/format`: absent is [`OpenError::NotInitialised`] (a
+//!   caller that made the stores and stopped before `init` runs `init` again); any other
+//!   value than `1` is refused with what was found.
+//! - The log of a workspace is the truth about its past: its entries, in the order of their
+//!   keys, form a chain (each "before" is the "after" of the entry before it), and the last
+//!   "after" is the head.
+//! - The index `idx/cs/` lists every changeset the repository knows, by id. An entry may
+//!   name a changeset that no workspace reaches (the batch of a lost race), never the
+//!   reverse: every changeset a head reaches has its entry.
+//!
+//! # Creating changesets
+//!
+//! [`RepoApi::create_changesets`] takes the encoded changesets of a batch, parents before
+//! children, and checks each, in order:
+//!
+//! 1. it decodes, as [`Changeset`](urd_types::changeset::Changeset) reads it (canonical
+//!    bytes, distinct parents, the rules of paths, a copy that names a parent); its id is
+//!    the hash of its bytes, which the caller computes alike;
+//! 2. its parents are known, in the repository or earlier in the batch;
+//! 3. it is not a snapshot;
+//! 4. if its file changes are a sharded list, the list is whole and right
+//!    ([`check_file_changes_async`](urd_types::changeset::check_file_changes_async)): every
+//!    node is there, the rules that cross nodes hold, and the layout is the one a build
+//!    gives;
+//! 5. every changed file's contents are there, of the size it states, read once each;
+//! 6. every copy's source is a file in the tree of the parent it names;
+//! 7. its changes apply to the tree of its first parent ([`urd_derive::apply`]'s rules).
+//!
+//! Steps 5 and 6 go over the changed paths once, in order, so the first path at fault is
+//! the one refused; a sharded list is read one node at a time, never whole. A changeset
+//! known already passed every check once, and is taken as it is.
+//!
+//! Then it is made known, in the order the rules of derived values need: its object is
+//! stored, its tree derived (the tree is where step 7 refuses), its graph record derived;
+//! then its index entry is written. When every changeset of the batch is known, one
+//! transaction moves the head: "if `ws/<name>` is at version `expected` (absent, for 0): put
+//! the last changeset of the batch, append the log entry".
+//!
+//! - **All or nothing for the head.** After a refusal or any error the head did not move.
+//!   What was made known before stays known, and nothing names it: harmless, as contents
+//!   that no changeset names are. The object of a changeset whose tree is refused stays
+//!   stored, unknown: harmless too.
+//! - **Sent twice.** When the version no longer matches but the head is the last changeset
+//!   of the batch, the answer is the workspace as it is: a creation whose answer was lost
+//!   succeeds again, with the same head. Any other mismatch is the lost race,
+//!   [`Error::Moved`], with the workspace as it is now. A batch whose last changeset is the
+//!   head already moves nothing.
+//! - The new head need not descend from the old one: an amended changeset replaces its
+//!   predecessor. The condition on the version is the only guard, and it is enough.
+//! - **Two callers at once**, in one process or through two engines over the same stores:
+//!   on one workspace exactly one transaction wins and the other answers the lost race; on
+//!   different workspaces both win. Nothing takes a lock, nothing is retried by the engine.
+//!
+//! # The order of writes, and crashes
+//!
+//! Objects first, then derived values, then index entries, then the state. Nothing is ever
+//! undone or deleted. So after a crash at any point, or after any error:
+//!
+//! - every head is a known changeset: the head moves only after its changeset and every
+//!   changeset before it in the batch are known, by the transaction that moves it;
+//! - every log is a chain that ends at its head: the entry is appended by the transaction
+//!   that moves the head, which is conditional on the version the entry starts from;
+//! - every index entry names a known changeset, and every changeset a head reaches has its
+//!   entry: the entry of a changeset is written once it is known, before the next one of
+//!   the batch is made known and before the head moves; a parent found known without its
+//!   entry (a creation stopped between the two) gets it before a changeset names it.
+//!
+//! A crash before the head moves leaves known changesets that nothing names, and perhaps
+//! objects and derived values of a changeset not yet known: the same call again finishes
+//! the work, since every write is idempotent.
+//!
+//! # Costs
+//!
+//! Putting the contents of one call joins their puts, in the task of the call: a store that
+//! groups its writes, as `urd-local` does, makes a few syncs for a thousand contents.
+//! Creating a changeset of `k` changed files reads the `k` contents whole (a store gives the
+//! length of an object only with its bytes), the tree nodes its changes touch, in
+//! proportion to `k` and to the depth of the tree, and a few graph records, in proportion
+//! to the logarithm of the history: never a number that grows with the tree or the history.
+//! A listing reads one node per level to find its place.
+
+/// Whether the engine `$engine` has the deliberate bug `$bug`: always `false` without the
+/// feature `bugs`.
+#[cfg(feature = "bugs")]
+macro_rules! planted {
+    ($engine:expr, $bug:ident) => {
+        $engine.breaks == $crate::bug::Breaks::Rule($crate::Bug::$bug)
+    };
+}
+
+/// Whether the engine `$engine` has the deliberate bug `$bug`: always `false` without the
+/// feature `bugs`.
+#[cfg(not(feature = "bugs"))]
+macro_rules! planted {
+    ($engine:expr, $bug:ident) => {{
+        let _ = &$engine;
+        false
+    }};
+}
+
+mod api;
+mod bug;
+mod create;
+mod engine;
+mod error;
+mod join;
+mod name;
+pub mod state;
+
+pub use api::{
+    Created, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, RepoApi, Workspace,
+};
+#[cfg(feature = "bugs")]
+pub use bug::Bug;
+pub use engine::{Engine, Initialised};
+pub use error::{ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal};
+pub use name::{InvalidWorkspaceName, WorkspaceName};

@@ -1,0 +1,399 @@
+//! Stores around the stores in memory: they count, wait, or fail on purpose.
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+
+use tokio::sync::Barrier;
+use urd_meta::{Entry, Key, KeyRange, MemMeta, MetaBackend, MetaError, Outcome, Read, Txn, Write};
+use urd_store::{ObjectBackend, Put, SetOnce, StoreError, Stored};
+use urd_types::Hash;
+use urd_types::object::ObjectType;
+
+/// What a [`Counting`] store saw.
+#[derive(Clone, Debug, Default)]
+pub struct Log {
+    /// The objects read, in order, with the type of what was found.
+    pub gets: Vec<(Hash, Option<ObjectType>)>,
+    /// The objects written, in order.
+    pub puts: Vec<(ObjectType, Hash)>,
+    /// The calls to `has`.
+    pub has: usize,
+    /// The keys of the records read, in order.
+    pub records: Vec<Vec<u8>>,
+    /// The keys of the records written, in order.
+    pub set_records: Vec<Vec<u8>>,
+}
+
+impl Log {
+    /// The objects of type `ty` read.
+    pub fn gets_of(&self, ty: ObjectType) -> usize {
+        self.gets.iter().filter(|(_, t)| *t == Some(ty)).count()
+    }
+
+    /// The records read whose keys start with `prefix`.
+    pub fn records_of(&self, prefix: &[u8]) -> usize {
+        self.records
+            .iter()
+            .filter(|k| k.starts_with(prefix))
+            .count()
+    }
+}
+
+/// A store that keeps a log of the calls made to it.
+#[derive(Clone)]
+pub struct Counting<B> {
+    pub inner: B,
+    log: Arc<Mutex<Log>>,
+}
+
+impl<B> Counting<B> {
+    pub fn new(inner: B) -> Self {
+        Self {
+            inner,
+            log: Arc::default(),
+        }
+    }
+
+    /// What it saw since the last call.
+    pub fn take(&self) -> Log {
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+}
+
+impl<B: ObjectBackend> ObjectBackend for Counting<B> {
+    fn put(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
+        self.log.lock().unwrap().puts.push((ty, id));
+        self.inner.put(ty, id, bytes)
+    }
+
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        let got = self.inner.get(id).await;
+        let ty = got.as_ref().ok().and_then(|got| got.as_ref().map(|s| s.ty));
+        self.log.lock().unwrap().gets.push((id, ty));
+        got
+    }
+
+    fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.log.lock().unwrap().has += 1;
+        self.inner.has(id)
+    }
+
+    fn set_record(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send {
+        self.log.lock().unwrap().set_records.push(key.clone());
+        self.inner.set_record(key, value)
+    }
+
+    fn record(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
+        self.log.lock().unwrap().records.push(key.to_vec());
+        self.inner.record(key)
+    }
+}
+
+/// A future that is not ready at its first poll, and is at its second.
+struct Once(bool);
+
+impl Future for Once {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+/// A store whose puts wait once before they reach the store below, and that counts the
+/// puts in flight at once: puts made at the same time all wait together.
+#[derive(Clone)]
+pub struct InFlight<B> {
+    pub inner: B,
+    counts: Arc<Mutex<(usize, usize)>>,
+}
+
+impl<B> InFlight<B> {
+    pub fn new(inner: B) -> Self {
+        Self {
+            inner,
+            counts: Arc::default(),
+        }
+    }
+
+    /// The most puts in flight at once so far; and starts counting again.
+    pub fn take_most(&self) -> usize {
+        std::mem::take(&mut self.counts.lock().unwrap().1)
+    }
+}
+
+impl<B: ObjectBackend> ObjectBackend for InFlight<B> {
+    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+        {
+            let mut counts = self.counts.lock().unwrap();
+            counts.0 += 1;
+            counts.1 = counts.1.max(counts.0);
+        }
+        Once(false).await;
+        let put = self.inner.put(ty, id, bytes).await;
+        self.counts.lock().unwrap().0 -= 1;
+        put
+    }
+
+    fn get(&self, id: Hash) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
+        self.inner.get(id)
+    }
+
+    fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.inner.has(id)
+    }
+
+    fn set_record(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send {
+        self.inner.set_record(key, value)
+    }
+
+    fn record(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
+        self.inner.record(key)
+    }
+}
+
+/// How a call of a [`FaultyMeta`] fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaFault {
+    /// The call fails before it reaches the store: nothing happened.
+    Before,
+    /// The call happens in the store, and its answer is lost: the caller gets an error.
+    After,
+}
+
+#[derive(Default)]
+struct MetaFaults {
+    calls: u64,
+    /// The number of the call to fail, and how.
+    next: Option<(u64, MetaFault)>,
+}
+
+/// A metadata store in memory that fails the call a test chooses, by its number: before it
+/// reaches the store, or after, losing its answer. The error is [`MetaError::Io`].
+#[derive(Clone, Default)]
+pub struct FaultyMeta {
+    pub inner: MemMeta,
+    faults: Arc<Mutex<MetaFaults>>,
+}
+
+impl FaultyMeta {
+    pub fn new(inner: MemMeta) -> Self {
+        Self {
+            inner,
+            faults: Arc::default(),
+        }
+    }
+
+    /// Fails the `n`-th call from now, as `fault` says: `0` is the next call.
+    pub fn fail_nth(&self, n: u64, fault: MetaFault) {
+        let mut faults = self.faults.lock().unwrap();
+        faults.next = Some((faults.calls + n, fault));
+    }
+
+    /// Forgets the fault to come.
+    pub fn heal(&self) {
+        self.faults.lock().unwrap().next = None;
+    }
+
+    /// The number of calls so far.
+    pub fn calls(&self) -> u64 {
+        self.faults.lock().unwrap().calls
+    }
+
+    fn decide(&self) -> Option<MetaFault> {
+        let mut faults = self.faults.lock().unwrap();
+        let number = faults.calls;
+        faults.calls += 1;
+        match faults.next {
+            Some((n, fault)) if n == number => {
+                faults.next = None;
+                Some(fault)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn injected() -> MetaError {
+    MetaError::Io(Arc::new(io::Error::other("failed on purpose")))
+}
+
+/// The answer of `call`, unless `fault` says it fails: before, `call` is not made.
+fn faulty<T>(
+    fault: Option<MetaFault>,
+    call: impl FnOnce() -> T,
+) -> impl Future<Output = Result<T::Output, MetaError>> + Send
+where
+    T: Future + Send,
+{
+    let answer = match fault {
+        Some(MetaFault::Before) => None,
+        _ => Some(call()),
+    };
+    async move {
+        let answer = match answer {
+            None => return Err(injected()),
+            Some(answer) => answer.await,
+        };
+        match fault {
+            Some(_) => Err(injected()),
+            None => Ok(answer),
+        }
+    }
+}
+
+impl MetaBackend for FaultyMeta {
+    fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
+        let fault = self.decide();
+        let answer = faulty(fault, move || self.inner.txn(txn));
+        async move { answer.await? }
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
+        let fault = self.decide();
+        let answer = faulty(fault, move || self.inner.get(key));
+        async move { answer.await? }
+    }
+
+    fn scan(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Read<Vec<(Key, Entry)>>, MetaError>> + Send {
+        let fault = self.decide();
+        let answer = faulty(fault, move || self.inner.scan(range, limit));
+        async move { answer.await? }
+    }
+}
+
+/// A metadata store in memory whose transactions that write a workspace wait until two of
+/// them are waiting: two creations started together both pass their checks before either
+/// moves its head.
+#[derive(Clone)]
+pub struct Gated {
+    pub inner: MemMeta,
+    barrier: Arc<Barrier>,
+}
+
+impl Gated {
+    pub fn new(inner: MemMeta) -> Self {
+        Self {
+            inner,
+            barrier: Arc::new(Barrier::new(2)),
+        }
+    }
+}
+
+impl MetaBackend for Gated {
+    fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
+        let moves = txn.writes.iter().any(|write| match write {
+            Write::Put(key, _) => key.starts_with(b"ws/"),
+            _ => false,
+        });
+        let (inner, barrier) = (self.inner.clone(), self.barrier.clone());
+        async move {
+            if moves {
+                barrier.wait().await;
+            }
+            inner.txn(txn).await
+        }
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Read<Vec<(Key, Entry)>>, MetaError>> + Send {
+        self.inner.scan(range, limit)
+    }
+}
+
+/// What a [`CountingMeta`] saw.
+#[derive(Clone, Debug, Default)]
+pub struct MetaLog {
+    pub txns: usize,
+    pub gets: Vec<Vec<u8>>,
+    pub scans: usize,
+}
+
+/// A metadata store that counts the calls made to it.
+#[derive(Clone)]
+pub struct CountingMeta<M> {
+    pub inner: M,
+    log: Arc<Mutex<MetaLog>>,
+}
+
+impl<M> CountingMeta<M> {
+    pub fn new(inner: M) -> Self {
+        Self {
+            inner,
+            log: Arc::default(),
+        }
+    }
+
+    pub fn take(&self) -> MetaLog {
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+}
+
+impl<M: MetaBackend> MetaBackend for CountingMeta<M> {
+    fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
+        self.log.lock().unwrap().txns += 1;
+        self.inner.txn(txn)
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
+        self.log.lock().unwrap().gets.push(key.to_vec());
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Read<Vec<(Key, Entry)>>, MetaError>> + Send {
+        self.log.lock().unwrap().scans += 1;
+        self.inner.scan(range, limit)
+    }
+}
