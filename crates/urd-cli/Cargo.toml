@@ -23,6 +23,7 @@ urd-env.workspace = true
 urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
 urd-types.workspace = true
+urd-wc = { path = "../urd-wc" }
 
 [dev-dependencies]
 proptest.workspace = true

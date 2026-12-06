@@ -21,10 +21,19 @@ use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use urd_engine::{Engine, OpenError as EngineOpenError};
+use urd_engine::{
+    Engine, Error as EngineError, MAX_LISTING, OpenError as EngineOpenError, RepoApi, Workspace,
+    WorkspaceName,
+};
 use urd_env::Env;
 use urd_local::{Local, OpenError as LocalOpenError, Options};
 use urd_meta::MetaBackend;
+use urd_types::id::ChangesetId;
+use urd_types::path::{Name, RepoPath};
+use urd_types::tree::Entry;
+use urd_wc::{
+    BaseEntry, BaseTree, ExcludeNothing, FileState, Options as WcOptions, StatCache, StatusError,
+};
 
 use crate::context::Context;
 use crate::failure::{Details, Failure, io_kind};
@@ -119,6 +128,144 @@ pub(crate) async fn close_local<E: Env>(
             "can't close the store {}: {error}",
             store_dir(location).display()
         ));
+    }
+}
+
+/// A status of the working copy, and the workspace it was taken against.
+#[derive(Clone, Debug)]
+pub struct Scanned {
+    /// The workspace `default` as it was read before the status: its head is the base. A
+    /// workspace not made yet is at version 0, with no head.
+    pub workspace: Workspace,
+    /// What the status found.
+    pub status: urd_wc::Status,
+}
+
+/// Reads the workspace `default` through `api`, and compares the working copy at
+/// `location` with the tree of its head: what `urd status` does, and the first step of
+/// `urd commit`. The stat cache is loaded first, and saved after if the status changed it:
+/// a save that fails is a warning, pushed to `warnings`, as the next status only reads more
+/// files for it.
+///
+/// # Errors
+///
+/// `io` if the cache or the working copy can't be read, or if a store fails;
+/// `damaged-repository` if the engine finds the repository damaged.
+pub async fn scan<E: Env, A: RepoApi>(
+    env: &E,
+    api: &A,
+    location: &Location,
+    warnings: &mut Vec<String>,
+) -> Result<Scanned, Failure> {
+    let workspace = api
+        .workspace(&WorkspaceName::default_workspace())
+        .await
+        .map_err(|error| engine_failure(&error, location))?
+        .unwrap_or(Workspace {
+            head: None,
+            version: 0,
+        });
+    let path = stat_cache(location);
+    let mut cache = StatCache::load(env, &path)
+        .await
+        .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
+    let loaded = cache.clone();
+    let base = ApiBase {
+        api,
+        head: workspace.head,
+    };
+    let status = urd_wc::status(
+        env,
+        &location.top,
+        &base,
+        &ExcludeNothing,
+        &mut cache,
+        &WcOptions::default(),
+    )
+    .await
+    .map_err(|error| match error {
+        StatusError::Io { path, error } => Failure::io("can't read", Some(&path), &error),
+        StatusError::Base(error) => engine_failure(&error, location),
+    })?;
+    if cache != loaded
+        && let Err(error) = cache.save(env, &path).await
+    {
+        warnings.push(format!(
+            "can't save the stat cache {}: {error}: the next status reads the files again",
+            path.display()
+        ));
+    }
+    Ok(Scanned { workspace, status })
+}
+
+/// The file of the stat cache of the working copy at `location`.
+pub fn stat_cache(location: &Location) -> PathBuf {
+    wc_dir(location).join(STAT_CACHE_FILE)
+}
+
+/// The tree of a changeset, read through the engine's interface one directory at a time:
+/// the base of a status. It holds nothing: each directory is listed when the status asks
+/// for it, page after page.
+#[derive(Clone, Copy, Debug)]
+pub struct ApiBase<'a, A> {
+    /// The interface.
+    pub api: &'a A,
+    /// The changeset whose tree it is: `None` for the empty tree.
+    pub head: Option<ChangesetId>,
+}
+
+impl<A: RepoApi> BaseTree for ApiBase<'_, A> {
+    type Error = EngineError;
+
+    async fn list(&self, dir: Option<&RepoPath>) -> Result<Vec<(Name, BaseEntry)>, EngineError> {
+        let Some(head) = self.head else {
+            return Ok(Vec::new());
+        };
+        let mut entries: Vec<(Name, BaseEntry)> = Vec::new();
+        loop {
+            let after = entries.last().map(|(name, _)| name);
+            let listing = self.api.list_dir(head, dir, after, MAX_LISTING).await?;
+            // A page that is empty can't say where the next one starts.
+            let more = listing.more && !listing.entries.is_empty();
+            entries.extend(
+                listing
+                    .entries
+                    .into_iter()
+                    .map(|(name, entry)| (name, base_entry(entry))),
+            );
+            if !more {
+                return Ok(entries);
+            }
+        }
+    }
+}
+
+/// The entry of a base for the entry `entry` of a tree.
+fn base_entry(entry: Entry) -> BaseEntry {
+    match entry {
+        Entry::File {
+            content,
+            size,
+            kind,
+        } => BaseEntry::File(FileState {
+            content,
+            size,
+            kind,
+        }),
+        Entry::Dir { .. } => BaseEntry::Dir,
+    }
+}
+
+/// What a failure of a call of the engine on the repository at `location` is: `io` if a
+/// store failed, `damaged-repository` otherwise.
+pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failure {
+    match error {
+        EngineError::Failed(_) => Failure::system(
+            format!("the repository's store failed: {error}"),
+            &store_dir(location),
+            error,
+        ),
+        _ => damaged(error, store_dir(location)),
     }
 }
 

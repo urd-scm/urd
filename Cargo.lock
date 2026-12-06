@@ -963,6 +963,7 @@ dependencies = [
  "urd-local",
  "urd-meta",
  "urd-types",
+ "urd-wc",
 ]
 
 [[package]]
