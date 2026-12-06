@@ -1,5 +1,6 @@
 //! The questions a caller asks of a repository's history: which changesets an abbreviated
-//! id names, ranges of history in pages, and ancestry.
+//! id names, ranges of history in pages, ancestry; and what changed: the file changes a
+//! changeset lists, and the files that differ between two changesets, in pages.
 
 use std::convert::Infallible;
 use std::ops::Bound;
@@ -9,16 +10,20 @@ use urd_derive::{DeriveError, StoredRecords, What};
 use urd_env::Env;
 use urd_graph::stored::{self, QueryError, Range};
 use urd_meta::{KeyRange, MetaBackend};
-use urd_store::{ObjectBackend, ObjectBackendExt};
+use urd_store::{ObjectBackend, ObjectBackendExt, StoreFetch};
 use urd_types::Hash;
-use urd_types::changeset::Changeset;
+use urd_types::changeset::{Changeset, FileChanges, file_changes_after_async, file_changes_async};
 use urd_types::id::{ChangesetId, IdPrefix};
+use urd_types::path::RepoPath;
+use urd_types::shard::{DiffError, FetchError};
+use urd_types::tree;
 
 use crate::engine::{Engine, Known};
 use crate::join::join_all;
 use crate::state::{INDEX_PREFIX, index_key};
 use crate::{
-    Damage, Error, Found, HistoryPage, HistoryRange, MAX_MATCHES, MAX_PAGE, MAX_RANGE, Refusal,
+    ChangesPage, Damage, Error, FilesPage, Found, HistoryPage, HistoryRange, MAX_MATCHES, MAX_PAGE,
+    MAX_RANGE, Refusal,
 };
 
 /// The known changesets whose ids start with `prefix`: one scan of the index over the ids
@@ -193,6 +198,108 @@ pub(crate) async fn first_parent_ancestor<E: Env, O: ObjectBackend, M: MetaBacke
         Ok(answer) => Ok(answer),
         Err(error) => Err(graph_error(engine, error).await),
     }
+}
+
+/// A page of the file changes changeset `of` lists, after the path `after` if given. See
+/// [`RepoApi::file_changes`](crate::RepoApi::file_changes).
+pub(crate) async fn file_changes<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    of: ChangesetId,
+    after: Option<&RepoPath>,
+    limit: usize,
+) -> Result<ChangesPage, Error> {
+    let limit = page_limit(limit)?;
+    let Some(changeset) = engine.changeset(of).await? else {
+        return Err(Error::Unknown(of));
+    };
+    let mut page = ChangesPage::default();
+    match changeset.file_changes {
+        FileChanges::Inline(changes) => {
+            let start = after.map_or(Bound::Unbounded, |path| Bound::Excluded(path.clone()));
+            let mut changes = changes.range((start, Bound::Unbounded));
+            page.changes = changes
+                .by_ref()
+                .take(limit)
+                .map(|(path, change)| (path.clone(), change.clone()))
+                .collect();
+            page.more = changes.next().is_some();
+        }
+        FileChanges::Sharded(top) => {
+            let fetch = StoreFetch::new(&engine.objects);
+            let mut walk = match after {
+                None => file_changes_async(top, fetch),
+                Some(path) => file_changes_after_async(top, path, fetch),
+            };
+            while let Some(next) = walk.next().await {
+                // The list was checked whole when its changeset was created.
+                let change = next.map_err(|error| match error {
+                    FetchError::Fetch(error) => Error::objects(error),
+                    FetchError::Read(error) => Error::damaged(Damage::ChangeList { top, error }),
+                })?;
+                if page.changes.len() == limit {
+                    page.more = true;
+                    break;
+                }
+                page.changes.push(change);
+            }
+        }
+    }
+    Ok(page)
+}
+
+/// A page of the files that differ between the trees of `from` and `to`, after the path
+/// `after` if given. See [`RepoApi::changed_files`](crate::RepoApi::changed_files).
+pub(crate) async fn changed_files<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    from: Option<ChangesetId>,
+    to: Option<ChangesetId>,
+    after: Option<&RepoPath>,
+    limit: usize,
+) -> Result<FilesPage, Error> {
+    let limit = page_limit(limit)?;
+    if from == to {
+        // One tree: nothing differs. The changeset must be known all the same.
+        if let Some(id) = from
+            && engine.known(id).await? == Known::No
+        {
+            return Err(Error::Unknown(id));
+        }
+        return Ok(FilesPage::default());
+    }
+    let before = match from {
+        Some(id) => Some(engine.tree_at(id).await?),
+        None => None,
+    };
+    let after_tree = match to {
+        Some(id) => Some(engine.tree_at(id).await?),
+        None => None,
+    };
+    let fetch = StoreFetch::new(&engine.objects);
+    let mut diff = match after {
+        None => tree::diff_files_async(before, after_tree, fetch),
+        Some(path) => tree::diff_files_after_async(before, after_tree, path, fetch),
+    };
+    let mut page = FilesPage::default();
+    while let Some(next) = diff.next().await {
+        let file = next.map_err(|error| {
+            let error = match error {
+                DiffError::Fetch(error) => return Error::objects(error),
+                DiffError::Read { side, error } => DiffError::Read { side, error },
+                DiffError::Path(error) => DiffError::Path(error),
+            };
+            Error::damaged(Damage::Diff {
+                before,
+                after: after_tree,
+                error,
+            })
+        })?;
+        if page.files.len() == limit {
+            page.more = true;
+            break;
+        }
+        page.files.push(file);
+    }
+    Ok(page)
 }
 
 /// The graph records of `engine`'s store, as the source of the queries of

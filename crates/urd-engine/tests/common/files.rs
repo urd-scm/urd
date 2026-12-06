@@ -1,14 +1,15 @@
 //! The files of a changeset as a flat map, the model of its tree: what its changes make of
 //! its first parent's, and what a stored tree holds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use urd_derive::Refusal;
 use urd_store::{ObjectBackend, StoreFetch};
 use urd_types::changeset::{FileChange, FileKind};
 use urd_types::id::{ContentId, TreeId};
 use urd_types::path::RepoPath;
-use urd_types::tree::{Entry, Tree};
+use urd_types::shard::Change;
+use urd_types::tree::{Entry, File as TreeFile, Tree};
 
 use super::rules::Problem;
 
@@ -28,10 +29,41 @@ impl File {
             kind: self.kind,
         }
     }
+
+    /// The file as a comparison of trees gives it.
+    pub fn of_tree(self) -> TreeFile {
+        TreeFile {
+            content: self.content,
+            size: self.size,
+            kind: self.kind,
+        }
+    }
 }
 
 /// The files of a tree, by path.
 pub type Files = BTreeMap<RepoPath, File>;
+
+/// The files that differ from `before` to `after`, in the order of paths, each added,
+/// removed or changed: what a comparison of their trees must give.
+pub fn differ(before: &Files, after: &Files) -> Vec<(RepoPath, Change<TreeFile>)> {
+    let paths: BTreeSet<&RepoPath> = before.keys().chain(after.keys()).collect();
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let change = match (before.get(path), after.get(path)) {
+                (Some(was), Some(is)) if was == is => return None,
+                (Some(was), Some(is)) => Change::Changed {
+                    before: was.of_tree(),
+                    after: is.of_tree(),
+                },
+                (Some(was), None) => Change::Removed(was.of_tree()),
+                (None, Some(is)) => Change::Added(is.of_tree()),
+                (None, None) => return None,
+            };
+            Some((path.clone(), change))
+        })
+        .collect()
+}
 
 /// The proper ancestors of `path`, from the root down.
 fn ancestors(path: &RepoPath) -> Vec<RepoPath> {
