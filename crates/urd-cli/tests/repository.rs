@@ -194,11 +194,12 @@ const CASES: &[Case] = &[
         found: Err((Named::Root("p"), "URD_REPOSITORY")),
     },
     Case {
+        // Below the top: taken as set, it would name the working directory.
         name: "the variable, empty, is not set",
-        dirs: &["w/.urd"],
+        dirs: &["w/.urd", "w/a"],
         files: &[],
         links: &[],
-        cwd: "w",
+        cwd: "w/a",
         option: None,
         variable: Some(Named::Relative("")),
         found: Ok("w"),
