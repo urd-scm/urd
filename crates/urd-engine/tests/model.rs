@@ -445,8 +445,7 @@ impl Model {
         let base = changeset
             .parents
             .first()
-            .map(|p| self.known[p].0.clone())
-            .unwrap_or_default();
+            .map_or_else(Files::default, |p| self.known[p].0.clone());
         let files = apply(&base, &changes).map_err(|r| refuse(ChangesetRefusal::Tree(r)))?;
         self.known.insert(id, (files, changeset));
         self.order.push(id);
