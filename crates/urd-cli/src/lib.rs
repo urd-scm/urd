@@ -1,0 +1,235 @@
+//! The `urd` command: how a command line becomes an answer.
+//!
+//! The binary `urd` gathers what its process was given into a [`Call`], and hands it to
+//! [`run`], which does everything else. The library never reads the process itself: not
+//! its arguments, its variables or its working directory, not the real clock, not the
+//! standard streams; and it reaches the disk only through an [`Env`]. So a test runs any
+//! command in process, on the simulated disk or on a real one, and looks at its exit code
+//! and at what it wrote.
+//!
+//! This crate holds what every command shares: how a line is read, how an answer is
+//! printed, what a failure is and how the process exits. The commands themselves are thin:
+//! the work is the engine's and the working copy's, in other crates.
+//!
+//! # A command
+//!
+//! A command is three things:
+//!
+//! 1. **Its arguments**: a variant of [`cli::Command`], which `clap` parses. The definition
+//!    is the one source of the parser, of the help, and of the tree that
+//!    `urd help --json` gives, so the three never disagree.
+//! 2. **Its function**: `async fn run<E: Env>(args, &mut Context<E>) -> Result<A, Failure>`,
+//!    in a module of [`commands`]. The [`Context`] gives what the command may use of its
+//!    call: the environment, the working directory and the variables.
+//! 3. **Its answer** `A`, which implements [`Answer`]: a `Serialize` for the JSON document,
+//!    and [`Answer::write_text`] for a person. One trait asks for both, so a command can't
+//!    have one without the other.
+//!
+//! A command never prints as it goes: [`run`] prints its answer, or its failure, once it is
+//! done. It is never interactive either: no question, no pager, no editor, whatever the
+//! terminal. To add one: its variant in [`cli::Command`], its module in [`commands`], its
+//! arm in the dispatch of [`run`], and a test that freezes its document.
+//!
+//! # The two outputs
+//!
+//! - **For a program**, with `--json`: exactly one JSON document on standard output, on one
+//!   line, ended by a newline, whatever happens: the answer, or the failure. Nothing else
+//!   is ever written there. The first key is `"schema"`, `"urd.<name>.v1"`; the others come
+//!   in the order the code declares them; ids are lowercase hex strings; sizes and counts
+//!   are numbers. A schema is a contract: adding a key keeps `v1`, but removing or renaming
+//!   one, or changing what a value means, needs `v2`. Each schema is frozen by a test that
+//!   compares whole documents. `--json` counts even on a line that does not parse: it is
+//!   looked for among the arguments before any `--`.
+//! - **For a person**, without `--json`: text on standard output, written to be read, and
+//!   free to change. No colour.
+//! - **Standard error** is for a person, in both modes: warnings, one line each after
+//!   `warning: `, and failures.
+//! - **A closed pipe is not an error**: when standard output fails because its reader went
+//!   away (`urd log | head`), the command stops quietly, with exit code 0.
+//!
+//! A listing that may be long will be bounded, and say where to go on from; the commands
+//! that list decide how.
+//!
+//! # Failures and exit codes
+//!
+//! A command that can't do what it was asked returns a [`Failure`]: a stable [`Code`], a
+//! message of one line for a person, maybe a hint of what to do about it, and [`Details`]
+//! that a program can act on. On standard error it reads `urd: <message>`, then
+//! `hint: <hint>`; with `--json`, standard output also gets the document
+//!
+//! ```json
+//! {"schema":"urd.error.v1","code":"usage","exit":1,"message":"...","hint":"...","details":{...}}
+//! ```
+//!
+//! The exit code tells a script what kind of outcome it was:
+//!
+//! | Exit | Meaning |
+//! |---|---|
+//! | 0 | done |
+//! | 1 | failed |
+//! | 2 | a conflict that the user must resolve |
+//! | 3 | refused by a rule of the repository |
+//! | 4 | worth trying again as it is: the repository was in use, or something was overloaded |
+//!
+//! Each code has one exit code. A test checks this table against [`Code`]:
+//!
+//! | Code | Exit | When |
+//! |---|---|---|
+//! | `usage` | 1 | the command line does not parse |
+//! | `not-a-repository` | 1 | no repository where one was looked for |
+//! | `invalid-config` | 1 | a file of configuration is not valid TOML, gives a known key a value of the wrong type, or is larger than 1 MiB |
+//! | `no-identity` | 1 | a command records who made a change, and the name or the email is missing |
+//! | `invalid-revision` | 1 | a revision does not follow the grammar of revisions |
+//! | `io` | 1 | the system failed to read or write something |
+//!
+//! A panic is a bug, not a failure: nothing catches it.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
+
+use clap::error::ErrorKind;
+use urd_env::Env;
+
+pub mod cli;
+pub mod commands;
+pub mod context;
+pub mod failure;
+pub mod output;
+
+pub use context::{Context, System, Vars};
+pub use failure::{Code, Details, Exit, Failure};
+pub use output::Answer;
+
+use cli::{Cli, Command};
+use output::Reply;
+
+/// What the process was given. The library reads nothing else of the process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    /// The arguments, without the program's name.
+    pub args: Vec<OsString>,
+    /// The working directory: an absolute path.
+    pub cwd: PathBuf,
+    /// The environment variables, as given.
+    pub vars: BTreeMap<String, OsString>,
+    /// Whether standard output is a terminal. Nothing depends on it yet: no colour, and
+    /// never a pager.
+    pub stdout_is_terminal: bool,
+}
+
+/// Runs one command: writes its answer to `out`, and what is for a person's eyes only to
+/// `err`, and returns the exit code.
+///
+/// Writing to `err` may fail: that is ignored, as there is nowhere left to tell.
+pub async fn run<E: Env>(
+    env: E,
+    call: Call,
+    out: &mut dyn io::Write,
+    err: &mut dyn io::Write,
+) -> Exit {
+    let parsed = cli::parse(&call.args);
+    let json = match &parsed {
+        Ok(line) => line.json,
+        Err(_) => cli::json_requested(&call.args),
+    };
+    let repository = parsed
+        .as_ref()
+        .ok()
+        .and_then(|line| line.repository.clone());
+    let vars = Vars::new(call.vars, System::CURRENT);
+    let mut context = Context::new(env, call.cwd, vars).with_repository_option(repository);
+    let outcome = match parsed {
+        Ok(line) => dispatch(line, &mut context, err).await,
+        Err(error) if error.kind() == ErrorKind::DisplayHelp => {
+            let path = cli::command_path(&call.args);
+            reply(commands::help::run(&path, &mut context).await)
+        }
+        Err(error) => Err(cli::usage_failure(&error, &cli::command_path(&call.args))),
+    };
+    for warning in context.warnings() {
+        let _ = writeln!(err, "warning: {warning}");
+    }
+    match outcome {
+        Ok(answer) => write_answer(answer.as_ref(), json, out, err),
+        Err(failure) => report(&failure, json, out, err),
+    }
+}
+
+/// Runs the command of a line that parsed.
+async fn dispatch<E: Env>(
+    line: Cli,
+    context: &mut Context<E>,
+    err: &mut dyn io::Write,
+) -> Result<Box<dyn Reply>, Failure> {
+    if line.version {
+        return reply(commands::version::run(context).await);
+    }
+    match line.command {
+        Some(Command::Version) => reply(commands::version::run(context).await),
+        Some(Command::Help { command }) => reply(commands::help::run(&command, context).await),
+        None => {
+            if let Some(help) = cli::help_text(&[]) {
+                let _ = writeln!(err, "{help}");
+            }
+            Err(Failure::new(
+                "no command given",
+                Some(format!("`{}` lists the commands", cli::help_command(&[]))),
+                Details::Usage {
+                    problem: "missing-command",
+                    argument: None,
+                    value: None,
+                    suggestions: Vec::new(),
+                },
+            ))
+        }
+    }
+}
+
+fn reply<A: Answer + 'static>(outcome: Result<A, Failure>) -> Result<Box<dyn Reply>, Failure> {
+    outcome.map(|answer| Box::new(answer) as Box<dyn Reply>)
+}
+
+/// Writes an answer, and flushes `out`. A reader that went away is not a failure.
+fn write_answer(
+    answer: &dyn Reply,
+    json: bool,
+    out: &mut dyn io::Write,
+    err: &mut dyn io::Write,
+) -> Exit {
+    let written = if json {
+        answer.json(out)
+    } else {
+        answer.text(out)
+    };
+    match written.and_then(|()| out.flush()) {
+        Ok(()) => Exit::Ok,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Exit::Ok,
+        Err(error) => {
+            // `out` is what failed: the failure can only go to `err`.
+            let failure = Failure::io("can't write the answer", None, &error);
+            output::write_failure_text(&failure, err);
+            failure.code.exit()
+        }
+    }
+}
+
+/// Reports `failure`: on `err` for a person, and with `json` on `out` as the document
+/// `urd.error.v1` too. Returns its exit code.
+///
+/// It is what [`run`] does with a failure; the binary uses it for the few that happen
+/// before it can call [`run`].
+pub fn report(
+    failure: &Failure,
+    json: bool,
+    out: &mut dyn io::Write,
+    err: &mut dyn io::Write,
+) -> Exit {
+    output::write_failure_text(failure, err);
+    if json {
+        // The exit code says what happened, even if the document could not be written.
+        let _ = output::write_failure_json(failure, out).and_then(|()| out.flush());
+    }
+    failure.code.exit()
+}

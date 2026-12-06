@@ -1,0 +1,4 @@
+//! The commands: one module each, with its function and its answer.
+
+pub mod help;
+pub mod version;
