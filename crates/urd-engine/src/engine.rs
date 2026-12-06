@@ -21,8 +21,8 @@ use crate::state::{
     workspace_key,
 };
 use crate::{
-    Created, Damage, Error, Found, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING,
-    OpenError, Refusal, RepoApi, Workspace, WorkspaceName,
+    Created, Damage, Error, Found, HistoryPage, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS,
+    MAX_LISTING, OpenError, Refusal, RepoApi, Workspace, WorkspaceName,
 };
 
 /// The most bytes of an unknown format that [`OpenError::UnknownFormat`] carries.
@@ -440,5 +440,30 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
 
     async fn find_changesets(&self, prefix: &IdPrefix) -> Result<Found, Error> {
         crate::query::find_changesets(self, prefix).await
+    }
+
+    async fn history(
+        &self,
+        include: &[ChangesetId],
+        exclude: &[ChangesetId],
+        limit: usize,
+    ) -> Result<HistoryPage, Error> {
+        crate::query::history(self, include, exclude, limit).await
+    }
+
+    async fn is_ancestor(&self, ancestor: ChangesetId, of: ChangesetId) -> Result<bool, Error> {
+        crate::query::is_ancestor(self, ancestor, of).await
+    }
+
+    async fn merge_bases(&self, a: ChangesetId, b: ChangesetId) -> Result<Vec<ChangesetId>, Error> {
+        crate::query::merge_bases(self, a, b).await
+    }
+
+    async fn first_parent_ancestor(
+        &self,
+        of: ChangesetId,
+        n: u64,
+    ) -> Result<Option<ChangesetId>, Error> {
+        crate::query::first_parent_ancestor(self, of, n).await
     }
 }

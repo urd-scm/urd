@@ -20,8 +20,8 @@
 //!
 //! The interface holds contents, workspaces, creating changesets and the reads that show
 //! what was created; and the questions on history: changesets found by the first digits
-//! of their ids. Not here yet: listings of history, differences, ancestry; references,
-//! landing, rebasing, merging, undo (the log of each workspace is written, nothing reads it
+//! of their ids, ranges of history in pages, ancestry, merge bases and first parents. Not
+//! here yet: differences; references, landing, rebasing, merging, undo (the log of each workspace is written, nothing reads it
 //! back yet), snapshots, policies on paths, signatures (stored as given, never verified),
 //! access control.
 //!
@@ -164,6 +164,46 @@
 //! changeset that no head reaches: one known through a lost race or a refused batch is
 //! found too. A key of the index that is not an id is damage
 //! ([`Damage::IndexKey`]).
+//!
+//! # History in pages
+//!
+//! [`RepoApi::history`] gives a range of history, the changesets of some heads and their
+//! ancestors but those of others ([`HistoryRange`]), a page at a time, in the order of
+//! `urd-graph`: highest generation first, then smaller id, so that a changeset comes after
+//! all its descendants. A page holds at most [`MAX_PAGE`] changesets, each with its object,
+//! and the **rest** of the page is itself a range: the changesets waiting on the side the
+//! range starts from, and the frontier of the side it stops at, brought down to where the
+//! page ended. Its size is that of the two frontiers, not of what the pages gave so far: on
+//! a line, one changeset a side. A caller keeps nothing between two pages but the rest,
+//! and a page asked twice is the same page. A page that ends the range has no rest, even
+//! when it is full: the engine takes one more step to know.
+//!
+//! A side names at most [`MAX_RANGE`] changesets, in a question and in a rest: a history
+//! so wide that a rest would name more is refused ([`Refusal::TooWide`]), with the bound,
+//! rather than answered with a rest no question could hold.
+//!
+//! A page of `n` reads its `n` changesets, at the same time, and graph records: those of
+//! the changesets given, the parents of each changeset it gives, one step more to know
+//! whether the range goes on, and what bringing the excluded side down reads, which
+//! `urd-graph` bounds. Nothing that grows with the length of the history: reading a range
+//! in pages costs what reading it at once costs, and per page the records of the rest.
+//!
+//! # Ancestry
+//!
+//! [`RepoApi::is_ancestor`], [`RepoApi::merge_bases`] and
+//! [`RepoApi::first_parent_ancestor`] are the queries of `urd-graph` over the graph records
+//! the engine derives for each changeset it knows, and read nothing else: a small multiple
+//! of the logarithm of the length of the history, plus, for merge bases, a record per
+//! changeset their search takes.
+//!
+//! The record of a changeset is written once its object and its tree are, so a question
+//! takes a changeset given that has a record as known, at no cost. One that has none is
+//! [`Error::Unknown`], unless the index says it is known: then it lost its record, which is
+//! damage. A record missing below a known changeset, a changeset missing under its record,
+//! or a record that contradicts the records it names, is damage too ([`Damage::Derived`]),
+//! never an unknown changeset: every ancestor of a known changeset is known. A question
+//! that names several changesets names the first unknown one: for a range, the side it
+//! stops at first, then the side it starts from, each in its order.
 
 /// Whether the engine `$engine` has the deliberate bug `$bug`: always `false` without the
 /// feature `bugs`.
@@ -195,8 +235,8 @@ mod query;
 pub mod state;
 
 pub use api::{
-    Created, Found, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES,
-    RepoApi, Workspace,
+    Created, Found, HistoryPage, HistoryRange, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS,
+    MAX_LISTING, MAX_MATCHES, MAX_PAGE, MAX_RANGE, RepoApi, Workspace,
 };
 #[cfg(feature = "bugs")]
 pub use bug::Bug;

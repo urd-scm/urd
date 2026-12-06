@@ -31,6 +31,13 @@ pub const MAX_LISTING: usize = 1000;
 /// The most changesets [`Found::Several`] gives.
 pub const MAX_MATCHES: usize = 10;
 
+/// The most items one page of history or of changes holds: a larger limit is cut to it.
+pub const MAX_PAGE: usize = 1000;
+
+/// The most changesets each side of a range of history may name, in a question and in the
+/// rest of a page: [`RepoApi::history`] refuses more.
+pub const MAX_RANGE: usize = 16_384;
+
 /// A workspace: its head, and its version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Workspace {
@@ -75,6 +82,27 @@ pub enum Found {
     },
 }
 
+/// A range of history: the changesets of `include` and their ancestors, but those of
+/// `exclude` and their ancestors.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HistoryRange {
+    /// The changesets the range starts from.
+    pub include: Vec<ChangesetId>,
+    /// The changesets the range stops at: they and their ancestors are left out.
+    pub exclude: Vec<ChangesetId>,
+}
+
+/// A page of a range of history, and the range of what follows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HistoryPage {
+    /// The changesets of the page with their ids, highest generation first, then smaller
+    /// id: each comes after every one of its descendants in the range.
+    pub changesets: Vec<(ChangesetId, Changeset)>,
+    /// The range of the changesets that follow the page, in the same order, as
+    /// [`RepoApi::history`] takes it: `None` when the page ends the range.
+    pub rest: Option<HistoryRange>,
+}
+
 /// The interface every caller reaches a repository through: the command line on a local
 /// repository today, a server's handlers and a client across a network later. No caller
 /// knows where the repository is, nor whether the engine runs in its own process.
@@ -90,10 +118,12 @@ pub enum Found {
 ///    answer. Their calls are **not atomic**: after an error some items may be stored, and
 ///    sending the call again is safe. [`create_changesets`](Self::create_changesets) sent
 ///    again after it succeeded succeeds again with the same head.
-/// 4. **Bounds**: [`MAX_ITEMS`], [`MAX_CALL_BYTES`], [`MAX_BATCH`], [`MAX_LISTING`]. A
-///    content is at most [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN) bytes.
-/// 5. A read **at** a changeset needs a known one: an unknown one is
-///    [`Error::Unknown`], not an empty answer. A path the tree lacks is `None`, or an
+/// 4. **Bounds**: [`MAX_ITEMS`], [`MAX_CALL_BYTES`], [`MAX_BATCH`], [`MAX_LISTING`],
+///    [`MAX_MATCHES`], [`MAX_PAGE`], [`MAX_RANGE`]. A content is at most
+///    [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN) bytes. A page of history or of
+///    changes asked with a limit of 0 is refused.
+/// 5. A read **at** a changeset, and a question on one, needs a known one: an unknown one
+///    is [`Error::Unknown`], not an empty answer. A path the tree lacks is `None`, or an
 ///    empty listing.
 ///
 /// The futures are `Send`, so that a caller may run them on any task.
@@ -261,4 +291,74 @@ pub trait RepoApi: Send + Sync {
         &self,
         prefix: &IdPrefix,
     ) -> impl Future<Output = Result<Found, Error>> + Send;
+
+    /// A page of the range of history `include` minus `exclude` (see [`HistoryRange`]), of
+    /// at most `limit` changesets, cut to [`MAX_PAGE`], and the range of what follows.
+    ///
+    /// The changesets come highest generation first, then smaller id: each after all its
+    /// descendants of the range. The rest of a page is itself a range, of at most
+    /// [`MAX_RANGE`] changesets each side, whatever the length of the history: the page
+    /// after it is [`history`](Self::history) on its two lists. A page that ends the range
+    /// has no rest, even when it is full.
+    ///
+    /// It reads the changesets of the page, and graph records: those of the changesets
+    /// given, the parents of each changeset it gives, and those it takes to bring the
+    /// excluded side down to it, which `urd-graph` bounds.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) for a side of more than
+    /// [`MAX_RANGE`] changesets; [`Refusal::TooWide`](crate::Refusal::TooWide) if the rest
+    /// would name more than [`MAX_RANGE`] on a side; [`Error::Unknown`] for the first
+    /// changeset of `exclude`, then of `include`, that is not known; [`Error::Failed`] if
+    /// the store fails; [`Error::Damaged`] if a changeset or a record is missing below a
+    /// known changeset, or a record contradicts the records it names.
+    fn history(
+        &self,
+        include: &[ChangesetId],
+        exclude: &[ChangesetId],
+        limit: usize,
+    ) -> impl Future<Output = Result<HistoryPage, Error>> + Send;
+
+    /// Whether `ancestor` is `of` or an ancestor of it: a changeset is its own ancestor.
+    ///
+    /// It reads graph records only, as many as `urd-graph` bounds: a small multiple of the
+    /// logarithm of the length of the history.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unknown`] for the first of `ancestor` and `of` that is not known;
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if a record is missing below
+    /// a known changeset, or contradicts the records it names.
+    fn is_ancestor(
+        &self,
+        ancestor: ChangesetId,
+        of: ChangesetId,
+    ) -> impl Future<Output = Result<bool, Error>> + Send;
+
+    /// The merge bases of `a` and `b`: their common ancestors that are no ancestor of
+    /// another common ancestor, highest generation first, then smaller id. None if their
+    /// histories share nothing; `a` alone if `a` is an ancestor of `b`.
+    ///
+    /// # Errors
+    ///
+    /// As [`is_ancestor`](Self::is_ancestor), `a` looked at before `b`.
+    fn merge_bases(
+        &self,
+        a: ChangesetId,
+        b: ChangesetId,
+    ) -> impl Future<Output = Result<Vec<ChangesetId>, Error>> + Send;
+
+    /// The changeset `n` first parents down from `of`: `of` itself for 0, `None` past the
+    /// root of its line of first parents.
+    ///
+    /// # Errors
+    ///
+    /// As [`is_ancestor`](Self::is_ancestor).
+    fn first_parent_ancestor(
+        &self,
+        of: ChangesetId,
+        n: u64,
+    ) -> impl Future<Output = Result<Option<ChangesetId>, Error>> + Send;
 }

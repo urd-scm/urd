@@ -1,5 +1,6 @@
-//! Stores around the stores in memory: they count, wait, or fail on purpose.
+//! Stores around the stores in memory: they count, wait, fail or hide on purpose.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -454,5 +455,85 @@ impl<B: ObjectBackend> ObjectBackend for Swapped<B> {
         key: &[u8],
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
         self.inner.record(key)
+    }
+}
+
+/// What a [`Hiding`] store hides.
+#[derive(Default)]
+struct Hidden {
+    records: BTreeSet<Vec<u8>>,
+    objects: BTreeSet<Hash>,
+}
+
+/// A store that answers as if some records and objects of the store below were gone: what
+/// a lost record or a lost node leaves.
+#[derive(Clone)]
+pub struct Hiding<B> {
+    pub inner: B,
+    hidden: Arc<Mutex<Hidden>>,
+}
+
+impl<B> Hiding<B> {
+    pub fn new(inner: B) -> Self {
+        Self {
+            inner,
+            hidden: Arc::default(),
+        }
+    }
+
+    /// Answers from now on that there is no record `key`.
+    pub fn hide_record(&self, key: Vec<u8>) {
+        self.hidden.lock().unwrap().records.insert(key);
+    }
+
+    /// Answers from now on that there is no object `id`.
+    pub fn hide_object(&self, id: Hash) {
+        self.hidden.lock().unwrap().objects.insert(id);
+    }
+}
+
+impl<B: ObjectBackend> ObjectBackend for Hiding<B> {
+    fn put(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
+        self.inner.put(ty, id, bytes)
+    }
+
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        let hidden = self.hidden.lock().unwrap().objects.contains(&id);
+        if hidden {
+            Ok(None)
+        } else {
+            self.inner.get(id).await
+        }
+    }
+
+    async fn has(&self, id: Hash) -> Result<bool, StoreError> {
+        let hidden = self.hidden.lock().unwrap().objects.contains(&id);
+        if hidden {
+            Ok(false)
+        } else {
+            self.inner.has(id).await
+        }
+    }
+
+    fn set_record(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send {
+        self.inner.set_record(key, value)
+    }
+
+    async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        let hidden = self.hidden.lock().unwrap().records.contains(key);
+        if hidden {
+            Ok(None)
+        } else {
+            self.inner.record(key).await
+        }
     }
 }

@@ -87,6 +87,18 @@ pub enum Refusal {
         /// Why it is refused. Boxed, as it is large.
         why: Box<ChangesetRefusal>,
     },
+    /// A page asked with a limit of 0: a page holds at least one item.
+    ZeroLimit,
+    /// The rest of a page of history would name more changesets on a side than a range may
+    /// ([`MAX_RANGE`](crate::MAX_RANGE)): the history is too wide there to be read in pages.
+    TooWide {
+        /// The changesets the rest would start from.
+        include: usize,
+        /// The changesets the rest would stop at.
+        exclude: usize,
+        /// The most a side may name.
+        max: usize,
+    },
 }
 
 /// Why a changeset of a batch is refused. The checks run in the order of the variants
@@ -325,6 +337,16 @@ impl fmt::Display for Refusal {
             Self::Changeset { index, id, why } => {
                 write!(f, "changeset {index} of the batch, {id}: {why}")
             }
+            Self::ZeroLimit => f.write_str("a limit of 0: a page holds at least one item"),
+            Self::TooWide {
+                include,
+                exclude,
+                max,
+            } => write!(
+                f,
+                "the rest of the history is too wide to page: {include} changesets to start \
+                 from and {exclude} to stop at, more than {max} on one side"
+            ),
         }
     }
 }
