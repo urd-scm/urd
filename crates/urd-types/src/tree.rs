@@ -25,7 +25,9 @@
 //! [`Tree::read`], [`check_layout`].
 //!
 //! [`diff_async`] tells what differs between two stored directories, reading only the nodes
-//! of each layout that the other does not hold; [`diff`] is its form with a function.
+//! of each layout that the other does not hold, and [`diff_files_async`] what differs between
+//! two stored trees file by file, to any depth, going only into the directories that differ.
+//! [`diff`] and [`diff_files`] are their forms with a function.
 //!
 //! # Encoding
 //!
@@ -63,7 +65,7 @@ use crate::cbor::Value;
 use crate::changeset::FileKind;
 use crate::id::{ContentId, TreeId, TreeKind, TreeShardId, TreeShardKind};
 use crate::object::{self, Object, ObjectError, ObjectType};
-use crate::path::Name;
+use crate::path::{Name, PathError, RepoPath};
 use crate::schema;
 use crate::shard::{
     self, AsyncWalk, BuildError, Builder, Built, Change, Compare, DiffError, Fetch, FetchError,
@@ -695,7 +697,7 @@ pub fn update<F: Fetch, S: FnMut(NewObject)>(
 ///
 /// The items are exactly what comparing the two lists of entries gives. An entry that is a
 /// directory on both sides, with two trees, is one item, [`Change::Changed`]: this does not
-/// go into it.
+/// go into it ([`diff_files`] does).
 ///
 /// It reads only the nodes of each layout that the other does not hold: nothing if the two
 /// ids are equal, and for two versions of one directory about one node per level and side
@@ -772,6 +774,235 @@ impl<F: Fetch> AsyncTreeDiff<F> {
     /// or the objects are not a valid layout, with the side of that object.
     pub async fn next(&mut self) -> Option<Result<(Name, Change<Entry>), DiffError<F::Error>>> {
         self.compare.next(&mut self.fetch).await
+    }
+}
+
+/// A file of a tree: what an entry that is a file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct File {
+    /// The file's contents.
+    pub content: ContentId,
+    /// The size of the contents in bytes.
+    pub size: u64,
+    /// What kind of file it is.
+    pub kind: FileKind,
+}
+
+/// What differs between the trees `before` and `after`, to any depth, read with `read`: one
+/// item per path whose file differs or is on one side only, in the order of paths. `None` is
+/// the tree with no entry.
+///
+/// Seeing each tree as its set of files, from path to [`File`], the items are exactly the
+/// paths whose file is not the same on both sides. Directories are never items. Where a file
+/// on one side has the name of a directory on the other, the file comes first, then the
+/// directory's files, as their paths sort.
+///
+/// It goes into a directory only where [`diff`] says its entry differs, and there reads what
+/// [`diff`] reads, or the whole directory on the side that has it alone: two directory entries
+/// with the same tree are the same, whatever their totals say. It holds one comparison of
+/// directories per level of the path it is at, so its memory is in proportion to the depth of
+/// the trees. After an error, it gives nothing more.
+///
+/// The errors are [`DiffError::Read`], with the side of the object missing or wrong, and
+/// [`DiffError::Path`] for a file whose path would be longer than a path can be.
+pub fn diff_files<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    read: R,
+) -> FileDiff<R> {
+    FileDiff {
+        diff: diff_files_async(before, after, Ready(read)),
+    }
+}
+
+/// The iterator of [`diff_files`].
+pub struct FileDiff<R> {
+    diff: AsyncFileDiff<Ready<R>>,
+}
+
+impl<R> FileDiff<R> {
+    /// Gives no more files of the directory that holds the last file given. See
+    /// [`AsyncFileDiff::skip_directory`].
+    pub fn skip_directory(&mut self) {
+        self.diff.skip_directory();
+    }
+}
+
+impl<R: FnMut(Hash) -> Option<Vec<u8>>> Iterator for FileDiff<R> {
+    type Item = Result<(RepoPath, Change<File>), DiffError<Infallible>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        shard::now(self.diff.next())
+    }
+}
+
+/// What differs between the trees `before` and `after`, to any depth, read from a store that
+/// may wait: as [`diff_files`], the same items, reading the same objects. An iterator can't
+/// wait, so the comparison is a type with an `async` [`next`](AsyncFileDiff::next).
+pub fn diff_files_async<F: Fetch>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    fetch: F,
+) -> AsyncFileDiff<F> {
+    diff_files_with(Params::of(MapKind::Tree), before, after, fetch)
+}
+
+/// [`diff_files_async`] with the constants `params`.
+pub(crate) fn diff_files_with<F: Fetch>(
+    params: Params,
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    fetch: F,
+) -> AsyncFileDiff<F> {
+    AsyncFileDiff {
+        params,
+        fetch,
+        stack: vec![Directory::new(params, Ok(None), before, after)],
+        below: None,
+        done: false,
+    }
+}
+
+/// The comparison of [`diff_files_async`].
+pub struct AsyncFileDiff<F> {
+    params: Params,
+    fetch: F,
+    /// The directories on the path to the next file, from the top, each with the comparison
+    /// of its two trees.
+    stack: Vec<Directory>,
+    /// A directory to go into next: the one at the name of the last file given.
+    below: Option<Directory>,
+    /// Set after the last item or the first error.
+    done: bool,
+}
+
+/// A directory being compared.
+struct Directory {
+    /// Its path: `None` at the top, an error if no path can be that long.
+    path: Result<Option<RepoPath>, PathError>,
+    compare: Compare<TreeMap>,
+}
+
+impl Directory {
+    fn new(
+        params: Params,
+        path: Result<Option<RepoPath>, PathError>,
+        before: Option<TreeId>,
+        after: Option<TreeId>,
+    ) -> Self {
+        Self {
+            path,
+            compare: Compare::new(
+                params,
+                before.map(|id| id.hash()),
+                after.map(|id| id.hash()),
+            ),
+        }
+    }
+
+    /// The path of the entry `name` of this directory.
+    fn child(&self, name: Name) -> Result<RepoPath, PathError> {
+        match &self.path {
+            Ok(None) => Ok(RepoPath::from(name)),
+            Ok(Some(path)) => path.join(&name),
+            Err(error) => Err(*error),
+        }
+    }
+}
+
+/// What an entry holds: a file, or a directory's tree.
+fn split(entry: Option<&Entry>) -> (Option<File>, Option<TreeId>) {
+    match entry {
+        None => (None, None),
+        Some(&Entry::File {
+            content,
+            size,
+            kind,
+        }) => (
+            Some(File {
+                content,
+                size,
+                kind,
+            }),
+            None,
+        ),
+        Some(&Entry::Dir { tree, .. }) => (None, Some(tree)),
+    }
+}
+
+impl<F> AsyncFileDiff<F> {
+    /// Gives no more files of the directory that holds the last file given: the next item is
+    /// the first after that directory, in the order of paths. Called again, it skips the
+    /// directory above, and so on; before any item, the whole tree. What is skipped is not
+    /// read.
+    pub fn skip_directory(&mut self) {
+        self.below = None;
+        self.stack.pop();
+    }
+}
+
+impl<F: Fetch> AsyncFileDiff<F> {
+    /// The next path whose file differs, and what each side holds there; `None` at the end.
+    /// After an error, `None`.
+    ///
+    /// # Errors
+    ///
+    /// [`DiffError::Fetch`] if the store fails, [`DiffError::Read`] if an object is missing
+    /// or the objects are not a valid layout, with the side of that object, and
+    /// [`DiffError::Path`] for a file whose path is longer than
+    /// [`MAX_PATH_LEN`](crate::path::MAX_PATH_LEN).
+    pub async fn next(&mut self) -> Option<Result<(RepoPath, Change<File>), DiffError<F::Error>>> {
+        if self.done {
+            return None;
+        }
+        let step = self.step().await;
+        if !matches!(step, Ok(Some(_))) {
+            self.done = true;
+        }
+        step.transpose()
+    }
+
+    async fn step(&mut self) -> Result<Option<(RepoPath, Change<File>)>, DiffError<F::Error>> {
+        loop {
+            if let Some(directory) = self.below.take() {
+                self.stack.push(directory);
+            }
+            let Some(directory) = self.stack.last_mut() else {
+                return Ok(None);
+            };
+            let Some(item) = directory.compare.next(&mut self.fetch).await else {
+                self.stack.pop();
+                continue;
+            };
+            let (name, change) = item?;
+            let path = directory.child(name);
+            let (before_file, before_dir) = split(change.before());
+            let (after_file, after_dir) = split(change.after());
+            // The two entries differ, so two files differ.
+            let file = match (before_file, after_file) {
+                (Some(before), Some(after)) => Some(Change::Changed { before, after }),
+                (Some(before), None) => Some(Change::Removed(before)),
+                (None, Some(after)) => Some(Change::Added(after)),
+                (None, None) => None,
+            };
+            // A directory on one side, or two trees: gone into after the file at its name,
+            // whose path comes before every path below it. Two directories with one tree are
+            // the same.
+            let dirs = (before_dir != after_dir).then_some((before_dir, after_dir));
+            let Some(file) = file else {
+                if let Some((before, after)) = dirs {
+                    let below = Directory::new(self.params, path.map(Some), before, after);
+                    self.stack.push(below);
+                }
+                continue;
+            };
+            let path = path.map_err(DiffError::Path)?;
+            if let Some((before, after)) = dirs {
+                let below = Directory::new(self.params, Ok(Some(path.clone())), before, after);
+                self.below = Some(below);
+            }
+            return Ok(Some((path, file)));
+        }
     }
 }
 
