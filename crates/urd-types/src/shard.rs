@@ -203,6 +203,21 @@
 //! [`changeset::check_file_changes_async`](crate::changeset::check_file_changes_async) read
 //! the whole map. A reader asks for one object at a time, never ahead.
 //!
+//! [`tree::entries_after_async`](crate::tree::entries_after_async) and
+//! [`changeset::file_changes_after_async`](crate::changeset::file_changes_after_async) walk
+//! over the entries after a given key, which need not be in the map: what a caller that lists
+//! a map a page at a time needs, each page starting after the last key of the page before.
+//! Such a walk finds its place as a lookup does, reading one node per level: the root, then
+//! in each node the one its pointers name that holds the place, the last whose key is not
+//! after the given key. The nodes of the pointers before it end before that key: they hold
+//! only keys before the place, and are not read. From there it goes on as a walk from the
+//! first key does, and reads what that walk reads for the same entries. So a map read in
+//! pages costs what reading it whole costs, and at most one node per level more for each
+//! page. Each node read is checked as a walk checks it, with its place in the layout: whether
+//! it is the last of its level, and the first key of the next node of its level, which may be
+//! below another parent. What is before its place, such a walk does not read, so it can't see
+//! what is wrong there, as a lookup can't.
+//!
 //! Each has a form without `_async` that takes a function returning the bytes at once, for a
 //! caller that has them at hand ([`tree::entries`](crate::tree::entries) is an iterator). It
 //! runs the same code: the futures of a store that is always ready are ready at their first
@@ -366,7 +381,7 @@ use crate::schema::{self, MapBuilder, MapReader};
 
 pub(crate) use build::{Builder, Built, Kept, Top};
 pub(crate) use diff::Compare;
-pub(crate) use read::{AsyncWalk, Walk, lookup, lookup_async, read_object};
+pub(crate) use read::{AsyncWalk, Start, Walk, lookup, lookup_async, read_object};
 pub(crate) use update::update;
 
 /// The most bytes of items in one object: the sum of the sizes of a node's items, and of the

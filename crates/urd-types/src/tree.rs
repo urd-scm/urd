@@ -20,9 +20,11 @@
 //! its id and its objects through a [`TreeBuilder`], which also builds directories too large
 //! to hold in memory, from their entries in order. [`entries_async`], [`lookup_async`] and
 //! [`Tree::read_async`] read a stored tree back from a store that may wait ([`Fetch`]);
-//! [`check_layout_async`] checks that a stored tree is laid out as the rule says. Each has a
-//! form that takes a function returning the bytes at once: [`entries`], [`lookup`],
-//! [`Tree::read`], [`check_layout`].
+//! [`check_layout_async`] checks that a stored tree is laid out as the rule says;
+//! [`entries_after_async`] reads the entries after a name, reading one node per level to
+//! find its place, for a listing in pages. Each has a form that takes a function returning
+//! the bytes at once: [`entries`], [`lookup`], [`Tree::read`], [`check_layout`],
+//! [`entries_after`].
 //!
 //! [`diff_async`] tells what differs between two stored directories, reading only the nodes
 //! of each layout that the other does not hold, and [`diff_files_async`] what differs between
@@ -69,7 +71,8 @@ use crate::path::{Name, PathError, RepoPath};
 use crate::schema;
 use crate::shard::{
     self, AsyncWalk, BuildError, Builder, Built, Change, Compare, DiffError, Fetch, FetchError,
-    LayoutError, Map, MapKind, NewObject, Node, Params, ReadError, Ready, Role, UpdateError, Walk,
+    LayoutError, Map, MapKind, NewObject, Node, Params, ReadError, Ready, Role, Start, UpdateError,
+    Walk,
 };
 
 /// The contents of a directory, by name. See the [module documentation](self).
@@ -528,7 +531,7 @@ pub fn entries<R: FnMut(Hash) -> Option<Vec<u8>>>(root: TreeId, read: R) -> Tree
     }
 }
 
-/// The iterator of [`entries`].
+/// The iterator of [`entries`] and [`entries_after`].
 pub struct TreeEntries<R> {
     walk: Walk<TreeMap, R>,
 }
@@ -550,7 +553,47 @@ pub fn entries_async<F: Fetch>(root: TreeId, fetch: F) -> AsyncTreeEntries<F> {
     }
 }
 
-/// The walk of [`entries_async`].
+/// The entries of the tree whose id is `root` whose names come after `name`, in order, read
+/// with `read`: what [`entries`] gives past `name`, which need not be in the tree.
+///
+/// It finds its place as [`lookup`] does, reading one node per level, the one that holds the
+/// place, and none of the nodes before it; then it goes on as [`entries`] does, reading what
+/// [`entries`] reads for the same entries. Each node it reads is checked as [`entries`]
+/// checks it, against the pointer to it and its place in the layout. What is before the
+/// place it does not read, so it can't see what is wrong there, as a lookup can't. After an
+/// error, it gives nothing more.
+///
+/// This is how to list a directory a page at a time: each page starts after the last name of
+/// the page before.
+pub fn entries_after<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    root: TreeId,
+    name: &Name,
+    read: R,
+) -> TreeEntries<R> {
+    TreeEntries {
+        walk: Walk::starting(
+            Params::of(MapKind::Tree),
+            root.hash(),
+            Some(Start::After(name.clone())),
+            read,
+        ),
+    }
+}
+
+/// The entries of the tree whose id is `root` whose names come after `name`, read from a
+/// store that may wait: as [`entries_after`], the same entries, reading the same objects.
+pub fn entries_after_async<F: Fetch>(root: TreeId, name: &Name, fetch: F) -> AsyncTreeEntries<F> {
+    AsyncTreeEntries {
+        walk: AsyncWalk::starting(
+            Params::of(MapKind::Tree),
+            root.hash(),
+            Some(Start::After(name.clone())),
+            fetch,
+        ),
+    }
+}
+
+/// The walk of [`entries_async`] and [`entries_after_async`].
 pub struct AsyncTreeEntries<F> {
     walk: AsyncWalk<TreeMap, F>,
 }
