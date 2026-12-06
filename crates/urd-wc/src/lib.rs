@@ -166,6 +166,7 @@ macro_rules! planted {
 mod base;
 mod cache;
 mod filter;
+pub mod ignore;
 mod local;
 mod read;
 mod state;
