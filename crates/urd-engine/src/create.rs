@@ -1,0 +1,400 @@
+//! Creating changesets: each checked and made known in order, then one transaction that
+//! moves the head.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use urd_derive::{DeriveError, GraphRecord, RootTree, derive};
+use urd_env::Env;
+use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
+use urd_store::{ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
+use urd_types::changeset::{
+    Changeset, FileChange, FileChanges, check_file_changes_async, file_changes_async,
+};
+use urd_types::frame::MAX_PAYLOAD_LEN;
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
+use urd_types::object::{Object, ObjectType};
+use urd_types::path::RepoPath;
+use urd_types::shard::{FetchError, ReadError};
+use urd_types::tree::Entry;
+
+use crate::engine::{Engine, Known};
+use crate::state::{Cause, Move, encode_head, log_prefix, workspace_key};
+use crate::{ChangesetRefusal, Created, Damage, Error, Refusal, Workspace, WorkspaceName};
+
+/// Creates `changesets`, a batch neither empty nor too long, and moves the head of
+/// `workspace` to the last of them if it is at version `expected`. See
+/// [`RepoApi::create_changesets`](crate::RepoApi::create_changesets).
+pub(crate) async fn create<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    workspace: &WorkspaceName,
+    changesets: Vec<Vec<u8>>,
+    expected: u64,
+) -> Result<Created, Error> {
+    let mut batch = Batch {
+        engine,
+        known: BTreeSet::new(),
+        trees: BTreeMap::new(),
+        late_trees: Vec::new(),
+        late_index: Vec::new(),
+    };
+    let mut last = None;
+    for (index, bytes) in changesets.into_iter().enumerate() {
+        last = Some(batch.add(index, bytes).await?);
+    }
+    let Some(last) = last else {
+        return Err(Error::Refused(Refusal::EmptyBatch));
+    };
+    let moved = move_head(engine, workspace, last, expected).await;
+    batch.after_head().await?;
+    moved
+}
+
+/// The changesets of a batch, as they are checked and made known.
+struct Batch<'a, E, O, M> {
+    engine: &'a Engine<E, O, M>,
+    /// The changesets known so far: those of the batch made known, and the parents found
+    /// known.
+    known: BTreeSet<ChangesetId>,
+    /// The trees of the parents that copies were read from.
+    trees: BTreeMap<ChangesetId, TreeId>,
+    /// With a deliberate bug, the changesets whose trees are derived after the head moves,
+    /// with their places in the batch.
+    late_trees: Vec<(usize, ChangesetId)>,
+    /// With a deliberate bug, the changesets whose index entries are written after the head
+    /// moves.
+    late_index: Vec<ChangesetId>,
+}
+
+/// The refusal of changeset `index` of the batch, whose id is `id`, for `why`.
+fn refusal(index: usize, id: ChangesetId, why: ChangesetRefusal) -> Error {
+    Error::Refused(Refusal::Changeset {
+        index,
+        id,
+        why: Box::new(why),
+    })
+}
+
+impl<E: Env, O: ObjectBackend, M: MetaBackend> Batch<'_, E, O, M> {
+    /// Checks changeset `index` of the batch, whose bytes are `bytes`, and makes it known:
+    /// stored, with its tree, its graph record and its index entry.
+    async fn add(&mut self, index: usize, bytes: Vec<u8>) -> Result<ChangesetId, Error> {
+        let engine = self.engine;
+        let id = ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes));
+        let refuse = |why| refusal(index, id, why);
+        // A `u32` fits in a `usize` on every platform Urd runs on.
+        if bytes.len() > usize::try_from(MAX_PAYLOAD_LEN).unwrap_or(usize::MAX) {
+            return Err(refuse(ChangesetRefusal::TooLong { len: bytes.len() }));
+        }
+        let changeset = Changeset::from_bytes(&bytes)
+            .map_err(|error| refuse(ChangesetRefusal::Undecodable(error)))?;
+
+        // Known already: it passed every check when it was made known, and would again.
+        if self.known.contains(&id) {
+            return Ok(id);
+        }
+        match engine.known(id).await? {
+            Known::Indexed => {
+                self.known.insert(id);
+                return Ok(id);
+            }
+            Known::Unindexed => {
+                engine.index(&[id]).await?;
+                self.known.insert(id);
+                return Ok(id);
+            }
+            Known::No => {}
+        }
+
+        for &parent in &changeset.parents {
+            if self.known.contains(&parent) {
+                continue;
+            }
+            match engine.known(parent).await? {
+                Known::Indexed => {}
+                // Its index entry is written before anything names it: so every ancestor
+                // of a known changeset has its entry.
+                Known::Unindexed => engine.index(&[parent]).await?,
+                Known::No => return Err(refuse(ChangesetRefusal::UnknownParent(parent))),
+            }
+            self.known.insert(parent);
+        }
+
+        if changeset.snapshot {
+            return Err(refuse(ChangesetRefusal::Snapshot));
+        }
+
+        if let FileChanges::Sharded(top) = changeset.file_changes {
+            check_file_changes_async(&changeset.parents, top, StoreFetch::new(&engine.objects))
+                .await
+                .map_err(|error| list_error(index, id, top, error))?;
+        }
+
+        self.check_files(index, id, &changeset).await?;
+
+        // Stored, then derived: the tree, which may refuse the changes, then the graph
+        // record. A changeset whose tree is refused stays stored and unknown, as harmless as
+        // contents that no changeset names.
+        engine
+            .objects
+            .put(ObjectType::Changeset, id.hash(), bytes)
+            .await
+            .map_err(Error::objects)?;
+        if planted!(engine, HeadBeforeTree) {
+            self.late_trees.push((index, id));
+        } else {
+            derive_tree(engine, index, id).await?;
+        }
+        derive::<GraphRecord, O>(&engine.objects, id)
+            .await
+            .map_err(Error::derive)?;
+        if planted!(engine, IndexAfterHead) {
+            self.late_index.push(id);
+        } else {
+            engine.index(&[id]).await?;
+        }
+        self.known.insert(id);
+        Ok(id)
+    }
+
+    /// Checks the changed files of the changeset `id`, at `index` in the batch, in the
+    /// order of their paths: each file's contents are there, of the size it states, and a
+    /// copy's source is a file of the parent it names. Contents named by several files are
+    /// read once.
+    async fn check_files(
+        &mut self,
+        index: usize,
+        id: ChangesetId,
+        changeset: &Changeset,
+    ) -> Result<(), Error> {
+        let mut sizes = BTreeMap::new();
+        match &changeset.file_changes {
+            FileChanges::Inline(changes) => {
+                for (path, change) in changes {
+                    self.check_file(index, id, path, change, &mut sizes).await?;
+                }
+            }
+            FileChanges::Sharded(top) => {
+                let engine = self.engine;
+                let mut changes = file_changes_async(*top, StoreFetch::new(&engine.objects));
+                while let Some(next) = changes.next().await {
+                    // The list was checked whole: what reading it finds now is damage.
+                    let (path, change) = next.map_err(|error| match error {
+                        FetchError::Fetch(error) => Error::objects(error),
+                        FetchError::Read(error) => {
+                            Error::damaged(Damage::ChangeList { top: *top, error })
+                        }
+                    })?;
+                    self.check_file(index, id, &path, &change, &mut sizes)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the change of `path`; `sizes` holds the lengths of the contents read so far.
+    async fn check_file(
+        &mut self,
+        index: usize,
+        id: ChangesetId,
+        path: &RepoPath,
+        change: &FileChange,
+        sizes: &mut BTreeMap<ContentId, u64>,
+    ) -> Result<(), Error> {
+        let FileChange::Change {
+            content,
+            size,
+            copy_from,
+            ..
+        } = change
+        else {
+            return Ok(());
+        };
+        let engine = self.engine;
+        let actual = if let Some(&actual) = sizes.get(content) {
+            actual
+        } else {
+            // A store gives an object's length only with its bytes.
+            let Some(bytes) = engine
+                .objects
+                .get_content(*content)
+                .await
+                .map_err(Error::objects)?
+            else {
+                return Err(refusal(
+                    index,
+                    id,
+                    ChangesetRefusal::MissingContent {
+                        path: path.clone(),
+                        content: *content,
+                    },
+                ));
+            };
+            let actual = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            sizes.insert(*content, actual);
+            actual
+        };
+        if actual != *size {
+            return Err(refusal(
+                index,
+                id,
+                ChangesetRefusal::WrongSize {
+                    path: path.clone(),
+                    content: *content,
+                    stated: *size,
+                    actual,
+                },
+            ));
+        }
+        if let Some((from, parent)) = copy_from {
+            let tree = if let Some(&tree) = self.trees.get(parent) {
+                tree
+            } else {
+                let tree = engine.tree_of(*parent).await?;
+                self.trees.insert(*parent, tree);
+                tree
+            };
+            if !matches!(engine.lookup(tree, from).await?, Some(Entry::File { .. })) {
+                return Err(refusal(
+                    index,
+                    id,
+                    ChangesetRefusal::CopySource {
+                        path: path.clone(),
+                        from: from.clone(),
+                        parent: *parent,
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// With a deliberate bug, what is left to do once the head moved.
+    async fn after_head(&mut self) -> Result<(), Error> {
+        let engine = self.engine;
+        for (index, id) in std::mem::take(&mut self.late_trees) {
+            derive_tree(engine, index, id).await?;
+        }
+        let late = std::mem::take(&mut self.late_index);
+        if !late.is_empty() {
+            engine.index(&late).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Derives the tree of changeset `id`, at `index` in the batch.
+async fn derive_tree<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    index: usize,
+    id: ChangesetId,
+) -> Result<TreeId, Error> {
+    match derive::<RootTree, O>(&engine.objects, id).await {
+        Ok(RootTree(tree)) => Ok(tree),
+        Err(DeriveError::Refused(why)) => Err(refusal(index, id, ChangesetRefusal::Tree(why))),
+        Err(error) => Err(Error::derive(error)),
+    }
+}
+
+/// An error of the check of the sharded list `top` of changeset `id`, at `index` in the
+/// batch: a node missing or out of place is the caller's fault; a node that the store gives
+/// wrong is damage, since each was checked alone when it was put.
+fn list_error(
+    index: usize,
+    id: ChangesetId,
+    top: FileChangeListId,
+    error: FetchError<StoreError>,
+) -> Error {
+    match error {
+        FetchError::Fetch(error) => Error::objects(error),
+        FetchError::Read(ReadError::Missing(hash)) => refusal(
+            index,
+            id,
+            ChangesetRefusal::MissingNode(FileChangeListId::from_hash(hash)),
+        ),
+        FetchError::Read(error @ (ReadError::WrongHash(_) | ReadError::Object { .. })) => {
+            Error::damaged(Damage::ChangeList { top, error })
+        }
+        FetchError::Read(error) => refusal(index, id, ChangesetRefusal::ChangeList(error)),
+    }
+}
+
+/// Moves the head of `workspace` to `last`, if it is at version `expected` (absent, for
+/// 0): one transaction that puts the head and appends the entry of the log.
+async fn move_head<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    workspace: &WorkspaceName,
+    last: ChangesetId,
+    expected: u64,
+) -> Result<Created, Error> {
+    let now = engine.read_workspace(workspace).await?;
+    let at_expected = match now {
+        None => expected == 0,
+        Some(now) => expected != 0 && now.version == expected,
+    };
+    let there = matches!(now, Some(Workspace { head: Some(head), .. }) if head == last);
+    let unconditional = planted!(engine, HeadWithoutCondition);
+    if there || !(at_expected || unconditional) {
+        return settled(now, last);
+    }
+
+    let key = workspace_key(workspace);
+    let conditions = if unconditional {
+        Vec::new()
+    } else if expected == 0 {
+        vec![Cond::Absent(key.clone())]
+    } else {
+        vec![Cond::VersionEq(key.clone(), expected)]
+    };
+    let entry = Move {
+        before: now.and_then(|now| now.head),
+        after: Some(last),
+        millis: engine.millis(),
+        cause: Cause::Created,
+    };
+    let head = Write::Put(key, encode_head(Some(last)));
+    let log = Write::Append {
+        prefix: log_prefix(workspace),
+        value: entry.encode(),
+    };
+    let outcome = if planted!(engine, LogApart) {
+        let outcome = engine
+            .meta
+            .txn(Txn::new(conditions, vec![head]))
+            .await
+            .map_err(Error::meta)?;
+        if let Outcome::Committed { .. } = outcome {
+            engine
+                .meta
+                .txn(Txn::new(Vec::new(), vec![log]))
+                .await
+                .map_err(Error::meta)?;
+        }
+        outcome
+    } else {
+        engine
+            .meta
+            .txn(Txn::new(conditions, vec![head, log]))
+            .await
+            .map_err(Error::meta)?
+    };
+    match outcome {
+        Outcome::Committed { revision } => Ok(Created {
+            head: last,
+            version: revision,
+        }),
+        Outcome::Conflict { .. } => settled(engine.read_workspace(workspace).await?, last),
+    }
+}
+
+/// The answer to a creation whose last changeset is `last`, when the workspace is `now` and
+/// does not move: success if its head is `last` already, else the lost race.
+fn settled(now: Option<Workspace>, last: ChangesetId) -> Result<Created, Error> {
+    match now {
+        Some(Workspace {
+            head: Some(head),
+            version,
+        }) if head == last => Ok(Created { head, version }),
+        now => Err(Error::Moved { now }),
+    }
+}

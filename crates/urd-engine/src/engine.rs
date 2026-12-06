@@ -1,0 +1,440 @@
+//! The engine: the interface over two stores and a clock.
+
+use std::fmt;
+use std::time::UNIX_EPOCH;
+
+use urd_derive::{DeriveError, GraphRecord, RootTree, What, derived};
+use urd_env::Env;
+use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
+use urd_store::{ObjectBackend, ObjectBackendExt, StoreFetch};
+use urd_types::changeset::{Changeset, FileChangeList};
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
+use urd_types::object::{Object, ObjectType};
+use urd_types::path::{Name, RepoPath};
+use urd_types::shard::FetchError;
+use urd_types::tree::{self, Entry};
+
+use crate::bug::Breaks;
+use crate::join::join_all;
+use crate::state::{
+    Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, Move, decode_head, encode_head, index_key, log_prefix,
+    workspace_key,
+};
+use crate::{
+    Created, Damage, Error, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError,
+    Refusal, RepoApi, Workspace, WorkspaceName,
+};
+
+/// The most bytes of an unknown format that [`OpenError::UnknownFormat`] carries.
+const MAX_FOUND: usize = 64;
+
+/// The engine of a repository over a store of objects `O` and a metadata store `M`, with
+/// the clock of `E`: the implementation of [`RepoApi`]. See the [crate
+/// documentation](crate) for what it keeps where, and in which order.
+///
+/// Cheap to clone: clones share the stores. It keeps nothing of its own between two calls,
+/// so two engines over the same stores, in one process or two, are one repository.
+pub struct Engine<E, O, M> {
+    env: E,
+    pub(crate) objects: O,
+    pub(crate) meta: M,
+    pub(crate) breaks: Breaks,
+}
+
+/// What [`Engine::init`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Initialised {
+    /// The repository had no state: it has now, with the workspace
+    /// [`default`](WorkspaceName::DEFAULT) and no history.
+    Made,
+    /// The repository had its state already: nothing changed.
+    WasThere,
+}
+
+/// Whether the repository knows a changeset, and whether its index entry is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Known {
+    /// Known, with its index entry.
+    Indexed,
+    /// Known, with no index entry yet: a creation stopped between the two.
+    Unindexed,
+    /// Not known.
+    No,
+}
+
+impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
+    fn clone(&self) -> Self {
+        Self {
+            env: self.env.clone(),
+            objects: self.objects.clone(),
+            meta: self.meta.clone(),
+            breaks: self.breaks,
+        }
+    }
+}
+
+impl<E, O, M> fmt::Debug for Engine<E, O, M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Engine").finish_non_exhaustive()
+    }
+}
+
+impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
+    fn new(env: E, objects: O, meta: M) -> Self {
+        Self {
+            env,
+            objects,
+            meta,
+            breaks: Breaks::default(),
+        }
+    }
+
+    /// Makes the state of a repository in `meta`, if it has none, and gives the engine
+    /// over it.
+    ///
+    /// One transaction: if [`FORMAT_KEY`] is absent, it writes the format, the workspace
+    /// [`default`](WorkspaceName::DEFAULT) with no head, and the first entry of its log. Run
+    /// again, it changes nothing and says the repository was there.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::UnknownFormat`] if the state is there in another format;
+    /// [`OpenError::Failed`] if the metadata store fails: then the state may or may not be
+    /// made, and running `init` again is safe.
+    pub async fn init(env: E, objects: O, meta: M) -> Result<(Self, Initialised), OpenError> {
+        let engine = Self::new(env, objects, meta);
+        let default = WorkspaceName::default_workspace();
+        let made = Move {
+            before: None,
+            after: None,
+            millis: engine.millis(),
+            cause: Cause::Made,
+        };
+        let txn = Txn::new(
+            vec![Cond::Absent(FORMAT_KEY.to_vec())],
+            vec![
+                Write::Put(FORMAT_KEY.to_vec(), FORMAT.to_vec()),
+                Write::Put(workspace_key(&default), encode_head(None)),
+                Write::Append {
+                    prefix: log_prefix(&default),
+                    value: made.encode(),
+                },
+            ],
+        );
+        match engine.meta.txn(txn).await.map_err(OpenError::Failed)? {
+            Outcome::Committed { .. } => Ok((engine, Initialised::Made)),
+            Outcome::Conflict { .. } => {
+                engine.check_format().await?;
+                Ok((engine, Initialised::WasThere))
+            }
+        }
+    }
+
+    /// The engine over the state of a repository that [`init`](Self::init) made.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError::NotInitialised`] if `meta` holds no state of the engine;
+    /// [`OpenError::UnknownFormat`] if it holds another format; [`OpenError::Failed`] if
+    /// the metadata store fails.
+    pub async fn open(env: E, objects: O, meta: M) -> Result<Self, OpenError> {
+        let engine = Self::new(env, objects, meta);
+        engine.check_format().await?;
+        Ok(engine)
+    }
+
+    /// The same engine, with the deliberate bug `bug`.
+    #[cfg(feature = "bugs")]
+    #[must_use]
+    pub fn with_bug(mut self, bug: crate::Bug) -> Self {
+        self.breaks = Breaks::Rule(bug);
+        self
+    }
+
+    async fn check_format(&self) -> Result<(), OpenError> {
+        let read = self.meta.get(FORMAT_KEY).await.map_err(OpenError::Failed)?;
+        match read.value {
+            None => Err(OpenError::NotInitialised),
+            Some(entry) if entry.value == FORMAT => Ok(()),
+            Some(mut entry) => {
+                entry.value.truncate(MAX_FOUND);
+                Err(OpenError::UnknownFormat { found: entry.value })
+            }
+        }
+    }
+
+    /// The time, in milliseconds since the Unix epoch, as the environment's clock says.
+    pub(crate) fn millis(&self) -> i64 {
+        match self.env.now().duration_since(UNIX_EPOCH) {
+            Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
+            Err(before) => i64::try_from(before.duration().as_millis()).map_or(i64::MIN, |m| -m),
+        }
+    }
+
+    /// The workspace `name`, read from the metadata store.
+    pub(crate) async fn read_workspace(
+        &self,
+        name: &WorkspaceName,
+    ) -> Result<Option<Workspace>, Error> {
+        let key = workspace_key(name);
+        let read = self.meta.get(&key).await.map_err(Error::meta)?;
+        let Some(entry) = read.value else {
+            return Ok(None);
+        };
+        Ok(Some(Workspace {
+            head: decode_head(&key, &entry.value)?,
+            version: entry.version,
+        }))
+    }
+
+    /// Whether the repository knows changeset `id`: its index entry first, which is written
+    /// only once a changeset is known; else its derived values, its tree and its graph
+    /// record, which are written only once its object is stored.
+    pub(crate) async fn known(&self, id: ChangesetId) -> Result<Known, Error> {
+        let read = self.meta.get(&index_key(id)).await.map_err(Error::meta)?;
+        if read.value.is_some() {
+            return Ok(Known::Indexed);
+        }
+        let tree = derived::<RootTree, O>(&self.objects, id)
+            .await
+            .map_err(Error::derive)?;
+        if tree.is_none() {
+            return Ok(Known::No);
+        }
+        let graph = derived::<GraphRecord, O>(&self.objects, id)
+            .await
+            .map_err(Error::derive)?;
+        Ok(if graph.is_some() {
+            Known::Unindexed
+        } else {
+            Known::No
+        })
+    }
+
+    /// Writes the index entries of `ids`, which are known: one transaction.
+    pub(crate) async fn index(&self, ids: &[ChangesetId]) -> Result<(), Error> {
+        let writes = ids
+            .iter()
+            .map(|&id| Write::Put(index_key(id), INDEX_VALUE.to_vec()))
+            .collect();
+        self.meta
+            .txn(Txn::new(Vec::new(), writes))
+            .await
+            .map_err(Error::meta)?;
+        Ok(())
+    }
+
+    /// The tree of changeset `id`, which is known.
+    pub(crate) async fn tree_of(&self, id: ChangesetId) -> Result<TreeId, Error> {
+        match derived::<RootTree, O>(&self.objects, id).await {
+            Ok(Some(RootTree(tree))) => Ok(tree),
+            // A known changeset has its tree.
+            Ok(None) => Err(Error::damaged(Damage::Derived(DeriveError::Missing {
+                what: What::Mapping,
+                id: id.hash(),
+            }))),
+            Err(error) => Err(Error::derive(error)),
+        }
+    }
+
+    /// The entry at `path` in the tree `root`: one lookup per component.
+    pub(crate) async fn lookup(
+        &self,
+        root: TreeId,
+        path: &RepoPath,
+    ) -> Result<Option<Entry>, Error> {
+        let mut dir = root;
+        let mut components = path.components().peekable();
+        while let Some(name) = components.next() {
+            let entry = tree::lookup_async(dir, name, StoreFetch::new(&self.objects))
+                .await
+                .map_err(|error| tree_error(dir, error))?;
+            match (entry, components.peek()) {
+                (entry, None) => return Ok(entry),
+                (Some(Entry::Dir { tree, .. }), Some(_)) => dir = tree,
+                (_, Some(_)) => return Ok(None),
+            }
+        }
+        // A path has at least one component.
+        Ok(None)
+    }
+
+    /// The tree of changeset `at`, which must be known.
+    async fn tree_at(&self, at: ChangesetId) -> Result<TreeId, Error> {
+        match self.known(at).await? {
+            Known::Indexed | Known::Unindexed => self.tree_of(at).await,
+            Known::No => Err(Error::Unknown(at)),
+        }
+    }
+
+    /// The changeset `id` if it is known.
+    async fn changeset(&self, id: ChangesetId) -> Result<Option<Changeset>, Error> {
+        if self.known(id).await? == Known::No {
+            return Ok(None);
+        }
+        match self.objects.get_object::<Changeset>(id).await {
+            Ok(Some(changeset)) => Ok(Some(changeset)),
+            // A known changeset is stored.
+            Ok(None) => Err(Error::damaged(Damage::Derived(DeriveError::Missing {
+                what: What::Changeset,
+                id: id.hash(),
+            }))),
+            Err(error) => Err(Error::objects(error)),
+        }
+    }
+}
+
+/// An error of a reader of the tree whose root is `root`.
+pub(crate) fn tree_error(root: TreeId, error: FetchError<urd_store::StoreError>) -> Error {
+    match error {
+        FetchError::Fetch(error) => Error::objects(error),
+        FetchError::Read(error) => Error::damaged(Damage::Tree { root, error }),
+    }
+}
+
+/// Refuses a call of `count` items of `bytes` bytes in all, past the bounds of a call.
+fn check_call(count: usize, bytes: impl Iterator<Item = usize>) -> Result<(), Error> {
+    if count > MAX_ITEMS {
+        return Err(Error::Refused(Refusal::TooManyItems {
+            count,
+            max: MAX_ITEMS,
+        }));
+    }
+    let bytes = bytes.fold(0_u64, |total, len| {
+        total.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
+    });
+    if bytes > MAX_CALL_BYTES {
+        return Err(Error::Refused(Refusal::TooManyBytes {
+            bytes,
+            max: MAX_CALL_BYTES,
+        }));
+    }
+    Ok(())
+}
+
+/// Refuses a list of `count` ids past [`MAX_ITEMS`].
+fn check_ids(count: usize) -> Result<(), Error> {
+    if count > MAX_ITEMS {
+        return Err(Error::Refused(Refusal::TooManyItems {
+            count,
+            max: MAX_ITEMS,
+        }));
+    }
+    Ok(())
+}
+
+impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
+    async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        check_ids(ids.len())?;
+        let answers = join_all(ids.iter().map(|id| self.objects.has(id.hash()))).await;
+        answers
+            .into_iter()
+            .map(|answer| answer.map_err(Error::objects))
+            .collect()
+    }
+
+    async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
+        check_call(contents.len(), contents.iter().map(Vec::len))?;
+        let answers = join_all(
+            contents
+                .into_iter()
+                .map(|bytes| self.objects.put_content(bytes)),
+        )
+        .await;
+        answers
+            .into_iter()
+            .map(|answer| answer.map_err(Error::objects))
+            .collect()
+    }
+
+    async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
+        check_call(nodes.len(), nodes.iter().map(Vec::len))?;
+        for (index, bytes) in nodes.iter().enumerate() {
+            if let Err(error) = FileChangeList::from_bytes(bytes) {
+                return Err(Error::Refused(Refusal::NotAChangeList { index, error }));
+            }
+        }
+        let answers = join_all(nodes.into_iter().map(|bytes| {
+            let hash = ObjectType::FileChangeList.hash(&bytes);
+            let put = self.objects.put(ObjectType::FileChangeList, hash, bytes);
+            async move { put.await.map(|_| FileChangeListId::from_hash(hash)) }
+        }))
+        .await;
+        answers
+            .into_iter()
+            .map(|answer| answer.map_err(Error::objects))
+            .collect()
+    }
+
+    async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
+        self.objects.get_content(id).await.map_err(Error::objects)
+    }
+
+    async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
+        self.read_workspace(name).await
+    }
+
+    async fn create_changesets(
+        &self,
+        workspace: &WorkspaceName,
+        changesets: Vec<Vec<u8>>,
+        expected: u64,
+    ) -> Result<Created, Error> {
+        if changesets.is_empty() {
+            return Err(Error::Refused(Refusal::EmptyBatch));
+        }
+        if changesets.len() > MAX_BATCH {
+            return Err(Error::Refused(Refusal::TooManyItems {
+                count: changesets.len(),
+                max: MAX_BATCH,
+            }));
+        }
+        crate::create::create(self, workspace, changesets, expected).await
+    }
+
+    async fn changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>, Error> {
+        check_ids(ids.len())?;
+        join_all(ids.iter().map(|&id| self.changeset(id)))
+            .await
+            .into_iter()
+            .collect()
+    }
+
+    async fn entry(&self, at: ChangesetId, path: &RepoPath) -> Result<Option<Entry>, Error> {
+        let root = self.tree_at(at).await?;
+        self.lookup(root, path).await
+    }
+
+    async fn list_dir(
+        &self,
+        at: ChangesetId,
+        dir: Option<&RepoPath>,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Listing, Error> {
+        let root = self.tree_at(at).await?;
+        let tree = match dir {
+            None => root,
+            Some(dir) => match self.lookup(root, dir).await? {
+                Some(Entry::Dir { tree, .. }) => tree,
+                Some(Entry::File { .. }) | None => return Ok(Listing::default()),
+            },
+        };
+        let limit = limit.min(MAX_LISTING);
+        let fetch = StoreFetch::new(&self.objects);
+        let mut walk = match after {
+            None => tree::entries_async(tree, fetch),
+            Some(name) => tree::entries_after_async(tree, name, fetch),
+        };
+        let mut listing = Listing::default();
+        while let Some(next) = walk.next().await {
+            let (name, entry) = next.map_err(|error| tree_error(tree, error))?;
+            if listing.entries.len() == limit {
+                listing.more = true;
+                break;
+            }
+            listing.entries.push((name, entry));
+        }
+        Ok(listing)
+    }
+}

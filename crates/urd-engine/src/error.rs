@@ -1,0 +1,438 @@
+//! Why a call failed: values a caller acts on without reading text.
+
+use std::error::Error as StdError;
+use std::fmt;
+
+use urd_derive::DeriveError;
+use urd_meta::MetaError;
+use urd_store::StoreError;
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
+use urd_types::object::ObjectError;
+use urd_types::path::RepoPath;
+use urd_types::shard::ReadError;
+
+use crate::Workspace;
+use crate::state::StateError;
+
+/// Why a call of [`RepoApi`](crate::RepoApi) failed.
+///
+/// Each variant is a kind of failure that a caller handles in its own way, and carries
+/// what the caller needs to act, as values:
+///
+/// - [`Refused`](Self::Refused): the call breaks a rule, the caller's fault. It says which
+///   item, which changeset of a batch, which path and which rule. Asking again gives the
+///   same refusal.
+/// - [`Unknown`](Self::Unknown): a read is at a changeset the repository does not know.
+/// - [`Moved`](Self::Moved): a creation lost its race. It carries the workspace as it is
+///   now.
+/// - [`Failed`](Self::Failed): a store failed, or is busy: worth a retry, which is always
+///   safe (every write can be sent twice).
+/// - [`Damaged`](Self::Damaged): something stored is wrong, or missing though it must be
+///   there. A retry will not help.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The call breaks a rule; see [`Refusal`].
+    Refused(Refusal),
+    /// The changeset a read is at is not known to the repository.
+    Unknown(ChangesetId),
+    /// The workspace is not at the version the creation expected, and its head is not the
+    /// last changeset of the batch: another creation moved it first. The changesets of the
+    /// batch are known all the same; the head did not move.
+    Moved {
+        /// The workspace as it is now: `None` if there is no workspace of that name.
+        now: Option<Workspace>,
+    },
+    /// A store failed, or is busy: see [`Failure`].
+    Failed(Failure),
+    /// Something stored is wrong: see [`Damage`]. Boxed, as it is rare and large.
+    Damaged(Box<Damage>),
+}
+
+/// Why a call breaks a rule of the interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// More items in one call than a call may hold.
+    TooManyItems {
+        /// How many the call holds.
+        count: usize,
+        /// The most it may hold.
+        max: usize,
+    },
+    /// More bytes in one call of [`put_contents`](crate::RepoApi::put_contents) or
+    /// [`put_change_lists`](crate::RepoApi::put_change_lists) than a call may hold.
+    TooManyBytes {
+        /// The bytes of all its items.
+        bytes: u64,
+        /// The most it may hold.
+        max: u64,
+    },
+    /// Item `index` of a call of [`put_change_lists`](crate::RepoApi::put_change_lists) does
+    /// not decode as a node of a list of file changes.
+    NotAChangeList {
+        /// Its place in the call, from 0.
+        index: usize,
+        /// Why it does not decode.
+        error: ObjectError,
+    },
+    /// A batch of changesets that holds none.
+    EmptyBatch,
+    /// Changeset `index` of a batch is refused, and so the batch.
+    Changeset {
+        /// Its place in the batch, from 0.
+        index: usize,
+        /// Its id: the hash of its bytes, whether they decode or not.
+        id: ChangesetId,
+        /// Why it is refused. Boxed, as it is large.
+        why: Box<ChangesetRefusal>,
+    },
+}
+
+/// Why a changeset of a batch is refused. The checks run in the order of the variants
+/// (after [`TooLong`](Self::TooLong) and [`Undecodable`](Self::Undecodable), the parents,
+/// then the list of changes, then each changed path in order), and the first that fails
+/// is the one given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangesetRefusal {
+    /// Its bytes are more than an object may be.
+    TooLong {
+        /// Their length.
+        len: usize,
+    },
+    /// Its bytes do not decode as a changeset (see
+    /// [`Changeset`](urd_types::changeset::Changeset), which checks canonical bytes,
+    /// distinct parents, the rules of paths and that a copy names a parent).
+    Undecodable(ObjectError),
+    /// A parent that the repository does not know, and that does not come earlier in the
+    /// batch.
+    UnknownParent(ChangesetId),
+    /// It is a snapshot, which no repository holds yet.
+    Snapshot,
+    /// A node of its sharded list of file changes is not in the repository: the nodes are
+    /// put first.
+    MissingNode(FileChangeListId),
+    /// Its sharded list of file changes is not whole and right: its nodes do not fit
+    /// together as a build would lay them out, or its changes break a rule of changesets
+    /// across two nodes. The error of the reader says which node and what.
+    ChangeList(ReadError),
+    /// A file of `path` whose contents are not in the repository: contents are put first.
+    MissingContent {
+        /// The path changed.
+        path: RepoPath,
+        /// The contents it names.
+        content: ContentId,
+    },
+    /// A file of `path` whose stated size is not the length of its contents.
+    WrongSize {
+        /// The path changed.
+        path: RepoPath,
+        /// The contents it names.
+        content: ContentId,
+        /// The size the changeset states.
+        stated: u64,
+        /// The length of the contents.
+        actual: u64,
+    },
+    /// The file at `path` is copied from `from` in `parent`, where `from` is not a file.
+    CopySource {
+        /// The path changed.
+        path: RepoPath,
+        /// The path it says it was copied from.
+        from: RepoPath,
+        /// The parent it says it was copied from.
+        parent: ChangesetId,
+    },
+    /// Its changes do not apply to the tree of its first parent, by the rules of the tree
+    /// of a changeset (see [`urd_derive`]).
+    Tree(urd_derive::Refusal),
+}
+
+/// A store that failed or is busy. The call may or may not have happened in part (see
+/// the rules of [`RepoApi`](crate::RepoApi)); doing it again is safe.
+#[derive(Clone, Debug)]
+pub enum Failure {
+    /// The store of objects failed.
+    Objects(StoreError),
+    /// The metadata store failed.
+    Meta(MetaError),
+}
+
+/// Something stored is wrong, or missing though the rules say it is there. A retry will
+/// not help.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Damage {
+    /// A value of the engine's state does not decode.
+    State(StateError),
+    /// A derived value, or something it names, is missing or wrong; or a known changeset
+    /// lacks its object or one of its derived values.
+    Derived(DeriveError),
+    /// A stored tree lacks a node, or holds a wrong one.
+    Tree {
+        /// The root of the directory whose layout is wrong.
+        root: TreeId,
+        /// What the reader found.
+        error: ReadError,
+    },
+    /// A stored list of file changes lacks a node, or holds a wrong one, though it was
+    /// checked whole when its changeset was created.
+    ChangeList {
+        /// The top node of the list.
+        top: FileChangeListId,
+        /// What the reader found.
+        error: ReadError,
+    },
+    /// The store of objects gave what it can't hold: an object of another type under an
+    /// id, an object that does not decode, or a refusal of what the engine checked first.
+    Objects(StoreError),
+    /// The metadata store refused a transaction of the engine, or found its file damaged.
+    Meta(MetaError),
+}
+
+/// Why [`Engine::init`](crate::Engine::init) or [`Engine::open`](crate::Engine::open)
+/// failed.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum OpenError {
+    /// The metadata store holds no state of the engine: the repository was not made, or
+    /// its making stopped before the engine's. [`Engine::init`](crate::Engine::init) makes
+    /// it.
+    NotInitialised,
+    /// The metadata store holds the state of another format of the engine: a later
+    /// version made it. Nothing is changed.
+    UnknownFormat {
+        /// The value of [`FORMAT_KEY`](crate::state::FORMAT_KEY).
+        found: Vec<u8>,
+    },
+    /// The metadata store failed.
+    Failed(MetaError),
+}
+
+impl Error {
+    /// Whether the error says a store failed or is busy, and the call is worth a retry.
+    pub fn is_retry(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+
+    /// The damage `damage`.
+    pub(crate) fn damaged(damage: Damage) -> Self {
+        Self::Damaged(Box::new(damage))
+    }
+
+    /// A failure of the store of objects: a failure proper, or damage.
+    pub(crate) fn objects(error: StoreError) -> Self {
+        match error {
+            StoreError::Failed(_) => Self::Failed(Failure::Objects(error)),
+            _ => Self::damaged(Damage::Objects(error)),
+        }
+    }
+
+    /// A failure of the metadata store: a failure proper, or damage.
+    pub(crate) fn meta(error: MetaError) -> Self {
+        match error {
+            MetaError::Invalid(_) | MetaError::Corrupt(_) | MetaError::RevisionExhausted => {
+                Self::damaged(Damage::Meta(error))
+            }
+            _ => Self::Failed(Failure::Meta(error)),
+        }
+    }
+
+    /// A failure of a derivation, other than a refusal of the changeset: the store's
+    /// failure, or damage.
+    pub(crate) fn derive(error: DeriveError) -> Self {
+        match error {
+            DeriveError::Store(error) => Self::objects(error),
+            error => Self::damaged(Damage::Derived(error)),
+        }
+    }
+}
+
+impl From<StateError> for Error {
+    fn from(error: StateError) -> Self {
+        Self::damaged(Damage::State(error))
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(refusal) => write!(f, "refused: {refusal}"),
+            Self::Unknown(id) => write!(f, "changeset {id} is not known"),
+            Self::Moved { now: None } => f.write_str(
+                "the workspace is not at the version expected: there is no such workspace",
+            ),
+            Self::Moved {
+                now:
+                    Some(Workspace {
+                        head: None,
+                        version,
+                    }),
+            } => write!(
+                f,
+                "the workspace is not at the version expected: it is at version {version}, \
+                 with no head"
+            ),
+            Self::Moved {
+                now:
+                    Some(Workspace {
+                        head: Some(head),
+                        version,
+                    }),
+            } => write!(
+                f,
+                "the workspace is not at the version expected: it is at version {version}, \
+                 at {head}"
+            ),
+            Self::Failed(failure) => failure.fmt(f),
+            Self::Damaged(damage) => write!(f, "the repository is damaged: {damage}"),
+        }
+    }
+}
+
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::Failed(failure) => Some(failure),
+            Self::Damaged(damage) => Some(&**damage),
+            Self::Unknown(_) | Self::Moved { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyItems { count, max } => {
+                write!(f, "{count} items in one call, more than {max}")
+            }
+            Self::TooManyBytes { bytes, max } => {
+                write!(f, "{bytes} bytes in one call, more than {max}")
+            }
+            Self::NotAChangeList { index, error } => write!(
+                f,
+                "item {index} is not a node of a list of file changes: {error}"
+            ),
+            Self::EmptyBatch => f.write_str("a batch of no changesets"),
+            Self::Changeset { index, id, why } => {
+                write!(f, "changeset {index} of the batch, {id}: {why}")
+            }
+        }
+    }
+}
+
+impl StdError for Refusal {}
+
+impl fmt::Display for ChangesetRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLong { len } => write!(
+                f,
+                "{len} bytes, more than an object may be, {}",
+                urd_types::frame::MAX_PAYLOAD_LEN
+            ),
+            Self::Undecodable(error) => write!(f, "it does not decode: {error}"),
+            Self::UnknownParent(parent) => write!(f, "its parent {parent} is not known"),
+            Self::Snapshot => f.write_str("it is a snapshot, which a repository can't hold yet"),
+            Self::MissingNode(node) => {
+                write!(f, "node {node} of its list of file changes is missing")
+            }
+            Self::ChangeList(error) => {
+                write!(
+                    f,
+                    "its list of file changes is not whole and right: {error}"
+                )
+            }
+            Self::MissingContent { path, content } => {
+                write!(f, "`{path}` names contents {content}, which are missing")
+            }
+            Self::WrongSize {
+                path,
+                content,
+                stated,
+                actual,
+            } => write!(
+                f,
+                "`{path}` states a size of {stated} bytes, but its contents {content} are \
+                 {actual} bytes long"
+            ),
+            Self::CopySource { path, from, parent } => write!(
+                f,
+                "`{path}` is copied from `{from}` in {parent}, which is not a file there"
+            ),
+            Self::Tree(refusal) => refusal.fmt(f),
+        }
+    }
+}
+
+impl StdError for ChangesetRefusal {}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Objects(error) => write!(f, "the store of objects failed: {error}"),
+            Self::Meta(error) => write!(f, "the metadata store failed: {error}"),
+        }
+    }
+}
+
+impl StdError for Failure {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Objects(error) => Some(error),
+            Self::Meta(error) => Some(error),
+        }
+    }
+}
+
+impl fmt::Display for Damage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::State(error) => error.fmt(f),
+            Self::Derived(error) => error.fmt(f),
+            Self::Tree { root, error } => write!(f, "the tree {root}: {error}"),
+            Self::ChangeList { top, error } => {
+                write!(f, "the list of file changes {top}: {error}")
+            }
+            Self::Objects(error) => write!(f, "the store of objects: {error}"),
+            Self::Meta(error) => write!(f, "the metadata store: {error}"),
+        }
+    }
+}
+
+impl StdError for Damage {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::State(error) => Some(error),
+            Self::Derived(error) => Some(error),
+            Self::Tree { error, .. } | Self::ChangeList { error, .. } => Some(error),
+            Self::Objects(error) => Some(error),
+            Self::Meta(error) => Some(error),
+        }
+    }
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInitialised => f.write_str("the repository holds no state of the engine"),
+            Self::UnknownFormat { found } => write!(
+                f,
+                "the state of the engine is of an unknown format, \"{}\"",
+                found.escape_ascii()
+            ),
+            Self::Failed(error) => write!(f, "the metadata store failed: {error}"),
+        }
+    }
+}
+
+impl StdError for OpenError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Failed(error) => Some(error),
+            Self::NotInitialised | Self::UnknownFormat { .. } => None,
+        }
+    }
+}

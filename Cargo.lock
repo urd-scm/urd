@@ -974,6 +974,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-engine"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "tokio",
+ "urd-derive",
+ "urd-engine",
+ "urd-env",
+ "urd-graph",
+ "urd-local",
+ "urd-meta",
+ "urd-segstore",
+ "urd-store",
+ "urd-types",
+]
+
+[[package]]
 name = "urd-env"
 version = "0.0.0"
 dependencies = [

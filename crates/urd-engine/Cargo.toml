@@ -1,0 +1,34 @@
+[package]
+name = "urd-engine"
+description = "The one door to a repository: contents, workspaces and changesets, checked and stored over the stores of objects and metadata."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Deliberate bugs, for the tests that check that the trial catches them. Only the tests
+# turn it on: never in a real build.
+bugs = []
+
+[dependencies]
+urd-derive = { path = "../urd-derive" }
+urd-env.workspace = true
+urd-graph = { path = "../urd-graph" }
+urd-meta.workspace = true
+urd-store.workspace = true
+urd-types.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+# The tests can always switch on the deliberate bugs, whatever features the build asks for.
+urd-engine = { path = ".", features = ["bugs"] }
+urd-env = { workspace = true, features = ["sim"] }
+urd-local = { path = "../urd-local" }
+urd-segstore.workspace = true
+
+[lints]
+workspace = true
