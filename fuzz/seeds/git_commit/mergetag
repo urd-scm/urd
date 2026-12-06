@@ -1,0 +1,13 @@
+tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+parent 1f3a0e4b8d2c6a9f5e7b3d1c0a2b4c6d8e0f1a2b
+parent 77c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8
+author A U Thor <author@example.com> 1700000000 +0100
+committer C O Mitter <committer@example.com> 1700000100 -0500
+mergetag object 77c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8
+ type commit
+ tag v1.0
+ tagger T A Gger <t@example.com> 1700000050 +0000
+ 
+ Release 1.0
+
+Merge tag 'v1.0'
