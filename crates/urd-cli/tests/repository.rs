@@ -241,8 +241,11 @@ async fn check<E: Env>(env: E, root: PathBuf, case: &Case) -> bool {
         write(&env, &under(&root, file), b"not a repository").await;
     }
     for (link, target) in case.links {
+        // A relative target is written with the system's separator, as a person or the
+        // working copy would write it: Windows does not follow a relative link whose
+        // target holds `/`.
         let target = if target.starts_with("..") {
-            PathBuf::from(target)
+            target.split('/').collect::<PathBuf>()
         } else {
             under(&root, target)
         };
