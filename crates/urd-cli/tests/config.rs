@@ -108,6 +108,15 @@ fn path(text: &str) -> PathBuf {
         .fold(PathBuf::from("/"), |path, name| path.join(name))
 }
 
+/// The user's file as a message writes it: `HOME` as it was given, then the names joined
+/// to it. As a path it equals `path(USER)`; as text it does not where the system's
+/// separator is not `/`, since `HOME` keeps its own.
+fn user_text() -> String {
+    joined("/home/u", &[".config", "urd", "config.toml"])
+        .display()
+        .to_string()
+}
+
 /// Writes the user's file and the repository's, when given, makes the repository at `/w`,
 /// and loads the configuration from `cwd`, with `pairs` as variables and `HOME=/home/u`.
 fn load(
@@ -313,7 +322,7 @@ fn place(failure: &Failure) -> (Option<usize>, Option<usize>, Option<String>) {
 fn toml_that_does_not_parse_says_where() {
     let failure = invalid(b"user.name = \"Ann\"\nuser.email = \n");
     assert_eq!(place(&failure), (Some(2), Some(14), None));
-    let at = format!("{}:2:14: ", path(USER).display());
+    let at = format!("{}:2:14: ", user_text());
     assert!(
         failure
             .message
@@ -344,7 +353,7 @@ fn a_value_of_the_wrong_type_says_where_and_which() {
         invalid(b"[user]\nname = 3\n").message,
         format!(
             "invalid configuration in {}:2:8: `user.name` must be a string",
-            path(USER).display()
+            user_text()
         )
     );
 }
@@ -376,7 +385,7 @@ fn a_file_larger_than_the_cap_is_not_valid() {
         failure.message,
         format!(
             "invalid configuration in {}: it is larger than 1048576 bytes",
-            path(USER).display()
+            user_text()
         )
     );
 }
@@ -414,7 +423,7 @@ nick = \"A\"
 
 #[test]
 fn an_unknown_key_warns_once() {
-    let user = path(USER).display().to_string();
+    let user = user_text();
     let expected = vec![
         format!("{user}:1:2: unknown key `core`, ignored"),
         format!("{user}:7:1: unknown key `user.nick`, ignored"),
@@ -456,7 +465,7 @@ fn a_missing_identity_says_what_to_write_and_where() {
         failure.message,
         "no identity to record: user.name is not set; user.email is not set"
     );
-    let file = path(USER).display().to_string();
+    let file = user_text();
     assert_eq!(
         failure.hint.as_deref(),
         Some(
