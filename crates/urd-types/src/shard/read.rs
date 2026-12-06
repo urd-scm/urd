@@ -266,6 +266,8 @@ impl<M: Map> Frame<M> {
 /// Where a reader that does not start at the first key of a map starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Start<K> {
+    /// At this key, or at the first after it if the map does not have it.
+    At(K),
     /// At the first key after this one.
     After(K),
 }
@@ -274,13 +276,14 @@ impl<K: Ord> Start<K> {
     /// The key the start is defined by.
     fn key(&self) -> &K {
         match self {
-            Self::After(key) => key,
+            Self::At(key) | Self::After(key) => key,
         }
     }
 
     /// Whether an entry with key `key` is at or past the start.
     fn admits(&self, key: &K) -> bool {
         match self {
+            Self::At(start) => key >= start,
             Self::After(start) => key > start,
         }
     }

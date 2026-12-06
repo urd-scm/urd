@@ -172,12 +172,7 @@ where
     M::Value: PartialEq,
 {
     /// A comparison of the map whose root is `before` with the map whose root is `after`;
-    /// `None` is the map with no entry.
-    pub(crate) fn new(params: Params, before: Option<Hash>, after: Option<Hash>) -> Self {
-        Self::starting(params, before, after, None)
-    }
-
-    /// A comparison of the two maps that gives what differs at or after `start`, or
+    /// `None` is the map with no entry. It gives what differs at or after `start`, or
     /// everywhere.
     pub(crate) fn starting(
         params: Params,
