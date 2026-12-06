@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use common::{Counting, History, Waiting, run};
@@ -490,4 +492,80 @@ fn two_derivations_of_one_changeset_at_once_both_succeed() {
         assert_eq!(two.unwrap(), Depth(2));
         assert_eq!(run(derived::<Depth, _>(&store, d)).unwrap(), Some(Depth(2)));
     }
+}
+
+/// A store that shows a record for `key` to its first reader only, which the inner store
+/// does not hold.
+#[derive(Clone)]
+struct Vanishing<B> {
+    inner: B,
+    key: Vec<u8>,
+    shown: Arc<AtomicBool>,
+}
+
+impl<B: ObjectBackend> ObjectBackend for Vanishing<B> {
+    fn put(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<urd_store::Put, StoreError>> + Send {
+        self.inner.put(ty, id, bytes)
+    }
+
+    fn get(
+        &self,
+        id: Hash,
+    ) -> impl Future<Output = Result<Option<urd_store::Stored>, StoreError>> + Send {
+        self.inner.get(id)
+    }
+
+    fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.inner.has(id)
+    }
+
+    fn set_record(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> impl Future<Output = Result<urd_store::SetOnce, StoreError>> + Send {
+        self.inner.set_record(key, value)
+    }
+
+    async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if key == self.key && !self.shown.swap(true, Ordering::Relaxed) {
+            return Ok(Some(0_u64.to_le_bytes().to_vec()));
+        }
+        self.inner.record(key).await
+    }
+}
+
+#[test]
+fn the_mapping_of_every_parent_is_read_not_assumed() {
+    run(async {
+        let mut history = History::new(MemObjects::new());
+        let first = commit(&mut history, &[]).await;
+        let second = commit(&mut history, &[first]).await;
+        // The walk to the ancestors sees a mapping for `first`, which is gone when `second`
+        // is derived.
+        let store = Vanishing {
+            inner: history.store.clone(),
+            key: mapping_key::<Depth>(first),
+            shown: Arc::new(AtomicBool::new(false)),
+        };
+
+        let error = derive::<Depth, _>(&store, second).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DeriveError::Missing { what: What::Mapping, id } if id == first.hash()
+            ),
+            "{error:?}"
+        );
+        assert_eq!(calls(), []);
+        assert_eq!(
+            derived::<Depth, _>(&history.store, second).await.unwrap(),
+            None
+        );
+    });
 }
