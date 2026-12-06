@@ -31,6 +31,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-meta/**"
 
+"area: local":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-local/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
