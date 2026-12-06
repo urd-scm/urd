@@ -11,9 +11,18 @@
 //! Changes to a file's executable bit wait in the same journal, as changes to its directory.
 //!
 //! - [`File::sync_data`](crate::File::sync_data) makes the file's operations so far durable.
-//! - [`Fs::sync_dir`](crate::Fs::sync_dir) makes durable every journaled change up to the
-//!   last one that touches the directory, as a journaling file system commits its journal in
-//!   order. A change to another directory made earlier becomes durable with it.
+//! - [`Fs::sync_dir`](crate::Fs::sync_dir) makes changes of the journal durable in one of
+//!   two ways, the simulation's [`DirSync`]:
+//!   - In [`DirSync::Journal`], every change up to the last one that touches the directory,
+//!     as a file system with one ordered journal commits it in order. A change to another
+//!     directory made earlier becomes durable with it.
+//!   - In [`DirSync::Own`], the changes that touch the directory and were made before the
+//!     sync: entries created, removed or renamed in it, and changes of the executable bit of
+//!     its files; not its own entry in its parent. A change made durable takes with it every
+//!     earlier change of each directory it touches, and so on, so that the durable entries
+//!     of each directory are always those of a prefix of its changes. A rename between two
+//!     directories touches both. A directory moved to another directory touches every
+//!     directory: see [`DirSync::Own`] for why.
 //! - A sync takes effect when it **returns**: outside blocking work, at once. Inside
 //!   [`Env::blocking`](crate::Env::blocking) work, the operations happen one after the
 //!   other while the work sleeps its disk time, each taking the latency drawn for it, and a
@@ -26,9 +35,15 @@
 //!   before it in its work. Each work that sleeps is cut at its own point; other tasks
 //!   still saw all of it at once.
 //! - A **crash** keeps every durable thing, and what the seed lets survive of the rest. Of
-//!   the journal, a prefix, which ends before the first change that was never issued. Of
-//!   each file's pending operations, up to the first that was never issued (whatever came
-//!   after it came later):
+//!   the journal, in [`DirSync::Journal`], a prefix, which ends before the first change
+//!   that was never issued. In [`DirSync::Own`], of each directory's changes, a prefix
+//!   that the seed picks for that directory alone, which ends before the directory's first
+//!   change that was never issued; then the prefixes are shortened until every change that
+//!   touches several directories survives in all of them or in none. The changes that
+//!   survive are applied in the order they were made. A directory whose own entry did not
+//!   survive is gone, with everything below it, whatever was synced inside. Of each file's
+//!   pending operations, up to the first that was never issued (whatever came after it
+//!   came later):
 //!   - **Lengths survive in order.** The seed picks how many of the operations, a prefix,
 //!     keep their effect on the length: replayed in order, a change of length cuts the file
 //!     or extends it with zeros, and a write past the end extends it. If the last of them
@@ -56,9 +71,25 @@
 //!
 //! So a new file or link may vanish unless its directory was synced, an unsynced rename may
 //! be undone (but never half done), unsynced data may be lost, cut, followed by zeros or, in
-//! the harder mode, holed, and a file may keep the time of writes it lost. All of this
-//! assumes a file system that logs its changes of length and of directories in order, as a
-//! journaling one does.
+//! the harder mode, holed, and a file may keep the time of writes it lost. In
+//! [`DirSync::Own`], a new directory may vanish with all it holds unless its parent was
+//! synced too. All of this assumes a file system that logs its changes of length in order,
+//! and its changes of directories in order (one journal) or each directory's in order.
+//!
+//! # Settled cases of `DirSync::Own`
+//!
+//! Each directory keeps a prefix of its own changes, and every outcome below is one that
+//! some such prefixes give:
+//! - A file removed, then another made at its name, in one directory: after a crash, the
+//!   old file, no file, or the new one; never the old one with the new one's data.
+//! - A rename over an existing file is one change: the old file is there or the new one.
+//! - A change of one directory made after a change of another that a blocking work never
+//!   issued may survive: the two directories' histories are apart.
+//! - A directory moved to another directory is a change of every directory. Without that,
+//!   a directory moved into another, then out of it, then the other moved into it, could
+//!   come back from a crash that kept the first and last moves and lost the one between:
+//!   each inside the other, a loop that no file system can hold, and both gone with it.
+//!   File systems serialize such moves.
 //!
 //! # Times
 //!
@@ -124,6 +155,45 @@ pub enum CrashMode {
     /// write whose change of length was lost lands only on bytes that the file held without
     /// a break since.
     AnySubset,
+}
+
+/// What a sync of a directory makes durable, and so what a crash may undo: changes of
+/// entries (files, directories and links created, renamed or removed) and of executable
+/// bits.
+///
+/// A setting of the whole simulation: see `SimBuilder::dir_sync`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DirSync {
+    /// One ordered journal for all directories: a sync of a directory makes durable every
+    /// change up to its last one, to any directory, and a crash keeps a prefix of them all.
+    ///
+    /// File systems that log their metadata in one ordered journal behave so, as ext4 (with
+    /// its journal) and XFS do. It is kinder than [`Fs::sync_dir`](crate::Fs::sync_dir)
+    /// promises: a sync of one directory hides a sync of another that was forgotten.
+    #[default]
+    Journal,
+    /// Each directory on its own: a sync of a directory makes durable the changes of that
+    /// directory, made before it, and no other's. Not the directory's own entry in its
+    /// parent: a new directory whose parent was never synced may vanish at a crash, with
+    /// everything in it, whatever was synced inside.
+    ///
+    /// This is what [`Fs::sync_dir`](crate::Fs::sync_dir) promises, as POSIX does, and all
+    /// that code may rely on: a file system whose journal does not order the changes of
+    /// different directories, or that writes each directory on its own, may give no more.
+    /// It is kinder than the bare promise in three ways, so that each directory's history
+    /// stays whole and a crash leaves a tree:
+    /// - A rename between two directories is one change, never half done, which a sync of
+    ///   either directory makes durable; the promise asks for a sync of both.
+    /// - Making a change durable makes durable every earlier change of each directory it
+    ///   touches, and so on.
+    /// - A directory moved to another directory is a change of every directory: a crash
+    ///   keeps it only with every change made before it, and a sync of any directory made
+    ///   after it makes it durable, with all of those.
+    ///
+    /// A crash keeps a prefix of each directory's changes, which the seed picks for each
+    /// directory on its own, shortened until every rename between two directories survives
+    /// in both or in neither.
+    Own,
 }
 
 /// The faults of one host's disk. Probabilities are per operation, and the seed decides.
@@ -286,6 +356,9 @@ pub(crate) enum SyncPoint {
     File { node: NodeId, through: u64 },
     /// The journal's changes, up to this number.
     Journal { through: u64 },
+    /// In [`DirSync::Own`], the changes that touch the directory `dir` and whose sequence
+    /// number is below `before`, with every change they need (see [`Disk::covered`]).
+    Dir { dir: NodeId, before: u64 },
 }
 
 struct DirNode {
@@ -330,6 +403,9 @@ enum MetaOp {
         to_dir: NodeId,
         to_name: OsString,
         node: NodeId,
+        /// Whether it moves a directory to another directory: in [`DirSync::Own`], a change
+        /// of every directory.
+        moves_dir: bool,
     },
     /// The executable bit of the file `node`, whose name is in `dir`.
     SetExecutable {
@@ -339,11 +415,13 @@ enum MetaOp {
     },
 }
 
-/// A change in the journal, and the number of the disk operation that made it (see
-/// [`Disk::begin`]).
+/// A change in the journal, the number of the disk operation that made it (see
+/// [`Disk::begin`]), and its own sequence number, which tells the order changes were made
+/// in.
 struct Logged {
     op: MetaOp,
     number: u64,
+    seq: u64,
 }
 
 impl MetaOp {
@@ -356,6 +434,33 @@ impl MetaOp {
                 from_dir, to_dir, ..
             } => *from_dir == dir || *to_dir == dir,
         }
+    }
+
+    /// The directories whose entries it changes: one, or the two of a rename between them.
+    fn dirs(&self) -> Vec<NodeId> {
+        match self {
+            Self::Link { dir, .. } | Self::Unlink { dir, .. } | Self::SetExecutable { dir, .. } => {
+                vec![*dir]
+            }
+            Self::Rename {
+                from_dir, to_dir, ..
+            } if from_dir == to_dir => vec![*from_dir],
+            Self::Rename {
+                from_dir, to_dir, ..
+            } => vec![*from_dir, *to_dir],
+        }
+    }
+
+    /// Whether, in [`DirSync::Own`], it is a change of every directory: a directory moved to
+    /// another directory.
+    fn touches_all(&self) -> bool {
+        matches!(
+            self,
+            Self::Rename {
+                moves_dir: true,
+                ..
+            }
+        )
     }
 
     fn nodes(&self) -> [NodeId; 3] {
@@ -378,8 +483,13 @@ pub(crate) struct Disk {
     nodes: BTreeMap<NodeId, Node>,
     next_id: NodeId,
     journal: Vec<Logged>,
-    /// How many changes ever left the journal: the number of the first one in it.
+    /// How many changes ever left the journal: in [`DirSync::Journal`], the number of the
+    /// first one in it.
     journal_consumed: u64,
+    /// The sequence number of the next change.
+    next_seq: u64,
+    /// What a sync of a directory makes durable.
+    dir_sync: DirSync,
     /// The number of the operation under way: every change it makes carries it.
     number: u64,
     /// The wall-clock time of the operation under way: see [`Disk::set_now`].
@@ -504,13 +614,14 @@ fn round_down(time: SystemTime, granularity: Duration) -> SystemTime {
 
 impl Disk {
     /// An empty disk, made at `now`, whose times are rounded down to `granularity`, whose
-    /// files have an executable bit if `executable_bit`, and ids that carry `device` if it is
-    /// given.
+    /// files have an executable bit if `executable_bit`, ids that carry `device` if it is
+    /// given, and whose directory syncs are `dir_sync`.
     pub(crate) fn new(
         now: SystemTime,
         granularity: Duration,
         executable_bit: bool,
         device: Option<u64>,
+        dir_sync: DirSync,
     ) -> Self {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node::Dir(DirNode::new(round_down(now, granularity))));
@@ -519,6 +630,8 @@ impl Disk {
             next_id: ROOT + 1,
             journal: Vec::new(),
             journal_consumed: 0,
+            next_seq: 0,
+            dir_sync,
             number: 0,
             now,
             granularity,
@@ -544,7 +657,9 @@ impl Disk {
         self.journal.push(Logged {
             op,
             number: self.number,
+            seq: self.next_seq,
         });
+        self.next_seq += 1;
     }
 
     /// The modification time a change made now gives.
@@ -877,6 +992,7 @@ impl Disk {
                 "a directory can't move into itself",
             ));
         }
+        let moves_dir = from_dir != to_dir && self.is_dir(node);
         self.dir_mut(from_dir)?.live.remove(&from_name);
         self.dir_mut(to_dir)?.live.insert(to_name.clone(), node);
         self.touch_dir(from_dir);
@@ -887,6 +1003,7 @@ impl Disk {
             to_dir,
             to_name,
             node,
+            moves_dir,
         });
         self.collect_garbage();
         Ok(())
@@ -1032,10 +1149,16 @@ impl Disk {
     }
 
     /// The sync of the directory at `path`: the journal up to its last change to the
-    /// directory.
+    /// directory, or in [`DirSync::Own`] the directory's changes so far.
     pub(crate) fn sync_dir(&self, path: &Path) -> io::Result<SyncPoint> {
         let id = self.lookup(path)?;
         self.dir(id)?;
+        if self.dir_sync == DirSync::Own {
+            return Ok(SyncPoint::Dir {
+                dir: id,
+                before: self.next_seq,
+            });
+        }
         let upto = self
             .journal
             .iter()
@@ -1093,8 +1216,60 @@ impl Disk {
                 self.journal_consumed += count as u64;
                 self.collect_garbage();
             }
+            SyncPoint::Dir { dir, before } => {
+                let covered = self.covered(dir, before);
+                let journal = std::mem::take(&mut self.journal);
+                for (change, durable) in journal.into_iter().zip(covered) {
+                    if durable {
+                        self.apply_durable(&change.op);
+                        made.push(change.number);
+                    } else {
+                        self.journal.push(change);
+                    }
+                }
+                self.journal_consumed += made.len() as u64;
+                self.collect_garbage();
+            }
         }
         made
+    }
+
+    /// Which changes of the journal a sync of the directory `dir` makes durable in
+    /// [`DirSync::Own`]: those that touch `dir` and come before `before`, and every earlier
+    /// change of each directory that one of them touches, and so on. One for each change.
+    ///
+    /// Walking from the latest change back, each directory has a bound: every change of it
+    /// below the bound is needed. A change that is needed raises the bound of each directory
+    /// it touches to itself; one that touches every directory raises them all.
+    fn covered(&self, dir: NodeId, before: u64) -> Vec<bool> {
+        let mut bound = BTreeMap::from([(dir, before)]);
+        // The highest bound, and the one that every directory has.
+        let (mut highest, mut everywhere) = (before, 0);
+        let mut covered = vec![false; self.journal.len()];
+        for (at, change) in self.journal.iter().enumerate().rev() {
+            let seq = change.seq;
+            let dirs = change.op.dirs();
+            let needed = seq < everywhere
+                || if change.op.touches_all() {
+                    seq < highest
+                } else {
+                    dirs.iter()
+                        .any(|d| bound.get(d).is_some_and(|&limit| seq < limit))
+                };
+            if !needed {
+                continue;
+            }
+            covered[at] = true;
+            if change.op.touches_all() {
+                everywhere = everywhere.max(seq);
+            }
+            for d in dirs {
+                let limit = bound.entry(d).or_insert(0);
+                *limit = (*limit).max(seq);
+                highest = highest.max(*limit);
+            }
+        }
+        covered
     }
 
     fn apply_durable(&mut self, op: &MetaOp) {
@@ -1117,6 +1292,7 @@ impl Disk {
                 to_dir,
                 to_name,
                 node,
+                ..
             } => {
                 if let Ok(dir) = self.dir_mut(*from_dir)
                     && dir.durable.get(from_name) == Some(node)
@@ -1274,18 +1450,24 @@ impl Disk {
         let issued = |number: u64| !never_issued.iter().any(|ops| ops.contains(&number));
         let journal = std::mem::take(&mut self.journal);
         self.journal_consumed += journal.len() as u64;
-        let upto = journal
-            .iter()
-            .position(|change| !issued(change.number))
-            .unwrap_or(journal.len());
-        let kept = rng.index(upto + 1);
-        for change in &journal[..kept] {
-            self.apply_durable(&change.op);
-        }
-        let mut changes = format!("kept {kept}/{upto} directory changes");
-        if upto < journal.len() {
-            let _ = write!(changes, ", {} after the cut", journal.len() - upto);
-        }
+        let changes = match self.dir_sync {
+            DirSync::Journal => {
+                let upto = journal
+                    .iter()
+                    .position(|change| !issued(change.number))
+                    .unwrap_or(journal.len());
+                let kept = rng.index(upto + 1);
+                for change in &journal[..kept] {
+                    self.apply_durable(&change.op);
+                }
+                let mut changes = format!("kept {kept}/{upto} directory changes");
+                if upto < journal.len() {
+                    let _ = write!(changes, ", {} after the cut", journal.len() - upto);
+                }
+                changes
+            }
+            DirSync::Own => self.survive_by_directory(&journal, issued, rng),
+        };
         let mut report = vec![changes];
 
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
@@ -1327,6 +1509,109 @@ impl Disk {
         }
         self.collect_garbage();
         report.join("; ")
+    }
+
+    /// Applies what a crash keeps of `journal`, the changes that no sync made durable, in
+    /// [`DirSync::Own`], and says what it kept. `issued` tells whether an operation was
+    /// issued.
+    ///
+    /// Each directory has the list of its changes, in order; a change of every directory is
+    /// in every list. The seed picks a prefix of each list, which ends before the list's
+    /// first change that was never issued. Then a change kept in one of its lists and not
+    /// in another cuts each of its lists before itself, until no change does: it survives
+    /// in all of its directories, or in none.
+    fn survive_by_directory(
+        &mut self,
+        journal: &[Logged],
+        issued: impl Fn(u64) -> bool,
+        rng: &mut SimRng,
+    ) -> String {
+        let mut lists: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+        for change in journal {
+            for dir in change.op.dirs() {
+                lists.entry(dir).or_default();
+            }
+        }
+        // Where each change is in the lists of its directories.
+        let mut places: Vec<Vec<(NodeId, usize)>> = Vec::with_capacity(journal.len());
+        for (at, change) in journal.iter().enumerate() {
+            let dirs = if change.op.touches_all() {
+                lists.keys().copied().collect()
+            } else {
+                change.op.dirs()
+            };
+            let mut here = Vec::with_capacity(dirs.len());
+            for dir in dirs {
+                if let Some(list) = lists.get_mut(&dir) {
+                    here.push((dir, list.len()));
+                    list.push(at);
+                }
+            }
+            places.push(here);
+        }
+        // How many changes of each list may survive, and how many do.
+        let mut limits = BTreeMap::new();
+        let mut keep = BTreeMap::new();
+        for (&dir, list) in &lists {
+            let limit = list
+                .iter()
+                .position(|&at| !issued(journal[at].number))
+                .unwrap_or(list.len());
+            limits.insert(dir, limit);
+            keep.insert(dir, rng.index(limit + 1));
+        }
+        let drawn = keep.clone();
+        let within = |counts: &BTreeMap<NodeId, usize>, (dir, place): &(NodeId, usize)| {
+            counts.get(dir).is_some_and(|count| place < count)
+        };
+        loop {
+            let mut shortened = false;
+            for here in &places {
+                let kept = here.iter().filter(|place| within(&keep, place)).count();
+                if kept == 0 || kept == here.len() {
+                    continue;
+                }
+                for (dir, place) in here {
+                    if let Some(count) = keep.get_mut(dir)
+                        && *count > *place
+                    {
+                        *count = *place;
+                        shortened = true;
+                    }
+                }
+            }
+            if !shortened {
+                break;
+            }
+        }
+        let (mut survived, mut eligible) = (0, 0);
+        for (change, here) in journal.iter().zip(&places) {
+            eligible += usize::from(here.iter().all(|place| within(&limits, place)));
+            if here.iter().all(|place| within(&keep, place)) {
+                self.apply_durable(&change.op);
+                survived += 1;
+            }
+        }
+        let by_dir: Vec<String> = keep
+            .iter()
+            .map(|(dir, count)| {
+                let limit = limits.get(dir).copied().unwrap_or(0);
+                match drawn.get(dir) {
+                    Some(first) if first != count => {
+                        format!("{dir}: {count}/{limit} shortened from {first}")
+                    }
+                    _ => format!("{dir}: {count}/{limit}"),
+                }
+            })
+            .collect();
+        let mut report = format!("kept {survived}/{eligible} directory changes");
+        if !by_dir.is_empty() {
+            let _ = write!(report, " (by directory {})", by_dir.join(", "));
+        }
+        if eligible < journal.len() {
+            let _ = write!(report, ", {} after the cut", journal.len() - eligible);
+        }
+        report
     }
 
     /// Forgets the nodes nothing can reach any more: not the live or durable tree, not the
