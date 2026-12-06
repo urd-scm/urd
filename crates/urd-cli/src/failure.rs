@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Serialize, Serializer};
 
+use crate::commands::status::ProblemEntry;
+
 /// How the process ends: the outcome as a script reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -67,11 +69,23 @@ pub enum Code {
     UnknownFormat,
     /// The repository holds something wrong, or lacks a part that it must have.
     DamagedRepository,
+    /// A commit was given a message with nothing in it.
+    EmptyMessage,
+    /// The working copy holds what can't be tracked, so it can't be recorded.
+    Problems,
+    /// A commit found no change to record.
+    NothingToCommit,
+    /// A file changed between the status of a command and its read of the file.
+    ChangedDuringRead,
+    /// The workspace moved between the status of a commit and its creation.
+    WorkspaceMoved,
+    /// The repository refused what a command sent it.
+    Rejected,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 18] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -84,6 +98,12 @@ impl Code {
         Self::InUse,
         Self::UnknownFormat,
         Self::DamagedRepository,
+        Self::EmptyMessage,
+        Self::Problems,
+        Self::NothingToCommit,
+        Self::ChangedDuringRead,
+        Self::WorkspaceMoved,
+        Self::Rejected,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -101,6 +121,12 @@ impl Code {
             Self::InUse => "in-use",
             Self::UnknownFormat => "unknown-format",
             Self::DamagedRepository => "damaged-repository",
+            Self::EmptyMessage => "empty-message",
+            Self::Problems => "problems",
+            Self::NothingToCommit => "nothing-to-commit",
+            Self::ChangedDuringRead => "changed-during-read",
+            Self::WorkspaceMoved => "workspace-moved",
+            Self::Rejected => "rejected",
         }
     }
 
@@ -117,8 +143,13 @@ impl Code {
             | Self::AlreadyARepository
             | Self::InsideRepository
             | Self::UnknownFormat
-            | Self::DamagedRepository => Exit::Error,
-            Self::InUse => Exit::Retry,
+            | Self::DamagedRepository
+            | Self::EmptyMessage
+            | Self::Problems
+            | Self::NothingToCommit => Exit::Error,
+            Self::WorkspaceMoved => Exit::Conflict,
+            Self::Rejected => Exit::Rejected,
+            Self::InUse | Self::ChangedDuringRead => Exit::Retry,
         }
     }
 }
@@ -264,6 +295,53 @@ pub enum Details {
         #[serde(serialize_with = "path_text")]
         path: PathBuf,
     },
+    /// Of `empty-message`: nothing.
+    EmptyMessage {},
+    /// Of `problems`.
+    Problems {
+        /// Each, as a status lists it.
+        problems: Vec<ProblemEntry>,
+    },
+    /// Of `nothing-to-commit`.
+    NothingToCommit {
+        /// The head of the workspace, which the working copy is the same as; `None` in a
+        /// repository without history.
+        head: Option<String>,
+    },
+    /// Of `changed-during-read`.
+    ChangedDuringRead {
+        /// The file, as a repository path.
+        path: String,
+    },
+    /// Of `workspace-moved`.
+    WorkspaceMoved {
+        /// The workspace.
+        workspace: String,
+        /// The version the command read, and expected to find.
+        expected: u64,
+        /// The workspace as it is now; `None` if there is none.
+        now: Option<WorkspaceEntry>,
+    },
+    /// Of `rejected`.
+    Rejected {
+        /// The rule broken, as a word: one of the engine's refusals (`missing-content`,
+        /// `wrong-size`, `unknown-parent`, `tree` and others), or `changeset-rules` when
+        /// the changes break a rule of changesets before they are sent.
+        reason: &'static str,
+        /// The id of the changeset refused, if the refusal is of one.
+        changeset: Option<String>,
+        /// The repository path at fault, if there is one.
+        path: Option<String>,
+    },
+}
+
+/// A workspace, as a document writes it: its head and its version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkspaceEntry {
+    /// The changeset it is at; `None` without history.
+    pub head: Option<String>,
+    /// The version of the workspace: what a creation expects.
+    pub version: u64,
 }
 
 pub(crate) fn path_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
@@ -300,6 +378,12 @@ impl Details {
             Self::InUse { .. } => Code::InUse,
             Self::UnknownFormat { .. } => Code::UnknownFormat,
             Self::DamagedRepository { .. } => Code::DamagedRepository,
+            Self::EmptyMessage {} => Code::EmptyMessage,
+            Self::Problems { .. } => Code::Problems,
+            Self::NothingToCommit { .. } => Code::NothingToCommit,
+            Self::ChangedDuringRead { .. } => Code::ChangedDuringRead,
+            Self::WorkspaceMoved { .. } => Code::WorkspaceMoved,
+            Self::Rejected { .. } => Code::Rejected,
         }
     }
 }

@@ -64,10 +64,16 @@ fn all_holds_every_code() {
             | Code::InsideRepository
             | Code::InUse
             | Code::UnknownFormat
-            | Code::DamagedRepository => {}
+            | Code::DamagedRepository
+            | Code::EmptyMessage
+            | Code::Problems
+            | Code::NothingToCommit
+            | Code::ChangedDuringRead
+            | Code::WorkspaceMoved
+            | Code::Rejected => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 12);
+    assert_eq!(Code::ALL.len(), 18);
 }
 
 #[test]

@@ -21,9 +21,10 @@ use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use urd_derive::Refusal as TreeRefusal;
 use urd_engine::{
-    Engine, Error as EngineError, MAX_LISTING, OpenError as EngineOpenError, RepoApi, Workspace,
-    WorkspaceName,
+    ChangesetRefusal, Engine, Error as EngineError, MAX_LISTING, OpenError as EngineOpenError,
+    Refusal, RepoApi, Workspace, WorkspaceName,
 };
 use urd_env::Env;
 use urd_local::{Local, OpenError as LocalOpenError, Options};
@@ -256,8 +257,9 @@ fn base_entry(entry: Entry) -> BaseEntry {
     }
 }
 
-/// What a failure of a call of the engine on the repository at `location` is: `io` if a
-/// store failed, `damaged-repository` otherwise.
+/// What a failure of a call of the engine on the repository at `location` is, but a lost
+/// race, which only a creation meets and handles: `io` if a store failed, `rejected` if the
+/// engine refused the call, `damaged-repository` otherwise.
 pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failure {
     match error {
         EngineError::Failed(_) => Failure::system(
@@ -265,7 +267,66 @@ pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failur
             &store_dir(location),
             error,
         ),
+        EngineError::Refused(refusal) => rejected(refusal),
         _ => damaged(error, store_dir(location)),
+    }
+}
+
+/// The hint of a failure that urd itself caused: a commit sends nothing that a repository
+/// refuses.
+pub(crate) const FAULT_HINT: &str =
+    "this is a fault of urd: the working copy and the repository are as they were";
+
+/// The failure of a call that the engine refused: `rejected`, with the rule broken as a
+/// word, and the changeset and the path at fault when the refusal names them.
+pub(crate) fn rejected(refusal: &Refusal) -> Failure {
+    let (reason, changeset, path) = match refusal {
+        Refusal::TooManyItems { .. } => ("too-many-items", None, None),
+        Refusal::TooManyBytes { .. } => ("too-many-bytes", None, None),
+        Refusal::NotAChangeList { .. } => ("not-a-change-list", None, None),
+        Refusal::EmptyBatch => ("empty-batch", None, None),
+        Refusal::Changeset { id, why, .. } => {
+            let (reason, path) = changeset_refusal(why);
+            (
+                reason,
+                Some(id.to_string()),
+                path.map(|path| path.as_str().to_owned()),
+            )
+        }
+        // A refusal of a later engine.
+        _ => ("other", None, None),
+    };
+    Failure::new(
+        format!("the repository refused the changeset: {refusal}"),
+        Some(FAULT_HINT.to_owned()),
+        Details::Rejected {
+            reason,
+            changeset,
+            path,
+        },
+    )
+}
+
+/// Why the engine refused a changeset, as a word, and the path at fault if there is one.
+fn changeset_refusal(why: &ChangesetRefusal) -> (&'static str, Option<&RepoPath>) {
+    match why {
+        ChangesetRefusal::TooLong { .. } => ("too-long", None),
+        ChangesetRefusal::Undecodable(_) => ("undecodable", None),
+        ChangesetRefusal::UnknownParent(_) => ("unknown-parent", None),
+        ChangesetRefusal::Snapshot => ("snapshot", None),
+        ChangesetRefusal::MissingNode(_) => ("missing-node", None),
+        ChangesetRefusal::ChangeList(_) => ("change-list", None),
+        ChangesetRefusal::MissingContent { path, .. } => ("missing-content", Some(path)),
+        ChangesetRefusal::WrongSize { path, .. } => ("wrong-size", Some(path)),
+        ChangesetRefusal::CopySource { path, .. } => ("copy-source", Some(path)),
+        ChangesetRefusal::Tree(
+            TreeRefusal::DeleteMissing { path }
+            | TreeRefusal::DeleteDirectory { path }
+            | TreeRefusal::BelowFile { path, .. }
+            | TreeRefusal::Nested { path, .. },
+        ) => ("tree", Some(path)),
+        // A refusal of a later engine.
+        _ => ("other", None),
     }
 }
 

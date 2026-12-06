@@ -12,6 +12,8 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
+pub mod spy;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -53,6 +55,7 @@ pub fn call(args: &[&str], cwd: &Path, vars: BTreeMap<String, OsString>) -> Call
         cwd: cwd.to_path_buf(),
         vars,
         stdout_is_terminal: false,
+        utc_offset_minutes: Some(0),
     }
 }
 
