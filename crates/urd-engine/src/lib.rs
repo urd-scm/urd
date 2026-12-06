@@ -132,12 +132,24 @@
 //! # Costs
 //!
 //! Putting the contents of one call joins their puts, in the task of the call: a store that
-//! groups its writes, as `urd-local` does, makes a few syncs for a thousand contents.
-//! Creating a changeset of `k` changed files reads the `k` contents whole (a store gives the
-//! length of an object only with its bytes), the tree nodes its changes touch, in
-//! proportion to `k` and to the depth of the tree, and a few graph records, in proportion
-//! to the logarithm of the history: never a number that grows with the tree or the history.
-//! A listing reads one node per level to find its place.
+//! groups its writes, as `urd-local` does, makes a few syncs for a thousand contents, where
+//! puts one after the other would make a thousand.
+//!
+//! Creating a changeset of `k` changed files reads:
+//!
+//! - each contents its changes name, once and whole: a store gives the length of an object
+//!   only with its bytes, so checking sizes costs the bytes of the contents, once per
+//!   creation;
+//! - the tree nodes its changes touch, in proportion to `k` and to the depth of the tree,
+//!   and it writes as many;
+//! - a sharded list three times, one node at a time: to check it, to check its files, and
+//!   to derive the tree;
+//! - a few records of derived values, its parents' among them, and a few keys of the state.
+//!
+//! Never a number that grows with the tree or with the history. Besides the objects and
+//! derived values, it writes one transaction per changeset of the batch, for its index
+//! entry, and one that moves the head. A listing reads one node per level to find its
+//! place.
 
 /// Whether the engine `$engine` has the deliberate bug `$bug`: always `false` without the
 /// feature `bugs`.
