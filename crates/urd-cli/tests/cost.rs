@@ -1,0 +1,216 @@
+//! What a status and a commit cost on a large working copy, in the simulation: files read,
+//! calls to the engine, syncs.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+
+mod support;
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use support::spy::{Spy, Trick};
+use support::{identity, init, mkdir, urd};
+use urd_cli::commands::commit::{self, What};
+use urd_cli::repository::Location;
+use urd_cli::{Exit, repo};
+use urd_env::sim::{EventKind, SimBuilder, SimEnv, Trace};
+use urd_env::{Env, File, Fs, OpenOptions};
+use urd_types::changeset::Person;
+
+/// The directories of the large working copy, and the files in each. The simulated disk
+/// slows down as it holds more files (each close of a file looks at every file), so the
+/// working copy is a thousand files: what is counted here is per call, per directory or
+/// fixed, not per file.
+const DIRS: usize = 50;
+const FILES_PER_DIR: usize = 20;
+
+/// Writes the large working copy in `w`: `DIRS` directories of `FILES_PER_DIR` small files,
+/// each with its own contents.
+async fn large(env: &SimEnv, w: &Path) {
+    let (fs, w) = (env.fs().clone(), w.to_path_buf());
+    env.blocking(move || {
+        for d in 0..DIRS {
+            let dir = w.join(format!("d{d:03}"));
+            fs.create_dir_all(&dir)?;
+            for f in 0..FILES_PER_DIR {
+                let file = fs.open(&dir.join(format!("f{f:02}")), &OpenOptions::create())?;
+                file.write_all_at(format!("file {d} {f}\n").as_bytes(), 0)?;
+                file.sync_data()?;
+            }
+            fs.sync_dir(&dir)?;
+        }
+        fs.sync_dir(&w)
+    })
+    .await
+    .unwrap();
+}
+
+/// Leaves a mark in the trace: the making of the directory `name`.
+async fn mark(env: &SimEnv, name: &str) {
+    mkdir(env, &Path::new("/marks").join(name)).await;
+}
+
+/// The disk events of `trace` between the marks `from` and `to`.
+fn between(trace: &Trace, from: &str, to: &str) -> Vec<String> {
+    let disk: Vec<&str> = trace
+        .events()
+        .iter()
+        .filter(|event| event.kind == EventKind::Disk)
+        .map(|event| event.detail.as_str())
+        .collect();
+    let at = |name: &str| {
+        let start = format!("create_dir_all /marks/{name}");
+        disk.iter()
+            .position(|detail| detail.starts_with(&start))
+            .unwrap()
+    };
+    disk[at(from)..at(to)]
+        .iter()
+        .map(|detail| (*detail).to_owned())
+        .collect()
+}
+
+/// Runs `test` as the one client of a simulation, and gives what it returned and the trace.
+/// A tick is 100 ms: the test sleeps minutes for its files to settle.
+fn traced<T: 'static>(
+    test: impl FnOnce(SimEnv) -> std::pin::Pin<Box<dyn Future<Output = T>>>,
+) -> (T, Trace) {
+    let mut sim = SimBuilder::new(11)
+        .tick(Duration::from_millis(100))
+        .duration(Duration::from_secs(3600))
+        .build();
+    let out = Rc::new(RefCell::new(None));
+    let result = out.clone();
+    sim.client("test", move |env| {
+        let run = test(env);
+        async move {
+            *result.borrow_mut() = Some(run.await);
+            Ok(())
+        }
+    })
+    .unwrap();
+    sim.run().unwrap();
+    let trace = sim.trace();
+    (out.borrow_mut().take().unwrap(), trace)
+}
+
+/// A commit of a thousand small new files, then a status of the same files.
+#[test]
+fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
+    let ((stats, listings, dirs), trace) = traced(|env| {
+        Box::pin(async move {
+            let w = PathBuf::from("/w");
+            init(&env, &w).await;
+            large(&env, &w).await;
+            // Long enough for every file to settle before the commit reads it.
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            mark(&env, "commit").await;
+            let ran = urd(&env, &w, &identity(), &["commit", "-m", "large"]).await;
+            assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+            mark(&env, "status").await;
+            let location = Location::of_top(w);
+            let opened = repo::open(&env, &location).await.unwrap();
+            let spy = Spy::new(&opened.engine, Trick::None);
+            let mut warnings = Vec::new();
+            let scanned = repo::scan(&env, &spy, &location, &mut warnings)
+                .await
+                .unwrap();
+            opened.local.close().await.unwrap();
+            mark(&env, "end").await;
+            assert_eq!(scanned.status.changes, []);
+            (scanned.status.stats, spy.calls().list_dir, DIRS + 1)
+        })
+    });
+
+    // The status after: no file read, one listing of each directory of the base.
+    assert_eq!(stats.read, 0, "{stats:?}");
+    assert_eq!(stats.trusted, (DIRS * FILES_PER_DIR) as u64);
+    assert_eq!(listings, dirs as u64);
+
+    // The commit: a fixed number of syncs, and one per directory. Measured: 73 for 50
+    // directories. Of them, 54 are of the segment of objects: one as it is made, one for
+    // all contents, one for the change lists, and 51 that the engine makes as it derives
+    // the new tree at the creation, one for each directory and one for the top; 14 are of
+    // the store's metadata, 2 of the stat cache, and 3 of directories.
+    let events = between(&trace, "commit", "status");
+    let syncs = events
+        .iter()
+        .filter(|detail| detail.starts_with("sync ") || detail.starts_with("sync_dir "))
+        .count();
+    println!(
+        "syncs of a commit of {} files: {syncs}",
+        DIRS * FILES_PER_DIR
+    );
+    assert!(syncs <= 23 + DIRS, "{syncs} syncs");
+    // A commit puts all its contents in one call, and its change lists in another.
+    let puts = events
+        .iter()
+        .filter(|detail| detail.starts_with("write /w/.urd/store/objects/"))
+        .count();
+    assert!(puts <= 3 + DIRS + 1, "{puts} writes of objects");
+}
+
+/// A commit whose new files hold contents the engine has reads none of them again, and puts
+/// only the contents it lacks.
+#[test]
+fn a_commit_reads_no_contents_that_the_engine_has() {
+    let ((first, second), trace) = traced(|env| {
+        Box::pin(async move {
+            let w = PathBuf::from("/w");
+            init(&env, &w).await;
+            for name in ["a", "b", "c"] {
+                support::write(&env, &w.join("orig").join(name), name.as_bytes()).await;
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let location = Location::of_top(w.clone());
+            let first = commit_with_spy(&env, &location, "first").await;
+            // Copies of what the engine has, and one new content.
+            for name in ["a", "b", "c"] {
+                support::write(&env, &w.join("copy").join(name), name.as_bytes()).await;
+            }
+            support::write(&env, &w.join("copy").join("d"), b"d").await;
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            mark(&env, "second").await;
+            let second = commit_with_spy(&env, &location, "second").await;
+            mark(&env, "end").await;
+            (first, second)
+        })
+    });
+    // The first commit puts each of its three contents, once.
+    assert_eq!((first.asked, first.put), (3, 3));
+    // The second asks about its four, and puts the one the engine lacks.
+    assert_eq!((second.asked, second.put), (4, 1));
+    // Its reads of the working copy: the status reads each new file once, and the commit
+    // reads the one content to put again, to check it: five in all.
+    let reads = between(&trace, "second", "end")
+        .iter()
+        .filter(|detail| detail.starts_with("open /w/copy/"))
+        .count();
+    assert_eq!(reads, 5);
+}
+
+/// A commit through the engine behind a [`Spy`]: the calls it made.
+async fn commit_with_spy(env: &SimEnv, location: &Location, message: &str) -> support::spy::Calls {
+    let opened = repo::open(env, location).await.unwrap();
+    let spy = Spy::new(&opened.engine, Trick::None);
+    let mut warnings = Vec::new();
+    let what = What {
+        message: message.to_owned(),
+        author: Person {
+            name: "Ada Lovelace".to_owned(),
+            email: "ada@example.com".to_owned(),
+        },
+        offset: Some(0),
+    };
+    let made = commit::commit(env, &spy, location, &location.top, what, &mut warnings).await;
+    opened.local.close().await.unwrap();
+    made.unwrap();
+    spy.calls()
+}
