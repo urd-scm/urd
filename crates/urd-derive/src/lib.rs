@@ -158,6 +158,17 @@
 //! the number of files in the tree. Besides, it reads each node of a sharded list of
 //! changes once, the changeset twice, and the mappings of its parents.
 //!
+//! The tests hold it to that bound on a tree of 100,000 files, paths of three components at
+//! most, one directory of which holds 50,000 entries in three levels (`p = l = 3`). Counted
+//! there, in objects of the tree:
+//!
+//! | Changes | Read | Written |
+//! |---|---|---|
+//! | one file changed at the bottom of the tree | 3 | 3 |
+//! | one file added to the large directory | 4 | 4 |
+//! | ten files changed or deleted, spread over the tree | 18 | 18 |
+//! | one file in a new directory at the root | 1 | 2 |
+//!
 //! The bound is the update's: a directory whose names make its cuts never fall on the old
 //! ones again, which [`shard`](urd_types::shard) describes, costs one update of it as much
 //! as reading it and building it again.
