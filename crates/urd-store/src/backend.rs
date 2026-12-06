@@ -165,8 +165,10 @@ impl std::fmt::Debug for Stored {
 }
 
 /// Checks an object given to [`put`](ObjectBackend::put) as promise 2 says: its length
-/// first, which costs nothing, then its hash. Every implementation calls this before
-/// storing anything, so that all refuse alike.
+/// first, which costs nothing, then its hash. Every implementation refuses as this does
+/// before storing anything, so that all refuse alike: most call it; one whose storage
+/// hashes the bytes anyway may check the length the same way and leave the hash to it,
+/// with the same errors, so as to hash each object once.
 ///
 /// # Errors
 ///
