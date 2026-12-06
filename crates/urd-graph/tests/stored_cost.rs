@@ -1,11 +1,15 @@
-//! The cost of computing records over a source of records, counted in records read from
-//! the source.
+//! The cost of computing records and of the queries over a source of records, counted in
+//! records read from the source.
 //!
-//! The record of a changeset with one parent reads at most two records beyond the parent's
-//! own, and that of a merge a small multiple of log2 of the depth. Each record is read at
-//! most once, and the source of these tests fails the test on a second read. The depth of a
+//! On a line of `n` changesets, each query must read a number of records bounded by a
+//! small multiple of log2(n). The bounds are
+//! those of the dense graph's (see `cost.rs`), adjusted: a query reads each record at most
+//! once, and the source of these tests fails the test on a second read; and the depth of a
 //! jump target depends only on the depth, so a search along the jump pointers to a given
-//! depth reads only the nodes it goes to, one record per step.
+//! depth reads only the nodes it goes to, one record per step, where the dense graph
+//! visits two (the jump target, and the parent when the search doesn't jump). A search to
+//! a generation still reads the jump target to test it, and the parent when it doesn't
+//! jump: two records per step.
 //!
 //! A search along the jump pointers from depth `d` takes at most 3·⌈log2(d + 1)⌉ steps, and
 //! at most ⌈log2(d + 1)⌉ to the root.
@@ -21,7 +25,7 @@ mod sources;
 use std::sync::OnceLock;
 
 use urd_graph::Graph;
-use urd_graph::stored::{Record, new_record};
+use urd_graph::stored::{Record, first_parent_ancestor, is_ancestor, merge_bases, new_record};
 use urd_types::Hash;
 use urd_types::id::ChangesetId;
 
@@ -84,6 +88,11 @@ impl Line {
     fn log(&self) -> u64 {
         u64::from(self.len.next_power_of_two().trailing_zeros())
     }
+
+    /// The graph as a source that counts reads and fails on a second read of one record.
+    fn source(&self) -> Strict<&Graph> {
+        Strict::new(&self.graph)
+    }
 }
 
 /// The line of a million nodes, built once for all the tests of this file.
@@ -124,11 +133,71 @@ fn new_record_cost(graph: &Graph, parents: &[ChangesetId]) -> (Record, u64) {
     (record, source.count())
 }
 
-/// Checks the cost of the records of new changesets on `line` against their bounds.
+/// Checks the cost of each query on `line` against its bound.
 fn check_costs(line: &Line) -> Costs {
     let log = line.log();
-    let tip = line.tip();
+    let (root, tip) = (id(0), line.tip());
     let mut costs = Costs::default();
+
+    // The two arguments; then one search along the skip tree, which on a line is the line
+    // itself, from the tip to the root: jumps only, one read each.
+    let mut source = line.source();
+    assert!(now(is_ancestor(&mut source, root, tip)).unwrap());
+    costs.check("is_ancestor(root, tip)", source.count(), log + 2);
+
+    // The generations alone answer.
+    let mut source = line.source();
+    assert!(!now(is_ancestor(&mut source, tip, root)).unwrap());
+    costs.check("is_ancestor(tip, root)", source.count(), 2);
+
+    // A search that stops halfway: at most 3·log steps of two reads.
+    let middle = id(line.len / 2 + 12_345);
+    let mut source = line.source();
+    assert!(now(is_ancestor(&mut source, middle, tip)).unwrap());
+    costs.check("is_ancestor(middle, tip)", source.count(), 6 * log + 2);
+
+    // One search along the first-parent chain, to the root: jumps only.
+    let mut source = line.source();
+    let answer = now(first_parent_ancestor(&mut source, tip, line.len - 1)).unwrap();
+    assert_eq!(answer, Some(root));
+    costs.check(
+        "first_parent_ancestor(tip, len - 1)",
+        source.count(),
+        log + 1,
+    );
+
+    // Anywhere else on the chain: at most 3·log steps of one read.
+    let mut source = line.source();
+    let answer = now(first_parent_ancestor(&mut source, tip, 777_777)).unwrap();
+    assert_eq!(answer, Some(id(line.len - 1 - 777_777)));
+    costs.check(
+        "first_parent_ancestor(tip, 777_777)",
+        source.count(),
+        3 * log + 1,
+    );
+
+    // Beyond the root: the record of the argument alone.
+    let mut source = line.source();
+    assert_eq!(
+        now(first_parent_ancestor(&mut source, tip, line.len)),
+        Ok(None)
+    );
+    costs.check("first_parent_ancestor(tip, len)", source.count(), 1);
+
+    // Three searches: the tip down to the depth of the branch, at most 3·log steps of one
+    // read; both up to their nearest common ancestor in the skip tree, a few steps of two
+    // reads, since the branch is short; then the tip lowered to the generation of the
+    // branch, at most 3·log steps of two reads. Then the two-colour search walks the
+    // branch and the line beside it, down to the fork: one read per node, for at most
+    // BRANCH nodes a side.
+    let mut source = line.source();
+    let answer = now(merge_bases(&mut source, tip, line.branch_tip())).unwrap();
+    assert_eq!(answer, vec![id(FORK)]);
+    costs.check(
+        "merge_bases(tip, branch tip)",
+        source.count(),
+        9 * log + 2 * BRANCH + 8,
+    );
 
     // One parent: at most the jump target of the parent on each tree. On a line the two
     // trees are one, and so are the two jump targets: one read.
@@ -154,7 +223,7 @@ fn check_costs(line: &Line) -> Costs {
 }
 
 #[test]
-fn new_records_on_a_line_of_a_million_read_few_records() {
+fn queries_on_a_line_of_a_million_read_few_records() {
     check_costs(million()).print();
 }
 

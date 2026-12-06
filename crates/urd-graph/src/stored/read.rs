@@ -1,6 +1,7 @@
 //! Reading records for one query: each record at most once, each checked against the record
 //! that names it, and the walks along the first-parent tree and the skip tree over them.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -20,6 +21,11 @@ pub(crate) struct Node {
 impl Node {
     pub(crate) fn generation(&self) -> u64 {
         self.record.generation
+    }
+
+    /// The node's place in the order of results: generation descending, then id ascending.
+    pub(crate) fn key(&self) -> (Reverse<u64>, ChangesetId) {
+        (Reverse(self.generation()), self.id)
     }
 
     fn depth(&self, tree: Tree) -> u64 {
@@ -67,6 +73,15 @@ impl Reader {
         Ok(Some(node))
     }
 
+    /// The record of `id`, given to the query: [`QueryError::Unknown`] if it has none.
+    pub(crate) async fn argument<R: Records>(
+        &mut self,
+        source: &mut R,
+        id: ChangesetId,
+    ) -> Result<Node, QueryError<R::Error>> {
+        self.read(source, id).await?.ok_or(QueryError::Unknown(id))
+    }
+
     /// The record of `id`, which the record of `needed_by` names: [`QueryError::Missing`]
     /// if it has none.
     async fn named<R: Records>(
@@ -112,6 +127,32 @@ impl Reader {
         if down { Ok(next) } else { Err(inconsistent()) }
     }
 
+    /// The parents of `node`, first parent first, checked: each of a lower generation, the
+    /// highest exactly one below, and the first one level up the first-parent tree.
+    pub(crate) async fn parents<R: Records>(
+        &mut self,
+        source: &mut R,
+        node: &Node,
+    ) -> Result<Vec<Node>, QueryError<R::Error>> {
+        let mut parents = Vec::with_capacity(node.record.parents.len());
+        for &parent in &node.record.parents {
+            parents.push(self.named(source, parent, node.id).await?);
+        }
+        let generation = parents
+            .iter()
+            .map(Node::generation)
+            .max()
+            .map_or(Some(1), |highest| highest.checked_add(1));
+        let first_down = parents.first().is_none_or(|first| {
+            node.depth(Tree::FirstParent).checked_sub(1) == Some(first.depth(Tree::FirstParent))
+        });
+        if generation == Some(node.generation()) && first_down {
+            Ok(parents)
+        } else {
+            Err(QueryError::Inconsistent { id: node.id })
+        }
+    }
+
     /// The ancestor of `start` at `depth` in `tree`, which is at most the depth of `start`.
     ///
     /// Jumps when the jump stays at or above `depth`, else steps to the parent. The depth
@@ -133,6 +174,42 @@ impl Reader {
             };
         }
         Ok(at)
+    }
+
+    /// The farthest ancestor of `start` in the skip tree whose generation is at least
+    /// `floor`, as are all the nodes between them. The generation of `start` is at least
+    /// `floor`.
+    ///
+    /// The search of [`Self::ancestor_at_depth`], with the test on generations in place of
+    /// the one on depths: it reads the jump target to test it, and the parent when it does
+    /// not jump.
+    pub(crate) async fn climb<R: Records>(
+        &mut self,
+        source: &mut R,
+        start: Node,
+        floor: u64,
+    ) -> Result<Node, QueryError<R::Error>> {
+        let mut at = start;
+        loop {
+            let Some(up) = at.record.skip_parent else {
+                return Ok(at);
+            };
+            // Generations decrease along the tree, so the test holds on a path up from
+            // `start`: if it holds on the jump target, it holds on every node in between.
+            let skew = self.jump(source, Tree::Skip, &at).await?;
+            if skew.generation() >= floor {
+                at = skew;
+                continue;
+            }
+            if skew.id == up {
+                return Ok(at);
+            }
+            let parent = self.up(source, Tree::Skip, &at).await?;
+            if parent.generation() < floor {
+                return Ok(at);
+            }
+            at = parent;
+        }
     }
 
     /// The nearest common ancestor of `a` and `b` in `tree`, or `None` if they sit in

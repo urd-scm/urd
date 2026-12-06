@@ -207,50 +207,58 @@
 //!
 //! A [`Graph`] suits a server that keeps the history it serves often. A command that
 //! starts, asks one question and exits should not load a million changesets to learn
-//! whether one is an ancestor of another. So the graph can also be answered from a
-//! **source** of records, [`stored::Records`], which gives the stored record of one
-//! changeset at a time: a store on disk or across a network, a map in memory, or a
-//! [`Graph`] itself, so that one code can answer both ways. A source answers with a future,
-//! since it may wait for a disk or a network; what reads from it is `async`, needs no
-//! executor of its own, and gives futures that are `Send` when the source is.
+//! whether one is an ancestor of another. So the queries also run over a **source** of
+//! records, [`stored::Records`], which gives the stored record of one changeset at a time:
+//! a store on disk or across a network, a map in memory, or a [`Graph`] itself, so that
+//! one code can answer both ways. A source answers with a future, since it may wait for a
+//! disk or a network; the queries are `async`, need no executor of their own, and give
+//! futures that are `Send` when the source is.
 //!
-//! [`stored::new_record`] gives the record of a new changeset from its parents' records,
-//! which the caller holds already, reading from the source only what else it needs.
-//! Computed this way, parents before children, in any order that puts parents first, the
-//! records are those of the graph.
+//! [`stored::is_ancestor`], [`stored::first_parent_ancestor`] and [`stored::merge_bases`]
+//! take a source and ids, and give ids. They run the algorithms above, whose proofs do not
+//! depend on how nodes are numbered: for any graph and any arguments, each gives exactly
+//! what the same query of a [`Graph`] gives, in the same order. [`stored::new_record`]
+//! gives the record of a new changeset from its parents' records, which the caller holds
+//! already, reading from the source only what else it needs. Computed this way, parents
+//! before children, in any order that puts parents first, the records are those of the
+//! graph.
 //!
-//! What reads from a source reads each record at most once, and keeps what it read while
-//! it runs. Nothing is kept from one call to the next: a cache across calls is the
-//! caller's, and a source can be one. The depth of a jump target depends only on the depth
-//! (see [jump pointers](#jump-pointers)), so a search along the jump pointers to a given
-//! depth needs no record to choose between jumping and stepping: it reads only the nodes it
-//! goes to.
+//! A query reads each record at most once, and keeps what it read while it runs. Nothing is
+//! kept from one query to the next: a cache across queries is the caller's, and a source
+//! can be one. The depth of a jump target depends only on the depth (see
+//! [jump pointers](#jump-pointers)), so a search along the jump pointers to a given depth
+//! needs no record to choose between jumping and stepping: it reads only the nodes it goes
+//! to. A search to a generation reads the jump target to test it, and the parent when it
+//! does not jump.
 //!
 //! **Cost**, in records read from the source, on a line of `n` changesets, with `L` for
 //! ⌈log2(n)⌉; the tests assert these bounds on a line of a million:
 //!
-//! | Call | Records read |
+//! | Query | Records read |
 //! |---|---|
-//! | `new_record`, one parent | at most 2: on each tree, the jump target of the parent, when the new jump goes past it |
-//! | `new_record`, a merge | the walks to the nearest common ancestor of the parents in the skip tree: one parent brought down to the depth of the other, at most 3·L steps of one record, then both up, two records a step; and the jump target of that ancestor |
+//! | `new_record`, one parent | at most 2: on each tree, the jump target of the parent, when the new jump goes past it; 1 on a line, where the two trees are one |
+//! | `new_record`, a merge | the walks to the nearest common ancestor of the parents in the skip tree: one parent brought down to the depth of the other, at most 3·L steps of one record, then both up together, two records a step; and the jump target of that ancestor |
+//! | `is_ancestor` | the two arguments, then one search along the skip tree: at most 3·L steps of two records, and L to the root |
+//! | `first_parent_ancestor` | the argument, then one search along the first-parent tree: at most 3·L steps of one record, and L to the root |
+//! | `merge_bases` | the two arguments; their nearest common ancestor in the skip tree, as for a merge; each side lowered to the lower generation, at most 3·L steps of two records; then one record per changeset the two-colour search takes |
 //!
 //! # Why any source ends
 //!
-//! Records come from a disk or a network, and may be wrong. Whatever reads from a source
-//! checks each record it reads ([`stored::Record::check`]), and each hop it makes, with what
-//! the two records say:
+//! Records come from a disk or a network, and may be wrong. A query checks each record it
+//! reads ([`stored::Record::check`]), and each hop it makes, with what the two records say:
 //!
 //! - a step to a parent goes to a lower generation, and the highest parent is exactly one
 //!   below; a step up a tree goes one level up;
 //! - a jump goes to a lower generation, and to the depth that the depth gives.
 //!
-//! Otherwise it fails with [`stored::QueryError::Inconsistent`]. So every hop goes strictly
-//! down, to a lower generation, and on a tree to a lower depth: nothing meets a changeset
-//! twice on one path, whatever the records say, and a search along a tree takes at most
-//! about 3·64 steps. Each record is read at most once: over a source of `k` records, at most
-//! `k` are read, and every call ends, with an error or an answer. An answer from wrong
-//! records may be wrong; it only ends. A source that makes up records without end could make
-//! a call read as many records as the generations it is given say.
+//! Otherwise the query fails with [`stored::QueryError::Inconsistent`]. So every hop of
+//! every query goes strictly down, to a lower generation, and on a tree to a lower depth: a
+//! query never meets a changeset twice on one path, whatever the records say, and a search
+//! along a tree takes at most about 3·64 steps. A query reads each record at most once:
+//! over a source of `k` records, it reads at most `k`, and ends, with an error or an
+//! answer. An answer from wrong records may be wrong; it only ends. A source that makes up
+//! records without end could make a query read as many records as the generations it is
+//! given say.
 
 mod ancestry;
 mod error;
