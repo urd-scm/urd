@@ -47,6 +47,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-cli/**"
 
+"area: engine":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-engine/**"
+
 "area: git":
   - changed-files:
       - any-glob-to-any-file: "crates/urd-git/**"
