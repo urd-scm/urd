@@ -299,8 +299,15 @@
 //! are the same items, so each level above falls into step the same way. A difference then
 //! costs the nodes on its path, one per level on each side, and one more where it moved a cut:
 //! for two versions of a directory of depth `d` that differ by `k` entries far apart, about
-//! `2 × d × k` objects, fewer when differences share nodes. Two directories that share no node
-//! are read whole, as are two versions whose cuts never fall in step again (see "Updating").
+//! `2 × d × k` objects, fewer when differences share nodes. On a directory of 100,000 entries,
+//! of depth 3, one change reads 6 objects, 3 on each side, and 7 when it moves a cut; ten
+//! changes far apart read 30, and ten side by side 6. The tests hold one difference to at most
+//! `2 × d + 2` objects, and `k` of them to `2 × d × k`.
+//!
+//! Two directories that share no node are read whole, as are two versions whose cuts never
+//! fall in step again (see "Updating"): a directory of 4,000 names that make no natural cut,
+//! or of 1,500 names that all pass the hash test with entries of one size, is read whole on
+//! both sides for one entry put or removed near its start.
 //!
 //! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
 //! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded

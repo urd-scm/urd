@@ -1,0 +1,709 @@
+//! Comparing stored trees ([`tree::diff`], [`tree::diff_async`]): the items are what comparing
+//! the lists of entries gives, the objects read are exactly the nodes of each layout that the
+//! other does not hold, and errors say on which side an object is wrong.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::{Pin, pin};
+use std::task::{Context, Poll, Waker};
+
+use urd_types::Hash;
+use urd_types::changeset::FileKind;
+use urd_types::id::{ContentId, TreeId};
+use urd_types::object::Object;
+use urd_types::path::Name;
+use urd_types::shard::{Change, DiffError, Fetch, ReadError, Side, boundary_hash, threshold};
+use urd_types::tree::{self, Entry, Tree, TreeRoot, TreeShard};
+
+// A store that counts what it is asked for, and may fail or wait.
+
+/// Why the store failed: at which fetch, counted from 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Failed(usize);
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the store failed at fetch {}", self.0)
+    }
+}
+
+impl std::error::Error for Failed {}
+
+type Objects = BTreeMap<Hash, Vec<u8>>;
+
+#[derive(Clone, Default)]
+struct Store {
+    objects: Objects,
+    /// The hashes asked for, in order.
+    asked: Vec<Hash>,
+    /// The fetch that fails, counted from 0.
+    fail_at: Option<usize>,
+    /// Whether each fetch waits once.
+    wait: bool,
+}
+
+impl Store {
+    fn of(objects: &Objects) -> Self {
+        Self {
+            objects: objects.clone(),
+            ..Self::default()
+        }
+    }
+}
+
+impl Fetch for Store {
+    type Error = Failed;
+
+    fn fetch(
+        &mut self,
+        hash: Hash,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Failed>> + Send {
+        let n = self.asked.len();
+        self.asked.push(hash);
+        let result = if self.fail_at == Some(n) {
+            Err(Failed(n))
+        } else {
+            Ok(self.objects.get(&hash).cloned())
+        };
+        Later {
+            value: Some(result),
+            wait: self.wait,
+        }
+    }
+}
+
+/// A future that, if `wait`, is not ready at its first poll, and is at the next.
+struct Later<T> {
+    value: Option<T>,
+    wait: bool,
+}
+
+impl<T: Unpin> Future for Later<T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        if self.wait {
+            self.wait = false;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(self.value.take().unwrap())
+    }
+}
+
+/// Runs a future to its end, and returns its output and the number of times it waited.
+fn run<T>(future: impl Future<Output = T>) -> (T, usize) {
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    for waits in 0..10_000_000 {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+            return (value, waits);
+        }
+    }
+    panic!("the future never ended");
+}
+
+// Trees.
+
+fn name(s: &str) -> Name {
+    Name::new(s).unwrap()
+}
+
+/// The entry of the `i`-th name of the generated directories.
+fn nth_entry(i: u32) -> Entry {
+    Entry::File {
+        content: ContentId::of(&i.to_le_bytes()),
+        size: u64::from(i),
+        kind: FileKind::Regular,
+    }
+}
+
+/// Another entry, of the same size as `entry`.
+fn same_size(entry: &Entry) -> Entry {
+    match *entry {
+        Entry::File {
+            content,
+            size,
+            kind,
+        } => Entry::File {
+            content: ContentId::of(content.hash().as_bytes()),
+            size,
+            kind,
+        },
+        Entry::Dir { .. } => panic!("the generated directories hold files"),
+    }
+}
+
+/// A directory of `n` files named from a counter: `f0`, `f1`, ...
+fn generated(n: u32) -> Tree {
+    Tree {
+        entries: (0..n)
+            .map(|i| (name(&format!("f{i}")), nth_entry(i)))
+            .collect(),
+    }
+}
+
+/// A tree, and a store that holds it.
+#[derive(Clone)]
+struct Stored {
+    tree: Tree,
+    id: TreeId,
+    objects: Objects,
+}
+
+fn stored(tree: Tree) -> Stored {
+    let mut objects = Objects::new();
+    let id = tree.build(|object| {
+        objects.insert(object.hash, object.bytes);
+    });
+    Stored { tree, id, objects }
+}
+
+/// `old` with the entries `edits` puts or removes, stored.
+fn edited(old: &Stored, edits: &[(Name, Option<Entry>)]) -> Stored {
+    let mut tree = old.tree.clone();
+    for (name, entry) in edits {
+        match entry {
+            Some(entry) => tree.entries.insert(name.clone(), *entry),
+            None => tree.entries.remove(name),
+        };
+    }
+    stored(tree)
+}
+
+/// `old` with the entries `names` changed to others of the same size.
+fn changed_all(old: &Stored, names: &[String]) -> Stored {
+    let mut edits: Vec<(Name, Option<Entry>)> = names
+        .iter()
+        .map(|name| {
+            let entry = same_size(&old.tree.entries[name.as_str()]);
+            (self::name(name), Some(entry))
+        })
+        .collect();
+    edits.sort_by(|(a, _), (b, _)| a.cmp(b));
+    edited(old, &edits)
+}
+
+/// `old` with the entry `name` changed to another of the same size.
+fn changed(old: &Stored, name: &str) -> Stored {
+    changed_all(old, &[name.to_owned()])
+}
+
+/// The names of ten entries far apart in [`large`].
+fn spread() -> Vec<String> {
+    (0..10)
+        .map(|i| format!("f{}", i * 10_000 + 5_000))
+        .collect()
+}
+
+/// The nodes of a stored tree, its root included.
+fn nodes(id: TreeId, objects: &Objects) -> BTreeSet<Hash> {
+    let mut nodes = BTreeSet::from([id.hash()]);
+    let mut level = match TreeRoot::from_bytes(&objects[&id.hash()]).unwrap() {
+        TreeRoot::Flat(_) => return nodes,
+        TreeRoot::Sharded { pointers, .. } => pointers,
+    };
+    while !level.is_empty() {
+        let mut below = Vec::new();
+        for pointer in &level {
+            nodes.insert(pointer.shard.hash());
+            if let TreeShard::Pointers { pointers, .. } =
+                TreeShard::from_bytes(&objects[&pointer.shard.hash()]).unwrap()
+            {
+                below.extend(pointers);
+            }
+        }
+        level = below;
+    }
+    nodes
+}
+
+/// The number of levels of a stored tree: 1 if it is flat.
+fn depth(stored: &Stored) -> usize {
+    let root = TreeRoot::from_bytes(&stored.objects[&stored.id.hash()]).unwrap();
+    usize::from(root.level()) + 1
+}
+
+/// What comparing two lists of entries gives.
+fn compare_lists(before: &Tree, after: &Tree) -> Vec<(Name, Change<Entry>)> {
+    let names: BTreeSet<&Name> = before.entries.keys().chain(after.entries.keys()).collect();
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let change = match (before.entries.get(name), after.entries.get(name)) {
+                (Some(a), Some(b)) if a == b => return None,
+                (Some(&a), Some(&b)) => Change::Changed {
+                    before: a,
+                    after: b,
+                },
+                (Some(&a), None) => Change::Removed(a),
+                (None, Some(&b)) => Change::Added(b),
+                (None, None) => return None,
+            };
+            Some((name.clone(), change))
+        })
+        .collect()
+}
+
+/// Every item a comparison gives, and the error it ends with, if any.
+type Outcome = (Vec<(Name, Change<Entry>)>, Option<DiffError<Failed>>);
+
+/// Compares `before` and `after` with `store`, to the end or the first error.
+fn diff(before: Option<TreeId>, after: Option<TreeId>, store: &mut Store) -> Outcome {
+    let mut diff = tree::diff_async(before, after, store);
+    let mut items = Vec::new();
+    loop {
+        match run(diff.next()).0 {
+            Some(Ok(item)) => items.push(item),
+            Some(Err(error)) => {
+                // After an error, a comparison gives nothing more.
+                assert!(run(diff.next()).0.is_none());
+                return (items, Some(error));
+            }
+            None => return (items, None),
+        }
+    }
+}
+
+/// Compares two stored trees both ways, and checks the laws: the items are what comparing the
+/// two lists gives, the function form gives what the `async` one gives, and the objects read
+/// are exactly the nodes of each layout that the other does not hold, each once. Returns the
+/// number of objects read.
+fn check(before: &Stored, after: &Stored) -> usize {
+    let mut objects = before.objects.clone();
+    objects.extend(after.objects.clone());
+    let expected: BTreeSet<Hash> = if before.id == after.id {
+        BTreeSet::new()
+    } else {
+        let (a, b) = (nodes(before.id, &objects), nodes(after.id, &objects));
+        a.symmetric_difference(&b).copied().collect()
+    };
+    let mut reads = None;
+    for (a, b) in [(before, after), (after, before)] {
+        let mut store = Store::of(&objects);
+        let (items, error) = diff(Some(a.id), Some(b.id), &mut store);
+        assert_eq!(error, None);
+        assert_eq!(items, compare_lists(&a.tree, &b.tree));
+        let read: BTreeSet<Hash> = store.asked.iter().copied().collect();
+        assert_eq!(read.len(), store.asked.len(), "an object read twice");
+        assert_eq!(
+            read, expected,
+            "not exactly the nodes one layout holds and the other does not"
+        );
+        let function: Result<Vec<_>, _> =
+            tree::diff(Some(a.id), Some(b.id), |hash| objects.get(&hash).cloned()).collect();
+        assert_eq!(function, Ok(items));
+        reads = Some(store.asked.len());
+    }
+    reads.unwrap()
+}
+
+/// A put of a new entry at `name`.
+fn put(s: &str, i: u32) -> (Name, Option<Entry>) {
+    (name(s), Some(nth_entry(i)))
+}
+
+// The law, case by case.
+
+#[test]
+fn equal_trees_read_nothing() {
+    for n in [0, 100, 5_000, 100_000] {
+        let stored = stored(generated(n));
+        assert_eq!(check(&stored, &stored), 0);
+    }
+    // Nothing against nothing.
+    let mut store = Store::default();
+    assert_eq!(diff(None, None, &mut store), (Vec::new(), None));
+    assert_eq!(store.asked, []);
+}
+
+#[test]
+fn nothing_against_a_directory_and_back() {
+    for n in [0, 100, 5_000, 20_000] {
+        let stored = stored(generated(n));
+        let all: Vec<(Name, Change<Entry>)> = stored
+            .tree
+            .entries
+            .iter()
+            .map(|(name, entry)| (name.clone(), Change::Added(*entry)))
+            .collect();
+        let mut store = Store::of(&stored.objects);
+        assert_eq!(diff(None, Some(stored.id), &mut store), (all, None));
+        let read: BTreeSet<Hash> = store.asked.iter().copied().collect();
+        assert_eq!(read, nodes(stored.id, &stored.objects));
+        assert_eq!(read.len(), store.asked.len());
+        let mut store = Store::of(&stored.objects);
+        let (items, error) = diff(Some(stored.id), None, &mut store);
+        assert_eq!(error, None);
+        assert!(
+            items
+                .iter()
+                .all(|(name, change)| *change == Change::Removed(stored.tree.entries[name]))
+        );
+        assert_eq!(items.len(), stored.tree.entries.len());
+    }
+}
+
+#[test]
+fn a_flat_directory_against_a_sharded_one() {
+    let flat = stored(generated(100));
+    assert_eq!(depth(&flat), 1);
+    for n in [5_000, 20_000] {
+        let sharded = stored(generated(n));
+        assert!(depth(&sharded) > 1);
+        check(&flat, &sharded);
+        // The same names, other entries: everything differs.
+        let mut other = flat.tree.clone();
+        for entry in other.entries.values_mut() {
+            *entry = same_size(entry);
+        }
+        check(&stored(other), &sharded);
+    }
+}
+
+/// A directory of 100,000 entries, three levels deep.
+fn large() -> Stored {
+    let old = stored(generated(100_000));
+    assert_eq!(depth(&old), 3);
+    old
+}
+
+/// The names of each node of level 0 of a stored tree, in order.
+fn leaves(stored: &Stored) -> Vec<Vec<Name>> {
+    let mut leaves = Vec::new();
+    let TreeRoot::Sharded { pointers, .. } =
+        TreeRoot::from_bytes(&stored.objects[&stored.id.hash()]).unwrap()
+    else {
+        panic!("expected a sharded root");
+    };
+    let mut shards: Vec<_> = pointers.into_iter().rev().map(|p| p.shard).collect();
+    while let Some(shard) = shards.pop() {
+        match TreeShard::from_bytes(&stored.objects[&shard.hash()]).unwrap() {
+            TreeShard::Entries(entries) => leaves.push(entries.into_keys().collect()),
+            TreeShard::Pointers { pointers, .. } => {
+                shards.extend(pointers.into_iter().rev().map(|pointer| pointer.shard));
+            }
+        }
+    }
+    leaves
+}
+
+/// A name right after `after`, before any name that follows it, that passes the hash test of
+/// level 0: put in a node that holds the minimum before it, it cuts the node in two.
+fn passing_after(after: &Name) -> Name {
+    (0..u32::MAX)
+        .map(|i| format!("{after}!{i}"))
+        .find(|name| boundary_hash(0, name.as_bytes()) < threshold(name.len()).unwrap())
+        .map(|name| Name::new(name).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn one_difference_in_a_large_directory_reads_a_node_per_level_and_side() {
+    let old = large();
+    let d = depth(&old);
+    let leaves = leaves(&old);
+    let middle = &leaves[leaves.len() / 2];
+    let cut = middle.last().unwrap().clone();
+    let split = passing_after(&middle[middle.len() / 2]);
+    let cases: Vec<(&str, Stored)> = vec![
+        ("a change of the first entry", changed(&old, "f0")),
+        ("a change in the middle", changed(&old, "f50000")),
+        ("a change of the last entry", changed(&old, "f99999")),
+        ("a put before the first name", edited(&old, &[put("a", 1)])),
+        ("a put after the last name", edited(&old, &[put("z", 1)])),
+        (
+            "a removal in the middle",
+            edited(&old, &[(name("f50000"), None)]),
+        ),
+        ("a put in the middle", edited(&old, &[put("f50000!", 1)])),
+        (
+            "a removal of a node's last name, which joins two nodes",
+            edited(&old, &[(cut, None)]),
+        ),
+        (
+            "a put that cuts a node in two",
+            edited(&old, &[(split, Some(nth_entry(1)))]),
+        ),
+    ];
+    for (i, (case, new)) in cases.iter().enumerate() {
+        let reads = check(&old, new);
+        println!("{case}: {reads} objects read");
+        // An entry of the same size changes one node per level: the path to it on each side.
+        if i < 3 {
+            assert_eq!(reads, 2 * d, "{case}");
+        }
+        // And one more node on a side where a cut moved.
+        assert!(reads <= 2 * d + 2, "{case}: {reads} objects read");
+    }
+    // The two edits that move a cut do.
+    assert_eq!(self::leaves(&cases[7].1).len(), leaves.len() - 1);
+    assert_eq!(self::leaves(&cases[8].1).len(), leaves.len() + 1);
+}
+
+#[test]
+fn ten_differences_read_a_node_per_level_side_and_difference_at_most() {
+    let old = large();
+    let d = depth(&old);
+    let names = spread();
+    let mut removals: Vec<_> = names.iter().map(|at| (name(at), None)).collect();
+    let mut puts: Vec<_> = (0..)
+        .zip(&names)
+        .map(|(i, at)| put(&format!("{at}!"), i))
+        .collect();
+    removals.sort_by(|(a, _), (b, _)| a.cmp(b));
+    puts.sort_by(|(a, _), (b, _)| a.cmp(b));
+    for (case, new) in [
+        ("ten changes", changed_all(&old, &names)),
+        ("ten removals", edited(&old, &removals)),
+        ("ten puts", edited(&old, &puts)),
+    ] {
+        let reads = check(&old, &new);
+        println!("{case} far apart: {reads} objects read");
+        assert!(reads <= 10 * 2 * d, "{case}: {reads} objects read");
+    }
+    // Side by side, they share their nodes.
+    let mut side_by_side: Vec<_> = (0..10)
+        .map(|i| (name(&format!("f5000{i}")), None))
+        .collect();
+    side_by_side.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let reads = check(&old, &edited(&old, &side_by_side));
+    println!("ten removals side by side: {reads} objects read");
+    assert!(reads <= 2 * d + 2);
+}
+
+#[test]
+fn the_last_node_of_a_level_differs() {
+    // Two levels, then three: the last entry changed, and an entry put after the last name.
+    for n in [5_000, 20_000] {
+        let old = stored(generated(n));
+        let last = old.tree.entries.keys().next_back().unwrap().clone();
+        let d = depth(&old);
+        for new in [
+            changed(&old, last.as_str()),
+            edited(&old, &[(last, None)]),
+            edited(&old, &[put("z", 1)]),
+        ] {
+            let reads = check(&old, &new);
+            assert!(reads <= 2 * d + 2, "{reads} objects read");
+        }
+    }
+}
+
+#[test]
+fn two_directories_that_share_no_node_are_read_whole() {
+    let old = stored(generated(20_000));
+    let mut other = old.tree.clone();
+    for entry in other.entries.values_mut() {
+        *entry = same_size(entry);
+    }
+    let new = stored(other);
+    let all = nodes(old.id, &old.objects).len() + nodes(new.id, &new.objects).len();
+    assert_eq!(check(&old, &new), all);
+}
+
+// Directories whose names defeat the rule.
+
+/// `n` names of eight bytes, from a counter, that pass the hash test of level 0 or don't.
+fn names_that(pass: bool, n: usize) -> Vec<Name> {
+    let threshold = threshold(8).unwrap();
+    (0..u32::MAX)
+        .map(|i| format!("p{i:07}"))
+        .filter(|name| (boundary_hash(0, name.as_bytes()) < threshold) == pass)
+        .take(n)
+        .map(|name| Name::new(name).unwrap())
+        .collect()
+}
+
+/// A directory of `names`, all with the same entry.
+fn same_entries(names: &[Name]) -> Tree {
+    Tree {
+        entries: names
+            .iter()
+            .map(|name| (name.clone(), nth_entry(0)))
+            .collect(),
+    }
+}
+
+#[test]
+fn directories_whose_cuts_never_fall_in_step_again_are_compared_right() {
+    // No natural cut, so that an entry put near the start moves every forced cut after it;
+    // and every name passing the hash test, with entries of one size, so that every node ends
+    // at the minimum and one entry more or less moves every cut after it.
+    for names in [names_that(false, 4_000), names_that(true, 1_500)] {
+        let old = stored(same_entries(&names));
+        assert!(depth(&old) > 1);
+        let after = Name::new(format!("{}!", names[3])).unwrap();
+        for new in [
+            edited(&old, &[(after.clone(), Some(nth_entry(0)))]),
+            edited(&old, &[(names[3].clone(), None)]),
+        ] {
+            // The two share no node: both are read whole, each node once.
+            let whole = nodes(old.id, &old.objects).len() + nodes(new.id, &new.objects).len();
+            let reads = check(&old, &new);
+            println!(
+                "{} entries, one edit near the start: {reads} of {whole} objects read",
+                names.len(),
+            );
+            assert_eq!(reads, whole);
+        }
+    }
+}
+
+// Failures.
+
+#[test]
+fn a_missing_or_damaged_object_is_refused_on_its_side() {
+    let old = stored(generated(20_000));
+    let new = changed(&old, "f12345");
+    let mut objects = old.objects.clone();
+    objects.extend(new.objects.clone());
+    let only = |a: &Stored, b: &Stored| -> Vec<Hash> {
+        let (a, b) = (nodes(a.id, &a.objects), nodes(b.id, &b.objects));
+        a.difference(&b).copied().collect()
+    };
+    for (side, hashes) in [
+        (Side::Before, only(&old, &new)),
+        (Side::After, only(&new, &old)),
+    ] {
+        // The root and the nodes below it where the two differ.
+        assert_eq!(hashes.len(), depth(&old));
+        for hash in hashes {
+            let mut missing = Store::of(&objects);
+            missing.objects.remove(&hash);
+            let (_, error) = diff(Some(old.id), Some(new.id), &mut missing);
+            assert_eq!(
+                error,
+                Some(DiffError::Read {
+                    side,
+                    error: ReadError::Missing(hash)
+                })
+            );
+            let mut damaged = Store::of(&objects);
+            damaged.objects.get_mut(&hash).unwrap()[3] ^= 1;
+            let (_, error) = diff(Some(old.id), Some(new.id), &mut damaged);
+            assert_eq!(
+                error,
+                Some(DiffError::Read {
+                    side,
+                    error: ReadError::WrongHash(hash)
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn damage_where_the_two_are_equal_is_not_seen() {
+    // The contract: a comparison checks what it reads, as a reader does, and reads only the
+    // nodes one layout holds and the other does not. A node both hold is passed over, unread,
+    // damaged or not: the store vouches for what it holds, and a whole read or a check of the
+    // layout finds it.
+    let old = stored(generated(20_000));
+    let new = changed(&old, "f12345");
+    let mut objects = old.objects.clone();
+    objects.extend(new.objects.clone());
+    let (a, b) = (nodes(old.id, &objects), nodes(new.id, &objects));
+    let shared: Vec<Hash> = a.intersection(&b).copied().collect();
+    assert!(shared.len() > 10);
+    let mut store = Store::of(&objects);
+    for hash in &shared {
+        store.objects.get_mut(hash).unwrap()[3] ^= 1;
+    }
+    let (items, error) = diff(Some(old.id), Some(new.id), &mut store);
+    assert_eq!(error, None);
+    assert_eq!(items, compare_lists(&old.tree, &new.tree));
+}
+
+#[test]
+fn a_store_that_fails_at_any_fetch_gives_its_error_and_nothing_else() {
+    let old = large();
+    let new = changed_all(&old, &spread());
+    let mut objects = old.objects.clone();
+    objects.extend(new.objects.clone());
+    let reads = check(&old, &new);
+    let all = compare_lists(&old.tree, &new.tree);
+    for n in 0..reads {
+        let mut store = Store {
+            fail_at: Some(n),
+            ..Store::of(&objects)
+        };
+        let (items, error) = diff(Some(old.id), Some(new.id), &mut store);
+        assert_eq!(error, Some(DiffError::Fetch(Failed(n))));
+        assert_eq!(store.asked.len(), n + 1, "nothing is read after a failure");
+        assert_eq!(items[..], all[..items.len()]);
+    }
+}
+
+#[test]
+fn a_comparison_waits_as_long_as_the_store_makes_it() {
+    let old = large();
+    let new = changed(&old, "f50000");
+    let mut objects = old.objects.clone();
+    objects.extend(new.objects.clone());
+    let reads = check(&old, &new);
+    let mut store = Store {
+        wait: true,
+        ..Store::of(&objects)
+    };
+    let mut comparison = tree::diff_async(Some(old.id), Some(new.id), &mut store);
+    let mut items = Vec::new();
+    let mut waits = 0;
+    loop {
+        let (item, waited) = run(comparison.next());
+        waits += waited;
+        match item {
+            Some(item) => items.push(item.unwrap()),
+            None => break,
+        }
+    }
+    assert_eq!(items, compare_lists(&old.tree, &new.tree));
+    assert_eq!(waits, reads);
+}
+
+#[test]
+fn the_future_of_a_comparison_is_send_when_the_store_is() {
+    fn is_send<T: Send>(_: &T) {}
+    let stored = stored(generated(100));
+    let mut comparison = tree::diff_async(None, Some(stored.id), Store::of(&stored.objects));
+    is_send(&comparison.next());
+}
+
+#[test]
+fn the_errors_of_a_comparison_say_where_they_come_from() {
+    use std::error::Error;
+
+    let hash = Hash::from_bytes([0; 32]);
+    let cases: [(DiffError<Failed>, &str); 3] = [
+        (
+            DiffError::Fetch(Failed(3)),
+            "fetching an object: the store failed at fetch 3",
+        ),
+        (
+            DiffError::Read {
+                side: Side::Before,
+                error: ReadError::Missing(hash),
+            },
+            "before: object 0000000000000000000000000000000000000000000000000000000000000000 \
+             is missing",
+        ),
+        (
+            DiffError::Read {
+                side: Side::After,
+                error: ReadError::WrongHash(hash),
+            },
+            "after: the bytes given for object \
+             0000000000000000000000000000000000000000000000000000000000000000 don't hash to it",
+        ),
+    ];
+    for (error, text) in cases {
+        assert_eq!(error.to_string(), text);
+        assert!(error.source().is_some());
+    }
+}
