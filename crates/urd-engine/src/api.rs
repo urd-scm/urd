@@ -4,7 +4,7 @@
 use std::future::Future;
 
 use urd_types::changeset::Changeset;
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId};
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix};
 use urd_types::path::{Name, RepoPath};
 use urd_types::tree::Entry;
 
@@ -27,6 +27,9 @@ pub const MAX_BATCH: usize = 1024;
 
 /// The most entries one [`Listing`] holds: a larger limit is cut to it.
 pub const MAX_LISTING: usize = 1000;
+
+/// The most changesets [`Found::Several`] gives.
+pub const MAX_MATCHES: usize = 10;
 
 /// A workspace: its head, and its version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,6 +57,22 @@ pub struct Listing {
     pub entries: Vec<(Name, Entry)>,
     /// Whether more entries follow the last one: the next page starts after its name.
     pub more: bool,
+}
+
+/// The known changesets whose ids start with a prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Found {
+    /// No known changeset.
+    None,
+    /// Exactly one.
+    One(ChangesetId),
+    /// Two or more.
+    Several {
+        /// The first of them in the order of ids, at most [`MAX_MATCHES`].
+        first: Vec<ChangesetId>,
+        /// Whether more follow them.
+        more: bool,
+    },
 }
 
 /// The interface every caller reaches a repository through: the command line on a local
@@ -226,4 +245,20 @@ pub trait RepoApi: Send + Sync {
         after: Option<&Name>,
         limit: usize,
     ) -> impl Future<Output = Result<Listing, Error>> + Send;
+
+    /// The known changesets whose ids start with `prefix`: none, one, or the first
+    /// [`MAX_MATCHES`] of several in the order of ids, and whether more follow.
+    ///
+    /// One scan of the index of changesets over the ids the prefix names, of at most
+    /// [`MAX_MATCHES`]` + 1` keys, whatever the number of changesets: a prefix of 64 digits
+    /// is a lookup.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if a key of the index is not
+    /// that of an id.
+    fn find_changesets(
+        &self,
+        prefix: &IdPrefix,
+    ) -> impl Future<Output = Result<Found, Error>> + Send;
 }

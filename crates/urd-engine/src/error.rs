@@ -189,6 +189,12 @@ pub enum Damage {
     Objects(StoreError),
     /// The metadata store refused a transaction of the engine, or found its file damaged.
     Meta(MetaError),
+    /// A key of the index of changesets is not the prefix of the index followed by the 32
+    /// bytes of an id.
+    IndexKey {
+        /// The key.
+        key: Vec<u8>,
+    },
 }
 
 /// Why [`Engine::init`](crate::Engine::init) or [`Engine::open`](crate::Engine::open)
@@ -398,6 +404,11 @@ impl fmt::Display for Damage {
             }
             Self::Objects(error) => write!(f, "the store of objects: {error}"),
             Self::Meta(error) => write!(f, "the metadata store: {error}"),
+            Self::IndexKey { key } => write!(
+                f,
+                "the key \"{}\" of the index of changesets is not that of an id",
+                key.escape_ascii()
+            ),
         }
     }
 }
@@ -410,6 +421,7 @@ impl StdError for Damage {
             Self::Tree { error, .. } | Self::ChangeList { error, .. } => Some(error),
             Self::Objects(error) => Some(error),
             Self::Meta(error) => Some(error),
+            Self::IndexKey { .. } => None,
         }
     }
 }
