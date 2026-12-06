@@ -43,6 +43,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::oid::ParseOidError;
+use crate::person::PersonError;
 
 /// One header: a name and a value.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -67,17 +68,18 @@ impl<'a> Header<'a> {
         if name.is_empty() || name.iter().any(|&b| b == b' ' || b == b'\n') {
             return Err(HeaderNameError);
         }
-        let mut text = Vec::with_capacity(value.len());
-        for &byte in value {
-            text.push(byte);
-            if byte == b'\n' {
-                text.push(b' ');
-            }
-        }
         Ok(Header {
             name,
-            text: Cow::Owned(text),
+            text: Cow::Owned(encode(value)),
         })
+    }
+
+    /// The header of a name known to be one, whose value is `value`.
+    pub(crate) fn known(name: &'static [u8], value: &[u8]) -> Header<'static> {
+        Header {
+            name: Cow::Borrowed(name),
+            text: Cow::Owned(encode(value)),
+        }
     }
 
     /// The name.
@@ -129,6 +131,18 @@ impl<'a> Header<'a> {
         out.extend_from_slice(&self.text);
         out.push(b'\n');
     }
+}
+
+/// The text of a value: a space after each newline, which continues the value.
+fn encode(value: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(value.len());
+    for &byte in value {
+        text.push(byte);
+        if byte == b'\n' {
+            text.push(b' ');
+        }
+    }
+    text
 }
 
 impl fmt::Debug for Header<'_> {
@@ -246,6 +260,12 @@ impl<'a> Headed<'a> {
         let headers: usize = self.headers.iter().map(Header::written_len).sum();
         headers + self.message.as_ref().map_or(0, |m| 1 + m.len())
     }
+
+    /// The offset, in the bytes of the object, of the value of the header at `index`.
+    pub(crate) fn value_offset(&self, index: usize) -> usize {
+        let before: usize = self.headers[..index].iter().map(Header::written_len).sum();
+        before + self.headers[index].name.len() + 1
+    }
 }
 
 /// The offset of the newline that ends the line starting at `start`, if there is one.
@@ -314,6 +334,80 @@ impl std::error::Error for ParseError {
         match self {
             Self::Id { error, .. } => Some(error),
             _ => None,
+        }
+    }
+}
+
+/// Something in a commit or a tag that git would not write, with the index of the header
+/// where it is. See [`commit`](crate::commit) and [`tag`](crate::tag) for the headers each
+/// expects first, its **block**.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Irregularity {
+    /// The block ends at `index`, where the header `expected` is not: there is another
+    /// header there, or none.
+    Missing {
+        /// The index of the header, or the number of headers if there is none.
+        index: usize,
+        /// The name of the header expected there.
+        expected: &'static str,
+    },
+    /// The header at `index`, after the block, is named as a header of the block.
+    Stray {
+        /// The index of the header.
+        index: usize,
+    },
+    /// The header at `index` is an `encoding` after the first.
+    Repeated {
+        /// The index of the header.
+        index: usize,
+    },
+    /// The header at `index` names a person, and its value is not the line of a person.
+    Person {
+        /// The index of the header.
+        index: usize,
+        /// What is wrong with the line.
+        error: PersonError,
+    },
+    /// The id held by the header at `index` has digits in upper case, which git reads but
+    /// never writes.
+    UpperCaseId {
+        /// The index of the header.
+        index: usize,
+    },
+}
+
+impl Irregularity {
+    /// The index of the header.
+    pub fn index(&self) -> usize {
+        match *self {
+            Self::Missing { index, .. }
+            | Self::Stray { index }
+            | Self::Repeated { index }
+            | Self::Person { index, .. }
+            | Self::UpperCaseId { index } => index,
+        }
+    }
+}
+
+impl fmt::Display for Irregularity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing { index, expected } => {
+                write!(f, "the header at index {index} is not `{expected}`")
+            }
+            Self::Stray { index } => write!(
+                f,
+                "the header at index {index} is named as a header that comes first"
+            ),
+            Self::Repeated { index } => {
+                write!(f, "the header at index {index} is a second `encoding`")
+            }
+            Self::Person { index, error } => {
+                write!(f, "the header at index {index} is {error}")
+            }
+            Self::UpperCaseId { index } => {
+                write!(f, "the id at index {index} has digits in upper case")
+            }
         }
     }
 }

@@ -11,7 +11,10 @@
 //!   detection of collision attacks that git uses.
 //! - [`headed`]: the shape of commits and tags, lines of headers then a message.
 //! - [`person`]: the line of an author, a committer or a tagger.
+//! - [`commit`] and [`tag`]: commits and annotated tags.
 
+pub mod commit;
 pub mod headed;
 pub mod oid;
 pub mod person;
+pub mod tag;
