@@ -767,9 +767,10 @@ fn the_status_and_its_cache_are_futures_that_can_be_spawned() {
     let _ = HOST;
 }
 
-/// How many times the trace so far opened the file at `path`.
-fn opens(machine: &Machine, path: &str) -> usize {
-    let open = format!("open {path} ");
+/// How many times the trace so far opened the file at `path`, written as the trace writes
+/// it: the root of the working copy joined with the names, so with `\` on Windows.
+fn opens(machine: &Machine, path: &Path) -> usize {
+    let open = format!("open {} ", path.display());
     machine
         .sim
         .trace()
@@ -797,7 +798,7 @@ fn an_ignore_file_is_read_once_per_status_and_never_trusted() {
         cache
     });
     for _ in 0..3 {
-        let before = opens(&machine, "/wc/.urdignore");
+        let before = opens(&machine, &Path::new("/wc").join(".urdignore"));
         let (old, warm) = (old.clone(), cache.clone());
         let (status, after) = machine.run(move |env| async move {
             let wc = sim_wc(env);
@@ -806,7 +807,10 @@ fn an_ignore_file_is_read_once_per_status_and_never_trusted() {
             (status, cache)
         });
         cache = after;
-        assert_eq!(opens(&machine, "/wc/.urdignore") - before, 1);
+        assert_eq!(
+            opens(&machine, &Path::new("/wc").join(".urdignore")) - before,
+            1
+        );
         assert_eq!(status.changes, []);
         // `a` is trusted; the ignore file never is.
         assert_eq!(
