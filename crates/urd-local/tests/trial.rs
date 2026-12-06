@@ -1,0 +1,101 @@
+//! The trial of a repository under a seeded nemesis: see the harness for what it does and
+//! checks. And the deliberate bugs it must catch.
+//!
+//! `URD_LOCAL_SEEDS` sets how many seeds each test tries (by default [`DEFAULT_SEEDS`]),
+//! and `URD_LOCAL_DIR_SYNC` what a sync of a directory makes durable (`journal`, the
+//! default, or `own`).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+
+mod harness;
+
+use harness::{Stats, first_violation, trial, trial_of};
+use urd_local::Bug;
+
+/// The seeds each test tries by default: enough to catch every deliberate bug, few enough
+/// to keep the tests of the crate under about a minute.
+const DEFAULT_SEEDS: u64 = 8;
+
+fn seeds() -> u64 {
+    std::env::var("URD_LOCAL_SEEDS")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(DEFAULT_SEEDS)
+}
+
+#[test]
+fn the_repository_keeps_its_promises_under_the_nemesis() {
+    let mut total = Stats::default();
+    for seed in 0..seeds() {
+        let outcome = trial(seed);
+        assert!(
+            outcome.violations.is_empty(),
+            "seed {seed}: {:#?}",
+            outcome.violations
+        );
+        let stats = &outcome.stats;
+        assert!(
+            stats.objects > 50
+                && stats.records > 30
+                && stats.conflicts > 5
+                && stats.checks > 3
+                && stats.power_cuts > 3,
+            "seed {seed}: the trial did too little: {stats:?}"
+        );
+        total += stats;
+    }
+    println!("{} seeds: {total:?}", seeds());
+}
+
+/// Fails unless the trial catches the deliberate bug `bug` within the seeds.
+fn caught(bug: Bug) {
+    let seeds = seeds();
+    match first_violation(seeds, Some(bug)) {
+        Some((seed, why)) => println!("{bug:?}: caught at seed {seed}: {why}"),
+        None => panic!("{bug:?}: not caught within {seeds} seeds"),
+    }
+}
+
+#[test]
+fn the_trial_catches_a_record_answered_before_it_is_durable() {
+    caught(Bug::RecordBeforeDurable);
+}
+
+#[test]
+fn the_trial_catches_an_object_answered_before_its_segment_is_synced() {
+    caught(Bug::ObjectBeforeSync);
+}
+
+/// How many of the seeds catch each deliberate bug, and which; the repository itself first.
+/// A measurement, run by hand: `URD_LOCAL_SEEDS=200 cargo test -p urd-local --test trial
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn detection_rates() {
+    let seeds = seeds();
+    for bug in [
+        None,
+        Some(Bug::RecordBeforeDurable),
+        Some(Bug::ObjectBeforeSync),
+    ] {
+        let mut total = Stats::default();
+        let mut caught = Vec::new();
+        let mut first = None;
+        for seed in 0..seeds {
+            let outcome = trial_of(seed, bug);
+            total += &outcome.stats;
+            if let Some(why) = outcome.violations.into_iter().next() {
+                first.get_or_insert((seed, why));
+                caught.push(seed);
+            }
+        }
+        println!(
+            "{bug:?}: caught at {} of {seeds} seeds: {caught:?}\n  first: {first:?}\n  {total:?}",
+            caught.len()
+        );
+    }
+}
