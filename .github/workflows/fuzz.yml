@@ -5,6 +5,7 @@ name: Fuzz
 on:
   pull_request:
     paths:
+      - "crates/urd-git/**"
       - "crates/urd-types/**"
       - "crates/urd-text/**"
       - "crates/urd-store/**"

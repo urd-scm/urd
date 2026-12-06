@@ -1,6 +1,6 @@
 # Coverage-guided fuzz targets for the decoders, the tree update and the tree comparison of
-# `urd-types`, the tree that `urd-derive` makes of changes, and the merge of `urd-text`, run
-# with `cargo fuzz` (libFuzzer). See README.md.
+# `urd-types`, the tree that `urd-derive` makes of changes, the merge of `urd-text`, and the
+# readers of git's objects in `urd-git`, run with `cargo fuzz` (libFuzzer). See README.md.
 #
 # This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
 # `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
@@ -22,6 +22,7 @@ cargo-fuzz = true
 # test tooling, and it is never shipped.
 libfuzzer-sys = "0.4.13"
 urd-derive = { path = "../crates/urd-derive" }
+urd-git = { path = "../crates/urd-git" }
 urd-store = { path = "../crates/urd-store" }
 urd-text = { path = "../crates/urd-text" }
 urd-types = { path = "../crates/urd-types" }
@@ -129,6 +130,34 @@ bench = false
 [[bin]]
 name = "tree_after"
 path = "fuzz_targets/tree_after.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_commit"
+path = "fuzz_targets/git_commit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_tag"
+path = "fuzz_targets/git_tag.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_tree"
+path = "fuzz_targets/git_tree.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_person"
+path = "fuzz_targets/git_person.rs"
 test = false
 doc = false
 bench = false

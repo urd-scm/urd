@@ -7,6 +7,9 @@ unified diffs of `urd-text`, run with
 Each target checks properties, not only that nothing panics: the comment at the top of each
 file in `fuzz_targets/` says which.
 
+The targets named `git_*` fuzz the readers of `urd-git`: a commit, a tag and a tree, each
+as the bytes `git cat-file` prints, and the line of a person.
+
 This directory is a cargo workspace of its own, because it builds only with a nightly
 toolchain. The CI job in `.github/workflows/fuzz.yml` pins the nightly it uses.
 
