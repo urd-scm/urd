@@ -2056,7 +2056,7 @@ proptest! {
 /// number of items asked for, after the key given, or from the first, and the number of
 /// objects it read. Returns the items, the objects read, and the keys the pages after the
 /// first started after.
-fn in_pages<K: Clone, V>(
+fn in_pages<K: Clone + Ord, V>(
     sizes: &[usize],
     mut page: impl FnMut(Option<&K>, usize) -> (Vec<(K, V)>, usize),
 ) -> (Vec<(K, V)>, usize, Vec<K>) {
@@ -2067,6 +2067,9 @@ fn in_pages<K: Clone, V>(
         reads += read;
         if let Some(key) = &start {
             starts.push(key.clone());
+            if let Some((first, _)) = got.first() {
+                assert!(first > key, "a page starts at or before its key");
+            }
         }
         let full = got.len() == size;
         if let Some((last, _)) = got.last() {
