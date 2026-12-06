@@ -171,6 +171,37 @@
 //! 4-byte indexes, at most three quarters full, and a merge takes 4 bytes for each parent
 //! beyond the first. A line of a million nodes takes about 76 bytes per node, buffers
 //! included: [`Graph::heap_bytes`] measures it.
+//!
+//! # Records as bytes
+//!
+//! The records of a changeset are a function of the graph alone, so they can be stored
+//! once, beside the changeset, and never changed. A [`stored::Record`] is what is stored:
+//! the changeset's parents and its records, with 64-bit counts, since a stored history is
+//! not bounded by what one process numbers.
+//!
+//! Its bytes are canonical CBOR, as [`urd_types::cbor`] writes it: a map with integer
+//! keys, a field left out when it is empty, zero or `None`. There is no envelope: a record
+//! is not an object, and what stores it versions it.
+//!
+//! | Key | Field | Value |
+//! |---:|---|---|
+//! | 0 | `parents` | list of 32-byte ids, in order |
+//! | 1 | `generation` | unsigned |
+//! | 2 | `p1_depth` | unsigned |
+//! | 3 | `p1_skew` | 32 bytes |
+//! | 4 | `skip_parent` | 32 bytes |
+//! | 5 | `skip_depth` | unsigned |
+//! | 6 | `skip_skew` | 32 bytes |
+//!
+//! So a root is `a1 01 01`: a map of one entry, generation 1. A changeset with one
+//! parent, which is a root, writes all seven: its parent, generation 2, first-parent depth
+//! 1 and the jump to its parent, then its parent again as skip parent, skip depth 1 and
+//! the jump to its parent.
+//!
+//! Decoding is strict. It refuses bytes that are not canonical, an unknown key, a value of
+//! the wrong type, a field written although it is empty, and a record that contradicts
+//! itself: [`stored::Record::check`] lists what a record alone can show. So a record that
+//! decodes encodes back to the bytes it came from.
 
 mod ancestry;
 mod error;
@@ -179,6 +210,7 @@ mod graph;
 mod index;
 mod merge;
 mod range;
+pub mod stored;
 #[cfg(feature = "count-visits")]
 pub mod visits;
 
