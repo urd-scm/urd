@@ -2048,3 +2048,157 @@ proptest! {
         check_diff_files_after(&a, &b, &start_path(&paths, &start), skip);
     }
 }
+
+// Reading in pages: each page starts after the last item of the page before.
+
+/// Reads a whole listing in pages whose sizes are `sizes`, taken in turn, up to a page that
+/// gives fewer items than asked for, which has read to the end: `page` gives at most the
+/// number of items asked for, after the key given, or from the first, and the number of
+/// objects it read. Returns the items, the objects read, and the keys the pages after the
+/// first started after.
+fn in_pages<K: Clone, V>(
+    sizes: &[usize],
+    mut page: impl FnMut(Option<&K>, usize) -> (Vec<(K, V)>, usize),
+) -> (Vec<(K, V)>, usize, Vec<K>) {
+    let (mut items, mut reads, mut starts) = (Vec::new(), 0, Vec::new());
+    let mut start: Option<K> = None;
+    for &size in sizes.iter().cycle() {
+        let (got, read) = page(start.as_ref(), size);
+        reads += read;
+        if let Some(key) = &start {
+            starts.push(key.clone());
+        }
+        let full = got.len() == size;
+        if let Some((last, _)) = got.last() {
+            start = Some(last.clone());
+        }
+        items.extend(got);
+        if !full {
+            break;
+        }
+    }
+    (items, reads, starts)
+}
+
+fn page_sizes() -> impl Strategy<Value = Vec<usize>> {
+    prop::collection::vec(1..40usize, 1..6)
+}
+
+/// Checks a map read in pages: the entries of a whole walk, reading at most what it reads and
+/// one node per level for each page after the first.
+fn check_walk_pages<M: Subject>(entries: &[EntryOf<M>], sizes: &[usize]) {
+    let built = M::build(entries);
+    // Changes few enough to be inline have no list to read.
+    let Some(root) = built.root else {
+        return;
+    };
+    let store = store_of(&built.objects);
+    let (all, whole) = run_walk::<M>(root, &store, None, usize::MAX);
+    let (items, reads, starts) = in_pages(sizes, |start, size| {
+        let start = start.map(|key: &M::Key| Start::After(key.clone()));
+        let (page, read) = run_walk::<M>(root, &store, start, size);
+        (page, read.len())
+    });
+    assert_eq!(encodings::<M>(&items), encodings::<M>(&all));
+    let depth = depth_of::<M>(root, &store);
+    assert!(
+        reads <= whole.len() + starts.len() * depth,
+        "{reads} objects read in {} pages, {} for the whole",
+        starts.len() + 1,
+        whole.len()
+    );
+}
+
+/// The most that finding the place of a comparison of the trees `before` and `after` after
+/// the path whose names are `place` reads: one node per level of the two directories of each
+/// name of the path, where they differ.
+fn place_bound(
+    before: Option<&StoredDir>,
+    after: Option<&StoredDir>,
+    place: &[Name],
+    store: &Store,
+) -> usize {
+    let Some((name, rest)) = place.split_first() else {
+        return 0;
+    };
+    if before.map(|dir| dir.id) == after.map(|dir| dir.id) {
+        return 0;
+    }
+    let depth =
+        |dir: Option<&StoredDir>| dir.map_or(0, |dir| depth_of::<TreeMap>(dir.id.hash(), store));
+    let below = (
+        StoredDir::below(before, name),
+        StoredDir::below(after, name),
+    );
+    depth(before) + depth(after) + place_bound(below.0, below.1, rest, store)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn a_tree_read_in_pages_is_read_whole_and_a_path_per_page(
+        entries in tree_entries(400),
+        sizes in page_sizes(),
+    ) {
+        check_walk_pages::<TreeMap>(&entries, &sizes);
+    }
+
+    #[test]
+    fn a_diff_of_two_directories_in_pages_reads_it_whole_and_a_path_per_page_and_side(
+        entries in tree_entries(400),
+        batch in batch(),
+        sizes in page_sizes(),
+    ) {
+        let new = edited(&entries, &batch.edits(&entries));
+        let (old, built) = (TreeMap::build(&entries), TreeMap::build(&new));
+        let mut store = store_of(&old.objects);
+        store.extend(store_of(&built.objects));
+        let (all, whole) = run_diff_from(old.root, built.root, None, &store, usize::MAX);
+        let (items, reads, starts) = in_pages(&sizes, |start, size| {
+            let start = start.map(|key: &Name| Start::After(key.clone()));
+            let (page, read) = run_diff_from(old.root, built.root, start, &store, size);
+            (page, read.len())
+        });
+        prop_assert_eq!(&items, &all);
+        let depth = |root: Option<Hash>| root.map_or(0, |root| depth_of::<TreeMap>(root, &store));
+        let depths = depth(old.root) + depth(built.root);
+        prop_assert!(reads <= whole.len() + starts.len() * depths);
+    }
+
+    #[test]
+    fn a_diff_of_two_trees_in_pages_reads_it_whole_and_the_paths_to_each_place(
+        base in files(200),
+        ops in prop::collection::vec(file_op(), 0..20),
+        sizes in page_sizes(),
+    ) {
+        let other = apply(&base, &ops);
+        let mut store = Store::new();
+        let (a, b) = (store_files(&base, &mut store), store_files(&other, &mut store));
+        let ids = (Some(a.id), Some(b.id));
+        let (all, whole) = run_diff_files_from(ids, None, &store, None, usize::MAX);
+        let mut bound = 0;
+        let (items, reads, _) = in_pages(&sizes, |start, size| {
+            if let Some(key) = start {
+                bound += place_bound(Some(&a), Some(&b), &names_of(key), &store);
+            }
+            let (page, read) = run_diff_files_from(ids, start, &store, None, size);
+            (page, read.len())
+        });
+        prop_assert_eq!(&items, &all);
+        prop_assert!(reads <= whole.len() + bound);
+    }
+}
+
+proptest! {
+    // Lists of changes are slow to generate: as many cases as the other tests of lists.
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn file_changes_read_in_pages_are_read_whole_and_a_path_per_page(
+        changes in file_changes(400),
+        sizes in page_sizes(),
+    ) {
+        check_walk_pages::<FileChangeMap>(&changes, &sizes);
+    }
+}
