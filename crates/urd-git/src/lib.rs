@@ -10,6 +10,8 @@
 //! - [`oid`]: the id of an object, the SHA-1 of its kind, its length and its bytes, with the
 //!   detection of collision attacks that git uses.
 //! - [`headed`]: the shape of commits and tags, lines of headers then a message.
+//! - [`person`]: the line of an author, a committer or a tagger.
 
 pub mod headed;
 pub mod oid;
+pub mod person;
