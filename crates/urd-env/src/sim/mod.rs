@@ -56,15 +56,20 @@
 //!   tasks, are not explored. Only a crash sees a work under way: it cuts the work where
 //!   its disk time had got to (see [`DiskFaults`]).
 //! - **The file system logs its changes in order.** A crash keeps the changes to
-//!   directories, and each file's changes of length, as a prefix of the order they were
-//!   made in, as every journaling file system does. A file system without a journal can
-//!   leave more, such as a file longer than any of its writes made it with what they
-//!   wrote lost; it is not simulated.
+//!   directories (all of them, or each directory's, see [`DirSync`]), and each file's
+//!   changes of length, as a prefix of the order they were made in, as every journaling
+//!   file system does. A file system without a journal can leave more, such as a file
+//!   longer than any of its writes made it with what they wrote lost, or a rename half
+//!   done; it is not simulated.
 //! - **No real parallelism.** Everything runs on one thread; interleavings happen only at
 //!   `.await` points.
-//! - **One journal per host for directory changes.** A sync of one directory makes durable
-//!   every earlier change, to any directory, so a later sync of another directory can hide
-//!   a missing sync of the first.
+//! - **By default, one journal per host for directory changes** ([`DirSync::Journal`]), as
+//!   ext4 and XFS keep. A sync of one directory makes durable every earlier change, to any
+//!   directory, so a later sync of another directory can hide a missing sync of the first.
+//!   [`DirSync::Own`], chosen with [`SimBuilder::dir_sync`], makes a sync cover its own
+//!   directory only, as [`Fs::sync_dir`](crate::Fs::sync_dir) promises and a file system
+//!   that does not order the changes of different directories gives, and shows such a bug:
+//!   a new directory whose parent was never synced may vanish at a crash with all it holds.
 //! - **A write is torn only as a prefix**, at a sector boundary: never as scattered sectors.
 //! - **A failed sync leaves its data pending**, so a later sync that succeeds still makes it
 //!   durable. A real kernel may drop that data after the failure, and report the next sync
@@ -156,7 +161,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-pub use disk::{CrashMode, DiskFaults, LINK_LIMIT, SECTOR_SIZE, ZERO_TAIL_CHANCE};
+pub use disk::{CrashMode, DirSync, DiskFaults, LINK_LIMIT, SECTOR_SIZE, ZERO_TAIL_CHANCE};
 pub use fs::{SimFile, SimFs, SimLock};
 pub use net::{SimListener, SimNet, SimStream};
 pub use rng::SimRng;
@@ -210,6 +215,8 @@ struct State {
     boot_ids: bool,
     /// Whether the disks give ids to their files.
     file_ids: bool,
+    /// What a sync of a directory makes durable on the disks.
+    dir_sync: DirSync,
     hosts: Vec<HostState>,
     trace: Trace,
     /// The simulated time at the last step, for events outside any host's turn.
@@ -689,13 +696,14 @@ pub struct SimBuilder {
     executable_bit: bool,
     boot_ids: bool,
     file_ids: bool,
+    dir_sync: DirSync,
 }
 
 impl SimBuilder {
     /// The defaults: a tick of 1 ms, at most 60 simulated seconds for [`Sim::run`], network
     /// latencies of 1 to 5 ms, an epoch of 2026-01-01 00:00:00 UTC, disks with modification
-    /// times to the nanosecond, an executable bit and file ids, and systems that tell their
-    /// boot.
+    /// times to the nanosecond, an executable bit, file ids and one journal for directory
+    /// changes, and systems that tell their boot.
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
@@ -710,6 +718,7 @@ impl SimBuilder {
             executable_bit: true,
             boot_ids: true,
             file_ids: true,
+            dir_sync: DirSync::Journal,
         }
     }
 
@@ -791,6 +800,17 @@ impl SimBuilder {
         self
     }
 
+    /// What a sync of a directory makes durable on the disks, and so what a crash may undo
+    /// of the changes to directories: with [`DirSync::Journal`] (the default), every change
+    /// before it, as one ordered journal does; with [`DirSync::Own`], only the changes of
+    /// its own directory, as [`Fs::sync_dir`](crate::Fs::sync_dir) promises, so that a
+    /// store that forgets to sync a parent directory loses what it made below it.
+    #[must_use]
+    pub fn dir_sync(mut self, dir_sync: DirSync) -> Self {
+        self.dir_sync = dir_sync;
+        self
+    }
+
     /// The simulation.
     ///
     /// # Panics
@@ -825,6 +845,7 @@ impl SimBuilder {
             executable_bit: self.executable_bit,
             boot_ids: self.boot_ids,
             file_ids: self.file_ids,
+            dir_sync: self.dir_sync,
             hosts: Vec::new(),
             trace: Trace::default(),
             harness_elapsed: Duration::ZERO,
@@ -895,6 +916,7 @@ impl<'a> Sim<'a> {
             state.mtime_granularity,
             state.executable_bit,
             device.filter(|_| state.file_ids),
+            state.dir_sync,
         );
         state.hosts.push(HostState {
             name: name.to_owned(),
