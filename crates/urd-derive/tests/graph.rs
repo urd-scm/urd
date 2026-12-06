@@ -270,5 +270,27 @@ fn the_value_is_the_bytes_of_the_record_and_nothing_around_them() {
             None
         );
         assert_eq!(<GraphRecord as urd_derive::Derived>::from_bytes(b""), None);
+        // And so are the bytes of a record with one byte before or after them.
+        let child = graph_record_bytes(&store, ids[1]).await;
+        assert!(<GraphRecord as urd_derive::Derived>::from_bytes(&child).is_some());
+        for around in [
+            [&child[..], &[0][..]].concat(),
+            [&[0][..], &child[..]].concat(),
+        ] {
+            assert_eq!(
+                <GraphRecord as urd_derive::Derived>::from_bytes(&around),
+                None
+            );
+        }
     });
+}
+
+/// The bytes of the mapping of `graph` for `id`, derived first.
+async fn graph_record_bytes(store: &MemObjects, id: ChangesetId) -> Vec<u8> {
+    derive::<GraphRecord, _>(store, id).await.unwrap();
+    store
+        .record(&mapping_key::<GraphRecord>(id))
+        .await
+        .unwrap()
+        .unwrap()
 }
