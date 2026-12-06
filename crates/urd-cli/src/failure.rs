@@ -1,0 +1,304 @@
+//! Failures, their codes and the exit codes: what a command gives when it can't do what it
+//! was asked.
+//!
+//! A failure is data, not text: a [`Code`] a program can match on, a message for a person,
+//! maybe a hint, and [`Details`] a program can act on. [`run`](crate::run) prints it once
+//! the command is done, for a person on standard error and, with `--json`, as the document
+//! `urd.error.v1` on standard output. The table of codes and exit codes is in the crate
+//! documentation.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Serialize, Serializer};
+
+/// How the process ends: the outcome as a script reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Exit {
+    /// Done.
+    Ok = 0,
+    /// Failed.
+    Error = 1,
+    /// A conflict that the user must resolve.
+    Conflict = 2,
+    /// Refused by a rule of the repository.
+    Rejected = 3,
+    /// Worth trying again as it is: the repository was in use, or something was overloaded.
+    Retry = 4,
+}
+
+impl Exit {
+    /// The number the process exits with.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+}
+
+/// What went wrong, in a word that a program can match on.
+///
+/// Codes are stable: once released, a code keeps its name and its meaning, and its exit
+/// code. Each has one exit code (see the table in the crate documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Code {
+    /// The command line does not parse.
+    Usage,
+    /// No repository where one was looked for.
+    NotARepository,
+    /// A file of configuration is not valid.
+    InvalidConfig,
+    /// The command records who made a change, and nobody is configured.
+    NoIdentity,
+    /// A revision does not follow the grammar of revisions.
+    InvalidRevision,
+    /// The system failed to read or write something.
+    Io,
+}
+
+impl Code {
+    /// Every code, in the order of the table in the crate documentation.
+    pub const ALL: [Self; 6] = [
+        Self::Usage,
+        Self::NotARepository,
+        Self::InvalidConfig,
+        Self::NoIdentity,
+        Self::InvalidRevision,
+        Self::Io,
+    ];
+
+    /// Its name: lowercase words joined by dashes.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::NotARepository => "not-a-repository",
+            Self::InvalidConfig => "invalid-config",
+            Self::NoIdentity => "no-identity",
+            Self::InvalidRevision => "invalid-revision",
+            Self::Io => "io",
+        }
+    }
+
+    /// The exit code of a failure with this code.
+    pub const fn exit(self) -> Exit {
+        match self {
+            Self::Usage
+            | Self::NotARepository
+            | Self::InvalidConfig
+            | Self::NoIdentity
+            | Self::InvalidRevision
+            | Self::Io => Exit::Error,
+        }
+    }
+}
+
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Code {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// Why a command could not do what it was asked.
+///
+/// Make one with [`Failure::new`], which takes the code from the [`Details`], so that the
+/// two always match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// What went wrong, for a program.
+    pub code: Code,
+    /// What went wrong, for a person: one line.
+    pub message: String,
+    /// What to do about it, when there is something to do. It may have several lines.
+    pub hint: Option<String>,
+    /// What a program can act on: paths, positions, what was found. Boxed, so that a
+    /// `Result` that may hold a failure stays small.
+    pub details: Box<Details>,
+}
+
+/// What a program can act on, by code: the `details` of the document `urd.error.v1`.
+///
+/// Each variant is written as a JSON object with the keys of its fields, in their order.
+/// Paths are written as text; a path that is not valid Unicode is written with U+FFFD in
+/// place of what is not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Details {
+    /// Of `usage`.
+    Usage {
+        /// What is wrong with the line, as a word: `unknown-command`, `unknown-argument`,
+        /// `missing-value`, `invalid-value`, `missing-argument`, `missing-command`,
+        /// `wrong-number-of-values`, `conflict`, `not-utf8` or `other`.
+        problem: &'static str,
+        /// The argument or command at fault, as the parser names it, if it names one.
+        argument: Option<String>,
+        /// The value at fault, if there is one.
+        value: Option<String>,
+        /// What may have been meant, most likely first.
+        suggestions: Vec<String>,
+    },
+    /// Of `not-a-repository`.
+    NotARepository {
+        /// Where the search started: the working directory, or the directory named.
+        #[serde(serialize_with = "path_text")]
+        start: PathBuf,
+        /// What named it: `working-directory` (searched up from there), `--repository` or
+        /// `URD_REPOSITORY` (only there).
+        from: &'static str,
+    },
+    /// Of `invalid-config`.
+    InvalidConfig {
+        /// The file.
+        #[serde(serialize_with = "path_text")]
+        file: PathBuf,
+        /// The line of the fault, from 1, if it is at one place.
+        line: Option<usize>,
+        /// The column of the fault, in characters from 1, if it is at one place.
+        column: Option<usize>,
+        /// The key whose value is wrong, if it is a value's fault.
+        key: Option<String>,
+    },
+    /// Of `no-identity`.
+    NoIdentity {
+        /// The keys that are not set, or not set to one line of text.
+        missing: Vec<&'static str>,
+        /// The user's file of configuration, where an identity belongs; `None` if the
+        /// variables name none.
+        #[serde(serialize_with = "optional_path_text")]
+        file: Option<PathBuf>,
+    },
+    /// Of `invalid-revision`.
+    InvalidRevision {
+        /// The text given.
+        text: String,
+        /// Where it goes wrong: how many characters come before the one at fault (the
+        /// length of the text if it ends too early).
+        position: usize,
+        /// What was expected there, for a person.
+        expected: String,
+    },
+    /// Of `io`.
+    Io {
+        /// What was read or written, if it is a path.
+        #[serde(serialize_with = "optional_path_text")]
+        path: Option<PathBuf>,
+        /// The system's kind of error, in lowercase words joined by dashes, as
+        /// `not-found` or `permission-denied`.
+        kind: String,
+    },
+}
+
+fn path_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
+#[expect(
+    clippy::ref_option,
+    reason = "serde gives a reference to the field, which is an `Option`"
+)]
+fn optional_path_text<S: Serializer>(
+    path: &Option<PathBuf>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match path {
+        Some(path) => path_text(path, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+impl Details {
+    /// The code of a failure with these details.
+    pub const fn code(&self) -> Code {
+        match self {
+            Self::Usage { .. } => Code::Usage,
+            Self::NotARepository { .. } => Code::NotARepository,
+            Self::InvalidConfig { .. } => Code::InvalidConfig,
+            Self::NoIdentity { .. } => Code::NoIdentity,
+            Self::InvalidRevision { .. } => Code::InvalidRevision,
+            Self::Io { .. } => Code::Io,
+        }
+    }
+}
+
+impl Failure {
+    /// A failure with `details`, whose code it takes.
+    pub fn new(message: impl Into<String>, hint: Option<String>, details: Details) -> Self {
+        Self {
+            code: details.code(),
+            message: message.into(),
+            hint,
+            details: Box::new(details),
+        }
+    }
+
+    /// A failure of the system at `path`, or at no path; `what` says what was being done, as
+    /// in "can't read" followed by the path.
+    pub fn io(what: &str, path: Option<&Path>, error: &io::Error) -> Self {
+        let message = match path {
+            Some(path) => format!("{what} {}: {error}", path.display()),
+            None => format!("{what}: {error}"),
+        };
+        Self::new(
+            message,
+            None,
+            Details::Io {
+                path: path.map(Path::to_path_buf),
+                kind: kind_name(error.kind()),
+            },
+        )
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// The name of an error kind in lowercase words joined by dashes: `NotFound` is `not-found`.
+fn kind_name(kind: io::ErrorKind) -> String {
+    let mut name = String::new();
+    for c in format!("{kind:?}").chars() {
+        if c.is_ascii_uppercase() {
+            if !name.is_empty() {
+                name.push('-');
+            }
+            name.push(c.to_ascii_lowercase());
+        } else {
+            name.push(c);
+        }
+    }
+    name
+}
+
+/// The document `urd.error.v1`.
+#[derive(Serialize)]
+pub(crate) struct ErrorDocument<'a> {
+    code: Code,
+    exit: u8,
+    message: &'a str,
+    hint: Option<&'a str>,
+    details: &'a Details,
+}
+
+impl<'a> ErrorDocument<'a> {
+    /// The schema of failures.
+    pub(crate) const SCHEMA: &'static str = "urd.error.v1";
+
+    pub(crate) fn of(failure: &'a Failure) -> Self {
+        Self {
+            code: failure.code,
+            exit: failure.code.exit().code(),
+            message: &failure.message,
+            hint: failure.hint.as_deref(),
+            details: &failure.details,
+        }
+    }
+}

@@ -1,0 +1,377 @@
+//! The two outputs, frozen: the documents of `version` and `help`, and of the failures of
+//! lines that do not parse, as text and as JSON, with their exit codes.
+
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
+
+mod support;
+
+use support::{Failing, Ran, run};
+use urd_cli::Exit;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What a line that only writes to standard output gives.
+fn answer(out: &str) -> Ran {
+    Ran {
+        exit: Exit::Ok,
+        out: out.to_owned(),
+        err: String::new(),
+    }
+}
+
+#[test]
+fn version_as_text_and_as_json() {
+    let text = format!("urd {VERSION}\n");
+    let json = format!("{{\"schema\":\"urd.version.v1\",\"version\":\"{VERSION}\"}}\n");
+    assert_eq!(run(&["version"]), answer(&text));
+    assert_eq!(run(&["--version"]), answer(&text));
+    assert_eq!(run(&["version", "--json"]), answer(&json));
+    assert_eq!(run(&["--json", "version"]), answer(&json));
+    assert_eq!(run(&["--json", "--version"]), answer(&json));
+}
+
+const HELP: &str = "\
+Version control for people and for programs
+
+Usage: urd [OPTIONS] [COMMAND]
+
+Commands:
+  version  Print the version of urd
+  help     Print the help of urd or of a command; with --json, the commands as data
+
+Options:
+      --json              Answer with one JSON document, for a program, instead of text
+  -R, --repository <DIR>  The top of the working copy, instead of searching up from the working directory
+  -h, --help              Print help
+      --version           Print the version
+";
+
+const HELP_OF_VERSION: &str = "\
+Print the version of urd
+
+Usage: urd version [OPTIONS]
+
+Options:
+      --json              Answer with one JSON document, for a program, instead of text
+  -R, --repository <DIR>  The top of the working copy, instead of searching up from the working directory
+  -h, --help              Print help
+      --version           Print the version
+";
+
+#[test]
+fn help_as_text() {
+    assert_eq!(run(&["help"]), answer(HELP));
+    assert_eq!(run(&["--help"]), answer(HELP));
+    assert_eq!(run(&["-h"]), answer(HELP));
+    assert_eq!(run(&["help", "version"]), answer(HELP_OF_VERSION));
+    assert_eq!(run(&["version", "--help"]), answer(HELP_OF_VERSION));
+    assert_eq!(run(&["-R", "version", "--help"]), answer(HELP));
+    assert_eq!(
+        run(&["-Rversion", "version", "-h"]),
+        answer(HELP_OF_VERSION)
+    );
+}
+
+/// The options every command accepts, as `urd help --json` lists them, at the top.
+const GLOBAL_OPTIONS: &str = concat!(
+    r#"{"long":"json","short":null,"value":null,"required":false,"repeats":false,"global":true,"help":"Answer with one JSON document, for a program, instead of text"},"#,
+    r#"{"long":"repository","short":"R","value":"DIR","required":false,"repeats":false,"global":true,"help":"The top of the working copy, instead of searching up from the working directory"},"#,
+    r#"{"long":"help","short":"h","value":null,"required":false,"repeats":false,"global":true,"help":"Print help"},"#,
+    r#"{"long":"version","short":null,"value":null,"required":false,"repeats":false,"global":true,"help":"Print the version"}"#,
+);
+
+const VERSION_NODE: &str = r#"{"name":"version","about":"Print the version of urd","options":[],"arguments":[],"commands":[]}"#;
+
+const HELP_NODE: &str = concat!(
+    r#"{"name":"help","about":"Print the help of urd or of a command; with --json, the commands as data","options":[],"#,
+    r#""arguments":[{"name":"COMMAND","required":false,"repeats":true,"help":"The command to tell about"}],"commands":[]}"#,
+);
+
+#[test]
+fn help_as_json() {
+    let tree = format!(
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{VERSION_NODE},{HELP_NODE}]}}}}\n"
+    );
+    assert_eq!(run(&["help", "--json"]), answer(&tree));
+    assert_eq!(run(&["--json", "--help"]), answer(&tree));
+    let version = format!("{{\"schema\":\"urd.help.v1\",\"command\":{VERSION_NODE}}}\n");
+    assert_eq!(run(&["help", "version", "--json"]), answer(&version));
+    assert_eq!(run(&["version", "--json", "-h"]), answer(&version));
+}
+
+/// What a line that fails gives: nothing on standard output, `err` on standard error.
+fn failed(err: &str) -> Ran {
+    Ran {
+        exit: Exit::Error,
+        out: String::new(),
+        err: err.to_owned(),
+    }
+}
+
+/// What a line that fails with `--json` gives: the document `json`, and `err`.
+fn failed_json(json: &str, err: &str) -> Ran {
+    Ran {
+        exit: Exit::Error,
+        out: format!("{json}\n"),
+        err: err.to_owned(),
+    }
+}
+
+#[test]
+fn an_unknown_command() {
+    let err = "urd: unrecognized subcommand 'nonsense'\nhint: `urd help` tells what it accepts\n";
+    assert_eq!(run(&["nonsense"]), failed(err));
+    assert_eq!(
+        run(&["nonsense", "--json"]),
+        failed_json(
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"unrecognized subcommand 'nonsense'","hint":"`urd help` tells what it accepts","details":{"problem":"unknown-command","argument":"nonsense","value":null,"suggestions":[]}}"#,
+            err
+        )
+    );
+    // A suggestion, when one is close.
+    let err =
+        "urd: unrecognized subcommand 'versoin'\nhint: a similar subcommand exists: 'version'\n";
+    assert_eq!(
+        run(&["--json", "versoin"]),
+        failed_json(
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"unrecognized subcommand 'versoin'","hint":"a similar subcommand exists: 'version'","details":{"problem":"unknown-command","argument":"versoin","value":null,"suggestions":["version"]}}"#,
+            err
+        )
+    );
+}
+
+#[test]
+fn an_unknown_option() {
+    // The hint names the help of the command the line was for.
+    let err = "urd: unexpected argument '--bogus' found\nhint: `urd help version` tells what it accepts\n";
+    assert_eq!(run(&["version", "--bogus"]), failed(err));
+    assert_eq!(
+        run(&["version", "--bogus", "--json"]),
+        failed_json(
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"unexpected argument '--bogus' found","hint":"`urd help version` tells what it accepts","details":{"problem":"unknown-argument","argument":"--bogus","value":null,"suggestions":[]}}"#,
+            err
+        )
+    );
+    // A tip of the parser, when it has one.
+    let err =
+        "urd: unexpected argument '--jsno' found\nhint: a similar argument exists: '--json'\n";
+    assert_eq!(
+        run(&["--jsno", "--json"]),
+        failed_json(
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"unexpected argument '--jsno' found","hint":"a similar argument exists: '--json'","details":{"problem":"unknown-argument","argument":"--jsno","value":null,"suggestions":["--json"]}}"#,
+            err
+        )
+    );
+}
+
+#[test]
+fn a_missing_value() {
+    let err = "urd: a value is required for '--repository <DIR>' but none was supplied\nhint: `urd help` tells what it accepts\n";
+    assert_eq!(run(&["-R"]), failed(err));
+    assert_eq!(
+        run(&["--json", "-R"]),
+        failed_json(
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"a value is required for '--repository <DIR>' but none was supplied","hint":"`urd help` tells what it accepts","details":{"problem":"missing-value","argument":"--repository <DIR>","value":null,"suggestions":[]}}"#,
+            err
+        )
+    );
+}
+
+#[test]
+fn no_command_shows_the_short_help_and_fails() {
+    let err = format!("{HELP}\nurd: no command given\nhint: `urd help` lists the commands\n");
+    assert_eq!(run(&[]), failed(&err));
+    assert_eq!(
+        run(&["--json"]),
+        failed_json(
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"no command given","hint":"`urd help` lists the commands","details":{"problem":"missing-command","argument":null,"value":null,"suggestions":[]}}"#,
+            &err
+        )
+    );
+}
+
+#[test]
+fn help_of_an_unknown_command() {
+    let err = "urd: `nonsense` is not a command of `urd`\nhint: `urd help` lists them\n";
+    assert_eq!(run(&["help", "nonsense"]), failed(err));
+    let err =
+        "urd: `deeper` is not a command of `urd version`\nhint: `urd help version` lists them\n";
+    assert_eq!(
+        run(&["help", "version", "deeper", "--json"]),
+        failed_json(
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"`deeper` is not a command of `urd version`","hint":"`urd help version` lists them","details":{"problem":"unknown-command","argument":"deeper","value":null,"suggestions":[]}}"#,
+            err
+        )
+    );
+}
+
+#[test]
+fn json_is_looked_for_before_the_double_dash_only() {
+    // After `--`, `--json` is an argument: the help of a command named `--json`.
+    let ran = run(&["help", "--", "--json"]);
+    assert_eq!(ran.exit, Exit::Error);
+    assert_eq!(ran.out, "");
+    assert!(
+        ran.err.starts_with("urd: `--json` is not a command"),
+        "{ran:?}"
+    );
+    // Before it, it counts even when the line does not parse.
+    let ran = run(&["--json", "nonsense", "--", "x"]);
+    assert!(
+        ran.out
+            .starts_with(r#"{"schema":"urd.error.v1","code":"usage""#)
+    );
+}
+
+#[test]
+fn every_document_is_one_line() {
+    for line in [
+        &["help", "--json"][..],
+        &["version", "--json"],
+        &["--json"],
+        &["--json", "nonsense"],
+        &["--json", "-R"],
+    ] {
+        let ran = run(line);
+        assert_eq!(ran.out.matches('\n').count(), 1, "{line:?}: {ran:?}");
+        assert!(ran.out.ends_with('\n'), "{line:?}");
+        let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+        assert!(document["schema"].as_str().unwrap().starts_with("urd."));
+    }
+}
+
+/// Arguments that are not Unicode, as the system may give them.
+mod not_unicode {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use super::support::{call, in_sim, run_on, vars};
+    use urd_cli::{Call, Exit};
+
+    #[cfg(unix)]
+    fn bad() -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'a', 0xff, b'b'])
+    }
+
+    #[cfg(windows)]
+    fn bad() -> OsString {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[u16::from(b'a'), 0xd800, u16::from(b'b')])
+    }
+
+    fn with(args: Vec<OsString>) -> super::Ran {
+        in_sim(move |env| async move {
+            let call = Call {
+                args,
+                ..call(&[], Path::new("/"), vars(&[]))
+            };
+            run_on(env, call).await
+        })
+    }
+
+    #[test]
+    fn a_path_may_be_anything_the_system_gives() {
+        let ran = with(vec!["-R".into(), bad(), "version".into()]);
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+    }
+
+    #[test]
+    fn any_other_argument_must_be_unicode() {
+        let ran = with(vec!["help".into(), bad(), "--json".into()]);
+        assert_eq!(ran.exit, Exit::Error, "{ran:?}");
+        let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+        assert_eq!(document["code"], "usage");
+        assert_eq!(document["details"]["problem"], "not-utf8");
+    }
+}
+
+/// A reader that goes away is not an error; a disk that fails is.
+mod closed_pipe {
+    use std::io;
+    use std::path::Path;
+
+    use super::support::{Failing, call, in_sim, vars};
+    use urd_cli::Exit;
+
+    /// Runs `args` with standard output failing after `room` bytes with `kind`.
+    fn run_into(args: &[&str], room: usize, kind: io::ErrorKind) -> (Exit, String) {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        in_sim(move |env| async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let mut out = Failing {
+                room,
+                kind,
+                taken: Vec::new(),
+            };
+            let mut err = Vec::new();
+            let call = call(&args, Path::new("/"), vars(&[]));
+            let exit = urd_cli::run(env, call, &mut out, &mut err).await;
+            (exit, String::from_utf8(err).unwrap())
+        })
+    }
+
+    #[test]
+    fn a_closed_pipe_ends_quietly() {
+        for room in [0, 1, 40] {
+            for line in [&["version"][..], &["help"], &["help", "--json"]] {
+                assert_eq!(
+                    run_into(line, room, io::ErrorKind::BrokenPipe),
+                    (Exit::Ok, String::new()),
+                    "{line:?} after {room} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failure_keeps_its_exit_code_when_the_pipe_closes() {
+        let (exit, err) = run_into(&["--json", "nonsense"], 0, io::ErrorKind::BrokenPipe);
+        assert_eq!(exit, Exit::Error);
+        assert!(err.starts_with("urd: unrecognized subcommand"), "{err}");
+    }
+
+    #[test]
+    fn another_error_of_the_output_is_a_failure() {
+        let (exit, err) = run_into(&["help"], 10, io::ErrorKind::StorageFull);
+        assert_eq!(exit, Exit::Error);
+        assert!(err.starts_with("urd: can't write the answer: "), "{err}");
+    }
+
+    #[test]
+    fn a_writer_that_takes_everything_is_not_failing() {
+        let mut out = Failing {
+            room: 100,
+            kind: io::ErrorKind::BrokenPipe,
+            taken: Vec::new(),
+        };
+        io::Write::write_all(&mut out, b"fits").unwrap();
+        assert_eq!(out.taken, b"fits");
+    }
+}
+
+#[test]
+fn a_failure_never_reaches_standard_output_without_json() {
+    for line in [
+        &["nonsense"][..],
+        &["-R"],
+        &[],
+        &["help", "nonsense"],
+        &["version", "-x"],
+    ] {
+        let ran = run(line);
+        assert_eq!(ran.exit, Exit::Error, "{line:?}");
+        assert_eq!(ran.out, "", "{line:?}");
+        assert!(ran.err.contains("urd: "), "{line:?}");
+    }
+}
+
+#[test]
+fn the_support_writer_fails_when_full() {
+    let mut out = Failing {
+        room: 0,
+        kind: std::io::ErrorKind::BrokenPipe,
+        taken: Vec::new(),
+    };
+    assert!(std::io::Write::write(&mut out, b"x").is_err());
+}

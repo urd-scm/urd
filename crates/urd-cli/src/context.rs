@@ -1,0 +1,130 @@
+//! What a command may use of its call: the environment, the working directory and the
+//! variables.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+use urd_env::Env;
+
+/// A family of systems, for the rules that differ between them: where the user's
+/// configuration is, and whether the names of variables have a case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum System {
+    /// Linux, macOS and the other systems of the Unix family.
+    Unix,
+    /// Windows.
+    Windows,
+}
+
+impl System {
+    /// The system this program was built for.
+    pub const CURRENT: Self = if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Unix
+    };
+}
+
+/// The environment variables of a call, as the system gave them.
+///
+/// A variable set to the empty string counts as not set, so that `URD_CONFIG=` turns a
+/// setting off rather than naming a file without a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vars {
+    map: BTreeMap<String, OsString>,
+    system: System,
+}
+
+impl Vars {
+    /// The variables in `map`, on `system`: on Windows, names compare without regard to
+    /// case, as the system compares them.
+    pub fn new(map: BTreeMap<String, OsString>, system: System) -> Self {
+        Self { map, system }
+    }
+
+    /// The system the variables are of.
+    pub fn system(&self) -> System {
+        self.system
+    }
+
+    /// The value of the variable `name`; `None` if it is not set, or set to the empty
+    /// string.
+    pub fn get(&self, name: &str) -> Option<&OsStr> {
+        let value = self.map.get(name).or_else(|| {
+            (self.system == System::Windows)
+                .then(|| {
+                    self.map
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value)
+                })
+                .flatten()
+        })?;
+        (!value.is_empty()).then_some(value.as_os_str())
+    }
+}
+
+/// What a command may use of its call, beyond its arguments.
+#[derive(Debug)]
+pub struct Context<E: Env> {
+    env: E,
+    cwd: PathBuf,
+    vars: Vars,
+    /// The directory `-R` named, as given.
+    repository_option: Option<PathBuf>,
+    warnings: Vec<String>,
+}
+
+impl<E: Env> Context<E> {
+    /// The context of a call in the working directory `cwd`, with the variables `vars`.
+    pub fn new(env: E, cwd: PathBuf, vars: Vars) -> Self {
+        Self {
+            env,
+            cwd,
+            vars,
+            repository_option: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// The same, with the directory that `-R` named.
+    #[must_use]
+    pub fn with_repository_option(mut self, dir: Option<PathBuf>) -> Self {
+        self.repository_option = dir;
+        self
+    }
+
+    /// The environment: the disk, and everything else of the outside world.
+    pub fn env(&self) -> &E {
+        &self.env
+    }
+
+    /// The working directory of the call.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// The variables of the call.
+    pub fn vars(&self) -> &Vars {
+        &self.vars
+    }
+
+    /// The directory that `-R` named, as given.
+    pub fn repository_option(&self) -> Option<&Path> {
+        self.repository_option.as_deref()
+    }
+
+    /// Adds a warning, unless the same one was given already: printed on standard error,
+    /// one line each, once the command is done.
+    pub fn warn(&mut self, warning: String) {
+        if !self.warnings.contains(&warning) {
+            self.warnings.push(warning);
+        }
+    }
+
+    /// The warnings given so far.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+}
