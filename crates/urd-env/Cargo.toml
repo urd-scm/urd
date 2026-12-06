@@ -56,6 +56,10 @@ name = "sim_metadata"
 required-features = ["sim"]
 
 [[test]]
+name = "sim_dir_sync"
+required-features = ["sim"]
+
+[[test]]
 name = "sim_lock"
 required-features = ["sim"]
 
