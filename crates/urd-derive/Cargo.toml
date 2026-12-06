@@ -1,6 +1,6 @@
 [package]
 name = "urd-derive"
-description = "Values derived from changesets and stored once: the framework, and the directory tree of each changeset."
+description = "Values derived from changesets and stored once: the framework, and the directory tree and the graph record of each changeset."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+urd-graph = { path = "../urd-graph" }
 urd-store = { path = "../urd-store" }
 urd-types.workspace = true
 

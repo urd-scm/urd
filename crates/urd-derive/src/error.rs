@@ -16,9 +16,11 @@ use urd_types::path::RepoPath;
 /// - [`Store`](Self::Store): the store failed. Worth a retry: the same call again finishes
 ///   the work.
 /// - [`Missing`](Self::Missing): an object or a mapping that must be in the store is not.
+///   [`MissingNamed`](Self::MissingNamed) is the same, for the mapping of a changeset that
+///   the value of another one names.
 /// - [`Damaged`](Self::Damaged): an object or a mapping is in the store, but it does not
 ///   decode, or a stored map is not laid out as the rule of
-///   [`shard`](urd_types::shard) says.
+///   [`shard`](urd_types::shard) says, or values contradict each other.
 /// - [`Refused`](Self::Refused): the changeset is refused. This is a fact about the
 ///   changeset and its ancestors, the same on every machine: asking again gives the same
 ///   refusal.
@@ -38,6 +40,19 @@ pub enum DeriveError {
         what: What,
         /// Its id: for a mapping, the id of its changeset.
         id: Hash,
+    },
+    /// The mapping of changeset `id` is not in the store, though the value of changeset
+    /// `needed_by`, which a derivation reads, names it.
+    ///
+    /// A value that names other changesets than the parents, as a graph record names
+    /// ancestors further down, is written only after theirs (rule 1 of the [crate
+    /// documentation](crate)). So a mapping was lost, or a value names a changeset that is
+    /// not one of its ancestors.
+    MissingNamed {
+        /// The changeset whose mapping is missing.
+        id: ChangesetId,
+        /// The changeset whose value names it.
+        needed_by: ChangesetId,
     },
     /// An object or a mapping is in the store, but is wrong.
     Damaged {
@@ -129,6 +144,11 @@ impl fmt::Display for DeriveError {
         match self {
             Self::Store(error) => error.fmt(f),
             Self::Missing { what, id } => write!(f, "{what} {id} is missing"),
+            Self::MissingNamed { id, needed_by } => write!(
+                f,
+                "the mapping of changeset {id}, which the value of changeset {needed_by} \
+                 names, is missing"
+            ),
             Self::Damaged { what, id, cause } => write!(f, "{what} {id} is damaged: {cause}"),
             Self::Refused(refusal) => write!(f, "the changeset is refused: {refusal}"),
             Self::Conflict {
@@ -154,7 +174,7 @@ impl Error for DeriveError {
             Self::Store(error) => Some(error),
             Self::Damaged { cause, .. } => Some(&**cause),
             Self::Refused(refusal) => Some(refusal),
-            Self::Missing { .. } | Self::Conflict { .. } => None,
+            Self::Missing { .. } | Self::MissingNamed { .. } | Self::Conflict { .. } => None,
         }
     }
 }

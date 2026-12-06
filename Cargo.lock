@@ -779,6 +779,7 @@ version = "0.0.0"
 dependencies = [
  "proptest",
  "tokio",
+ "urd-graph",
  "urd-store",
  "urd-types",
 ]
