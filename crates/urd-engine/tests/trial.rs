@@ -47,6 +47,10 @@ fn the_engine_keeps_its_rules_under_the_nemesis() {
             stats.created >= 1 && stats.checks >= 1 && stats.power_cuts >= 1,
             "seed {seed}: the trial did nothing: {stats:?}"
         );
+        assert!(
+            stats.questions >= 5 && stats.pages >= 10,
+            "seed {seed}: the trial asked too little: {stats:?}"
+        );
         total += stats;
     }
     println!("{seeds} seeds: {total:?}");

@@ -18,7 +18,10 @@
 //! - every index entry names a known changeset; and at the end, every changeset of a batch
 //!   that was answered, or that lost a race, is known and indexed;
 //! - a creation whose answer was lost is whole (in the log, its changesets known) or absent
-//!   (in no log).
+//!   (in no log);
+//! - the history of each head, read in pages chained through their rests, is the history
+//!   the trial built, in the order of a range; and the files that differ between each head
+//!   and its first parent are those that differ between the files they were made with.
 //!
 //! And while the clients run, every answer and every read is checked against what the trial
 //! keeps: a workspace never goes back to before an answered creation, a listing or an entry
@@ -37,8 +40,8 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 use urd_engine::{
-    Bug, ChangesetRefusal, Engine, Error, Failure, Initialised, Refusal, RepoApi, Workspace,
-    WorkspaceName,
+    Bug, ChangesetRefusal, Engine, Error, Failure, HistoryRange, Initialised, MAX_PAGE, Refusal,
+    RepoApi, Workspace, WorkspaceName,
 };
 use urd_env::sim::{CrashMode, DirSync, DiskFaults, Sim, SimBuilder, SimEnv, SimRng, Trace};
 use urd_local::{CallError, Local, OpenError, Options};
@@ -51,7 +54,8 @@ use urd_types::object::{Object, ObjectType};
 use urd_types::path::RepoPath;
 use urd_types::tree::Entry;
 
-use crate::common::files::{File, Files, apply, children};
+use crate::common::files::{File, Files, apply, children, differ};
+use crate::common::history::History;
 use crate::common::rules::{Problem, State, check_known, check_logs, read_state};
 
 /// The host that runs the repository.
@@ -114,6 +118,10 @@ pub(crate) struct Stats {
     pub(crate) lost_whole: usize,
     pub(crate) lost_absent: usize,
     pub(crate) checks: usize,
+    /// Heads whose history and changed files were read after an opening, and the pages
+    /// of history read.
+    pub(crate) questions: usize,
+    pub(crate) pages: usize,
     pub(crate) failed_opens: usize,
     pub(crate) power_cuts: usize,
     pub(crate) restarts: usize,
@@ -131,6 +139,8 @@ impl std::ops::AddAssign<&Stats> for Stats {
         self.lost_whole += other.lost_whole;
         self.lost_absent += other.lost_absent;
         self.checks += other.checks;
+        self.questions += other.questions;
+        self.pages += other.pages;
         self.failed_opens += other.failed_opens;
         self.power_cuts += other.power_cuts;
         self.restarts += other.restarts;
@@ -171,6 +181,8 @@ struct Record {
     /// built.
     files: BTreeMap<ChangesetId, Files>,
     changesets: BTreeMap<ChangesetId, Changeset>,
+    /// The history of every changeset a client built on known parents.
+    history: History,
     /// The changesets known for sure: in a batch answered, or that lost a race.
     known: Vec<ChangesetId>,
     /// The answered creations: the workspace, the version answered, the head.
@@ -471,7 +483,7 @@ async fn boot<M: MetaBackend>(
     if let Some(bug) = bug {
         engine = engine.with_bug(bug);
     }
-    if !check(local, &meta, record).await || lock(record).phase != Phase::Chaos {
+    if !check(&engine, local, &meta, record).await || lock(record).phase != Phase::Chaos {
         return;
     }
     let mut clients = JoinSet::new();
@@ -506,9 +518,14 @@ async fn open_or_make(env: &SimEnv, record: &Shared) -> Option<Local<SimEnv>> {
     }
 }
 
-/// Checks the rules of the state, and what the trial keeps: see the module. Returns `false`
-/// if the disk failed.
-async fn check<M: MetaBackend>(local: &Local<SimEnv>, meta: &M, record: &Shared) -> bool {
+/// Checks the rules of the state, what the trial keeps, and the answers of `engine` to
+/// questions on each head: see the module. Returns `false` if the disk failed.
+async fn check<M: MetaBackend>(
+    engine: &Engine<SimEnv, Local<SimEnv>, M>,
+    local: &Local<SimEnv>,
+    meta: &M,
+    record: &Shared,
+) -> bool {
     let state = match read_state(meta).await {
         Ok(state) => state,
         Err(problem) if problem_by_the_disk(&problem) => return false,
@@ -547,6 +564,9 @@ async fn check<M: MetaBackend>(local: &Local<SimEnv>, meta: &M, record: &Shared)
             return false;
         }
     }
+    if !check_questions(engine, &state, record).await {
+        return false;
+    }
     let mut record = lock(record);
     record.verified = verified;
     record.stats.checks += 1;
@@ -554,6 +574,101 @@ async fn check<M: MetaBackend>(local: &Local<SimEnv>, meta: &M, record: &Shared)
         record.phase = Phase::Checked;
     }
     true
+}
+
+/// Asks `engine` the history of each head of `state`, in pages chained through their rests,
+/// of a size the number of checks chooses, and the files that differ between the head and
+/// its first parent; checks them against what the trial built. Returns `false` if the disk
+/// failed or a rule broke.
+async fn check_questions<M: MetaBackend>(
+    engine: &Engine<SimEnv, Local<SimEnv>, M>,
+    state: &State,
+    record: &Shared,
+) -> bool {
+    let size = [1, 3, 10, MAX_PAGE][lock(record).stats.checks % 4];
+    for (name, &(head, _)) in &state.workspaces {
+        let Some(head) = head else {
+            continue;
+        };
+        let (expected, first, files) = {
+            let mut kept = lock(record);
+            if !kept.history.contains(head) {
+                kept.violation(format!("the head of {name} is {head}, which no one made"));
+                return false;
+            }
+            let first = kept.history.parents(head).first().copied();
+            let before = first.map_or_else(Files::default, |p| kept.files[&p].clone());
+            let files = differ(&before, &kept.files[&head]);
+            (kept.history.range(&[head], &[]), first, files)
+        };
+        let mut range = HistoryRange {
+            include: vec![head],
+            exclude: Vec::new(),
+        };
+        let mut found = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = match engine.history(&range.include, &range.exclude, size).await {
+                Ok(page) => page,
+                Err(error) => return question_failed(record, "a page of history", &error),
+            };
+            pages += 1;
+            found.extend(page.changesets.iter().map(|(id, _)| *id));
+            // The history of a head is never empty, each page with a rest is full, and the
+            // history is finite: this ends.
+            if found.len() > expected.len()
+                || page.changesets.is_empty()
+                || (page.rest.is_some() && page.changesets.len() != size)
+            {
+                lock(record).violation(format!(
+                    "the history of {head}, head of {name}, in pages of {size}: a page of \
+                     {}, with a rest: {}, after {} of its {} changesets",
+                    page.changesets.len(),
+                    page.rest.is_some(),
+                    found.len() - page.changesets.len(),
+                    expected.len()
+                ));
+                return false;
+            }
+            match page.rest {
+                Some(rest) => range = rest,
+                None => break,
+            }
+        }
+        if found != expected {
+            lock(record).violation(format!(
+                "the history of {head}, head of {name}, in pages of {size}: {found:?}, not \
+                 {expected:?}"
+            ));
+            return false;
+        }
+        let page = match engine
+            .changed_files(first, Some(head), None, MAX_PAGE)
+            .await
+        {
+            Ok(page) => page,
+            Err(error) => return question_failed(record, "a comparison of trees", &error),
+        };
+        if page.files != files || page.more {
+            lock(record).violation(format!(
+                "the files that differ from {first:?} to {head}: {page:?}, not {files:?}"
+            ));
+            return false;
+        }
+        let mut record = lock(record);
+        record.stats.questions += 1;
+        record.stats.pages += pages;
+    }
+    true
+}
+
+/// Notes a question that failed after an opening: one of the disk ends the check, any other
+/// breaks a rule.
+fn question_failed(record: &Shared, what: &str, error: &Error) -> bool {
+    if !by_the_disk(error) {
+        lock(record).violation(format!("after opening, {what}: {error}"));
+    }
+    false
 }
 
 /// Checks the answered creations, and the lost ones, against the logs of `state`.
@@ -746,6 +861,8 @@ fn build(record: &mut Record, rng: &mut SimRng, base: Option<ChangesetId>) -> Ba
             ));
         }
         record.files.insert(id, files);
+        // A changeset on a parent no one made is in no history.
+        let _ = record.history.add(id, &changeset.parents);
         record.changesets.insert(id, changeset);
         batch.bytes.push(bytes);
         batch.ids.push(id);
