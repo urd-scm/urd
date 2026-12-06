@@ -43,6 +43,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-wc/**"
 
+"area: cli":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-cli/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
