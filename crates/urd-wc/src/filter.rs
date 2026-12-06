@@ -2,7 +2,9 @@
 //!
 //! The filter is only asked about paths that the base does not hold. A path that the base
 //! holds is never left out, whatever the filter would say: a tracked file stays tracked.
-//! This crate ships no syntax for ignore rules, only the question.
+//! The ignore files of the working copy, which a status reads itself, are the usual source
+//! of what is left out (see the [crate documentation](crate)); a filter is what a caller
+//! adds to them.
 
 use urd_types::path::RepoPath;
 
