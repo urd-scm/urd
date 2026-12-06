@@ -533,6 +533,7 @@ mod tests {
     }
 
     /// The bytes of the file that keeps one link at `f` and one file at `g`, read in a boot.
+    /// Its times are in steps of 100 ns, the finest that Windows keeps.
     fn frozen() -> Vec<u8> {
         let mut expected = b"urd-stat".to_vec();
         expected.extend_from_slice(&[2, 0, 0, 0]);
@@ -540,17 +541,18 @@ mod tests {
         expected.push(1);
         expected.extend_from_slice(&[6; 16]);
         expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
-        // `f`: a link of 2 bytes, modified 3 s 4 ns after 1970, with an id.
+        // `f`: a link of 2 bytes, modified 3 s 400 ns after 1970, with an id.
         expected.extend_from_slice(&[1, 0, b'f', 1]);
         expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
-        expected.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0]);
+        expected.extend_from_slice(&3_u64.to_le_bytes());
+        expected.extend_from_slice(&400_u32.to_le_bytes());
         expected.push(1);
         expected.extend_from_slice(&[9; 16]);
         expected.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0]);
         expected.extend_from_slice(&[7; 32]);
-        // One second and one nanosecond before 1970: -2 s, then 999 999 999 ns.
+        // One second and 100 ns before 1970: -2 s, then 999 999 900 ns.
         expected.extend_from_slice(&(-2_i64).to_le_bytes());
-        expected.extend_from_slice(&999_999_999_u32.to_le_bytes());
+        expected.extend_from_slice(&999_999_900_u32.to_le_bytes());
         // `g`: a file of 256 bytes, modified at 1970, with no id.
         expected.extend_from_slice(&[1, 0, b'g', 0]);
         expected.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
@@ -572,11 +574,11 @@ mod tests {
             Entry {
                 link: true,
                 len: 2,
-                modified: at(3, 4),
+                modified: at(3, 400),
                 id: Some(FileId::from_bytes([9; 16])),
                 content: ContentId::from_hash(Hash::from_bytes([7; 32])),
                 size: 5,
-                checked: UNIX_EPOCH - Duration::new(1, 1),
+                checked: UNIX_EPOCH - Duration::new(1, 100),
             },
         );
         entries.insert(
@@ -733,7 +735,8 @@ mod tests {
         let dir = Some(at(500, 0));
         let none = Planted::default();
         assert!(entry.vouches_for(&seen(&entry, Duration::ZERO), dir, SETTLE, none));
-        let later = seen(&entry, Duration::from_nanos(1));
+        // 100 ns: the finest step of a file's time that Windows keeps.
+        let later = seen(&entry, Duration::from_nanos(100));
         assert!(!entry.vouches_for(&later, dir, SETTLE, none));
         let longer = Stat {
             len: entry.len + 1,
@@ -763,7 +766,9 @@ mod tests {
         // A directory whose time is unknown vouches for nothing.
         assert!(!checked_at(5000).vouches_for(&now, None, SETTLE, none));
         // A time so far that it can't be settled is never settled.
-        let far = UNIX_EPOCH + Duration::from_secs(u64::MAX / 2);
+        // About the year 19,400: far, and still a time that Windows can hold (it stops
+        // near the year 30,800).
+        let far = UNIX_EPOCH + Duration::from_secs(1 << 39);
         let mut odd = checked_at(5000);
         odd.modified = far;
         let now = seen(&odd, Duration::ZERO);
