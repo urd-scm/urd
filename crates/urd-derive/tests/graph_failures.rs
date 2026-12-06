@@ -377,9 +377,13 @@ fn a_mapping_missing_under_a_derivation_names_both_changesets() {
             matches!(error, DeriveError::MissingNamed { id, needed_by } if id == b && needed_by == c),
             "{error:?}"
         );
-        let message = error.to_string();
-        assert!(message.contains(&b.to_string()), "{message}");
-        assert!(message.contains(&c.to_string()), "{message}");
+        // The message says which of the two is missing and which names it.
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the mapping of changeset {b}, which the value of changeset {c} names, is missing"
+            )
+        );
         assert_eq!(derived::<GraphRecord, _>(&store, d).await.unwrap(), None);
     });
 }
