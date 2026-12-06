@@ -214,10 +214,14 @@
 //! disk or a network; the queries are `async`, need no executor of their own, and give
 //! futures that are `Send` when the source is.
 //!
-//! [`stored::is_ancestor`], [`stored::first_parent_ancestor`] and [`stored::merge_bases`]
-//! take a source and ids, and give ids. They run the algorithms above, whose proofs do not
-//! depend on how nodes are numbered: for any graph and any arguments, each gives exactly
-//! what the same query of a [`Graph`] gives, in the same order. [`stored::new_record`]
+//! [`stored::is_ancestor`], [`stored::first_parent_ancestor`], [`stored::merge_bases`] and
+//! [`stored::range`] take a source and ids, and give ids. They run the algorithms above,
+//! whose proofs do not depend on how nodes are numbered: for any graph and any arguments,
+//! each gives exactly what the same query of a [`Graph`] gives, in the same order. A
+//! [`stored::Range`] is lazy, and does not hold the source: each step takes one. Its state
+//! can be put down and taken up again, by another process if need be: the changesets
+//! waiting on the included side and the frontier of the excluded side, two lists of ids,
+//! are the arguments of a range that gives the rest. [`stored::new_record`]
 //! gives the record of a new changeset from its parents' records, which the caller holds
 //! already, reading from the source only what else it needs. Computed this way, parents
 //! before children, in any order that puts parents first, the records are those of the
@@ -241,6 +245,7 @@
 //! | `is_ancestor` | the two arguments, then one search along the skip tree: at most 3·L steps of two records, and L to the root |
 //! | `first_parent_ancestor` | the argument, then one search along the first-parent tree: at most 3·L steps of one record, and L to the root |
 //! | `merge_bases` | the two arguments; their nearest common ancestor in the skip tree, as for a merge; each side lowered to the lower generation, at most 3·L steps of two records; then one record per changeset the two-colour search takes |
+//! | `range` | the changesets given; then for each step, the parents of the changeset it gives, and what lowering the excluded side to it reads, at most 3·L steps of two records |
 //!
 //! # Why any source ends
 //!
@@ -256,9 +261,11 @@
 //! query never meets a changeset twice on one path, whatever the records say, and a search
 //! along a tree takes at most about 3·64 steps. A query reads each record at most once:
 //! over a source of `k` records, it reads at most `k`, and ends, with an error or an
-//! answer. An answer from wrong records may be wrong; it only ends. A source that makes up
-//! records without end could make a query read as many records as the generations it is
-//! given say.
+//! answer. A range forgets the records above the generation it has reached; it could read
+//! one of them again only through a hop that goes up, which then fails. It gives each
+//! changeset at most once. An answer from wrong records may be wrong; it only ends. A
+//! source that makes up records without end could make a query read as many records as
+//! the generations it is given say.
 
 mod ancestry;
 mod error;

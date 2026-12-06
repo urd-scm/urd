@@ -16,11 +16,13 @@ mod histories;
 mod sources;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 
 use proptest::prelude::*;
 use urd_graph::Graph;
 use urd_graph::stored::{
-    NewRecordError, Record, Records, first_parent_ancestor, is_ancestor, merge_bases, new_record,
+    NewRecordError, Range, Record, Records, first_parent_ancestor, is_ancestor, merge_bases,
+    new_record, range,
 };
 use urd_types::id::ChangesetId;
 
@@ -130,6 +132,20 @@ fn query_pairs(case: &Case) -> Vec<(ChangesetId, ChangesetId)> {
     }
 }
 
+/// Sets of nodes to query ranges for: up to three excluded and three included nodes, from
+/// the picks.
+fn query_sets(case: &Case) -> Vec<(Vec<ChangesetId>, Vec<ChangesetId>)> {
+    (0..16)
+        .map(|k| {
+            let pick = case.picks[k % case.picks.len()];
+            let (excluded, included) = ((pick % 4) as usize, ((pick / 4) % 4) as usize);
+            let exclude = (0..excluded).map(|j| case.pick(k * 8 + j)).collect();
+            let include = (0..included).map(|j| case.pick(k * 8 + 4 + j)).collect();
+            (exclude, include)
+        })
+        .collect()
+}
+
 /// `is_ancestor(a, b)` over the records is the dense graph's answer, and whether `a` is
 /// among the ancestors of `b`.
 fn check_is_ancestor(
@@ -203,6 +219,138 @@ fn check_merge_bases(
     Ok(())
 }
 
+/// The rest of `walk`, read from `source`.
+fn drain<R: Records<Error = Infallible>>(walk: &mut Range, mut source: R) -> Vec<ChangesetId> {
+    let mut ids = Vec::new();
+    while let Ok(Some(id)) = now(walk.next(&mut source)) {
+        ids.push(id);
+    }
+    ids
+}
+
+/// `range(exclude, include)` over the records is the dense graph's answer, and every
+/// ancestor of `include` that is not an ancestor of `exclude`, in result order.
+fn check_range(case: &Case, graph: &Graph, model: &Model, map: &Map) -> Result<(), TestCaseError> {
+    for (exclude, include) in query_sets(case) {
+        let mut source = Strict::new(map);
+        let mut walk = now(range(&mut source, &exclude, &include)).unwrap();
+        let answer = drain(&mut walk, &mut source);
+        let dense: Vec<ChangesetId> = graph.range(&exclude, &include).unwrap().collect();
+        prop_assert_eq!(&answer, &dense);
+        let excluded = model.ancestors(&exclude);
+        let expected = model.in_result_order(
+            model
+                .ancestors(&include)
+                .into_iter()
+                .filter(|id| !excluded.contains(id)),
+        );
+        prop_assert_eq!(&answer, &expected, "range({:?}, {:?})", exclude, include);
+        check_range_resumed(case, map, &exclude, &include, &answer)?;
+    }
+    Ok(())
+}
+
+/// A range cut after any step and taken up again from its state gives the rest of it, and
+/// passes through the same states: every cut of a short range, a few of a long one.
+fn check_range_resumed(
+    case: &Case,
+    map: &Map,
+    exclude: &[ChangesetId],
+    include: &[ChangesetId],
+    expected: &[ChangesetId],
+) -> Result<(), TestCaseError> {
+    // The state after each step, and after the step that finds the range done.
+    let mut source = Strict::new(map);
+    let mut walk = now(range(&mut source, exclude, include)).unwrap();
+    let mut states = vec![walk.state()];
+    for _ in 0..=expected.len() {
+        now(walk.next(&mut source)).unwrap();
+        states.push(walk.state());
+    }
+    prop_assert!(states.last().unwrap().is_done());
+    // Each side is a set of changesets of the history; a changeset may wait on the included
+    // side while the excluded side holds it too.
+    let known: BTreeSet<ChangesetId> = case.ids.iter().copied().collect();
+    for state in &states {
+        for side in [&state.exclude, &state.include] {
+            let set: BTreeSet<ChangesetId> = side.iter().copied().collect();
+            prop_assert_eq!(set.len(), side.len());
+            prop_assert!(set.is_subset(&known));
+        }
+    }
+
+    let cuts: Vec<usize> = if expected.len() <= 24 {
+        (0..=expected.len()).collect()
+    } else {
+        (0..4)
+            .map(|k| case.picks[k % case.picks.len()] as usize % (expected.len() + 1))
+            .collect()
+    };
+    for cut in cuts {
+        let mut source = Strict::new(map);
+        let mut again = now(Range::resume(&mut source, &states[cut])).unwrap();
+        prop_assert_eq!(&again.state(), &states[cut]);
+        for step in cut..=expected.len() {
+            let next = now(again.next(&mut source)).unwrap();
+            prop_assert_eq!(next, expected.get(step).copied(), "cut after {} steps", cut);
+            prop_assert_eq!(&again.state(), &states[step + 1]);
+        }
+    }
+    Ok(())
+}
+
+/// A range taken a few steps has read only the changesets it was given and the parents of
+/// those it gave; two ranges on one source, step after step, each give their own.
+fn check_range_steps(case: &Case, graph: &Graph, map: &Map) -> Result<(), TestCaseError> {
+    let sets = query_sets(case);
+    for (k, (exclude, include)) in sets.iter().enumerate() {
+        // Without an excluded side, a step reads the parents of what it gives, if not read
+        // already, and nothing else.
+        let mut source = Strict::new(map);
+        let mut walk = now(range(&mut source, &[], include)).unwrap();
+        let mut needed: BTreeSet<ChangesetId> = include.iter().copied().collect();
+        let steps = case.picks[k % case.picks.len()] as usize % 16;
+        for _ in 0..steps {
+            let Some(id) = now(walk.next(&mut source)).unwrap() else {
+                break;
+            };
+            needed.extend(graph.parents(id).unwrap());
+            prop_assert_eq!(
+                source.read.iter().copied().collect::<BTreeSet<_>>(),
+                needed.clone()
+            );
+        }
+
+        // Two ranges, one source, steps in turn.
+        let (other_exclude, other_include) = &sets[(k + 1) % sets.len()];
+        let mut shared = map;
+        let mut first = now(range(&mut shared, exclude, include)).unwrap();
+        let mut second = now(range(&mut shared, other_exclude, other_include)).unwrap();
+        let (mut one, mut two) = (Vec::new(), Vec::new());
+        loop {
+            let a = now(first.next(&mut shared)).unwrap();
+            let b = now(second.next(&mut shared)).unwrap();
+            one.extend(a);
+            two.extend(b);
+            if a.is_none() && b.is_none() {
+                break;
+            }
+        }
+        prop_assert_eq!(
+            one,
+            graph.range(exclude, include).unwrap().collect::<Vec<_>>()
+        );
+        prop_assert_eq!(
+            two,
+            graph
+                .range(other_exclude, other_include)
+                .unwrap()
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
 /// Every check, on one generated case.
 fn check(case: &Case) -> Result<(), TestCaseError> {
     let graph = case.graph();
@@ -212,6 +360,8 @@ fn check(case: &Case) -> Result<(), TestCaseError> {
     check_is_ancestor(case, &graph, &model, &map)?;
     check_first_parent_ancestor(case, &graph, &model, &map)?;
     check_merge_bases(case, &graph, &model, &map)?;
+    check_range(case, &graph, &model, &map)?;
+    check_range_steps(case, &graph, &map)?;
     Ok(())
 }
 
@@ -290,4 +440,8 @@ fn the_futures_are_send_when_the_source_is() {
     send(&is_ancestor(&graph, id, id));
     send(&first_parent_ancestor(&map, id, 1));
     send(&merge_bases(&graph, id, id));
+    send(&range(&map, &[id], &[id]));
+    let mut walk = now(range(&graph, &[], &[])).unwrap();
+    send(&walk.next(&map));
+    send(&Range::resume(&graph, &walk.state()));
 }
