@@ -30,14 +30,16 @@
 //!   pipe), a link whose target is not UTF-8, a regular file larger than
 //!   [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN), and a file that never held
 //!   still while it was read. A path with a problem has no change: it is neither removed
-//!   nor unchanged.
+//!   nor unchanged. The one exception is an ignore file that can't be applied (see
+//!   "Ignored files"): a problem, and still a file with its change.
 //! - The **base** is reached through [`BaseTree`], one directory at a time, so that this
 //!   crate needs no store. [`MemBase`] holds one in memory.
-//! - The **filter** ([`Filter`]) says which paths that the base lacks are left out
-//!   (ignored files); a directory left out is not entered. A path that the base holds is
-//!   never left out: the filter is only asked about what the base lacks. One directory is
-//!   always left out, on both sides: the one at the root that [`Options::admin_dir`] names
-//!   (`.urd` by default), where Urd keeps its own files.
+//! - The **ignore files** of the working copy (see "Ignored files") and the **filter**
+//!   ([`Filter`]), which a caller gives, say which paths that the base lacks are left out; a
+//!   directory left out is not entered. A path that the base holds is never left out: the
+//!   filter is only asked about what the base lacks. One directory is always left out, on
+//!   both sides: the one at the root that [`Options::admin_dir`] names (`.urd` by default),
+//!   where Urd keeps its own files.
 //!
 //! [`status`] answers the question; [`read_verified`] reads a file for a commit, and checks
 //! that it still holds what the status said.
@@ -50,6 +52,76 @@
 //! problem. A file that was listed and is gone when it is read was removed meanwhile, and
 //! is absent. Any other failure to list a directory or to read a file fails the whole
 //! status: a file that could not be read is never reported as removed or unchanged.
+//!
+//! # Ignored files
+//!
+//! A status leaves out the paths that the base lacks and that **ignore files** name. An
+//! ignore file is a file named `.urdignore` ([`Options::DEFAULT_IGNORE_FILE`]; another name,
+//! or none, with [`Options::with_ignore_file`] and [`Options::without_ignore_files`]) in any
+//! directory of the working copy. Its patterns apply to that directory and everything below.
+//!
+//! Their syntax and their meaning are those of git's `.gitignore`: a file that git reads one
+//! way is read the same way here, with two differences, on purpose:
+//!
+//! 1. patterns match repository paths byte for byte, with case counting, on every system
+//!    (as git does with `core.ignorecase=false`): one tree gives one status everywhere;
+//! 2. only the files in the tree count: no file of the user's, none in the administrative
+//!    directory.
+//!
+//! **The lines.** A blank line is nothing; a line that starts with `#` is a comment (`\#` for
+//! a name that starts with `#`). A CR at the end of a line is dropped, and so is a byte order
+//! mark at the start of the file. Spaces at the end of a line are dropped, unless escaped with
+//! `\`; other spaces and tabs stay. A NUL byte ends the line's pattern. Then:
+//!
+//! - `!` at the start: the line includes again what an earlier one left out (`\!` for a name
+//!   that starts with `!`);
+//! - a `/` at the end: the line matches directories only, not files nor links to
+//!   directories;
+//! - a `/` at the start or in the middle: the pattern is matched against the path from the
+//!   ignore file's directory (`/build` is `build` there and not deeper; `doc/*.html` is
+//!   `doc/a.html`, not `x/doc/a.html`). Otherwise against the name alone, at any depth below
+//!   (`*.o`, `build/`). Only one `/` at the start is dropped: `//a` matches nothing;
+//! - `*` matches any run of bytes but `/`, the empty one included; `?` one byte but `/`;
+//!   `[...]` one byte of a set, never `/`. A set holds bytes, ranges (`a-z`) and classes
+//!   (`[:alnum:]`, `[:alpha:]`, `[:blank:]`, `[:cntrl:]`, `[:digit:]`, `[:graph:]`,
+//!   `[:lower:]`, `[:print:]`, `[:punct:]`, `[:space:]`, `[:upper:]`, `[:xdigit:]`: ASCII
+//!   only, and `[:space:]` is the space, the tab, the line feed and the CR); `!` or `^` first
+//!   negates it; a `]` first is a byte of it, and so is a `-` first, last, or right after a
+//!   range or a class. These count bytes, not characters: `é` is two bytes;
+//! - `\` escapes the next byte, in a set too;
+//! - `**` is special at the start of a pattern or after a `/`: before a `/`, it matches any
+//!   number of directories, none included (`**/a` is `a` in any directory; `a/**/b` is
+//!   `a/b`, `a/x/b`, `a/x/y/b`), and at the end everything (`a/**` is everything inside `a`).
+//!   Any other `**` is a `*` (`a**/b` is `a*/b`). Before `\/`, a special `**` is any run of
+//!   bytes, `/` included, which the `/` must then follow: `a/**\/b` is not `a/b`, as in git;
+//! - a line that can match nothing matches nothing: a set that never closes, a class that
+//!   does not exist, a `\` at the end.
+//!
+//! **Which line decides.** In one file, the **last** line that matches a path decides. A file
+//! in a **deeper** directory decides before a shallower one: a `!` line of `a/.urdignore`
+//! includes again what the root's file leaves out, and the reverse. What is inside a
+//! directory that is left out is left out, and **can't be included again**: the scan does
+//! not enter the directory.
+//!
+//! **The base.** A path that the base holds is never left out. A directory that the base
+//! holds and that the ignore files leave out is still entered, for the base's files; but every
+//! path below it that the base lacks is left out, and the ignore files below it don't apply
+//! (as git does with tracked files in an ignored directory). A directory left out where the
+//! base has a file is not entered: the file is removed, and nothing of the base is below.
+//!
+//! **An ignore file is a file like any other**: tracked, and reported as added or modified.
+//! Its lines apply whether the base holds it or not, and even if a shallower ignore file, or
+//! the filter, leaves it out. It applies only if it is a regular file: a link or a directory
+//! of its name applies nothing. It is read when its directory is listed, before any entry of
+//! the directory is judged, as any file is read (see "Reading a file"), and never taken from
+//! the stat cache: that one reading also gives its status. An ignore file that **can't be
+//! applied** is a problem, and then none of its lines apply, so that files show up rather than
+//! hide: one whose bytes are not UTF-8 ([`ProblemKind::IgnoreNotUtf8`]), or that is larger
+//! than [`ignore::MAX_LEN`], 1 MiB ([`ProblemKind::IgnoreTooLarge`]). One that never holds
+//! still while it is read is [`ProblemKind::Busy`], as any file, and applies nothing.
+//!
+//! The filter applies too: a path that the base lacks is left out if the filter or the ignore
+//! files leave it out.
 //!
 //! # The rule of trust
 //!
@@ -138,7 +210,9 @@
 //! # Not handled
 //!
 //! - Writing to the working copy: checkout, restoring a file.
-//! - Ignore files and their syntax; sparse working copies.
+//! - Sparse working copies.
+//! - Ignore files outside the tree (a user's, or one in the administrative directory), and
+//!   saying which line leaves a path out.
 //! - Names that differ from the base's only by case or by Unicode normalization: on macOS
 //!   and Windows, a file renamed that way shows as removed and added.
 //! - Files larger than [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN): they are
@@ -185,6 +259,7 @@ pub use status::{Change, Problem, ProblemKind, Stats, Status, StatusError, statu
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     admin_dir: String,
+    ignore_file: Option<String>,
     settle: Duration,
     bug: Planted,
 }
@@ -197,11 +272,30 @@ impl Options {
     /// The name of the administrative directory at the root, by default.
     pub const DEFAULT_ADMIN_DIR: &str = ".urd";
 
+    /// The name of the ignore files, by default.
+    pub const DEFAULT_IGNORE_FILE: &str = ".urdignore";
+
     /// The administrative directory: the one at the root named `name`, which a status
     /// leaves out, on the disk and in the base.
     #[must_use]
     pub fn with_admin_dir(mut self, name: &urd_types::path::Name) -> Self {
         name.as_str().clone_into(&mut self.admin_dir);
+        self
+    }
+
+    /// The ignore files: the files named `name`, in any directory (see "Ignored files" in the
+    /// [crate documentation](crate)).
+    #[must_use]
+    pub fn with_ignore_file(mut self, name: &urd_types::path::Name) -> Self {
+        self.ignore_file = Some(name.as_str().to_owned());
+        self
+    }
+
+    /// No ignore files: a file of any name is a file like the others, and only the filter
+    /// leaves out what the base lacks.
+    #[must_use]
+    pub fn without_ignore_files(mut self) -> Self {
+        self.ignore_file = None;
         self
     }
 
@@ -218,6 +312,11 @@ impl Options {
     /// The name of the administrative directory.
     pub fn admin_dir(&self) -> &str {
         &self.admin_dir
+    }
+
+    /// The name of the ignore files, if a status reads them.
+    pub fn ignore_file(&self) -> Option<&str> {
+        self.ignore_file.as_deref()
     }
 
     /// How long a file must have settled.
@@ -238,6 +337,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             admin_dir: Self::DEFAULT_ADMIN_DIR.to_owned(),
+            ignore_file: Some(Self::DEFAULT_IGNORE_FILE.to_owned()),
             settle: Self::DEFAULT_SETTLE,
             bug: Planted::default(),
         }

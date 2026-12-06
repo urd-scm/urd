@@ -4,12 +4,17 @@
 //! entries, sorted by name, against the disk's, read in one piece of blocking work with
 //! the metadata of each. A file the stat cache vouches for is not read; any other is read
 //! and hashed (see [`crate::read`]), and the cache gets a new entry for it.
+//!
+//! The ignore file of a directory is read as soon as the directory is listed, before any of
+//! its entries is judged, and its patterns join those of the directories above: a list from
+//! the deepest up, which the jobs of the directories below share rather than copy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use urd_env::{EntryKind, Env, Fs, Metadata};
@@ -20,6 +25,7 @@ use crate::Options;
 use crate::base::{BaseEntry, BaseTree};
 use crate::cache::{Entry, Stat, StatCache};
 use crate::filter::Filter;
+use crate::ignore::{self, Patterns};
 use crate::local::{child, name_of};
 use crate::read::{Found, read};
 use crate::state::{FileState, kind_of};
@@ -29,8 +35,9 @@ use crate::state::{FileState, kind_of};
 pub struct Status {
     /// The files that differ from the base, in the order of their paths.
     pub changes: Vec<Change>,
-    /// What could not be tracked, in the order of its paths. A path with a problem has no
-    /// change: it is neither removed nor unchanged.
+    /// What could not be tracked, or applied as an ignore file, in the order of its paths. A
+    /// path with a problem has no change, except an ignore file that can't be applied: see
+    /// [`Problem`].
     pub problems: Vec<Problem>,
     /// What the scan did.
     pub stats: Stats,
@@ -91,7 +98,14 @@ impl Change {
     }
 }
 
-/// An entry of the working copy that can't be tracked.
+/// An entry of the working copy that can't be tracked, or an ignore file that can't be
+/// applied.
+///
+/// A path with a problem has no change: it is neither removed nor unchanged. The one
+/// exception is an ignore file that can't be applied ([`ProblemKind::IgnoreNotUtf8`],
+/// [`ProblemKind::IgnoreTooLarge`]): it is still tracked as the file it is, so it may have a
+/// change too, or, if it is too large to be tracked, the problem
+/// [`ProblemKind::TooLarge`] as well.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
     /// The directory it is in (`None`: the root).
@@ -159,6 +173,15 @@ pub enum ProblemKind {
     },
     /// It changed each time it was read.
     Busy,
+    /// An ignore file whose bytes are not UTF-8: none of its lines apply. It is still tracked
+    /// as the file it is.
+    IgnoreNotUtf8,
+    /// An ignore file larger than [`ignore::MAX_LEN`]: none of its lines apply. It is still
+    /// tracked as the file it is.
+    IgnoreTooLarge {
+        /// Its size, in bytes.
+        size: u64,
+    },
 }
 
 impl fmt::Display for ProblemKind {
@@ -172,6 +195,15 @@ impl fmt::Display for ProblemKind {
                 write!(f, "{size} bytes, more than the limit of {MAX_PAYLOAD_LEN}")
             }
             Self::Busy => f.write_str("it changed each time it was read"),
+            Self::IgnoreNotUtf8 => {
+                f.write_str("an ignore file that is not UTF-8: none of its lines apply")
+            }
+            Self::IgnoreTooLarge { size } => write!(
+                f,
+                "an ignore file of {size} bytes, more than the limit of {}: none of its lines \
+                 apply",
+                ignore::MAX_LEN
+            ),
         }
     }
 }
@@ -189,8 +221,11 @@ pub struct Stats {
     pub trusted: u64,
     /// Readings done again because the file moved while it was read.
     pub retries: u64,
-    /// Entries that the filter left out.
+    /// Entries left out: by the filter, by the ignore files, or for being below a directory
+    /// that the ignore files leave out.
     pub excluded: u64,
+    /// Ignore files read: each once, for its lines and for its own status.
+    pub ignore_files: u64,
 }
 
 /// Why a status failed.
@@ -227,7 +262,8 @@ impl<B: std::error::Error + 'static> std::error::Error for StatusError<B> {
 }
 
 /// Which files of the working copy at `root` differ from `base`, and what can't be
-/// tracked. Paths that the base lacks and `filter` excludes are left out, and so is the
+/// tracked. Paths that the base lacks and that `filter` or the ignore files exclude are left
+/// out (see "Ignored files" in the [crate documentation](crate)), and so is the
 /// administrative directory that `options` names.
 ///
 /// `cache` saves reading the files it vouches for (see the rule of trust in the [crate
@@ -264,11 +300,17 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
         dir: None,
         sys: root.to_path_buf(),
         in_base: true,
+        ignoring: Ignoring::Rules(None),
     }];
     while let Some(job) = jobs.pop() {
         let mut next = Vec::new();
         match job {
-            Job::Dir { dir, sys, in_base } => scan.dir(dir, &sys, in_base, &mut next).await?,
+            Job::Dir {
+                dir,
+                sys,
+                in_base,
+                ignoring,
+            } => scan.dir(dir, &sys, in_base, ignoring, &mut next).await?,
             Job::Removed(dir) => scan.removed(&dir, &mut next).await?,
         }
         jobs.extend(next.into_iter().rev());
@@ -286,14 +328,54 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
 
 /// A directory still to scan.
 enum Job {
-    /// A directory on the disk at `sys`, and in the base if `in_base`.
+    /// A directory on the disk at `sys`, and in the base if `in_base`; `ignoring` leaves out
+    /// its entries.
     Dir {
         dir: Option<RepoPath>,
         sys: PathBuf,
         in_base: bool,
+        ignoring: Ignoring,
     },
     /// A directory of the base that is not one on the disk: every file under it is removed.
     Removed(RepoPath),
+}
+
+/// The patterns of an ignore file, and those of the directories above.
+struct Rules {
+    /// The directory of the ignore file (`None`: the root).
+    dir: Option<RepoPath>,
+    patterns: Patterns,
+    /// The rules of the directories above, if any applies.
+    up: Option<Arc<Rules>>,
+}
+
+/// What leaves out the entries of a directory that the base lacks, besides the filter.
+#[derive(Clone)]
+enum Ignoring {
+    /// The ignore files of the directory and of those above, the deepest first (`None`: no
+    /// file applies).
+    Rules(Option<Arc<Rules>>),
+    /// Everything: the directory is held by the base, and the ignore files leave it out.
+    Everything,
+}
+
+/// Whether `rules` leave out `path`: the deepest ignore file that says something of it
+/// decides.
+fn ignores(mut rules: Option<&Rules>, path: &RepoPath, is_dir: bool) -> bool {
+    while let Some(here) = rules {
+        let below = match &here.dir {
+            None => Some(path.as_str()),
+            Some(dir) => path
+                .as_str()
+                .strip_prefix(dir.as_str())
+                .and_then(|rest| rest.strip_prefix('/')),
+        };
+        if let Some(decision) = below.and_then(|below| here.patterns.decide(below, is_dir)) {
+            return decision;
+        }
+        rules = here.up.as_deref();
+    }
+    false
 }
 
 /// A directory as the disk lists it.
@@ -403,12 +485,14 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         Ok(())
     }
 
-    /// Scans the directory `dir`, at `sys` on the disk, against the base's if `in_base`.
+    /// Scans the directory `dir`, at `sys` on the disk, against the base's if `in_base`,
+    /// leaving out what `ignoring` and the filter leave out.
     async fn dir(
         &mut self,
         dir: Option<RepoPath>,
         sys: &Path,
         in_base: bool,
+        ignoring: Ignoring,
         next: &mut Vec<Job>,
     ) -> Result<(), StatusError<B::Error>> {
         let in_base = if in_base {
@@ -456,6 +540,11 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             .filter(|(name, _)| !self.is_admin(dir.as_ref(), OsStr::new(name.as_str())))
             .collect();
         let names: BTreeSet<Name> = disk.keys().chain(base.keys()).cloned().collect();
+        // The ignore file first, before any entry is judged.
+        let (ignoring, mut own) = match ignoring {
+            Ignoring::Rules(up) => self.ignore_file(dir.as_ref(), sys, &disk, up).await?,
+            Ignoring::Everything => (Ignoring::Everything, None),
+        };
 
         for name in names {
             let was = base.remove(&name);
@@ -479,11 +568,91 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                         sys: sys.join(os_name),
                         dir_modified,
                     };
-                    self.entry(at, was, &found, next).await?;
+                    let ready = own.take_if(|(own, _)| *own == name).map(|(_, read)| read);
+                    self.entry(at, was, &found, &ignoring, ready, next).await?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Reads the ignore file of the directory `dir`, at `sys`, if `disk` lists one that is a
+    /// regular file: what leaves out the entries of the directory, the rules `up` of the
+    /// directories above with its own, and what reading it found, which is also its status.
+    async fn ignore_file(
+        &mut self,
+        dir: Option<&RepoPath>,
+        sys: &Path,
+        disk: &BTreeMap<Name, (OsString, Metadata)>,
+        up: Option<Arc<Rules>>,
+    ) -> Result<(Ignoring, Option<(Name, Found)>), StatusError<B::Error>> {
+        let listed = self
+            .options
+            .ignore_file()
+            .and_then(|name| disk.get_key_value(name));
+        let Some((name, (os_name, found))) = listed else {
+            return Ok((Ignoring::Rules(up), None));
+        };
+        // A link or a directory of that name applies nothing.
+        let path = match child(dir, name) {
+            Ok(path) if found.kind == EntryKind::File => path,
+            _ => return Ok((Ignoring::Rules(up), None)),
+        };
+        let at = sys.join(os_name);
+        let reading = read(self.env, &at, EntryKind::File)
+            .await
+            .map_err(|error| StatusError::Io { path: at, error })?;
+        self.status.stats.ignore_files += 1;
+        if let Found::Read(reading) = &reading {
+            self.status.stats.retries += reading.retries;
+        }
+        let patterns = self.patterns(&path, &reading);
+        let rules = if patterns.is_empty() {
+            up
+        } else {
+            Some(Arc::new(Rules {
+                dir: dir.cloned(),
+                patterns,
+                up,
+            }))
+        };
+        Ok((Ignoring::Rules(rules), Some((name.clone(), reading))))
+    }
+
+    /// The patterns of the ignore file at `path`, from what reading it `found`. One that
+    /// can't be applied is a problem, and applies nothing.
+    fn patterns(&mut self, path: &RepoPath, found: &Found) -> Patterns {
+        let kind = match found {
+            Found::Read(reading) if !reading.link => {
+                let size = reading.bytes.len() as u64;
+                if size > ignore::MAX_LEN {
+                    ProblemKind::IgnoreTooLarge { size }
+                } else if let Ok(text) = std::str::from_utf8(&reading.bytes) {
+                    return Patterns::parse(text);
+                } else {
+                    ProblemKind::IgnoreNotUtf8
+                }
+            }
+            // Too large to be read at all.
+            Found::Problem(ProblemKind::TooLarge { size }) => {
+                ProblemKind::IgnoreTooLarge { size: *size }
+            }
+            // Gone, no longer a regular file, or never holding still: no file to apply.
+            _ => return Patterns::default(),
+        };
+        self.problem(Problem::at(path, kind));
+        Patterns::default()
+    }
+
+    /// Whether the entry at `path`, which the base lacks, is left out, by the ignore files or
+    /// by the filter.
+    fn leaves_out(&self, path: &RepoPath, is_dir: bool, ignoring: &Ignoring) -> bool {
+        match ignoring {
+            Ignoring::Everything => true,
+            Ignoring::Rules(rules) => {
+                ignores(rules.as_deref(), path, is_dir) || self.filter.excludes(path, is_dir)
+            }
+        }
     }
 
     /// The base has `was` at `path`, and the disk nothing.
@@ -495,17 +664,25 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         }
     }
 
-    /// The disk has what `found` describes at `at`, and the base `was`.
+    /// The disk has what `found` describes at `at`, and the base `was`; `ignoring` applies
+    /// in its directory. `ready` is what reading it found already, for an ignore file.
     async fn entry(
         &mut self,
         at: Here,
         was: Option<BaseEntry>,
         found: &Metadata,
+        ignoring: &Ignoring,
+        ready: Option<Found>,
         next: &mut Vec<Job>,
     ) -> Result<(), StatusError<B::Error>> {
-        // The filter is only asked about what the base lacks.
-        let asks = was.is_none() || planted!(self.options.bug, FilterBasePaths);
-        if asks && self.filter.excludes(&at.path, found.kind == EntryKind::Dir) {
+        let is_dir = found.kind == EntryKind::Dir;
+        let left_out = if was.is_none() {
+            self.leaves_out(&at.path, is_dir, ignoring)
+        } else {
+            // A path that the base holds is never left out.
+            planted!(self.options.bug, FilterBasePaths) && self.filter.excludes(&at.path, is_dir)
+        };
+        if left_out {
             self.status.stats.excluded += 1;
             return Ok(());
         }
@@ -517,25 +694,51 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             }
         }
         match kind {
-            EntryKind::Dir => self.disk_dir(at, was, next),
-            EntryKind::File | EntryKind::Symlink => self.file(at, was, found, next).await?,
+            EntryKind::Dir => self.disk_dir(at, was, ignoring, next),
+            EntryKind::File | EntryKind::Symlink => {
+                self.file(at, was, found, ignoring, ready, next).await?;
+            }
             EntryKind::Other => self.special(&at.path, was, next),
         }
         Ok(())
     }
 
-    /// The disk has a directory at `at`, and the base `was`.
-    fn disk_dir(&mut self, at: Here, was: Option<BaseEntry>, next: &mut Vec<Job>) {
+    /// The disk has a directory at `at`, and the base `was`; `ignoring` applies in the
+    /// directory that holds it.
+    fn disk_dir(
+        &mut self,
+        at: Here,
+        was: Option<BaseEntry>,
+        ignoring: &Ignoring,
+        next: &mut Vec<Job>,
+    ) {
         if let Some(BaseEntry::File(was)) = was {
             self.status.changes.push(Change::Removed {
                 path: at.path.clone(),
                 was,
             });
         }
+        let in_base = was == Some(BaseEntry::Dir);
+        // A path that the base holds is never left out; but if the ignore files leave out
+        // the directory, they leave out everything below it that the base lacks.
+        let below = match ignoring {
+            Ignoring::Rules(rules)
+                if was.is_none() || !ignores(rules.as_deref(), &at.path, true) =>
+            {
+                Ignoring::Rules(rules.clone())
+            }
+            _ => Ignoring::Everything,
+        };
+        if !in_base && matches!(below, Ignoring::Everything) {
+            // Nothing of the base is below it: it would all be left out.
+            self.status.stats.excluded += 1;
+            return;
+        }
         next.push(Job::Dir {
             dir: Some(at.path),
             sys: at.sys,
-            in_base: was == Some(BaseEntry::Dir),
+            in_base,
+            ignoring: below,
         });
     }
 
@@ -547,58 +750,69 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         }
     }
 
-    /// The disk has a file or a link at `at`, which `found` describes, and the base `was`.
+    /// The disk has a file or a link at `at`, which `found` describes, and the base `was`;
+    /// `ignoring` applies in its directory. `ready` is what reading it found already, for an
+    /// ignore file: then it is neither taken from the cache nor read again.
     async fn file(
         &mut self,
         at: Here,
         was: Option<BaseEntry>,
         found: &Metadata,
+        ignoring: &Ignoring,
+        ready: Option<Found>,
         next: &mut Vec<Job>,
     ) -> Result<(), StatusError<B::Error>> {
         let base_kind = match was {
             Some(BaseEntry::File(was)) => Some(was.kind),
             _ => None,
         };
-        let is_link = found.kind == EntryKind::Symlink;
-        if !is_link && found.len > u64::from(MAX_PAYLOAD_LEN) {
-            let kind = ProblemKind::TooLarge { size: found.len };
-            self.problem(Problem::at(&at.path, kind));
-            if was == Some(BaseEntry::Dir) {
-                next.push(Job::Removed(at.path));
+        let reading = if let Some(reading) = ready {
+            reading
+        } else {
+            let is_link = found.kind == EntryKind::Symlink;
+            if !is_link && found.len > u64::from(MAX_PAYLOAD_LEN) {
+                let kind = ProblemKind::TooLarge { size: found.len };
+                self.problem(Problem::at(&at.path, kind));
+                if was == Some(BaseEntry::Dir) {
+                    next.push(Job::Removed(at.path));
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let settle = self.options.settle();
-        if let Some(entry) = self.cache.and_then(|cache| cache.get(&at.path))
-            && entry.vouches_for(
-                &Stat::from(found),
-                at.dir_modified,
-                settle,
-                self.options.bug,
-            )
-        {
-            let entry = *entry;
-            self.status.stats.trusted += 1;
-            let now = FileState {
-                content: entry.content,
-                size: entry.size,
-                kind: kind_of(entry.link, found.executable, base_kind),
-            };
-            self.entries.insert(at.path.clone(), entry);
-            self.compare(at.path, was, Some(now), next);
-            return Ok(());
-        }
-        let reading =
-            read(self.env, &at.sys, found.kind)
-                .await
-                .map_err(|error| StatusError::Io {
-                    path: at.sys.clone(),
-                    error,
-                })?;
+            let settle = self.options.settle();
+            if let Some(entry) = self.cache.and_then(|cache| cache.get(&at.path))
+                && entry.vouches_for(
+                    &Stat::from(found),
+                    at.dir_modified,
+                    settle,
+                    self.options.bug,
+                )
+            {
+                let entry = *entry;
+                self.status.stats.trusted += 1;
+                let now = FileState {
+                    content: entry.content,
+                    size: entry.size,
+                    kind: kind_of(entry.link, found.executable, base_kind),
+                };
+                self.entries.insert(at.path.clone(), entry);
+                self.compare(at.path, was, Some(now), next);
+                return Ok(());
+            }
+            let reading =
+                read(self.env, &at.sys, found.kind)
+                    .await
+                    .map_err(|error| StatusError::Io {
+                        path: at.sys.clone(),
+                        error,
+                    })?;
+            if let Found::Read(reading) = &reading {
+                self.status.stats.retries += reading.retries;
+            }
+            reading
+        };
         match reading {
             Found::Read(reading) => {
                 self.status.stats.read += 1;
-                self.status.stats.retries += reading.retries;
                 let kind = kind_of(reading.link, reading.executable, base_kind);
                 let now = FileState::of(&reading.bytes, kind);
                 let entry = Entry {
@@ -620,9 +834,12 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                     next.push(Job::Removed(at.path));
                 }
             }
+            // Judged again, as the directory it is now.
             Found::Became(EntryKind::Dir) => {
-                if was.is_some() || !self.filter.excludes(&at.path, true) {
-                    self.disk_dir(at, was, next);
+                if was.is_none() && self.leaves_out(&at.path, true, ignoring) {
+                    self.status.stats.excluded += 1;
+                } else {
+                    self.disk_dir(at, was, ignoring, next);
                 }
             }
             Found::Became(_) => self.special(&at.path, was, next),

@@ -46,6 +46,16 @@ on_the_real_disk!(
     the_cache_saves_reading_once_settled,
     reading_for_a_commit_checks_the_content,
     a_missing_root_fails,
+    a_deeper_ignore_file_decides_first,
+    a_directory_left_out_is_not_entered,
+    a_base_directory_left_out_keeps_only_the_base_s_files,
+    an_ignore_file_takes_effect_at_once,
+    an_ignore_file_left_out_still_applies,
+    a_link_or_a_directory_named_as_the_ignore_file_applies_nothing,
+    an_ignore_file_that_cannot_be_applied_is_a_problem,
+    a_file_that_becomes_a_directory_is_judged_again,
+    ignore_files_can_be_named_or_turned_off,
+    the_filter_and_the_ignore_files_both_apply,
 );
 
 #[test]
