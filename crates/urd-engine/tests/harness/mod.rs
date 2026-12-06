@@ -985,12 +985,3 @@ async fn changesets<M: MetaBackend>(
     }
     true
 }
-
-/// The first of `seeds` whose trial, with the deliberate bug `bug` if any, finds a broken
-/// rule, and the rule.
-pub(crate) fn first_violation(seeds: u64, bug: Option<Bug>) -> Option<(u64, String)> {
-    (0..seeds).find_map(|seed| {
-        let outcome = trial_of(seed, bug);
-        outcome.violations.into_iter().next().map(|why| (seed, why))
-    })
-}
