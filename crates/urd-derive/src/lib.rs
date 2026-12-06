@@ -6,10 +6,11 @@
 //! computed from the changeset and from the tree of its first parent, stored, and never
 //! computed again.
 //!
-//! This crate holds what every derived value shares. It reads and writes only through a
-//! store ([`ObjectBackend`](urd_store::ObjectBackend)): it reads no clock, draws no random
-//! number, spawns no task and opens no file. Which changesets to derive, and when, is left
-//! to its callers.
+//! This crate holds what every derived value shares, and the first of them, the tree of a
+//! changeset ([`RootTree`]). It reads and writes only through a store
+//! ([`ObjectBackend`](urd_store::ObjectBackend)): it reads no clock, draws no random number,
+//! spawns no task and opens no file. Which changesets to derive, and when, is left to its
+//! callers.
 //!
 //! # A derived value
 //!
@@ -17,6 +18,53 @@
 //! value of a changeset from the changeset and the values of its parents, and the bytes the
 //! value is stored as. [`derive()`] gives the value of a changeset, deriving and storing on the
 //! way what is missing; [`derived`] reads it if it was derived, and derives nothing.
+//!
+//! ```
+//! use std::collections::BTreeMap;
+//!
+//! use urd_derive::{RootTree, derive, derived};
+//! use urd_store::{MemObjects, ObjectBackendExt};
+//! use urd_types::changeset::{Changeset, FileChange, FileKind, Person, Timestamp};
+//! use urd_types::path::RepoPath;
+//! use urd_types::tree::{self, Entry};
+//!
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+//! let store = MemObjects::new();
+//! let author = Person { name: "Ada".into(), email: "ada@example.com".into() };
+//! let hello = store.put_content(b"hello\n".to_vec()).await?;
+//! let file = FileChange::Change {
+//!     content: hello,
+//!     size: 6,
+//!     kind: FileKind::Regular,
+//!     copy_from: None,
+//! };
+//!
+//! // A first changeset writes two files, the second deletes one.
+//! let mut first = Changeset::new(author.clone(), Timestamp { millis: 0, offset_minutes: 0 });
+//! first.file_changes = BTreeMap::from([
+//!     (RepoPath::new("src/hello.txt")?, file.clone()),
+//!     (RepoPath::new("hello.txt")?, file),
+//! ])
+//! .into();
+//! let first = store.put_object(&first).await?;
+//! let mut second = Changeset::new(author, Timestamp { millis: 1, offset_minutes: 0 });
+//! second.parents = vec![first];
+//! second.file_changes = BTreeMap::from([(RepoPath::new("hello.txt")?, FileChange::Delete)]).into();
+//! let second = store.put_object(&second).await?;
+//!
+//! // Deriving the tree of the second derives the first's on the way.
+//! assert_eq!(derived::<RootTree, _>(&store, first).await?, None);
+//! let RootTree(root) = derive::<RootTree, _>(&store, second).await?;
+//! assert!(derived::<RootTree, _>(&store, first).await?.is_some());
+//!
+//! // The tree is in the store: one directory, `src`, with one file.
+//! let src = tree::lookup_async(root, "src", urd_store::StoreFetch::new(&store)).await?;
+//! assert!(matches!(src, Some(Entry::Dir { rollup, .. }) if rollup.files == 1));
+//! let gone = tree::lookup_async(root, "hello.txt", urd_store::StoreFetch::new(&store)).await?;
+//! assert_eq!(gone, None);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! # }).unwrap();
+//! ```
 //!
 //! # The mapping
 //!
@@ -57,9 +105,67 @@
 //!    After any error, rule 1 still holds for everything in the store, and the same call
 //!    again finishes the work.
 //! 7. No clock, no randomness, no task spawned, no file: only the store.
+//!
+//! # The tree of a changeset
+//!
+//! Think of a tree as a set of files, `path → (contents, size, kind)`. Directories are what
+//! the paths imply: a directory with no file under it does not exist.
+//!
+//! The files of a changeset are the files of its first parent, or none for a changeset
+//! without parents, with its file changes applied. The other parents are not looked at: a
+//! merge lists every path where it differs from its first parent. For each change, in the
+//! order of the list:
+//!
+//! | Change | Requires | Effect |
+//! |---|---|---|
+//! | deletion of `p` | a **file** at `p` in the first parent's files | the file is gone |
+//! | file at `p`, where there is a file | nothing | the file is replaced, even by the same file |
+//! | file at `p`, where there is a directory | nothing | every file under `p` is gone, and `p` is the file |
+//! | file at `p`, where there is nothing | no ancestor of `p` is a file, unless the changeset deletes it | the file is there |
+//!
+//! So two kinds of changesets are **refused** ([`Refusal`]), each with the path at fault: a
+//! deletion where the first parent has no file (nothing there, or a directory): the
+//! changeset was made against another tree; and a file written below a path where the first
+//! parent has a file that the changeset does not delete. A refusal is a function of the
+//! changeset and its ancestors alone, the same on every machine, forever: it is not stored.
+//! A caller about to make a changeset checks it first with [`apply`].
+//!
+//! The rules of changesets already refuse, when a changeset is decoded, two changed paths
+//! one inside the other, unless the outer one is deleted. This crate relies on it for
+//! inline changes. A sharded list is decoded one node at a time, and the pair can fall on
+//! both sides of a cut: the derivation refuses it there ([`Refusal::Nested`]).
+//!
+//! The tree of the changeset is the tree that [`Tree::build`](urd_types::tree::Tree::build)
+//! gives for its set of files, at every directory. That is the law: whatever way the
+//! derivation takes, the id of the root is the id of a build from nothing. A changeset with
+//! no file has the empty tree, which is a stored object like any other.
+//!
+//! # Cost
+//!
+//! Deriving the tree of a changeset costs what its changes touch, not what the tree holds.
+//! A directory with no change under it is never read: its entry is kept by its id. In each
+//! directory on the path of a change, the derivation reads the entry of the next name, a
+//! lookup that reads one object per level of the directory's layout, and the entry a
+//! deletion removes; when it leaves the directory, it updates it with
+//! [`tree::update`](urd_types::tree::update), which reads and makes about one object per
+//! level for each edit (see "Updating" in [`shard`](urd_types::shard)). The objects of a
+//! directory read for its lookups are kept until the directory is left, so its update does
+//! not read them again: no object is read twice.
+//!
+//! So for `k` changes whose paths have at most `p` components, in directories whose
+//! layouts have at most `l` levels (1 for a directory of one object), the derivation reads
+//! at most `3 × k × p × l` objects of the tree and writes at most `2 × k × p × l`, whatever
+//! the number of files in the tree. Besides, it reads each node of a sharded list of
+//! changes once, the changeset twice, and the mappings of its parents.
+//!
+//! The bound is the update's: a directory whose names make its cuts never fall on the old
+//! ones again, which [`shard`](urd_types::shard) describes, costs one update of it as much
+//! as reading it and building it again.
 
 mod derived;
 mod error;
+mod tree;
 
 pub use derived::{Derived, derive, derived, mapping_key};
 pub use error::{DeriveError, Refusal, What};
+pub use tree::{RootTree, apply};
