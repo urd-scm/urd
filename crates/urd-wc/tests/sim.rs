@@ -513,6 +513,37 @@ fn a_file_that_moves_while_it_is_read_is_read_again() {
 }
 
 #[test]
+fn a_file_replaced_while_it_is_read_is_read_again() {
+    let mut machine = Machine::new(SimBuilder::new(1));
+    machine.set_faults(slow_disk(10));
+    machine.run(|env| async move {
+        let wc = sim_wc(env);
+        wc.write("f", b"before");
+        let fs = wc.env.fs().clone();
+        let options = OpenOptions {
+            truncate: true,
+            ..OpenOptions::create()
+        };
+        fs.open(Path::new("/new"), &options)
+            .unwrap()
+            .write_all_at(b"after!!", 0)
+            .unwrap();
+        // As above, this lands between the two halves of the reading. The file that was
+        // opened does not change: only what is at the path does, which is another file.
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            fs.rename(Path::new("/new"), Path::new("/wc/f")).unwrap();
+        });
+        let status = wc
+            .status(&base(&[]), &ExcludeNothing, &mut StatCache::new())
+            .await;
+        writer.await.unwrap();
+        assert_eq!(status.changes, [added("f", file(b"after!!"))]);
+        assert_eq!((status.stats.read, status.stats.retries), (1, 1));
+    });
+}
+
+#[test]
 fn a_failure_to_list_or_read_fails_the_whole_status() {
     let mut machine = Machine::new(SimBuilder::new(7));
     let old = base(&[("a", file(b"a")), ("d/b", file(b"b")), ("d/c", file(b"c"))]);
