@@ -398,6 +398,12 @@ fn a_directory_read_in_pages_costs_its_whole_read_and_a_path_per_page() {
         if page.is_empty() {
             break;
         }
+        if let (Some((last, _)), Some((first, _))) = (pages.last(), page.first()) {
+            assert!(
+                first > last,
+                "a page starts at or before the end of the one before"
+            );
+        }
         count += 1;
         pages.extend(page);
     }
@@ -807,6 +813,12 @@ fn two_large_trees_compared_in_pages() {
             reads += store.asked.len();
             if page.is_empty() {
                 break;
+            }
+            if let (Some((last, _)), Some((first, _))) = (pages.last(), page.first()) {
+                assert!(
+                    first > last,
+                    "a page starts at or before the end of the one before"
+                );
             }
             count += 1;
             pages.extend(page);
