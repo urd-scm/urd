@@ -380,6 +380,56 @@ fn a_pointer_that_goes_up_is_inconsistent() {
 }
 
 #[test]
+fn a_parent_of_a_higher_generation_is_inconsistent_whatever_its_depth() {
+    // `x` is at depth 3 and its parent `p` at depth 2, as it must be, but `p` claims a
+    // generation above that of `x`. The jump of `x` goes to the root, past `p`: its first
+    // parent is reached by the step up alone, which must check the generation itself.
+    let records = [
+        ("r", Record::ROOT),
+        ("q", child("r", 2, 1, "r")),
+        ("p", child("q", 9, 2, "q")),
+        ("x", child("p", 5, 3, "r")),
+    ];
+    let map = Map(records
+        .iter()
+        .map(|(name, record)| (id(name), record.clone()))
+        .collect());
+    for (name, record) in &records {
+        assert_eq!(record.check(), Ok(()), "`{name}` agrees with itself");
+    }
+    let mut source = Capped::new(map, records.len());
+    assert_eq!(
+        Query::FirstParentAncestor(id("x"), 1).run(&mut source, records.len() + 1),
+        Err(QueryError::Inconsistent { id: id("x") })
+    );
+}
+
+#[test]
+fn a_generation_that_is_not_one_above_the_parents_is_inconsistent() {
+    // `x` claims generation 7 over its only parent `p`, of generation 2: lower, as a step
+    // up must be, but not the one below. Its depths are right, and each record agrees with
+    // itself. A range lists the parents of `x`, and must refuse it there: it is the rule
+    // that keeps a walk over parents going down, one generation at a time.
+    let records = [
+        ("r", Record::ROOT),
+        ("p", child("r", 2, 1, "r")),
+        ("x", child("p", 7, 2, "p")),
+    ];
+    let map = Map(records
+        .iter()
+        .map(|(name, record)| (id(name), record.clone()))
+        .collect());
+    for (name, record) in &records {
+        assert_eq!(record.check(), Ok(()), "`{name}` agrees with itself");
+    }
+    let mut source = Capped::new(map, records.len());
+    assert_eq!(
+        Query::Range(vec![], vec![id("x")]).run(&mut source, records.len() + 1),
+        Err(QueryError::Inconsistent { id: id("x") })
+    );
+}
+
+#[test]
 fn a_depth_that_lies_is_inconsistent() {
     // `x` is at depth 2, but its parent `p` claims depth 4, two levels too deep, though its
     // generation is below that of `x`. Each record agrees with itself; `p` lies about `q`
