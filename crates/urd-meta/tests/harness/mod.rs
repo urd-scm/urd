@@ -30,7 +30,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
-use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv, SimRng, Trace};
+use urd_env::sim::{CrashMode, DirSync, DiskFaults, Sim, SimBuilder, SimEnv, SimRng, Trace};
 use urd_meta::{
     Bug, Cond, Entry, Key, KeyRange, LOCAL_FILE, LocalMeta, LocalOptions, MemMeta, MetaBackend,
     MetaError, Outcome, Read, Txn, Write,
@@ -127,9 +127,25 @@ pub(crate) fn trial(seed: u64) -> TrialOutcome {
     trial_of(seed, None)
 }
 
+/// What a sync of a directory makes durable on the simulated disk, as `URD_META_DIR_SYNC`
+/// says: `journal` (the default) for one ordered journal, `own` for each directory on its
+/// own, as `Fs::sync_dir` promises (see [`DirSync`]).
+pub(crate) fn dir_sync() -> DirSync {
+    let mode = std::env::var("URD_META_DIR_SYNC").unwrap_or_default();
+    assert!(
+        matches!(mode.as_str(), "" | "journal" | "own"),
+        "URD_META_DIR_SYNC={mode}: `journal` (the default) or `own`"
+    );
+    if mode == "own" {
+        DirSync::Own
+    } else {
+        DirSync::Journal
+    }
+}
+
 /// Runs the trial of `seed` on the store, or on the store with the deliberate bug `bug`.
 pub(crate) fn trial_of(seed: u64, bug: Option<Bug>) -> TrialOutcome {
-    let mut sim = SimBuilder::new(seed).build();
+    let mut sim = SimBuilder::new(seed).dir_sync(dir_sync()).build();
     let record = Shared::default();
     let rng = Arc::new(Mutex::new(sim.rng("clients")));
     let (host_record, host_rng) = (record.clone(), rng.clone());

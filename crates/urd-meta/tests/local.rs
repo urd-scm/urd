@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use support::{everything, in_sim, remove_tree, runtime, scratch_dir};
-use urd_env::sim::{CrashMode, DiskFaults, EventKind, Sim, SimBuilder, SimEnv, Trace};
+use urd_env::sim::{CrashMode, DirSync, DiskFaults, EventKind, Sim, SimBuilder, SimEnv, Trace};
 use urd_env::{Env, File as _, Fs, OpenOptions, RealEnv};
 use urd_meta::{
     Cond, InvalidTxn, KeyRange, LOCAL_FILE, LocalMeta, LocalOptions, MetaBackend, MetaError,
@@ -611,46 +611,129 @@ fn a_store_stopped_by_a_disk_error_or_a_full_disk_opens_again_whole() {
     }
 }
 
+/// Where the store is made in the tests of a power cut while it is made: several directories
+/// deep, none of them there before.
+fn deep_dir() -> PathBuf {
+    PathBuf::from("/srv/urd/meta")
+}
+
+/// What a boot of a host that makes a store in [`deep_dir`] saw.
+#[derive(Clone, Debug, Default)]
+struct Making {
+    /// Whether the store's file was there before the opening.
+    there: bool,
+    /// What the opening found, once it returned: the numbers in the store.
+    found: Option<Result<Vec<u64>, String>>,
+    /// Whether the commit of the number 0, after the first opening, was answered.
+    answered: bool,
+}
+
+/// What each boot saw, when a host opens a store in [`deep_dir`] and commits the number 0 at
+/// its first boot, and the power is cut after `steps` steps, under `dir_sync` and `mode`.
+fn cut_while_making(dir_sync: DirSync, mode: CrashMode, seed: u64, steps: u64) -> Vec<Making> {
+    let mut sim = SimBuilder::new(seed).dir_sync(dir_sync).build();
+    let boots: Rc<RefCell<Vec<Making>>> = Rc::default();
+    let record = boots.clone();
+    sim.host(HOST, move |env: SimEnv| {
+        let record = record.clone();
+        async move {
+            let first = record.borrow().is_empty();
+            let there = env.fs().metadata(&deep_dir().join(LOCAL_FILE)).is_ok();
+            record.borrow_mut().push(Making {
+                there,
+                ..Making::default()
+            });
+            let set = |found| record.borrow_mut().last_mut().unwrap().found = Some(found);
+            let meta =
+                match LocalMeta::open(env.clone(), &deep_dir(), LocalOptions::default()).await {
+                    Ok(meta) => meta,
+                    Err(error) => {
+                        set(Err(error.to_string()));
+                        return std::future::pending().await;
+                    }
+                };
+            set(numbers(&meta).await.map_err(text));
+            if first {
+                let answer = meta.txn(put(&0_u64.to_be_bytes(), b"v")).await;
+                if matches!(answer, Ok(Outcome::Committed { .. })) {
+                    record.borrow_mut().last_mut().unwrap().answered = true;
+                }
+            }
+            std::future::pending().await
+        }
+    })
+    .unwrap();
+    // Every operation lasts a step (1 ms) or more, so a step ends between any two operations
+    // of a blocking work: a cut after each step cuts every work between each pair of its
+    // operations.
+    let faults = DiskFaults {
+        crash_mode: mode,
+        min_latency: Duration::from_millis(1),
+        max_latency: Duration::from_millis(1),
+        min_sync_latency: Duration::from_millis(1),
+        max_sync_latency: Duration::from_millis(2),
+        ..DiskFaults::default()
+    };
+    sim.set_disk_faults(HOST, faults).unwrap();
+    for _ in 0..steps {
+        sim.step().unwrap();
+    }
+    sim.crash(HOST).unwrap();
+    sim.restart(HOST).unwrap();
+    let deadline = sim.elapsed() + Duration::from_secs(5);
+    while boots.borrow().len() < 2 || boots.borrow()[1].found.is_none() {
+        assert!(sim.elapsed() < deadline, "the store never opened again");
+        sim.step().unwrap();
+    }
+    boots.take()
+}
+
 #[test]
 fn creating_a_store_survives_a_power_cut_at_any_moment() {
-    for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
-        for seed in 0..4 {
-            for steps in 1..60 {
-                let mut sim = Sim::new(seed);
-                let boots = Boots::default();
-                let record = boots.clone();
-                sim.host(HOST, move |env: SimEnv| {
-                    let record = record.clone();
-                    async move {
-                        let found = match open(&env).await {
-                            Ok(meta) => numbers(&meta).await.map_err(text),
-                            Err(error) => Err(error.to_string()),
-                        };
-                        record.borrow_mut().push(found);
-                        std::future::pending().await
+    // Each directory made for the store is an entry of its parent, which a disk whose
+    // directories sync on their own keeps only once the parent is synced. A cut at every
+    // step of the first boot, until one comes after its commit was answered: a store whose
+    // opening returned is there after the cut, with what it answered.
+    let (mut opening, mut opened, mut committed) = (0, 0, 0);
+    for dir_sync in [DirSync::Journal, DirSync::Own] {
+        for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
+            for seed in 0..2 {
+                for steps in 1.. {
+                    let boots = cut_while_making(dir_sync, mode, seed, steps);
+                    let context =
+                        format!("{dir_sync:?}, {mode:?}, seed {seed}, cut after {steps} steps");
+                    let (first, second) = (&boots[0], &boots[1]);
+                    let found = match &second.found {
+                        Some(Ok(found)) => found,
+                        other => panic!("{context}: the store didn't open again: {other:?}"),
+                    };
+                    assert!(
+                        found.is_empty() || found == &[0],
+                        "{context}: found {found:?}"
+                    );
+                    if first.found.is_some() {
+                        assert!(second.there, "{context}: the store made is gone: {boots:?}");
                     }
-                })
-                .unwrap();
-                let faults = DiskFaults {
-                    crash_mode: mode,
-                    ..DiskFaults::default()
-                };
-                sim.set_disk_faults(HOST, faults).unwrap();
-                for _ in 0..steps {
-                    sim.step().unwrap();
+                    if first.answered {
+                        assert_eq!(found, &[0], "{context}: the answered commit is lost");
+                        committed += 1;
+                        break;
+                    }
+                    if first.found.is_some() {
+                        opened += 1;
+                    } else {
+                        opening += 1;
+                    }
+                    assert!(steps < 1000, "{context}: the first commit never came");
                 }
-                sim.crash(HOST).unwrap();
-                sim.restart(HOST).unwrap();
-                sim.run_for(Duration::from_millis(20)).unwrap();
-                let boots = boots.borrow();
-                assert_eq!(
-                    boots.last(),
-                    Some(&Ok(Vec::new())),
-                    "{mode:?}, seed {seed}, cut after {steps} steps: {boots:?}"
-                );
             }
         }
     }
+    println!(
+        "cuts while the store opened: {opening}, after it opened: {opened}, after its first \
+         commit: {committed}"
+    );
+    assert!(opening > 0 && opened > 0 && committed > 0);
 }
 
 /// The directories synced between the events `from` and `to`.
