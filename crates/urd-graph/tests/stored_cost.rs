@@ -2,7 +2,7 @@
 //! records read from the source.
 //!
 //! On a line of `n` changesets, each query must read a number of records bounded by a
-//! small multiple of log2(n). The bounds are
+//! small multiple of log2(n), plus the size of its result for a range. The bounds are
 //! those of the dense graph's (see `cost.rs`), adjusted: a query reads each record at most
 //! once, and the source of these tests fails the test on a second read; and the depth of a
 //! jump target depends only on the depth, so a search along the jump pointers to a given
@@ -25,7 +25,9 @@ mod sources;
 use std::sync::OnceLock;
 
 use urd_graph::Graph;
-use urd_graph::stored::{Record, first_parent_ancestor, is_ancestor, merge_bases, new_record};
+use urd_graph::stored::{
+    Range, Record, Records, first_parent_ancestor, is_ancestor, merge_bases, new_record, range,
+};
 use urd_types::Hash;
 use urd_types::id::ChangesetId;
 
@@ -199,6 +201,33 @@ fn check_costs(line: &Line) -> Costs {
         9 * log + 2 * BRANCH + 8,
     );
 
+    // The result is ten nodes: one read each, for its parent, the last of which is the
+    // excluded node, read already. Two reads to start.
+    let start = id(line.len - 1 - 10);
+    let mut source = line.source();
+    let mut ten = now(range(&mut source, &[start], &[tip])).unwrap();
+    let answer = drain(&mut ten, &mut source);
+    assert_eq!(
+        answer,
+        (0..10).map(|i| id(line.len - 1 - i)).collect::<Vec<_>>()
+    );
+    costs.check("range(tip~10..tip)", source.count(), 2 + 10);
+
+    // Empty: the excluded tip is lowered to the included node once, at most 3·log steps of
+    // two reads.
+    let mut source = line.source();
+    let mut empty = now(range(&mut source, &[tip], &[start])).unwrap();
+    assert_eq!(drain(&mut empty, &mut source), Vec::<ChangesetId>::new());
+    costs.check("range(tip..tip~10)", source.count(), 6 * log + 2);
+
+    // A range is lazy: the first ten of a million cost what ten cost.
+    let mut source = line.source();
+    let mut all = now(range(&mut source, &[], &[tip])).unwrap();
+    for i in 0..10 {
+        assert_eq!(now(all.next(&mut source)), Ok(Some(id(line.len - 1 - i))));
+    }
+    costs.check("range(..tip).take(10)", source.count(), 1 + 10);
+
     // One parent: at most the jump target of the parent on each tree. On a line the two
     // trees are one, and so are the two jump targets: one read.
     let (_, reads) = new_record_cost(&line.graph, &[tip]);
@@ -222,6 +251,18 @@ fn check_costs(line: &Line) -> Costs {
     costs
 }
 
+/// The rest of `range`, read from `source`.
+fn drain<R: Records>(range: &mut Range, mut source: R) -> Vec<ChangesetId>
+where
+    R::Error: std::fmt::Debug,
+{
+    let mut ids = Vec::new();
+    while let Some(id) = now(range.next(&mut source)).unwrap() {
+        ids.push(id);
+    }
+    ids
+}
+
 #[test]
 fn queries_on_a_line_of_a_million_read_few_records() {
     check_costs(million()).print();
@@ -241,6 +282,46 @@ fn the_records_of_a_line_of_a_million_cost_one_read_each() {
     // On a line the two trees are one, and so are the jump targets of the parent.
     println!("the worst record of a node with one parent read {worst} records");
     assert_eq!(worst, 1);
+}
+
+#[test]
+fn the_state_of_a_range_on_a_line_stays_small() {
+    // The branch is excluded and the line included: the excluded frontier stays where it is
+    // until the line reaches it, then is lowered at every step. At every step, one node
+    // waits on each side.
+    let line = million();
+    let mut source = &line.graph;
+    let mut walk = now(range(source, &[line.branch_tip()], &[line.tip()])).unwrap();
+    let mut given = 0;
+    let mut widest = 0;
+    loop {
+        let state = walk.state();
+        widest = widest.max(state.exclude.len() + state.include.len());
+        assert!(
+            state.exclude.len() <= 1 && state.include.len() <= 1,
+            "{state:?}"
+        );
+        // Halfway, a range taken up again from the state goes on alike.
+        if given == line.len / 2 {
+            let mut again = now(Range::resume(&mut source, &state)).unwrap();
+            for _ in 0..1000 {
+                let next = now(walk.next(&mut source)).unwrap();
+                assert_eq!(now(again.next(&mut source)).unwrap(), next);
+                assert_eq!(again.state(), walk.state());
+                given += 1;
+            }
+        }
+        match now(walk.next(&mut source)).unwrap() {
+            Some(next) => {
+                assert_eq!(next, id(line.len - 1 - given));
+                given += 1;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(given, line.len - 1 - FORK);
+    assert!(walk.state().is_done());
+    println!("the state of the range held at most {widest} ids");
 }
 
 /// A main line of `len` changesets, in which every 64th merges a branch of two changesets,

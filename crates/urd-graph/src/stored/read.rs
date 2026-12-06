@@ -2,9 +2,10 @@
 //! that names it, and the walks along the first-parent tree and the skip tree over them.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use urd_types::Hash;
 use urd_types::id::ChangesetId;
 
 use crate::graph::Tree;
@@ -33,16 +34,33 @@ impl Node {
     }
 }
 
+/// The smallest changeset id, to bound ranges of ids.
+const FIRST_ID: ChangesetId = ChangesetId::from_hash(Hash::from_bytes([0; Hash::LEN]));
+
 /// The records one query has read, so that it reads each at most once.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Reader {
     records: BTreeMap<ChangesetId, Arc<Record>>,
+    /// The same changesets, by generation, so that a range can forget the records it can no
+    /// longer need.
+    by_generation: BTreeSet<(u64, ChangesetId)>,
 }
 
 impl Reader {
     /// Keeps `node`, which the caller read, as if this reader had read it.
     pub(crate) fn keep(&mut self, node: &Node) {
         self.records.insert(node.id, Arc::clone(&node.record));
+        self.by_generation.insert((node.generation(), node.id));
+    }
+
+    /// Forgets the records of changesets above `generation`.
+    pub(crate) fn forget_above(&mut self, generation: u64) {
+        let Some(above) = generation.checked_add(1) else {
+            return;
+        };
+        for (_, id) in self.by_generation.split_off(&(above, FIRST_ID)) {
+            self.records.remove(&id);
+        }
     }
 
     /// The record of `id`, read from `source` unless this reader has it; `None` if the
