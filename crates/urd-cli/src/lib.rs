@@ -110,6 +110,8 @@
 //!
 //! - `urd init [DIR]` makes a repository whose working copy is `DIR`, or the working
 //!   directory; run again after a crash, it finishes it (see [`commands::init`]).
+//! - `urd status` lists the files that differ from the head of the workspace, and what
+//!   can't be tracked; it is computed whole, never paged (see [`commands::status`]).
 //!
 //! # Configuration
 //!
@@ -228,6 +230,7 @@ async fn dispatch<E: Env>(
     }
     match line.command {
         Some(Command::Init { dir }) => reply(commands::init::run(dir, context).await),
+        Some(Command::Status) => reply(commands::status::run(context).await),
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) => reply(commands::help::run(&command, context).await),
         None => {

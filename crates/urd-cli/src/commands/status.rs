@@ -1,0 +1,264 @@
+//! `urd status`: which files of the working copy differ from the head of the workspace, and
+//! what can't be tracked.
+//!
+//! It opens the repository, reads the head of the workspace `default`, and compares the
+//! working copy with the head's tree, reading the tree one directory at a time through the
+//! engine (see [`repo::scan`]). The stat cache spares reading the files that it can vouch
+//! for, and is saved again if the scan changed it. A file that is ignored (see `urd-wc`) is
+//! left out, unless the head holds it.
+//!
+//! **Not paged.** A status is computed whole, and can't be taken up again where it stopped:
+//! the files may move between two calls. A working copy with many changes gives a long
+//! answer.
+//!
+//! The answer lists the changes in the order of paths, then the problems: entries that
+//! can't be tracked (a socket, a name that is not UTF-8, a file too large) and ignore files
+//! that can't be applied. It exits with 0 whatever it finds.
+
+use std::ffi::OsStr;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Serialize, Serializer};
+use urd_env::Env;
+use urd_types::changeset::FileKind;
+use urd_types::id::ChangesetId;
+use urd_types::path::{PathError, RepoPath};
+use urd_wc::{Change, FileState, Problem, ProblemKind};
+
+use crate::context::Context;
+use crate::failure::Failure;
+use crate::output::Answer;
+use crate::repo::{self, for_person};
+use crate::repository::Location;
+
+/// The answer of `urd status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Status {
+    /// The head of the workspace that the working copy was compared with; `None` in a
+    /// repository without history.
+    #[serde(serialize_with = "optional_id")]
+    pub head: Option<ChangesetId>,
+    /// The files that differ from the head's tree, in the order of paths.
+    pub changes: Vec<ChangeEntry>,
+    /// What can't be tracked, in the order of paths.
+    pub problems: Vec<ProblemEntry>,
+    /// The answer for a person: one line per change, then one per problem.
+    #[serde(skip)]
+    pub text: String,
+}
+
+/// A file that differs from the base, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChangeEntry {
+    /// Its path in the repository, with `/` between names.
+    pub path: String,
+    /// `added`, `modified` or `removed`.
+    pub change: &'static str,
+    /// What the base holds at the path: `None` if the file was added.
+    pub was: Option<StateEntry>,
+    /// What the working copy holds at the path: `None` if the file was removed.
+    pub now: Option<StateEntry>,
+}
+
+/// What a file holds, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StateEntry {
+    /// The id of its content.
+    pub content: String,
+    /// The size of its content, in bytes.
+    pub size: u64,
+    /// `regular`, `executable` or `symlink`.
+    pub kind: &'static str,
+}
+
+/// An entry that can't be tracked, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProblemEntry {
+    /// Its path in the repository, with `/` between names; what of its name is not UTF-8
+    /// is written as U+FFFD.
+    pub path: String,
+    /// Whether `path` is its name exactly: `false` if the name is not UTF-8.
+    pub exact: bool,
+    /// What is wrong, as a word: `not-utf8`, `invalid-name`, `special`,
+    /// `link-target-not-utf8`, `too-large`, `busy`, `ignore-not-utf8`, `ignore-too-large`.
+    pub problem: &'static str,
+    /// Of `too-large` and `ignore-too-large`: the size of the file, in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Of `invalid-name`: why the name or its path can't be in a repository, as a word:
+    /// `empty`, `too-long`, `empty-name`, `dot-name`, `nul`, `slash`, `name-too-long`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+#[expect(
+    clippy::ref_option,
+    reason = "serde gives a reference to the field, which is an `Option`"
+)]
+fn optional_id<S: Serializer>(id: &Option<ChangesetId>, serializer: S) -> Result<S::Ok, S::Error> {
+    match id {
+        Some(id) => serializer.collect_str(id),
+        None => serializer.serialize_none(),
+    }
+}
+
+impl Answer for Status {
+    const SCHEMA: &'static str = "urd.status.v1";
+
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        out.write_all(self.text.as_bytes())
+    }
+}
+
+/// Runs `urd status`.
+///
+/// # Errors
+///
+/// `not-a-repository` if there is none; the failures of opening it
+/// ([`repo::open`]); `io` if a file or a directory of the working copy can't be read.
+pub async fn run<E: Env>(context: &mut Context<E>) -> Result<Status, Failure> {
+    let location = context.repository().await?;
+    let env = context.env().clone();
+    let repo = repo::open(&env, &location).await?;
+    let mut warnings = Vec::new();
+    let scanned = repo::scan(&env, &repo.engine, &location, &mut warnings).await;
+    repo.close(context).await;
+    for warning in warnings {
+        context.warn(warning);
+    }
+    let scanned = scanned?;
+    Ok(answer(
+        scanned.workspace.head,
+        &scanned.status,
+        &location,
+        context.cwd(),
+    ))
+}
+
+/// The answer of a status against `head` that found `status`, in the working copy at
+/// `location`, for a call in `cwd`.
+pub(crate) fn answer(
+    head: Option<ChangesetId>,
+    status: &urd_wc::Status,
+    location: &Location,
+    cwd: &Path,
+) -> Status {
+    let mut lines: Vec<String> = status
+        .changes
+        .iter()
+        .map(|change| {
+            let letter = match change {
+                Change::Added { .. } => 'A',
+                Change::Modified { .. } => 'M',
+                Change::Removed { .. } => 'D',
+            };
+            let path = for_person(cwd, &system_path(&location.top, change.path()));
+            format!("{letter}  {}\n", path.display())
+        })
+        .collect();
+    lines.extend(
+        status
+            .problems
+            .iter()
+            .map(|problem| problem_line(problem, location, cwd)),
+    );
+    let text = if lines.is_empty() {
+        "no changes\n".to_owned()
+    } else {
+        lines.concat()
+    };
+    Status {
+        head,
+        changes: status.changes.iter().map(change_entry).collect(),
+        problems: status.problems.iter().map(problem_entry).collect(),
+        text,
+    }
+}
+
+/// The path on the system of `path`, in the working copy whose top is `top`: joined name by
+/// name.
+pub(crate) fn system_path(top: &Path, path: &RepoPath) -> PathBuf {
+    path.components()
+        .fold(top.to_path_buf(), |dir, name| dir.join(name))
+}
+
+/// The line of `problem` for a person in `cwd`: `!`, two spaces, the path, a colon and
+/// what is wrong.
+pub(crate) fn problem_line(problem: &Problem, location: &Location, cwd: &Path) -> String {
+    let dir = match &problem.dir {
+        Some(dir) => system_path(&location.top, dir),
+        None => location.top.clone(),
+    };
+    let path = for_person(cwd, &dir.join(&problem.name));
+    format!("!  {}: {}\n", path.display(), problem.kind)
+}
+
+fn change_entry(change: &Change) -> ChangeEntry {
+    let word = match change {
+        Change::Added { .. } => "added",
+        Change::Modified { .. } => "modified",
+        Change::Removed { .. } => "removed",
+    };
+    ChangeEntry {
+        path: change.path().as_str().to_owned(),
+        change: word,
+        was: change.was().map(state_entry),
+        now: change.now().map(state_entry),
+    }
+}
+
+fn state_entry(state: &FileState) -> StateEntry {
+    StateEntry {
+        content: state.content.to_string(),
+        size: state.size,
+        kind: match state.kind {
+            FileKind::Regular => "regular",
+            FileKind::Executable => "executable",
+            FileKind::Symlink => "symlink",
+        },
+    }
+}
+
+/// The entry of `problem` in a document.
+pub fn problem_entry(problem: &Problem) -> ProblemEntry {
+    let name: &OsStr = &problem.name;
+    let mut path = String::new();
+    if let Some(dir) = &problem.dir {
+        path.push_str(dir.as_str());
+        path.push('/');
+    }
+    path.push_str(&name.to_string_lossy());
+    let (word, size, reason) = match problem.kind {
+        ProblemKind::NotUtf8 => ("not-utf8", None, None),
+        ProblemKind::InvalidName(error) => ("invalid-name", None, Some(reason(error))),
+        ProblemKind::Special => ("special", None, None),
+        ProblemKind::LinkTargetNotUtf8 => ("link-target-not-utf8", None, None),
+        ProblemKind::TooLarge { size } => ("too-large", Some(size), None),
+        ProblemKind::Busy => ("busy", None, None),
+        ProblemKind::IgnoreNotUtf8 => ("ignore-not-utf8", None, None),
+        ProblemKind::IgnoreTooLarge { size } => ("ignore-too-large", Some(size), None),
+        // A kind of a later `urd-wc`: its words come with it.
+        _ => ("other", None, None),
+    };
+    ProblemEntry {
+        path,
+        exact: name.to_str().is_some(),
+        problem: word,
+        size,
+        reason,
+    }
+}
+
+/// Why a name can't be in a repository, as a word.
+fn reason(error: PathError) -> &'static str {
+    match error {
+        PathError::Empty => "empty",
+        PathError::TooLong { .. } => "too-long",
+        PathError::EmptyName { .. } => "empty-name",
+        PathError::DotName { .. } => "dot-name",
+        PathError::Nul { .. } => "nul",
+        PathError::Slash { .. } => "slash",
+        PathError::NameTooLong { .. } => "name-too-long",
+    }
+}

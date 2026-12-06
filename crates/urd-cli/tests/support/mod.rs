@@ -77,7 +77,7 @@ pub fn run(args: &[&str]) -> Ran {
 }
 
 /// Runs `test` as the one client of a simulation without faults, and returns what it
-/// returned.
+/// returned. A tick is 100 ms: a test that waits for its files to settle sleeps minutes.
 pub fn in_sim<T, F, Fut>(test: F) -> T
 where
     T: 'static,
@@ -85,6 +85,7 @@ where
     Fut: Future<Output = T> + 'static,
 {
     let mut sim = SimBuilder::new(7)
+        .tick(Duration::from_millis(100))
         .duration(Duration::from_secs(3600))
         .build();
     let out = Rc::new(RefCell::new(None));

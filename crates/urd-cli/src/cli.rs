@@ -51,6 +51,8 @@ pub enum Command {
         #[arg(value_name = "DIR")]
         dir: Option<PathBuf>,
     },
+    /// Show which files differ from the head, and what can't be tracked
+    Status,
     /// Print the version of urd
     Version,
     /// Print the help of urd or of a command; with --json, the commands as data
