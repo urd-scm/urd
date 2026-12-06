@@ -237,7 +237,16 @@ fn a_retry_succeeds_only_if_the_head_is_the_last_of_the_batch() {
         put(&repo.engine, &[b"1", b"2"]).await;
         let a = changeset(&[], changes([("f", write(b"1"))]), 1);
         let b = changeset(&[id_of(&a)], changes([("f", write(b"2"))]), 2);
-        let created = create(&repo.engine, &default_ws(), &[&a, &b], 1)
+        let first = create(&repo.engine, &default_ws(), &[&a], 1).await.unwrap();
+        // The head is the first of the batch, not its last.
+        assert_eq!(
+            moved(create(&repo.engine, &default_ws(), &[&a, &b], 1).await),
+            Some(Workspace {
+                head: Some(id_of(&a)),
+                version: first.version,
+            })
+        );
+        let created = create(&repo.engine, &default_ws(), &[&a, &b], first.version)
             .await
             .unwrap();
         let now = Some(Workspace {
