@@ -347,6 +347,19 @@
 //! directories of 100, one file changed reads 4 objects, the two roots and the two trees of its
 //! directory, all flat, and 8 when its directory holds 20,000 files, three levels deep.
 //!
+//! **Starting after a key.** [`tree::diff_after`](crate::tree::diff_after) gives the items of
+//! a comparison after a name. Each side finds its place as a lookup does: in each node it
+//! reads on the way down it moves to the pointer whose node holds the place, and the nodes of
+//! the pointers before that one, which hold only keys before it, are not read. The heads are
+//! then merged by the same rules. Two pointers to the same node at one key, on the way to the
+//! place or after it, are passed over unread, as they are from the start: the entries below
+//! them from the place on are the same on both sides, and come next on both. A node both
+//! layouts hold is read only where one side goes through it to the place and the other side
+//! never comes to it, having it before its place. So finding the place reads at most one node
+//! per level on each side, and from there the comparison reads what the whole comparison reads
+//! for the same items. Read in pages, each starting after the last name of the page before, a
+//! comparison reads what it reads whole, and at most one node per level on each side per page.
+//!
 //! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
 //! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded
 //! [`TreeShard::Entries`]: crate::tree::TreeShard::Entries

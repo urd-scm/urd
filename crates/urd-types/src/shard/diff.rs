@@ -14,10 +14,16 @@
 //!   read first, which brings both sides down to one level;
 //! - two pointers at one key to the same node, of the same level, are passed over on both
 //!   sides, unread.
+//!
+//! A comparison may start in the middle ([`Start`]): each side then moves each node it reads
+//! to the place, as a walk that starts there does, until it is there. What comes next on
+//! each side is then what that side holds at or after the start, and the heads are merged by
+//! the same rules: two pointers to the same node over the place are passed over too, since
+//! the same entries, from the place on, come next on both sides.
 
 use std::cmp::Ordering;
 
-use super::read::{Frame, Place, descend, load_root};
+use super::read::{Frame, Place, Start, descend, load_root, seek};
 use super::{Change, DiffError, Fetch, Map, Params, Side};
 use crate::Hash;
 
@@ -45,19 +51,29 @@ struct Walk<M: Map> {
     side: Side,
     /// The root, until it is read.
     root: Option<Hash>,
+    /// Where the walk starts, until it is there.
+    start: Option<Start<M::Key>>,
     /// The nodes read on the path to the head, from the root.
     stack: Vec<Frame<M>>,
     head: Option<Head<M>>,
 }
 
 impl<M: Map> Walk<M> {
-    fn new(side: Side, root: Option<Hash>) -> Self {
+    fn new(side: Side, root: Option<Hash>, start: Option<Start<M::Key>>) -> Self {
         Self {
             side,
             root,
+            start,
             stack: Vec::new(),
             head: None,
         }
+    }
+
+    /// Takes the frame of a node just read: moved to the place of the start, until the walk
+    /// is there.
+    fn push(&mut self, mut frame: Frame<M>) {
+        seek(&mut self.start, &mut frame);
+        self.stack.push(frame);
     }
 
     /// Reads the root, if it is not read yet.
@@ -71,7 +87,7 @@ impl<M: Map> Walk<M> {
             let node = load_root::<M, F>(params, root, fetch)
                 .await
                 .map_err(|error| DiffError::of(side, error))?;
-            self.stack.push(Frame::new(node, true, None));
+            self.push(Frame::new(node, true, None));
         }
         Ok(())
     }
@@ -136,8 +152,7 @@ impl<M: Map> Walk<M> {
         let node = descend::<M, F>(params, fetch, &pointer.pointer, &place)
             .await
             .map_err(|error| DiffError::of(side, error))?;
-        self.stack
-            .push(Frame::new(node, pointer.last, pointer.upper));
+        self.push(Frame::new(node, pointer.last, pointer.upper));
         Ok(())
     }
 }
@@ -159,6 +174,17 @@ where
     /// A comparison of the map whose root is `before` with the map whose root is `after`;
     /// `None` is the map with no entry.
     pub(crate) fn new(params: Params, before: Option<Hash>, after: Option<Hash>) -> Self {
+        Self::starting(params, before, after, None)
+    }
+
+    /// A comparison of the two maps that gives what differs at or after `start`, or
+    /// everywhere.
+    pub(crate) fn starting(
+        params: Params,
+        before: Option<Hash>,
+        after: Option<Hash>,
+        start: Option<Start<M::Key>>,
+    ) -> Self {
         // Equal roots hold the same entries: nothing differs, and nothing is read.
         let (before, after) = if before == after {
             (None, None)
@@ -167,8 +193,8 @@ where
         };
         Self {
             params,
-            before: Walk::new(Side::Before, before),
-            after: Walk::new(Side::After, after),
+            before: Walk::new(Side::Before, before, start.clone()),
+            after: Walk::new(Side::After, after, start),
             done: false,
         }
     }

@@ -1769,3 +1769,121 @@ proptest! {
         check_walk_after::<FileChangeMap>(&changes, &start_path(&paths, &start));
     }
 }
+
+/// What a comparison of two stored maps that starts at a place reads, given the nodes of each
+/// around the place: each node one layout holds alone, on the path to the place or after it;
+/// and each node both hold that is on the path to the place in one and before it in the
+/// other. A node both hold anywhere else is passed over when both sides come to it, or never
+/// reached.
+fn read_from_place(before: &Around, after: &Around) -> BTreeSet<Hash> {
+    let mut read = BTreeSet::new();
+    for (one, other) in [(before, after), (after, before)] {
+        for &hash in one.path.iter().chain(&one.after) {
+            let before_place = other.all.contains(&hash)
+                && !other.path.contains(&hash)
+                && !other.after.contains(&hash);
+            if !other.all.contains(&hash) || (one.path.contains(&hash) && before_place) {
+                read.insert(hash);
+            }
+        }
+    }
+    read
+}
+
+/// Compares the directories `before` and `after` of `store` with the small constants from
+/// `start`, taking at most `take` items, and returns them with the hashes read, in order.
+fn run_diff_from(
+    before: Option<Hash>,
+    after: Option<Hash>,
+    start: Option<Start<Name>>,
+    store: &Store,
+    take: usize,
+) -> (Vec<(Name, Change<Entry>)>, Vec<Hash>) {
+    let mut fetch = Counting {
+        store,
+        asked: Vec::new(),
+    };
+    let mut diff = tree::diff_starting(
+        TREE,
+        before.map(TreeId::from_hash),
+        after.map(TreeId::from_hash),
+        start,
+        &mut fetch,
+    );
+    let mut items = Vec::new();
+    while items.len() < take
+        && let Some(item) = now(diff.next())
+    {
+        items.push(item.unwrap());
+    }
+    drop(diff);
+    (items, fetch.asked)
+}
+
+/// Checks the laws of a comparison of two stored directories after `key`, both ways: the items
+/// are those of the comparison of the two lists after `key`, and the objects read are each
+/// read once, exactly those of [`read_from_place`]: so at most one node per level on each side
+/// to find the place, none that holds only names before it, and after it what the whole
+/// comparison reads there.
+fn check_diff_after((root_a, a): Side<'_>, (root_b, b): Side<'_>, key: &Name, store: &Store) {
+    for ((before, entries_before), (after, entries_after)) in
+        [((root_a, a), (root_b, b)), ((root_b, b), (root_a, a))]
+    {
+        let start = Some(Start::After(key.clone()));
+        let (items, read) = run_diff_from(before, after, start, store, usize::MAX);
+        let expected: Vec<_> = compare_lists(entries_before, entries_after)
+            .into_iter()
+            .filter(|(name, _)| name > key)
+            .collect();
+        assert_eq!(items, expected);
+        let distinct: BTreeSet<Hash> = read.iter().copied().collect();
+        assert_eq!(distinct.len(), read.len(), "an object read twice");
+        let expected_reads = if before == after {
+            BTreeSet::new()
+        } else {
+            read_from_place(
+                &around::<TreeMap>(before, store, key),
+                &around::<TreeMap>(after, store, key),
+            )
+        };
+        assert_eq!(
+            distinct, expected_reads,
+            "not the path to the place and the nodes after it that one side holds alone"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn a_diff_of_two_versions_of_a_directory_after_a_name_is_the_diff_filtered(
+        entries in tree_entries(400),
+        batch in batch(),
+        start in name_start(),
+    ) {
+        let new = edited(&entries, &batch.edits(&entries));
+        let (old, built) = (TreeMap::build(&entries), TreeMap::build(&new));
+        let mut store = store_of(&old.objects);
+        store.extend(store_of(&built.objects));
+        let names: Vec<&Name> = entries.iter().chain(&new).map(|(name, _)| name).collect();
+        let key = start_name(&names, &start);
+        check_diff_after((old.root, &entries), (built.root, &new), &key, &store);
+        check_diff_after((None, &[]), (built.root, &new), &key, &store);
+        check_diff_after((old.root, &entries), (old.root, &entries), &key, &store);
+    }
+
+    #[test]
+    fn a_diff_of_two_unrelated_directories_after_a_name_is_the_diff_filtered(
+        a in tree_entries(400),
+        b in tree_entries(400),
+        start in name_start(),
+    ) {
+        let (built_a, built_b) = (TreeMap::build(&a), TreeMap::build(&b));
+        let mut store = store_of(&built_a.objects);
+        store.extend(store_of(&built_b.objects));
+        let names: Vec<&Name> = a.iter().chain(&b).map(|(name, _)| name).collect();
+        let key = start_name(&names, &start);
+        check_diff_after((built_a.root, &a), (built_b.root, &b), &key, &store);
+    }
+}
