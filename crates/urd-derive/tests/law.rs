@@ -169,12 +169,27 @@ fn valid(files: &Files, candidates: Vec<(RepoPath, FileChange)>) -> Changes {
     }
     let mut kept = Changes::new();
     for (path, change) in sorted {
-        kept.insert(path.clone(), change);
-        if model(files, &kept).is_err() {
-            kept.remove(&path);
+        if fits(files, &kept, &path, &change) {
+            kept.insert(path, change);
         }
     }
     kept
+}
+
+/// Whether the model accepts `change` at `path` after `kept`, which it accepts and which all
+/// come before `path`. Whether it does depends only on the last of them and on those at the
+/// ancestors of `path`: the model is asked on those alone, which costs much less than on all
+/// of them when there are many.
+fn fits(files: &Files, kept: &Changes, path: &RepoPath, change: &FileChange) -> bool {
+    let mut some: Changes = common::ancestors(path)
+        .into_iter()
+        .filter_map(|ancestor| kept.get(&ancestor).map(|change| (ancestor, change.clone())))
+        .collect();
+    if let Some((last, change)) = kept.last_key_value() {
+        some.insert(last.clone(), change.clone());
+    }
+    some.insert(path.clone(), change.clone());
+    model(files, &some).is_ok()
 }
 
 /// The files written by `(at, n)` pairs on nothing, those that the model accepts, and the
