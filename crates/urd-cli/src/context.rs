@@ -1,13 +1,15 @@
 //! What a command may use of its call: the environment, the working directory, the
-//! variables, and the repository, looked up when it first asks.
+//! variables, and the repository and the configuration, looked up when it first asks.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use urd_env::Env;
+use urd_types::changeset::Person;
 
-use crate::failure::Failure;
+use crate::config::{self, Config};
+use crate::failure::{Code, Failure};
 use crate::repository::{self, Location, Origin};
 
 /// The variable that names the top of the working copy, as `-R` does.
@@ -73,8 +75,8 @@ impl Vars {
 
 /// What a command may use of its call, beyond its arguments.
 ///
-/// The repository is looked up the first time a command asks for it, and kept: a command
-/// that does not need it touches no file.
+/// The repository and the configuration are looked up the first time a command asks for
+/// them, and kept: a command that needs neither touches no file.
 #[derive(Debug)]
 pub struct Context<E: Env> {
     env: E,
@@ -84,6 +86,7 @@ pub struct Context<E: Env> {
     repository_option: Option<PathBuf>,
     warnings: Vec<String>,
     location: Option<Location>,
+    config: Option<Config>,
 }
 
 impl<E: Env> Context<E> {
@@ -96,6 +99,7 @@ impl<E: Env> Context<E> {
             repository_option: None,
             warnings: Vec::new(),
             location: None,
+            config: None,
         }
     }
 
@@ -159,5 +163,45 @@ impl<E: Env> Context<E> {
         };
         self.location = Some(location.clone());
         Ok(location)
+    }
+
+    /// The configuration: the user's file, then the repository's if the call is in one,
+    /// under the variables. Keys this version does not know are warnings.
+    ///
+    /// # Errors
+    ///
+    /// `invalid-config` if a file is not valid; `io` if the disk fails.
+    pub async fn config(&mut self) -> Result<&Config, Failure> {
+        if let Some(config) = self.config.take() {
+            return Ok(self.config.insert(config));
+        }
+        let user = config::user_file(self.vars.system(), &self.vars, &self.cwd);
+        // Outside a repository, there is only the user's file.
+        let repository = match self.repository().await {
+            Ok(location) => Some(location.dir.join(config::FILE_NAME)),
+            Err(failure) if failure.code == Code::NotARepository => None,
+            Err(failure) => return Err(failure),
+        };
+        let (config, warnings) = config::load(
+            &self.env,
+            &self.vars,
+            user.as_deref(),
+            repository.as_deref(),
+        )
+        .await?;
+        for warning in warnings {
+            self.warn(warning);
+        }
+        Ok(self.config.insert(config))
+    }
+
+    /// Who the user is, for a command that records it.
+    ///
+    /// # Errors
+    ///
+    /// `no-identity` if the name or the email is missing or not one line of text; the
+    /// errors of [`Context::config`].
+    pub async fn identity(&mut self) -> Result<Person, Failure> {
+        self.config().await?.identity()
     }
 }

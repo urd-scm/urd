@@ -8,9 +8,9 @@
 //! and at what it wrote.
 //!
 //! This crate holds what every command shares: how a line is read, how an answer is
-//! printed, what a failure is and how the process exits, and where the repository is. The
-//! commands themselves are thin: the work is the engine's and the working copy's, in other
-//! crates.
+//! printed, what a failure is and how the process exits, where the repository is, and
+//! what the configuration says. The commands themselves are thin: the work is the
+//! engine's and the working copy's, in other crates.
 //!
 //! # A command
 //!
@@ -98,6 +98,20 @@
 //!
 //! Only a command that needs the repository looks for it, with
 //! [`Context::repository`]. Finding it opens nothing.
+//!
+//! # Configuration
+//!
+//! Two files of TOML, both optional (see [`config`]): the user's, then the repository's,
+//! `.urd/config.toml`, which wins key by key. The user's file is the one the variable
+//! `URD_CONFIG` names; else `$XDG_CONFIG_HOME/urd/config.toml` if that variable is an
+//! absolute path, else `$HOME/.config/urd/config.toml`, on Linux and macOS alike; on
+//! Windows, `%APPDATA%\urd\config.toml`. A file larger than 1 MiB is not valid.
+//!
+//! The keys are `user.name` and `user.email`, and the variables `URD_USER_NAME` and
+//! `URD_USER_EMAIL` win over both files. A key that this version does not know is a
+//! warning, with the file, the line and the key. The configuration is read only by a
+//! command that needs it ([`Context::config`], [`Context::identity`]), and nothing is
+//! guessed from the system: no login name, no host name.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -109,6 +123,7 @@ use urd_env::Env;
 
 pub mod cli;
 pub mod commands;
+pub mod config;
 pub mod context;
 pub mod failure;
 pub mod output;
