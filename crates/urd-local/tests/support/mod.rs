@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 
-use urd_env::sim::{DiskFaults, EventKind, Sim, SimBuilder, SimEnv, Trace};
+use urd_env::sim::{DirSync, DiskFaults, EventKind, Sim, SimBuilder, SimEnv, Trace};
 use urd_env::{EntryKind, Env, Fs, RealEnv};
 use urd_local::{Local, OpenError, Options};
 use urd_types::Hash;
@@ -78,8 +78,14 @@ impl Machine {
     }
 
     pub(crate) fn with_faults(seed: u64, faults: DiskFaults) -> Self {
+        Self::with_disk(seed, faults, DirSync::Journal)
+    }
+
+    /// A machine whose disk has `faults`, and whose directory syncs work as `dir_sync` says.
+    pub(crate) fn with_disk(seed: u64, faults: DiskFaults, dir_sync: DirSync) -> Self {
         let mut sim = SimBuilder::new(seed)
             .duration(Duration::from_hours(24))
+            .dir_sync(dir_sync)
             .build();
         let next: Rc<RefCell<Option<Script>>> = Rc::default();
         let done = Rc::new(Cell::new(false));
