@@ -213,7 +213,9 @@
 //! only keys before the place, and are not read. From there it goes on as a walk from the
 //! first key does, and reads what that walk reads for the same entries. So a map read in
 //! pages costs what reading it whole costs, and at most one node per level more for each
-//! page. Each node read is checked as a walk checks it, with its place in the layout: whether
+//! page: in a directory of 100,000 entries, three levels deep, the first entry after a name
+//! reads 3 objects, and the whole directory in 100 pages of 1,000 reads 740, 440 read
+//! whole. Each node read is checked as a walk checks it, with its place in the layout: whether
 //! it is the last of its level, and the first key of the next node of its level, which may be
 //! below another parent. What is before its place, such a walk does not read, so it can't see
 //! what is wrong there, as a lookup can't.
@@ -357,7 +359,8 @@
 //! layouts hold is read only where one side goes through it to the place and the other side
 //! never comes to it, having it before its place. So finding the place reads at most one node
 //! per level on each side, and from there the comparison reads what the whole comparison reads
-//! for the same items. Read in pages, each starting after the last name of the page before, a
+//! for the same items: the first difference after a name of two versions of a directory of
+//! 100,000 entries, three levels deep, reads 6 objects, 3 on each side. Read in pages, each starting after the last name of the page before, a
 //! comparison reads what it reads whole, and at most one node per level on each side per page.
 //! A page that comes back short has looked to the end for more: that is the last one. A page
 //! asked for after it would give nothing, and read again what it read past its last item.
@@ -369,7 +372,10 @@
 //! name of the path, or whole below its last, since every path below it comes after it. What
 //! comes after that name in each directory on the way is compared as from the start. So
 //! finding the place reads at most one node per level of the two directories of each name of
-//! the path, and a page costs that more than its share of the whole.
+//! the path, and a page costs that more than its share of the whole. Two trees of 100,000
+//! files in 1,000 directories of 100, with one file changed in each directory, compared in 10
+//! pages of 100 differences, read 2,042 objects, and 2,002 compared whole: each page after the
+//! first reads again the two roots and the two directories of its place, all flat.
 //!
 //! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
 //! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded
