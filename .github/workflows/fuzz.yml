@@ -7,6 +7,8 @@ on:
     paths:
       - "crates/urd-types/**"
       - "crates/urd-text/**"
+      - "crates/urd-store/**"
+      - "crates/urd-derive/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
   workflow_dispatch:
