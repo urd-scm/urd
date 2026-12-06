@@ -18,7 +18,9 @@ use urd_env::{Env, File, Fs, OpenOptions};
 use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_wc::{ExcludeNothing, ProblemKind, StatCache};
 
-use support::{added, base, file, with_real_wc};
+#[cfg(unix)]
+use support::added;
+use support::{base, file, with_real_wc};
 
 macro_rules! on_the_real_disk {
     ($($scenario:ident),* $(,)?) => {
