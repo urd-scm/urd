@@ -253,6 +253,39 @@
 //! record of a head derives those of all its ancestors. Nothing is kept from one query to
 //! the next: a cache of records is the caller's.
 //!
+//! ## Cost
+//!
+//! Counted in calls to the store. Deriving the record of a changeset whose parents are
+//! derived reads the changeset twice (to find its parents, then to derive it), its own
+//! mapping once (to find it missing), the mapping of each parent twice (to find it there,
+//! then for its value), and what [`new_record`](urd_graph::stored::new_record) reads
+//! besides; it writes one mapping, and no object. With one parent, `new_record` reads at
+//! most the jump target of the parent on each tree: on a line, where the two trees are one,
+//! at most one mapping. A merge reads the walks to the nearest common ancestor of its
+//! parents in the skip tree, a small multiple of log2 of their depth there.
+//!
+//! A query reads what [`urd_graph`] says a query over a source reads, each record one
+//! mapping, and nothing else: no changeset, no write.
+//!
+//! The tests hold these to bounds on a line of 100,000 derived changesets, with a branch of
+//! 8 forked 99,000 below its tip (`L` is ⌈log2(100,000)⌉ = 17). Counted there, in mappings
+//! read:
+//!
+//! | Operation | Read | Bound |
+//! |---|---|---|
+//! | deriving a child of a changeset of the line | 4 at most | 4 |
+//! | deriving a child of a changeset above a merge, where the two trees differ | 5 at most | 5 |
+//! | deriving a merge of the tip and the branch's tip | 42 | 5 + 2·L + 8 |
+//! | `is_ancestor` of the root and the tip | 10 | L + 2 |
+//! | `is_ancestor` of a changeset halfway and the tip | 39 | 6·L + 2 |
+//! | `first_parent_ancestor` from the tip to the root | 10 | L + 1 |
+//! | `merge_bases` of the tip and the branch's tip | 52 | 9·L + 2·8 + 8 |
+//! | the first ten changesets of a `range` from the tip | 11 | 11 |
+//!
+//! Deriving a history from nothing, by one call at its head, reads each changeset twice
+//! and writes each mapping once, and reads a few mappings per changeset: 31,788 for
+//! 10,000 changesets with a merge every 64 (the bound is 4 per changeset).
+//!
 //! ## Errors
 //!
 //! The errors of a derivation keep their kind (rule 6). The store's failure is
