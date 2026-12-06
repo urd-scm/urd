@@ -202,6 +202,55 @@
 //! the wrong type, a field written although it is empty, and a record that contradicts
 //! itself: [`stored::Record::check`] lists what a record alone can show. So a record that
 //! decodes encodes back to the bytes it came from.
+//!
+//! # Queries over a source
+//!
+//! A [`Graph`] suits a server that keeps the history it serves often. A command that
+//! starts, asks one question and exits should not load a million changesets to learn
+//! whether one is an ancestor of another. So the graph can also be answered from a
+//! **source** of records, [`stored::Records`], which gives the stored record of one
+//! changeset at a time: a store on disk or across a network, a map in memory, or a
+//! [`Graph`] itself, so that one code can answer both ways. A source answers with a future,
+//! since it may wait for a disk or a network; what reads from it is `async`, needs no
+//! executor of its own, and gives futures that are `Send` when the source is.
+//!
+//! [`stored::new_record`] gives the record of a new changeset from its parents' records,
+//! which the caller holds already, reading from the source only what else it needs.
+//! Computed this way, parents before children, in any order that puts parents first, the
+//! records are those of the graph.
+//!
+//! What reads from a source reads each record at most once, and keeps what it read while
+//! it runs. Nothing is kept from one call to the next: a cache across calls is the
+//! caller's, and a source can be one. The depth of a jump target depends only on the depth
+//! (see [jump pointers](#jump-pointers)), so a search along the jump pointers to a given
+//! depth needs no record to choose between jumping and stepping: it reads only the nodes it
+//! goes to.
+//!
+//! **Cost**, in records read from the source, on a line of `n` changesets, with `L` for
+//! ⌈log2(n)⌉; the tests assert these bounds on a line of a million:
+//!
+//! | Call | Records read |
+//! |---|---|
+//! | `new_record`, one parent | at most 2: on each tree, the jump target of the parent, when the new jump goes past it |
+//! | `new_record`, a merge | the walks to the nearest common ancestor of the parents in the skip tree: one parent brought down to the depth of the other, at most 3·L steps of one record, then both up, two records a step; and the jump target of that ancestor |
+//!
+//! # Why any source ends
+//!
+//! Records come from a disk or a network, and may be wrong. Whatever reads from a source
+//! checks each record it reads ([`stored::Record::check`]), and each hop it makes, with what
+//! the two records say:
+//!
+//! - a step to a parent goes to a lower generation, and the highest parent is exactly one
+//!   below; a step up a tree goes one level up;
+//! - a jump goes to a lower generation, and to the depth that the depth gives.
+//!
+//! Otherwise it fails with [`stored::QueryError::Inconsistent`]. So every hop goes strictly
+//! down, to a lower generation, and on a tree to a lower depth: nothing meets a changeset
+//! twice on one path, whatever the records say, and a search along a tree takes at most
+//! about 3·64 steps. Each record is read at most once: over a source of `k` records, at most
+//! `k` are read, and every call ends, with an error or an answer. An answer from wrong
+//! records may be wrong; it only ends. A source that makes up records without end could make
+//! a call read as many records as the generations it is given say.
 
 mod ancestry;
 mod error;
