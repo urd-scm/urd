@@ -26,6 +26,9 @@
 //!
 //! [`ChangeId`] is the exception: it names a logical change across rebases, and is random,
 //! not a hash.
+//!
+//! A person rarely writes a whole id: an [`IdPrefix`] is the start of one, and names every id
+//! whose text starts with it.
 
 use std::{cmp::Ordering, fmt, hash::Hasher, marker::PhantomData, str::FromStr};
 
@@ -272,3 +275,159 @@ impl fmt::Display for ParseChangeIdError {
 }
 
 impl std::error::Error for ParseChangeIdError {}
+
+/// The start of the text form of an id: 1 to 64 hex digits, so that it may end in the middle
+/// of a byte. It names every id whose text starts with it.
+///
+/// It is made from text, of either case, and printed in lowercase. The ids it names are those
+/// from [`IdPrefix::first`] to [`IdPrefix::last`], in the order of hashes, with nothing else
+/// between: a store finds them all by a scan of its keys in order.
+///
+/// ```
+/// use urd_types::Hash;
+/// use urd_types::id::IdPrefix;
+///
+/// let prefix: IdPrefix = "5A3".parse()?;
+/// assert_eq!(prefix.to_string(), "5a3");
+/// assert!(prefix.matches(&prefix.first()) && prefix.matches(&prefix.last()));
+/// assert!(!prefix.matches(&Hash::from_bytes([0x5a; 32])));
+/// # Ok::<(), urd_types::id::ParseIdPrefixError>(())
+/// ```
+///
+/// How short a prefix may be is the caller's rule: a single digit is a prefix, which names a
+/// sixteenth of all ids.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IdPrefix {
+    /// The digits, two per byte, the first in the high half. Every digit past `digits` is
+    /// zero, so that two equal prefixes have equal fields.
+    bytes: [u8; Hash::LEN],
+    /// How many hex digits: 1 to [`IdPrefix::MAX_DIGITS`].
+    digits: u8,
+}
+
+impl IdPrefix {
+    /// The most digits a prefix has: those of a whole hash.
+    pub const MAX_DIGITS: usize = 2 * Hash::LEN;
+
+    /// How many hex digits it has: 1 to [`IdPrefix::MAX_DIGITS`].
+    pub const fn digits(&self) -> usize {
+        self.digits as usize
+    }
+
+    /// Whether the text of `hash` starts with this prefix.
+    pub fn matches(&self, hash: &Hash) -> bool {
+        let (whole, half) = self.split();
+        let bytes = hash.as_bytes();
+        bytes[..whole] == self.bytes[..whole]
+            && (!half || bytes[whole] >> 4 == self.bytes[whole] >> 4)
+    }
+
+    /// The smallest hash it names: its digits, then zeros.
+    pub const fn first(&self) -> Hash {
+        Hash::from_bytes(self.bytes)
+    }
+
+    /// The largest hash it names: its digits, then `f`s.
+    pub fn last(&self) -> Hash {
+        let (whole, half) = self.split();
+        let mut bytes = self.bytes;
+        let mut rest = whole;
+        if half {
+            bytes[whole] |= 0x0f;
+            rest += 1;
+        }
+        bytes[rest..].fill(0xff);
+        Hash::from_bytes(bytes)
+    }
+
+    /// How many whole bytes the digits fill, and whether a half byte follows them.
+    fn split(&self) -> (usize, bool) {
+        (self.digits() / 2, !self.digits().is_multiple_of(2))
+    }
+}
+
+/// Formats the prefix as its digits, in lowercase.
+impl fmt::Display for IdPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (0..self.digits()).try_for_each(|i| {
+            let byte = self.bytes[i / 2];
+            let digit = if i.is_multiple_of(2) {
+                byte >> 4
+            } else {
+                byte & 0x0f
+            };
+            write!(f, "{digit:x}")
+        })
+    }
+}
+
+/// Formats the prefix as `IdPrefix(<digits>)`.
+impl fmt::Debug for IdPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IdPrefix({self})")
+    }
+}
+
+/// Parses 1 to 64 hexadecimal digits, of either case.
+///
+/// The length (in bytes) is checked first, then the characters from left to right.
+impl FromStr for IdPrefix {
+    type Err = ParseIdPrefixError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err(ParseIdPrefixError::Empty);
+        }
+        let digits = u8::try_from(s.len())
+            .ok()
+            .filter(|&len| usize::from(len) <= Self::MAX_DIGITS)
+            .ok_or(ParseIdPrefixError::TooLong(s.len()))?;
+        let mut bytes = [0u8; Hash::LEN];
+        for (position, byte) in s.bytes().enumerate() {
+            let digit = hex_digit(byte).ok_or(ParseIdPrefixError::InvalidChar { position })?;
+            let shift = if position.is_multiple_of(2) { 4 } else { 0 };
+            bytes[position / 2] |= digit << shift;
+        }
+        Ok(Self { bytes, digits })
+    }
+}
+
+/// The value of a hexadecimal digit of either case.
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Why a string is not a valid [`IdPrefix`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseIdPrefixError {
+    /// The input is empty.
+    Empty,
+    /// The input is longer than 64 **bytes** (the length found is given).
+    TooLong(usize),
+    /// The byte at this position is not a hexadecimal digit (`0-9`, `a-f`, `A-F`).
+    InvalidChar {
+        /// Byte offset of the first invalid byte.
+        position: usize,
+    },
+}
+
+impl fmt::Display for ParseIdPrefixError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("an id prefix has at least one hex digit"),
+            Self::TooLong(len) => write!(
+                f,
+                "an id prefix has at most {} hex digits, got {len} bytes",
+                IdPrefix::MAX_DIGITS
+            ),
+            Self::InvalidChar { position } => write!(f, "invalid hex digit at byte {position}"),
+        }
+    }
+}
+
+impl std::error::Error for ParseIdPrefixError {}
