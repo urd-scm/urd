@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::{self, Future};
+use std::ops::Bound::{Excluded, Unbounded};
 
 use proptest::collection::btree_map;
 use proptest::prelude::*;
@@ -21,7 +22,7 @@ use crate::changeset::{
 use crate::id::{ContentId, TreeId};
 use crate::object::{self, ObjectType};
 use crate::path::{Name, RepoPath};
-use crate::tree::{self, Entry, Rollup, TreeBuilder, TreeMap};
+use crate::tree::{self, Entry, Rollup, Tree, TreeBuilder, TreeMap};
 
 /// Small constants for trees: the largest generated entry is 72 bytes, the largest pointer
 /// 90. A pointer alone may reach the minimum, so that the rule that a node above level 0 holds
@@ -1217,4 +1218,337 @@ fn an_update_refuses_an_entry_the_rule_does_not_bound_before_reading() {
         })
     );
     assert_eq!(fetch.asked, Vec::<Hash>::new());
+}
+// Comparisons of stored trees to any depth, against a comparison of their sets of files.
+
+/// A tree as its set of files.
+type Files = BTreeMap<RepoPath, tree::File>;
+
+/// What comparing two maps gives: one item per key whose value differs or is on one side
+/// only.
+fn compare_maps<K: Ord + Clone, V: Copy + Eq>(
+    before: &BTreeMap<K, V>,
+    after: &BTreeMap<K, V>,
+) -> Vec<(K, Change<V>)> {
+    let keys: BTreeSet<&K> = before.keys().chain(after.keys()).collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            let change = match (before.get(key), after.get(key)) {
+                (Some(a), Some(b)) if a == b => return None,
+                (Some(&a), Some(&b)) => Change::Changed {
+                    before: a,
+                    after: b,
+                },
+                (Some(&a), None) => Change::Removed(a),
+                (None, Some(&b)) => Change::Added(b),
+                (None, None) => return None,
+            };
+            Some((key.clone(), change))
+        })
+        .collect()
+}
+
+/// Puts `file` at `path`, as a tree holds it: a file at a directory above `path` goes, and
+/// so does a directory at `path`.
+fn put_file(files: &mut Files, path: RepoPath, file: tree::File) {
+    let mut above = path.parent();
+    while let Some(directory) = above {
+        files.remove(&directory);
+        above = directory.parent();
+    }
+    let below: Vec<RepoPath> = files
+        .range((Excluded(&path), Unbounded))
+        .map(|(below, _)| below)
+        .take_while(|below| path.is_ancestor_of(below))
+        .cloned()
+        .collect();
+    for below in below {
+        files.remove(&below);
+    }
+    files.insert(path, file);
+}
+
+/// A directory of a stored tree: its id, its totals, and its entries.
+struct StoredDir {
+    id: TreeId,
+    rollup: Rollup,
+    entries: BTreeMap<Name, StoredEntry>,
+}
+
+enum StoredEntry {
+    File(tree::File),
+    Dir(StoredDir),
+}
+
+impl StoredEntry {
+    fn entry(&self) -> Entry {
+        match self {
+            Self::File(file) => Entry::File {
+                content: file.content,
+                size: file.size,
+                kind: file.kind,
+            },
+            Self::Dir(dir) => Entry::Dir {
+                tree: dir.id,
+                rollup: dir.rollup,
+            },
+        }
+    }
+}
+
+/// Builds the tree of `files` with the small constants, into `store`.
+fn store_files(files: &Files, store: &mut Store) -> StoredDir {
+    let mut below: BTreeMap<Name, Files> = BTreeMap::new();
+    let mut entries = BTreeMap::new();
+    for (path, file) in files {
+        match path.as_str().split_once('/') {
+            None => {
+                let name = Name::new(path.as_str()).unwrap();
+                entries.insert(name, StoredEntry::File(*file));
+            }
+            Some((first, rest)) => {
+                let files = below.entry(Name::new(first).unwrap()).or_default();
+                files.insert(RepoPath::new(rest).unwrap(), *file);
+            }
+        }
+    }
+    for (name, files) in below {
+        entries.insert(name, StoredEntry::Dir(store_files(&files, store)));
+    }
+    let tree = Tree {
+        entries: entries
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.entry()))
+            .collect(),
+    };
+    let mut builder = TreeBuilder::with_params(TREE, |object: NewObject| {
+        store.insert(object.hash, object.bytes);
+    });
+    for (name, entry) in &tree.entries {
+        builder.push(name.clone(), *entry).unwrap();
+    }
+    StoredDir {
+        id: builder.finish().unwrap(),
+        rollup: tree.rollup(),
+        entries,
+    }
+}
+
+/// What comparing the trees `before` and `after` reads, as a multiset: for each directory
+/// whose two trees differ, or that one side alone has, the nodes of each layout that the
+/// other does not hold.
+fn expected_reads(
+    before: Option<&StoredDir>,
+    after: Option<&StoredDir>,
+    store: &Store,
+    reads: &mut Vec<Hash>,
+) {
+    if before.map(|dir| dir.id) == after.map(|dir| dir.id) {
+        return;
+    }
+    let layout = |dir: Option<&StoredDir>| match dir {
+        Some(dir) => nodes(dir.id.hash(), store),
+        None => BTreeSet::new(),
+    };
+    reads.extend(layout(before).symmetric_difference(&layout(after)));
+    let names: BTreeSet<&Name> = before
+        .iter()
+        .chain(after.iter())
+        .flat_map(|dir| dir.entries.keys())
+        .collect();
+    for name in names {
+        expected_reads(
+            StoredDir::below(before, name),
+            StoredDir::below(after, name),
+            store,
+            reads,
+        );
+    }
+}
+
+impl StoredDir {
+    /// The directory at `name` in `dir`, if there is one.
+    fn below<'a>(dir: Option<&'a Self>, name: &Name) -> Option<&'a Self> {
+        match dir?.entries.get(name)? {
+            StoredEntry::Dir(below) => Some(below),
+            StoredEntry::File(_) => None,
+        }
+    }
+}
+
+/// Compares the trees `before` and `after` of `store` file by file with the small constants,
+/// skipping the directory of the item at `skip`, and returns the items and the hashes read.
+fn run_diff_files(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    store: &Store,
+    skip: Option<usize>,
+) -> (Vec<(RepoPath, Change<tree::File>)>, Vec<Hash>) {
+    let mut fetch = Counting {
+        store,
+        asked: Vec::new(),
+    };
+    let mut diff = tree::diff_files_with(TREE, before, after, &mut fetch);
+    let mut items = Vec::new();
+    while let Some(item) = now(diff.next()) {
+        items.push(item.unwrap());
+        if skip == Some(items.len() - 1) {
+            diff.skip_directory();
+        }
+    }
+    (items, fetch.asked)
+}
+
+/// Checks the laws of comparisons of the trees of `a` and `b`, both ways and each against
+/// nothing: the items are what comparing the two sets of files gives, the comparison reads
+/// what comparing each directory whose trees differ reads, and skipping the directory of the
+/// item at `skip` gives the items after that directory.
+fn check_diff_files(a: &Files, b: &Files, skip: prop::sample::Index) {
+    let mut store = Store::new();
+    let (tree_a, tree_b) = (store_files(a, &mut store), store_files(b, &mut store));
+    let none = Files::new();
+    for ((before, files_before), (after, files_after)) in [
+        ((Some(&tree_a), a), (Some(&tree_b), b)),
+        ((Some(&tree_b), b), (Some(&tree_a), a)),
+        ((None, &none), (Some(&tree_b), b)),
+        ((Some(&tree_a), a), (None, &none)),
+    ] {
+        let (ids_before, ids_after) = (before.map(|dir| dir.id), after.map(|dir| dir.id));
+        let expected = compare_maps(files_before, files_after);
+        let (items, mut read) = run_diff_files(ids_before, ids_after, &store, None);
+        assert_eq!(items, expected);
+        let mut reads = Vec::new();
+        expected_reads(before, after, &store, &mut reads);
+        read.sort();
+        reads.sort();
+        assert_eq!(read, reads, "not what comparing each directory reads");
+
+        if expected.is_empty() {
+            continue;
+        }
+        let i = skip.index(expected.len());
+        let (path, _) = &expected[i];
+        let rest = expected[i + 1..]
+            .iter()
+            .filter(|(below, _)| {
+                path.parent()
+                    .is_some_and(|directory| !directory.is_ancestor_of(below))
+            })
+            .cloned();
+        let skipped: Vec<_> = expected[..=i].iter().cloned().chain(rest).collect();
+        let (items, _) = run_diff_files(ids_before, ids_after, &store, Some(i));
+        assert_eq!(items, skipped, "skipping the directory of {path}");
+    }
+}
+
+fn file() -> impl Strategy<Value = tree::File> {
+    (0..4u8, 0..3u64, 0..3u64).prop_map(|(content, size, kind)| tree::File {
+        content: ContentId::of(&[content]),
+        size,
+        kind: FileKind::from_code(kind).unwrap(),
+    })
+}
+
+/// Paths of up to four components, from 21 names: `a`, `ab`, `a.b`, and so on, so that a path
+/// below `a` sorts before `a.b`, though `/` comes after `.`.
+fn repo_path() -> impl Strategy<Value = RepoPath> {
+    "[a-c](\\.?[a-c])?(/[a-c](\\.?[a-c])?){0,3}".prop_map(|path| RepoPath::new(path).unwrap())
+}
+
+fn files(max: usize) -> impl Strategy<Value = Files> {
+    prop::collection::vec((repo_path(), file()), 0..max).prop_map(|puts| {
+        let mut files = Files::new();
+        for (path, file) in puts {
+            put_file(&mut files, path, file);
+        }
+        files
+    })
+}
+
+/// An edit of a set of files, chosen before the files are known.
+#[derive(Clone, Debug)]
+enum FileOp {
+    Remove(prop::sample::Index),
+    Change(prop::sample::Index, tree::File),
+    /// A file becomes a directory, with a file in it.
+    Below(prop::sample::Index, tree::File),
+    /// A directory becomes a file.
+    Over(prop::sample::Index, tree::File),
+    Put(RepoPath, tree::File),
+    /// Every file changes.
+    Every,
+}
+
+fn file_op() -> impl Strategy<Value = FileOp> {
+    let index = any::<prop::sample::Index>;
+    prop_oneof![
+        3 => index().prop_map(FileOp::Remove),
+        3 => (index(), file()).prop_map(|(i, file)| FileOp::Change(i, file)),
+        2 => (index(), file()).prop_map(|(i, file)| FileOp::Below(i, file)),
+        2 => (index(), file()).prop_map(|(i, file)| FileOp::Over(i, file)),
+        3 => (repo_path(), file()).prop_map(|(path, file)| FileOp::Put(path, file)),
+        1 => Just(FileOp::Every),
+    ]
+}
+
+fn apply(files: &Files, ops: &[FileOp]) -> Files {
+    let mut files = files.clone();
+    for op in ops {
+        let paths: Vec<RepoPath> = files.keys().cloned().collect();
+        let pick = |at: &prop::sample::Index| {
+            (!paths.is_empty()).then(|| paths[at.index(paths.len())].clone())
+        };
+        match op {
+            FileOp::Remove(at) => {
+                if let Some(path) = pick(at) {
+                    files.remove(&path);
+                }
+            }
+            FileOp::Change(at, file) => {
+                if let Some(path) = pick(at) {
+                    files.insert(path, *file);
+                }
+            }
+            FileOp::Below(at, file) => {
+                if let Some(path) = pick(at) {
+                    let below = path.join(&Name::new("a").unwrap()).unwrap();
+                    put_file(&mut files, below, *file);
+                }
+            }
+            FileOp::Over(at, file) => {
+                if let Some(directory) = pick(at).and_then(|path| path.parent()) {
+                    put_file(&mut files, directory, *file);
+                }
+            }
+            FileOp::Put(path, file) => put_file(&mut files, path.clone(), *file),
+            FileOp::Every => {
+                for file in files.values_mut() {
+                    file.content = ContentId::of(file.content.hash().as_bytes());
+                }
+            }
+        }
+    }
+    files
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn a_diff_of_two_versions_of_a_tree_is_the_diff_of_their_files(
+        base in files(200),
+        ops in prop::collection::vec(file_op(), 0..20),
+        skip in any::<prop::sample::Index>(),
+    ) {
+        check_diff_files(&base, &apply(&base, &ops), skip);
+    }
+
+    #[test]
+    fn a_diff_of_two_unrelated_trees_is_the_diff_of_their_files(
+        a in files(200),
+        b in files(200),
+        skip in any::<prop::sample::Index>(),
+    ) {
+        check_diff_files(&a, &b, skip);
+    }
 }

@@ -265,10 +265,26 @@
 //!
 //! # Comparing
 //!
-//! [`tree::diff`](crate::tree::diff) compares two stored directories. It follows one law:
-//! **the items are exactly what comparing the two lists of entries gives**, one per name whose
-//! entry differs, in the order of names. An entry that is a directory on both sides, with two
-//! trees, is one item: the comparison does not go into it.
+//! [`tree::diff`](crate::tree::diff) compares two stored directories, and
+//! [`tree::diff_files`](crate::tree::diff_files) two stored trees to any depth. They follow two
+//! laws:
+//!
+//! - **the entries**: the items of a comparison of two directories are exactly what comparing
+//!   their two lists of entries gives, one per name whose entry differs, in the order of
+//!   names. An entry that is a directory on both sides, with two trees, is one item: this
+//!   comparison does not go into it;
+//! - **the files**: seeing each tree as its set of files, from path to contents, size and
+//!   kind, the items of a comparison of two trees are exactly the paths whose file differs or
+//!   is on one side only, in the order of paths, component by component. Directories are
+//!   never items.
+//!
+//! A comparison of two trees is the first, applied from the top down. It goes into a
+//! directory only where the comparison of the directory above gives its entry, and never into
+//! two entries with the same tree, whatever their totals say. A directory on one side only is
+//! walked on that side; a file on one side and a directory on the other, at one name, give the
+//! file, then the directory's files, as their paths sort. It holds one comparison of
+//! directories per level of the path it is at, so its memory grows with the depth of the
+//! trees, not their size.
 //!
 //! **The skipping rule.** A comparison walks both layouts at once, each as a reader walks it,
 //! and merges what comes next on each side by key, as two sorted lists of entries are merged.
@@ -288,7 +304,9 @@
 //! never below a node passed over, so it is read, once. So **a comparison reads exactly the
 //! nodes of each layout that the other does not hold**: nothing when the roots are equal, the
 //! two roots otherwise, and below them only where the layouts differ. Each layout is checked
-//! as it is read, as a reader checks it; what is passed over is not checked.
+//! as it is read, as a reader checks it; what is passed over is not checked. A comparison of
+//! two trees reads, for each directory it goes into, what comparing its two trees reads, and
+//! the whole directory on the side that has it alone.
 //!
 //! **Cost.** Two versions of a directory hold the same nodes but near their differences. The
 //! cut rule decides each cut from one item's key and the size and count of its node so far,
