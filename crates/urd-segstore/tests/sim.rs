@@ -16,10 +16,10 @@ use support::{
 };
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use urd_env::sim::{DiskFaults, SimEnv};
+use urd_env::sim::{CrashMode, DirSync, DiskFaults, SimBuilder, SimEnv};
 use urd_env::{Env, File, Fs, OpenOptions};
 use urd_segstore::{
-    Corruption, Damage, Options, Put, Recovery, SegStore, StoreError, scan, segment,
+    Corruption, Damage, Options, Put, Recovery, SegStore, StoreError, Stored, scan, segment,
 };
 use urd_types::frame::{self, Codec, Frame, FrameError};
 
@@ -729,4 +729,138 @@ fn a_new_segment_is_durable_in_its_directory_before_it_takes_a_frame() {
         let first_frame = find(created, &format!("write {path} @16 "));
         assert!(entry < first_frame, "segment {number}: {events:#?}");
     }
+}
+
+/// Where the store is made in the tests of a power cut while it is made: several
+/// directories deep, none of them there before.
+const DEEP: &str = "/srv/urd/objects";
+
+/// What a boot of a host that makes a store in [`DEEP`] saw.
+#[derive(Clone, Debug, Default)]
+struct Making {
+    /// Whether the store's directory was there before the opening.
+    there: bool,
+    /// What a get of the object returned, once the opening had.
+    found: Option<Result<Option<Stored>, String>>,
+    /// Whether the put of the object, after the first opening, was answered.
+    answered: bool,
+}
+
+/// What each boot saw, when a host opens a store in [`DEEP`] and puts `object` at its first
+/// boot, and the power is cut after `steps` steps, under `dir_sync` and `mode`.
+fn cut_while_making(
+    dir_sync: DirSync,
+    mode: CrashMode,
+    seed: u64,
+    steps: u64,
+    object: &Object,
+) -> Vec<Making> {
+    let mut sim = SimBuilder::new(seed).dir_sync(dir_sync).build();
+    let boots: Rc<RefCell<Vec<Making>>> = Rc::default();
+    let (record, object) = (boots.clone(), object.clone());
+    sim.host(HOST, move |env: SimEnv| {
+        let (record, object) = (record.clone(), object.clone());
+        async move {
+            let first = record.borrow().is_empty();
+            let there = env.fs().metadata(Path::new(DEEP)).is_ok();
+            record.borrow_mut().push(Making {
+                there,
+                ..Making::default()
+            });
+            let set = |found| record.borrow_mut().last_mut().unwrap().found = Some(found);
+            let opened = SegStore::open(env.clone(), Path::new(DEEP), Options::default()).await;
+            let store = match opened {
+                Ok((store, _)) => store,
+                Err(error) => {
+                    set(Err(error.to_string()));
+                    return std::future::pending().await;
+                }
+            };
+            set(store
+                .get(object.id)
+                .await
+                .map_err(|error| error.to_string()));
+            if first && object.put(&store).await.is_ok() {
+                record.borrow_mut().last_mut().unwrap().answered = true;
+            }
+            std::future::pending().await
+        }
+    })
+    .unwrap();
+    // Every operation lasts a step (1 ms) or more, so a step ends between any two operations
+    // of a blocking work: a cut after each step cuts every work between each pair of its
+    // operations.
+    let faults = DiskFaults {
+        crash_mode: mode,
+        min_latency: Duration::from_millis(1),
+        max_latency: Duration::from_millis(1),
+        min_sync_latency: Duration::from_millis(1),
+        max_sync_latency: Duration::from_millis(2),
+        ..DiskFaults::default()
+    };
+    sim.set_disk_faults(HOST, faults).unwrap();
+    for _ in 0..steps {
+        sim.step().unwrap();
+    }
+    sim.crash(HOST).unwrap();
+    sim.restart(HOST).unwrap();
+    let deadline = sim.elapsed() + Duration::from_secs(5);
+    while boots.borrow().len() < 2 || boots.borrow()[1].found.is_none() {
+        assert!(sim.elapsed() < deadline, "the store never opened again");
+        sim.step().unwrap();
+    }
+    boots.take()
+}
+
+#[test]
+fn a_store_made_in_new_directories_survives_a_power_cut_at_any_moment() {
+    // Each directory made for the store is an entry of its parent, which a disk whose
+    // directories sync on their own keeps only once the parent is synced. A cut at every
+    // step of the first boot, until one comes after its put was answered: a store whose
+    // opening returned is there after the cut, with what it acknowledged.
+    let object = Object::numbered(0, 100);
+    let (mut opening, mut opened, mut acknowledged) = (0, 0, 0);
+    for dir_sync in [DirSync::Journal, DirSync::Own] {
+        for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
+            for seed in 0..8 {
+                for steps in 1.. {
+                    let boots = cut_while_making(dir_sync, mode, seed, steps, &object);
+                    let context =
+                        format!("{dir_sync:?}, {mode:?}, seed {seed}, cut after {steps} steps");
+                    let (first, second) = (&boots[0], &boots[1]);
+                    let found = match &second.found {
+                        Some(Ok(found)) => found,
+                        other => panic!("{context}: the store didn't open again: {other:?}"),
+                    };
+                    assert!(
+                        found.is_none() || found == &Some(object.stored()),
+                        "{context}: found {found:?}"
+                    );
+                    if first.found.is_some() {
+                        assert!(second.there, "{context}: the store made is gone: {boots:?}");
+                    }
+                    if first.answered {
+                        assert_eq!(
+                            found,
+                            &Some(object.stored()),
+                            "{context}: the acknowledged object is lost"
+                        );
+                        acknowledged += 1;
+                        break;
+                    }
+                    if first.found.is_some() {
+                        opened += 1;
+                    } else {
+                        opening += 1;
+                    }
+                    assert!(steps < 1000, "{context}: the put was never answered");
+                }
+            }
+        }
+    }
+    println!(
+        "cuts while the store opened: {opening}, after it opened: {opened}, after its first \
+         put: {acknowledged}"
+    );
+    assert!(opening > 0 && opened > 0 && acknowledged > 0);
 }

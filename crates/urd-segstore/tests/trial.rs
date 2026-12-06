@@ -2,6 +2,9 @@
 //! keeps its invariants, and the trial catches each of four deliberate bugs.
 //!
 //! `URD_SEGSTORE_SEEDS` sets how many seeds each test tries (by default [`DEFAULT_SEEDS`]).
+//! `URD_SEGSTORE_DIR_SYNC=own` runs every trial on a disk whose directory syncs cover only
+//! their own directory, as `Fs::sync_dir` promises, rather than one ordered journal
+//! (`journal`, the default): see `urd_env::sim::DirSync`.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
