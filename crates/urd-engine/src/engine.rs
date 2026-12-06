@@ -8,7 +8,7 @@ use urd_env::Env;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
 use urd_store::{ObjectBackend, ObjectBackendExt, StoreFetch};
 use urd_types::changeset::{Changeset, FileChangeList};
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::FetchError;
@@ -21,8 +21,8 @@ use crate::state::{
     workspace_key,
 };
 use crate::{
-    Created, Damage, Error, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError,
-    Refusal, RepoApi, Workspace, WorkspaceName,
+    Created, Damage, Error, Found, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING,
+    OpenError, Refusal, RepoApi, Workspace, WorkspaceName,
 };
 
 /// The most bytes of an unknown format that [`OpenError::UnknownFormat`] carries.
@@ -436,5 +436,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
             listing.entries.push((name, entry));
         }
         Ok(listing)
+    }
+
+    async fn find_changesets(&self, prefix: &IdPrefix) -> Result<Found, Error> {
+        crate::query::find_changesets(self, prefix).await
     }
 }

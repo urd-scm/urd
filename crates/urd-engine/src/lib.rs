@@ -18,11 +18,12 @@
 //! spawned. It keeps nothing of its own between two calls: two engines over the same stores
 //! are one repository.
 //!
-//! This is the first slice of the interface: contents, workspaces, creating changesets, and
-//! the reads that show what was created. Not here yet: listings of history, differences,
-//! ids found by their first characters, ancestry; references, landing, rebasing, merging,
-//! undo (the log of each workspace is written, nothing reads it back yet), snapshots,
-//! policies on paths, signatures (stored as given, never verified), access control.
+//! The interface holds contents, workspaces, creating changesets and the reads that show
+//! what was created; and the questions on history: changesets found by the first digits
+//! of their ids. Not here yet: listings of history, differences, ancestry; references,
+//! landing, rebasing, merging, undo (the log of each workspace is written, nothing reads it
+//! back yet), snapshots, policies on paths, signatures (stored as given, never verified),
+//! access control.
 //!
 //! # The model
 //!
@@ -150,6 +151,19 @@
 //! derived values, it writes one transaction per changeset of the batch, for its index
 //! entry, and one that moves the head. A listing reads one node per level to find its
 //! place.
+//!
+//! # Changesets by the first digits of their ids
+//!
+//! A person names a changeset by the first few digits of its id.
+//! [`RepoApi::find_changesets`] gives the known changesets whose ids start with a prefix
+//! ([`IdPrefix`](urd_types::id::IdPrefix), 1 to 64 hex digits): none, one, or the first
+//! [`MAX_MATCHES`] in the order of ids and whether more follow. The ids a prefix names lie
+//! together in the order of keys, so the answer is **one scan** of the index `idx/cs/`, of
+//! at most [`MAX_MATCHES`]` + 1` keys, whatever the number of changesets; a prefix of 64
+//! digits is a lookup. The index lists every changeset a head reaches, and may list a
+//! changeset that no head reaches: one known through a lost race or a refused batch is
+//! found too. A key of the index that is not an id is damage
+//! ([`Damage::IndexKey`]).
 
 /// Whether the engine `$engine` has the deliberate bug `$bug`: always `false` without the
 /// feature `bugs`.
@@ -177,10 +191,12 @@ mod engine;
 mod error;
 mod join;
 mod name;
+mod query;
 pub mod state;
 
 pub use api::{
-    Created, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, RepoApi, Workspace,
+    Created, Found, Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES,
+    RepoApi, Workspace,
 };
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
