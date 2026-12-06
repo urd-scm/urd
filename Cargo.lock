@@ -958,7 +958,10 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "urd-engine",
  "urd-env",
+ "urd-local",
+ "urd-meta",
  "urd-types",
 ]
 

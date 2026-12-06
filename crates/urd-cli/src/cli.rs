@@ -45,6 +45,12 @@ pub struct Cli {
 /// The commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Make a repository, its working copy the current directory or DIR
+    Init {
+        /// The top of the working copy, made if missing
+        #[arg(value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
     /// Print the version of urd
     Version,
     /// Print the help of urd or of a command; with --json, the commands as data

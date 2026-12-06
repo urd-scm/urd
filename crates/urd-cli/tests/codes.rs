@@ -58,10 +58,16 @@ fn all_holds_every_code() {
             | Code::InvalidConfig
             | Code::NoIdentity
             | Code::InvalidRevision
-            | Code::Io => {}
+            | Code::Io
+            | Code::IncompleteRepository
+            | Code::AlreadyARepository
+            | Code::InsideRepository
+            | Code::InUse
+            | Code::UnknownFormat
+            | Code::DamagedRepository => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 6);
+    assert_eq!(Code::ALL.len(), 12);
 }
 
 #[test]

@@ -83,6 +83,12 @@
 //! | `no-identity` | 1 | a command records who made a change, and the name or the email is missing |
 //! | `invalid-revision` | 1 | a revision does not follow the grammar of revisions |
 //! | `io` | 1 | the system failed to read or write something |
+//! | `incomplete-repository` | 1 | the repository's making did not finish: `urd init` run again finishes it |
+//! | `already-a-repository` | 1 | `init` where a whole repository is |
+//! | `inside-repository` | 1 | `init` inside the working copy of another repository |
+//! | `in-use` | 4 | another command held the repository's lock for the whole wait, 5 seconds |
+//! | `unknown-format` | 1 | a later version made the repository |
+//! | `damaged-repository` | 1 | the repository holds something wrong, or lacks a part it must have |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -97,7 +103,13 @@
 //! variable set to the empty string counts as not set.
 //!
 //! Only a command that needs the repository looks for it, with
-//! [`Context::repository`]. Finding it opens nothing.
+//! [`Context::repository`]. Finding it opens nothing. What `.urd` holds, and how a command
+//! opens it, is in [`repo`]: one command at a time holds a repository open.
+//!
+//! # The commands
+//!
+//! - `urd init [DIR]` makes a repository whose working copy is `DIR`, or the working
+//!   directory; run again after a crash, it finishes it (see [`commands::init`]).
 //!
 //! # Configuration
 //!
@@ -142,6 +154,7 @@ pub mod config;
 pub mod context;
 pub mod failure;
 pub mod output;
+pub mod repo;
 pub mod repository;
 pub mod revision;
 
@@ -214,6 +227,7 @@ async fn dispatch<E: Env>(
         return reply(commands::version::run(context).await);
     }
     match line.command {
+        Some(Command::Init { dir }) => reply(commands::init::run(dir, context).await),
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) => reply(commands::help::run(&command, context).await),
         None => {

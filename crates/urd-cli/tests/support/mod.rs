@@ -22,9 +22,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use urd_cli::{Call, Exit};
-use urd_env::sim::{SimBuilder, SimEnv};
+use urd_cli::repository::Location;
+use urd_cli::{Call, Exit, repo};
+use urd_engine::{RepoApi, WorkspaceName};
+use urd_env::sim::{DiskFaults, SimBuilder, SimEnv};
 use urd_env::{EntryKind, Env, File, Fs, OpenOptions, RealEnv};
+use urd_types::changeset::Changeset;
+use urd_types::id::ChangesetId;
 
 /// What a command did: its exit code and what it wrote on each output.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +101,43 @@ where
     out.borrow_mut().take().unwrap()
 }
 
+/// Runs `test` as [`in_sim`] does, on a disk whose every operation takes 1 ms: so that a
+/// command yields to the other tasks between each two of its operations.
+pub fn in_slow_sim<T, F, Fut>(test: F) -> T
+where
+    T: 'static,
+    F: FnOnce(SimEnv) -> Fut,
+    Fut: Future<Output = T> + 'static,
+{
+    let mut sim = SimBuilder::new(7)
+        .duration(Duration::from_secs(3600))
+        .build();
+    let out = Rc::new(RefCell::new(None));
+    let result = out.clone();
+    sim.client("test", move |env| {
+        let run = test(env);
+        async move {
+            *result.borrow_mut() = Some(run.await);
+            Ok(())
+        }
+    })
+    .unwrap();
+    let ms = Duration::from_millis(1);
+    sim.set_disk_faults(
+        "test",
+        DiskFaults {
+            min_latency: ms,
+            max_latency: ms,
+            min_sync_latency: ms,
+            max_sync_latency: ms,
+            ..DiskFaults::default()
+        },
+    )
+    .unwrap();
+    sim.run().unwrap();
+    out.borrow_mut().take().unwrap()
+}
+
 /// Runs `test` on the real disk, in a new scratch directory, removed after.
 pub fn on_real<T, F, Fut>(test: F) -> T
 where
@@ -104,6 +145,7 @@ where
     Fut: Future<Output = T>,
 {
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap();
     let env = RealEnv::new();
@@ -196,5 +238,154 @@ impl io::Write for Failing {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// The text of `path` as a JSON string, quotes included: as a document writes it.
+pub fn json(path: &Path) -> String {
+    serde_json::to_string(&path.to_string_lossy()).unwrap()
+}
+
+/// `relative` under `root`, joined name by name as the code joins paths.
+pub fn under(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .filter(|name| !name.is_empty())
+        .fold(root.to_path_buf(), |path, name| path.join(name))
+}
+
+/// The variables of a person who can record changes.
+pub fn identity() -> BTreeMap<String, OsString> {
+    vars(&[
+        ("URD_USER_NAME", "Ada Lovelace"),
+        ("URD_USER_EMAIL", "ada@example.com"),
+    ])
+}
+
+/// What is under `dir`, at any depth: each directory, link and file by its path from `dir`,
+/// with what a file holds or where a link leads.
+pub async fn snapshot<E: Env>(env: &E, dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let (fs, dir) = (env.fs().clone(), dir.to_path_buf());
+    env.blocking(move || {
+        let mut found = BTreeMap::new();
+        let mut todo = vec![PathBuf::new()];
+        while let Some(relative) = todo.pop() {
+            for entry in fs.read_dir(&dir.join(&relative)).unwrap() {
+                let path = relative.join(&entry.name);
+                let full = dir.join(&path);
+                let held = match entry.kind {
+                    EntryKind::Dir => {
+                        todo.push(path.clone());
+                        b"dir".to_vec()
+                    }
+                    EntryKind::Symlink => {
+                        let target = fs.read_link(&full).unwrap();
+                        target.to_string_lossy().as_bytes().to_vec()
+                    }
+                    EntryKind::File => {
+                        let file = fs.open(&full, &OpenOptions::read_only()).unwrap();
+                        let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
+                        file.read_exact_at(&mut bytes, 0).unwrap();
+                        bytes
+                    }
+                    EntryKind::Other => b"other".to_vec(),
+                };
+                found.insert(path, held);
+            }
+        }
+        found
+    })
+    .await
+}
+
+/// No variables.
+pub fn no_vars() -> BTreeMap<String, OsString> {
+    BTreeMap::new()
+}
+
+/// Makes a repository whose working copy is `w`, made first.
+pub async fn init<E: Env>(env: &E, w: &Path) {
+    mkdir(env, w).await;
+    let ran = urd(env, w, &no_vars(), &["init"]).await;
+    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+}
+
+/// Sets or clears the executable bit of `path`.
+pub async fn executable<E: Env>(env: &E, path: &Path, on: bool) {
+    let (fs, path) = (env.fs().clone(), path.to_path_buf());
+    env.blocking(move || fs.set_executable(&path, on))
+        .await
+        .unwrap();
+}
+
+/// Removes the file, the link or the empty directory `path`.
+pub async fn remove<E: Env>(env: &E, path: &Path) {
+    let (fs, path) = (env.fs().clone(), path.to_path_buf());
+    env.blocking(move || match fs.metadata(&path)?.kind {
+        EntryKind::Dir => fs.remove_dir(&path),
+        _ => fs.remove_file(&path),
+    })
+    .await
+    .unwrap();
+}
+
+/// A person's line of a change: its letter, two spaces, the path built name by name.
+pub fn line(letter: char, names: &[&str]) -> String {
+    let path = names
+        .iter()
+        .fold(PathBuf::new(), |path, name| path.join(name));
+    format!("{letter}  {}\n", path.display())
+}
+
+/// The head of the workspace of the repository whose working copy is `top`.
+pub async fn head<E: Env>(env: &E, top: &Path) -> Option<ChangesetId> {
+    let opened = repo::open(env, &Location::of_top(top.to_path_buf()))
+        .await
+        .unwrap();
+    let workspace = opened
+        .engine
+        .workspace(&WorkspaceName::default_workspace())
+        .await
+        .unwrap();
+    opened.local.close().await.unwrap();
+    workspace.and_then(|workspace| workspace.head)
+}
+
+/// The changeset `id` of the repository whose working copy is `top`.
+pub async fn changeset<E: Env>(env: &E, top: &Path, id: ChangesetId) -> Changeset {
+    let opened = repo::open(env, &Location::of_top(top.to_path_buf()))
+        .await
+        .unwrap();
+    let found = opened.engine.changesets(&[id]).await.unwrap();
+    opened.local.close().await.unwrap();
+    found.into_iter().next().unwrap().unwrap()
+}
+
+/// Runs the line `args` in `cwd`, with `vars`, on `env`.
+pub async fn urd<E: Env>(
+    env: &E,
+    cwd: &Path,
+    vars: &BTreeMap<String, OsString>,
+    args: &[&str],
+) -> Ran {
+    run_on(env.clone(), call(args, cwd, vars.clone())).await
+}
+
+/// What a command that answers `out` gives, with nothing on standard error.
+pub fn answered(out: &str) -> Ran {
+    Ran {
+        exit: Exit::Ok,
+        out: out.to_owned(),
+        err: String::new(),
+    }
+}
+
+/// What a command that fails with `exit` gives, with `--json`: the document `json` and the
+/// text `err`.
+pub fn failed_json(exit: Exit, json: &str, err: &str) -> Ran {
+    Ran {
+        exit,
+        out: format!("{json}\n"),
+        err: err.to_owned(),
     }
 }
