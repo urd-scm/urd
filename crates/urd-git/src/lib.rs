@@ -9,5 +9,7 @@
 //!
 //! - [`oid`]: the id of an object, the SHA-1 of its kind, its length and its bytes, with the
 //!   detection of collision attacks that git uses.
+//! - [`headed`]: the shape of commits and tags, lines of headers then a message.
 
+pub mod headed;
 pub mod oid;
