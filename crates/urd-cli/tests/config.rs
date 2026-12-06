@@ -431,23 +431,25 @@ fn an_unknown_key_warns_once() {
     let (config, warnings) = load(Some(UNKNOWN), None, "/w", &[]);
     assert_eq!(config.unwrap().user_name, from_file("Ann", USER));
     assert_eq!(warnings, expected);
-    // Asked for twice, and the same file read as both the user's and the repository's.
-    let warnings = in_sim(move |env| async move {
-        write(&env, &path(REPO), UNKNOWN.as_bytes()).await;
-        let pairs = vars(&[("URD_CONFIG", REPO)]);
-        let mut context = Context::new(env, path("/w"), Vars::new(pairs, System::Unix));
-        context.config().await.unwrap();
-        context.identity().await.unwrap();
-        context.warnings().to_vec()
-    });
-    let repo = path(REPO).display().to_string();
-    assert_eq!(
-        warnings,
-        vec![
-            format!("{repo}:1:2: unknown key `core`, ignored"),
-            format!("{repo}:7:1: unknown key `user.nick`, ignored"),
-        ]
-    );
+    // Asked for twice, and the same file named as both the user's and the repository's:
+    // it is read once, under the name the variable gave it, however that name is spelled.
+    for named in [REPO, "/w/./.urd/config.toml"] {
+        let warnings = in_sim(move |env| async move {
+            write(&env, &path(REPO), UNKNOWN.as_bytes()).await;
+            let pairs = vars(&[("URD_CONFIG", named)]);
+            let mut context = Context::new(env, path("/w"), Vars::new(pairs, System::Unix));
+            context.config().await.unwrap();
+            context.identity().await.unwrap();
+            context.warnings().to_vec()
+        });
+        assert_eq!(
+            warnings,
+            vec![
+                format!("{named}:1:2: unknown key `core`, ignored"),
+                format!("{named}:7:1: unknown key `user.nick`, ignored"),
+            ]
+        );
+    }
 }
 
 // ----- the identity -----

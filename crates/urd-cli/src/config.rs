@@ -111,6 +111,7 @@ pub struct Config {
 
 /// Reads the configuration: the user's file `user` then the repository's `repository`, if
 /// given and present, under the variables. Returns it and its warnings, one line each.
+/// When the two are the same path, the file is read once, as the user's.
 ///
 /// # Errors
 ///
@@ -127,6 +128,10 @@ pub async fn load<E: Env>(
         user_file: user.map(Path::to_path_buf),
     };
     let mut warnings = Vec::new();
+    // One file named as both is read once: it would only say the same again, warnings
+    // included. Paths are compared name by name, so the spelling of a name's separators
+    // does not count.
+    let repository = repository.filter(|file| Some(*file) != user);
     // Later wins: the user's file, the repository's, then the variables.
     for file in [user, repository].into_iter().flatten() {
         let Some(bytes) = read(env, file).await? else {
