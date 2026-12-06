@@ -47,6 +47,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-cli/**"
 
+"area: git":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-git/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
