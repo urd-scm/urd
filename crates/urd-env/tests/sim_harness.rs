@@ -331,6 +331,94 @@ fn the_wall_clock_is_the_epoch_plus_simulated_time() {
     );
 }
 
+/// What a host reads of its two clocks during each of `steps` steps of a simulation that
+/// ticks by `tick`: the simulated time before and after the step, and each reading made
+/// during it, of the wall clock ([`Env::now`]) and of tokio's clock, both from the start.
+#[allow(
+    clippy::type_complexity,
+    reason = "one row per step: its bounds, then its readings"
+)]
+fn clock_readings(
+    tick: Duration,
+    steps: usize,
+) -> Vec<(Duration, Duration, Vec<(Duration, Duration)>)> {
+    let epoch = UNIX_EPOCH + Duration::from_hours(500_000);
+    let readings: Rc<RefCell<Vec<(Duration, Duration)>>> = Rc::default();
+    let out = readings.clone();
+    let mut sim = SimBuilder::new(1).tick(tick).epoch(epoch).build();
+    sim.host("h", move |env| {
+        let out = out.clone();
+        async move {
+            let wall = |env: &urd_env::sim::SimEnv| env.now().duration_since(epoch).unwrap();
+            let (start, at_start) = (tokio::time::Instant::now(), wall(&env));
+            loop {
+                let monotonic = at_start + start.elapsed();
+                out.borrow_mut().push((wall(&env), monotonic));
+                tokio::time::sleep(tick).await;
+            }
+        }
+    })
+    .unwrap();
+    (0..steps)
+        .map(|_| {
+            let before = sim.elapsed();
+            sim.step().unwrap();
+            (before, sim.elapsed(), readings.take())
+        })
+        .collect()
+}
+
+#[test]
+fn a_hosts_clocks_keep_to_the_simulated_time_at_every_tick_it_allows() {
+    // A host that reads its clocks at each step, and the harness that reads the simulated
+    // time around it, agree after a thousand steps: each reading falls within its step.
+    for tick in [
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+        Duration::from_millis(10),
+    ] {
+        let steps = clock_readings(tick, 1000);
+        assert!(
+            steps.iter().all(|(_, _, seen)| !seen.is_empty()),
+            "{tick:?}"
+        );
+        for (before, after, seen) in steps {
+            for &(wall, monotonic) in &seen {
+                assert!(
+                    before <= wall && wall <= after && before <= monotonic && monotonic <= after,
+                    "a tick of {tick:?}: in the step from {before:?} to {after:?}, the wall \
+                     clock read {wall:?} and tokio's {monotonic:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tick_that_the_hosts_clocks_cannot_follow_is_refused() {
+    // tokio's timers count in whole milliseconds: with a tick of 100 µs, a host sleeping a
+    // tick at each step saw tokio's clock move 1 ms a step, while the simulated time and
+    // the host's wall clock moved 100 µs.
+    for tick in [
+        Duration::ZERO,
+        Duration::from_micros(100),
+        Duration::from_micros(999),
+        Duration::from_micros(1500),
+        Duration::from_nanos(2_000_001),
+    ] {
+        let refused = std::panic::catch_unwind(|| drop(SimBuilder::new(1).tick(tick).build()))
+            .expect_err(&format!("a tick of {tick:?} was taken"));
+        let message = refused
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.contains(&format!("{tick:?}")) && message.contains("whole milliseconds"),
+            "{tick:?}: {message}"
+        );
+    }
+}
+
 #[test]
 fn the_trace_records_what_crosses_the_door() {
     let mut sim = Sim::new(1);
