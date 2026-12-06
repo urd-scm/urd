@@ -54,17 +54,36 @@ pub enum Code {
     InvalidRevision,
     /// The system failed to read or write something.
     Io,
+    /// The repository's making did not finish.
+    IncompleteRepository,
+    /// `init` was asked to make a repository where a whole one is already.
+    AlreadyARepository,
+    /// `init` was asked to make a repository inside the working copy of another.
+    InsideRepository,
+    /// Another command holds the repository's lock, for longer than a command waits.
+    InUse,
+    /// The repository was made by a later version: its format is not one this version
+    /// reads.
+    UnknownFormat,
+    /// The repository holds something wrong, or lacks a part that it must have.
+    DamagedRepository,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 12] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
         Self::NoIdentity,
         Self::InvalidRevision,
         Self::Io,
+        Self::IncompleteRepository,
+        Self::AlreadyARepository,
+        Self::InsideRepository,
+        Self::InUse,
+        Self::UnknownFormat,
+        Self::DamagedRepository,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -76,6 +95,12 @@ impl Code {
             Self::NoIdentity => "no-identity",
             Self::InvalidRevision => "invalid-revision",
             Self::Io => "io",
+            Self::IncompleteRepository => "incomplete-repository",
+            Self::AlreadyARepository => "already-a-repository",
+            Self::InsideRepository => "inside-repository",
+            Self::InUse => "in-use",
+            Self::UnknownFormat => "unknown-format",
+            Self::DamagedRepository => "damaged-repository",
         }
     }
 
@@ -87,7 +112,13 @@ impl Code {
             | Self::InvalidConfig
             | Self::NoIdentity
             | Self::InvalidRevision
-            | Self::Io => Exit::Error,
+            | Self::Io
+            | Self::IncompleteRepository
+            | Self::AlreadyARepository
+            | Self::InsideRepository
+            | Self::UnknownFormat
+            | Self::DamagedRepository => Exit::Error,
+            Self::InUse => Exit::Retry,
         }
     }
 }
@@ -191,9 +222,51 @@ pub enum Details {
         /// `not-found` or `permission-denied`.
         kind: String,
     },
+    /// Of `incomplete-repository`.
+    IncompleteRepository {
+        /// The repository's directory, `.urd`.
+        #[serde(serialize_with = "path_text")]
+        dir: PathBuf,
+    },
+    /// Of `already-a-repository`.
+    AlreadyARepository {
+        /// The top of its working copy.
+        #[serde(serialize_with = "path_text")]
+        top: PathBuf,
+    },
+    /// Of `inside-repository`.
+    InsideRepository {
+        /// The directory where a repository was to be made.
+        #[serde(serialize_with = "path_text")]
+        top: PathBuf,
+        /// The top of the working copy that holds it.
+        #[serde(serialize_with = "path_text")]
+        outer: PathBuf,
+    },
+    /// Of `in-use`.
+    InUse {
+        /// The lock file that another holds.
+        #[serde(serialize_with = "path_text")]
+        lock: PathBuf,
+    },
+    /// Of `unknown-format`.
+    UnknownFormat {
+        /// The file that holds the mark of the format, if a file does.
+        #[serde(serialize_with = "optional_path_text")]
+        file: Option<PathBuf>,
+        /// What it holds, its first bytes at most, with what is not printable ASCII
+        /// escaped as in Rust: `\n`, `\x00`.
+        found: String,
+    },
+    /// Of `damaged-repository`.
+    DamagedRepository {
+        /// What is wrong or missing, if it is a path; else the repository's store.
+        #[serde(serialize_with = "path_text")]
+        path: PathBuf,
+    },
 }
 
-fn path_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn path_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&path.to_string_lossy())
 }
 
@@ -201,7 +274,7 @@ fn path_text<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Erro
     clippy::ref_option,
     reason = "serde gives a reference to the field, which is an `Option`"
 )]
-fn optional_path_text<S: Serializer>(
+pub(crate) fn optional_path_text<S: Serializer>(
     path: &Option<PathBuf>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -221,6 +294,12 @@ impl Details {
             Self::NoIdentity { .. } => Code::NoIdentity,
             Self::InvalidRevision { .. } => Code::InvalidRevision,
             Self::Io { .. } => Code::Io,
+            Self::IncompleteRepository { .. } => Code::IncompleteRepository,
+            Self::AlreadyARepository { .. } => Code::AlreadyARepository,
+            Self::InsideRepository { .. } => Code::InsideRepository,
+            Self::InUse { .. } => Code::InUse,
+            Self::UnknownFormat { .. } => Code::UnknownFormat,
+            Self::DamagedRepository { .. } => Code::DamagedRepository,
         }
     }
 }
@@ -252,6 +331,37 @@ impl Failure {
             },
         )
     }
+
+    /// An `io` failure at `path`, said by `message`, whose cause is `error`: its kind is
+    /// that of the first error of the system among `error` and its sources, `other` if
+    /// none is one.
+    pub(crate) fn system(
+        message: String,
+        path: &Path,
+        error: &(dyn std::error::Error + 'static),
+    ) -> Self {
+        let kind = io_kind(error).unwrap_or(io::ErrorKind::Other);
+        Self::new(
+            message,
+            None,
+            Details::Io {
+                path: Some(path.to_path_buf()),
+                kind: kind_name(kind),
+            },
+        )
+    }
+}
+
+/// The kind of the first error of the system among `error` and its sources, if one is.
+pub(crate) fn io_kind(error: &(dyn std::error::Error + 'static)) -> Option<io::ErrorKind> {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if let Some(found) = error.downcast_ref::<io::Error>() {
+            return Some(found.kind());
+        }
+        next = error.source();
+    }
+    None
 }
 
 impl fmt::Display for Failure {

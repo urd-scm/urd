@@ -36,6 +36,7 @@ Version control for people and for programs
 Usage: urd [OPTIONS] [COMMAND]
 
 Commands:
+  init     Make a repository, its working copy the current directory or DIR
   version  Print the version of urd
   help     Print the help of urd or of a command; with --json, the commands as data
 
@@ -80,6 +81,11 @@ const GLOBAL_OPTIONS: &str = concat!(
     r#"{"long":"version","short":null,"value":null,"required":false,"repeats":false,"global":true,"help":"Print the version"}"#,
 );
 
+const INIT_NODE: &str = concat!(
+    r#"{"name":"init","about":"Make a repository, its working copy the current directory or DIR","options":[],"#,
+    r#""arguments":[{"name":"DIR","required":false,"repeats":false,"help":"The top of the working copy, made if missing"}],"commands":[]}"#,
+);
+
 const VERSION_NODE: &str = r#"{"name":"version","about":"Print the version of urd","options":[],"arguments":[],"commands":[]}"#;
 
 const HELP_NODE: &str = concat!(
@@ -90,7 +96,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));
