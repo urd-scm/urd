@@ -40,6 +40,9 @@
 //!   segment, the store is **poisoned**: every later put and get fails with
 //!   [`StoreError::Poisoned`], until the store is opened again. After a failed sync nobody
 //!   knows what the disk holds; recovery finds out. Reads that fail poison nothing.
+//! - **Closing.** [`SegStore::close`] writes and answers the puts sent before it, refuses
+//!   every later put and get with [`StoreError::Closed`], and returns only once nothing more
+//!   will be written: then another store may open the directory.
 //!
 //! # Group commit
 //!
@@ -141,7 +144,7 @@ pub use error::{Corruption, StoreError};
 pub use recovery::{Damage, Recovery};
 
 use index::{Location, Shared};
-use writer::{Request, Writer};
+use writer::{Msg, Request, Writer};
 
 /// The options of a store.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,10 +242,11 @@ pub struct Stats {
 /// A store of immutable objects in one directory: see the [crate documentation](crate).
 ///
 /// Cheap to clone: clones share one store. When the last clone is dropped, the writer
-/// task ends.
+/// task ends once it has written the puts sent before. [`SegStore::close`] stops the store
+/// for every clone, and returns only once nothing more will be written.
 pub struct SegStore<E: Env> {
     shared: Arc<Shared<E>>,
-    queue: mpsc::UnboundedSender<Request>,
+    queue: mpsc::UnboundedSender<Msg>,
 }
 
 impl<E: Env> Clone for SegStore<E> {
@@ -349,7 +353,7 @@ impl<E: Env> SegStore<E> {
             frame: encoded,
             answer,
         };
-        if self.queue.send(request).is_err() {
+        if self.queue.send(Msg::Put(request)).is_err() {
             return Err(self.writer_gone());
         }
         answered.await.unwrap_or_else(|_| Err(self.writer_gone()))
@@ -397,6 +401,24 @@ impl<E: Env> SegStore<E> {
             Err(ReadError::Io(error)) => Err(StoreError::io(error)),
             Err(ReadError::Corrupt(why)) => Err(corrupt(why)),
         }
+    }
+
+    /// Closes the store, for every clone: every later put and get fails with
+    /// [`StoreError::Closed`], the puts sent before are written and answered, and the
+    /// segment files are closed. Returns once nothing more will be written, so that another
+    /// store may then open the directory. Closing again, or closing a store poisoned by an
+    /// error, returns as soon as the writer has stopped.
+    ///
+    /// [`SegStore::contains`] and [`SegStore::stats`] go on answering from memory.
+    pub async fn close(&self) {
+        self.shared.state().closed = true;
+        let (closed, done) = oneshot::channel();
+        if self.queue.send(Msg::Close(closed)).is_ok() {
+            // An error says that the writer stopped without answering: it is gone all the
+            // same.
+            let _ = done.await;
+        }
+        self.shared.state().segments.clear();
     }
 
     /// Whether the store holds the object `id`, durably, in a frame it can read. Reads

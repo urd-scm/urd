@@ -33,6 +33,8 @@ pub(crate) struct State<E: Env> {
     pub(crate) bytes: u64,
     /// Why the store stopped, once it has: see [`StoreError::Poisoned`].
     pub(crate) poison: Option<Arc<StoreError>>,
+    /// Whether the store was closed: see [`StoreError::Closed`].
+    pub(crate) closed: bool,
 }
 
 impl<E: Env> State<E> {
@@ -43,6 +45,7 @@ impl<E: Env> State<E> {
             segments: BTreeMap::new(),
             bytes: 0,
             poison: None,
+            closed: false,
         }
     }
 
@@ -58,8 +61,11 @@ impl<E: Env> State<E> {
         }
     }
 
-    /// The error of a call made once the store has stopped, if it has.
+    /// The error of a call made once the store has stopped, if it has: closed, or poisoned.
     pub(crate) fn stopped(&self) -> Option<StoreError> {
+        if self.closed {
+            return Some(StoreError::Closed);
+        }
         self.poison.clone().map(StoreError::Poisoned)
     }
 }
