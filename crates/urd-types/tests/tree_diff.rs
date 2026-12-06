@@ -837,6 +837,151 @@ fn a_node_out_of_its_layout_where_the_two_differ_is_refused_on_its_side() {
     }
 }
 
+/// Stores a node of level 1 with `pointers`, and returns the pointer to it, with its totals.
+fn put_inner(objects: &mut Objects, pointers: Vec<TreePointer>) -> TreePointer {
+    let pointer = TreePointer {
+        first: pointers[0].first.clone(),
+        shard: TreeShard::Entries(BTreeMap::new()).id(),
+        rollup: Rollup {
+            files: pointers.iter().map(|pointer| pointer.rollup.files).sum(),
+            dirs: pointers.iter().map(|pointer| pointer.rollup.dirs).sum(),
+            bytes: pointers.iter().map(|pointer| pointer.rollup.bytes).sum(),
+        },
+        count: pointers.iter().map(|pointer| pointer.count).sum(),
+        entries_size: pointers.iter().map(|pointer| pointer.entries_size).sum(),
+    };
+    let shard = TreeShard::Pointers {
+        level: NonZeroU8::MIN,
+        pointers,
+    };
+    objects.insert(shard.id().hash(), shard.to_bytes());
+    TreePointer {
+        shard: shard.id(),
+        ..pointer
+    }
+}
+
+#[test]
+fn a_node_that_ends_its_parent_but_not_its_level_must_end_at_a_cut() {
+    let old = large();
+    let top = root_pointers(&old);
+    assert!(top.len() > 1, "several nodes of level 1");
+    // The last node of level 0 below the first node of level 1: the last of its parent, and
+    // not the last of its level.
+    let TreeShard::Pointers {
+        pointers: below, ..
+    } = TreeShard::from_bytes(&old.objects[&top[0].shard.hash()]).unwrap()
+    else {
+        panic!("expected a node of level 1");
+    };
+    let last = below.last().unwrap().clone();
+    // The other tree differs from the old one in that node only.
+    let other = changed(&old, last.first.as_str());
+    let mut objects = old.objects.clone();
+    objects.extend(other.objects.clone());
+
+    // Without its last entry, the node does not end at a cut.
+    let mut entries = shard_entries(&objects, &last);
+    entries.pop_last();
+    let cut_short = put_shard(&mut objects, entries);
+    let hash = cut_short.shard.hash();
+    let mut tampered = below;
+    *tampered.last_mut().unwrap() = cut_short;
+    let mut pointers = top;
+    pointers[0] = put_inner(&mut objects, tampered);
+    let root = TreeRoot::Sharded {
+        level: NonZeroU8::new(2).unwrap(),
+        pointers,
+    };
+    objects.insert(root.id().hash(), root.to_bytes());
+    let wrong = root.id();
+
+    let error = ReadError::Layout {
+        hash,
+        error: LayoutError::NotClosed,
+    };
+    let mut store = Store::of(&objects);
+    let refused = DiffError::Read {
+        side: Side::Before,
+        error: error.clone(),
+    };
+    assert_eq!(
+        diff(Some(wrong), Some(other.id), &mut store).1,
+        Some(refused)
+    );
+    let mut store = Store::of(&objects);
+    let refused = DiffError::Read {
+        side: Side::After,
+        error,
+    };
+    assert_eq!(
+        diff(Some(other.id), Some(wrong), &mut store).1,
+        Some(refused)
+    );
+}
+
+#[test]
+fn a_node_that_ends_its_parent_must_stay_before_the_next_node_of_its_level() {
+    let old = large();
+    let top = root_pointers(&old);
+    assert!(top.len() > 1, "several nodes of level 1");
+    // The last node of level 0 below the first node of level 1. The node that follows it on
+    // its level is below another parent: its first name is that parent's.
+    let TreeShard::Pointers {
+        pointers: below, ..
+    } = TreeShard::from_bytes(&old.objects[&top[0].shard.hash()]).unwrap()
+    else {
+        panic!("expected a node of level 1");
+    };
+    let last = below.last().unwrap().clone();
+    let next_first = top[1].first.clone();
+    // The other tree differs from the old one in that node only.
+    let other = changed(&old, last.first.as_str());
+    let mut objects = old.objects.clone();
+    objects.extend(other.objects.clone());
+
+    // Its last entry under a name that comes after the first name of the next node, and
+    // that still ends the node at a cut: alone, the node is right.
+    let mut entries = shard_entries(&objects, &last);
+    let (_, entry) = entries.pop_last().unwrap();
+    entries.insert(passing_after(&next_first), entry);
+    let too_far = put_shard(&mut objects, entries);
+    let hash = too_far.shard.hash();
+    let mut tampered = below;
+    *tampered.last_mut().unwrap() = too_far;
+    let mut pointers = top;
+    pointers[0] = put_inner(&mut objects, tampered);
+    let root = TreeRoot::Sharded {
+        level: NonZeroU8::new(2).unwrap(),
+        pointers,
+    };
+    objects.insert(root.id().hash(), root.to_bytes());
+    let wrong = root.id();
+
+    let error = ReadError::Layout {
+        hash,
+        error: LayoutError::OutOfOrder,
+    };
+    let mut store = Store::of(&objects);
+    let refused = DiffError::Read {
+        side: Side::Before,
+        error: error.clone(),
+    };
+    assert_eq!(
+        diff(Some(wrong), Some(other.id), &mut store).1,
+        Some(refused)
+    );
+    let mut store = Store::of(&objects);
+    let refused = DiffError::Read {
+        side: Side::After,
+        error,
+    };
+    assert_eq!(
+        diff(Some(other.id), Some(wrong), &mut store).1,
+        Some(refused)
+    );
+}
+
 // Trees to any depth.
 
 /// A tree as its set of files.
