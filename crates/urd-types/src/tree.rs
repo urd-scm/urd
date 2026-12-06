@@ -29,7 +29,8 @@
 //! [`diff_async`] tells what differs between two stored directories, reading only the nodes
 //! of each layout that the other does not hold, and [`diff_files_async`] what differs between
 //! two stored trees file by file, to any depth, going only into the directories that differ.
-//! [`diff`] and [`diff_files`] are their forms with a function.
+//! [`diff_after_async`] starts after a name, finding its place on each side as a lookup does.
+//! [`diff`], [`diff_files`] and [`diff_after`] are their forms with a function.
 //!
 //! # Encoding
 //!
@@ -760,7 +761,7 @@ pub fn diff<R: FnMut(Hash) -> Option<Vec<u8>>>(
     }
 }
 
-/// The iterator of [`diff`].
+/// The iterator of [`diff`] and [`diff_after`].
 pub struct TreeDiff<R> {
     diff: AsyncTreeDiff<Ready<R>>,
 }
@@ -791,17 +792,65 @@ pub(crate) fn diff_with<F: Fetch>(
     after: Option<TreeId>,
     fetch: F,
 ) -> AsyncTreeDiff<F> {
+    diff_starting(params, before, after, None, fetch)
+}
+
+/// What differs between the directories `before` and `after` after the name `name`, read
+/// with `read`: the items of [`diff`] whose name comes after `name`, which need not be in
+/// either directory. A comparison read in pages starts each page after the last name of the
+/// page before.
+///
+/// Each side finds its place as a [`lookup`] does, reading one node per level, and none of
+/// the nodes that hold only names before it; two nodes on the way that are the same on both
+/// sides are passed over unread, as [`diff`] passes them over, and so is everything when the
+/// two ids are equal. From there it reads what [`diff`] reads for the same items. The nodes
+/// it reads are checked as [`diff`] checks them, with their place: a comparison that starts
+/// in the middle can't see what is wrong before its place, as a lookup can't.
+///
+/// The errors are those of [`diff`].
+pub fn diff_after<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    name: &Name,
+    read: R,
+) -> TreeDiff<R> {
+    TreeDiff {
+        diff: diff_after_async(before, after, name, Ready(read)),
+    }
+}
+
+/// What differs between the directories `before` and `after` after the name `name`, read
+/// from a store that may wait: as [`diff_after`], the same items, reading the same objects.
+pub fn diff_after_async<F: Fetch>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    name: &Name,
+    fetch: F,
+) -> AsyncTreeDiff<F> {
+    let start = Some(Start::After(name.clone()));
+    diff_starting(Params::of(MapKind::Tree), before, after, start, fetch)
+}
+
+/// [`diff_async`] with the constants `params`, from `start` if any.
+pub(crate) fn diff_starting<F: Fetch>(
+    params: Params,
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    start: Option<Start<Name>>,
+    fetch: F,
+) -> AsyncTreeDiff<F> {
     AsyncTreeDiff {
-        compare: Compare::new(
+        compare: Compare::starting(
             params,
             before.map(|id| id.hash()),
             after.map(|id| id.hash()),
+            start,
         ),
         fetch,
     }
 }
 
-/// The comparison of [`diff_async`].
+/// The comparison of [`diff_async`] and [`diff_after_async`].
 pub struct AsyncTreeDiff<F> {
     compare: Compare<TreeMap>,
     fetch: F,
