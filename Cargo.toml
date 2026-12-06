@@ -16,6 +16,7 @@ clap = { version = "4.6.1", default-features = false, features = ["std", "derive
 crc32c = "0.6.9"
 getrandom = "0.3.4"
 imara-diff = { version = "0.2.0", default-features = false }
+jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 proptest = "1.12.0"
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
 serde = { version = "1.0.229", features = ["derive"] }

@@ -36,6 +36,7 @@ fn main() -> ExitCode {
                 cwd,
                 vars,
                 stdout_is_terminal,
+                utc_offset_minutes: utc_offset_minutes(),
             };
             runtime.block_on(urd_cli::run(RealEnv::new(), call, &mut out, &mut err))
         }
@@ -53,4 +54,13 @@ fn main() -> ExitCode {
         ),
     };
     ExitCode::from(exit.code())
+}
+
+/// The offset of the local time zone from UTC now, in whole minutes, east positive: as the
+/// variable `TZ` says if it is set, else as the system is set. `None` if neither names a
+/// zone this program can read.
+fn utc_offset_minutes() -> Option<i16> {
+    let zone = jiff::tz::TimeZone::try_system().ok()?;
+    let seconds = zone.to_offset(jiff::Timestamp::now()).seconds();
+    i16::try_from(seconds / 60).ok()
 }

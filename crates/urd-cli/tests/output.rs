@@ -38,6 +38,7 @@ Usage: urd [OPTIONS] [COMMAND]
 Commands:
   init     Make a repository, its working copy the current directory or DIR
   status   Show which files differ from the head, and what can't be tracked
+  commit   Record every change of the working copy as a changeset, the new head
   version  Print the version of urd
   help     Print the help of urd or of a command; with --json, the commands as data
 
@@ -92,6 +93,13 @@ const STATUS_NODE: &str = concat!(
     r#"tracked","options":[],"arguments":[],"commands":[]}"#,
 );
 
+const COMMIT_NODE: &str = concat!(
+    r#"{"name":"commit","about":"Record every change of the working copy as a changeset, "#,
+    r#"the new head","options":[{"long":"message","short":"m","value":"MESSAGE","#,
+    r#""required":true,"repeats":true,"global":false,"#,
+    r#""help":"The message: each -m is a paragraph"}],"arguments":[],"commands":[]}"#,
+);
+
 const VERSION_NODE: &str = r#"{"name":"version","about":"Print the version of urd","options":[],"arguments":[],"commands":[]}"#;
 
 const HELP_NODE: &str = concat!(
@@ -102,7 +110,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));

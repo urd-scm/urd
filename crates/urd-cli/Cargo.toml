@@ -14,10 +14,12 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 toml.workspace = true
+urd-derive = { path = "../urd-derive" }
 urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true
 urd-local = { path = "../urd-local" }

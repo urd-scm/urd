@@ -1,0 +1,170 @@
+//! A door to the engine that counts the calls through it, and can play two tricks on a
+//! commit: another commit that wins the race, and contents that never reach the engine.
+
+use std::sync::Mutex;
+
+use urd_engine::{Created, Error, Listing, RepoApi, Workspace, WorkspaceName};
+use urd_types::changeset::{Changeset, Person, Timestamp};
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId};
+use urd_types::object::Object;
+use urd_types::path::{Name, RepoPath};
+use urd_types::tree::Entry;
+
+/// What a [`Spy`] does besides passing the calls on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trick {
+    /// Nothing.
+    None,
+    /// Before a creation, another one moves the workspace: an empty changeset on its head.
+    Race,
+    /// Contents put are answered with their ids, and dropped.
+    Drop,
+}
+
+/// The calls through a [`Spy`], by method.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Calls {
+    pub has_contents: u64,
+    /// The ids asked about, all calls together.
+    pub asked: u64,
+    pub put_contents: u64,
+    /// The contents put, all calls together.
+    pub put: u64,
+    pub put_change_lists: u64,
+    /// The nodes put, all calls together.
+    pub nodes: u64,
+    pub read_content: u64,
+    pub workspace: u64,
+    pub create_changesets: u64,
+    pub changesets: u64,
+    pub entry: u64,
+    pub list_dir: u64,
+}
+
+/// A door to `inner` that counts the calls, and plays `trick`.
+pub struct Spy<'a, A> {
+    pub inner: &'a A,
+    pub trick: Trick,
+    pub calls: Mutex<Calls>,
+}
+
+impl<'a, A: RepoApi> Spy<'a, A> {
+    pub fn new(inner: &'a A, trick: Trick) -> Self {
+        Self {
+            inner,
+            trick,
+            calls: Mutex::default(),
+        }
+    }
+
+    /// The calls so far.
+    pub fn calls(&self) -> Calls {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn count(&self, what: impl FnOnce(&mut Calls)) {
+        what(&mut self.calls.lock().unwrap());
+    }
+
+    /// Moves the workspace `name` to an empty changeset on its head.
+    async fn race(&self, name: &WorkspaceName) -> ChangesetId {
+        let now = self.inner.workspace(name).await.unwrap();
+        let mut racer = Changeset::new(
+            Person {
+                name: "Charles Babbage".to_owned(),
+                email: "charles@example.com".to_owned(),
+            },
+            Timestamp {
+                millis: 0,
+                offset_minutes: 0,
+            },
+        );
+        "first".clone_into(&mut racer.message);
+        racer.parents = now.and_then(|now| now.head).into_iter().collect();
+        let created = self
+            .inner
+            .create_changesets(
+                name,
+                vec![racer.to_bytes()],
+                now.map_or(0, |now| now.version),
+            )
+            .await
+            .unwrap();
+        created.head
+    }
+}
+
+impl<A: RepoApi> RepoApi for Spy<'_, A> {
+    async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        self.count(|calls| {
+            calls.has_contents += 1;
+            calls.asked += ids.len() as u64;
+        });
+        self.inner.has_contents(ids).await
+    }
+
+    async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
+        self.count(|calls| {
+            calls.put_contents += 1;
+            calls.put += contents.len() as u64;
+        });
+        if self.trick == Trick::Drop {
+            return Ok(contents.iter().map(|bytes| ContentId::of(bytes)).collect());
+        }
+        self.inner.put_contents(contents).await
+    }
+
+    async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
+        self.count(|calls| {
+            calls.put_change_lists += 1;
+            calls.nodes += nodes.len() as u64;
+        });
+        self.inner.put_change_lists(nodes).await
+    }
+
+    async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
+        self.count(|calls| calls.read_content += 1);
+        self.inner.read_content(id).await
+    }
+
+    async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
+        self.count(|calls| calls.workspace += 1);
+        self.inner.workspace(name).await
+    }
+
+    async fn create_changesets(
+        &self,
+        workspace: &WorkspaceName,
+        changesets: Vec<Vec<u8>>,
+        expected: u64,
+    ) -> Result<Created, Error> {
+        self.count(|calls| calls.create_changesets += 1);
+        if self.trick == Trick::Race {
+            self.race(workspace).await;
+        }
+        self.inner
+            .create_changesets(workspace, changesets, expected)
+            .await
+    }
+
+    async fn changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>, Error> {
+        self.count(|calls| calls.changesets += 1);
+        self.inner.changesets(ids).await
+    }
+
+    async fn entry(&self, at: ChangesetId, path: &RepoPath) -> Result<Option<Entry>, Error> {
+        self.count(|calls| calls.entry += 1);
+        self.inner.entry(at, path).await
+    }
+
+    async fn list_dir(
+        &self,
+        at: ChangesetId,
+        dir: Option<&RepoPath>,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Listing, Error> {
+        self.count(|calls| calls.list_dir += 1);
+        self.inner.list_dir(at, dir, after, limit).await
+    }
+}

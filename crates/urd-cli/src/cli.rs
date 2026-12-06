@@ -53,6 +53,18 @@ pub enum Command {
     },
     /// Show which files differ from the head, and what can't be tracked
     Status,
+    /// Record every change of the working copy as a changeset, the new head
+    Commit {
+        /// The message: each -m is a paragraph
+        #[arg(
+            short = 'm',
+            long = "message",
+            value_name = "MESSAGE",
+            required = true,
+            action = ArgAction::Append
+        )]
+        messages: Vec<String>,
+    },
     /// Print the version of urd
     Version,
     /// Print the help of urd or of a command; with --json, the commands as data

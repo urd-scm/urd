@@ -89,6 +89,12 @@
 //! | `in-use` | 4 | another command held the repository's lock for the whole wait, 5 seconds |
 //! | `unknown-format` | 1 | a later version made the repository |
 //! | `damaged-repository` | 1 | the repository holds something wrong, or lacks a part it must have |
+//! | `empty-message` | 1 | a commit was given a message with nothing in it |
+//! | `problems` | 1 | the working copy holds what can't be tracked, so a commit can't record it |
+//! | `nothing-to-commit` | 1 | no file differs from the head |
+//! | `changed-during-read` | 4 | a file changed while a command read it: run the command again |
+//! | `workspace-moved` | 2 | another command moved the workspace while a commit ran |
+//! | `rejected` | 3 | the repository refused what a command sent it |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -112,6 +118,8 @@
 //!   directory; run again after a crash, it finishes it (see [`commands::init`]).
 //! - `urd status` lists the files that differ from the head of the workspace, and what
 //!   can't be tracked; it is computed whole, never paged (see [`commands::status`]).
+//! - `urd commit -m <MESSAGE>...` records every change of the working copy as a changeset,
+//!   the new head (see [`commands::commit`]).
 //!
 //! # Configuration
 //!
@@ -179,6 +187,9 @@ pub struct Call {
     /// Whether standard output is a terminal. Nothing depends on it yet: no colour, and
     /// never a pager.
     pub stdout_is_terminal: bool,
+    /// The offset of the local time zone from UTC at the time of the call, in minutes, east
+    /// positive; `None` if the program could not tell it. A commit records it with its time.
+    pub utc_offset_minutes: Option<i16>,
 }
 
 /// Runs one command: writes its answer to `out`, and what is for a person's eyes only to
@@ -201,7 +212,9 @@ pub async fn run<E: Env>(
         .ok()
         .and_then(|line| line.repository.clone());
     let vars = Vars::new(call.vars, System::CURRENT);
-    let mut context = Context::new(env, call.cwd, vars).with_repository_option(repository);
+    let mut context = Context::new(env, call.cwd, vars)
+        .with_repository_option(repository)
+        .with_utc_offset(call.utc_offset_minutes);
     let outcome = match parsed {
         Ok(line) => dispatch(line, &mut context, err).await,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
@@ -231,6 +244,9 @@ async fn dispatch<E: Env>(
     match line.command {
         Some(Command::Init { dir }) => reply(commands::init::run(dir, context).await),
         Some(Command::Status) => reply(commands::status::run(context).await),
+        Some(Command::Commit { messages }) => {
+            reply(commands::commit::run(&messages, context).await)
+        }
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) => reply(commands::help::run(&command, context).await),
         None => {
