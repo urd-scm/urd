@@ -1,0 +1,19 @@
+[package]
+name = "urd-git"
+description = "Git's objects to the byte: ids, commits, trees and tags read from their bytes and written back to the same bytes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# SHA-1 with the detection of the known collision attacks, as git computes it.
+sha1-checked.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
