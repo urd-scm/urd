@@ -68,6 +68,9 @@
 //! 2. only the files in the tree count: no file of the user's, none in the administrative
 //!    directory.
 //!
+//! Besides, an ignore file that is not UTF-8, or larger than 1 MiB, applies nothing and is a
+//! problem (see below), where git applies what it can read of it.
+//!
 //! **The lines.** A blank line is nothing; a line that starts with `#` is a comment (`\#` for
 //! a name that starts with `#`). A CR at the end of a line is dropped, and so is a byte order
 //! mark at the start of the file. Spaces at the end of a line are dropped, unless escaped with
