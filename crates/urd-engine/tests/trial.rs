@@ -1,0 +1,116 @@
+//! The trial of the engine over a repository of `urd-local`, under a seeded nemesis: see
+//! the harness for what it does and checks. And the deliberate bugs it must catch.
+//!
+//! `URD_ENGINE_SEEDS` sets how many seeds each test tries (by default [`DEFAULT_SEEDS`]),
+//! and `URD_ENGINE_DIR_SYNC` what a sync of a directory makes durable (`journal`, the
+//! default, or `own`).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+
+mod common;
+mod harness;
+
+use harness::{Stats, first_violation, trial, trial_of};
+use urd_engine::Bug;
+
+/// The seeds each test tries by default: enough to catch every deliberate bug, few enough
+/// to keep the tests of the crate short.
+const DEFAULT_SEEDS: u64 = 8;
+
+fn seeds() -> u64 {
+    std::env::var("URD_ENGINE_SEEDS")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(DEFAULT_SEEDS)
+}
+
+#[test]
+fn the_engine_keeps_its_rules_under_the_nemesis() {
+    let mut total = Stats::default();
+    for seed in 0..seeds() {
+        let outcome = trial(seed);
+        assert!(
+            outcome.violations.is_empty(),
+            "seed {seed}: {:#?}",
+            outcome.violations
+        );
+        let stats = &outcome.stats;
+        eprintln!("seed {seed}: {stats:?}");
+        assert!(
+            stats.created >= 10
+                && stats.lost_races >= 3
+                && stats.refused >= 1
+                && stats.reads >= 15
+                && stats.checks >= 5
+                && stats.power_cuts >= 5,
+            "seed {seed}: the trial did too little: {stats:?}"
+        );
+        total += stats;
+    }
+    println!("{} seeds: {total:?}", seeds());
+}
+
+/// Fails unless the trial catches the deliberate bug `bug` within the seeds.
+fn caught(bug: Bug) {
+    let seeds = seeds();
+    match first_violation(seeds, Some(bug)) {
+        Some((seed, why)) => println!("{bug:?}: caught at seed {seed}: {why}"),
+        None => panic!("{bug:?}: not caught within {seeds} seeds"),
+    }
+}
+
+#[test]
+fn the_trial_catches_a_head_moved_before_its_tree() {
+    caught(Bug::HeadBeforeTree);
+}
+
+#[test]
+fn the_trial_catches_a_head_moved_without_its_condition() {
+    caught(Bug::HeadWithoutCondition);
+}
+
+#[test]
+fn the_trial_catches_index_entries_written_after_the_head() {
+    caught(Bug::IndexAfterHead);
+}
+
+#[test]
+fn the_trial_catches_a_log_entry_apart_from_its_move() {
+    caught(Bug::LogApart);
+}
+
+/// How many of the seeds catch each deliberate bug, and which; the engine itself first. A
+/// measurement, run by hand: `URD_ENGINE_SEEDS=200 cargo test -p urd-engine --test trial
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn detection_rates() {
+    let seeds = seeds();
+    for bug in [
+        None,
+        Some(Bug::HeadBeforeTree),
+        Some(Bug::HeadWithoutCondition),
+        Some(Bug::IndexAfterHead),
+        Some(Bug::LogApart),
+    ] {
+        let mut total = Stats::default();
+        let mut caught = Vec::new();
+        let mut first = None;
+        for seed in 0..seeds {
+            let outcome = trial_of(seed, bug);
+            total += &outcome.stats;
+            if let Some(why) = outcome.violations.into_iter().next() {
+                first.get_or_insert((seed, why));
+                caught.push(seed);
+            }
+        }
+        println!(
+            "{bug:?}: caught at {} of {seeds} seeds: {caught:?}\n  first: {first:?}\n  {total:?}",
+            caught.len()
+        );
+    }
+}
