@@ -668,6 +668,9 @@ impl Env for SimEnv {
     }
 }
 
+/// What a tick is a whole multiple of: the resolution of tokio's timers.
+const TICK_UNIT: Duration = Duration::from_millis(1);
+
 /// Settings of a simulation, other than what its hosts do.
 #[derive(Clone, Debug)]
 #[expect(
@@ -711,6 +714,11 @@ impl SimBuilder {
     }
 
     /// How much simulated time each step lasts. Messages arrive on step boundaries.
+    ///
+    /// A tick is a whole number of milliseconds, 1 ms or more: [`SimBuilder::build`] refuses
+    /// any other. Each host runs on tokio's clock, whose timers count in whole milliseconds:
+    /// in a step of 100 µs, a host's timer would still move that clock 1 ms, ten times as
+    /// far as [`Sim::elapsed`] and the host's [`Env::now`] move.
     #[must_use]
     pub fn tick(mut self, tick: Duration) -> Self {
         self.tick = tick;
@@ -784,7 +792,20 @@ impl SimBuilder {
     }
 
     /// The simulation.
+    ///
+    /// # Panics
+    ///
+    /// If the tick is not a whole number of milliseconds, 1 ms or more (see
+    /// [`SimBuilder::tick`]): the hosts' clocks could not follow it.
     pub fn build<'a>(self) -> Sim<'a> {
+        let whole_millis =
+            self.tick >= TICK_UNIT && self.tick.as_nanos().is_multiple_of(TICK_UNIT.as_nanos());
+        assert!(
+            whole_millis,
+            "a tick of {:?}: a simulation's tick must be whole milliseconds, 1 ms or more, as \
+             tokio's timers count, or the hosts' clocks drift from the simulated time",
+            self.tick
+        );
         let mut builder = turmoil::Builder::new();
         builder
             .rng_seed(self.seed)
