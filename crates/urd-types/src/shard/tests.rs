@@ -11,8 +11,8 @@ use proptest::collection::btree_map;
 use proptest::prelude::*;
 
 use super::{
-    Change, Fetch, Map, NewObject, Node, Params, Walk, encode_node, encoded_len, first_cut, lookup,
-    now,
+    AsyncWalk, Change, EntryOf, Fetch, Map, NewObject, Node, Params, Start, Walk, encode_node,
+    encoded_len, first_cut, lookup, now,
 };
 use crate::Hash;
 use crate::cbor::Value;
@@ -1550,5 +1550,222 @@ proptest! {
         skip in any::<prop::sample::Index>(),
     ) {
         check_diff_files(&a, &b, skip);
+    }
+}
+
+// Readers that start after a key, against the plain readers, their items filtered.
+
+/// The range of keys of a node: from its first key (none for the first node of its level) to
+/// the first key of the next node of its level (none for the last).
+type KeyRange<M> = (Option<<M as Map>::Key>, Option<<M as Map>::Key>);
+
+/// The range of each node of a stored map, its root included.
+fn node_ranges<M: Subject>(root: Hash, store: &Store) -> BTreeMap<Hash, KeyRange<M>> {
+    let mut ranges = BTreeMap::from([(root, (None, None))]);
+    let mut level: Vec<M::Pointer> = match M::decode_root(&store[&root], M::PARAMS).unwrap() {
+        Node::Entries(_) => return ranges,
+        Node::Pointers(_, pointers) => pointers,
+    };
+    while !level.is_empty() {
+        let mut below = Vec::new();
+        for (i, pointer) in level.iter().enumerate() {
+            let lower = (i > 0).then(|| M::first(pointer).clone());
+            let upper = level.get(i + 1).map(|next| M::first(next).clone());
+            ranges.insert(M::id(pointer), (lower, upper));
+            if let Node::Pointers(_, pointers) =
+                M::decode_shard(&store[&M::id(pointer)], M::PARAMS).unwrap()
+            {
+                below.extend(pointers);
+            }
+        }
+        level = below;
+    }
+    ranges
+}
+
+/// The nodes of a stored map around a key: all of them; the path to the place of the key,
+/// the nodes whose range holds it, one per level; and the nodes after the place, whose keys
+/// all come after it. The others hold only keys before it.
+#[derive(Default)]
+struct Around {
+    all: BTreeSet<Hash>,
+    path: BTreeSet<Hash>,
+    after: BTreeSet<Hash>,
+}
+
+fn around<M: Subject>(root: Option<Hash>, store: &Store, key: &M::Key) -> Around {
+    let mut around = Around::default();
+    let Some(root) = root else {
+        return around;
+    };
+    for (hash, (lower, upper)) in node_ranges::<M>(root, store) {
+        around.all.insert(hash);
+        if lower.as_ref().is_some_and(|lower| lower > key) {
+            around.after.insert(hash);
+        } else if upper.as_ref().is_none_or(|upper| key < upper) {
+            around.path.insert(hash);
+        }
+    }
+    around
+}
+
+/// The number of levels of a stored map.
+fn depth_of<M: Subject>(root: Hash, store: &Store) -> usize {
+    match M::decode_root(&store[&root], M::PARAMS).unwrap() {
+        Node::Entries(_) => 1,
+        Node::Pointers(level, _) => usize::from(level.get()) + 1,
+    }
+}
+
+/// Walks the map `root` of `store` from `start` on, taking at most `take` entries, and returns
+/// them with the hashes read, in order.
+fn run_walk<M: Subject>(
+    root: Hash,
+    store: &Store,
+    start: Option<Start<M::Key>>,
+    take: usize,
+) -> (Vec<EntryOf<M>>, Vec<Hash>) {
+    let mut fetch = Counting {
+        store,
+        asked: Vec::new(),
+    };
+    let mut walk = AsyncWalk::<M, _>::starting(M::PARAMS, root, start, &mut fetch);
+    let mut entries = Vec::new();
+    while entries.len() < take
+        && let Some(entry) = now(walk.next())
+    {
+        entries.push(entry.unwrap());
+    }
+    drop(walk);
+    (entries, fetch.asked)
+}
+
+/// The encodings of entries, to compare them whatever their type.
+fn encodings<M: Map>(entries: &[EntryOf<M>]) -> Vec<Value> {
+    entries
+        .iter()
+        .map(|(key, value)| M::entry_value(key, value))
+        .collect()
+}
+
+/// Checks the law of a walk that starts after `key`: it gives the entries after `key`, as the
+/// plain walk filtered does, and reads exactly the path to the place of `key`, first, and the
+/// nodes after it, each once.
+fn check_walk_after<M: Subject>(entries: &[EntryOf<M>], key: &M::Key) {
+    let built = M::build(entries);
+    // Changes few enough to be inline have no list to read.
+    let Some(root) = built.root else {
+        return;
+    };
+    let store = store_of(&built.objects);
+    let expected: Vec<EntryOf<M>> = entries.iter().filter(|(k, _)| k > key).cloned().collect();
+    let (read, asked) = run_walk::<M>(root, &store, Some(Start::After(key.clone())), usize::MAX);
+    assert_eq!(encodings::<M>(&read), encodings::<M>(&expected));
+    let (all, _) = run_walk::<M>(root, &store, None, usize::MAX);
+    let filtered: Vec<EntryOf<M>> = all.into_iter().filter(|(k, _)| k > key).collect();
+    assert_eq!(encodings::<M>(&filtered), encodings::<M>(&read));
+
+    let distinct: BTreeSet<Hash> = asked.iter().copied().collect();
+    assert_eq!(distinct.len(), asked.len(), "a node read twice");
+    let around = around::<M>(Some(root), &store, key);
+    assert_eq!(around.path.len(), depth_of::<M>(root, &store));
+    let expected_reads: BTreeSet<Hash> = around.path.union(&around.after).copied().collect();
+    assert_eq!(
+        distinct, expected_reads,
+        "not the path to the place and the nodes after it"
+    );
+    let first: BTreeSet<Hash> = asked.iter().take(around.path.len()).copied().collect();
+    assert_eq!(first, around.path, "the path is not read first");
+}
+
+/// Where to start: at a key of the map, or right after it, before the next; or any key.
+#[derive(Clone, Debug)]
+enum StartChoice {
+    /// The key at this position, or a key right after it.
+    Of(prop::sample::Index, bool),
+    /// Any key, which may be before the first or after the last.
+    Any(String),
+}
+
+fn name_start() -> impl Strategy<Value = StartChoice> {
+    prop_oneof![
+        3 => (any::<prop::sample::Index>(), any::<bool>())
+            .prop_map(|(at, next)| StartChoice::Of(at, next)),
+        // `0` sorts before the generated names, `{` after them.
+        1 => "[0a-z{]{1,9}".prop_map(StartChoice::Any),
+    ]
+}
+
+/// The name a choice makes among `names`.
+fn start_name(names: &[&Name], choice: &StartChoice) -> Name {
+    match choice {
+        StartChoice::Of(at, next) if !names.is_empty() => {
+            let name = names[at.index(names.len())];
+            if *next {
+                Name::new(format!("{name}0")).unwrap()
+            } else {
+                name.clone()
+            }
+        }
+        StartChoice::Of(..) => Name::new("m").unwrap(),
+        StartChoice::Any(any) => Name::new(any.as_str()).unwrap(),
+    }
+}
+
+fn path_start() -> impl Strategy<Value = (StartChoice, u8)> {
+    (
+        prop_oneof![
+            3 => (any::<prop::sample::Index>(), any::<bool>())
+                .prop_map(|(at, next)| StartChoice::Of(at, next)),
+            1 => "[0a-e]{1,4}(/[a-d]{1,4}){0,2}".prop_map(StartChoice::Any),
+        ],
+        any::<u8>(),
+    )
+}
+
+/// The path a choice makes among `paths`: one of them, or a path right after it (its name
+/// with one more byte, before its next sibling), a path below it, or the directory above it.
+fn start_path(paths: &[&RepoPath], (choice, how): &(StartChoice, u8)) -> RepoPath {
+    match choice {
+        StartChoice::Of(at, next) if !paths.is_empty() => {
+            let path = paths[at.index(paths.len())];
+            if !*next {
+                return path.clone();
+            }
+            match how % 3 {
+                0 => RepoPath::new(format!("{path}0")).unwrap(),
+                1 => path.join(&Name::new("a").unwrap()).unwrap(),
+                _ => path.parent().unwrap_or_else(|| path.clone()),
+            }
+        }
+        StartChoice::Of(..) => RepoPath::new("b").unwrap(),
+        StartChoice::Any(any) => RepoPath::new(any.as_str()).unwrap(),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn a_walk_of_a_tree_after_a_name_is_the_walk_filtered(
+        entries in tree_entries(400),
+        start in name_start(),
+    ) {
+        let names: Vec<&Name> = entries.iter().map(|(name, _)| name).collect();
+        check_walk_after::<TreeMap>(&entries, &start_name(&names, &start));
+    }
+}
+
+proptest! {
+    // Lists of changes are slow to generate: as many cases as the other tests of lists.
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn a_walk_of_file_changes_after_a_path_is_the_walk_filtered(
+        changes in file_changes(400),
+        start in path_start(),
+    ) {
+        let paths: Vec<&RepoPath> = changes.iter().map(|(path, _)| path).collect();
+        check_walk_after::<FileChangeMap>(&changes, &start_path(&paths, &start));
     }
 }
