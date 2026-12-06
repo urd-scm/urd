@@ -20,21 +20,29 @@
 )]
 #![allow(
     clippy::disallowed_methods,
-    reason = "runs git, the one program that says what ignore files mean"
+    reason = "runs git, the one program that says what ignore files mean, and times it"
 )]
 
 mod ignore_cases;
+mod ignore_trees;
 mod support;
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
+use proptest::prelude::*;
+use proptest::test_runner::{Config, TestRunner};
 use urd_env::{Env, Fs, RealEnv};
+use urd_types::path::Name;
+use urd_wc::{Change, ExcludeNothing, MemBase, Options, StatCache};
 
 use ignore_cases::{CASES, Case};
+use ignore_trees::Tree;
 use support::{remove_tree, write_file};
 
 /// A new directory under the system's temporary directory, with an empty file `config` that
@@ -269,4 +277,141 @@ fn git_gives_the_answers_of_the_cases_written_by_hand() {
         wrong.len()
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// How many generated trees git is asked about.
+const TREES: u32 = 256;
+
+/// Writes `tree` in a new directory, and asks git and a status which files are there that
+/// its base lacks and its `.gitignore` files leave in. How many files the base lacks, and
+/// how many of them git leaves out; or what disagreed.
+fn compare_with_git(
+    scratch: &mut Scratch,
+    runtime: &tokio::runtime::Runtime,
+    tree: &Tree,
+) -> Result<(usize, usize), String> {
+    let root = scratch.tree();
+    for (path, bytes) in &tree.files {
+        scratch.write(&root, path, bytes);
+    }
+    let by_git = scratch.untracked(&root, &tree.base).unwrap();
+    let base = MemBase::from_files(
+        tree.files
+            .iter()
+            .filter(|(path, _)| tree.base.contains(path))
+            .map(|(path, bytes)| (support::p(path), support::file(bytes))),
+    )
+    .unwrap();
+    let options = Options::default()
+        .with_settle(Duration::ZERO)
+        .with_admin_dir(&Name::new(".git").unwrap())
+        .with_ignore_file(&Name::new(".gitignore").unwrap());
+    let status = runtime
+        .block_on(urd_wc::status(
+            &scratch.env,
+            &root,
+            &base,
+            &ExcludeNothing,
+            &mut StatCache::new(),
+            &options,
+        ))
+        .unwrap();
+    let mut added = BTreeSet::new();
+    let mut other = Vec::new();
+    for change in &status.changes {
+        match change {
+            Change::Added { path, .. } => {
+                added.insert(path.to_string());
+            }
+            change => other.push(change),
+        }
+    }
+    if added == by_git && other.is_empty() && status.problems.is_empty() {
+        let new = tree.files.len() - tree.base.len();
+        return Ok((new, new - by_git.len()));
+    }
+    let mut report = String::new();
+    for (path, bytes) in &tree.files {
+        let tracked = if tree.base.contains(path) {
+            " (base)"
+        } else {
+            ""
+        };
+        write!(report, "{path}{tracked}").unwrap();
+        if path.rsplit('/').next() == Some(".gitignore") {
+            write!(report, ": {:?}", String::from_utf8_lossy(bytes)).unwrap();
+        }
+        report.push('\n');
+    }
+    let only = |one: &BTreeSet<String>, other: &BTreeSet<String>| {
+        one.difference(other).cloned().collect::<Vec<_>>()
+    };
+    writeln!(
+        report,
+        "added by the status alone: {:?}",
+        only(&added, &by_git)
+    )
+    .unwrap();
+    writeln!(report, "listed by git alone: {:?}", only(&by_git, &added)).unwrap();
+    write!(
+        report,
+        "other changes: {other:?}; problems: {:?}",
+        status.problems
+    )
+    .unwrap();
+    Err(report)
+}
+
+#[test]
+fn a_status_leaves_out_what_git_leaves_out() {
+    let mut scratch = Scratch::new();
+    let probe = scratch.tree();
+    if scratch.git(&probe, &["--version"], b"").is_none() {
+        scratch.remove();
+        without_git("the generated trees");
+        return;
+    }
+    // The runner takes a test that does not change what it holds.
+    let scratch = RefCell::new(scratch);
+    let runtime = support::runtime();
+    // Files the base lacks, how many of them git left out, and in how many trees.
+    let reach = RefCell::new((0, 0, 0));
+    let started = Instant::now();
+    let config = Config {
+        cases: TREES,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let result = TestRunner::new(config).run(&ignore_trees::tree(".gitignore", 24), |tree| {
+        match compare_with_git(&mut scratch.borrow_mut(), &runtime, &tree) {
+            Ok((new, left_out)) => {
+                let mut reach = reach.borrow_mut();
+                reach.0 += new;
+                reach.1 += left_out;
+                reach.2 += usize::from(left_out > 0);
+                Ok(())
+            }
+            Err(disagreement) => Err(TestCaseError::fail(disagreement)),
+        }
+    });
+    scratch.into_inner().remove();
+    let (new, left_out, trees) = reach.into_inner();
+    eprintln!(
+        "git was asked about {TREES} generated trees, in {:.1?}: it left out {left_out} of \
+         their {new} files that the base lacks, in {trees} of the trees",
+        started.elapsed()
+    );
+    if let Err(failure) = result {
+        panic!("{failure}");
+    }
+    // The trees reach the rules: git leaves out files in many of them, and keeps many. (It
+    // leaves out about a quarter of the files, in about half of the trees.)
+    assert!(
+        trees * 4 >= TREES as usize,
+        "{trees} trees left anything out"
+    );
+    assert!(
+        left_out * 8 >= new && left_out * 8 <= new * 7,
+        "{left_out} files left out of {new}"
+    );
 }
