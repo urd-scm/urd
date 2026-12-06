@@ -327,6 +327,11 @@
 //! or of 1,500 names that all pass the hash test with entries of one size, is read whole on
 //! both sides for one entry put or removed near its start.
 //!
+//! A comparison of two trees costs the comparisons of the directories it goes into, which are
+//! those on the paths to the files that differ: on a tree of 100,000 files in 1,000
+//! directories of 100, one file changed reads 4 objects, the two roots and the two trees of its
+//! directory, all flat, and 8 when its directory holds 20,000 files, three levels deep.
+//!
 //! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
 //! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded
 //! [`TreeShard::Entries`]: crate::tree::TreeShard::Entries
