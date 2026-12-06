@@ -50,3 +50,5 @@ of that crate use too. `tree_update` reads a directory, then rounds of edits, fo
 the comment at the top of its file gives the format.
 `tree_diff` reads a tree, then edits of four bytes each that make a second tree from it: the
 comment at the top of its file gives the format.
+`tree_after` reads a tree as `tree_diff` does, with keys to start after, four bytes each,
+before the edits: the comment at the top of its file gives the format.
