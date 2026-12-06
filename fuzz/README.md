@@ -54,3 +54,5 @@ comment at the top of its file gives the format. `derive_tree`, which checks the
 that `urd-derive` makes of changes, reads the size of a large directory, then files and
 changes, three bytes each, with a record whose first byte is `0xff` between them: the
 comment at the top of its file gives the format.
+`tree_after` reads a tree as `tree_diff` does, with keys to start after, four bytes each,
+before the edits: the comment at the top of its file gives the format.
