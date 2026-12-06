@@ -125,3 +125,10 @@ path = "fuzz_targets/derive_tree.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tree_after"
+path = "fuzz_targets/tree_after.rs"
+test = false
+doc = false
+bench = false
