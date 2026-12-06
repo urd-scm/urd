@@ -66,9 +66,9 @@ impl Tree {
 }
 
 /// One name of a pattern: a name of the tree, as it is or with wildcards in place of some
-/// of its bytes, or a run of stars.
+/// of its bytes, or a run of stars. (Two stars after a byte are one star.)
 fn pattern_name() -> impl Strategy<Value = Vec<u8>> {
-    (0..NAMES.len(), 0..8).prop_map(|(i, how)| {
+    (0..NAMES.len(), 0..9).prop_map(|(i, how)| {
         let name = NAMES[i].as_bytes();
         let (first, last) = (&name[..1], &name[name.len() - 1..]);
         match how {
@@ -77,7 +77,8 @@ fn pattern_name() -> impl Strategy<Value = Vec<u8>> {
             3 => [first, b"*"].concat(),
             4 => [b"*", last].concat(),
             5 => [b"[a-c]", &name[1..]].concat(),
-            6 => b"*".to_vec(),
+            6 => [first, b"**"].concat(),
+            7 => b"*".to_vec(),
             _ => b"**".to_vec(),
         }
     })
