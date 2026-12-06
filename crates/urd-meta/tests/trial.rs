@@ -2,6 +2,9 @@
 //! checks.
 //!
 //! `URD_META_SEEDS` sets how many seeds each test tries (by default [`DEFAULT_SEEDS`]).
+//! `URD_META_DIR_SYNC=own` runs every trial on a disk whose directory syncs cover only their
+//! own directory, as `Fs::sync_dir` promises, rather than one ordered journal (`journal`,
+//! the default): see `urd_env::sim::DirSync`.
 
 #![allow(
     clippy::unwrap_used,
