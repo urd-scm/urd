@@ -136,14 +136,14 @@ A repository is two stores and one library in front of them:
 | `urd-segstore` | objects in append-only segment files, with group commit and recovery after a crash | built |
 | `urd-meta` | the metadata store: conditional transactions, in memory and on disk | built |
 | `urd-store` | the interface of a store of objects, a store in memory, and the tests every store must pass | built |
-| `urd-derive` | derived data: the tree of a changeset, its record in the graph | in review |
-| `urd-local` | the directory of a local repository: its layout, its lock, its stores | in review |
-| `urd-wc` | the working copy: the scan, the cache of file states, status, ignore files | in review |
-| `urd-cli` | the `urd` command: arguments, output, failures, configuration | in review |
+| `urd-derive` | derived data: the tree of a changeset, its record in the graph | built |
+| `urd-local` | the directory of a local repository: its layout, its lock, its stores | built |
+| `urd-wc` | the working copy: the scan, the cache of file states, status, ignore files | built |
+| `urd-cli` | the `urd` command: arguments, output, failures, configuration | built |
 | `urd-engine` | the interface to a repository, and the engine behind it | in progress |
 | `urd-git` | git's objects read and written byte for byte, for import and export | in progress |
 
-"In review" means an open pull request; "in progress", not pushed yet.
+"In progress" means not on the main branch yet.
 
 ## How it is tested
 
