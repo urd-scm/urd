@@ -8,8 +8,9 @@
 //! and at what it wrote.
 //!
 //! This crate holds what every command shares: how a line is read, how an answer is
-//! printed, what a failure is and how the process exits. The commands themselves are thin:
-//! the work is the engine's and the working copy's, in other crates.
+//! printed, what a failure is and how the process exits, and where the repository is. The
+//! commands themselves are thin: the work is the engine's and the working copy's, in other
+//! crates.
 //!
 //! # A command
 //!
@@ -20,7 +21,8 @@
 //!    `urd help --json` gives, so the three never disagree.
 //! 2. **Its function**: `async fn run<E: Env>(args, &mut Context<E>) -> Result<A, Failure>`,
 //!    in a module of [`commands`]. The [`Context`] gives what the command may use of its
-//!    call: the environment, the working directory and the variables.
+//!    call: the environment, the working directory, the variables, and the repository,
+//!    looked up when first asked for.
 //! 3. **Its answer** `A`, which implements [`Answer`]: a `Serialize` for the JSON document,
 //!    and [`Answer::write_text`] for a person. One trait asks for both, so a command can't
 //!    have one without the other.
@@ -83,6 +85,19 @@
 //! | `io` | 1 | the system failed to read or write something |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
+//!
+//! # Where the repository is
+//!
+//! A local repository is the directory `.urd` at the top of the working copy (see
+//! [`repository`]). It is searched for from the working directory up to the root: the
+//! first directory that holds an entry `.urd` which is a directory, or a link to one. An
+//! entry `.urd` that is something else is passed over. `-R DIR`, or else the variable
+//! `URD_REPOSITORY`, names the top of the working copy instead: there is no search then,
+//! and `DIR/.urd` must be there. A relative `DIR` is taken from the working directory. A
+//! variable set to the empty string counts as not set.
+//!
+//! Only a command that needs the repository looks for it, with
+//! [`Context::repository`]. Finding it opens nothing.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -97,6 +112,7 @@ pub mod commands;
 pub mod context;
 pub mod failure;
 pub mod output;
+pub mod repository;
 
 pub use context::{Context, System, Vars};
 pub use failure::{Code, Details, Exit, Failure};

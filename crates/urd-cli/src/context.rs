@@ -1,11 +1,17 @@
-//! What a command may use of its call: the environment, the working directory and the
-//! variables.
+//! What a command may use of its call: the environment, the working directory, the
+//! variables, and the repository, looked up when it first asks.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use urd_env::Env;
+
+use crate::failure::Failure;
+use crate::repository::{self, Location, Origin};
+
+/// The variable that names the top of the working copy, as `-R` does.
+pub const REPOSITORY_VAR: &str = "URD_REPOSITORY";
 
 /// A family of systems, for the rules that differ between them: where the user's
 /// configuration is, and whether the names of variables have a case.
@@ -66,6 +72,9 @@ impl Vars {
 }
 
 /// What a command may use of its call, beyond its arguments.
+///
+/// The repository is looked up the first time a command asks for it, and kept: a command
+/// that does not need it touches no file.
 #[derive(Debug)]
 pub struct Context<E: Env> {
     env: E,
@@ -74,6 +83,7 @@ pub struct Context<E: Env> {
     /// The directory `-R` named, as given.
     repository_option: Option<PathBuf>,
     warnings: Vec<String>,
+    location: Option<Location>,
 }
 
 impl<E: Env> Context<E> {
@@ -85,6 +95,7 @@ impl<E: Env> Context<E> {
             vars,
             repository_option: None,
             warnings: Vec::new(),
+            location: None,
         }
     }
 
@@ -126,5 +137,27 @@ impl<E: Env> Context<E> {
     /// The warnings given so far.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// Where the repository is: at the directory `-R` names, else at the one the variable
+    /// `URD_REPOSITORY` names, else the first found up from the working directory. A
+    /// relative directory is taken from the working directory.
+    ///
+    /// # Errors
+    ///
+    /// `not-a-repository` if there is none there; `io` if the disk fails.
+    pub async fn repository(&mut self) -> Result<Location, Failure> {
+        if let Some(location) = &self.location {
+            return Ok(location.clone());
+        }
+        let location = if let Some(dir) = &self.repository_option {
+            repository::at(&self.env, &self.cwd.join(dir), Origin::Option).await?
+        } else if let Some(dir) = self.vars.get(REPOSITORY_VAR) {
+            repository::at(&self.env, &self.cwd.join(dir), Origin::Variable).await?
+        } else {
+            repository::find(&self.env, &self.cwd).await?
+        };
+        self.location = Some(location.clone());
+        Ok(location)
     }
 }
