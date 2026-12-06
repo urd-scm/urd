@@ -6,6 +6,13 @@
 //! only), and the first key of the next node, if any: everything needed to check that the
 //! node has its place in the layout.
 //!
+//! A reader may start in the middle, after a key ([`Start`]). It walks down the same
+//! way, but in each node it reads on the way down it moves to its place first: past the
+//! entries before it, or to the pointer whose node holds it, the last one whose key is not
+//! after the start. The nodes of the pointers before that one hold only keys before the
+//! start, and are not read. Every node read is still reached through the pointer to it, with
+//! the same place, and checked the same way.
+//!
 //! Each reader is written once, `async`, over a [`Fetch`]. The readers that take a function
 //! returning the bytes at once run the same code with a [`Ready`] store, whose futures are
 //! ready at their first poll.
@@ -227,6 +234,66 @@ impl<M: Map> Frame<M> {
             },
         }
     }
+
+    /// Moves the frame of a node just read to the place of `start`: past its entries before
+    /// it, or to the last pointer whose key is not after the start's, whose node holds the
+    /// place. The nodes of the pointers before it end before that pointer's key, so they hold
+    /// only keys before the start.
+    ///
+    /// Says whether all that is left in the frame comes at or after the start: then nothing
+    /// below it is before the start either, and the reader is at its place.
+    pub(crate) fn seek(&mut self, start: &Start<M::Key>) -> bool {
+        match self {
+            Self::Entries(entries) => {
+                let before = entries
+                    .as_slice()
+                    .partition_point(|(key, _)| !start.admits(key));
+                if let Some(last_before) = before.checked_sub(1) {
+                    entries.nth(last_before);
+                }
+                true
+            }
+            Self::Pointers { pointers, next, .. } => {
+                let not_after =
+                    pointers.partition_point(|pointer| M::first(pointer) <= start.key());
+                *next = not_after.saturating_sub(1);
+                not_after == 0
+            }
+        }
+    }
+}
+
+/// Where a reader that does not start at the first key of a map starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Start<K> {
+    /// At the first key after this one.
+    After(K),
+}
+
+impl<K: Ord> Start<K> {
+    /// The key the start is defined by.
+    fn key(&self) -> &K {
+        match self {
+            Self::After(key) => key,
+        }
+    }
+
+    /// Whether an entry with key `key` is at or past the start.
+    fn admits(&self, key: &K) -> bool {
+        match self {
+            Self::After(start) => key > start,
+        }
+    }
+}
+
+/// Moves `frame`, just read, to the place of `start`, if the reader is not there yet; once it
+/// is, there is nothing more to move to.
+pub(crate) fn seek<M: Map>(start: &mut Option<Start<M::Key>>, frame: &mut Frame<M>) {
+    if let Some(place) = start
+        && frame.seek(place)
+    {
+        *start = None;
+    }
 }
 
 /// What to do next in a walk.
@@ -243,6 +310,8 @@ pub(crate) struct AsyncWalk<M: Map, F> {
     params: Params,
     fetch: F,
     root: Hash,
+    /// Where the walk starts, until it is there.
+    start: Option<Start<M::Key>>,
     /// `None` until the root is read.
     stack: Option<Vec<Frame<M>>>,
     /// Set after the last entry or the first error.
@@ -252,10 +321,22 @@ pub(crate) struct AsyncWalk<M: Map, F> {
 impl<M: Map, F: Fetch> AsyncWalk<M, F> {
     /// A walk over the map whose root is `root`.
     pub(crate) fn new(params: Params, root: Hash, fetch: F) -> Self {
+        Self::starting(params, root, None, fetch)
+    }
+
+    /// A walk over the entries of the map whose root is `root` that come at or after `start`,
+    /// or all of them.
+    pub(crate) fn starting(
+        params: Params,
+        root: Hash,
+        start: Option<Start<M::Key>>,
+        fetch: F,
+    ) -> Self {
         Self {
             params,
             fetch,
             root,
+            start,
             stack: None,
             done: false,
         }
@@ -279,7 +360,9 @@ impl<M: Map, F: Fetch> AsyncWalk<M, F> {
             stack
         } else {
             let root = load_root::<M, F>(self.params, self.root, &mut self.fetch).await?;
-            self.stack.insert(vec![Frame::new(root, true, None)])
+            let mut frame = Frame::new(root, true, None);
+            seek(&mut self.start, &mut frame);
+            self.stack.insert(vec![frame])
         };
         loop {
             let step: Step<M> = match stack.last_mut() {
@@ -329,7 +412,9 @@ impl<M: Map, F: Fetch> AsyncWalk<M, F> {
                     };
                     let node =
                         descend::<M, F>(self.params, &mut self.fetch, &pointer, &place).await?;
-                    stack.push(Frame::new(node, last, upper));
+                    let mut frame = Frame::new(node, last, upper);
+                    seek(&mut self.start, &mut frame);
+                    stack.push(frame);
                 }
             }
         }
@@ -345,8 +430,19 @@ pub(crate) struct Walk<M: Map, R> {
 impl<M: Map, R: FnMut(Hash) -> Option<Vec<u8>>> Walk<M, R> {
     /// A walk over the map whose root is `root`.
     pub(crate) fn new(params: Params, root: Hash, read: R) -> Self {
+        Self::starting(params, root, None, read)
+    }
+
+    /// A walk over the entries of the map whose root is `root` that come at or after `start`,
+    /// or all of them.
+    pub(crate) fn starting(
+        params: Params,
+        root: Hash,
+        start: Option<Start<M::Key>>,
+        read: R,
+    ) -> Self {
         Self {
-            walk: AsyncWalk::new(params, root, Ready(read)),
+            walk: AsyncWalk::starting(params, root, start, Ready(read)),
         }
     }
 }

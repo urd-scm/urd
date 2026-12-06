@@ -14,7 +14,7 @@ use crate::path::RepoPath;
 use crate::schema;
 use crate::shard::{
     self, AsyncWalk, BuildError, Builder, Built, Fetch, FetchError, LayoutError, Map, MapKind,
-    NewObject, Node, Params, ReadError, Ready, Role, Walk,
+    NewObject, Node, Params, ReadError, Ready, Role, Start, Walk,
 };
 
 /// The file changes of a changeset: in it, or in a sharded list it names. See the
@@ -430,7 +430,35 @@ pub fn file_changes<R: FnMut(Hash) -> Option<Vec<u8>>>(
     }
 }
 
-/// The iterator of [`file_changes`].
+/// The changes of the sharded list whose top node is `top` whose paths come after `path`, in
+/// the order of paths, read with `read`: what [`file_changes`] gives past `path`, which need
+/// not be in the list.
+///
+/// It finds its place as [`lookup_file_change`] does, reading one node per level, the one
+/// that holds the place, and none of the nodes before it; then it goes on as
+/// [`file_changes`] does, reading what [`file_changes`] reads for the same changes. Each node
+/// it reads is checked as [`file_changes`] checks it, against the pointer to it and its place
+/// in the layout. What is before the place it does not read, so it can't see what is wrong
+/// there, as a lookup can't. After an error, it gives nothing more.
+///
+/// This is how to list the changes of a changeset a page at a time: each page starts after
+/// the last path of the page before.
+pub fn file_changes_after<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    top: FileChangeListId,
+    path: &RepoPath,
+    read: R,
+) -> FileChangeEntries<R> {
+    FileChangeEntries {
+        walk: Walk::starting(
+            Params::of(MapKind::FileChanges),
+            top.hash(),
+            Some(Start::After(path.clone())),
+            read,
+        ),
+    }
+}
+
+/// The iterator of [`file_changes`] and [`file_changes_after`].
 pub struct FileChangeEntries<R> {
     walk: Walk<FileChangeMap, R>,
 }
@@ -452,7 +480,25 @@ pub fn file_changes_async<F: Fetch>(top: FileChangeListId, fetch: F) -> AsyncFil
     }
 }
 
-/// The walk of [`file_changes_async`].
+/// The changes of the sharded list whose top node is `top` whose paths come after `path`,
+/// read from a store that may wait: as [`file_changes_after`], the same changes, reading the
+/// same objects.
+pub fn file_changes_after_async<F: Fetch>(
+    top: FileChangeListId,
+    path: &RepoPath,
+    fetch: F,
+) -> AsyncFileChangeEntries<F> {
+    AsyncFileChangeEntries {
+        walk: AsyncWalk::starting(
+            Params::of(MapKind::FileChanges),
+            top.hash(),
+            Some(Start::After(path.clone())),
+            fetch,
+        ),
+    }
+}
+
+/// The walk of [`file_changes_async`] and [`file_changes_after_async`].
 pub struct AsyncFileChangeEntries<F> {
     walk: AsyncWalk<FileChangeMap, F>,
 }
