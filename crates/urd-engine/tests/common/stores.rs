@@ -353,6 +353,8 @@ pub struct MetaLog {
     pub txns: usize,
     pub gets: Vec<Vec<u8>>,
     pub scans: usize,
+    /// The keys the scans gave.
+    pub scanned: usize,
 }
 
 /// A metadata store that counts the calls made to it.
@@ -395,7 +397,13 @@ impl<M: MetaBackend> MetaBackend for CountingMeta<M> {
         limit: usize,
     ) -> impl Future<Output = Result<Read<Vec<(Key, Entry)>>, MetaError>> + Send {
         self.log.lock().unwrap().scans += 1;
-        self.inner.scan(range, limit)
+        let log = Arc::clone(&self.log);
+        let scan = self.inner.scan(range, limit);
+        async move {
+            let read = scan.await?;
+            log.lock().unwrap().scanned += read.value.len();
+            Ok(read)
+        }
     }
 }
 
