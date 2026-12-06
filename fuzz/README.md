@@ -48,3 +48,5 @@ value modulo 8), then two files, old and new, separated by two NUL bytes. It che
 diffs with the reader in `crates/urd-text/tests/unified_reader/`, which the property tests
 of that crate use too. `tree_update` reads a directory, then rounds of edits, four bytes each:
 the comment at the top of its file gives the format.
+`tree_diff` reads a tree, then edits of four bytes each that make a second tree from it: the
+comment at the top of its file gives the format.

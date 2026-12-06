@@ -108,3 +108,10 @@ path = "fuzz_targets/tree_update.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tree_diff"
+path = "fuzz_targets/tree_diff.rs"
+test = false
+doc = false
+bench = false
