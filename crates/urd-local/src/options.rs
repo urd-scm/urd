@@ -1,0 +1,106 @@
+//! The options of a repository, and its deliberate bugs for the tests.
+
+use std::time::Duration;
+
+use urd_meta::{Limits, LocalOptions};
+use urd_store::{MAX_KEY_LEN, MAX_VALUE_LEN};
+
+use crate::RECORD_PREFIX;
+
+/// The options of [`Local::init`](crate::Local::init) and [`Local::open`](crate::Local::open).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    lock_wait: Duration,
+    segment_size: u64,
+    #[cfg(feature = "bugs")]
+    pub(crate) bug: Option<Bug>,
+}
+
+impl Default for Options {
+    /// No wait for the lock, and the segment store's default segment size.
+    fn default() -> Self {
+        Self {
+            lock_wait: Duration::ZERO,
+            segment_size: urd_segstore::Options::DEFAULT_SEGMENT_SIZE,
+            #[cfg(feature = "bugs")]
+            bug: None,
+        }
+    }
+}
+
+impl Options {
+    /// How long to wait for the lock when another holds it, in the environment's time: it is
+    /// tried again every [`LOCK_RETRY`](crate::LOCK_RETRY), the last time when the wait has
+    /// passed. With no wait, the default, it is tried once.
+    #[must_use]
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
+    /// How long to wait for the lock.
+    pub fn lock_wait(&self) -> Duration {
+        self.lock_wait
+    }
+
+    /// The size of a segment of the store of objects: see
+    /// [`urd_segstore::Options::with_segment_size`].
+    #[must_use]
+    pub fn with_segment_size(mut self, bytes: u64) -> Self {
+        self.segment_size = bytes;
+        self
+    }
+
+    /// The size of a segment.
+    pub fn segment_size(&self) -> u64 {
+        self.segment_size
+    }
+
+    /// Switches on a deliberate bug, for the tests that check that the trial catches it.
+    #[cfg(feature = "bugs")]
+    #[must_use]
+    pub fn with_bug(mut self, bug: Bug) -> Self {
+        self.bug = Some(bug);
+        self
+    }
+
+    /// The options of the store of objects.
+    pub(crate) fn objects(&self) -> urd_segstore::Options {
+        let options = urd_segstore::Options::default().with_segment_size(self.segment_size);
+        #[cfg(feature = "bugs")]
+        if planted!(self, ObjectBeforeSync) {
+            return options.with_bug(urd_segstore::Bug::AnswerBeforeSync);
+        }
+        options
+    }
+
+    /// The options of the metadata store: keys long enough for the prefix of the records and
+    /// the longest record key, values as long as the longest record value. Never less than
+    /// the store's own defaults.
+    pub(crate) fn meta() -> LocalOptions {
+        let limits = Limits::default();
+        LocalOptions {
+            limits: Limits {
+                max_key_len: limits.max_key_len.max(RECORD_PREFIX.len() + MAX_KEY_LEN),
+                max_value_len: limits.max_value_len.max(MAX_VALUE_LEN),
+                ..limits
+            },
+            ..LocalOptions::default()
+        }
+    }
+}
+
+/// A deliberate bug, for the tests that check that the trial catches it (feature `bugs`,
+/// for tests only).
+#[cfg(feature = "bugs")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bug {
+    /// A record is answered before the transaction that sets it is durable: the metadata
+    /// store's own deliberate bug.
+    RecordBeforeDurable,
+    /// An object is answered before its segment is synced: the segment store's own
+    /// deliberate bug.
+    ObjectBeforeSync,
+    /// [`Local::open`](crate::Local::open) opens the stores before it takes the lock.
+    StoresBeforeLock,
+}

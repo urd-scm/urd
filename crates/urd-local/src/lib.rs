@@ -1,0 +1,559 @@
+//! A repository's stores in one directory on one disk.
+//!
+//! The rest of Urd reaches objects and set-once records through [`ObjectBackend`], and the
+//! small mutable state of a repository through [`MetaBackend`]. On one machine, both live
+//! in one directory, which this crate lays out, marks with its format and locks, so that
+//! one process at a time uses it. [`Local`] opens the two stores in it together: objects in
+//! a [`SegStore`], records and everything else in a [`LocalMeta`].
+//!
+//! It knows nothing of changesets, trees or working copies: the layers above give objects
+//! and keys their meaning. It reaches the disk only through [`Env`], so that its
+//! tests run it in the simulation, where power cuts and disk errors come from a seed.
+//!
+//! # The directory
+//!
+//! A repository is one directory, which the caller names:
+//!
+//! | Name | What it is |
+//! |---|---|
+//! | `format` | the format mark: the 12 ASCII bytes `urd-local 1\n` ([`FORMAT_MARK`]) |
+//! | `lock` | the lock file: empty, never removed, never renamed |
+//! | `objects/` | the store of objects, a [`SegStore`] |
+//! | `meta/` | the metadata store, a [`LocalMeta`], whose file is `meta.redb` |
+//!
+//! Other programs of Urd may keep files of their own in the directory. This crate ignores
+//! every name it does not own: it never lists, reads or removes them.
+//!
+//! # The format mark
+//!
+//! `format` says that the directory is a repository, and of which format. It is the commit
+//! point of [`Local::init`], written last: a directory without it is not a repository,
+//! whatever else it holds. [`Local::open`] reads it first, under the lock, and refuses
+//! anything but the exact mark with [`OpenError::UnknownFormat`], which carries the first
+//! 64 bytes it found: no guess, and no repair.
+//!
+//! A later version that changes the layout, or the format of a store, writes another mark
+//! (`urd-local 2\n`), so that this version refuses its repositories rather than misread
+//! them; its error shows the mark found, from which a user can tell that a later Urd made
+//! the repository. That version reads the marks of the formats it knows; when it upgrades a
+//! repository, it writes the new mark last, as `init` does, so that a crash midway leaves
+//! the old mark on a repository the old version can still read.
+//!
+//! # Making a repository, and what a crash leaves
+//!
+//! [`Local::init`] makes `<dir>` (its parent must exist: only `<dir>` is made), and makes
+//! its entry durable by syncing the parent, whether it made `<dir>` or found it. It takes
+//! the lock, makes the two stores (each makes its directory durable in `<dir>` before it is
+//! used), and writes `format` last: the mark under the name `format.new`, synced, renamed to
+//! `format`, then `<dir>` synced. So `format` is always whole, or missing.
+//!
+//! A crash may stop `init` at any point. A half-made repository, `<dir>` without `format`,
+//! can then hold only:
+//!
+//! - `lock`, empty;
+//! - `objects/`, empty: no object is put before `format` is written;
+//! - `meta/`, empty, or with `meta.redb.new` (a metadata store being made, which the next
+//!   making replaces) or `meta.redb` (an empty store);
+//! - `format.new`, holding any part of the mark;
+//! - whatever names that were there before, which `init` never touches.
+//!
+//! [`Local::init`] runs again on it, and finishes it: it opens what is there as it is,
+//! overwrites `format.new`, and gives the same repository as a run without a crash. If a
+//! store there does not open, it fails with an error that says so and names the store's
+//! directory or file ([`OpenError::Objects`], [`OpenError::Meta`]), and removes nothing: it
+//! never deletes what it did not make in the same call.
+//!
+//! # The lock
+//!
+//! [`Local::init`] and [`Local::open`] take the exclusive lock of `lock` (see
+//! [`Fs::try_lock`](urd_env::Fs::try_lock)) before they read or write anything else in the
+//! directory, `format` included, and the repository holds it until [`Local::close`], or
+//! until its last clone is dropped. When another holds it, they try again every
+//! [`LOCK_RETRY`] (50 ms) of the environment's time until [`Options::with_lock_wait`] has
+//! passed, by default at once, then fail with [`OpenError::Busy`]. Nothing else is tried
+//! again.
+//!
+//! The two stores are opened only under the lock, and closed before it is freed: when the
+//! last clone is dropped without a close, a task of the repository closes them, then frees
+//! the lock. The system frees the lock of a process that ends, however it ends, so a lock
+//! is never left behind to remove by hand.
+//!
+//! The lock binds only those who take it, which every program of Urd does. Opening a
+//! directory that is no repository leaves an empty `lock` in it, as the lock is taken before
+//! anything is read.
+//!
+//! # Objects and records
+//!
+//! [`Local`] is an [`ObjectBackend`]. An object is a frame of the store of objects, and its
+//! type is the tag of the frame: a frame whose tag is no type's, found when reading, is
+//! reported as damage ([`CallError`]), never as an absent object.
+//!
+//! A `put` refuses as [`urd_store::check_object`] does, before anything reaches the disk,
+//! but hashes the object once: it checks the length itself, and the store of objects, which
+//! hashes the bytes anyway, checks the id; its refusals become the contract's
+//! ([`StoreError::ObjectTooLong`], [`StoreError::WrongId`]). On a closed repository, or a
+//! store of objects stopped by the disk, the failure comes before the check of the id.
+//!
+//! A set-once record lives in the metadata store, under the key `once/` followed by the
+//! record's key ([`RECORD_PREFIX`]). Setting it is one transaction, "if the key is absent,
+//! put it"; when the key is taken, its value is read and compared: equal, the answer is
+//! [`SetOnce::Same`], else [`StoreError::RecordConflict`]. The metadata store takes keys
+//! long enough for the prefix and the longest record key. [`Local::meta`] gives it for
+//! everything else; nothing but the records may write under `once/`.
+//!
+//! # Durability, and errors of the disk
+//!
+//! A `put` or a `set_record` that returned survives a power cut: each store answers only
+//! once what it wrote is durable, and this crate never answers before its store.
+//!
+//! After an error of the disk, the store that met it stops, in its own way: the store of
+//! objects refuses every later put and get, the metadata store every later call, each until
+//! it is opened again. Both are fail-stop: after a failed sync nobody knows what the disk
+//! holds, and only opening finds out. [`Local`] adds nothing: a call to a stopped store
+//! fails with [`StoreError::Failed`], whose cause, a [`CallError`], says which store
+//! stopped and why, while the other store may go on. The remedy is to
+//! [close](Local::close) the repository and open it again.
+
+/// Whether the deliberate bug `$bug` is on: always `false` without the feature `bugs`.
+#[cfg(feature = "bugs")]
+macro_rules! planted {
+    ($options:expr, $bug:ident) => {
+        $options.bug == Some($crate::Bug::$bug)
+    };
+}
+
+/// Whether the deliberate bug `$bug` is on: always `false` without the feature `bugs`.
+#[cfg(not(feature = "bugs"))]
+macro_rules! planted {
+    ($options:expr, $bug:ident) => {{
+        let _ = &$options;
+        false
+    }};
+}
+
+mod error;
+mod layout;
+mod lock;
+mod options;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio::sync::{mpsc, oneshot};
+use urd_env::{Env, LockOf};
+use urd_meta::{Cond, LocalMeta, MetaBackend, Outcome, Txn, Write};
+use urd_segstore::SegStore;
+use urd_store::{ObjectBackend, Put, SetOnce, StoreError, Stored, check_key, check_record};
+use urd_types::Hash;
+use urd_types::frame::MAX_PAYLOAD_LEN;
+use urd_types::object::ObjectType;
+
+pub use error::{CallError, OpenError};
+pub use layout::{FORMAT_DRAFT, FORMAT_FILE, FORMAT_MARK, LOCK_FILE, META_DIR, OBJECTS_DIR};
+pub use lock::LOCK_RETRY;
+#[cfg(feature = "bugs")]
+pub use options::Bug;
+pub use options::Options;
+
+use layout::MAX_FOUND;
+use lock::Refused;
+
+/// What the key of a set-once record starts with in the metadata store.
+pub const RECORD_PREFIX: &[u8] = b"once/";
+
+/// A repository in one directory: see the [crate documentation](crate).
+///
+/// Cheap to clone: clones share one repository, and the lock. It is an [`ObjectBackend`],
+/// and [`Local::meta`] gives its metadata store.
+pub struct Local<E: Env> {
+    inner: Arc<Inner<E>>,
+}
+
+impl<E: Env> Clone for Local<E> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+struct Inner<E: Env> {
+    dir: PathBuf,
+    stores: Stores<E>,
+    closed: AtomicBool,
+    /// Asks the keeper of the lock to close the stores and free the lock. Dropped with the
+    /// last clone, which asks the same.
+    keeper: mpsc::UnboundedSender<Closed>,
+}
+
+/// The answer to a close.
+type Closed = oneshot::Sender<Result<(), StoreError>>;
+
+/// The two stores of a repository.
+#[derive(Clone)]
+struct Stores<E: Env> {
+    objects: SegStore<E>,
+    meta: LocalMeta<E>,
+}
+
+impl<E: Env> Stores<E> {
+    /// Opens the stores of the repository in `dir`; `half_made` says whether it has no
+    /// `format`. If the second fails, the first is closed again.
+    async fn open(
+        env: &E,
+        dir: &Path,
+        options: &Options,
+        half_made: bool,
+    ) -> Result<Self, OpenError> {
+        let objects_dir = dir.join(OBJECTS_DIR);
+        let (objects, _recovery) = SegStore::open(env.clone(), &objects_dir, options.objects())
+            .await
+            .map_err(|error| OpenError::Objects {
+                dir: objects_dir,
+                half_made,
+                error,
+            })?;
+        let meta_dir = dir.join(META_DIR);
+        match open_meta(env.clone(), &meta_dir, options).await {
+            Ok(meta) => Ok(Self { objects, meta }),
+            Err(error) => {
+                objects.close().await;
+                Err(OpenError::Meta {
+                    file: meta_dir.join(urd_meta::LOCAL_FILE),
+                    half_made,
+                    error,
+                })
+            }
+        }
+    }
+
+    /// Closes both stores: once it returns, neither writes any more.
+    async fn close(&self) -> Result<(), StoreError> {
+        self.objects.close().await;
+        self.meta.close().await.map_err(meta_failed)
+    }
+}
+
+/// Opens the metadata store in `dir`, with the deliberate bug of the options if any.
+async fn open_meta<E: Env>(
+    env: E,
+    dir: &Path,
+    options: &Options,
+) -> Result<LocalMeta<E>, urd_meta::MetaError> {
+    #[cfg(feature = "bugs")]
+    if planted!(options, RecordBeforeDurable) {
+        let bug = urd_meta::Bug::AnswerBeforeDurable;
+        return LocalMeta::open_with_bug(env, dir, Options::meta(), bug).await;
+    }
+    let _ = options;
+    LocalMeta::open(env, dir, Options::meta()).await
+}
+
+/// Holds the lock of a repository until its stores are closed: when a close asks it, or
+/// when the last clone is dropped. Answers every close asked meanwhile.
+async fn keep<E: Env>(
+    stores: Stores<E>,
+    lock: LockOf<E>,
+    mut asked: mpsc::UnboundedReceiver<Closed>,
+) {
+    // `None` once every clone is dropped.
+    let first = asked.recv().await;
+    let closed = stores.close().await;
+    drop(lock);
+    asked.close();
+    let mut answers: Vec<Closed> = first.into_iter().collect();
+    while let Ok(answer) = asked.try_recv() {
+        answers.push(answer);
+    }
+    for answer in answers {
+        // The closer may have given up.
+        let _ = answer.send(closed.clone());
+    }
+}
+
+impl<E: Env> Local<E> {
+    /// Makes a repository in `dir`, or finishes one that a crash left half made, and opens
+    /// it. See the [crate documentation](crate#making-a-repository-and-what-a-crash-leaves)
+    /// for what it does, in which order, and what a crash may leave.
+    ///
+    /// Give an absolute path: the entry of a directory in the working directory can't be
+    /// made durable. Spawns tasks with `tokio::spawn`, so it must run inside a tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// - [`OpenError::Exists`] if `dir` holds `format`, of any version: nothing changed;
+    /// - [`OpenError::Busy`] if another holds the lock for the whole wait;
+    /// - [`OpenError::Io`] if the parent of `dir` is missing, or the disk fails;
+    /// - [`OpenError::Objects`] or [`OpenError::Meta`] if a store found there does not open,
+    ///   or the disk fails while a store is made.
+    pub async fn init(env: E, dir: &Path, options: Options) -> Result<Self, OpenError> {
+        let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+        env.blocking(move || layout::make_dir(&fs, &at)).await?;
+        let lock = take_lock(&env, dir, &options).await?;
+        let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+        if env
+            .blocking(move || layout::read_format(&fs, &at))
+            .await?
+            .is_some()
+        {
+            return Err(OpenError::Exists {
+                dir: dir.to_path_buf(),
+            });
+        }
+        let stores = Stores::open(&env, dir, &options, true).await?;
+        let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+        if let Err(error) = env.blocking(move || layout::write_format(&fs, &at)).await {
+            // The error to report is the first one.
+            let _ = stores.close().await;
+            return Err(error);
+        }
+        Ok(Self::start(dir, stores, lock))
+    }
+
+    /// Opens the repository in `dir`.
+    ///
+    /// Spawns tasks with `tokio::spawn`, so it must run inside a tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// - [`OpenError::NotARepository`] if `dir` is missing, or holds no `format`;
+    /// - [`OpenError::UnknownFormat`] if `format` holds anything but [`FORMAT_MARK`];
+    /// - [`OpenError::Busy`] if another holds the lock for the whole wait;
+    /// - [`OpenError::MissingStore`] if a store of the repository is gone;
+    /// - [`OpenError::Objects`] or [`OpenError::Meta`] if a store does not open, with its
+    ///   own error;
+    /// - [`OpenError::Io`] if the disk fails.
+    pub async fn open(env: E, dir: &Path, options: Options) -> Result<Self, OpenError> {
+        if planted!(options, StoresBeforeLock) {
+            return Self::open_stores_first(env, dir, options).await;
+        }
+        let lock = match lock::take(&env, dir, options.lock_wait()).await {
+            Ok(lock) => lock,
+            Err(Refused::Failed(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(OpenError::NotARepository {
+                    dir: dir.to_path_buf(),
+                });
+            }
+            Err(refused) => return Err(refused_error(dir, refused)),
+        };
+        let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+        let found = env
+            .blocking(move || {
+                let found = layout::read_format(&fs, &at)?;
+                if found.as_deref() == Some(FORMAT_MARK) {
+                    layout::check_stores(&fs, &at)?;
+                }
+                Ok::<_, OpenError>(found)
+            })
+            .await?;
+        match found {
+            None => {
+                return Err(OpenError::NotARepository {
+                    dir: dir.to_path_buf(),
+                });
+            }
+            Some(mut found) if found != FORMAT_MARK => {
+                found.truncate(MAX_FOUND);
+                return Err(OpenError::UnknownFormat {
+                    file: dir.join(FORMAT_FILE),
+                    found,
+                });
+            }
+            Some(_) => {}
+        }
+        let stores = Stores::open(&env, dir, &options, false).await?;
+        Ok(Self::start(dir, stores, lock))
+    }
+
+    /// [`Local::open`] with the deliberate bug that opens the stores before it takes the
+    /// lock, and reads nothing else first.
+    async fn open_stores_first(env: E, dir: &Path, options: Options) -> Result<Self, OpenError> {
+        let stores = Stores::open(&env, dir, &options, false).await?;
+        let lock = take_lock(&env, dir, &options).await?;
+        Ok(Self::start(dir, stores, lock))
+    }
+
+    /// The repository over `stores`, whose lock is `lock`.
+    fn start(dir: &Path, stores: Stores<E>, lock: LockOf<E>) -> Self {
+        let (keeper, asked) = mpsc::unbounded_channel();
+        tokio::spawn(keep(stores.clone(), lock, asked));
+        Self {
+            inner: Arc::new(Inner {
+                dir: dir.to_path_buf(),
+                stores,
+                closed: AtomicBool::new(false),
+                keeper,
+            }),
+        }
+    }
+
+    /// The metadata store, for the state that is not a set-once record: references,
+    /// workspaces, logs. Nothing may write under [`RECORD_PREFIX`], where the records live.
+    ///
+    /// It fails every call once the repository is closed.
+    pub fn meta(&self) -> &(impl MetaBackend + use<E>) {
+        &self.inner.stores.meta
+    }
+
+    /// Closes the repository, for every clone: answers the calls made before, closes both
+    /// stores, and frees the lock. After it, every call fails. Closing again does nothing
+    /// more.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the disk fails while the metadata store closes its file:
+    /// the stores are closed and the lock free all the same.
+    pub async fn close(&self) -> Result<(), StoreError> {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        let (answer, closed) = oneshot::channel();
+        if self.inner.keeper.send(answer).is_err() {
+            // The keeper has closed the stores, freed the lock and stopped.
+            return Ok(());
+        }
+        // An error says that the keeper stopped without answering, with its runtime.
+        closed.await.unwrap_or(Ok(()))
+    }
+
+    /// Fails once the repository is closed.
+    fn check_open(&self) -> Result<(), StoreError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(StoreError::failed(CallError::Closed));
+        }
+        Ok(())
+    }
+}
+
+/// Takes the lock of the repository in `dir`, as `init` does: a missing directory is an
+/// error of the disk.
+async fn take_lock<E: Env>(env: &E, dir: &Path, options: &Options) -> Result<LockOf<E>, OpenError> {
+    lock::take(env, dir, options.lock_wait())
+        .await
+        .map_err(|refused| refused_error(dir, refused))
+}
+
+/// The error of a lock not taken.
+fn refused_error(dir: &Path, refused: Refused) -> OpenError {
+    let lock = dir.join(LOCK_FILE);
+    match refused {
+        Refused::Busy => OpenError::Busy { lock },
+        Refused::Failed(error) => OpenError::io(lock, error),
+    }
+}
+
+impl<E: Env> fmt::Debug for Local<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Local")
+            .field("dir", &self.inner.dir)
+            .field("closed", &self.inner.closed.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+/// The key of the record `key` in the metadata store.
+fn record_key(key: &[u8]) -> Vec<u8> {
+    [RECORD_PREFIX, key].concat()
+}
+
+fn objects_failed(error: urd_segstore::StoreError) -> StoreError {
+    StoreError::failed(CallError::Objects(error))
+}
+
+fn meta_failed(error: urd_meta::MetaError) -> StoreError {
+    StoreError::failed(CallError::Meta(error))
+}
+
+/// Refuses an object longer than a frame holds, as [`urd_store::check_object`] does first.
+fn check_length(ty: ObjectType, id: Hash, bytes: &[u8]) -> Result<(), StoreError> {
+    // A `u32` fits in a `usize` on every platform Urd runs on.
+    let max = usize::try_from(MAX_PAYLOAD_LEN).unwrap_or(usize::MAX);
+    if bytes.len() > max {
+        return Err(StoreError::ObjectTooLong {
+            ty,
+            id,
+            len: bytes.len(),
+        });
+    }
+    Ok(())
+}
+
+impl<E: Env> ObjectBackend for Local<E> {
+    /// Checks the length of the object, then stores it in the store of objects, which
+    /// checks its id before anything reaches the disk, and answers once it is durable there.
+    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+        check_length(ty, id, &bytes)?;
+        self.check_open()?;
+        match self.inner.stores.objects.put(id, ty.tag(), &bytes).await {
+            Ok(urd_segstore::Put::Stored) => Ok(Put::Stored),
+            Ok(urd_segstore::Put::AlreadyPresent) => Ok(Put::AlreadyThere),
+            // The refusals of the contract, as every store gives them.
+            Err(urd_segstore::StoreError::IdMismatch { id: given, actual }) => {
+                Err(StoreError::WrongId { ty, given, actual })
+            }
+            Err(urd_segstore::StoreError::TooLarge { .. }) => Err(StoreError::ObjectTooLong {
+                ty,
+                id,
+                len: bytes.len(),
+            }),
+            Err(error) => Err(objects_failed(error)),
+        }
+    }
+
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        self.check_open()?;
+        match self.inner.stores.objects.get(id).await {
+            Ok(None) => Ok(None),
+            Ok(Some(urd_segstore::Stored { tag, bytes })) => match ObjectType::from_tag(tag) {
+                Some(ty) => Ok(Some(Stored { ty, bytes })),
+                None => Err(StoreError::failed(CallError::UnknownTag { id, tag })),
+            },
+            Err(error) => Err(objects_failed(error)),
+        }
+    }
+
+    /// Reads the index of the store of objects, in memory.
+    fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let has = self
+            .check_open()
+            .map(|()| self.inner.stores.objects.contains(id));
+        std::future::ready(has)
+    }
+
+    /// One transaction, "if the key is absent, put the value"; when the key is taken, its
+    /// value is read, once durable, and compared.
+    async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
+        check_record(&key, &value)?;
+        self.check_open()?;
+        let meta = &self.inner.stores.meta;
+        let stored = record_key(&key);
+        let txn = Txn::new(
+            vec![Cond::Absent(stored.clone())],
+            vec![Write::Put(stored.clone(), value.clone())],
+        );
+        match meta.txn(txn).await.map_err(meta_failed)? {
+            Outcome::Committed { .. } => Ok(SetOnce::Stored),
+            Outcome::Conflict { .. } => match meta.get(&stored).await.map_err(meta_failed)?.value {
+                Some(entry) if entry.value == value => Ok(SetOnce::Same),
+                Some(entry) => Err(StoreError::RecordConflict {
+                    key,
+                    existing: entry.value,
+                }),
+                None => Err(StoreError::failed(CallError::RecordRemoved { key })),
+            },
+        }
+    }
+
+    async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        check_key(key)?;
+        self.check_open()?;
+        let read = self
+            .inner
+            .stores
+            .meta
+            .get(&record_key(key))
+            .await
+            .map_err(meta_failed)?;
+        Ok(read.value.map(|entry| entry.value))
+    }
+}
