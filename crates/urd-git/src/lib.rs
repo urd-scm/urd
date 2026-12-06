@@ -12,9 +12,30 @@
 //! - [`headed`]: the shape of commits and tags, lines of headers then a message.
 //! - [`person`]: the line of an author, a committer or a tagger.
 //! - [`commit`] and [`tag`]: commits and annotated tags.
+//! - [`tree`]: trees, what their modes mean, git's order of their entries, what git refuses
+//!   or warns of in them, and trees built as git builds them.
+//!
+//! # The law
+//!
+//! Every reader here keeps one law: for any input, it either refuses it, saying why and
+//! where, or gives a value that is written back to the very same bytes. Nothing is repaired,
+//! reordered or normalised on the way, so the id of what was read is the id of what is
+//! written.
+//!
+//! The law holds by construction, not by care: a value read from bytes keeps the pieces of
+//! the input it was read from (a name, the text of a value, the line of a person, the text of
+//! a mode), and writing puts back only the bytes the format puts between them. What a value
+//! means (an id, a time, the kind of an entry) is read from those pieces, never kept in their
+//! place. A value made from its parts instead is checked, or encoded, so that it reads back
+//! as the same parts.
+//!
+//! What git itself would not write is still read, and said: a commit or a tag is **regular**
+//! when it is made again from what it says alone, a tree when it holds nothing git refuses or
+//! warns of. Each module says what that is.
 
 pub mod commit;
 pub mod headed;
 pub mod oid;
 pub mod person;
 pub mod tag;
+pub mod tree;
