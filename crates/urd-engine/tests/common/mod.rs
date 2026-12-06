@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use urd_derive::Refusal as TreeRefusal;
-use urd_engine::{Engine, Error, Initialised, Refusal, WorkspaceName};
+use urd_engine::{Engine, Error, Initialised, Refusal, RepoApi, WorkspaceName};
 use urd_env::{Boot, Env, RealEnv};
 use urd_meta::{KeyRange, MemMeta, MetaBackend};
 use urd_store::{MemObjects, ObjectBackend, ObjectBackendExt};
@@ -234,6 +234,13 @@ pub fn build_changes(
     let mut nodes = Vec::new();
     let built = FileChanges::build(parents, changes, |node| nodes.push(node)).unwrap();
     (built.file_changes, nodes)
+}
+
+/// Puts `contents` through `engine`, a call per thousand.
+pub async fn put_all<A: RepoApi>(engine: &A, contents: &[Vec<u8>]) {
+    for chunk in contents.chunks(1_000) {
+        engine.put_contents(chunk.to_vec()).await.unwrap();
+    }
 }
 
 /// Puts `contents` through the store directly.
