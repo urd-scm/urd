@@ -22,6 +22,7 @@ urd-env.workspace = true
 urd-types.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 urd-env = { workspace = true, features = ["sim"] }
 
 [lints]
