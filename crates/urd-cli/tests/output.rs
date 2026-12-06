@@ -221,6 +221,11 @@ fn json_is_looked_for_before_the_double_dash_only() {
         ran.out
             .starts_with(r#"{"schema":"urd.error.v1","code":"usage""#)
     );
+    // After it, it does not count on such a line either: the failure is for a person.
+    let ran = run(&["nonsense", "--", "--json"]);
+    assert_eq!(ran.exit, Exit::Error);
+    assert_eq!(ran.out, "", "{ran:?}");
+    assert!(ran.err.starts_with("urd: "), "{ran:?}");
 }
 
 #[test]
