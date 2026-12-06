@@ -523,6 +523,9 @@ fn fail_while(faults: DiskFaults, a: &Object, b: &Object) -> (Machine, StoreErro
         ));
         // Memory still answers.
         assert!(store.contains(first.id));
+        // Closing a poisoned store stops it all the same.
+        store.close().await;
+        assert!(matches!(store.get(first.id).await, Err(StoreError::Closed)));
         error
     });
     machine.set_faults(DiskFaults::default());
@@ -621,6 +624,63 @@ fn a_failed_sync_of_a_new_segment_stops_the_store_and_recovery_finishes_the_segm
     let report = machine.run(|env| async move { open(env, Options::default()).await.1 });
     assert_eq!((report.segments, report.active), (1, Some(1)));
     assert_eq!(got(&mut machine, &[&a]), [None]);
+}
+
+#[test]
+fn closing_writes_the_puts_sent_before_and_refuses_every_later_call() {
+    const PUTS: u64 = 16;
+    let mut machine = Machine::new(1, disk_with_syncs_of(Duration::from_millis(5)));
+    let from = machine.events();
+    machine.run(|env| async move {
+        let (store, _) = open(env.clone(), Options::default()).await;
+        let mut puts = JoinSet::new();
+        for n in 0..PUTS {
+            let store = store.clone();
+            puts.spawn(async move { Object::numbered(n, 100).put(&store).await });
+        }
+        // The puts are sent, and wait for the writer.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        store.close().await;
+        env.fs().create_dir_all(Path::new("/closed")).unwrap();
+        while let Some(put) = puts.join_next().await {
+            assert_eq!(put.unwrap().unwrap(), Put::Stored);
+        }
+        let (stored, new) = (Object::numbered(0, 100), Object::numbered(PUTS, 100));
+        assert!(matches!(new.put(&store).await, Err(StoreError::Closed)));
+        assert!(matches!(stored.put(&store).await, Err(StoreError::Closed)));
+        assert!(matches!(
+            store.get(stored.id).await,
+            Err(StoreError::Closed)
+        ));
+        // Closing again changes nothing.
+        store.close().await;
+        // Another store may open the directory now, and finds every object.
+        env.fs().create_dir_all(Path::new("/reopening")).unwrap();
+        let (again, report) = open(env, Options::default()).await;
+        assert_eq!(report.objects, PUTS);
+        assert_eq!(again.get(stored.id).await.unwrap(), Some(stored.stored()));
+    });
+    // Nothing touched the store between the end of the close and the next opening.
+    let events = machine.disk_events(from);
+    let closed = events
+        .iter()
+        .position(|event| event.starts_with("create_dir_all /closed "))
+        .unwrap();
+    let reopened = closed
+        + events[closed..]
+            .iter()
+            .position(|event| event.starts_with("create_dir_all /reopening "))
+            .unwrap();
+    let touched: Vec<&String> = events[closed..reopened]
+        .iter()
+        .filter(|event| event.contains(DIR))
+        .collect();
+    assert_eq!(touched, Vec::<&String>::new());
+    // Every put was durable when it was answered: a power cut keeps them all.
+    machine.crash();
+    let all: Vec<Object> = (0..PUTS).map(|n| Object::numbered(n, 100)).collect();
+    let found = got(&mut machine, &all.iter().collect::<Vec<_>>());
+    assert!(found.iter().all(Option::is_some), "{found:?}");
 }
 
 #[test]

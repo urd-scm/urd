@@ -54,6 +54,9 @@ pub enum StoreError {
     Poisoned(Arc<StoreError>),
     /// Every segment number is taken: the store can't start a new segment.
     OutOfSegmentNumbers,
+    /// The store was closed ([`SegStore::close`](crate::SegStore::close)), and refuses every
+    /// put and get.
+    Closed,
 }
 
 /// What is wrong with a frame that fails its checks when it is read.
@@ -112,6 +115,7 @@ impl fmt::Display for StoreError {
                 "the store stopped after an earlier error, until it is opened again: {cause}"
             ),
             Self::OutOfSegmentNumbers => f.write_str("every segment number is taken"),
+            Self::Closed => f.write_str("the store is closed"),
         }
     }
 }

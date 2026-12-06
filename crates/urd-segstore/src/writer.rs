@@ -7,6 +7,10 @@
 //!
 //! The writer is a task of its own rather than one of the callers, so that a caller that
 //! gives up never leaves a group half done.
+//!
+//! A close is a message in the same queue: the writer answers the puts sent before it, then
+//! stops reading the queue, drops its state, its open segment with it, and only then
+//! answers the close. The puts sent after it are never written.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
@@ -23,6 +27,14 @@ use crate::{Put, StoreError};
 /// The most bytes one group writes, unless its first frame alone is larger: a bound on the
 /// memory a group takes, twice over while it is written.
 const MAX_GROUP: u64 = 16 << 20;
+
+/// What the writer is sent.
+pub(crate) enum Msg {
+    /// A put.
+    Put(Request),
+    /// A close: answer the puts sent before, then stop, and answer this once stopped.
+    Close(oneshot::Sender<()>),
+}
 
 /// A put waiting for the writer.
 pub(crate) struct Request {
@@ -57,7 +69,7 @@ impl<E: Env> Active<E> {
 /// The writer task's state.
 pub(crate) struct Writer<E: Env> {
     shared: Arc<Shared<E>>,
-    queue: mpsc::UnboundedReceiver<Request>,
+    queue: mpsc::UnboundedReceiver<Msg>,
     /// Puts taken from the queue, not yet in a group.
     waiting: VecDeque<Request>,
     /// The segment that takes appends; `None` when the next group starts a new one.
@@ -93,7 +105,7 @@ impl Group {
 impl<E: Env> Writer<E> {
     pub(crate) fn new(
         shared: Arc<Shared<E>>,
-        queue: mpsc::UnboundedReceiver<Request>,
+        queue: mpsc::UnboundedReceiver<Msg>,
         active: Option<Active<E>>,
         next_number: Option<u64>,
     ) -> Self {
@@ -106,17 +118,41 @@ impl<E: Env> Writer<E> {
         }
     }
 
-    /// Runs until every handle of the store is gone, or the disk fails.
+    /// Runs until every handle of the store is gone, the store is closed, or the disk fails.
     pub(crate) async fn run(mut self) {
+        let closing = self.serve().await;
+        // The writer's state goes first, its segment with it, so that a closer that runs on
+        // another thread at once finds the writer gone.
+        drop(self);
+        if let Some(closed) = closing {
+            // The closer may have given up.
+            let _ = closed.send(());
+        }
+    }
+
+    /// Serves the queue until every handle of the store is gone, a close came, or the disk
+    /// failed. Returns the close, if one came, to answer once the writer is gone.
+    async fn serve(&mut self) -> Option<oneshot::Sender<()>> {
+        // The close that stops the writer, once one came: nothing after it is read.
+        let mut closing = None;
         loop {
-            if self.waiting.is_empty() {
-                match self.queue.recv().await {
-                    Some(request) => self.waiting.push_back(request),
-                    None => return,
+            if closing.is_none() {
+                if self.waiting.is_empty() {
+                    match self.queue.recv().await {
+                        Some(msg) => self.take(msg, &mut closing),
+                        None => return None,
+                    }
+                }
+                while closing.is_none() {
+                    let Ok(msg) = self.queue.try_recv() else {
+                        break;
+                    };
+                    self.take(msg, &mut closing);
                 }
             }
-            while let Ok(request) = self.queue.try_recv() {
-                self.waiting.push_back(request);
+            if self.waiting.is_empty() {
+                // Only once closing: every put sent before the close is answered.
+                return closing;
             }
             if let Err(error) = self.commit_group().await {
                 // Fail-stop: nobody knows what the disk holds now, so stop before anyone
@@ -126,8 +162,16 @@ impl<E: Env> Writer<E> {
                 for request in self.waiting.drain(..) {
                     request.answer(Err(error.clone()));
                 }
-                return;
+                return closing;
             }
+        }
+    }
+
+    /// Takes a message from the queue: a put waits for its group, a close stops the reading.
+    fn take(&mut self, msg: Msg, closing: &mut Option<oneshot::Sender<()>>) {
+        match msg {
+            Msg::Put(request) => self.waiting.push_back(request),
+            Msg::Close(closed) => *closing = Some(closed),
         }
     }
 
