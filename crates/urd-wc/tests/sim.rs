@@ -51,6 +51,16 @@ in_the_simulation!(
     the_cache_saves_reading_once_settled,
     reading_for_a_commit_checks_the_content,
     a_missing_root_fails,
+    a_deeper_ignore_file_decides_first,
+    a_directory_left_out_is_not_entered,
+    a_base_directory_left_out_keeps_only_the_base_s_files,
+    an_ignore_file_takes_effect_at_once,
+    an_ignore_file_left_out_still_applies,
+    a_link_or_a_directory_named_as_the_ignore_file_applies_nothing,
+    an_ignore_file_that_cannot_be_applied_is_a_problem,
+    a_file_that_becomes_a_directory_is_judged_again,
+    ignore_files_can_be_named_or_turned_off,
+    the_filter_and_the_ignore_files_both_apply,
 );
 
 #[test]
@@ -755,4 +765,58 @@ fn the_status_and_its_cache_are_futures_that_can_be_spawned() {
         assert_eq!(load.await.unwrap(), cache);
     });
     let _ = HOST;
+}
+
+/// How many times the trace so far opened the file at `path`.
+fn opens(machine: &Machine, path: &str) -> usize {
+    let open = format!("open {path} ");
+    machine
+        .sim
+        .trace()
+        .events()
+        .iter()
+        .filter(|event| event.detail.starts_with(&open))
+        .count()
+}
+
+#[test]
+fn an_ignore_file_is_read_once_per_status_and_never_trusted() {
+    let mut machine = Machine::new(SimBuilder::new(1));
+    let rules: &[u8] = b"*.log\n";
+    let old = base(&[(".urdignore", file(rules)), ("a", file(b"a"))]);
+    let prepared = old.clone();
+    let mut cache = machine.run(move |env| async move {
+        let wc = sim_wc(env);
+        wc.write(".urdignore", rules);
+        wc.write("a", b"a");
+        wc.write("b.log", b"b");
+        let mut cache = StatCache::new();
+        wc.status(&prepared, &ExcludeNothing, &mut cache).await;
+        wc.settle().await;
+        wc.status(&prepared, &ExcludeNothing, &mut cache).await;
+        cache
+    });
+    for _ in 0..3 {
+        let before = opens(&machine, "/wc/.urdignore");
+        let (old, warm) = (old.clone(), cache.clone());
+        let (status, after) = machine.run(move |env| async move {
+            let wc = sim_wc(env);
+            let mut cache = warm;
+            let status = wc.status(&old, &ExcludeNothing, &mut cache).await;
+            (status, cache)
+        });
+        cache = after;
+        assert_eq!(opens(&machine, "/wc/.urdignore") - before, 1);
+        assert_eq!(status.changes, []);
+        // `a` is trusted; the ignore file never is.
+        assert_eq!(
+            (
+                status.stats.read,
+                status.stats.trusted,
+                status.stats.ignore_files
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(status.stats.excluded, 1);
+    }
 }
