@@ -1,5 +1,5 @@
 //! What the tests of this crate share: a model of the tree of a changeset, trees built from
-//! nothing, histories in a store, and stores that count or wait.
+//! nothing, histories in a store with their dense graph, and stores that count or wait.
 
 #![allow(
     dead_code,
@@ -10,12 +10,15 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use urd_derive::Refusal;
+use urd_graph::Graph;
+use urd_graph::stored::{Record, Records};
 use urd_store::{ObjectBackend, ObjectBackendExt, Put, SetOnce, StoreError, StoreFetch, Stored};
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
@@ -309,6 +312,38 @@ impl<B: ObjectBackend> History<B> {
         changeset.file_changes = built.file_changes;
         self.store.put_object(&changeset).await.unwrap()
     }
+}
+
+/// Makes in `history` changesets with no file changes, whose parents are given by their
+/// places in `parents`, each after its parents; and the dense graph of the same history.
+pub async fn make_graph<B: ObjectBackend>(
+    history: &mut History<B>,
+    parents: &[Vec<usize>],
+) -> (Vec<ChangesetId>, Graph) {
+    let mut ids = Vec::with_capacity(parents.len());
+    let mut graph = Graph::new();
+    for places in parents {
+        let parents: Vec<ChangesetId> = places.iter().map(|&place| ids[place]).collect();
+        let id = history.commit(&parents, &Changes::new()).await;
+        graph.add(id, &parents).unwrap();
+        ids.push(id);
+    }
+    (ids, graph)
+}
+
+/// The record that `graph` gives for `id`, as it is stored.
+pub async fn graph_record(graph: &Graph, id: ChangesetId) -> Record {
+    let mut source = graph;
+    let Ok(record) = Records::record(&mut source, id).await;
+    record.unwrap()
+}
+
+/// Bytes as lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        write!(hex, "{byte:02x}").unwrap();
+        hex
+    })
 }
 
 /// What a [`Counting`] store saw.

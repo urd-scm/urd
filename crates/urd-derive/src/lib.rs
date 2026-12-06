@@ -6,11 +6,16 @@
 //! computed from the changeset and from the tree of its first parent, stored, and never
 //! computed again.
 //!
-//! This crate holds what every derived value shares, and the first of them, the tree of a
-//! changeset ([`RootTree`]). It reads and writes only through a store
-//! ([`ObjectBackend`](urd_store::ObjectBackend)): it reads no clock, draws no random number,
-//! spawns no task and opens no file. Which changesets to derive, and when, is left to its
-//! callers.
+//! Likewise, what asks about history (is one changeset an ancestor of another, where do two
+//! lines meet, what does one have that the other has not) needs the graph record of each
+//! changeset, computed from its parents' records.
+//!
+//! This crate holds what every derived value shares, and two of them: the tree of a
+//! changeset ([`RootTree`]) and its graph record ([`GraphRecord`]), with the store as a
+//! source of records for the queries of [`urd_graph::stored`] ([`StoredRecords`]). It reads
+//! and writes only through a store ([`ObjectBackend`](urd_store::ObjectBackend)): it reads
+//! no clock, draws no random number, spawns no task and opens no file. Which changesets to
+//! derive, and when, is left to its callers.
 //!
 //! # A derived value
 //!
@@ -99,9 +104,11 @@
 //!    for a mapping being written, [`DeriveError::Conflict`] names the type, the changeset
 //!    and both values. It is never retried, never overwritten.
 //! 6. **Errors keep their kind**: the store failed ([`DeriveError::Store`], worth a retry);
-//!    an object that must be there is missing ([`DeriveError::Missing`], with its id); an
-//!    object does not decode, or a stored map is not laid out as its rule says
-//!    ([`DeriveError::Damaged`]); the changeset is refused ([`DeriveError::Refused`]).
+//!    an object that must be there is missing ([`DeriveError::Missing`], with its id, or
+//!    [`DeriveError::MissingNamed`] for the mapping that another value names, with both
+//!    changesets); an object does not decode, or a stored map is not laid out as its rule
+//!    says, or stored values contradict each other ([`DeriveError::Damaged`]); the
+//!    changeset is refused ([`DeriveError::Refused`]).
 //!    After any error, rule 1 still holds for everything in the store, and the same call
 //!    again finishes the work.
 //! 7. No clock, no randomness, no task spawned, no file: only the store.
@@ -172,11 +179,103 @@
 //! The bound is the update's: a directory whose names make its cuts never fall on the old
 //! ones again, which [`shard`](urd_types::shard) describes, costs one update of it as much
 //! as reading it and building it again.
+//!
+//! # The graph record of a changeset
+//!
+//! The graph record of a changeset ([`GraphRecord`]) is what [`urd_graph`] records for it:
+//! its parents, its generation, its depths along the first-parent tree and the skip tree,
+//! and its jump pointers on both ([`Record`](urd_graph::stored::Record); the crate
+//! documentation of [`urd_graph`] says what each is for). It is a function of the history
+//! below the changeset alone, so it is stored once: its mapping is named `graph`, version
+//! 1, and its value is the bytes of the record
+//! ([`Record::encode`](urd_graph::stored::Record::encode)), with nothing around them.
+//!
+//! The framework gives the records of the changeset's parents, read from their mappings;
+//! [`new_record`](urd_graph::stored::new_record) computes the record from them, the parents
+//! in the changeset's order. It reads besides a few records further down, from their
+//! mappings too: on each tree, the jump target of the parent the changeset hangs from; for
+//! a merge, the records on the way to the nearest common ancestor of its parents in the
+//! skip tree. These are ancestors, so rule 1 puts their mappings in the store before the
+//! derivation needs them.
+//!
+//! **The law**: for any history, the record derived for each changeset is the record that
+//! [`Graph`](urd_graph::Graph) gives for it, whatever the order the changesets were derived
+//! in, one call at a time or one call at the head.
+//!
+//! ## Queries over a store
+//!
+//! [`StoredRecords`] is a store as a source of records
+//! ([`Records`](urd_graph::stored::Records)): each record it gives is one mapping read. So
+//! the queries of [`urd_graph::stored`] (ancestry, the `n`-th first parent, merge bases and
+//! ranges) run on a store as they are, reading a few records, not a whole history:
+//!
+//! ```
+//! use urd_derive::{GraphRecord, StoredRecords, derive};
+//! use urd_graph::stored::{first_parent_ancestor, is_ancestor, merge_bases};
+//! use urd_store::{MemObjects, ObjectBackendExt};
+//! use urd_types::changeset::{Changeset, Person, Timestamp};
+//!
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+//! let store = MemObjects::new();
+//! let author = Person { name: "Ada".into(), email: "ada@example.com".into() };
+//! let at = |millis| Timestamp { millis, offset_minutes: 0 };
+//!
+//! // A first changeset, two lines from it, and a merge of the two.
+//! let root = store.put_object(&Changeset::new(author.clone(), at(0))).await?;
+//! let mut left = Changeset::new(author.clone(), at(1));
+//! left.parents = vec![root];
+//! let left = store.put_object(&left).await?;
+//! let mut right = Changeset::new(author.clone(), at(2));
+//! right.parents = vec![root];
+//! let right = store.put_object(&right).await?;
+//! let mut merge = Changeset::new(author, at(3));
+//! merge.parents = vec![left, right];
+//! let merge = store.put_object(&merge).await?;
+//!
+//! // Deriving the record of the merge derives those of its ancestors on the way.
+//! let GraphRecord(record) = derive::<GraphRecord, _>(&store, merge).await?;
+//! assert_eq!((record.generation, record.skip_parent), (3, Some(root)));
+//!
+//! // The queries read the records from the store.
+//! let source = StoredRecords::new(&store);
+//! assert!(is_ancestor(source, root, merge).await?);
+//! assert!(!is_ancestor(source, left, right).await?);
+//! assert_eq!(merge_bases(source, left, right).await?, [root]);
+//! assert_eq!(first_parent_ancestor(source, merge, 2).await?, Some(root));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! # }).unwrap();
+//! ```
+//!
+//! **A query derives nothing.** Over changesets whose records are not derived, it fails with
+//! its own error: [`QueryError::Unknown`](urd_graph::stored::QueryError::Unknown) for a
+//! changeset it was given, [`QueryError::Missing`](urd_graph::stored::QueryError::Missing)
+//! for one that a record names, with both ids. The caller derives first: deriving the
+//! record of a head derives those of all its ancestors. Nothing is kept from one query to
+//! the next: a cache of records is the caller's.
+//!
+//! ## Errors
+//!
+//! The errors of a derivation keep their kind (rule 6). The store's failure is
+//! [`DeriveError::Store`]. A mapping whose bytes are not a record is
+//! [`DeriveError::Damaged`], naming its changeset. A record that the walk needs and the
+//! store lacks is [`DeriveError::MissingNamed`], with the changeset whose record names it:
+//! rule 1 says it is there, so a mapping was lost, or a record names a changeset that is
+//! not an ancestor. Records that contradict each other, a hop from one to the next that
+//! does not go down, are [`DeriveError::Damaged`] at the changeset whose record the walk
+//! found wrong.
+//!
+//! A query fails with a [`QueryError`](urd_graph::stored::QueryError) of its own, whose
+//! [`Source`](urd_graph::stored::QueryError::Source) holds the store's failure or a damaged
+//! mapping. Not every query sees every wrong record: each checks the hops it makes, and an
+//! answer from wrong records may be wrong; it only ends (see "Why any source ends" in
+//! [`urd_graph`]).
 
 mod derived;
 mod error;
+mod graph;
 mod tree;
 
 pub use derived::{Derived, derive, derived, mapping_key};
 pub use error::{DeriveError, Refusal, What};
+pub use graph::{GraphRecord, StoredRecords};
 pub use tree::{RootTree, apply};
