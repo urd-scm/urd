@@ -504,6 +504,33 @@ fn a_workspace_moved_during_the_commit() {
     );
 }
 
+/// A status reads each directory of the head page after page, to its end: with pages of two
+/// entries, the top's three take two listings and the five of `d` three, and the status is
+/// clean.
+#[test]
+fn a_directory_of_the_head_is_listed_page_after_page() {
+    let (changes, listings) = support::in_sim(|env| async move {
+        let w = PathBuf::from("/w");
+        init(&env, &w).await;
+        for name in ["x", "y", "d/a", "d/b", "d/c", "d/e", "d/f"] {
+            write(&env, &under(&w, name), name.as_bytes()).await;
+        }
+        let ran = urd(&env, &w, &identity(), &["commit", "-m", "first"]).await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        let location = Location::of_top(w.clone());
+        let opened = repo::open(&env, &location).await.unwrap();
+        let spy = Spy::new(&opened.engine, Trick::SmallPages);
+        let mut warnings = Vec::new();
+        let scanned = repo::scan(&env, &spy, &location, &mut warnings)
+            .await
+            .unwrap();
+        opened.local.close().await.unwrap();
+        (scanned.status.changes, spy.calls().list_dir)
+    });
+    assert_eq!(changes, []);
+    assert_eq!(listings, 2 + 3);
+}
+
 /// Contents that never reached the engine: it refuses the changeset that names them, and
 /// says which path.
 #[test]

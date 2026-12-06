@@ -15,10 +15,13 @@ use urd_types::tree::Entry;
 pub enum Trick {
     /// Nothing.
     None,
-    /// Before a creation, another one moves the workspace: an empty changeset on its head.
+    /// Once the status is taken, at the first question about contents, another command
+    /// moves the default workspace: an empty changeset on its head.
     Race,
     /// Contents put are answered with their ids, and dropped.
     Drop,
+    /// A listing gives at most two entries.
+    SmallPages,
 }
 
 /// The calls through a [`Spy`], by method.
@@ -100,6 +103,9 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
             calls.has_contents += 1;
             calls.asked += ids.len() as u64;
         });
+        if self.trick == Trick::Race && self.calls().has_contents == 1 {
+            self.race(&WorkspaceName::default_workspace()).await;
+        }
         self.inner.has_contents(ids).await
     }
 
@@ -139,9 +145,6 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         expected: u64,
     ) -> Result<Created, Error> {
         self.count(|calls| calls.create_changesets += 1);
-        if self.trick == Trick::Race {
-            self.race(workspace).await;
-        }
         self.inner
             .create_changesets(workspace, changesets, expected)
             .await
@@ -165,6 +168,11 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         limit: usize,
     ) -> Result<Listing, Error> {
         self.count(|calls| calls.list_dir += 1);
+        let limit = if self.trick == Trick::SmallPages {
+            limit.min(2)
+        } else {
+            limit
+        };
         self.inner.list_dir(at, dir, after, limit).await
     }
 }
