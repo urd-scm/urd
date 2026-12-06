@@ -29,8 +29,10 @@
 //! [`diff_async`] tells what differs between two stored directories, reading only the nodes
 //! of each layout that the other does not hold, and [`diff_files_async`] what differs between
 //! two stored trees file by file, to any depth, going only into the directories that differ.
-//! [`diff_after_async`] starts after a name, finding its place on each side as a lookup does.
-//! [`diff`], [`diff_files`] and [`diff_after`] are their forms with a function.
+//! [`diff_after_async`] starts after a name, finding its place on each side as a lookup does,
+//! and [`diff_files_after_async`] after a path, in the directories of each of its names.
+//! [`diff`], [`diff_files`], [`diff_after`] and [`diff_files_after`] are their forms with a
+//! function.
 //!
 //! # Encoding
 //!
@@ -907,7 +909,7 @@ pub fn diff_files<R: FnMut(Hash) -> Option<Vec<u8>>>(
     }
 }
 
-/// The iterator of [`diff_files`].
+/// The iterator of [`diff_files`] and [`diff_files_after`].
 pub struct FileDiff<R> {
     diff: AsyncFileDiff<Ready<R>>,
 }
@@ -946,19 +948,85 @@ pub(crate) fn diff_files_with<F: Fetch>(
     after: Option<TreeId>,
     fetch: F,
 ) -> AsyncFileDiff<F> {
+    diff_files_starting(params, before, after, None, fetch)
+}
+
+/// What differs between the trees `before` and `after` after the path `path`, to any depth,
+/// read with `read`: the items of [`diff_files`] whose path comes after `path` in the order of
+/// paths, which need not be in either tree. After `d`, the files below a directory `d` are
+/// still to come, since their paths come after it; after `d/x`, a file `d` is not given
+/// again. A comparison read in pages starts each page after the last path of the page before.
+///
+/// In the two directories of each name of `path`, from the top down, it finds the place of
+/// that name as [`diff_after`] does, reading at most one node per level of each, and goes on
+/// into the two directories at that name only if they differ. From there it reads what
+/// [`diff_files`] reads for the same items. The nodes it reads are checked as [`diff_files`]
+/// checks them, with their place: a comparison that starts in the middle can't see what is
+/// wrong before its place, as a lookup can't. [`FileDiff::skip_directory`] before any item
+/// skips the rest of the trees.
+///
+/// The errors are those of [`diff_files`].
+pub fn diff_files_after<R: FnMut(Hash) -> Option<Vec<u8>>>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    path: &RepoPath,
+    read: R,
+) -> FileDiff<R> {
+    FileDiff {
+        diff: diff_files_after_async(before, after, path, Ready(read)),
+    }
+}
+
+/// What differs between the trees `before` and `after` after the path `path`, to any depth,
+/// read from a store that may wait: as [`diff_files_after`], the same items, reading the same
+/// objects.
+pub fn diff_files_after_async<F: Fetch>(
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    path: &RepoPath,
+    fetch: F,
+) -> AsyncFileDiff<F> {
+    diff_files_starting(Params::of(MapKind::Tree), before, after, Some(path), fetch)
+}
+
+/// [`diff_files_async`] with the constants `params`, after `start` if any.
+pub(crate) fn diff_files_starting<F: Fetch>(
+    params: Params,
+    before: Option<TreeId>,
+    after: Option<TreeId>,
+    start: Option<&RepoPath>,
+    fetch: F,
+) -> AsyncFileDiff<F> {
+    let place: Vec<Name> = start.map_or_else(Vec::new, |path| {
+        path.components().map(component_name).collect()
+    });
+    let at = place.first().map(|name| (0, name));
+    let top = Directory::new(params, Ok(None), before, after, at);
     AsyncFileDiff {
         params,
         fetch,
-        stack: vec![Directory::new(params, Ok(None), before, after)],
+        place,
+        stack: vec![top],
         below: None,
         done: false,
     }
 }
 
-/// The comparison of [`diff_files_async`].
+/// A component of a path as a name, which it always is.
+fn component_name(component: &str) -> Name {
+    match Name::new(component) {
+        Ok(name) => name,
+        Err(error) => unreachable!("a component of a path is not a name: {error}"),
+    }
+}
+
+/// The comparison of [`diff_files_async`] and [`diff_files_after_async`].
 pub struct AsyncFileDiff<F> {
     params: Params,
     fetch: F,
+    /// The names of the path the comparison starts after, from the top; none if it starts at
+    /// the first file.
+    place: Vec<Name>,
     /// The directories on the path to the next file, from the top, each with the comparison
     /// of its two trees.
     stack: Vec<Directory>,
@@ -973,22 +1041,30 @@ struct Directory {
     /// Its path: `None` at the top, an error if no path can be that long.
     path: Result<Option<RepoPath>, PathError>,
     compare: Compare<TreeMap>,
+    /// For a directory on the path of the place, until its comparison gives its first item:
+    /// the position in the place of the name the comparison starts at.
+    on_place: Option<usize>,
 }
 
 impl Directory {
+    /// The comparison of the trees `before` and `after`, from the name `at` of the place if
+    /// any, with its position in the place.
     fn new(
         params: Params,
         path: Result<Option<RepoPath>, PathError>,
         before: Option<TreeId>,
         after: Option<TreeId>,
+        at: Option<(usize, &Name)>,
     ) -> Self {
         Self {
             path,
-            compare: Compare::new(
+            compare: Compare::starting(
                 params,
                 before.map(|id| id.hash()),
                 after.map(|id| id.hash()),
+                at.map(|(_, name)| Start::At(name.clone())),
             ),
+            on_place: at.map(|(depth, _)| depth),
         }
     }
 
@@ -1025,8 +1101,8 @@ fn split(entry: Option<&Entry>) -> (Option<File>, Option<TreeId>) {
 impl<F> AsyncFileDiff<F> {
     /// Gives no more files of the directory that holds the last file given: the next item is
     /// the first after that directory, in the order of paths. Called again, it skips the
-    /// directory above, and so on; before any item, the whole tree. What is skipped is not
-    /// read.
+    /// directory above, and so on; before any item, the whole tree, or all of it after the
+    /// place of a comparison that starts after a path. What is skipped is not read.
     pub fn skip_directory(&mut self) {
         self.below = None;
         self.stack.pop();
@@ -1067,6 +1143,12 @@ impl<F: Fetch> AsyncFileDiff<F> {
                 continue;
             };
             let (name, change) = item?;
+            // A comparison on the path of the place starts at its name there: what it gives
+            // first may be at that name, the rest is after it.
+            let on_place = directory
+                .on_place
+                .take()
+                .filter(|&depth| self.place.get(depth) == Some(&name));
             let path = directory.child(name);
             let (before_file, before_dir) = split(change.before());
             let (after_file, after_dir) = split(change.after());
@@ -1081,16 +1163,28 @@ impl<F: Fetch> AsyncFileDiff<F> {
             // whose path comes before every path below it. Two directories with one tree are
             // the same.
             let dirs = (before_dir != after_dir).then_some((before_dir, after_dir));
+            // At a name of the place, a file is at the place or at a directory above it, not
+            // after it, and is not given. The directory there is gone into from the next name
+            // of the place, or whole below its last.
+            if let Some(depth) = on_place {
+                if let Some((before, after)) = dirs {
+                    let at = self.place.get(depth + 1).map(|name| (depth + 1, name));
+                    let below = Directory::new(self.params, path.map(Some), before, after, at);
+                    self.stack.push(below);
+                }
+                continue;
+            }
             let Some(file) = file else {
                 if let Some((before, after)) = dirs {
-                    let below = Directory::new(self.params, path.map(Some), before, after);
+                    let below = Directory::new(self.params, path.map(Some), before, after, None);
                     self.stack.push(below);
                 }
                 continue;
             };
             let path = path.map_err(DiffError::Path)?;
             if let Some((before, after)) = dirs {
-                let below = Directory::new(self.params, Ok(Some(path.clone())), before, after);
+                let below =
+                    Directory::new(self.params, Ok(Some(path.clone())), before, after, None);
                 self.below = Some(below);
             }
             return Ok(Some((path, file)));

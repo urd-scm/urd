@@ -360,6 +360,15 @@
 //! for the same items. Read in pages, each starting after the last name of the page before, a
 //! comparison reads what it reads whole, and at most one node per level on each side per page.
 //!
+//! [`tree::diff_files_after`](crate::tree::diff_files_after) gives the items of a comparison
+//! of two trees after a path. In the two directories of each name of the path, from the top
+//! down, it starts at that name: the file there, at the path or above it, comes before it and
+//! is not given, and the two directories there, if they differ, are compared from the next
+//! name of the path, or whole below its last, since every path below it comes after it. What
+//! comes after that name in each directory on the way is compared as from the start. So
+//! finding the place reads at most one node per level of the two directories of each name of
+//! the path, and a page costs that more than its share of the whole.
+//!
 //! [`TreeRoot::Flat`]: crate::tree::TreeRoot::Flat
 //! [`TreeRoot::Sharded`]: crate::tree::TreeRoot::Sharded
 //! [`TreeShard::Entries`]: crate::tree::TreeShard::Entries

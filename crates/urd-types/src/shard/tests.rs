@@ -1887,3 +1887,164 @@ proptest! {
         check_diff_after((built_a.root, &a), (built_b.root, &b), &key, &store);
     }
 }
+
+/// Compares the trees `before` and `after` of `store` file by file with the small constants,
+/// after `start` if any, skipping the directory of the item at `skip` and taking at most
+/// `take` items, and returns them with the hashes read.
+fn run_diff_files_from(
+    (before, after): (Option<TreeId>, Option<TreeId>),
+    start: Option<&RepoPath>,
+    store: &Store,
+    skip: Option<usize>,
+    take: usize,
+) -> (Vec<(RepoPath, Change<tree::File>)>, Vec<Hash>) {
+    let mut fetch = Counting {
+        store,
+        asked: Vec::new(),
+    };
+    let mut diff = tree::diff_files_starting(TREE, before, after, start, &mut fetch);
+    let mut items = Vec::new();
+    while items.len() < take
+        && let Some(item) = now(diff.next())
+    {
+        items.push(item.unwrap());
+        if skip == Some(items.len() - 1) {
+            diff.skip_directory();
+        }
+    }
+    drop(diff);
+    (items, fetch.asked)
+}
+
+/// What comparing the trees `before` and `after` after the path whose names are `place`
+/// reads, as a multiset: in each directory on the path, compared from the name of the path
+/// there, what [`read_from_place`] says; below the last name of the path, and at every name
+/// after the place in a directory on it, what comparing the directories there whole reads.
+fn expected_reads_after(
+    before: Option<&StoredDir>,
+    after: Option<&StoredDir>,
+    place: &[Name],
+    store: &Store,
+    reads: &mut Vec<Hash>,
+) {
+    let Some((name, rest)) = place.split_first() else {
+        expected_reads(before, after, store, reads);
+        return;
+    };
+    if before.map(|dir| dir.id) == after.map(|dir| dir.id) {
+        return;
+    }
+    let around =
+        |dir: Option<&StoredDir>| around::<TreeMap>(dir.map(|dir| dir.id.hash()), store, name);
+    reads.extend(read_from_place(&around(before), &around(after)));
+    let names: BTreeSet<&Name> = before
+        .iter()
+        .chain(after.iter())
+        .flat_map(|dir| dir.entries.keys())
+        .filter(|&at| at >= name)
+        .collect();
+    for at in names {
+        let below = (StoredDir::below(before, at), StoredDir::below(after, at));
+        if at == name {
+            expected_reads_after(below.0, below.1, rest, store, reads);
+        } else {
+            expected_reads(below.0, below.1, store, reads);
+        }
+    }
+}
+
+/// The names of a path.
+fn names_of(path: &RepoPath) -> Vec<Name> {
+    path.components()
+        .map(|name| Name::new(name).unwrap())
+        .collect()
+}
+
+/// Checks the laws of comparisons of the trees of `a` and `b` after `key`, both ways and each
+/// against nothing: the items are those of the comparison of the two sets of files after
+/// `key`, the comparison reads what [`expected_reads_after`] says, and skipping the directory
+/// of the item at `skip` gives the items after that directory.
+fn check_diff_files_after(a: &Files, b: &Files, key: &RepoPath, skip: prop::sample::Index) {
+    let mut store = Store::new();
+    let (tree_a, tree_b) = (store_files(a, &mut store), store_files(b, &mut store));
+    let none = Files::new();
+    let place = names_of(key);
+    for ((before, files_before), (after, files_after)) in [
+        ((Some(&tree_a), a), (Some(&tree_b), b)),
+        ((Some(&tree_b), b), (Some(&tree_a), a)),
+        ((None, &none), (Some(&tree_b), b)),
+        ((Some(&tree_a), a), (None, &none)),
+    ] {
+        let ids = (before.map(|dir| dir.id), after.map(|dir| dir.id));
+        let expected: Vec<_> = compare_maps(files_before, files_after)
+            .into_iter()
+            .filter(|(path, _)| path > key)
+            .collect();
+        let (items, mut read) = run_diff_files_from(ids, Some(key), &store, None, usize::MAX);
+        assert_eq!(items, expected);
+        let mut reads = Vec::new();
+        expected_reads_after(before, after, &place, &store, &mut reads);
+        read.sort();
+        reads.sort();
+        assert_eq!(
+            read, reads,
+            "not what comparing each directory from its place reads"
+        );
+
+        if expected.is_empty() {
+            continue;
+        }
+        let i = skip.index(expected.len());
+        let (path, _) = &expected[i];
+        let rest = expected[i + 1..]
+            .iter()
+            .filter(|(below, _)| {
+                path.parent()
+                    .is_some_and(|directory| !directory.is_ancestor_of(below))
+            })
+            .cloned();
+        let skipped: Vec<_> = expected[..=i].iter().cloned().chain(rest).collect();
+        let (items, _) = run_diff_files_from(ids, Some(key), &store, Some(i), usize::MAX);
+        assert_eq!(items, skipped, "skipping the directory of {path}");
+    }
+}
+
+/// Where to start a comparison of trees: at a path of either tree, or near it, or any path.
+fn tree_path_start() -> impl Strategy<Value = (StartChoice, u8)> {
+    (
+        prop_oneof![
+            3 => (any::<prop::sample::Index>(), any::<bool>())
+                .prop_map(|(at, next)| StartChoice::Of(at, next)),
+            // `0` sorts before the generated names, `d` after them.
+            1 => "[0a-d](\\.?[a-c])?(/[a-c](\\.?[a-c])?){0,4}".prop_map(StartChoice::Any),
+        ],
+        any::<u8>(),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn a_diff_of_two_versions_of_a_tree_after_a_path_is_the_diff_filtered(
+        base in files(200),
+        ops in prop::collection::vec(file_op(), 0..20),
+        start in tree_path_start(),
+        skip in any::<prop::sample::Index>(),
+    ) {
+        let other = apply(&base, &ops);
+        let paths: Vec<&RepoPath> = base.keys().chain(other.keys()).collect();
+        check_diff_files_after(&base, &other, &start_path(&paths, &start), skip);
+    }
+
+    #[test]
+    fn a_diff_of_two_unrelated_trees_after_a_path_is_the_diff_filtered(
+        a in files(200),
+        b in files(200),
+        start in tree_path_start(),
+        skip in any::<prop::sample::Index>(),
+    ) {
+        let paths: Vec<&RepoPath> = a.keys().chain(b.keys()).collect();
+        check_diff_files_after(&a, &b, &start_path(&paths, &start), skip);
+    }
+}
