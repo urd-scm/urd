@@ -417,11 +417,56 @@ fn ancestry_by_hand() {
                 .unwrap(),
             None
         );
-        // Merge bases: the fork, a changeset with itself, unrelated roots, and two bases.
+        // Merge bases: the fork, a changeset with itself, unrelated roots, and the nearer of
+        // two common ancestors.
         assert_eq!(engine.merge_bases(ids[2], ids[9]).await.unwrap(), [ids[0]]);
         assert_eq!(engine.merge_bases(ids[7], ids[7]).await.unwrap(), [ids[7]]);
         assert_eq!(engine.merge_bases(ids[1], ids[6]).await.unwrap(), []);
         assert_eq!(engine.merge_bases(ids[9], ids[7]).await.unwrap(), [ids[3]]);
+    });
+}
+
+/// Two criss-crosses: `4` and `5` both merge `2` and `3`, of generations 2 and 1; `6` and
+/// `7` both merge `1` and `3`, both of generation 1.
+fn criss_cross() -> Vec<Vec<usize>> {
+    vec![
+        vec![],
+        vec![0],
+        vec![1],
+        vec![0],
+        vec![2, 3],
+        vec![3, 2],
+        vec![1, 3],
+        vec![3, 1],
+    ]
+}
+
+#[test]
+fn a_criss_cross_has_several_merge_bases_the_highest_generation_first() {
+    run(async {
+        let (repo, ids, history) = shaped(&criss_cross()).await;
+        let engine = &repo.engine;
+        assert_eq!(
+            engine.merge_bases(ids[4], ids[5]).await.unwrap(),
+            [ids[2], ids[3]]
+        );
+        assert_eq!(
+            engine.merge_bases(ids[5], ids[4]).await.unwrap(),
+            [ids[2], ids[3]]
+        );
+        // The same generation: the smaller id first.
+        let mut same = vec![ids[1], ids[3]];
+        same.sort();
+        assert_eq!(engine.merge_bases(ids[6], ids[7]).await.unwrap(), same);
+        for &a in &ids {
+            for &b in &ids {
+                assert_eq!(
+                    engine.merge_bases(a, b).await.unwrap(),
+                    history.merge_bases(a, b),
+                    "{a} {b}"
+                );
+            }
+        }
     });
 }
 
