@@ -27,7 +27,9 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 use urd_env::Env;
-use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv, SimError, SimRng, Trace};
+use urd_env::sim::{
+    CrashMode, DirSync, DiskFaults, Sim, SimBuilder, SimEnv, SimError, SimRng, Trace,
+};
 use urd_segstore::{Bug, Damage, Options, Recovery, SegStore, StoreError, Stored, scan, segment};
 use urd_types::Hash;
 
@@ -189,10 +191,27 @@ pub(crate) struct Outcome {
     pub(crate) simulated: Duration,
 }
 
+/// What a sync of a directory makes durable on the simulated disk, as
+/// `URD_SEGSTORE_DIR_SYNC` says: `journal` (the default) for one ordered journal, `own` for
+/// each directory on its own, as `Fs::sync_dir` promises (see [`DirSync`]).
+pub(crate) fn dir_sync() -> DirSync {
+    let mode = std::env::var("URD_SEGSTORE_DIR_SYNC").unwrap_or_default();
+    assert!(
+        matches!(mode.as_str(), "" | "journal" | "own"),
+        "URD_SEGSTORE_DIR_SYNC={mode}: `journal` (the default) or `own`"
+    );
+    if mode == "own" {
+        DirSync::Own
+    } else {
+        DirSync::Journal
+    }
+}
+
 /// Runs the trial for `seed`, with `bug` switched on.
 pub(crate) fn trial(seed: u64, bug: Bug) -> Result<Outcome, SimError> {
     let mut sim = SimBuilder::new(seed)
         .duration(Duration::from_hours(1))
+        .dir_sync(dir_sync())
         .build();
     let log: Shared = Arc::default();
     let options = Options::default()
