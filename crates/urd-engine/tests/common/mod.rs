@@ -1,5 +1,6 @@
 //! What the tests of this crate share: a clock the tests set, changesets made by hand, the
-//! model of the files of a changeset, and stores that count, wait or fail.
+//! model of the files of a changeset and of a history, and stores that count, wait, fail or
+//! hide.
 
 #![allow(
     dead_code,
@@ -10,6 +11,7 @@
 )]
 
 pub mod files;
+pub mod history;
 pub mod rules;
 pub mod stores;
 
