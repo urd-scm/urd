@@ -112,6 +112,21 @@
 //! warning, with the file, the line and the key. The configuration is read only by a
 //! command that needs it ([`Context::config`], [`Context::identity`]), and nothing is
 //! guessed from the system: no login name, no host name.
+//!
+//! # Revisions
+//!
+//! A command that takes a changeset reads it in this grammar (see [`revision`]):
+//!
+//! ```text
+//! revision  =  base { "~" [ count ] }
+//! base      =  "@"  |  hex                  ; 4 to 64 hex digits, either case
+//! count     =  a decimal number             ; absent: 1
+//! at-path   =  revision ":" [ path ]        ; names separated by "/", from the top
+//! ```
+//!
+//! `@` is the changeset the working copy is at; `~N` goes `N` first parents back, and
+//! several add up. A text that does not parse is the failure `invalid-revision`, which
+//! says at which character, and what was expected there.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -128,6 +143,7 @@ pub mod context;
 pub mod failure;
 pub mod output;
 pub mod repository;
+pub mod revision;
 
 pub use context::{Context, System, Vars};
 pub use failure::{Code, Details, Exit, Failure};
