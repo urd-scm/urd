@@ -797,6 +797,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-local"
+version = "0.0.0"
+dependencies = [
+ "tokio",
+ "urd-env",
+ "urd-local",
+ "urd-meta",
+ "urd-segstore",
+ "urd-store",
+ "urd-types",
+]
+
+[[package]]
 name = "urd-meta"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,35 @@
+[package]
+name = "urd-local"
+description = "A repository's stores in one directory on one disk: its layout, its format mark, its lock, and the stores of objects and metadata in it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Deliberate bugs, for the tests that check that the trial catches them. Only the tests
+# turn it on: never in a real build.
+bugs = ["urd-meta/bugs", "urd-segstore/bugs"]
+
+[dependencies]
+# `rt` for the task that holds the lock, `sync` for the channel to it, `time` to wait for
+# the lock.
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+urd-env.workspace = true
+urd-meta.workspace = true
+urd-segstore.workspace = true
+urd-store.workspace = true
+urd-types.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+urd-env = { workspace = true, features = ["sim"] }
+# The tests can always switch on the deliberate bugs, whatever features the build asks for.
+urd-local = { path = ".", features = ["bugs"] }
+# The tests always run the contract of a store.
+urd-store = { workspace = true, features = ["contract"] }
+
+[lints]
+workspace = true
