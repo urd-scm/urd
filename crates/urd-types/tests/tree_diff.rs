@@ -1,6 +1,8 @@
 //! Comparing stored trees ([`tree::diff`], [`tree::diff_async`]): the items are what comparing
 //! the lists of entries gives, the objects read are exactly the nodes of each layout that the
-//! other does not hold, and errors say on which side an object is wrong.
+//! other does not hold, and errors say on which side an object is wrong. Comparing them file by
+//! file ([`tree::diff_files`], [`tree::diff_files_async`]): the items are what comparing the
+//! sets of files gives, and only the directories that differ are read.
 
 #![allow(
     clippy::unwrap_used,
@@ -10,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::num::NonZeroU8;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll, Waker};
 
@@ -17,9 +20,11 @@ use urd_types::Hash;
 use urd_types::changeset::FileKind;
 use urd_types::id::{ContentId, TreeId};
 use urd_types::object::Object;
-use urd_types::path::Name;
-use urd_types::shard::{Change, DiffError, Fetch, ReadError, Side, boundary_hash, threshold};
-use urd_types::tree::{self, Entry, Tree, TreeRoot, TreeShard};
+use urd_types::path::{Name, PathError, RepoPath};
+use urd_types::shard::{
+    Change, DiffError, Fetch, LayoutError, ReadError, Side, boundary_hash, threshold,
+};
+use urd_types::tree::{self, Entry, File, Rollup, Tree, TreePointer, TreeRoot, TreeShard};
 
 // A store that counts what it is asked for, and may fail or wait.
 
@@ -230,13 +235,16 @@ fn depth(stored: &Stored) -> usize {
     usize::from(root.level()) + 1
 }
 
-/// What comparing two lists of entries gives.
-fn compare_lists(before: &Tree, after: &Tree) -> Vec<(Name, Change<Entry>)> {
-    let names: BTreeSet<&Name> = before.entries.keys().chain(after.entries.keys()).collect();
-    names
-        .into_iter()
-        .filter_map(|name| {
-            let change = match (before.entries.get(name), after.entries.get(name)) {
+/// What comparing two maps gives: an item for each key whose value differs or is on one side
+/// only, in the order of keys.
+fn compare_maps<K: Ord + Clone, V: Copy + PartialEq>(
+    before: &BTreeMap<K, V>,
+    after: &BTreeMap<K, V>,
+) -> Vec<(K, Change<V>)> {
+    let keys: BTreeSet<&K> = before.keys().chain(after.keys()).collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            let change = match (before.get(key), after.get(key)) {
                 (Some(a), Some(b)) if a == b => return None,
                 (Some(&a), Some(&b)) => Change::Changed {
                     before: a,
@@ -246,9 +254,14 @@ fn compare_lists(before: &Tree, after: &Tree) -> Vec<(Name, Change<Entry>)> {
                 (None, Some(&b)) => Change::Added(b),
                 (None, None) => return None,
             };
-            Some((name.clone(), change))
+            Some((key.clone(), change))
         })
         .collect()
+}
+
+/// What comparing two lists of entries gives.
+fn compare_lists(before: &Tree, after: &Tree) -> Vec<(Name, Change<Entry>)> {
+    compare_maps(&before.entries, &after.entries)
 }
 
 /// Every item a comparison gives, and the error it ends with, if any.
@@ -706,4 +719,503 @@ fn the_errors_of_a_comparison_say_where_they_come_from() {
         assert_eq!(error.to_string(), text);
         assert!(error.source().is_some());
     }
+}
+
+/// The pointers of a sharded root.
+fn root_pointers(stored: &Stored) -> Vec<TreePointer> {
+    match TreeRoot::from_bytes(&stored.objects[&stored.id.hash()]).unwrap() {
+        TreeRoot::Sharded { pointers, .. } => pointers,
+        TreeRoot::Flat(_) => panic!("expected a sharded root"),
+    }
+}
+
+/// The entries of a node of level 0.
+fn shard_entries(objects: &Objects, pointer: &TreePointer) -> BTreeMap<Name, Entry> {
+    match TreeShard::from_bytes(&objects[&pointer.shard.hash()]).unwrap() {
+        TreeShard::Entries(entries) => entries,
+        TreeShard::Pointers { .. } => panic!("expected a node of level 0"),
+    }
+}
+
+/// Stores a node of level 0 holding `entries`, and returns the pointer to it, with its
+/// totals.
+fn put_shard(objects: &mut Objects, entries: BTreeMap<Name, Entry>) -> TreePointer {
+    let tree = Tree { entries };
+    let shard = TreeShard::Entries(tree.entries.clone());
+    objects.insert(shard.id().hash(), shard.to_bytes());
+    TreePointer {
+        first: tree.entries.keys().next().unwrap().clone(),
+        shard: shard.id(),
+        rollup: tree.rollup(),
+        count: tree.entries.len() as u64,
+        entries_size: tree
+            .entries
+            .iter()
+            .map(|(name, entry)| tree::entry_size(name, entry) as u64)
+            .sum(),
+    }
+}
+
+/// Stores a root of level 1 with `pointers`, and returns its id.
+fn put_root(objects: &mut Objects, pointers: Vec<TreePointer>) -> TreeId {
+    let root = TreeRoot::Sharded {
+        level: NonZeroU8::MIN,
+        pointers,
+    };
+    objects.insert(root.id().hash(), root.to_bytes());
+    root.id()
+}
+
+#[test]
+fn a_node_out_of_its_layout_where_the_two_differ_is_refused_on_its_side() {
+    let old = stored(generated(5_000));
+    assert_eq!(depth(&old), 2);
+    let pointers = root_pointers(&old);
+    // The other tree differs from the old one in the second node of level 0 only.
+    let other = changed(&old, pointers[1].first.as_str());
+    let mut objects = old.objects.clone();
+    objects.extend(other.objects.clone());
+
+    // A pointer that does not carry the totals of its node, against a node that differs.
+    let mut tampered = pointers.clone();
+    tampered[1].count += 1;
+    let wrong_totals = (
+        put_root(&mut objects, tampered),
+        other.id,
+        pointers[1].shard.hash(),
+        LayoutError::Totals,
+    );
+
+    // A node that is not the last of its level, and does not end at a cut: its last entry
+    // moved to the next node.
+    let mut first = shard_entries(&objects, &pointers[1]);
+    let mut second = shard_entries(&objects, &pointers[2]);
+    let (moved, entry) = first.pop_last().unwrap();
+    second.insert(moved, entry);
+    let mut tampered = pointers.clone();
+    tampered[1] = put_shard(&mut objects, first);
+    tampered[2] = put_shard(&mut objects, second);
+    let not_closed = (
+        put_root(&mut objects, tampered.clone()),
+        other.id,
+        tampered[1].shard.hash(),
+        LayoutError::NotClosed,
+    );
+
+    // A pointer to the node the old tree has there, under another first key: the two
+    // pointers name the same node, but not at the same place, so it is read, and refused.
+    let entries = shard_entries(&objects, &pointers[1]);
+    let mut tampered = pointers.clone();
+    tampered[1].first = entries.keys().nth(1).unwrap().clone();
+    let first_key = (
+        put_root(&mut objects, tampered),
+        old.id,
+        pointers[1].shard.hash(),
+        LayoutError::FirstKey,
+    );
+
+    for (wrong, against, hash, error) in [wrong_totals, not_closed, first_key] {
+        let error = ReadError::Layout { hash, error };
+        let mut store = Store::of(&objects);
+        let refused = DiffError::Read {
+            side: Side::Before,
+            error: error.clone(),
+        };
+        assert_eq!(
+            diff(Some(wrong), Some(against), &mut store).1,
+            Some(refused)
+        );
+        let mut store = Store::of(&objects);
+        let refused = DiffError::Read {
+            side: Side::After,
+            error,
+        };
+        assert_eq!(
+            diff(Some(against), Some(wrong), &mut store).1,
+            Some(refused)
+        );
+    }
+}
+
+// Trees to any depth.
+
+/// A tree as its set of files.
+type Files = BTreeMap<RepoPath, File>;
+
+fn path(s: &str) -> RepoPath {
+    RepoPath::new(s).unwrap()
+}
+
+/// The file of the `i`-th path of the generated trees.
+fn nth_file(i: u32) -> File {
+    File {
+        content: ContentId::of(&i.to_le_bytes()),
+        size: u64::from(i),
+        kind: FileKind::Regular,
+    }
+}
+
+/// Stores the tree of `files` in `objects`, and returns its id and totals.
+fn store_files(files: &Files, objects: &mut Objects) -> (TreeId, Rollup) {
+    let mut below: BTreeMap<Name, Files> = BTreeMap::new();
+    let mut tree = Tree::default();
+    for (path, file) in files {
+        match path.as_str().split_once('/') {
+            None => {
+                let entry = Entry::File {
+                    content: file.content,
+                    size: file.size,
+                    kind: file.kind,
+                };
+                tree.entries.insert(name(path.as_str()), entry);
+            }
+            Some((first, rest)) => {
+                let files = below.entry(name(first)).or_default();
+                files.insert(self::path(rest), *file);
+            }
+        }
+    }
+    for (name, files) in below {
+        let (tree_id, rollup) = store_files(&files, objects);
+        tree.entries.insert(
+            name,
+            Entry::Dir {
+                tree: tree_id,
+                rollup,
+            },
+        );
+    }
+    let id = tree.build(|object| {
+        objects.insert(object.hash, object.bytes);
+    });
+    (id, tree.rollup())
+}
+
+/// Every item a comparison of whole trees gives, and the error it ends with, if any.
+type FileOutcome = (Vec<(RepoPath, Change<File>)>, Option<DiffError<Failed>>);
+
+/// Compares the trees `before` and `after` file by file with `store`, to the end or the
+/// first error.
+fn diff_files(before: Option<TreeId>, after: Option<TreeId>, store: &mut Store) -> FileOutcome {
+    let mut diff = tree::diff_files_async(before, after, store);
+    let mut items = Vec::new();
+    loop {
+        match run(diff.next()).0 {
+            Some(Ok(item)) => items.push(item),
+            Some(Err(error)) => {
+                assert!(run(diff.next()).0.is_none());
+                return (items, Some(error));
+            }
+            None => return (items, None),
+        }
+    }
+}
+
+/// Stores two trees, compares them file by file both ways, and checks the law: the items are
+/// what comparing the two sets of files gives, and the function form gives them too. Returns
+/// the store, the two ids and the hashes the first comparison read.
+fn check_files(before: &Files, after: &Files) -> (Objects, TreeId, TreeId, Vec<Hash>) {
+    let mut objects = Objects::new();
+    let (a, _) = store_files(before, &mut objects);
+    let (b, _) = store_files(after, &mut objects);
+    let mut read = None;
+    for ((x, files_x), (y, files_y)) in [((a, before), (b, after)), ((b, after), (a, before))] {
+        let mut store = Store::of(&objects);
+        let (items, error) = diff_files(Some(x), Some(y), &mut store);
+        assert_eq!(error, None);
+        assert_eq!(items, compare_maps(files_x, files_y));
+        let function: Result<Vec<_>, _> =
+            tree::diff_files(Some(x), Some(y), |hash| objects.get(&hash).cloned()).collect();
+        assert_eq!(function, Ok(items));
+        read.get_or_insert(store.asked);
+    }
+    (objects, a, b, read.unwrap())
+}
+
+/// 100,000 files in 1,000 directories of 100: `dir000/f00000` to `dir999/f99999`.
+fn hundred_thousand_files() -> Files {
+    (0..100_000)
+        .map(|i| (path(&format!("dir{:03}/f{i:05}", i / 100)), nth_file(i)))
+        .collect()
+}
+
+/// `files` with the file at `at` changed.
+fn with_change(files: &Files, at: &str) -> Files {
+    let mut files = files.clone();
+    let file = files.get_mut(&path(at)).unwrap();
+    file.content = ContentId::of(file.content.hash().as_bytes());
+    files
+}
+
+#[test]
+fn one_file_changed_in_a_large_tree_reads_only_the_path_to_it() {
+    let before = hundred_thousand_files();
+    let after = with_change(&before, "dir500/f50000");
+    let (objects, a, b, read) = check_files(&before, &after);
+    // The two roots, flat, and the two trees of the directory that holds the file, flat.
+    let middle = |id: TreeId| match tree::lookup(id, "dir500", |hash| objects.get(&hash).cloned()) {
+        Ok(Some(Entry::Dir { tree, .. })) => tree.hash(),
+        other => panic!("{other:?}"),
+    };
+    let expected: BTreeSet<Hash> = [a.hash(), b.hash(), middle(a), middle(b)].into();
+    println!(
+        "one file of 100,000 in 1,000 directories: {} objects read",
+        read.len()
+    );
+    assert_eq!(read.iter().copied().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(read.len(), 4);
+
+    // The same, with a directory of 20,000 files on the path: three levels on each side.
+    let mut before = before;
+    before.extend((0..20_000).map(|i| (path(&format!("big/f{i}")), nth_file(i))));
+    let after = with_change(&before, "big/f12345");
+    let (objects, a, b, read) = check_files(&before, &after);
+    let big = |id: TreeId| match tree::lookup(id, "big", |hash| objects.get(&hash).cloned()) {
+        Ok(Some(Entry::Dir { tree, .. })) => tree,
+        other => panic!("{other:?}"),
+    };
+    let (big_a, big_b) = (big(a), big(b));
+    let mut expected: BTreeSet<Hash> = nodes(big_a, &objects)
+        .symmetric_difference(&nodes(big_b, &objects))
+        .copied()
+        .collect();
+    assert_eq!(expected.len(), 6);
+    expected.extend([a.hash(), b.hash()]);
+    println!(
+        "one file in a directory of 20,000: {} objects read",
+        read.len()
+    );
+    assert_eq!(read.iter().copied().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(read.len(), 8);
+}
+
+#[test]
+fn files_that_become_directories_and_back() {
+    let file = nth_file(1);
+    let before: Files = [("a", file), ("a.b", file), ("c/d", file)]
+        .into_iter()
+        .map(|(at, file)| (path(at), file))
+        .collect();
+    let after: Files = [("a/z", file), ("a.b", file), ("c", file)]
+        .into_iter()
+        .map(|(at, file)| (path(at), file))
+        .collect();
+    let (objects, a, b, _) = check_files(&before, &after);
+    // The file comes before the files of the directory at its name, and these come before
+    // `a.b`, though `.` sorts before `/`.
+    let mut store = Store::of(&objects);
+    let expected = vec![
+        (path("a"), Change::Removed(file)),
+        (path("a/z"), Change::Added(file)),
+        (path("c"), Change::Added(file)),
+        (path("c/d"), Change::Removed(file)),
+    ];
+    assert_eq!(diff_files(Some(a), Some(b), &mut store), (expected, None));
+
+    // A file that becomes a large directory, and back.
+    let before: Files = [(path("x"), file), (path("y"), file)].into();
+    let mut after: Files = (0..20_000)
+        .map(|i| (path(&format!("x/f{i}")), nth_file(i)))
+        .collect();
+    after.insert(path("y"), file);
+    check_files(&before, &after);
+}
+
+#[test]
+fn equal_trees_and_directories_with_one_tree_read_nothing_below() {
+    let files = hundred_thousand_files();
+    let mut objects = Objects::new();
+    let (id, _) = store_files(&files, &mut objects);
+    let mut store = Store::of(&objects);
+    assert_eq!(
+        diff_files(Some(id), Some(id), &mut store),
+        (Vec::new(), None)
+    );
+    assert_eq!(diff_files(None, None, &mut store), (Vec::new(), None));
+    assert_eq!(store.asked, []);
+
+    // Two entries with the same tree are the same, whatever their totals say: a comparison
+    // of entries tells them apart, one of files does not go into them. The tree is not even
+    // in the store.
+    let inside = TreeId::of(b"not stored");
+    let entry = |files| Entry::Dir {
+        tree: inside,
+        rollup: Rollup {
+            files,
+            dirs: 0,
+            bytes: 0,
+        },
+    };
+    let a = stored(Tree {
+        entries: [(name("d"), entry(1))].into(),
+    });
+    let b = stored(Tree {
+        entries: [(name("d"), entry(2))].into(),
+    });
+    let mut objects = a.objects.clone();
+    objects.extend(b.objects.clone());
+    let mut store = Store::of(&objects);
+    let (items, error) = diff(Some(a.id), Some(b.id), &mut store);
+    assert_eq!((items.len(), error), (1, None));
+    let mut store = Store::of(&objects);
+    assert_eq!(
+        diff_files(Some(a.id), Some(b.id), &mut store),
+        (Vec::new(), None)
+    );
+    assert_eq!(store.asked, [a.id.hash(), b.id.hash()]);
+}
+
+#[test]
+fn skipping_a_directory_reads_no_more_of_it() {
+    let mut before: Files = (0..20_000)
+        .map(|i| (path(&format!("big/f{i:05}")), nth_file(i)))
+        .collect();
+    before.insert(path("z"), nth_file(0));
+    let after = with_change(
+        &with_change(&with_change(&before, "big/f00000"), "big/f19999"),
+        "z",
+    );
+    let (objects, a, b, read) = check_files(&before, &after);
+    let mut store = Store::of(&objects);
+    let mut diff = tree::diff_files_async(Some(a), Some(b), &mut store);
+    let (first, _) = run(diff.next()).0.unwrap().unwrap();
+    assert_eq!(first, path("big/f00000"));
+    diff.skip_directory();
+    let (next, _) = run(diff.next()).0.unwrap().unwrap();
+    assert_eq!(next, path("z"));
+    assert!(run(diff.next()).0.is_none());
+    // The nodes of `big` that hold its last entries were not read.
+    assert!(store.asked.len() < read.len());
+    println!(
+        "{} objects read instead of {}",
+        store.asked.len(),
+        read.len()
+    );
+
+    // A skip before any item skips the whole tree, unread.
+    let mut asked = 0;
+    let mut diff = tree::diff_files(Some(a), Some(b), |hash| {
+        asked += 1;
+        objects.get(&hash).cloned()
+    });
+    diff.skip_directory();
+    assert!(diff.next().is_none());
+    drop(diff);
+    assert_eq!(asked, 0);
+}
+
+#[test]
+fn a_file_whose_path_is_too_long_is_an_error() {
+    // Directories of 250-byte names, 17 deep: a file at the bottom has a path of more than
+    // 4,096 bytes, which no changeset can make; an empty directory there is no file.
+    let long = name(&"x".repeat(250));
+    for bottom in [
+        Tree {
+            entries: [(
+                name("f"),
+                Entry::File {
+                    content: ContentId::of(b"f"),
+                    size: 1,
+                    kind: FileKind::Regular,
+                },
+            )]
+            .into(),
+        },
+        Tree::default(),
+    ] {
+        let mut objects = Objects::new();
+        let mut top = bottom.clone();
+        let mut id = top.build(|object| {
+            objects.insert(object.hash, object.bytes);
+        });
+        for _ in 0..17 {
+            let rollup = top.rollup();
+            top = Tree {
+                entries: [(long.clone(), Entry::Dir { tree: id, rollup })].into(),
+            };
+            id = top.build(|object| {
+                objects.insert(object.hash, object.bytes);
+            });
+        }
+        let mut store = Store::of(&objects);
+        let (items, error) = diff_files(None, Some(id), &mut store);
+        assert_eq!(items, []);
+        if bottom.entries.is_empty() {
+            assert_eq!(error, None);
+        } else {
+            assert_eq!(
+                error,
+                Some(DiffError::Path(PathError::TooLong { len: 17 * 251 - 1 }))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_missing_directory_is_refused_on_its_side() {
+    let before = hundred_thousand_files();
+    let after = with_change(&before, "dir500/f50000");
+    let (objects, a, b, _) = check_files(&before, &after);
+    let middle = |id: TreeId| match tree::lookup(id, "dir500", |hash| objects.get(&hash).cloned()) {
+        Ok(Some(Entry::Dir { tree, .. })) => tree.hash(),
+        other => panic!("{other:?}"),
+    };
+    for (side, hash) in [(Side::Before, middle(a)), (Side::After, middle(b))] {
+        let mut store = Store::of(&objects);
+        store.objects.remove(&hash);
+        let (_, error) = diff_files(Some(a), Some(b), &mut store);
+        assert_eq!(
+            error,
+            Some(DiffError::Read {
+                side,
+                error: ReadError::Missing(hash)
+            })
+        );
+    }
+}
+
+#[test]
+fn a_comparison_of_trees_fails_at_any_fetch_and_waits_as_the_store_makes_it() {
+    let mut before = hundred_thousand_files();
+    before.extend((0..20_000).map(|i| (path(&format!("big/f{i}")), nth_file(i))));
+    let mut after = with_change(&before, "big/f12345");
+    after = with_change(&after, "dir123/f12345");
+    after.insert(path("dir500/new"), nth_file(1));
+    after.remove(&path("dir999/f99999"));
+    let (objects, a, b, read) = check_files(&before, &after);
+    let all = compare_maps(&before, &after);
+    for n in 0..read.len() {
+        let mut store = Store {
+            fail_at: Some(n),
+            ..Store::of(&objects)
+        };
+        let (items, error) = diff_files(Some(a), Some(b), &mut store);
+        assert_eq!(error, Some(DiffError::Fetch(Failed(n))));
+        assert_eq!(store.asked.len(), n + 1, "nothing is read after a failure");
+        assert_eq!(items[..], all[..items.len()]);
+    }
+    let mut store = Store {
+        wait: true,
+        ..Store::of(&objects)
+    };
+    let mut comparison = tree::diff_files_async(Some(a), Some(b), &mut store);
+    let (mut items, mut waits) = (Vec::new(), 0);
+    loop {
+        let (item, waited) = run(comparison.next());
+        waits += waited;
+        match item {
+            Some(item) => items.push(item.unwrap()),
+            None => break,
+        }
+    }
+    assert_eq!(items, all);
+    assert_eq!(waits, read.len());
+}
+
+#[test]
+fn the_future_of_a_comparison_of_trees_is_send_when_the_store_is() {
+    fn is_send<T: Send>(_: &T) {}
+    let stored = stored(generated(100));
+    let mut comparison = tree::diff_files_async(None, Some(stored.id), Store::of(&stored.objects));
+    is_send(&comparison.next());
 }
