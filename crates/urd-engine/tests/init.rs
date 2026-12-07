@@ -127,6 +127,21 @@ fn another_format_is_refused_with_what_was_found_by_open_and_by_init() {
 }
 
 #[test]
+fn a_format_is_its_exact_bytes() {
+    run(async {
+        // Each starts like format 1, or is it with a byte more or less: none is format 1.
+        for value in [&b"10"[..], b"1 ", b"1\0", b" 1", b""] {
+            let meta = MemMeta::new();
+            put_format(&meta, value).await;
+            let opened = Engine::open(Clock::new(), MemObjects::new(), meta.clone()).await;
+            assert_eq!(unknown(opened.unwrap_err()), value, "{value:?}");
+            let made = Engine::init(Clock::new(), MemObjects::new(), meta).await;
+            assert_eq!(unknown(made.unwrap_err()), value, "{value:?}");
+        }
+    });
+}
+
+#[test]
 fn an_unknown_format_is_cut_to_64_bytes() {
     run(async {
         let meta = MemMeta::new();
