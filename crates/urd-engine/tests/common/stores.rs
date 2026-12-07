@@ -397,3 +397,62 @@ impl<M: MetaBackend> MetaBackend for CountingMeta<M> {
         self.inner.scan(range, limit)
     }
 }
+
+/// A store that gives other bytes for one object: what a disk that went bad would give.
+#[derive(Clone)]
+pub struct Swapped<B> {
+    pub inner: B,
+    swap: Arc<Mutex<Option<(Hash, Stored)>>>,
+}
+
+impl<B> Swapped<B> {
+    pub fn new(inner: B) -> Self {
+        Self {
+            inner,
+            swap: Arc::default(),
+        }
+    }
+
+    /// From now on, the object `id` is read as `stored`.
+    pub fn swap(&self, id: Hash, stored: Stored) {
+        *self.swap.lock().unwrap() = Some((id, stored));
+    }
+}
+
+impl<B: ObjectBackend> ObjectBackend for Swapped<B> {
+    fn put(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
+        self.inner.put(ty, id, bytes)
+    }
+
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        let swapped = self.swap.lock().unwrap().clone();
+        match swapped {
+            Some((swapped, stored)) if swapped == id => Ok(Some(stored)),
+            _ => self.inner.get(id).await,
+        }
+    }
+
+    fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.inner.has(id)
+    }
+
+    fn set_record(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send {
+        self.inner.set_record(key, value)
+    }
+
+    fn record(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
+        self.inner.record(key)
+    }
+}

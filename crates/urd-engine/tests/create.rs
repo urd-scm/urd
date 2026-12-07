@@ -7,17 +7,19 @@ mod common;
 
 use std::collections::BTreeMap;
 
+use common::stores::Swapped;
 use common::{
-    EPOCH_MILLIS, MemEngine, Repo, build_changes, changes, changeset, content, copy, default_ws,
-    encoded, path, put_all, refusal, refused, run, tree_refused, write, ws,
+    Clock, EPOCH_MILLIS, MemEngine, Repo, build_changes, changes, changeset, content, copy,
+    default_ws, encoded, path, put_all, refusal, refused, run, tree_refused, write, ws,
 };
-use urd_derive::Refusal as TreeRefusal;
+use urd_derive::{GraphRecord, Refusal as TreeRefusal, RootTree, derive};
 use urd_engine::state::{Cause, Move, encode_head, index_key, log_prefix, workspace_key};
 use urd_engine::{
-    ChangesetRefusal, Created, Error, MAX_BATCH, Refusal, RepoApi, Workspace, WorkspaceName,
+    ChangesetRefusal, Created, Damage, Engine, Error, MAX_BATCH, Refusal, RepoApi, Workspace,
+    WorkspaceName,
 };
-use urd_meta::append_key;
-use urd_store::{ObjectBackend, ObjectBackendExt};
+use urd_meta::{MemMeta, append_key};
+use urd_store::{MemObjects, ObjectBackend, ObjectBackendExt, Stored};
 use urd_types::Hash;
 use urd_types::changeset::{
     Changeset, FileChange, FileChangeList, FileChanges, FileKind, check_file_changes,
@@ -26,6 +28,7 @@ use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::RepoPath;
+use urd_types::shard::ReadError;
 
 /// Puts the contents `bytes` through the engine.
 async fn put(engine: &MemEngine, bytes: &[&[u8]]) {
@@ -542,6 +545,38 @@ fn a_parent_unknown_or_stored_but_not_known_is_refused() {
 }
 
 #[test]
+fn a_parent_known_without_its_index_entry_is_given_it_with_its_child() {
+    run(async {
+        let repo = Repo::new().await;
+        // Stored and derived, and not indexed: what a crash between the two leaves.
+        let parent = changeset(&[], BTreeMap::new(), 1);
+        let (bytes, parent_id) = encoded(&parent);
+        repo.objects
+            .put(ObjectType::Changeset, parent_id.hash(), bytes)
+            .await
+            .unwrap();
+        derive::<RootTree, _>(&repo.objects, parent_id)
+            .await
+            .unwrap();
+        derive::<GraphRecord, _>(&repo.objects, parent_id)
+            .await
+            .unwrap();
+        let indexed = |dump: &[(Vec<u8>, Vec<u8>, u64)], id: ChangesetId| {
+            dump.iter().any(|(key, _, _)| *key == index_key(id))
+        };
+        assert!(!indexed(&repo.dump().await, parent_id));
+
+        let child = changeset(&[parent_id], BTreeMap::new(), 2);
+        create(&repo.engine, &default_ws(), &[&child], 1)
+            .await
+            .unwrap();
+        let dump = repo.dump().await;
+        assert!(indexed(&dump, parent_id), "the parent has no index entry");
+        assert!(indexed(&dump, id_of(&child)));
+    });
+}
+
+#[test]
 fn a_parent_earlier_in_the_batch_is_known_but_a_later_one_is_not() {
     run(async {
         let repo = Repo::new().await;
@@ -717,6 +752,51 @@ fn a_sharded_list_out_of_its_layout_is_refused_with_the_reader_s_error() {
             refusal(result),
             refused(0, id_of(&small), ChangesetRefusal::ChangeList(expected))
         );
+    });
+}
+
+#[test]
+fn a_node_of_a_list_that_the_store_gives_wrong_is_damage_not_a_refusal() {
+    run(async {
+        let objects = Swapped::new(MemObjects::new());
+        let (engine, _) = Engine::init(Clock::new(), objects.clone(), MemMeta::new())
+            .await
+            .unwrap();
+        let (big, nodes, contents) = sharded(3000);
+        put_all(&engine, &contents).await;
+        engine
+            .put_change_lists(nodes.iter().map(|(_, b)| b.clone()).collect())
+            .await
+            .unwrap();
+        let FileChanges::Sharded(top) = big.file_changes else {
+            unreachable!()
+        };
+        // Each node was checked when it was put: the store giving another node's bytes is
+        // the store's fault, not the caller's.
+        let (second, _) = &nodes[1];
+        objects.swap(
+            second.hash(),
+            Stored {
+                ty: ObjectType::FileChangeList,
+                bytes: nodes[0].1.clone(),
+            },
+        );
+        let result = engine
+            .create_changesets(&default_ws(), vec![big.to_bytes()], 1)
+            .await;
+        match result {
+            Err(Error::Damaged(damage)) => match *damage {
+                Damage::ChangeList {
+                    top: found,
+                    error: ReadError::WrongHash(hash),
+                } => {
+                    assert_eq!(found, top);
+                    assert_eq!(hash, second.hash());
+                }
+                other => panic!("other damage: {other:?}"),
+            },
+            other => panic!("not damage: {other:?}"),
+        }
     });
 }
 

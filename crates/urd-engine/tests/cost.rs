@@ -262,3 +262,33 @@ fn a_creation_reads_what_its_changes_touch_not_the_tree_nor_the_history() {
         }
     });
 }
+
+#[test]
+fn contents_named_by_several_files_of_a_changeset_are_read_once() {
+    run(async {
+        let objects = Counting::new(MemObjects::new());
+        let meta = CountingMeta::new(MemMeta::new());
+        let (engine, _) = Engine::init(Clock::new(), objects.clone(), meta.clone())
+            .await
+            .unwrap();
+        put(&engine, 0..2).await;
+        let changes = [
+            (path("a"), write(0)),
+            (path("b/c"), write(1)),
+            (path("b/d"), write(0)),
+            (path("e"), write(0)),
+        ]
+        .into();
+        let made = changeset(&[], changes, 0);
+        objects.take();
+        create(&engine, vec![made.to_bytes()]).await;
+        let log = objects.take();
+        let read: Vec<_> = log
+            .gets
+            .iter()
+            .filter(|(_, ty)| *ty == Some(ObjectType::Content))
+            .map(|(hash, _)| *hash)
+            .collect();
+        assert_eq!(read.len(), 2, "{read:?}");
+    });
+}
