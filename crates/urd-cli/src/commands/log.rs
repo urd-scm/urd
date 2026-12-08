@@ -234,3 +234,28 @@ fn parse_all(texts: &[String]) -> Result<Vec<(&str, revision::Revision)>, Failur
         .map(|text| Ok((text.as_str(), revision::revision(text)?)))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(n: u8) -> Vec<ChangesetId> {
+        (0..n)
+            .map(|byte| ChangesetId::from_hash(urd_types::Hash::from_bytes([byte; 32])))
+            .collect()
+    }
+
+    #[test]
+    fn the_command_that_goes_on_is_spelled_for_eight_revisions_or_fewer() {
+        let (include, exclude) = (ids(5), ids(3));
+        let line = more_follow(&include, &exclude, Some(10));
+        assert!(line.starts_with(&format!("more changesets follow: `urd log {} ", include[0])));
+        assert_eq!(line.matches(" --exclude ").count(), 3, "{line}");
+        assert!(line.ends_with(" --limit 10` shows the next"), "{line}");
+        assert_eq!(
+            more_follow(&ids(6), &ids(3), Some(10)),
+            "more changesets follow: `urd log --json` with the same revisions and --limit \
+             gives the range that goes on, in `rest`"
+        );
+    }
+}
