@@ -11,6 +11,7 @@
 mod support;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use support::history::{self, Files, path};
@@ -32,7 +33,7 @@ const MILLIS: i64 = 1_796_734_991_250;
 /// parent's being `base`).
 fn full(parents: &[ChangesetId], base: &Files, files: &Files) -> (ChangesetId, Vec<u8>) {
     let (_, bytes, nodes) = history::encode(parents, base, files, &history::Meta::message("x"));
-    assert!(nodes.is_empty());
+    assert_eq!(nodes.len(), 0);
     let mut changeset = Changeset::from_bytes(&bytes).unwrap();
     changeset.author = Person {
         name: "Ada \"the first\" Lovelace".to_owned(),
@@ -50,7 +51,7 @@ fn full(parents: &[ChangesetId], base: &Files, files: &Files) -> (ChangesetId, V
         millis: MILLIS + 1000,
         offset_minutes: -300,
     });
-    changeset.message = "Title\n\nA body,\non two lines.".to_owned();
+    "Title\n\nA body,\non two lines.".clone_into(&mut changeset.message);
     changeset.change_id = Some(ChangeId::from_bytes([0x01; 16]));
     changeset.provenance = Some(Provenance {
         agent: "an-agent/1.0".to_owned(),
@@ -323,7 +324,7 @@ fn failure(code: &str, exit: u8, message: &str, hint: Option<&str>, details: &st
     });
     let mut err = format!("urd: {message}\n");
     for line in hint.unwrap_or_default().lines() {
-        err += &format!("hint: {line}\n");
+        let _ = writeln!(err, "hint: {line}");
     }
     failed_json(
         match exit {

@@ -272,8 +272,10 @@ impl Model {
     }
 
     fn files(&self, at: Option<usize>) -> Files {
-        at.map(|at| self.specs[at].files.clone())
-            .unwrap_or_default()
+        match at {
+            Some(at) => self.specs[at].files.clone(),
+            None => Files::new(),
+        }
     }
 }
 
@@ -405,6 +407,10 @@ fn without_trees(mut document: Value) -> Value {
 
 /// The line of `question`, with `--json`, and what the model says it gives: the parts of
 /// the document it knows, or a failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm for each command, side by side"
+)]
 fn ask(model: &Model, question: &Question) -> (Vec<String>, Result<Value, Failed>) {
     let doc_limit = |limit: Option<usize>| limit.unwrap_or(100);
     let mut line: Vec<String> = Vec::new();
@@ -603,11 +609,10 @@ async fn make(env: &SimEnv, specs: Vec<Spec>) -> Model {
     let mut graph = Graph::new();
     for (i, spec) in specs.iter().enumerate() {
         let parents: Vec<ChangesetId> = spec.parents.iter().map(|&at| ids[at]).collect();
-        let base = spec
-            .parents
-            .first()
-            .map(|&at| specs[at].files.clone())
-            .unwrap_or_default();
+        let base = match spec.parents.first() {
+            Some(&at) => specs[at].files.clone(),
+            None => Files::new(),
+        };
         let id = history::make(
             &opened.engine,
             &parents,
@@ -711,7 +716,7 @@ fn after_last(line: &[String], document: &Value, list: &str) -> Option<Vec<Strin
     if document["more"] != true {
         return None;
     }
-    let last = document[list].as_array().unwrap().last().unwrap()["path"]
+    let final_path = document[list].as_array().unwrap().last().unwrap()["path"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -719,7 +724,7 @@ fn after_last(line: &[String], document: &Value, list: &str) -> Option<Vec<Strin
     if let Some(at) = line.iter().position(|word| word == "--after") {
         line.drain(at..at + 2);
     }
-    line.extend(["--after".to_owned(), last]);
+    line.extend(["--after".to_owned(), final_path]);
     Some(line)
 }
 

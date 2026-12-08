@@ -119,13 +119,9 @@ const PATCH_OPTIONS: &str = concat!(
     r#"{"long":"context","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"Show N unchanged lines around each change, instead of 3"}"#,
 );
 
-const SHOW_NODE_START: &str = concat!(
-    r#"{"name":"show","about":"Show a changeset, and what it changed against its first parent","options":["#,
-);
+const SHOW_NODE_START: &str = r#"{"name":"show","about":"Show a changeset, and what it changed against its first parent","options":["#;
 
-const SHOW_NODE_END: &str = concat!(
-    r#"],"arguments":[{"name":"REVISION","required":false,"repeats":false,"help":"The changeset to show: @ if none is given"}],"commands":[]}"#,
-);
+const SHOW_NODE_END: &str = r#"],"arguments":[{"name":"REVISION","required":false,"repeats":false,"help":"The changeset to show: @ if none is given"}],"commands":[]}"#;
 
 const DIFF_NODE_START: &str = concat!(
     r#"{"name":"diff","about":"Show what differs between two changesets, or between one and the files on disk","options":["#,

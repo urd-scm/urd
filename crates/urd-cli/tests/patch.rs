@@ -11,6 +11,10 @@ const REGULAR: FileKind = FileKind::Regular;
 const EXECUTABLE: FileKind = FileKind::Executable;
 const LINK: FileKind = FileKind::Symlink;
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "a side of a patch is an option: the cases write it in place of one"
+)]
 fn side(kind: FileKind, bytes: &[u8]) -> Option<Side<'_>> {
     Some(Side { kind, bytes })
 }
