@@ -125,18 +125,17 @@ async fn failing_at(env: &SimEnv, w: &Path, n: Option<u64>) -> Vec<(Vec<u8>, Str
         let mut warnings = Vec::new();
         let written = {
             let mut parts = Parts::new(&mut out);
-            match command {
-                "log" => {
-                    log::write(
-                        &engine,
-                        &location,
-                        &LogArgs::default(),
-                        &mut parts,
-                        &mut warnings,
-                    )
-                    .await
-                }
-                _ => {
+            if command == "log" {
+                log::write(
+                    &engine,
+                    &location,
+                    &LogArgs::default(),
+                    &mut parts,
+                    &mut warnings,
+                )
+                .await
+            } else {
+                {
                     let args = DiffArgs {
                         from: Some("@~2".to_owned()),
                         to: (command == "diff").then(|| "@".to_owned()),
@@ -191,7 +190,7 @@ fn a_store_that_fails_at_any_call_leaves_a_prefix_and_the_failure() {
         let mut partial = 0;
         for (index, (out, err, exit, calls)) in whole.iter().enumerate() {
             assert_eq!((err.as_str(), *exit), ("", Exit::Ok));
-            assert!(!out.is_empty());
+            assert_ne!(out.len(), 0);
             for n in 0..*calls {
                 let (failed_out, failed_err, failed_exit, _) =
                     failing_at(&env, &w, Some(n)).await.swap_remove(index);

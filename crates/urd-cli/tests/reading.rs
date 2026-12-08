@@ -11,6 +11,7 @@
 
 mod support;
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use support::history::{self, Files, Meta, path};
@@ -40,9 +41,10 @@ fn person(id: ChangesetId, changeset: &Changeset) -> String {
         } else {
             parents.join(" ")
         };
-        text += &format!("parents   {parents}\n");
+        let _ = writeln!(text, "parents   {parents}");
     }
-    text += &format!(
+    let _ = write!(
+        text,
         "author    {} <{}>\ndate      {}\n\n",
         changeset.author.name,
         changeset.author.email,
@@ -52,7 +54,7 @@ fn person(id: ChangesetId, changeset: &Changeset) -> String {
         if line.is_empty() {
             text.push('\n');
         } else {
-            text += &format!("    {line}\n");
+            let _ = writeln!(text, "    {line}");
         }
     }
     text + "\n"
@@ -124,6 +126,10 @@ fn no_history_err(text: &str) -> String {
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one story, from a new repository to a merge, each step on the state the last left"
+)]
 async fn scenarios<E: Env>(env: E, root: PathBuf) {
     let me = identity();
     let none = no_vars();

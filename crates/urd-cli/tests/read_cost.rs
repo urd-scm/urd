@@ -143,6 +143,10 @@ fn log_of_a_page_reads_the_page_and_a_person_asks_bounded_pages() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the costs of one tree of 10,000 files, made once"
+)]
 fn diff_and_ls_read_what_differs_and_what_they_give() {
     let (diff_calls, json_calls, ls_calls, ls_entries) = in_sim(|env| async move {
         let w = PathBuf::from("/w");
