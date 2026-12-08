@@ -35,7 +35,7 @@ use urd_types::hash::{Domain, Hash};
 use urd_types::id::ContentId;
 use urd_types::path::RepoPath;
 
-use crate::Planted;
+use crate::{NO_BUG, Planted};
 
 /// What each file of a working copy looked like when it was last read, and what it held:
 /// the shortcut that lets a status skip reading the files that did not change.
@@ -184,7 +184,7 @@ impl StatCache {
     ///
     /// Only if the disk fails.
     pub async fn load<E: Env>(env: &E, path: &Path) -> io::Result<Self> {
-        Self::load_planted(env, path, Planted::default()).await
+        Self::load_planted(env, path, NO_BUG).await
     }
 
     /// [`StatCache::load`], with a deliberate bug (feature `bugs`, for tests only).
@@ -216,7 +216,7 @@ impl StatCache {
     /// If `path` names no file, or the disk fails. After an error, the file may be the old
     /// one or the new one.
     pub async fn save<E: Env>(&self, env: &E, path: &Path) -> io::Result<()> {
-        self.save_planted(env, path, Planted::default()).await
+        self.save_planted(env, path, NO_BUG).await
     }
 
     /// [`StatCache::save`], with a deliberate bug (feature `bugs`, for tests only).
@@ -509,16 +509,16 @@ mod tests {
         for boot in [None, Some(boot(0)), Some(boot(u8::MAX))] {
             let entries = sample();
             let bytes = encode(boot, &entries);
-            assert_eq!(decode(&bytes, Planted::default()), Some((boot, entries)));
+            assert_eq!(decode(&bytes, NO_BUG), Some((boot, entries)));
             let empty = BTreeMap::new();
             let bytes = encode(boot, &empty);
-            assert_eq!(decode(&bytes, Planted::default()), Some((boot, empty)));
+            assert_eq!(decode(&bytes, NO_BUG), Some((boot, empty)));
         }
     }
 
     #[test]
     fn a_cache_vouches_only_in_the_boot_it_was_read_in() {
-        let none = Planted::default();
+        let none = NO_BUG;
         let mut cache = StatCache::new();
         cache.replace(sample(), Some(boot(7)));
         assert!(cache.read_in(Some(boot(7)), none));
@@ -594,10 +594,7 @@ mod tests {
             },
         );
         assert_eq!(encode(Some(boot(6)), &entries), frozen());
-        assert_eq!(
-            decode(&frozen(), Planted::default()),
-            Some((Some(boot(6)), entries))
-        );
+        assert_eq!(decode(&frozen(), NO_BUG), Some((Some(boot(6)), entries)));
     }
 
     #[test]
@@ -614,7 +611,7 @@ mod tests {
         old.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let checksum = Hash::of(Domain::Content, &old);
         old.extend_from_slice(checksum.as_bytes());
-        assert_eq!(decode(&old, Planted::default()), None);
+        assert_eq!(decode(&old, NO_BUG), None);
     }
 
     #[test]
@@ -636,11 +633,7 @@ mod tests {
     fn a_file_cut_short_anywhere_is_no_cache() {
         let bytes = encode(Some(boot(3)), &sample());
         for len in 0..bytes.len() {
-            assert_eq!(
-                decode(&bytes[..len], Planted::default()),
-                None,
-                "cut at {len}"
-            );
+            assert_eq!(decode(&bytes[..len], NO_BUG), None, "cut at {len}");
         }
     }
 
@@ -650,7 +643,7 @@ mod tests {
         for at in 0..bytes.len() {
             let mut damaged = bytes.clone();
             damaged[at] ^= 0x10;
-            assert_eq!(decode(&damaged, Planted::default()), None, "byte {at}");
+            assert_eq!(decode(&damaged, NO_BUG), None, "byte {at}");
         }
     }
 
@@ -665,7 +658,7 @@ mod tests {
 
     #[test]
     fn a_file_of_another_version_or_kind_is_no_cache() {
-        let none = Planted::default();
+        let none = NO_BUG;
         for version in [0, 1, 3] {
             let other = changed(frozen(), 8, version);
             assert_eq!(decode(&other, none), None, "version {version}");
@@ -700,7 +693,7 @@ mod tests {
         bytes.extend_from_slice(&two[header + 8..two.len() - Hash::LEN]);
         let checksum = Hash::of(Domain::Content, &bytes);
         bytes.extend_from_slice(checksum.as_bytes());
-        assert_eq!(decode(&bytes, Planted::default()), None);
+        assert_eq!(decode(&bytes, NO_BUG), None);
     }
 
     /// What the system says of a file that `entry` describes, `shift` later.
@@ -733,7 +726,7 @@ mod tests {
     fn an_entry_vouches_only_for_its_kind_length_and_time() {
         let entry = checked_at(2000);
         let dir = Some(at(500, 0));
-        let none = Planted::default();
+        let none = NO_BUG;
         assert!(entry.vouches_for(&seen(&entry, Duration::ZERO), dir, SETTLE, none));
         // 100 ns: the finest step of a file's time that Windows keeps.
         let later = seen(&entry, Duration::from_nanos(100));
@@ -752,7 +745,7 @@ mod tests {
 
     #[test]
     fn an_entry_vouches_once_settled_after_its_file_and_its_directory() {
-        let none = Planted::default();
+        let none = NO_BUG;
         let dir = Some(at(1000, 0));
         // The file's time is second 1000: settled from second 1120 on.
         let unsettled = checked_at(1119);
@@ -777,7 +770,7 @@ mod tests {
 
     #[test]
     fn an_entry_with_an_id_vouches_only_for_that_file_whatever_its_directory() {
-        let none = Planted::default();
+        let none = NO_BUG;
         let id = |n| Some(FileId::from_bytes([n; 16]));
         let entry = Entry {
             id: id(1),
