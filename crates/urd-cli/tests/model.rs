@@ -39,7 +39,9 @@ use urd_wc::Change;
 const PATHS: [&str; 8] = ["a", "b", "d/x", "d/y", "d/e/z", "d.x", "f", "f/g"];
 
 /// The paths that the questions name: those of files and directories, and one of nothing.
-const NAMED: [&str; 10] = ["a", "b", "d", "d/e", "d/x", "d/e/z", "d.x", "f", "f/g", "zz"];
+const NAMED: [&str; 10] = [
+    "a", "b", "d", "d/e", "d/x", "d/e/z", "d.x", "f", "f/g", "zz",
+];
 
 const CONTENTS: [&[u8]; 4] = [b"", b"1\n", b"1\n2\n", b"\xff\n"];
 
@@ -156,7 +158,11 @@ fn limit() -> impl Strategy<Value = Option<usize>> {
 
 fn question() -> impl Strategy<Value = Question> {
     prop_oneof![
-        (prop::collection::vec(rev(), 0..3), prop::collection::vec(rev(), 0..2), limit())
+        (
+            prop::collection::vec(rev(), 0..3),
+            prop::collection::vec(rev(), 0..2),
+            limit()
+        )
             .prop_map(|(revisions, exclude, limit)| Question::Log {
                 revisions,
                 exclude,
@@ -169,14 +175,18 @@ fn question() -> impl Strategy<Value = Question> {
                 limit
             }
         ),
-        (prop::option::of(rev()), rev(), prop::option::of(named()), limit()).prop_map(
-            |(from, to, after, limit)| Question::Diff {
+        (
+            prop::option::of(rev()),
+            rev(),
+            prop::option::of(named()),
+            limit()
+        )
+            .prop_map(|(from, to, after, limit)| Question::Diff {
                 from,
                 to,
                 after,
                 limit
-            }
-        ),
+            }),
         (
             rev(),
             prop::option::of(named()),
@@ -262,7 +272,8 @@ impl Model {
     }
 
     fn files(&self, at: Option<usize>) -> Files {
-        at.map(|at| self.specs[at].files.clone()).unwrap_or_default()
+        at.map(|at| self.specs[at].files.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -307,7 +318,10 @@ fn changes(was: &Files, now: &Files, after: Option<&RepoPath>, limit: usize) -> 
         })
         .collect();
     let more = entries.len() > limit;
-    (Value::Array(entries.into_iter().take(limit).collect()), more)
+    (
+        Value::Array(entries.into_iter().take(limit).collect()),
+        more,
+    )
 }
 
 /// The entries of the listing of `dir` (the top if `None`) in `files`, without the ids of
@@ -371,7 +385,10 @@ fn listing(
         .map(|(_, entry)| entry)
         .collect();
     let more = entries.len() > limit;
-    Ok((Value::Array(entries.into_iter().take(limit).collect()), more))
+    Ok((
+        Value::Array(entries.into_iter().take(limit).collect()),
+        more,
+    ))
 }
 
 /// A document without the ids of the trees of directories, which the model does not know.
@@ -504,10 +521,7 @@ fn ask(model: &Model, question: &Question) -> (Vec<String>, Result<Value, Failed
                 Ok(json!({"entries": entries, "more": more}))
             })()
         }
-        Question::Cat {
-            revision,
-            path: at,
-        } => {
+        Question::Cat { revision, path: at } => {
             let at = path(NAMED[*at]);
             line.extend(["cat".to_owned(), format!("{}:{at}", model.text(*revision))]);
             (|| {

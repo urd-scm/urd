@@ -116,7 +116,8 @@ fn tree() -> impl Strategy<Value = Files> {
 
 /// The system path of `path` under `dir`.
 fn at(dir: &Path, path: &RepoPath) -> PathBuf {
-    path.components().fold(dir.to_path_buf(), |dir, name| dir.join(name))
+    path.components()
+        .fold(dir.to_path_buf(), |dir, name| dir.join(name))
 }
 
 /// Writes the files of `files` under `dir`, with their kinds.
@@ -292,7 +293,11 @@ async fn law(env: RealEnv, scratch: PathBuf, old: Files, new: Files, context: u3
     let mut patches = Vec::new();
     let (exit, disk, err) =
         urd_raw(&env, &w, &no_vars(), &["diff", "--context", &context_arg]).await;
-    assert_eq!((exit, err.as_str()), (Exit::Ok, ""), "the diff against the disk");
+    assert_eq!(
+        (exit, err.as_str()),
+        (Exit::Ok, ""),
+        "the diff against the disk"
+    );
     patches.push(("against the disk", disk));
     let ran = urd(&env, &w, &me, &["commit", "-m", "new"]).await;
     let committed = ran.exit == Exit::Ok;
@@ -302,7 +307,15 @@ async fn law(env: RealEnv, scratch: PathBuf, old: Files, new: Files, context: u3
         &env,
         &w,
         &no_vars(),
-        &["diff", "--from", from, "--to", "@", "--context", &context_arg],
+        &[
+            "diff",
+            "--from",
+            from,
+            "--to",
+            "@",
+            "--context",
+            &context_arg,
+        ],
     )
     .await;
     assert_eq!(exit, Exit::Ok);
@@ -348,22 +361,35 @@ fn git_apply_of_every_kind_of_change() {
     let file = |bytes: &[u8], kind| (bytes.to_vec(), kind);
     let mut old = Files::new();
     let mut new = Files::new();
-    let mut both = |name: &str, was: Option<(Vec<u8>, FileKind)>, now: Option<(Vec<u8>, FileKind)>| {
-        if !accepted(name) {
-            return;
-        }
-        let path = RepoPath::new(name).unwrap();
-        if let Some(was) = was {
-            old.insert(path.clone(), was);
-        }
-        if let Some(now) = now {
-            new.insert(path, now);
-        }
-    };
+    let mut both =
+        |name: &str, was: Option<(Vec<u8>, FileKind)>, now: Option<(Vec<u8>, FileKind)>| {
+            if !accepted(name) {
+                return;
+            }
+            let path = RepoPath::new(name).unwrap();
+            if let Some(was) = was {
+                old.insert(path.clone(), was);
+            }
+            if let Some(now) = now {
+                new.insert(path, now);
+            }
+        };
     let regular = FileKind::Regular;
-    both("keep", Some(file(b"kept\n", regular)), Some(file(b"kept\n", regular)));
-    both("edited", Some(file(TEXTS[5], regular)), Some(file(TEXTS[6], regular)));
-    both("no newline", Some(file(b"a\nb", regular)), Some(file(b"a\nc", regular)));
+    both(
+        "keep",
+        Some(file(b"kept\n", regular)),
+        Some(file(b"kept\n", regular)),
+    );
+    both(
+        "edited",
+        Some(file(TEXTS[5], regular)),
+        Some(file(TEXTS[6], regular)),
+    );
+    both(
+        "no newline",
+        Some(file(b"a\nb", regular)),
+        Some(file(b"a\nc", regular)),
+    );
     both("gone", Some(file(b"bye\n", regular)), None);
     both("born", None, Some(file(b"hi\n", regular)));
     both("empty born", None, Some(file(b"", regular)));
@@ -372,14 +398,38 @@ fn git_apply_of_every_kind_of_change() {
     both("f/now/below", None, Some(file(b"below\n", regular)));
     both("dir/was/below", Some(file(b"below\n", regular)), None);
     both("dir", None, Some(file(b"now a file\n", regular)));
-    both("quo\"te é", Some(file(b"q\n", regular)), Some(file(b"Q\n", regular)));
+    both(
+        "quo\"te é",
+        Some(file(b"q\n", regular)),
+        Some(file(b"Q\n", regular)),
+    );
     if cfg!(unix) {
         let (exec, link) = (FileKind::Executable, FileKind::Symlink);
-        both("bit set", Some(file(b"x\n", regular)), Some(file(b"x\n", exec)));
-        both("bit and text", Some(file(b"x\n", exec)), Some(file(b"y\n", regular)));
-        both("link moved", Some(file(b"keep", link)), Some(file(b"edited", link)));
-        both("to a link", Some(file(b"text\n", regular)), Some(file(b"keep", link)));
-        both("from a link", Some(file(b"keep", link)), Some(file(b"keep", exec)));
+        both(
+            "bit set",
+            Some(file(b"x\n", regular)),
+            Some(file(b"x\n", exec)),
+        );
+        both(
+            "bit and text",
+            Some(file(b"x\n", exec)),
+            Some(file(b"y\n", regular)),
+        );
+        both(
+            "link moved",
+            Some(file(b"keep", link)),
+            Some(file(b"edited", link)),
+        );
+        both(
+            "to a link",
+            Some(file(b"text\n", regular)),
+            Some(file(b"keep", link)),
+        );
+        both(
+            "from a link",
+            Some(file(b"keep", link)),
+            Some(file(b"keep", exec)),
+        );
     }
     let ran = support::on_real(|env, dir| law(env, dir, old, new, 3));
     assert!(ran || std::env::var_os("CI").is_none());

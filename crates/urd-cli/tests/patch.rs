@@ -158,7 +158,10 @@ fn a_binary_file_is_named_and_its_bytes_left_out() {
     let mut late = vec![b'a'; 8000];
     late.extend_from_slice(b"\0\n");
     let text = patch("late", None, side(REGULAR, &late), 0);
-    assert!(text.contains("+++ b/late\n@@ -0,0 +1 @@\n+aaaa"), "{text:.200}");
+    assert!(
+        text.contains("+++ b/late\n@@ -0,0 +1 @@\n+aaaa"),
+        "{text:.200}"
+    );
 }
 
 #[test]
@@ -180,8 +183,14 @@ fn names_that_need_quoting_are_quoted_as_git_quotes_them() {
     );
     let at = |text: &str| RepoPath::new(text).unwrap();
     assert_eq!(name("a/", &at("tab\there")), "\"a/tab\\there\"");
-    assert_eq!(name("b/", &at("\u{7}\u{8}\n\u{b}\u{c}\r")), "\"b/\\a\\b\\n\\v\\f\\r\"");
-    assert_eq!(name("a/", &at("\u{1}\u{1b}\u{7f}")), "\"a/\\001\\033\\177\"");
+    assert_eq!(
+        name("b/", &at("\u{7}\u{8}\n\u{b}\u{c}\r")),
+        "\"b/\\a\\b\\n\\v\\f\\r\""
+    );
+    assert_eq!(
+        name("a/", &at("\u{1}\u{1b}\u{7f}")),
+        "\"a/\\001\\033\\177\""
+    );
     assert_eq!(name("a/", &at("plain-name_1.rs")), "a/plain-name_1.rs");
 }
 

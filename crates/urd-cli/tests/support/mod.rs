@@ -386,7 +386,13 @@ pub async fn urd_raw<E: Env>(
     args: &[&str],
 ) -> (Exit, Vec<u8>, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let exit = urd_cli::run(env.clone(), call(args, cwd, vars.clone()), &mut out, &mut err).await;
+    let exit = urd_cli::run(
+        env.clone(),
+        call(args, cwd, vars.clone()),
+        &mut out,
+        &mut err,
+    )
+    .await;
     (exit, out, String::from_utf8(err).unwrap())
 }
 
