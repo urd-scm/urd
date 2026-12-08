@@ -57,24 +57,22 @@ async fn mark(env: &SimEnv, name: &str) {
     mkdir(env, &Path::new("/marks").join(name)).await;
 }
 
-/// The disk events of `trace` between the marks `from` and `to`.
+/// The disk events of `trace` between the marks `from` and `to`, their paths written with
+/// `/` on every system (Windows shows a path joined to `/w` as `/w\name`).
 fn between(trace: &Trace, from: &str, to: &str) -> Vec<String> {
-    let disk: Vec<&str> = trace
+    let disk: Vec<String> = trace
         .events()
         .iter()
         .filter(|event| event.kind == EventKind::Disk)
-        .map(|event| event.detail.as_str())
+        .map(|event| event.detail.replace('\\', "/"))
         .collect();
     let at = |name: &str| {
         let start = format!("create_dir_all /marks/{name}");
         disk.iter()
             .position(|detail| detail.starts_with(&start))
-            .unwrap()
+            .unwrap_or_else(|| panic!("no mark {name} in the trace"))
     };
-    disk[at(from)..at(to)]
-        .iter()
-        .map(|detail| (*detail).to_owned())
-        .collect()
+    disk[at(from)..at(to)].to_vec()
 }
 
 /// Runs `test` as the one client of a simulation, and gives what it returned and the trace.
@@ -154,7 +152,10 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
         .iter()
         .filter(|detail| detail.starts_with("write /w/.urd/store/objects/"))
         .count();
-    assert!(puts <= 3 + DIRS + 1, "{puts} writes of objects");
+    assert!(
+        (1..=3 + DIRS + 1).contains(&puts),
+        "{puts} writes of objects"
+    );
 }
 
 /// A commit whose new files hold contents the engine has reads none of them again, and puts
