@@ -506,9 +506,18 @@ async fn scenarios<E: Env>(env: E, root: PathBuf) {
         .iter()
         .map(|changeset| changeset["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids.len(), 4);
-    assert_eq!(ids[0], merge.to_string());
-    assert_eq!(ids[3], one.to_string());
+    // The two roots have the same generation: the smaller id comes first.
+    let mut roots = [one.to_string(), other.to_string()];
+    roots.sort();
+    assert_eq!(
+        ids,
+        [
+            merge.to_string(),
+            two.to_string(),
+            roots[0].clone(),
+            roots[1].clone()
+        ]
+    );
     // A root of the merge's: its parents are none.
     let other_changeset = support::changeset(&env, &w, other).await;
     assert!(person(other, &other_changeset).contains("parents   none\n"));
