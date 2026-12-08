@@ -188,15 +188,21 @@ pub(crate) fn system_path(top: &Path, path: &RepoPath) -> PathBuf {
 /// The line of `problem` for a person in `cwd`: `!`, two spaces, the path, a colon and
 /// what is wrong.
 pub(crate) fn problem_line(problem: &Problem, location: &Location, cwd: &Path) -> String {
+    format!("!  {}\n", problem_text(problem, location, cwd))
+}
+
+/// What `problem` is, for a person in `cwd`: the path, a colon and what is wrong.
+pub(crate) fn problem_text(problem: &Problem, location: &Location, cwd: &Path) -> String {
     let dir = match &problem.dir {
         Some(dir) => system_path(&location.top, dir),
         None => location.top.clone(),
     };
     let path = for_person(cwd, &dir.join(&problem.name));
-    format!("!  {}: {}\n", path.display(), problem.kind)
+    format!("{}: {}", path.display(), problem.kind)
 }
 
-fn change_entry(change: &Change) -> ChangeEntry {
+/// The entry of `change` in a document.
+pub(crate) fn change_entry(change: &Change) -> ChangeEntry {
     let word = match change {
         Change::Added { .. } => "added",
         Change::Modified { .. } => "modified",
@@ -210,15 +216,21 @@ fn change_entry(change: &Change) -> ChangeEntry {
     }
 }
 
-fn state_entry(state: &FileState) -> StateEntry {
+/// The entry of `state` in a document.
+pub(crate) fn state_entry(state: &FileState) -> StateEntry {
     StateEntry {
         content: state.content.to_string(),
         size: state.size,
-        kind: match state.kind {
-            FileKind::Regular => "regular",
-            FileKind::Executable => "executable",
-            FileKind::Symlink => "symlink",
-        },
+        kind: kind_word(state.kind),
+    }
+}
+
+/// The word of a kind of file in a document: `regular`, `executable` or `symlink`.
+pub(crate) const fn kind_word(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Regular => "regular",
+        FileKind::Executable => "executable",
+        FileKind::Symlink => "symlink",
     }
 }
 

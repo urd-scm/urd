@@ -144,6 +144,25 @@
 //!   can't be tracked; it is computed whole, never paged (see [`commands::status`]).
 //! - `urd commit -m <MESSAGE>...` records every change of the working copy as a changeset,
 //!   the new head (see [`commands::commit`]).
+//! - `urd log [REVISION]... [--exclude REVISION]...` shows the history, each changeset
+//!   before its parents (see [`commands::log`]).
+//! - `urd show [REVISION]` shows a changeset, and the patch of what it changed against its
+//!   first parent (see [`commands::show`]).
+//! - `urd diff [--from REVISION] [--to REVISION]` shows the patch of what differs between
+//!   two changesets, or between one (`@` if absent) and the files on disk (see
+//!   [`commands::diff`]). The patch is the format `git apply` reads, and a contract (see
+//!   [`patch`]).
+//! - `urd cat REVISION:PATH` prints the bytes of a file of a changeset (see
+//!   [`commands::cat`]).
+//! - `urd ls [REVISION[:PATH]] [--recursive]` lists a directory of a changeset (see
+//!   [`commands::ls`]).
+//!
+//! The commands that read write nothing to the store: only `urd diff` against the disk
+//! saves the stat cache, as `urd status` does. Ids are whole for a program and their first
+//! 12 digits for a person; paths are from the top for a program, and from the working
+//! directory for a person, but in a patch, whose paths are from the top. A path given to a
+//! command (`--after`, or after the `:` of a revision) is from the top, whatever the
+//! working directory.
 //!
 //! # Configuration
 //!
@@ -187,6 +206,7 @@ use std::path::PathBuf;
 use clap::error::ErrorKind;
 use urd_env::Env;
 
+pub mod changeset;
 pub mod cli;
 pub mod commands;
 pub mod config;
@@ -297,11 +317,33 @@ async fn dispatch<E: Env>(
     if line.version {
         return reply(commands::version::run(context).await);
     }
+    let json = line.json;
     match line.command {
         Some(Command::Init { dir }) => reply(commands::init::run(dir, context).await),
         Some(Command::Status) => reply(commands::status::run(context).await),
         Some(Command::Commit { messages }) => {
             reply(commands::commit::run(&messages, context).await)
+        }
+        Some(Command::Log(args)) if json => document(commands::log::document(&args, context).await),
+        Some(Command::Log(args)) => {
+            written(commands::log::text(&args, context, &mut Parts::new(out)).await)
+        }
+        Some(Command::Show(args)) if json => {
+            document(commands::show::document(&args, context).await)
+        }
+        Some(Command::Show(args)) => {
+            written(commands::show::text(&args, context, &mut Parts::new(out)).await)
+        }
+        Some(Command::Diff(args)) if json => {
+            document(commands::diff::document(&args, context).await)
+        }
+        Some(Command::Diff(args)) => {
+            written(commands::diff::text(&args, context, &mut Parts::new(out)).await)
+        }
+        Some(Command::Cat(args)) => reply(commands::cat::run(&args, context).await),
+        Some(Command::Ls(args)) if json => document(commands::ls::document(&args, context).await),
+        Some(Command::Ls(args)) => {
+            written(commands::ls::text(&args, context, &mut Parts::new(out)).await)
         }
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) => reply(commands::help::run(&command, context).await),
