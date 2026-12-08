@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use support::history::{self, Meta};
 use support::{in_sim, init, no_vars, urd};
 use urd_cli::Exit;
-use urd_cli::repository::Location;
 use urd_cli::repo;
+use urd_cli::repository::Location;
 use urd_engine::MAX_MATCHES;
 use urd_env::sim::SimEnv;
 use urd_types::changeset::{Changeset, Person, Timestamp};
@@ -37,7 +37,10 @@ fn root(n: u64) -> (ChangesetId, Vec<u8>) {
     );
     changeset.message = n.to_string();
     let bytes = changeset.to_bytes();
-    (ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes)), bytes)
+    (
+        ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes)),
+        bytes,
+    )
 }
 
 /// `count` root changesets whose ids start with the same four digits, sorted by id.
@@ -68,7 +71,9 @@ fn with_changesets(made: Vec<Vec<u8>>, lines: Vec<Vec<String>>) -> Vec<support::
         let w = PathBuf::from("/w");
         init(&env, &w).await;
         if !made.is_empty() {
-            let opened = repo::open(&env, &Location::of_top(w.clone())).await.unwrap();
+            let opened = repo::open(&env, &Location::of_top(w.clone()))
+                .await
+                .unwrap();
             history::create(&opened.engine, made).await;
             opened.local.close().await.unwrap();
         }
@@ -193,7 +198,14 @@ fn a_prefix_that_starts_no_id() {
         vec![bytes],
         vec![
             line(&["log", prefix, "--json"]),
-            line(&["diff", "--from", "@", "--to", &format!("{prefix}~2"), "--json"]),
+            line(&[
+                "diff",
+                "--from",
+                "@",
+                "--to",
+                &format!("{prefix}~2"),
+                "--json",
+            ]),
         ],
     );
     let refused = |text: &str| {
@@ -213,7 +225,9 @@ fn back_to_the_root_and_past_it() {
     let (ids, ran) = in_sim(|env: SimEnv| async move {
         let w = PathBuf::from("/w");
         init(&env, &w).await;
-        let opened = repo::open(&env, &Location::of_top(w.clone())).await.unwrap();
+        let opened = repo::open(&env, &Location::of_top(w.clone()))
+            .await
+            .unwrap();
         let ids = history::line(&opened.engine, None, 3).await;
         opened.local.close().await.unwrap();
         let head = ids[2].to_string();
@@ -276,7 +290,9 @@ fn excluded_and_included_revisions() {
     let (ids, ran) = in_sim(|env: SimEnv| async move {
         let w = PathBuf::from("/w");
         init(&env, &w).await;
-        let opened = repo::open(&env, &Location::of_top(w.clone())).await.unwrap();
+        let opened = repo::open(&env, &Location::of_top(w.clone()))
+            .await
+            .unwrap();
         let ids = history::line(&opened.engine, None, 4).await;
         let side = history::make(
             &opened.engine,

@@ -155,7 +155,11 @@ async fn scenarios<E: Env>(env: E, root: PathBuf) {
     ] {
         assert_eq!(
             urd(&env, &w, &none, line).await,
-            support::failed_json(Exit::Error, no_history(text).trim_end(), &no_history_err(text)),
+            support::failed_json(
+                Exit::Error,
+                no_history(text).trim_end(),
+                &no_history_err(text)
+            ),
             "{line:?}"
         );
     }
@@ -243,10 +247,7 @@ async fn scenarios<E: Env>(env: E, root: PathBuf) {
         urd(&env, &w, &none, &["ls", "@:dir"]).await,
         answered(&format!("{}\n", shown(&["dir", "g"])))
     );
-    assert_eq!(
-        urd(&env, &w, &none, &["ls", "@:f"]).await,
-        answered("f\n")
-    );
+    assert_eq!(urd(&env, &w, &none, &["ls", "@:f"]).await, answered("f\n"));
 
     // cat of a regular file, a link, and a file that is not UTF-8.
     assert_eq!(
@@ -281,7 +282,13 @@ async fn scenarios<E: Env>(env: E, root: PathBuf) {
     if linked {
         remove(&env, &under(&w, "link")).await;
     }
-    let ran = urd(&env, &w, &me, &["commit", "-m", "second", "-m", "with a body"]).await;
+    let ran = urd(
+        &env,
+        &w,
+        &me,
+        &["commit", "-m", "second", "-m", "with a body"],
+    )
+    .await;
     assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
     let two = head(&env, &w).await.unwrap();
     let second = support::changeset(&env, &w, two).await;
@@ -340,7 +347,13 @@ async fn scenarios<E: Env>(env: E, root: PathBuf) {
         changes.push(change("link", Some((b"f", "symlink")), None));
     }
     assert_eq!(
-        urd(&env, &w, &none, &["diff", "--from", "@~1", "--to", "@", "--json"]).await,
+        urd(
+            &env,
+            &w,
+            &none,
+            &["diff", "--from", "@~1", "--to", "@", "--json"]
+        )
+        .await,
         answered(&format!(
             "{{\"schema\":\"urd.diff.v1\",\"from\":\"{one}\",\"to\":\"{two}\",\"changes\":[{}],\
              \"more\":false,\"problems\":[]}}\n",

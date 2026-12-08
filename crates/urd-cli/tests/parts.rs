@@ -29,10 +29,19 @@ use urd_store::{Fault, Faulty};
 async fn three_commits(env: &SimEnv) -> PathBuf {
     let w = PathBuf::from("/w");
     init(env, &w).await;
-    for (n, text) in ["one\n", "one\ntwo\n", "one\n2\nthree\n"].iter().enumerate() {
+    for (n, text) in ["one\n", "one\ntwo\n", "one\n2\nthree\n"]
+        .iter()
+        .enumerate()
+    {
         write(env, &w.join("f"), text.as_bytes()).await;
         write(env, &w.join(format!("g{n}")), b"g\n").await;
-        let ran = urd(env, &w, &identity(), &["commit", "-m", &format!("commit {n}")]).await;
+        let ran = urd(
+            env,
+            &w,
+            &identity(),
+            &["commit", "-m", &format!("commit {n}")],
+        )
+        .await;
         assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
     }
     write(env, &w.join("f"), b"one\n2\n3\n").await;
@@ -76,14 +85,21 @@ fn a_reader_that_goes_away_at_any_byte_ends_the_command_quietly() {
             assert!(!whole.is_empty(), "{line:?}");
             for room in 0..whole.len() {
                 let ran = into_failing(&env, &w, line, room, io::ErrorKind::BrokenPipe).await;
-                assert_eq!(ran, (Exit::Ok, String::new()), "{line:?} after {room} bytes");
+                assert_eq!(
+                    ran,
+                    (Exit::Ok, String::new()),
+                    "{line:?} after {room} bytes"
+                );
                 tried += 1;
             }
             // Another error of the output is a failure, wherever it happens.
             let (exit, err) =
                 into_failing(&env, &w, line, whole.len() / 2, io::ErrorKind::StorageFull).await;
             assert_eq!(exit, Exit::Error, "{line:?}");
-            assert!(err.starts_with("urd: can't write the answer: "), "{line:?}: {err}");
+            assert!(
+                err.starts_with("urd: can't write the answer: "),
+                "{line:?}: {err}"
+            );
         }
         tried
     });
@@ -111,8 +127,14 @@ async fn failing_at(env: &SimEnv, w: &Path, n: Option<u64>) -> Vec<(Vec<u8>, Str
             let mut parts = Parts::new(&mut out);
             match command {
                 "log" => {
-                    log::write(&engine, &location, &LogArgs::default(), &mut parts, &mut warnings)
-                        .await
+                    log::write(
+                        &engine,
+                        &location,
+                        &LogArgs::default(),
+                        &mut parts,
+                        &mut warnings,
+                    )
+                    .await
                 }
                 _ => {
                     let args = DiffArgs {
@@ -237,7 +259,10 @@ fn a_file_that_moves_during_a_diff() {
     assert!(out.starts_with("diff --git a/a b/a\n"), "{out}");
     assert!(!out.contains("a/z"), "{out}");
     assert_eq!(next.exit, Exit::Ok, "{next:?}");
-    assert!(next.out.ends_with("+moved\n\\ No newline at end of file\n"), "{next:?}");
+    assert!(
+        next.out.ends_with("+moved\n\\ No newline at end of file\n"),
+        "{next:?}"
+    );
 }
 
 #[test]

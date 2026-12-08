@@ -69,7 +69,10 @@ fn full(parents: &[ChangesetId], base: &Files, files: &Files) -> (ChangesetId, V
         bytes: vec![1, 2, 3],
     });
     let bytes = changeset.to_bytes();
-    (ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes)), bytes)
+    (
+        ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes)),
+        bytes,
+    )
 }
 
 /// The document of the changeset `id` made by [`full`] on `parents`.
@@ -97,7 +100,10 @@ fn full_entry(id: ChangesetId, parents: &[ChangesetId]) -> String {
 /// The files of the root of the repository of these tests.
 fn root_files() -> Files {
     let mut files = history::files(&[("a.txt", "alpha\n"), ("d/x", "x\n"), ("d.x", "dot\n")]);
-    files.insert(path("tool"), (b"#!/bin/sh\n".to_vec(), FileKind::Executable));
+    files.insert(
+        path("tool"),
+        (b"#!/bin/sh\n".to_vec(), FileKind::Executable),
+    );
     files.insert(path("link"), (b"a.txt".to_vec(), FileKind::Symlink));
     files
 }
@@ -105,7 +111,10 @@ fn root_files() -> Files {
 /// The files of the changeset with every field set, on the root.
 fn full_files() -> Files {
     let mut files = root_files();
-    files.insert(path("a.txt"), (b"alpha\nbeta\n".to_vec(), FileKind::Regular));
+    files.insert(
+        path("a.txt"),
+        (b"alpha\nbeta\n".to_vec(), FileKind::Regular),
+    );
     files.remove(&path("d.x"));
     files
 }
@@ -120,7 +129,9 @@ fn in_repository(lines: &[&[&str]]) -> (Vec<Ran>, ChangesetId, ChangesetId) {
     in_sim(|env: SimEnv| async move {
         let w = PathBuf::from("/w");
         init(&env, &w).await;
-        let opened = repo::open(&env, &Location::of_top(w.clone())).await.unwrap();
+        let opened = repo::open(&env, &Location::of_top(w.clone()))
+            .await
+            .unwrap();
         let root = history::make(
             &opened.engine,
             &[],
@@ -151,10 +162,20 @@ fn the_documents_of_the_five_commands() {
     let (ran, root, id) = in_repository(&[
         &["log", "--json"],
         &["show", "--json"],
-        &["diff", "--from", "@~1", "--to", "@", "--json", "--limit", "1"],
+        &[
+            "diff", "--from", "@~1", "--to", "@", "--json", "--limit", "1",
+        ],
         &["cat", "@:a.txt", "--json"],
         &["ls", "@:d", "--json"],
-        &["ls", "--recursive", "--json", "--limit", "2", "--after", "a.txt"],
+        &[
+            "ls",
+            "--recursive",
+            "--json",
+            "--limit",
+            "2",
+            "--after",
+            "a.txt",
+        ],
         &["cat", "@:link", "--json"],
     ]);
     let entry = full_entry(id, &[root]);
@@ -176,7 +197,10 @@ fn the_documents_of_the_five_commands() {
     );
     // The history: the changeset, then the root, which has no parent.
     let ran_log: serde_json::Value = serde_json::from_str(&ran[0].out).unwrap();
-    assert_eq!(ran_log["changesets"][0], serde_json::from_str::<serde_json::Value>(&entry).unwrap());
+    assert_eq!(
+        ran_log["changesets"][0],
+        serde_json::from_str::<serde_json::Value>(&entry).unwrap()
+    );
     assert!(ran[0].out.starts_with(&format!(
         "{{\"schema\":\"urd.log.v1\",\"changesets\":[{entry},{{\"id\":\"{root}\",\"parents\":[],"
     )));
@@ -294,7 +318,9 @@ fn what_a_person_reads_of_a_changeset() {
 
 /// The document and the text of a failure of `code` with `message`, `hint` and `details`.
 fn failure(code: &str, exit: u8, message: &str, hint: Option<&str>, details: &str) -> Ran {
-    let hint_json = hint.map_or("null".to_owned(), |hint| serde_json::to_string(hint).unwrap());
+    let hint_json = hint.map_or("null".to_owned(), |hint| {
+        serde_json::to_string(hint).unwrap()
+    });
     let mut err = format!("urd: {message}\n");
     for line in hint.unwrap_or_default().lines() {
         err += &format!("hint: {line}\n");
