@@ -9,6 +9,7 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use std::time::Duration;
@@ -502,6 +503,52 @@ fn a_workspace_moved_during_the_commit() {
         reported(&failure),
         support::failed_json(Exit::Conflict, &document, &err)
     );
+}
+
+/// A store that fails under the engine during a commit is a failure of the disk, `io`, with
+/// its kind and the store's directory: not a damaged repository, as trying again may work.
+/// The head did not move.
+#[test]
+fn a_store_that_fails_during_the_commit_is_an_io_failure() {
+    let (made, before, after) = commit_through(Trick::StoreFails);
+    assert_eq!(after, before);
+    let ran = reported(&made.unwrap_err());
+    assert_eq!(ran.exit, Exit::Error, "{ran:?}");
+    let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+    assert_eq!(document["code"], "io", "{ran:?}");
+    assert_eq!(document["details"]["kind"], "permission-denied", "{ran:?}");
+    let store = Path::new("/w").join(".urd").join("store");
+    assert_eq!(
+        document["details"]["path"],
+        store.to_string_lossy().as_ref(),
+        "{ran:?}"
+    );
+    let message = document["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("the repository's store failed: "),
+        "{ran:?}"
+    );
+}
+
+/// Each commit draws a change id of its own: a change id is chosen when a change is first
+/// made.
+#[test]
+fn each_commit_has_a_change_id_of_its_own() {
+    let ids = support::in_sim(|env| async move {
+        let w = PathBuf::from("/w");
+        init(&env, &w).await;
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c"] {
+            write(&env, &w.join(name), name.as_bytes()).await;
+            let ran = urd(&env, &w, &identity(), &["commit", "-m", name]).await;
+            assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+            let head = head(&env, &w).await.unwrap();
+            ids.push(support::changeset(&env, &w, head).await.change_id);
+        }
+        ids
+    });
+    assert!(ids.iter().all(Option::is_some), "{ids:?}");
+    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 3, "{ids:?}");
 }
 
 /// A status reads each directory of the head page after page, to its end: with pages of two
