@@ -18,7 +18,7 @@ mod support;
 
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -811,6 +811,25 @@ proptest! {
                 line.push("--recursive".to_owned());
             }
             check_pages(&env, line, "entries", limit).await;
+            // The files of `to` on disk, against `from`.
+            lay_out(&env, &PathBuf::from("/w"), &model.specs[at].files).await;
+            check_pages(&env, words(&["diff", "--from", &from]), "changes", limit).await;
         });
+    }
+}
+
+/// Writes the files of `files` in the working copy `w`, with their kinds.
+async fn lay_out(env: &SimEnv, w: &Path, files: &Files) {
+    for (at, (bytes, kind)) in files {
+        let full = at
+            .components()
+            .fold(w.to_path_buf(), |dir, name| dir.join(name));
+        if *kind == FileKind::Symlink {
+            let target = std::str::from_utf8(bytes).unwrap();
+            assert!(support::symlink(env, Path::new(target), &full).await);
+        } else {
+            support::write(env, &full, bytes).await;
+            support::executable(env, &full, *kind == FileKind::Executable).await;
+        }
     }
 }
