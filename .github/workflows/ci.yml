@@ -38,6 +38,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --all-features
+      # The libraries as the binary builds them: no feature, no test, the deliberate bugs off.
+      - run: cargo clippy --workspace
 
   test:
     name: test (${{ matrix.os }})
