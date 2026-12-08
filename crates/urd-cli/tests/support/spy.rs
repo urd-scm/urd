@@ -54,6 +54,14 @@ pub struct Calls {
     pub changesets: u64,
     pub entry: u64,
     pub list_dir: u64,
+    pub find_changesets: u64,
+    pub history: u64,
+    /// The largest limit a page of history was asked with.
+    pub largest_history: u64,
+    pub first_parent_ancestor: u64,
+    pub changed_files: u64,
+    /// The largest limit a page of the files that differ was asked with.
+    pub largest_changed_files: u64,
 }
 
 /// A door to `inner` that counts the calls, and plays `trick`.
@@ -198,10 +206,8 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         self.inner.list_dir(at, dir, after, limit).await
     }
 
-    // The questions on history, which a status and a commit never ask: passed on, not
-    // counted.
-
     async fn find_changesets(&self, prefix: &IdPrefix) -> Result<Found, Error> {
+        self.count(|calls| calls.find_changesets += 1);
         self.inner.find_changesets(prefix).await
     }
 
@@ -211,6 +217,10 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         exclude: &[ChangesetId],
         limit: usize,
     ) -> Result<HistoryPage, Error> {
+        self.count(|calls| {
+            calls.history += 1;
+            calls.largest_history = calls.largest_history.max(limit as u64);
+        });
         self.inner.history(include, exclude, limit).await
     }
 
@@ -227,6 +237,7 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         of: ChangesetId,
         n: u64,
     ) -> Result<Option<ChangesetId>, Error> {
+        self.count(|calls| calls.first_parent_ancestor += 1);
         self.inner.first_parent_ancestor(of, n).await
     }
 
@@ -246,6 +257,10 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         after: Option<&RepoPath>,
         limit: usize,
     ) -> Result<FilesPage, Error> {
+        self.count(|calls| {
+            calls.changed_files += 1;
+            calls.largest_changed_files = calls.largest_changed_files.max(limit as u64);
+        });
         self.inner.changed_files(from, to, after, limit).await
     }
 }

@@ -58,6 +58,10 @@ fn all_holds_every_code() {
             | Code::InvalidConfig
             | Code::NoIdentity
             | Code::InvalidRevision
+            | Code::UnknownRevision
+            | Code::AmbiguousRevision
+            | Code::NoSuchPath
+            | Code::NotAFile
             | Code::Io
             | Code::IncompleteRepository
             | Code::AlreadyARepository
@@ -73,7 +77,7 @@ fn all_holds_every_code() {
             | Code::Rejected => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 18);
+    assert_eq!(Code::ALL.len(), 22);
 }
 
 #[test]

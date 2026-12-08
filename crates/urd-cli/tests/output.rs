@@ -39,6 +39,11 @@ Commands:
   init     Make a repository, its working copy the current directory or DIR
   status   Show which files differ from the head, and what can't be tracked
   commit   Record every change of the working copy as a changeset, the new head
+  log      Show the history: changesets and their ancestors, each before its parents
+  show     Show a changeset, and what it changed against its first parent
+  diff     Show what differs between two changesets, or between one and the files on disk
+  cat      Print the bytes of a file of a changeset
+  ls       List a directory of a changeset
   version  Print the version of urd
   help     Print the help of urd or of a command; with --json, the commands as data
 
@@ -100,6 +105,49 @@ const COMMIT_NODE: &str = concat!(
     r#""help":"The message: each -m is a paragraph"}],"arguments":[],"commands":[]}"#,
 );
 
+const LOG_NODE: &str = concat!(
+    r#"{"name":"log","about":"Show the history: changesets and their ancestors, each before its parents","options":["#,
+    r#"{"long":"exclude","short":null,"value":"REVISION","required":false,"repeats":true,"global":false,"help":"Leave out this changeset and its ancestors"},"#,
+    r#"{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"Give at most N changesets"}],"#,
+    r#""arguments":[{"name":"REVISION","required":false,"repeats":true,"help":"The changesets to start from, with their ancestors: @ if none is given"}],"commands":[]}"#,
+);
+
+/// The options `--after`, `--limit` and `--context` of `show` and `diff`.
+const PATCH_OPTIONS: &str = concat!(
+    r#"{"long":"after","short":null,"value":"PATH","required":false,"repeats":false,"global":false,"help":"Show the files after this path only, a path from the top"},"#,
+    r#"{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"Show at most N files"},"#,
+    r#"{"long":"context","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"Show N unchanged lines around each change, instead of 3"}"#,
+);
+
+const SHOW_NODE_START: &str = concat!(
+    r#"{"name":"show","about":"Show a changeset, and what it changed against its first parent","options":["#,
+);
+
+const SHOW_NODE_END: &str = concat!(
+    r#"],"arguments":[{"name":"REVISION","required":false,"repeats":false,"help":"The changeset to show: @ if none is given"}],"commands":[]}"#,
+);
+
+const DIFF_NODE_START: &str = concat!(
+    r#"{"name":"diff","about":"Show what differs between two changesets, or between one and the files on disk","options":["#,
+    r#"{"long":"from","short":null,"value":"REVISION","required":false,"repeats":false,"global":false,"help":"The old side: @ if not given"},"#,
+    r#"{"long":"to","short":null,"value":"REVISION","required":false,"repeats":false,"global":false,"help":"The new side: the files on disk if not given"},"#,
+);
+
+const DIFF_NODE_END: &str = r#"],"arguments":[],"commands":[]}"#;
+
+const CAT_NODE: &str = concat!(
+    r#"{"name":"cat","about":"Print the bytes of a file of a changeset","options":[],"#,
+    r#""arguments":[{"name":"REVISION:PATH","required":true,"repeats":false,"help":"The file: a revision, `:`, and its path from the top"}],"commands":[]}"#,
+);
+
+const LS_NODE: &str = concat!(
+    r#"{"name":"ls","about":"List a directory of a changeset","options":["#,
+    r#"{"long":"recursive","short":"r","value":null,"required":false,"repeats":false,"global":false,"help":"List every file below the directory, instead of its entries"},"#,
+    r#"{"long":"after","short":null,"value":"PATH","required":false,"repeats":false,"global":false,"help":"List the entries after this path only, a path from the top"},"#,
+    r#"{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"List at most N entries"}],"#,
+    r#""arguments":[{"name":"REVISION[:PATH]","required":false,"repeats":false,"help":"The directory: a revision (@ if none is given), then `:` and its path from the top"}],"commands":[]}"#,
+);
+
 const VERSION_NODE: &str = r#"{"name":"version","about":"Print the version of urd","options":[],"arguments":[],"commands":[]}"#;
 
 const HELP_NODE: &str = concat!(
@@ -110,12 +158,14 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));
     let version = format!("{{\"schema\":\"urd.help.v1\",\"command\":{VERSION_NODE}}}\n");
     assert_eq!(run(&["help", "version", "--json"]), answer(&version));
+    let ls = format!("{{\"schema\":\"urd.help.v1\",\"command\":{LS_NODE}}}\n");
+    assert_eq!(run(&["help", "ls", "--json"]), answer(&ls));
     assert_eq!(run(&["version", "--json", "-h"]), answer(&version));
 }
 

@@ -12,6 +12,8 @@
     reason = "test helpers may panic on bad fixtures"
 )]
 
+pub mod counting;
+pub mod history;
 pub mod spy;
 
 use std::cell::RefCell;
@@ -373,6 +375,28 @@ pub async fn urd<E: Env>(
     args: &[&str],
 ) -> Ran {
     run_on(env.clone(), call(args, cwd, vars.clone())).await
+}
+
+/// Runs the line `args` in `cwd`, with `vars`, on `env`: its exit code, the bytes of its
+/// standard output, which need not be text, and its standard error.
+pub async fn urd_raw<E: Env>(
+    env: &E,
+    cwd: &Path,
+    vars: &BTreeMap<String, OsString>,
+    args: &[&str],
+) -> (Exit, Vec<u8>, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let exit = urd_cli::run(env.clone(), call(args, cwd, vars.clone()), &mut out, &mut err).await;
+    (exit, out, String::from_utf8(err).unwrap())
+}
+
+/// A path for a person: `names` joined with the system's separator.
+pub fn shown(names: &[&str]) -> String {
+    names
+        .iter()
+        .fold(PathBuf::new(), |path, name| path.join(name))
+        .display()
+        .to_string()
 }
 
 /// What a command that answers `out` gives, with nothing on standard error.
