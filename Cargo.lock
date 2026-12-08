@@ -1048,8 +1048,10 @@ dependencies = [
 name = "urd-derive"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "proptest",
  "tokio",
+ "urd-git",
  "urd-graph",
  "urd-store",
  "urd-types",

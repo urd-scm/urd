@@ -12,10 +12,13 @@
 //!
 //! This crate holds what every derived value shares, and two of them: the tree of a
 //! changeset ([`RootTree`]) and its graph record ([`GraphRecord`]), with the store as a
-//! source of records for the queries of [`urd_graph::stored`] ([`StoredRecords`]). It reads
-//! and writes only through a store ([`ObjectBackend`](urd_store::ObjectBackend)): it reads
-//! no clock, draws no random number, spawns no task and opens no file. Which changesets to
-//! derive, and when, is left to its callers.
+//! source of records for the queries of [`urd_graph::stored`] ([`StoredRecords`]). Beside
+//! them, what is derived from the bytes of each content: its size and its git blob id
+//! ([`ContentInfo`]), and the alias from that git id to the content, so that neither has to
+//! be read again. It reads and writes only through a store
+//! ([`ObjectBackend`](urd_store::ObjectBackend)): it reads no clock, draws no random number,
+//! spawns no task and opens no file. Which changesets to derive, and when, is left to its
+//! callers.
 //!
 //! # A derived value
 //!
@@ -302,12 +305,84 @@
 //! mapping. Not every query sees every wrong record: each checks the hops it makes, and an
 //! answer from wrong records may be wrong; it only ends (see "Why any source ends" in
 //! [`urd_graph`]).
+//!
+//! # What a store knows of a content
+//!
+//! A changeset names the contents of each file it writes, and states their size, which must
+//! be checked; an import from git meets the same blob in thousands of commits, under git's
+//! id of it; proving an import, and exporting, need git's id of every file. None of these
+//! should read the contents to learn what their bytes give once and for all. So each content
+//! has an **info** ([`ContentInfo`]): its length and the id git gives a blob of its bytes,
+//! computed with its own id in one pass over the bytes ([`ContentInfo::of`]); and each git
+//! blob id has an **alias** to the content. Both are set-once records of the store, beside
+//! the mappings: facts of the bytes alone, the same on every machine, forever.
+//!
+//! | Key | Value |
+//! |---|---|
+//! | `content/info/1/`, then the 32 bytes of the content's id ([`info_key`]) | canonical CBOR, the map `{0: size, 1: git blob id}`: the length in bytes, and the 20 bytes of git's id; field 1 is left out when SHA-1's detection of collision attacks refuses the bytes, which then have no git id ([`ContentInfo::to_bytes`]) |
+//! | `content/git/1/`, then the 20 bytes of a git blob id ([`alias_key`]) | the 32 bytes of the content's id ([`encode_alias`]) |
+//!
+//! Decoding is strict: bytes that are not canonical CBOR, a field missing, unknown, or of
+//! the wrong type or length, and an alias that is not 32 bytes, are refused with the key
+//! ([`RecordError`]).
+//!
+//! ## The rules
+//!
+//! 1. **Order of writes**: the content, then its info, then its alias, each once the one
+//!    before is durable. Each names only what is durable, so after any crash or error: an
+//!    info names a stored content and says the truth about it; an alias names a content
+//!    whose info holds its git id.
+//! 2. **The reverse may not hold.** A content may have no info (a put stopped between the
+//!    two, or a content put straight into a store), and an info may have no alias yet.
+//!    Nothing fails for it: a content without info is **healed where it is met**
+//!    ([`healed_info`]): read once, its info and its alias written, and the caller goes on.
+//!    A put writes what is missing ([`put_content`]).
+//! 3. **Put again, nothing is written.** A put reads the info first, then, if it is there,
+//!    the alias: a content found with both writes nothing.
+//! 4. **Two contents with one git blob id** cannot happen unless SHA-1 is broken in a way its
+//!    detection does not see. The alias is set once: the second content's alias is refused,
+//!    with an error of its own that names the git id and both contents
+//!    ([`ContentError::GitCollision`]); the content stays stored with its info, and the alias
+//!    stays with the first. Healing gives the info all the same: nothing in a repository
+//!    needs the alias but what reads from git and writes to it.
+//!
+//! A caller that puts many contents at once joins each step over all of them
+//! ([`ContentPut`]): every content, then every info, then every alias, so that a store that
+//! groups its writes makes a few of them, not one per content.
+//!
+//! ```
+//! use urd_derive::{ContentInfo, blob_content, content_info, healed_info, put_content};
+//! use urd_store::{MemObjects, ObjectBackendExt};
+//!
+//! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+//! let store = MemObjects::new();
+//! let id = put_content(&store, b"hello\n".to_vec()).await?;
+//! let info = content_info(&store, id).await?.unwrap();
+//! assert_eq!(info.size, 6);
+//! let blob = info.git.unwrap();
+//! assert_eq!(blob.to_string(), "ce013625030ba8dba906f756967f9e9ca394464a");
+//! assert_eq!(blob_content(&store, blob).await?, Some(id));
+//!
+//! // A content put straight into the store has no info, until it is met.
+//! let other = store.put_content(b"other\n".to_vec()).await?;
+//! assert_eq!(content_info(&store, other).await?, None);
+//! assert_eq!(healed_info(&store, other).await?, Some(ContentInfo::of(b"other\n").1));
+//! assert!(content_info(&store, other).await?.is_some());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! # }).unwrap();
+//! ```
 
+mod content;
 mod derived;
 mod error;
 mod graph;
 mod tree;
 
+pub use content::{
+    ALIAS_PREFIX, ContentError, ContentInfo, ContentPut, INFO_PREFIX, RecordError, RecordProblem,
+    alias_key, blob_content, content_info, decode_alias, encode_alias, heal_info, healed_info,
+    info_key, put_content,
+};
 pub use derived::{Derived, derive, derived, mapping_key};
 pub use error::{DeriveError, Refusal, What};
 pub use graph::{GraphRecord, StoredRecords};

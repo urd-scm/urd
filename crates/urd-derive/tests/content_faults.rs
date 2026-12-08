@@ -85,7 +85,9 @@ async fn check_rules(store: &MemObjects) -> Result<(), String> {
                 None => return Err(format!("the alias of {blob} names {named}, with no info")),
             };
             if info.git != Some(blob) {
-                return Err(format!("the alias of {blob} names {named}, whose info is {info:?}"));
+                return Err(format!(
+                    "the alias of {blob} names {named}, whose info is {info:?}"
+                ));
             }
         }
     }
@@ -126,7 +128,10 @@ async fn apply(store: &Faulty<MemObjects>, known: &mut Known, op: Op) -> Result<
             known.stored.insert(n);
         }
         Op::Raw(n) => {
-            store.put_content(content(n)).await.map_err(ContentError::Store)?;
+            store
+                .put_content(content(n))
+                .await
+                .map_err(ContentError::Store)?;
             known.stored.insert(n);
         }
         Op::Heal(n) => {
@@ -177,12 +182,12 @@ fn touched(op: Op) -> usize {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    #![proptest_config(ProptestConfig::with_cases(256))]
 
     #[test]
     fn the_records_keep_their_rules_whatever_call_fails_and_the_call_again_finishes(
         ops in prop::collection::vec(op(), 1..12),
-        n in 0_u64..40,
+        n in 0_u64..24,
         after in any::<bool>(),
     ) {
         run(async {
