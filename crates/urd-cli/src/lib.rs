@@ -102,6 +102,10 @@
 //! | `invalid-config` | 1 | a file of configuration is not valid TOML, gives a known key a value of the wrong type, or is larger than 1 MiB |
 //! | `no-identity` | 1 | a command records who made a change, and the name or the email is missing |
 //! | `invalid-revision` | 1 | a revision does not follow the grammar of revisions |
+//! | `unknown-revision` | 1 | a revision names no changeset: `@` without history, digits that start no id, or `~N` past the root |
+//! | `ambiguous-revision` | 1 | the digits of a revision start the ids of several changesets |
+//! | `no-such-path` | 1 | the tree of a changeset has nothing at the path asked for |
+//! | `not-a-file` | 1 | the path asked for is a directory, where a file is needed |
 //! | `io` | 1 | the system failed to read or write something |
 //! | `incomplete-repository` | 1 | the repository's making did not finish: `urd init` run again finishes it |
 //! | `already-a-repository` | 1 | `init` where a whole repository is |
@@ -166,9 +170,14 @@
 //! at-path   =  revision ":" [ path ]        ; names separated by "/", from the top
 //! ```
 //!
-//! `@` is the changeset the working copy is at; `~N` goes `N` first parents back, and
-//! several add up. A text that does not parse is the failure `invalid-revision`, which
-//! says at which character, and what was expected there.
+//! `@` is the changeset the working copy is at: the head of the workspace `default`; `~N`
+//! goes `N` first parents back, and several add up. A text that does not parse is the
+//! failure `invalid-revision`, which says at which character, and what was expected there.
+//!
+//! What a revision names is asked of the repository (see [`resolve`]): `@` without history,
+//! digits that start no id, and `~N` past the first changeset of the line are
+//! `unknown-revision`, with the reason; digits that start the ids of several changesets
+//! are `ambiguous-revision`, with the first ten: never the first of them.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -186,6 +195,7 @@ pub mod failure;
 pub mod output;
 pub mod repo;
 pub mod repository;
+pub mod resolve;
 pub mod revision;
 
 pub use context::{Context, System, Vars};

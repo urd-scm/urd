@@ -54,6 +54,14 @@ pub enum Code {
     NoIdentity,
     /// A revision does not follow the grammar of revisions.
     InvalidRevision,
+    /// A revision names no changeset.
+    UnknownRevision,
+    /// The digits of a revision start the ids of several changesets.
+    AmbiguousRevision,
+    /// A changeset has nothing at the path asked for.
+    NoSuchPath,
+    /// The path asked for is a directory, where a file is needed.
+    NotAFile,
     /// The system failed to read or write something.
     Io,
     /// The repository's making did not finish.
@@ -85,12 +93,16 @@ pub enum Code {
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 22] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
         Self::NoIdentity,
         Self::InvalidRevision,
+        Self::UnknownRevision,
+        Self::AmbiguousRevision,
+        Self::NoSuchPath,
+        Self::NotAFile,
         Self::Io,
         Self::IncompleteRepository,
         Self::AlreadyARepository,
@@ -114,6 +126,10 @@ impl Code {
             Self::InvalidConfig => "invalid-config",
             Self::NoIdentity => "no-identity",
             Self::InvalidRevision => "invalid-revision",
+            Self::UnknownRevision => "unknown-revision",
+            Self::AmbiguousRevision => "ambiguous-revision",
+            Self::NoSuchPath => "no-such-path",
+            Self::NotAFile => "not-a-file",
             Self::Io => "io",
             Self::IncompleteRepository => "incomplete-repository",
             Self::AlreadyARepository => "already-a-repository",
@@ -138,6 +154,10 @@ impl Code {
             | Self::InvalidConfig
             | Self::NoIdentity
             | Self::InvalidRevision
+            | Self::UnknownRevision
+            | Self::AmbiguousRevision
+            | Self::NoSuchPath
+            | Self::NotAFile
             | Self::Io
             | Self::IncompleteRepository
             | Self::AlreadyARepository
@@ -243,6 +263,40 @@ pub enum Details {
         position: usize,
         /// What was expected there, for a person.
         expected: String,
+    },
+    /// Of `unknown-revision`.
+    UnknownRevision {
+        /// The revision, as it was written.
+        text: String,
+        /// Why it names nothing, as a word: `no-history` (`@` in a repository without
+        /// history), `no-match` (no changeset's id starts with its digits) or `past-root`
+        /// (its `~` goes back past the first changeset of its line of first parents).
+        reason: &'static str,
+        /// Of `past-root`: the changeset that the `~` counted back from.
+        from: Option<String>,
+    },
+    /// Of `ambiguous-revision`.
+    AmbiguousRevision {
+        /// The revision, as it was written.
+        text: String,
+        /// The first ids that its digits start, in the order of ids: at most ten.
+        matches: Vec<String>,
+        /// Whether more ids than these start with its digits.
+        more: bool,
+    },
+    /// Of `no-such-path`.
+    NoSuchPath {
+        /// The changeset whose tree was looked in.
+        changeset: String,
+        /// The path, from the top.
+        path: String,
+    },
+    /// Of `not-a-file`.
+    NotAFile {
+        /// The changeset whose tree was looked in.
+        changeset: String,
+        /// The path of the directory, from the top; `None` for the top itself.
+        path: Option<String>,
     },
     /// Of `io`.
     Io {
@@ -371,6 +425,10 @@ impl Details {
             Self::InvalidConfig { .. } => Code::InvalidConfig,
             Self::NoIdentity { .. } => Code::NoIdentity,
             Self::InvalidRevision { .. } => Code::InvalidRevision,
+            Self::UnknownRevision { .. } => Code::UnknownRevision,
+            Self::AmbiguousRevision { .. } => Code::AmbiguousRevision,
+            Self::NoSuchPath { .. } => Code::NoSuchPath,
+            Self::NotAFile { .. } => Code::NotAFile,
             Self::Io { .. } => Code::Io,
             Self::IncompleteRepository { .. } => Code::IncompleteRepository,
             Self::AlreadyARepository { .. } => Code::AlreadyARepository,
