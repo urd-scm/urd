@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::history::History;
 use common::{MemEngine, Repo, changeset, default_ws, encoded, refusal, run};
-use urd_derive::{RootTree, derive};
+use urd_derive::{GraphRecord, RootTree, derive};
 use urd_engine::state::INDEX_PREFIX;
 use urd_engine::{
     Damage, Error, Found, HistoryPage, HistoryRange, MAX_MATCHES, MAX_PAGE, MAX_RANGE, Refusal,
@@ -254,6 +254,41 @@ fn a_repository_without_history_finds_nothing() {
                 "{text}"
             );
         }
+    });
+}
+
+#[test]
+fn a_whole_id_finds_a_changeset_known_without_its_index_entry() {
+    run(async {
+        let repo = Repo::new().await;
+        // Stored and derived, and not indexed: what a creation stopped between the two
+        // leaves. Every question takes it as known; its whole id finds it too.
+        let lost = changeset(&[], BTreeMap::new(), 1);
+        let (bytes, id) = encoded(&lost);
+        repo.objects
+            .put(ObjectType::Changeset, id.hash(), bytes)
+            .await
+            .unwrap();
+        derive::<RootTree, _>(&repo.objects, id).await.unwrap();
+        derive::<GraphRecord, _>(&repo.objects, id).await.unwrap();
+        assert!(repo.engine.is_ancestor(id, id).await.unwrap());
+        let whole = prefix(&id.hash().to_string());
+        let short = prefix(&digits_of(&id.hash(), 8));
+        assert_eq!(
+            repo.engine.find_changesets(&whole).await.unwrap(),
+            Found::One(id)
+        );
+        // A shorter prefix reads the index: it finds the changeset once it has its entry,
+        // as a child of it gives it.
+        assert_eq!(
+            repo.engine.find_changesets(&short).await.unwrap(),
+            Found::None
+        );
+        create_all(&repo.engine, vec![changeset(&[id], BTreeMap::new(), 2)]).await;
+        assert_eq!(
+            repo.engine.find_changesets(&short).await.unwrap(),
+            Found::One(id)
+        );
     });
 }
 

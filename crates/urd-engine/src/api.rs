@@ -299,9 +299,12 @@ pub trait RepoApi: Send + Sync {
     /// The known changesets whose ids start with `prefix`: none, one, or the first
     /// [`MAX_MATCHES`] of several in the order of ids, and whether more follow.
     ///
-    /// One scan of the index of changesets over the ids the prefix names, of at most
-    /// [`MAX_MATCHES`]` + 1` keys, whatever the number of changesets: a prefix of 64 digits
-    /// is a lookup.
+    /// A prefix of 64 digits is an id: it is found if it is known, as every question takes
+    /// a changeset given. A shorter one is one scan of the index of changesets over the ids
+    /// it names, of at most [`MAX_MATCHES`]` + 1` keys, whatever the number of changesets:
+    /// it finds a changeset once it has its index entry. A creation stopped between the
+    /// two leaves one known without it, found by its whole id only until the call is sent
+    /// again or a child of it is created.
     ///
     /// # Errors
     ///

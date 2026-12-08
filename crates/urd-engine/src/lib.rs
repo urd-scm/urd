@@ -160,11 +160,16 @@
 //! ([`IdPrefix`](urd_types::id::IdPrefix), 1 to 64 hex digits): none, one, or the first
 //! [`MAX_MATCHES`] in the order of ids and whether more follow. The ids a prefix names lie
 //! together in the order of keys, so the answer is **one scan** of the index `idx/cs/`, of
-//! at most [`MAX_MATCHES`]` + 1` keys, whatever the number of changesets; a prefix of 64
-//! digits is a lookup. The index lists every changeset a head reaches, and may list a
-//! changeset that no head reaches: one known through a lost race or a refused batch is
-//! found too. A key of the index that is not an id is damage
-//! ([`Damage::IndexKey`]).
+//! at most [`MAX_MATCHES`]` + 1` keys, whatever the number of changesets. The index lists
+//! every changeset a head reaches, and may list a changeset that no head reaches: one known
+//! through a lost race or a refused batch is found too. A key of the index that is not an
+//! id is damage ([`Damage::IndexKey`]).
+//!
+//! A prefix of 64 digits is an id, and is looked at as every question looks at a changeset
+//! given: known with its index entry or without it. A creation stopped between its
+//! records and its index entry leaves a changeset known without it, which a shorter prefix
+//! does not find until the call is sent again or a child of it is created (either writes
+//! the entry).
 //!
 //! # History in pages
 //!
