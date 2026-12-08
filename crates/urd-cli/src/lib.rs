@@ -23,14 +23,31 @@
 //!    in a module of [`commands`]. The [`Context`] gives what the command may use of its
 //!    call: the environment, the working directory, the variables, and the repository,
 //!    looked up when first asked for.
-//! 3. **Its answer** `A`, which implements [`Answer`]: a `Serialize` for the JSON document,
-//!    and [`Answer::write_text`] for a person. One trait asks for both, so a command can't
-//!    have one without the other.
+//! 3. **Its answer** `A`, which implements [`Answer`]: a [`Document`] (a `Serialize` and the
+//!    name of its schema) for a program, and [`Answer::write_text`] for a person. One trait
+//!    asks for both, so a command can't have one without the other.
 //!
-//! A command never prints as it goes: [`run`] prints its answer, or its failure, once it is
-//! done. It is never interactive either: no question, no pager, no editor, whatever the
-//! terminal. To add one: its variant in [`cli::Command`], its module in [`commands`], its
-//! arm in the dispatch of [`run`], and a test that freezes its document.
+//! Such an answer is **built whole**: the command prints nothing as it goes, and [`run`]
+//! prints its answer, or its failure, once it is done. That is the rule, and the right
+//! choice for an answer whose size is bounded: a status, a commit, a file.
+//!
+//! A command whose answer for a person has no bound (a history, a patch, a listing) writes
+//! it **in parts** instead, as it reads what it shows, so that only a page of it is in
+//! memory and its reader sees it come. Such a command has two functions, one per output,
+//! and the dispatch calls the one the call asks for, so it can't have one without the
+//! other:
+//!
+//! - **for a program**, `async fn document<E: Env>(args, &mut Context<E>) -> Result<D,
+//!   Failure>`, whose [`Document`] `D` is one page, bounded, that says where to go on;
+//! - **for a person**, `async fn text<E: Env>(args, &mut Context<E>, &mut Parts<'_>) ->
+//!   Result<(), Stop>`, which writes its answer in [`Parts`], a page at a time. A reader
+//!   that goes away ends it quietly wherever that happens ([`Stop::Gone`], exit code 0). A
+//!   failure after some parts leaves them written, and follows them on standard error with
+//!   its exit code ([`Stop::Failed`]).
+//!
+//! Either way a command is never interactive: no question, no pager, no editor, whatever
+//! the terminal. To add one: its variant in [`cli::Command`], its module in [`commands`],
+//! its arm in the dispatch of [`run`], and a test that freezes its document.
 //!
 //! # The two outputs
 //!
@@ -43,14 +60,17 @@
 //!   compares whole documents. `--json` counts even on a line that does not parse: it is
 //!   looked for among the arguments before any `--`.
 //! - **For a person**, without `--json`: text on standard output, written to be read, and
-//!   free to change. No colour.
+//!   free to change. No colour. A listing is whole unless `--limit` bounds it, and is
+//!   written as it is read.
 //! - **Standard error** is for a person, in both modes: warnings, one line each after
 //!   `warning: `, and failures.
 //! - **A closed pipe is not an error**: when standard output fails because its reader went
 //!   away (`urd log | head`), the command stops quietly, with exit code 0.
 //!
-//! A listing that may be long will be bounded, and say where to go on from; the commands
-//! that list decide how.
+//! A listing for a program is bounded: `--limit N` items, 100 if absent, cut to 1,000; 0 is
+//! a usage failure. Its document says where to go on: `more`, and the last path as
+//! `--after` of the next call, for a listing in the order of paths; `rest`, a range of
+//! history, for `urd log`. The next call is an ordinary call: nothing is kept between two.
 //!
 //! # Failures and exit codes
 //!
@@ -170,10 +190,10 @@ pub mod revision;
 
 pub use context::{Context, System, Vars};
 pub use failure::{Code, Details, Exit, Failure};
-pub use output::Answer;
+pub use output::{Answer, Document, Parts, Stop};
 
 use cli::{Cli, Command};
-use output::Reply;
+use output::{Json, Reply};
 
 /// What the process was given. The library reads nothing else of the process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,28 +236,53 @@ pub async fn run<E: Env>(
         .with_repository_option(repository)
         .with_utc_offset(call.utc_offset_minutes);
     let outcome = match parsed {
-        Ok(line) => dispatch(line, &mut context, err).await,
+        Ok(line) => dispatch(line, &mut context, out, err).await,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
             let path = cli::command_path(&call.args);
             reply(commands::help::run(&path, &mut context).await)
         }
-        Err(error) => Err(cli::usage_failure(&error, &cli::command_path(&call.args))),
+        Err(error) => Err(cli::usage_failure(&error, &cli::command_path(&call.args)).into()),
     };
     for warning in context.warnings() {
         let _ = writeln!(err, "warning: {warning}");
     }
     match outcome {
-        Ok(answer) => write_answer(answer.as_ref(), json, out, err),
-        Err(failure) => report(&failure, json, out, err),
+        Ok(Given::Whole(answer)) => write_answer(
+            |out| {
+                if json {
+                    answer.json(out)
+                } else {
+                    answer.text(out)
+                }
+            },
+            out,
+            err,
+        ),
+        Ok(Given::Document(document)) => write_answer(|out| document.json(out), out, err),
+        // What is left is in the buffers of `out`.
+        Ok(Given::Written) => write_answer(|_| Ok(()), out, err),
+        Err(Stop::Gone) => Exit::Ok,
+        Err(Stop::Failed(failure)) => report(&failure, json, out, err),
     }
 }
 
-/// Runs the command of a line that parsed.
+/// What a command gave.
+enum Given {
+    /// An answer built whole, to print for a person or for a program.
+    Whole(Box<dyn Reply>),
+    /// The document of a command that writes for a person in parts: for a program.
+    Document(Box<dyn Json>),
+    /// An answer for a person, written in parts already.
+    Written,
+}
+
+/// Runs the command of a line that parsed. A command that writes in parts writes to `out`.
 async fn dispatch<E: Env>(
     line: Cli,
     context: &mut Context<E>,
+    out: &mut dyn io::Write,
     err: &mut dyn io::Write,
-) -> Result<Box<dyn Reply>, Failure> {
+) -> Result<Given, Stop> {
     if line.version {
         return reply(commands::version::run(context).await);
     }
@@ -262,28 +307,35 @@ async fn dispatch<E: Env>(
                     value: None,
                     suggestions: Vec::new(),
                 },
-            ))
+            )
+            .into())
         }
     }
 }
 
-fn reply<A: Answer + 'static>(outcome: Result<A, Failure>) -> Result<Box<dyn Reply>, Failure> {
-    outcome.map(|answer| Box::new(answer) as Box<dyn Reply>)
+/// What a command built whole gave.
+fn reply<A: Answer + 'static>(outcome: Result<A, Failure>) -> Result<Given, Stop> {
+    Ok(Given::Whole(Box::new(outcome?)))
 }
 
-/// Writes an answer, and flushes `out`. A reader that went away is not a failure.
+/// What a command written in parts gave for a program.
+fn document<D: Document + 'static>(outcome: Result<D, Failure>) -> Result<Given, Stop> {
+    Ok(Given::Document(Box::new(outcome?)))
+}
+
+/// What a command written in parts gave for a person.
+fn written(outcome: Result<(), Stop>) -> Result<Given, Stop> {
+    outcome.map(|()| Given::Written)
+}
+
+/// Writes an answer with `write`, and flushes `out`. A reader that went away is not a
+/// failure.
 fn write_answer(
-    answer: &dyn Reply,
-    json: bool,
+    write: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
     out: &mut dyn io::Write,
     err: &mut dyn io::Write,
 ) -> Exit {
-    let written = if json {
-        answer.json(out)
-    } else {
-        answer.text(out)
-    };
-    match written.and_then(|()| out.flush()) {
+    match write(out).and_then(|()| out.flush()) {
         Ok(()) => Exit::Ok,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Exit::Ok,
         Err(error) => {
