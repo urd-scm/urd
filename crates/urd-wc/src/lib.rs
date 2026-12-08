@@ -342,7 +342,7 @@ impl Default for Options {
             admin_dir: Self::DEFAULT_ADMIN_DIR.to_owned(),
             ignore_file: Some(Self::DEFAULT_IGNORE_FILE.to_owned()),
             settle: Self::DEFAULT_SETTLE,
-            bug: Planted::default(),
+            bug: NO_BUG,
         }
     }
 }
@@ -389,3 +389,11 @@ type Planted = Bug;
 #[cfg(not(feature = "bugs"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Planted;
+
+/// No deliberate bug: what every build runs with, unless a test plants one.
+#[cfg(feature = "bugs")]
+const NO_BUG: Planted = Bug::None;
+
+/// No deliberate bug: what every build runs with, unless a test plants one.
+#[cfg(not(feature = "bugs"))]
+const NO_BUG: Planted = Planted;
