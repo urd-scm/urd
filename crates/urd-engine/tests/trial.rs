@@ -44,12 +44,11 @@ fn the_engine_keeps_its_rules_under_the_nemesis() {
         // Each seed must do something; how much varies from seed to seed (some make no
         // changeset that is refused), so the floors of how much are over the run.
         assert!(
-            stats.created >= 1 && stats.checks >= 1 && stats.power_cuts >= 1,
+            stats.created >= 1
+                && stats.checks >= 1
+                && stats.questions >= 1
+                && stats.power_cuts >= 1,
             "seed {seed}: the trial did nothing: {stats:?}"
-        );
-        assert!(
-            stats.questions >= 5 && stats.pages >= 10,
-            "seed {seed}: the trial asked too little: {stats:?}"
         );
         total += stats;
     }
@@ -61,6 +60,8 @@ fn the_engine_keeps_its_rules_under_the_nemesis() {
             && 2 * total.refused as u64 >= seeds
             && per_seed(total.reads, 15)
             && per_seed(total.checks, 5)
+            && per_seed(total.questions, 5)
+            && per_seed(total.pages, 10)
             && per_seed(total.power_cuts, 5),
         "{seeds} seeds did too little: {total:?}"
     );
