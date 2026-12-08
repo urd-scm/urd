@@ -283,8 +283,8 @@ impl Setup {
     }
 }
 
-/// A prefix: one scan of at most eleven keys, nothing else. Measured: 11 keys for 1 to 3
-/// digits, 3 for 4, 1 for 8 and 64.
+/// A prefix: one scan of at most eleven keys, nothing else; a whole id, the look at its
+/// index entry. Measured: 11 keys for 1 to 3 digits, 3 for 4, 1 for 8.
 async fn prefixes(setup: &Setup) {
     let tip = *setup.main.last().unwrap();
     for digits in [1, 2, 3, 4, 8, 64] {
@@ -297,8 +297,12 @@ async fn prefixes(setup: &Setup) {
             64 => assert_eq!(found, Found::One(tip)),
             _ => {}
         }
-        assert_eq!((cost.meta_scans, cost.meta_gets), (1, 0), "{cost:?}");
-        assert!(cost.meta_keys <= 11, "{cost:?}");
+        if digits == 64 {
+            assert_eq!((cost.meta_scans, cost.meta_gets), (0, 1), "{cost:?}");
+        } else {
+            assert_eq!((cost.meta_scans, cost.meta_gets), (1, 0), "{cost:?}");
+            assert!(cost.meta_keys <= 11, "{cost:?}");
+        }
         assert_eq!(cost.objects(), 0, "{cost:?}");
     }
 }

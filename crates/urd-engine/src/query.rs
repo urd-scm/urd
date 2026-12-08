@@ -26,12 +26,22 @@ use crate::{
     MAX_RANGE, Refusal,
 };
 
-/// The known changesets whose ids start with `prefix`: one scan of the index over the ids
-/// the prefix names. See [`RepoApi::find_changesets`](crate::RepoApi::find_changesets).
+/// The known changesets whose ids start with `prefix`: a whole id is looked at as every
+/// question looks at a changeset given; a shorter prefix is one scan of the index over the
+/// ids it names. See [`RepoApi::find_changesets`](crate::RepoApi::find_changesets).
 pub(crate) async fn find_changesets<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     prefix: &IdPrefix,
 ) -> Result<Found, Error> {
+    if prefix.digits() == IdPrefix::MAX_DIGITS {
+        // Known with its index entry or without it (a creation stopped between the two),
+        // as the other questions take it.
+        let id = ChangesetId::from_hash(prefix.first());
+        return Ok(match engine.known(id).await? {
+            Known::Indexed | Known::Unindexed => Found::One(id),
+            Known::No => Found::None,
+        });
+    }
     let first = index_key(ChangesetId::from_hash(prefix.first()));
     let last = index_key(ChangesetId::from_hash(prefix.last()));
     let range = KeyRange::new(Bound::Included(first), Bound::Included(last));
