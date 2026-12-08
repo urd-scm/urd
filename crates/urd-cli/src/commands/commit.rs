@@ -322,7 +322,7 @@ async fn put_contents<E: Env, A: RepoApi>(
         .filter_map(|change| Some((change.path(), change.now()?)))
         .filter(|(_, now)| seen.insert(now.content))
         .collect();
-    let mut batch = Contents::default();
+    let (mut contents, mut cut) = (Vec::new(), Cut::default());
     for chunk in wanted.chunks(MAX_ITEMS) {
         let ids: Vec<ContentId> = chunk.iter().map(|(_, now)| now.content).collect();
         let held = api
@@ -333,38 +333,55 @@ async fn put_contents<E: Env, A: RepoApi>(
             if held {
                 continue;
             }
-            if batch.contents.len() == MAX_ITEMS || batch.bytes + now.size > MAX_CALL_BYTES {
-                batch.send(api, location).await?;
+            if cut.starts_call(now.size) {
+                send_contents(api, location, std::mem::take(&mut contents)).await?;
             }
             let bytes = read_verified(env, &location.top, path, now)
                 .await
                 .map_err(|error| read_failure(error, path, location, cwd))?;
-            batch.bytes += now.size;
-            batch.contents.push(bytes);
+            contents.push(bytes);
         }
     }
-    batch.send(api, location).await
+    if !contents.is_empty() {
+        send_contents(api, location, contents).await?;
+    }
+    Ok(())
 }
 
-/// Contents to send in one call.
-#[derive(Default)]
-struct Contents {
+async fn send_contents<A: RepoApi>(
+    api: &A,
+    location: &Location,
     contents: Vec<Vec<u8>>,
+) -> Result<(), Failure> {
+    api.put_contents(contents)
+        .await
+        .map_err(|error| engine_failure(&error, location))?;
+    Ok(())
+}
+
+/// Where a run of items is cut into calls within the engine's bounds: at most
+/// [`MAX_ITEMS`] items in a call, and at most [`MAX_CALL_BYTES`] bytes of items in all.
+#[derive(Debug, Default)]
+struct Cut {
+    /// The items of the call being filled.
+    items: usize,
+    /// Their bytes, in all.
     bytes: u64,
 }
 
-impl Contents {
-    /// Sends the contents, if any, and empties the batch.
-    async fn send<A: RepoApi>(&mut self, api: &A, location: &Location) -> Result<(), Failure> {
-        if self.contents.is_empty() {
-            return Ok(());
+impl Cut {
+    /// Counts the next item, of `len` bytes, and says whether it starts a new call: the
+    /// call so far is full, or has no room left for it. The first item starts none, and an
+    /// item alone over the bound of bytes gets a call of its own.
+    fn starts_call(&mut self, len: u64) -> bool {
+        let starts = self.items > 0
+            && (self.items == MAX_ITEMS || self.bytes.saturating_add(len) > MAX_CALL_BYTES);
+        if starts {
+            *self = Self::default();
         }
-        let contents = std::mem::take(&mut self.contents);
-        self.bytes = 0;
-        api.put_contents(contents)
-            .await
-            .map_err(|error| engine_failure(&error, location))?;
-        Ok(())
+        self.items += 1;
+        self.bytes = self.bytes.saturating_add(len);
+        starts
     }
 }
 
@@ -374,15 +391,11 @@ async fn put_nodes<A: RepoApi>(
     location: &Location,
     nodes: Vec<NewObject>,
 ) -> Result<(), Failure> {
-    let mut batch: Vec<Vec<u8>> = Vec::new();
-    let mut bytes = 0;
+    let (mut batch, mut cut) = (Vec::new(), Cut::default());
     for node in nodes {
-        let len = node.bytes.len() as u64;
-        if batch.len() == MAX_ITEMS || bytes + len > MAX_CALL_BYTES {
+        if cut.starts_call(node.bytes.len() as u64) {
             send_nodes(api, location, std::mem::take(&mut batch)).await?;
-            bytes = 0;
         }
-        bytes += len;
         batch.push(node.bytes);
     }
     if !batch.is_empty() {
@@ -500,4 +513,47 @@ fn refused_here(error: &dyn std::error::Error) -> Failure {
             path: None,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The calls that items of `lens` bytes are cut into: how many items in each.
+    fn calls(lens: impl IntoIterator<Item = u64>) -> Vec<usize> {
+        let mut cut = Cut::default();
+        let mut calls: Vec<usize> = Vec::new();
+        for len in lens {
+            if cut.starts_call(len) || calls.is_empty() {
+                calls.push(0);
+            }
+            *calls.last_mut().unwrap_or(&mut 0) += 1;
+        }
+        calls
+    }
+
+    #[test]
+    fn a_call_holds_up_to_the_bound_of_items() {
+        let max = MAX_ITEMS;
+        assert_eq!(calls(std::iter::repeat_n(1, max)), [max]);
+        assert_eq!(calls(std::iter::repeat_n(1, max + 1)), [max, 1]);
+        assert_eq!(calls(std::iter::repeat_n(0, 2 * max + 1)), [max, max, 1]);
+    }
+
+    #[test]
+    fn a_call_holds_up_to_the_bound_of_bytes() {
+        let half = MAX_CALL_BYTES / 2;
+        assert_eq!(calls([half, MAX_CALL_BYTES - half]), [2]);
+        assert_eq!(calls([half, MAX_CALL_BYTES - half + 1]), [1, 1]);
+        assert_eq!(calls([half, MAX_CALL_BYTES - half, 1]), [2, 1]);
+        // An empty item still fits.
+        assert_eq!(calls([half, MAX_CALL_BYTES - half, 0]), [3]);
+        assert_eq!(calls([1, MAX_CALL_BYTES, 1]), [1, 1, 1]);
+    }
+
+    #[test]
+    fn an_item_alone_over_the_bound_of_bytes_has_a_call_of_its_own() {
+        assert_eq!(calls([MAX_CALL_BYTES + 1]), [1]);
+        assert_eq!(calls([1, MAX_CALL_BYTES + 1, 1]), [1, 1, 1]);
+    }
 }
