@@ -20,6 +20,7 @@ use support::{identity, init, mkdir, urd};
 use urd_cli::commands::commit::{self, What};
 use urd_cli::repository::Location;
 use urd_cli::{Exit, repo};
+use urd_engine::{MAX_CALL_BYTES, MAX_ITEMS};
 use urd_env::sim::{EventKind, SimBuilder, SimEnv, Trace};
 use urd_env::{Env, File, Fs, OpenOptions};
 use urd_types::changeset::Person;
@@ -34,12 +35,18 @@ const FILES_PER_DIR: usize = 20;
 /// Writes the large working copy in `w`: `DIRS` directories of `FILES_PER_DIR` small files,
 /// each with its own contents.
 async fn large(env: &SimEnv, w: &Path) {
+    files(env, w, DIRS * FILES_PER_DIR).await;
+}
+
+/// Writes `count` small files in `w`, `FILES_PER_DIR` to a directory, each with its own
+/// contents.
+async fn files<E: Env>(env: &E, w: &Path, count: usize) {
     let (fs, w) = (env.fs().clone(), w.to_path_buf());
     env.blocking(move || {
-        for d in 0..DIRS {
+        for d in 0..count.div_ceil(FILES_PER_DIR) {
             let dir = w.join(format!("d{d:03}"));
             fs.create_dir_all(&dir)?;
-            for f in 0..FILES_PER_DIR {
+            for f in 0..FILES_PER_DIR.min(count - d * FILES_PER_DIR) {
                 let file = fs.open(&dir.join(format!("f{f:02}")), &OpenOptions::create())?;
                 file.write_all_at(format!("file {d} {f}\n").as_bytes(), 0)?;
                 file.sync_data()?;
@@ -197,8 +204,76 @@ fn a_commit_reads_no_contents_that_the_engine_has() {
     assert_eq!(reads, 5);
 }
 
+/// Several new files with the same contents: the engine is asked about it once, and the
+/// commit reads it and puts it once.
+#[test]
+fn a_content_of_several_files_is_asked_read_and_put_once() {
+    let (calls, trace) = traced(|env| {
+        Box::pin(async move {
+            let w = PathBuf::from("/w");
+            init(&env, &w).await;
+            for name in ["a", "b", "c"] {
+                support::write(&env, &w.join("same").join(name), b"same").await;
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            mark(&env, "commit").await;
+            let calls = commit_with_spy(&env, &Location::of_top(w), "copies").await;
+            mark(&env, "end").await;
+            calls
+        })
+    });
+    assert_eq!((calls.asked, calls.put), (1, 1), "{calls:?}");
+    // The status reads each new file once, and the commit reads the content again, once, to
+    // check it.
+    let reads = between(&trace, "commit", "end")
+        .iter()
+        .filter(|detail| detail.starts_with("open /w/same/"))
+        .count();
+    assert_eq!(reads, 4);
+}
+
+/// One content more than a call may hold: two calls, the first one full, which the engine
+/// takes. On the real disk, as the simulated one slows down with many files.
+#[test]
+fn contents_one_more_than_a_call_holds_go_in_two_calls() {
+    let calls = support::on_real(|env, dir| async move {
+        let w = dir.join("w");
+        init(&env, &w).await;
+        files(&env, &w, MAX_ITEMS + 1).await;
+        commit_with_spy(&env, &Location::of_top(w), "many").await
+    });
+    let max = MAX_ITEMS as u64;
+    assert_eq!(
+        (calls.put_contents, calls.put, calls.largest_put),
+        (2, max + 1, max),
+        "{calls:?}"
+    );
+}
+
+/// Contents that fill a call to its bound of bytes, then one byte more: the engine takes the
+/// full call, and the byte goes in a second one. On the real disk, to keep the contents out
+/// of memory.
+#[test]
+fn contents_past_the_bound_of_bytes_go_in_a_second_call() {
+    let calls = support::on_real(|env, dir| async move {
+        let w = dir.join("w");
+        init(&env, &w).await;
+        let full = usize::try_from(MAX_CALL_BYTES).unwrap();
+        support::write(&env, &w.join("a"), &vec![b'a'; full / 2]).await;
+        support::write(&env, &w.join("b"), &vec![b'b'; full - full / 2]).await;
+        support::write(&env, &w.join("c"), b"c").await;
+        commit_with_spy(&env, &Location::of_top(w), "full").await
+    });
+    assert_eq!((calls.put_contents, calls.put), (2, 3), "{calls:?}");
+    assert_eq!(calls.largest_put_bytes, MAX_CALL_BYTES, "{calls:?}");
+}
+
 /// A commit through the engine behind a [`Spy`]: the calls it made.
-async fn commit_with_spy(env: &SimEnv, location: &Location, message: &str) -> support::spy::Calls {
+async fn commit_with_spy<E: Env>(
+    env: &E,
+    location: &Location,
+    message: &str,
+) -> support::spy::Calls {
     let opened = repo::open(env, location).await.unwrap();
     let spy = Spy::new(&opened.engine, Trick::None);
     let mut warnings = Vec::new();

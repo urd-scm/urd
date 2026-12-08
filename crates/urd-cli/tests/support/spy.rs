@@ -1,9 +1,12 @@
-//! A door to the engine that counts the calls through it, and can play two tricks on a
-//! commit: another commit that wins the race, and contents that never reach the engine.
+//! A door to the engine that counts the calls through it, and can play tricks on a commit:
+//! another commit that wins the race, contents that never reach the engine, a store that
+//! fails.
 
-use std::sync::Mutex;
+use std::io;
+use std::sync::{Arc, Mutex};
 
-use urd_engine::{Created, Error, Listing, RepoApi, Workspace, WorkspaceName};
+use urd_engine::{Created, Error, Failure, Listing, RepoApi, Workspace, WorkspaceName};
+use urd_meta::MetaError;
 use urd_types::changeset::{Changeset, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId};
 use urd_types::object::Object;
@@ -22,6 +25,8 @@ pub enum Trick {
     Drop,
     /// A listing gives at most two entries.
     SmallPages,
+    /// Contents put fail as a store under the engine fails: its disk refused.
+    StoreFails,
 }
 
 /// The calls through a [`Spy`], by method.
@@ -33,6 +38,10 @@ pub struct Calls {
     pub put_contents: u64,
     /// The contents put, all calls together.
     pub put: u64,
+    /// The most contents put in one call.
+    pub largest_put: u64,
+    /// The most bytes of contents put in one call.
+    pub largest_put_bytes: u64,
     pub put_change_lists: u64,
     /// The nodes put, all calls together.
     pub nodes: u64,
@@ -113,9 +122,19 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         self.count(|calls| {
             calls.put_contents += 1;
             calls.put += contents.len() as u64;
+            calls.largest_put = calls.largest_put.max(contents.len() as u64);
+            let bytes = contents.iter().map(|bytes| bytes.len() as u64).sum();
+            calls.largest_put_bytes = calls.largest_put_bytes.max(bytes);
         });
-        if self.trick == Trick::Drop {
-            return Ok(contents.iter().map(|bytes| ContentId::of(bytes)).collect());
+        match self.trick {
+            Trick::Drop => return Ok(contents.iter().map(|bytes| ContentId::of(bytes)).collect()),
+            Trick::StoreFails => {
+                let refused = io::Error::new(io::ErrorKind::PermissionDenied, "the disk refused");
+                return Err(Error::Failed(Failure::Meta(MetaError::Io(Arc::new(
+                    refused,
+                )))));
+            }
+            _ => {}
         }
         self.inner.put_contents(contents).await
     }
