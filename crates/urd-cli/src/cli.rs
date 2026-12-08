@@ -8,7 +8,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{ArgAction, CommandFactory, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
+use urd_types::path::RepoPath;
 
 use crate::failure::{Details, Failure};
 
@@ -65,6 +66,16 @@ pub enum Command {
         )]
         messages: Vec<String>,
     },
+    /// Show the history: changesets and their ancestors, each before its parents
+    Log(LogArgs),
+    /// Show a changeset, and what it changed against its first parent
+    Show(ShowArgs),
+    /// Show what differs between two changesets, or between one and the files on disk
+    Diff(DiffArgs),
+    /// Print the bytes of a file of a changeset
+    Cat(CatArgs),
+    /// List a directory of a changeset
+    Ls(LsArgs),
     /// Print the version of urd
     Version,
     /// Print the help of urd or of a command; with --json, the commands as data
@@ -73,6 +84,96 @@ pub enum Command {
         #[arg(value_name = "COMMAND")]
         command: Vec<String>,
     },
+}
+
+/// The arguments of `urd log`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct LogArgs {
+    /// The changesets to start from, with their ancestors: @ if none is given
+    #[arg(value_name = "REVISION")]
+    pub revisions: Vec<String>,
+    /// Leave out this changeset and its ancestors
+    #[arg(long, value_name = "REVISION", action = ArgAction::Append)]
+    pub exclude: Vec<String>,
+    /// Give at most N changesets
+    #[arg(long, value_name = "N", value_parser = limit)]
+    pub limit: Option<usize>,
+}
+
+/// The arguments of `urd show`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct ShowArgs {
+    /// The changeset to show: @ if none is given
+    #[arg(value_name = "REVISION")]
+    pub revision: Option<String>,
+    /// Show the files after this path only, a path from the top
+    #[arg(long, value_name = "PATH", value_parser = repo_path)]
+    pub after: Option<RepoPath>,
+    /// Show at most N files
+    #[arg(long, value_name = "N", value_parser = limit)]
+    pub limit: Option<usize>,
+    /// Show N unchanged lines around each change, instead of 3
+    #[arg(long, value_name = "N")]
+    pub context: Option<u32>,
+}
+
+/// The arguments of `urd diff`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct DiffArgs {
+    /// The old side: @ if not given
+    #[arg(long, value_name = "REVISION")]
+    pub from: Option<String>,
+    /// The new side: the files on disk if not given
+    #[arg(long, value_name = "REVISION")]
+    pub to: Option<String>,
+    /// Show the files after this path only, a path from the top
+    #[arg(long, value_name = "PATH", value_parser = repo_path)]
+    pub after: Option<RepoPath>,
+    /// Show at most N files
+    #[arg(long, value_name = "N", value_parser = limit)]
+    pub limit: Option<usize>,
+    /// Show N unchanged lines around each change, instead of 3
+    #[arg(long, value_name = "N")]
+    pub context: Option<u32>,
+}
+
+/// The arguments of `urd cat`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct CatArgs {
+    /// The file: a revision, `:`, and its path from the top
+    #[arg(value_name = "REVISION:PATH")]
+    pub file: String,
+}
+
+/// The arguments of `urd ls`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct LsArgs {
+    /// The directory: a revision (@ if none is given), then `:` and its path from the top
+    #[arg(value_name = "REVISION[:PATH]")]
+    pub dir: Option<String>,
+    /// List every file below the directory, instead of its entries
+    #[arg(short, long)]
+    pub recursive: bool,
+    /// List the entries after this path only, a path from the top
+    #[arg(long, value_name = "PATH", value_parser = repo_path)]
+    pub after: Option<RepoPath>,
+    /// List at most N entries
+    #[arg(long, value_name = "N", value_parser = limit)]
+    pub limit: Option<usize>,
+}
+
+/// A limit: a number from 1.
+fn limit(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(0) => Err("a limit is at least 1".to_owned()),
+        Ok(n) => Ok(n),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// A path of the repository, from the top.
+fn repo_path(text: &str) -> Result<RepoPath, String> {
+    RepoPath::new(text).map_err(|error| format!("not a path of a repository: {error}"))
 }
 
 /// The definition of the command line, as the parser reads it.

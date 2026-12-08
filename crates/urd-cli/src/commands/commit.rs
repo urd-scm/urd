@@ -340,7 +340,7 @@ async fn put_contents<E: Env, A: RepoApi>(
             }
             let bytes = read_verified(env, &location.top, path, now)
                 .await
-                .map_err(|error| read_failure(error, path, location, cwd))?;
+                .map_err(|error| read_failure(error, path, location, cwd, "commit"))?;
             contents.push(bytes);
         }
     }
@@ -417,12 +417,19 @@ async fn send_nodes<A: RepoApi>(
     Ok(())
 }
 
-/// The failure to read the file at `path` for its contents.
-fn read_failure(error: VerifyError, path: &RepoPath, location: &Location, cwd: &Path) -> Failure {
+/// The failure of `command` to read the file at `path` of the working copy, for a call in
+/// `cwd`: `changed-during-read` if it is no longer what the status said.
+pub(crate) fn read_failure(
+    error: VerifyError,
+    path: &RepoPath,
+    location: &Location,
+    cwd: &Path,
+    command: &str,
+) -> Failure {
     let shown = for_person(cwd, &system_path(&location.top, path));
     match error {
         VerifyError::Changed => Failure::new(
-            format!("{} changed while the commit read it", shown.display()),
+            format!("{} changed while the {command} read it", shown.display()),
             Some("run the command again".to_owned()),
             Details::ChangedDuringRead {
                 path: path.as_str().to_owned(),

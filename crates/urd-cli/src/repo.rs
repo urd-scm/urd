@@ -166,15 +166,30 @@ pub async fn scan<E: Env, A: RepoApi>(
             head: None,
             version: 0,
         });
+    let status = scan_against(env, api, location, workspace.head, warnings).await?;
+    Ok(Scanned { workspace, status })
+}
+
+/// Compares the working copy at `location` with the tree of `base` (the tree of no file if
+/// `None`), read through `api`: the status of [`scan`] against another changeset. The stat
+/// cache is loaded and saved as [`scan`] does.
+///
+/// # Errors
+///
+/// As [`scan`].
+pub async fn scan_against<E: Env, A: RepoApi>(
+    env: &E,
+    api: &A,
+    location: &Location,
+    base: Option<ChangesetId>,
+    warnings: &mut Vec<String>,
+) -> Result<urd_wc::Status, Failure> {
     let path = stat_cache(location);
     let mut cache = StatCache::load(env, &path)
         .await
         .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
     let loaded = cache.clone();
-    let base = ApiBase {
-        api,
-        head: workspace.head,
-    };
+    let base = ApiBase { api, head: base };
     let status = urd_wc::status(
         env,
         &location.top,
@@ -196,7 +211,7 @@ pub async fn scan<E: Env, A: RepoApi>(
             path.display()
         ));
     }
-    Ok(Scanned { workspace, status })
+    Ok(status)
 }
 
 /// The file of the stat cache of the working copy at `location`.
