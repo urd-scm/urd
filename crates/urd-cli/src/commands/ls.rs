@@ -93,6 +93,9 @@ pub struct Listed {
     pub path: Option<RepoPath>,
     /// The entry at the path, if it is a file; `None` for a directory.
     pub file: Option<Entry>,
+    /// Of a directory below the top: how many files it holds, at any depth, as its entry
+    /// totals them.
+    pub files: Option<u64>,
 }
 
 /// Runs `urd ls` for a program: one page.
@@ -250,22 +253,23 @@ pub async fn listed<A: RepoApi>(
     let changeset = Resolver::new(api, location)
         .resolve(revision_text, &at_path.revision)
         .await?;
-    let file = match &at_path.path {
-        None => None,
+    let (file, files) = match &at_path.path {
+        None => (None, None),
         Some(path) => match api
             .entry(changeset, path)
             .await
             .map_err(|error| engine_failure(&error, location))?
         {
             None => return Err(no_such_path(changeset, path)),
-            Some(Entry::Dir { .. }) => None,
-            Some(file @ Entry::File { .. }) => Some(file),
+            Some(Entry::Dir { rollup, .. }) => (None, Some(rollup.files)),
+            Some(file @ Entry::File { .. }) => (Some(file), None),
         },
     };
     let listed = Listed {
         changeset,
         path: at_path.path,
         file,
+        files,
     };
     if let Some(after) = &args.after {
         let inside = listed.file.is_none()
@@ -314,7 +318,7 @@ pub async fn entries<A: RepoApi>(
         return Ok((vec![(path.clone(), file)], false));
     }
     if recursive {
-        return files_below(api, location, listed.changeset, dir, after, limit).await;
+        return files_below(api, location, listed, after, limit).await;
     }
     // The entries after the name, in the directory, of the place that `after` names.
     let skip = dir.map_or(0, |dir| dir.components().count());
@@ -338,25 +342,35 @@ pub async fn entries<A: RepoApi>(
     Ok((entries, listing.more))
 }
 
-/// At most `limit` files at or below `dir` (the top if `None`) in the tree of `at`, after
-/// `after`, and whether more follow: read from the place of `after` (or of `dir`) on, to
-/// the first path outside `dir`.
+/// At most `limit` files at or below the directory `listed` (the top if it has no path),
+/// after `after`, and whether more follow: read from the place of `after` (or of the
+/// directory) on, to the first path outside the directory.
+///
+/// Each page is asked for one more file than is left to give, to know whether more follow;
+/// and, below the top, for no more files than the directory holds, plus one: so a page
+/// reads at most one file past the end of the directory, whatever the limit.
 async fn files_below<A: RepoApi>(
     api: &A,
     location: &Location,
-    at: ChangesetId,
-    dir: Option<&RepoPath>,
+    listed: &Listed,
     after: Option<&RepoPath>,
     limit: usize,
 ) -> Result<(Vec<(RepoPath, Entry)>, bool), Failure> {
+    let dir = listed.path.as_ref();
     // The files below a directory come right after its path, in the order of paths.
     let mut start = after.or(dir).cloned();
     let mut found = Vec::new();
     loop {
-        // One more than is left, to know whether more follow inside the directory.
-        let wanted = (limit + 1 - found.len()).min(MAX_PAGE);
+        let left = (limit + 1 - found.len()).min(MAX_PAGE);
+        let held = listed.files.map_or(usize::MAX, |files| {
+            usize::try_from(files)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1)
+                .saturating_sub(found.len())
+        });
+        let wanted = left.min(held).max(1);
         let page = api
-            .changed_files(None, Some(at), start.as_ref(), wanted)
+            .changed_files(None, Some(listed.changeset), start.as_ref(), wanted)
             .await
             .map_err(|error| engine_failure(&error, location))?;
         for (path, change) in &page.files {
