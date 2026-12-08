@@ -5,10 +5,13 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use urd_engine::{Created, Error, Failure, Listing, RepoApi, Workspace, WorkspaceName};
+use urd_engine::{
+    ChangesPage, Created, Error, Failure, FilesPage, Found, HistoryPage, Listing, RepoApi,
+    Workspace, WorkspaceName,
+};
 use urd_meta::MetaError;
 use urd_types::changeset::{Changeset, Person, Timestamp};
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId};
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix};
 use urd_types::object::Object;
 use urd_types::path::{Name, RepoPath};
 use urd_types::tree::Entry;
@@ -193,5 +196,56 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
             limit
         };
         self.inner.list_dir(at, dir, after, limit).await
+    }
+
+    // The questions on history, which a status and a commit never ask: passed on, not
+    // counted.
+
+    async fn find_changesets(&self, prefix: &IdPrefix) -> Result<Found, Error> {
+        self.inner.find_changesets(prefix).await
+    }
+
+    async fn history(
+        &self,
+        include: &[ChangesetId],
+        exclude: &[ChangesetId],
+        limit: usize,
+    ) -> Result<HistoryPage, Error> {
+        self.inner.history(include, exclude, limit).await
+    }
+
+    async fn is_ancestor(&self, ancestor: ChangesetId, of: ChangesetId) -> Result<bool, Error> {
+        self.inner.is_ancestor(ancestor, of).await
+    }
+
+    async fn merge_bases(&self, a: ChangesetId, b: ChangesetId) -> Result<Vec<ChangesetId>, Error> {
+        self.inner.merge_bases(a, b).await
+    }
+
+    async fn first_parent_ancestor(
+        &self,
+        of: ChangesetId,
+        n: u64,
+    ) -> Result<Option<ChangesetId>, Error> {
+        self.inner.first_parent_ancestor(of, n).await
+    }
+
+    async fn file_changes(
+        &self,
+        of: ChangesetId,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<ChangesPage, Error> {
+        self.inner.file_changes(of, after, limit).await
+    }
+
+    async fn changed_files(
+        &self,
+        from: Option<ChangesetId>,
+        to: Option<ChangesetId>,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<FilesPage, Error> {
+        self.inner.changed_files(from, to, after, limit).await
     }
 }
