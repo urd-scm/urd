@@ -7,7 +7,7 @@ use urd_env::Env;
 
 use crate::context::Context;
 use crate::failure::Failure;
-use crate::output::Answer;
+use crate::output::{Answer, Document};
 
 /// The answer of `urd version`, and of `urd --version`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -16,9 +16,11 @@ pub struct Version {
     pub version: &'static str,
 }
 
-impl Answer for Version {
+impl Document for Version {
     const SCHEMA: &'static str = "urd.version.v1";
+}
 
+impl Answer for Version {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         writeln!(out, "urd {}", self.version)
     }

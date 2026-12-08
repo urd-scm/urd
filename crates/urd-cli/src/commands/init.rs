@@ -22,7 +22,7 @@ use urd_local::{Local, OpenError as LocalOpenError};
 
 use crate::context::{Context, REPOSITORY_VAR};
 use crate::failure::{Code, Details, Failure};
-use crate::output::Answer;
+use crate::output::{Answer, Document};
 use crate::repo::{self, engine_open_failure, local_failure, store_dir, store_options, wc_dir};
 use crate::repository::{self, Location};
 
@@ -34,9 +34,11 @@ pub struct Init {
     pub top: PathBuf,
 }
 
-impl Answer for Init {
+impl Document for Init {
     const SCHEMA: &'static str = "urd.init.v1";
+}
 
+impl Answer for Init {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         writeln!(out, "made a repository in {}", self.top.display())
     }

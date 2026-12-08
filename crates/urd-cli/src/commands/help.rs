@@ -13,7 +13,7 @@ use urd_env::Env;
 use crate::cli;
 use crate::context::Context;
 use crate::failure::{Details, Failure};
-use crate::output::Answer;
+use crate::output::{Answer, Document};
 
 /// The answer of `urd help`: the command asked about, with every command below it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -73,9 +73,11 @@ pub struct ArgumentHelp {
     pub help: Option<String>,
 }
 
-impl Answer for Help {
+impl Document for Help {
     const SCHEMA: &'static str = "urd.help.v1";
+}
 
+impl Answer for Help {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         out.write_all(self.text.as_bytes())
     }

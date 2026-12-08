@@ -51,7 +51,7 @@ use urd_wc::{Change, FileState, VerifyError, read_verified};
 use crate::commands::status::{problem_entry, problem_line, system_path};
 use crate::context::Context;
 use crate::failure::{Details, Failure, WorkspaceEntry};
-use crate::output::Answer;
+use crate::output::{Answer, Document};
 use crate::repo::{self, FAULT_HINT, engine_failure, for_person};
 use crate::repository::Location;
 
@@ -90,9 +90,11 @@ pub fn short(id: &ChangesetId) -> String {
     text
 }
 
-impl Answer for Commit {
+impl Document for Commit {
     const SCHEMA: &'static str = "urd.commit.v1";
+}
 
+impl Answer for Commit {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         writeln!(
             out,

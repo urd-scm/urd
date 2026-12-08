@@ -28,7 +28,7 @@ use urd_wc::{Change, FileState, Problem, ProblemKind};
 
 use crate::context::Context;
 use crate::failure::Failure;
-use crate::output::Answer;
+use crate::output::{Answer, Document};
 use crate::repo::{self, for_person};
 use crate::repository::Location;
 
@@ -103,9 +103,11 @@ fn optional_id<S: Serializer>(id: &Option<ChangesetId>, serializer: S) -> Result
     }
 }
 
-impl Answer for Status {
+impl Document for Status {
     const SCHEMA: &'static str = "urd.status.v1";
+}
 
+impl Answer for Status {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         out.write_all(self.text.as_bytes())
     }
