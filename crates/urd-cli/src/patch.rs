@@ -1,0 +1,231 @@
+//! The patch that `urd diff` and `urd show` print for a person: the unified format with the
+//! extended headers that `git apply` reads.
+//!
+//! The patch is a contract, as a document is, although it is text: **applied by `git apply`
+//! to a plain directory that holds the files of the old side, it gives the files of the new
+//! side, kinds included**, whenever no file that changed is binary. Tests check this law
+//! against `git` itself.
+//!
+//! For each file that differs, in the order of paths:
+//!
+//! ```text
+//! diff --git a/src/lib.rs b/src/lib.rs
+//! --- a/src/lib.rs
+//! +++ b/src/lib.rs
+//! @@ -3,7 +3,8 @@
+//!  ...
+//! ```
+//!
+//! - Between the first line and `---`: `new file mode <mode>` for a file added,
+//!   `deleted file mode <mode>` for a file removed, `old mode <mode>` then
+//!   `new mode <mode>` for a file whose kind changed. The modes are `100644` for a regular
+//!   file, `100755` for an executable one and `120000` for a symbolic link. A file that
+//!   becomes a link, or a link that becomes a file, is a removal followed by an addition, as
+//!   `git` writes it.
+//! - `--- /dev/null` for a file added, `+++ /dev/null` for a file removed.
+//! - The hunks are those of [`urd_text::unified`], with three unchanged lines around each
+//!   change unless the command is told otherwise. A link's content is its target, as
+//!   stored.
+//! - **Not text**: a side that [`urd_text::is_text`] refuses, or that has more lines than
+//!   [`urd_text::Lines`] takes, gives no `---`, no `+++` and no hunk, but the line
+//!   `Binary files a/<path> and b/<path> differ`, with `/dev/null` for a side that is
+//!   absent. The bytes are not in the patch.
+//! - **No hunk, no `---` and `+++`**: a kind that changed with the same bytes gives the
+//!   mode lines alone, and an empty file added or removed its mode line alone, as `git`
+//!   writes them.
+//! - **Paths** are the repository's, from the top. A path that holds a quote, a backslash,
+//!   a control byte or a byte above 127 is quoted as `git` quotes it by default: between
+//!   double quotes, `a/` or `b/` inside them, with `\"`, `\\`, `\a`, `\b`, `\t`, `\n`,
+//!   `\v`, `\f`, `\r`, and three octal digits for any other such byte. A `---` or `+++`
+//!   line whose name holds a space ends with a tab, as `git` writes it, so that `patch`
+//!   finds the end of the name.
+//!
+//! Nothing here reads a file or a store: the command gives the two contents of one file,
+//! and that is all that is in memory at a time.
+
+use std::fmt::Write as _;
+use std::io;
+
+use urd_text::{Lines, is_text, unified};
+use urd_types::changeset::FileKind;
+use urd_types::path::RepoPath;
+
+/// One side of a file that differs: its kind and its bytes (a link's target, for a link).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Side<'a> {
+    /// What kind of file it is.
+    pub kind: FileKind,
+    /// What it holds.
+    pub bytes: &'a [u8],
+}
+
+/// The mode `git` gives a file of `kind`.
+pub const fn mode(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Regular => "100644",
+        FileKind::Executable => "100755",
+        FileKind::Symlink => "120000",
+    }
+}
+
+/// Writes the patch of the file at `path`, which held `was` (`None` if it was added) and
+/// holds `now` (`None` if it was removed), with `context` unchanged lines around each
+/// change. Nothing if both are absent.
+///
+/// # Errors
+///
+/// If writing to `out` fails.
+pub fn write_file(
+    out: &mut dyn io::Write,
+    path: &RepoPath,
+    was: Option<Side<'_>>,
+    now: Option<Side<'_>>,
+    context: u32,
+) -> io::Result<()> {
+    let link = |side: Option<Side<'_>>| side.map(|side| side.kind == FileKind::Symlink);
+    match (link(was), link(now)) {
+        // A link that becomes a file, or the reverse: a removal, then an addition.
+        (Some(before), Some(after)) if before != after => {
+            write_one(out, path, was, None, context)?;
+            write_one(out, path, None, now, context)
+        }
+        _ => write_one(out, path, was, now, context),
+    }
+}
+
+/// Writes the patch of one file, whose two sides are of the same family: both links, or
+/// both not.
+fn write_one(
+    out: &mut dyn io::Write,
+    path: &RepoPath,
+    was: Option<Side<'_>>,
+    now: Option<Side<'_>>,
+    context: u32,
+) -> io::Result<()> {
+    if was.is_none() && now.is_none() {
+        return Ok(());
+    }
+    let old_name = was.map_or_else(|| "/dev/null".to_owned(), |_| name("a/", path));
+    let new_name = now.map_or_else(|| "/dev/null".to_owned(), |_| name("b/", path));
+    let mut head = format!("diff --git {} {}\n", name("a/", path), name("b/", path));
+    match (was, now) {
+        (None, Some(now)) => {
+            let _ = writeln!(head, "new file mode {}", mode(now.kind));
+        }
+        (Some(was), None) => {
+            let _ = writeln!(head, "deleted file mode {}", mode(was.kind));
+        }
+        (Some(was), Some(now)) if was.kind != now.kind => {
+            let _ = writeln!(
+                head,
+                "old mode {}\nnew mode {}",
+                mode(was.kind),
+                mode(now.kind)
+            );
+        }
+        _ => {}
+    }
+    let old = was.map_or(&[][..], |side| side.bytes);
+    let new = now.map_or(&[][..], |side| side.bytes);
+    if old == new {
+        // Only the kind changed, or an empty file came or went: no hunk.
+        return out.write_all(head.as_bytes());
+    }
+    let (Some(old_lines), Some(new_lines)) = (text(was), text(now)) else {
+        let _ = writeln!(head, "Binary files {old_name} and {new_name} differ");
+        return out.write_all(head.as_bytes());
+    };
+    let _ = writeln!(head, "--- {old_name}{}", tab(&old_name));
+    let _ = writeln!(head, "+++ {new_name}{}", tab(&new_name));
+    out.write_all(head.as_bytes())?;
+    unified(&old_lines, &new_lines, context).write_to(out)
+}
+
+/// The lines of `side`, if it is text: none for a side that is absent; `None` for a side
+/// that is binary, or has more lines than [`Lines`] takes.
+fn text(side: Option<Side<'_>>) -> Option<Lines<'_>> {
+    let bytes = side.map_or(&[][..], |side| side.bytes);
+    if !is_text(bytes) {
+        return None;
+    }
+    Lines::new(bytes).ok()
+}
+
+/// A tab after a name that holds a space, so that `patch` finds where it ends.
+fn tab(name: &str) -> &'static str {
+    if name.contains(' ') { "\t" } else { "" }
+}
+
+/// Whether `git` quotes a name that holds `byte`.
+const fn must_quote(byte: u8) -> bool {
+    byte < 0x20 || byte == b'"' || byte == b'\\' || byte >= 0x7f
+}
+
+/// `prefix` then `path`, quoted as `git` quotes a name: see the [module
+/// documentation](self).
+pub fn name(prefix: &str, path: &RepoPath) -> String {
+    let whole = format!("{prefix}{path}");
+    if !whole.bytes().any(must_quote) {
+        return whole;
+    }
+    let mut quoted = String::with_capacity(whole.len() + 2);
+    quoted.push('"');
+    for byte in whole.bytes() {
+        let escape = match byte {
+            0x07 => "\\a",
+            0x08 => "\\b",
+            b'\t' => "\\t",
+            b'\n' => "\\n",
+            0x0b => "\\v",
+            0x0c => "\\f",
+            b'\r' => "\\r",
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            byte if must_quote(byte) => {
+                let _ = write!(quoted, "\\{byte:03o}");
+                continue;
+            }
+            byte => {
+                quoted.push(char::from(byte));
+                continue;
+            }
+        };
+        quoted.push_str(escape);
+    }
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(text: &str) -> RepoPath {
+        RepoPath::new(text).unwrap()
+    }
+
+    #[test]
+    fn plain_names_are_as_they_are() {
+        assert_eq!(name("a/", &path("src/lib.rs")), "a/src/lib.rs");
+        assert_eq!(name("b/", &path("with space")), "b/with space");
+        assert_eq!(
+            name("a/", &path("~!$%&'()*+,-.:;<=>?@[]^_`{|}")),
+            "a/~!$%&'()*+,-.:;<=>?@[]^_`{|}"
+        );
+    }
+
+    #[test]
+    fn names_are_quoted_as_git_quotes_them() {
+        assert_eq!(name("a/", &path("say \"hi\"")), r#""a/say \"hi\"""#);
+        assert_eq!(name("a/", &path("back\\slash")), r#""a/back\\slash""#);
+        assert_eq!(name("b/", &path("café")), r#""b/caf\303\251""#);
+        assert_eq!(
+            name("a/", &path("\u{7}\u{8}\t\n\u{b}\u{c}\r")),
+            r#""a/\a\b\t\n\v\f\r""#
+        );
+        assert_eq!(
+            name("a/", &path("\u{1}\u{1f}\u{7f}")),
+            r#""a/\001\037\177""#
+        );
+    }
+}

@@ -193,6 +193,7 @@ pub mod config;
 pub mod context;
 pub mod failure;
 pub mod output;
+pub mod patch;
 pub mod repo;
 pub mod repository;
 pub mod resolve;
