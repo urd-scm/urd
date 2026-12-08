@@ -83,7 +83,10 @@ fn an_info_is_frozen_with_its_git_id_and_without() {
     assert_eq!(ContentInfo::decode(&info_key(id), &bytes), Ok(info));
 
     let (_, empty) = ContentInfo::of(b"");
-    assert_eq!(hex(&empty.to_bytes()), format!("a2000001{}{EMPTY_GIT}", "54"));
+    assert_eq!(
+        hex(&empty.to_bytes()),
+        format!("a2000001{}{EMPTY_GIT}", "54")
+    );
 
     // A content that collision detection refuses has no git id: the field is left out.
     let without = ContentInfo { size: 6, git: None };
