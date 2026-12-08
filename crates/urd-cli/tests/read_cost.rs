@@ -101,6 +101,11 @@ fn log_of_a_page_reads_the_page_and_a_person_asks_bounded_pages() {
         let ran = urd(&env, &w, &no_vars(), &["log", "--limit", "5000", "--json"]).await;
         let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
         let cut = document["changesets"].as_array().unwrap().len();
+        // No limit is a limit of 100.
+        let ran = urd(&env, &w, &no_vars(), &["log", "--json"]).await;
+        let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+        assert_eq!(document["changesets"].as_array().unwrap().len(), 100);
+        assert!(document["rest"].is_object());
 
         // The whole history, for a person.
         let (person, _) = counted!(&env, |engine, location| {
@@ -231,6 +236,16 @@ fn diff_and_ls_read_what_differs_and_what_they_give() {
         let (listed, ls_calls) = counted!(&env, |engine, location| {
             ls::page(&engine, &location, &args).await.unwrap()
         });
+        // A larger limit reads no further past the directory.
+        let args = LsArgs {
+            limit: Some(1000),
+            ..args
+        };
+        let (wide, wide_calls) = counted!(&env, |engine, location| {
+            ls::page(&engine, &location, &args).await.unwrap()
+        });
+        assert_eq!(wide, listed);
+        assert_eq!(wide_calls, ls_calls);
         (diff_calls, json_calls, ls_calls, listed.entries.len())
     });
     println!("the patch of 10 files in a tree of 10,000: {diff_calls:?}");
@@ -244,9 +259,10 @@ fn diff_and_ls_read_what_differs_and_what_they_give() {
     assert_eq!(json_calls.got(ObjectType::Content), 0, "{json_calls:?}");
     assert!(json_calls.tree_nodes() <= 2 + 2 * 10 + 4, "{json_calls:?}");
     assert_eq!(ls_entries, FILES_PER_DIR);
-    // The top, to find the place of the directory, its node, and the next directory's,
-    // where it stops. Measured: 5.
-    assert!(ls_calls.tree_nodes() <= 6, "{ls_calls:?}");
+    // The top and the directory, to find it and its total of files; then the top again
+    // and the directory, to read its files, and no further than one file past it.
+    // Measured: 4.
+    assert!(ls_calls.tree_nodes() <= 5, "{ls_calls:?}");
     assert_eq!(ls_calls.got(ObjectType::Content), 0, "{ls_calls:?}");
 }
 
