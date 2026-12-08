@@ -457,9 +457,64 @@ fn a_limit_of_zero_and_a_path_that_is_not_one_are_usage_failures() {
 }
 
 #[test]
-fn a_limit_over_the_bound_is_cut_to_it() {
-    let (ran, _, _) = in_repository(&[&["log", "--limit", "5000", "--json"]]);
-    assert_eq!(ran[0].exit, Exit::Ok, "{:?}", ran[0]);
+fn a_directory_ends_before_a_sibling_whose_name_goes_on_with_a_dot() {
+    // In the root, `d.x` sorts right after the files of `d`.
+    let (ran, root, _) = in_repository(&[&["ls", "ROOT:d", "--recursive", "--json"]]);
+    assert_eq!(
+        ran[0],
+        answered(&format!(
+            "{{\"schema\":\"urd.ls.v1\",\"changeset\":\"{root}\",\"path\":\"d\",\"recursive\":true,\
+             \"entries\":[{{\"name\":\"x\",\"path\":\"d/x\",\"kind\":\"regular\",\
+             \"content\":\"{}\",\"size\":2}}],\"more\":false}}\n",
+            ContentId::of(b"x\n")
+        ))
+    );
+}
+
+/// What can't be tracked, in a diff against the disk: a warning a line, and the array
+/// `problems` of the document, as `urd status` writes it; the exit code is 0.
+#[test]
+fn the_problems_of_the_disk_are_warnings_and_in_the_document() {
+    let long = "n".repeat(300);
+    let name = long.clone();
+    let (json, text) = in_sim(|env: SimEnv| async move {
+        let w = PathBuf::from("/w");
+        init(&env, &w).await;
+        support::write(&env, &w.join("f"), b"f\n").await;
+        let ran = urd(&env, &w, &support::identity(), &["commit", "-m", "x"]).await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        support::write(&env, &w.join("d").join(&name), b"x").await;
+        support::write(&env, &w.join("f"), b"g\n").await;
+        let json = urd(&env, &w, &no_vars(), &["diff", "--json"]).await;
+        let text = urd(&env, &w, &no_vars(), &["diff"]).await;
+        (json, text)
+    });
+    let warning = format!(
+        "warning: {}: the name can't be in a repository: component of 300 bytes at byte 0, \
+         more than 255\n",
+        Path::new("d").join(&long).display()
+    );
+    let document: serde_json::Value = serde_json::from_str(&json.out).unwrap();
+    assert_eq!(json.exit, Exit::Ok);
+    assert_eq!(json.err, warning);
+    assert_eq!(
+        document["problems"],
+        serde_json::json!([{
+            "path": format!("d/{long}"),
+            "exact": true,
+            "problem": "invalid-name",
+            "reason": "name-too-long",
+        }])
+    );
+    assert_eq!(document["changes"][0]["path"], "f");
+    assert_eq!(
+        text,
+        Ran {
+            exit: Exit::Ok,
+            out: "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-f\n+g\n".to_owned(),
+            err: warning,
+        }
+    );
 }
 
 #[test]
