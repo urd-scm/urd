@@ -180,6 +180,76 @@ where
     found
 }
 
+/// The first boot runs `first` to its end; then the power goes, and the boot after runs
+/// `then`, whose answer this returns. Directories are synced each on its own.
+fn cut_after<F, T, R>(seed: u64, first: F, then: T) -> R
+where
+    F: AsyncFn(&SimEnv) + 'static,
+    T: AsyncFn(&SimEnv) -> R + 'static,
+    R: 'static,
+{
+    let mut sim = SimBuilder::new(seed)
+        .dir_sync(DirSync::Own)
+        .duration(Duration::from_secs(600))
+        .build();
+    let (first, then) = (Rc::new(first), Rc::new(then));
+    let boots = Rc::new(Cell::new(0));
+    let returned = Rc::new(Cell::new(false));
+    let after: Rc<RefCell<Option<R>>> = Rc::default();
+    {
+        let (returned, after) = (returned.clone(), after.clone());
+        sim.host(HOST, move |env: SimEnv| {
+            let boot = boots.get();
+            boots.set(boot + 1);
+            let (first, then) = (first.clone(), then.clone());
+            let (returned, after) = (returned.clone(), after.clone());
+            async move {
+                if boot == 0 {
+                    first(&env).await;
+                    returned.set(true);
+                } else {
+                    *after.borrow_mut() = Some(then(&env).await);
+                }
+                std::future::pending().await
+            }
+        })
+        .unwrap();
+    }
+    while !returned.get() {
+        sim.step().unwrap();
+    }
+    sim.crash(HOST).unwrap();
+    sim.restart(HOST).unwrap();
+    while after.borrow().is_none() {
+        sim.step().unwrap();
+    }
+    after.borrow_mut().take().unwrap()
+}
+
+/// A repository that `init` made and said so is there after a power cut, even where each
+/// directory is synced on its own: `init` syncs every directory that gained an entry, the
+/// one above the highest directory it made included.
+#[test]
+fn a_power_cut_after_init_keeps_the_repository() {
+    let top = Path::new("/x").join("new").join("deeper");
+    for seed in 0..16 {
+        let ran = cut_after(
+            seed,
+            async |env: &SimEnv| {
+                // `/x` is there, durably; `new` and `deeper` are not.
+                write_synced(env, &Path::new("/x").join("f"), b"f").await;
+                let ran = urd(env, Path::new("/x"), &no_vars(), &["init", "new/deeper"]).await;
+                assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+            },
+            {
+                let top = top.clone();
+                async move |env: &SimEnv| urd(env, &top, &no_vars(), &["status", "--json"]).await
+            },
+        );
+        assert_eq!(ran.exit, Exit::Ok, "seed {seed}: {ran:?}");
+    }
+}
+
 /// Whether a status in `w` answers.
 async fn status_answers(env: &SimEnv, w: &Path) -> Result<(), String> {
     let ran = urd(env, w, &no_vars(), &["status", "--json"]).await;
