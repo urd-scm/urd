@@ -249,7 +249,7 @@ fn a_store_of_a_later_version_is_an_unknown_format() {
         write(&env, &format, b"urd-local 9\n").await;
         urd(&env, Path::new("/w"), &no_vars(), &["init", "--json"]).await
     });
-    let file = Path::new("/w").join(".urd").join("store").join("format");
+    let file = top(Path::new("/"), "w/.urd/store/format");
     let message = format!(
         "can't open the repository: {} holds \"urd-local 9\\n\", not \"urd-local 1\\n\": the \
          repository may have been made by a later version of Urd",
@@ -277,11 +277,7 @@ fn a_store_that_lost_a_part_is_damaged() {
         env.blocking(move || fs.remove_file(&meta)).await.unwrap();
         urd(&env, w, &no_vars(), &["init", "--json"]).await
     });
-    let file = Path::new("/w")
-        .join(".urd")
-        .join("store")
-        .join("meta")
-        .join("meta.redb");
+    let file = top(Path::new("/"), "w/.urd/store/meta/meta.redb");
     let message = format!(
         "the repository is damaged: {} is missing: the repository lost one of its stores",
         file.display()
