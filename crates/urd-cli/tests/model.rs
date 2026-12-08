@@ -682,6 +682,9 @@ async fn pages(
     let mut documents = Vec::new();
     let mut text = Vec::new();
     loop {
+        // No listing of these histories and trees holds as many as 40 items: pages that
+        // don't end go round in a loop.
+        assert!(documents.len() < 40, "the pages of {line:?} do not end");
         let mut paged = line.clone();
         paged.extend(["--limit".to_owned(), limit.to_string()]);
         let mut json = paged.clone();
