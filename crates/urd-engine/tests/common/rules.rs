@@ -75,8 +75,9 @@ pub struct State {
     pub index: BTreeSet<ChangesetId>,
 }
 
-/// What a store of objects may keep in the metadata store, besides the engine.
-const OTHERS: &[&[u8]] = &[b"once/"];
+/// What a store of objects may keep in the metadata store, besides the engine: its records,
+/// and the index of its objects.
+const OTHERS: &[&[u8]] = &[b"once/", urd_local::OBJECT_INDEX_PREFIX];
 
 fn id(bytes: &[u8]) -> Option<ChangesetId> {
     let bytes: [u8; 32] = bytes.try_into().ok()?;
