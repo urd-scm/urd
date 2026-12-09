@@ -552,8 +552,8 @@ fn each_commit_has_a_change_id_of_its_own() {
 }
 
 /// A status reads each directory of the head page after page, to its end: with pages of two
-/// entries, the top's three take two listings and the five of `d` three, and the status is
-/// clean.
+/// entries, the top's three take two listings by path and the five of `d` three by its id,
+/// and the status is clean.
 #[test]
 fn a_directory_of_the_head_is_listed_page_after_page() {
     let (changes, listings) = support::in_sim(|env| async move {
@@ -572,10 +572,11 @@ fn a_directory_of_the_head_is_listed_page_after_page() {
             .await
             .unwrap();
         opened.local.close().await.unwrap();
-        (scanned.status.changes, spy.calls().list_dir)
+        let calls = spy.calls();
+        (scanned.status.changes, (calls.list_dir, calls.list_tree))
     });
     assert_eq!(changes, []);
-    assert_eq!(listings, 2 + 3);
+    assert_eq!(listings, (2, 3));
 }
 
 /// Contents that never reached the engine: it refuses the changeset that names them, and
