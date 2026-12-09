@@ -107,6 +107,27 @@ async fn scenarios<E: Env>(env: E, root: PathBuf) {
     );
 }
 
+/// A directory of the head listed by the id its parent's listing gave is the directory at
+/// its path, never another of the same name: twenty directories at the top, more than a
+/// status lists at once, the first of them holding a directory named as the last.
+#[test]
+fn a_directory_is_listed_at_its_path_not_by_its_name() {
+    let answer = in_sim(|env| async move {
+        let w = PathBuf::from("/w");
+        support::init(&env, &w).await;
+        for d in 0..20 {
+            let name = format!("d{d:02}");
+            support::write(&env, &w.join(&name).join("f"), name.as_bytes()).await;
+        }
+        support::write(&env, &w.join("d00").join("d19").join("g"), b"nested").await;
+        let ran = support::urd(&env, &w, &support::identity(), &["commit", "-m", "first"]).await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        support::urd(&env, &w, &support::no_vars(), &["status"]).await
+    });
+    assert_eq!(answer.exit, Exit::Ok, "{answer:?}");
+    assert_eq!(answer.out, "no changes\n");
+}
+
 #[test]
 fn the_scenarios_on_the_simulated_disk() {
     in_sim(|env| scenarios(env, PathBuf::from("/")));
