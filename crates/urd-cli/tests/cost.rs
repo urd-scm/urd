@@ -151,7 +151,10 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
     // the new tree at the creation, one for each directory and one for the top; 33 are of
     // the store's metadata, 19 of them for the records of the thousand contents (their
     // infos, then their aliases, each in commits of at most 256, synced twice each); 2 are
-    // of the stat cache, and 3 of directories.
+    // of the stat cache, and 3 of directories. Since the store of objects keeps its index
+    // in the metadata store: 94. The opening syncs none of the store of objects, and the
+    // close writes the index's thousand entries and more in two transactions, the second,
+    // with the mark, only once the first is committed: two commits, of two syncs each.
     let events = between(&trace, "commit", "status");
     let syncs = events
         .iter()
@@ -161,7 +164,7 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
         "syncs of a commit of {} files: {syncs}",
         DIRS * FILES_PER_DIR
     );
-    assert!(syncs <= 42 + DIRS, "{syncs} syncs");
+    assert!(syncs <= 44 + DIRS, "{syncs} syncs");
     // A commit puts all its contents in one call, and its change lists in another.
     let puts = events
         .iter()
