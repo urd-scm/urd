@@ -327,9 +327,9 @@ fn a_damaged_info_is_damage_for_a_creation_and_for_a_read() {
 #[test]
 fn a_content_whose_git_id_another_holds_is_stored_with_its_info_and_can_be_named() {
     run(async {
-        let repo = Repo::new().await;
-        let holder = repo
-            .engine
+        let objects = Counting::new(MemObjects::new());
+        let engine = engine_over(objects.clone()).await;
+        let holder = engine
             .put_contents(vec![b"other\n".to_vec()])
             .await
             .unwrap()[0];
@@ -337,33 +337,39 @@ fn a_content_whose_git_id_another_holds_is_stored_with_its_info_and_can_be_named
         let (id, info) = ContentInfo::of(&bytes);
         let blob = info.git.unwrap();
         // As a second content with the same git id would find it.
-        repo.objects
+        objects
+            .inner
             .set_record(alias_key(blob), encode_alias(holder))
             .await
             .unwrap();
-        let error = repo.engine.put_contents(vec![bytes.clone()]).await;
-        match error {
-            Err(Error::Damaged(damage)) => match *damage {
-                Damage::Content(ContentError::GitCollision {
-                    blob: found,
-                    holder: first,
-                    content,
-                }) => assert_eq!((found, first, content), (blob, holder, id)),
-                other => panic!("other damage: {other:?}"),
-            },
-            other => panic!("not damage: {other:?}"),
-        }
-        assert_eq!(repo.engine.has_contents(&[id]).await.unwrap(), [true]);
+        // The put succeeds, with the content and its info, the alias left to the other; put
+        // again, it writes nothing, and succeeds again: a file of these bytes can be
+        // committed.
+        let others = [b"third\n".to_vec(), bytes.clone()];
+        let put = engine.put_contents(others.to_vec()).await.unwrap();
+        assert_eq!(put[1], id);
+        objects.take();
         assert_eq!(
-            repo.engine.content_infos(&[id]).await.unwrap(),
-            [Some(info)]
+            engine.put_contents(vec![bytes.clone()]).await.unwrap(),
+            [id]
         );
+        assert_eq!(objects.take().set_records, Vec::<Vec<u8>>::new());
+        // The other content of the call has its alias.
         assert_eq!(
-            repo.engine.contents_of_git_blobs(&[blob]).await.unwrap(),
+            engine
+                .contents_of_git_blobs(&[git_of(&others[0])])
+                .await
+                .unwrap(),
+            [Some(put[0])]
+        );
+        assert_eq!(engine.has_contents(&[id]).await.unwrap(), [true]);
+        assert_eq!(engine.content_infos(&[id]).await.unwrap(), [Some(info)]);
+        assert_eq!(
+            engine.contents_of_git_blobs(&[blob]).await.unwrap(),
             [Some(holder)]
         );
         // A changeset may name it.
         let made = changeset(&[], changes([("f", write(&bytes))]), 1);
-        create(&repo.engine, &made).await.unwrap();
+        create(&engine, &made).await.unwrap();
     });
 }
