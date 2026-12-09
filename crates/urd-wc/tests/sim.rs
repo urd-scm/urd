@@ -910,3 +910,49 @@ fn files_not_settled_are_read_at_the_same_time() {
     sim.set_disk_faults("c", slow).unwrap();
     sim.run().unwrap();
 }
+
+/// A status holds at most its budget of bytes of files read and not yet judged: on a disk
+/// whose every operation takes 1 ms, 16 new files of 600 bytes under a budget of 1,000 bytes
+/// are read one at a time, far slower than under the default budget, which reads them all
+/// at the same time.
+#[test]
+fn files_read_at_the_same_time_hold_at_most_the_budget_of_bytes() {
+    let mut sim = SimBuilder::new(7)
+        .epoch(support::epoch())
+        .duration(Duration::from_hours(1))
+        .tick(Duration::from_millis(1))
+        .build();
+    sim.client("c", |env| async move {
+        let mut wc = sim_wc(env);
+        for n in 0..16_u8 {
+            wc.write(&format!("d/f{n:02}"), &[n; 600]);
+        }
+        let mut took = Vec::new();
+        for budget in [Options::DEFAULT_READ_BUDGET, 1_000] {
+            wc.options = Options::default().with_read_budget(budget);
+            let start = tokio::time::Instant::now();
+            let status = wc
+                .status(&MemBase::new(), &ExcludeNothing, &mut StatCache::new())
+                .await;
+            took.push(start.elapsed());
+            assert_eq!((status.stats.read, status.changes.len()), (16, 16));
+        }
+        // One at a time: 15 more readings in a row, of 3 operations each or more.
+        assert!(
+            took[1] >= took[0] + Duration::from_millis(15 * 3),
+            "{took:?}"
+        );
+        Ok(())
+    })
+    .unwrap();
+    let ms = Duration::from_millis(1);
+    let slow = DiskFaults {
+        min_latency: ms,
+        max_latency: ms,
+        min_sync_latency: ms,
+        max_sync_latency: ms,
+        ..DiskFaults::default()
+    };
+    sim.set_disk_faults("c", slow).unwrap();
+    sim.run().unwrap();
+}
