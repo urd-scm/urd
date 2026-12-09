@@ -14,7 +14,7 @@ use urd_engine::{Error, Listing, MAX_ITEMS, MAX_LISTING, Refusal, RepoApi};
 use urd_store::ObjectBackend;
 use urd_types::Hash;
 use urd_types::changeset::FileKind;
-use urd_types::id::{ChangesetId, ContentId};
+use urd_types::id::{ChangesetId, ContentId, TreeId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::Name;
 use urd_types::tree::Entry;
@@ -230,6 +230,53 @@ fn a_large_directory_read_in_pages_gives_every_entry_once() {
         assert_eq!(seen, expected);
         let first = list(&repo.engine, head, Some("big"), None, 1000).await;
         assert_eq!(first.entries[999].1, file(files[999].as_bytes()));
+    });
+}
+
+/// The id of the directory `dir` in the tree of `at`.
+async fn tree_of(engine: &MemEngine, at: ChangesetId, dir: &str) -> TreeId {
+    match engine.entry(at, &path(dir)).await.unwrap() {
+        Some(Entry::Dir { tree, .. }) => tree,
+        other => panic!("{dir} is no directory: {other:?}"),
+    }
+}
+
+#[test]
+fn a_tree_listed_by_its_id_gives_what_its_directory_gives() {
+    run(async {
+        let mut files = vec!["a/b/c", "a/b/d", "a/e", "a/f/g", "h"];
+        let many: Vec<String> = (0..2500).map(|i| format!("big/f{i:05}")).collect();
+        files.extend(many.iter().map(String::as_str));
+        let (repo, head) = at(&files).await;
+        for dir in ["a", "a/b", "a/f", "big"] {
+            let tree = tree_of(&repo.engine, head, dir).await;
+            for (after, limit) in [
+                (None, 100),
+                (None, 1),
+                (Some("b"), 100),
+                (Some("f00999"), MAX_LISTING),
+                (None, MAX_LISTING + 5),
+                (Some("zzz"), 10),
+            ] {
+                let by_path = list(&repo.engine, head, Some(dir), after, limit).await;
+                let by_id = repo
+                    .engine
+                    .list_tree(tree, after.map(name).as_ref(), limit)
+                    .await
+                    .unwrap();
+                assert_eq!(by_id, by_path, "{dir} after {after:?}, {limit}");
+            }
+        }
+    });
+}
+
+#[test]
+fn a_tree_the_repository_lacks_is_refused() {
+    run(async {
+        let (repo, _) = at(&["a/b"]).await;
+        let stranger = TreeId::from_hash(Hash::from_bytes([9; 32]));
+        let listed = repo.engine.list_tree(stranger, None, 10).await;
+        assert_eq!(refusal(listed), Refusal::UnknownTree { tree: stranger });
     });
 }
 
