@@ -118,11 +118,11 @@ impl Answer for Status {
 /// # Errors
 ///
 /// `not-a-repository` if there is none; the failures of opening it
-/// ([`repo::open`]); `io` if a file or a directory of the working copy can't be read.
+/// ([`repo::open_reading`]); `io` if a file or a directory of the working copy can't be read.
 pub async fn run<E: Env>(context: &mut Context<E>) -> Result<Status, Failure> {
     let location = context.repository().await?;
     let env = context.env().clone();
-    let repo = repo::open(&env, &location).await?;
+    let repo = repo::open_reading(&env, &location).await?;
     let mut warnings = Vec::new();
     let scanned = repo::scan(&env, &repo.engine, &location, &mut warnings).await;
     repo.close(context).await;

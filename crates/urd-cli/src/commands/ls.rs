@@ -107,7 +107,7 @@ pub struct Listed {
 pub async fn document<E: Env>(args: &LsArgs, context: &mut Context<E>) -> Result<Ls, Failure> {
     let location = context.repository().await?;
     let env = context.env().clone();
-    let repo = repo::open(&env, &location).await?;
+    let repo = repo::open_reading(&env, &location).await?;
     let page = page(&repo.engine, &location, args).await;
     repo.close(context).await;
     page
@@ -126,7 +126,7 @@ pub async fn text<E: Env>(
     let location = context.repository().await?;
     let env = context.env().clone();
     let cwd = context.cwd().to_path_buf();
-    let repo = repo::open(&env, &location).await?;
+    let repo = repo::open_reading(&env, &location).await?;
     let mut warnings = Vec::new();
     let written = write(&repo.engine, &location, &cwd, args, parts, &mut warnings).await;
     repo.close(context).await;

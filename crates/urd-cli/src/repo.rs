@@ -16,6 +16,11 @@
 //! **One command at a time.** Opening the store takes its lock for the whole command; a
 //! command waits up to [`LOCK_WAIT`] for it, then fails with `in-use`. A command closes the
 //! repository before it answers, so that the lock is free when it does.
+//!
+//! **A command that only reads opens the store for reading** ([`open_reading`]): `status`,
+//! `diff`, `log`, `show`, `cat` and `ls`. Once the store was closed cleanly, such a command
+//! writes no byte to it and syncs nothing; after a crash, it repairs the store first, as
+//! [`open`] would. Only `init` and `commit` open it for writing.
 
 use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
@@ -94,6 +99,33 @@ pub async fn open<E: Env>(
     let local = Local::open(env.clone(), &store, store_options())
         .await
         .map_err(|error| local_failure(&error, location))?;
+    over(env, local, location).await
+}
+
+/// Opens the repository at `location` for reading only, for a command that writes nothing
+/// to the store: after a clean close it writes no byte and syncs nothing, and after a crash
+/// it repairs the store first (see `urd-local`). The lock is taken all the same.
+///
+/// # Errors
+///
+/// As [`open`].
+pub async fn open_reading<E: Env>(
+    env: &E,
+    location: &Location,
+) -> Result<Repo<E, impl MetaBackend + use<E>>, Failure> {
+    let store = store_dir(location);
+    let local = Local::open_reading(env.clone(), &store, store_options())
+        .await
+        .map_err(|error| local_failure(&error, location))?;
+    over(env, local, location).await
+}
+
+/// The repository at `location` over its store `local`, open: the engine over it.
+async fn over<E: Env>(
+    env: &E,
+    local: Local<E>,
+    location: &Location,
+) -> Result<Repo<E, impl MetaBackend + use<E>>, Failure> {
     let meta = local.meta().clone();
     match Engine::open(env.clone(), local.clone(), meta).await {
         Ok(engine) => Ok(Repo {
