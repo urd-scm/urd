@@ -336,121 +336,131 @@ async fn other_store_segment(env: &SimEnv, objects: &[Object], number: u64) -> V
     .unwrap()
 }
 
-#[test]
-fn segments_that_disagree_with_the_index_make_a_rebuild_never_a_stale_answer() {
-    let ours = nine(0);
-    let theirs = nine(100);
-    type Change = fn(&SimEnv, Vec<u8>) -> std::pin::Pin<Box<dyn Future<Output = ()>>>;
-    let cases: [(&str, Disagreement, Vec<usize>, Option<u64>, Change); 4] = [
-        (
-            "a segment removed",
-            Disagreement::Missing { segment: 2 },
-            vec![3, 4, 5],
-            None,
-            |env, _| {
-                let fs = env.fs().clone();
-                let env = env.clone();
-                Box::pin(async move {
-                    env.blocking(move || fs.remove_file(&segment_path(2)))
-                        .await
-                        .unwrap();
-                })
-            },
-        ),
-        (
-            "a segment cut shorter",
-            Disagreement::Length {
-                segment: 2,
-                len: 16 + 202,
-                indexed: 16 + 3 * 202,
-            },
-            vec![4, 5],
-            None,
-            |env, _| {
-                let fs = env.fs().clone();
-                let env = env.clone();
-                Box::pin(async move {
-                    env.blocking(move || {
-                        let file = fs.open(&segment_path(2), &OpenOptions::read_write())?;
-                        file.set_len(16 + 202)?;
-                        file.sync_data()
-                    })
-                    .await
-                    .unwrap();
-                })
-            },
-        ),
-        (
-            "the mark's segment replaced by another store's",
-            Disagreement::Frame {
-                segment: 3,
-                offset: 16 + 2 * 202,
-            },
-            vec![6, 7, 8],
-            Some(3),
-            |env, bytes| {
-                let env = env.clone();
-                Box::pin(async move { write_file(&env, segment_path(3), bytes).await.unwrap() })
-            },
-        ),
-        (
-            "an earlier segment replaced by another store's",
-            Disagreement::Frame {
-                segment: 1,
-                offset: 16 + 2 * 202,
-            },
-            vec![0, 1, 2],
-            Some(1),
-            |env, bytes| {
-                let env = env.clone();
-                Box::pin(async move { write_file(&env, segment_path(1), bytes).await.unwrap() })
-            },
-        ),
-    ];
-    for (seed, (kind, why, lost, replaced, change)) in (0..).zip(cases) {
-        let mut machine = Machine::new(seed, DiskFaults::default());
-        let (ours, theirs) = (ours.clone(), theirs.clone());
-        let (report, again) = machine.run(move |env| async move {
-            let meta = MemMeta::new();
-            made(&env, &meta, &ours).await;
-            let bytes = match replaced {
-                Some(number) => other_store_segment(&env, &theirs, number).await,
-                None => Vec::new(),
-            };
-            change(&env, bytes).await;
-            let kept: Vec<Object> = (0..9)
-                .filter(|i| !lost.contains(i))
-                .map(|i| ours[i].clone())
-                .collect();
-            let gone: Vec<Object> = lost.iter().map(|&i| ours[i].clone()).collect();
-            let found: Vec<Object> = match replaced {
-                Some(number) => {
-                    let first = usize::try_from(number - 1).unwrap() * 3;
-                    theirs[first..first + 3].to_vec()
-                }
-                None => Vec::new(),
-            };
+/// A change to the segments of a store, given the bytes of another store's segment.
+type Change = fn(&SimEnv, Vec<u8>) -> std::pin::Pin<Box<dyn Future<Output = ()>>>;
+
+/// Makes a store of nine objects in three segments, indexed, closes it, changes its
+/// segments with `change`, given segment `replaced` of a store of nine other objects if
+/// any, then opens it twice. Checks at each opening that the objects at the positions
+/// `lost` are gone, the others there, and the other store's objects of its segment found.
+/// Says what the openings made of the index, and checks that the second trusted it.
+fn disagreeing(
+    seed: u64,
+    change: Change,
+    lost: &'static [usize],
+    replaced: Option<u64>,
+) -> IndexOpen {
+    let (ours, theirs) = (nine(0), nine(100));
+    let mut machine = Machine::new(seed, DiskFaults::default());
+    let (report, again) = machine.run(move |env| async move {
+        let meta = MemMeta::new();
+        made(&env, &meta, &ours).await;
+        let bytes = match replaced {
+            Some(number) => other_store_segment(&env, &theirs, number).await,
+            None => Vec::new(),
+        };
+        change(&env, bytes).await;
+        let kept: Vec<Object> = (0..9)
+            .filter(|i| !lost.contains(i))
+            .map(|i| ours[i].clone())
+            .collect();
+        let gone: Vec<Object> = lost.iter().map(|&i| ours[i].clone()).collect();
+        let found: Vec<Object> = match replaced {
+            Some(number) => {
+                let first = usize::try_from(number - 1).unwrap() * 3;
+                theirs[first..first + 3].to_vec()
+            }
+            None => Vec::new(),
+        };
+        let mut reports = Vec::new();
+        // Rebuilt at the first: the second trusts the index, and its stale entries are gone.
+        for _ in 0..2 {
             let (store, report) = open(&env, small(&meta)).await;
             check(&store, &kept, &gone).await;
             check(&store, &found, &[]).await;
             store.close().await;
-            // Rebuilt: the next opening trusts the index, and its stale entries are gone.
-            let (store, again) = open(&env, small(&meta)).await;
-            check(&store, &kept, &gone).await;
-            check(&store, &found, &[]).await;
-            store.close().await;
-            (report, again)
-        });
-        assert_eq!(
-            report.index,
-            IndexOpen::Rebuild(Rebuild::Disagrees(why)),
-            "{kind}"
-        );
-        assert!(
-            matches!(again.index, IndexOpen::FromMark { .. }),
-            "{kind}: {again:?}"
-        );
-        assert_eq!(again.scanned, 0, "{kind}");
+            reports.push(report);
+        }
+        (reports[0].clone(), reports[1].clone())
+    });
+    assert!(
+        matches!(again.index, IndexOpen::FromMark { .. }),
+        "{again:?}"
+    );
+    assert_eq!(again.scanned, 0);
+    report.index
+}
+
+#[test]
+fn a_segment_removed_makes_a_rebuild_never_a_stale_answer() {
+    let found = disagreeing(
+        0,
+        |env, _| {
+            let (env, fs) = (env.clone(), env.fs().clone());
+            Box::pin(async move {
+                env.blocking(move || fs.remove_file(&segment_path(2)))
+                    .await
+                    .unwrap();
+            })
+        },
+        &[3, 4, 5],
+        None,
+    );
+    let why = Disagreement::Missing { segment: 2 };
+    assert_eq!(found, IndexOpen::Rebuild(Rebuild::Disagrees(why)));
+}
+
+#[test]
+fn a_segment_cut_shorter_makes_a_rebuild_never_a_stale_answer() {
+    let found = disagreeing(
+        1,
+        |env, _| {
+            let (env, fs) = (env.clone(), env.fs().clone());
+            Box::pin(async move {
+                env.blocking(move || {
+                    let file = fs.open(&segment_path(2), &OpenOptions::read_write())?;
+                    file.set_len(16 + 202)?;
+                    file.sync_data()
+                })
+                .await
+                .unwrap();
+            })
+        },
+        &[4, 5],
+        None,
+    );
+    let why = Disagreement::Length {
+        segment: 2,
+        len: 16 + 202,
+        indexed: 16 + 3 * 202,
+    };
+    assert_eq!(found, IndexOpen::Rebuild(Rebuild::Disagrees(why)));
+}
+
+/// Writes `bytes` as segment `number` of the store.
+fn replace(number: u64) -> Change {
+    match number {
+        1 => |env, bytes| {
+            let env = env.clone();
+            Box::pin(async move { write_file(&env, segment_path(1), bytes).await.unwrap() })
+        },
+        _ => |env, bytes| {
+            let env = env.clone();
+            Box::pin(async move { write_file(&env, segment_path(3), bytes).await.unwrap() })
+        },
+    }
+}
+
+#[test]
+fn a_segment_replaced_by_another_stores_makes_a_rebuild_never_a_stale_answer() {
+    // The mark's segment, then an earlier one.
+    for (seed, number, lost) in [(2, 3, &[6, 7, 8]), (3, 1, &[0, 1, 2])] {
+        let found = disagreeing(seed, replace(number), lost, Some(number));
+        let why = Disagreement::Frame {
+            segment: number,
+            offset: 16 + 2 * 202,
+        };
+        assert_eq!(found, IndexOpen::Rebuild(Rebuild::Disagrees(why)));
     }
 }
 
@@ -881,8 +891,12 @@ fn a_put_of_an_object_the_index_holds_writes_nothing() {
     assert!(machine.file(&segment_path(2)).is_none());
 }
 
+/// A check that a deliberate bug of the index breaks: what it found wrong with the store
+/// opened with these options, if anything.
+type BugCheck = fn(Options) -> Option<String>;
+
 /// The bugs of the index that a test of this file catches, each with the test.
-fn caught(bug: Bug, test: fn(Options) -> Option<String>) {
+fn caught(bug: Bug, test: BugCheck) {
     let found = test(Options::default().with_bug(bug));
     match found {
         Some(why) => println!("{bug:?}: caught: {why}"),
@@ -924,8 +938,7 @@ fn objects_after_a_close(options: Options) -> Option<String> {
 /// its index ahead of its segments.
 fn index_never_ahead(options: Options) -> Option<String> {
     let mut found = None;
-    for seed in 0..8 {
-        let options = options.clone();
+    for (seed, options) in (0..).zip(std::iter::repeat_n(options, 8)) {
         found = found.or_else(|| {
             wrong(seed, move |machine| {
                 machine.set_faults(disk_with_syncs_of(Duration::from_millis(50)));
@@ -1096,7 +1109,7 @@ fn the_deliberate_bugs_of_the_index_are_caught() {
 
 #[test]
 fn the_checks_of_the_deliberate_bugs_pass_without_them() {
-    let checks: [(&str, fn(Options) -> Option<String>); 7] = [
+    let checks: [(&str, BugCheck); 7] = [
         ("index_never_ahead", index_never_ahead),
         ("objects_after_a_close", objects_after_a_close),
         (
