@@ -173,6 +173,53 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
     );
 }
 
+/// A commit of ten files edited in a repository that has a history: the syncs it makes,
+/// each shown with what it syncs.
+#[test]
+fn a_commit_of_ten_files_makes_few_syncs() {
+    let ((), trace) = traced(|env| {
+        Box::pin(async move {
+            let w = PathBuf::from("/w");
+            init(&env, &w).await;
+            files(&env, &w, 5 * FILES_PER_DIR).await;
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let ran = urd(&env, &w, &identity(), &["commit", "-m", "first"]).await;
+            assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+            // Ten files edited, two in each directory.
+            for d in 0..5 {
+                for f in 0..2 {
+                    let path = w.join(format!("d{d:03}")).join(format!("f{f:02}"));
+                    support::write(&env, &path, format!("edited {d} {f}\n").as_bytes()).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            mark(&env, "commit").await;
+            let ran = urd(&env, &w, &identity(), &["commit", "-m", "ten"]).await;
+            assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+            mark(&env, "end").await;
+        })
+    });
+    let syncs: Vec<String> = between(&trace, "commit", "end")
+        .into_iter()
+        .filter(|detail| detail.starts_with("sync ") || detail.starts_with("sync_dir "))
+        .map(|detail| detail.split(" ->").next().unwrap().to_owned())
+        .collect();
+    println!("syncs of a commit of ten files: {}", syncs.len());
+    for sync in &syncs {
+        println!("  {sync}");
+    }
+    // Measured: 29. Opening the repository syncs nothing of the store of objects, as its
+    // index says what is durable; closing it writes the index in one commit of the
+    // metadata store, of two syncs.
+    assert!(syncs.len() <= 29, "{} syncs: {syncs:#?}", syncs.len());
+    let objects = syncs
+        .iter()
+        .take_while(|sync| !sync.contains("stat-cache"))
+        .filter(|sync| sync.contains("/store/objects") || sync.ends_with("/store"))
+        .count();
+    assert_eq!(objects, 0, "syncs of the opening: {syncs:#?}");
+}
+
 /// A commit whose new files hold contents the engine has reads none of them again, and puts
 /// only the contents it lacks.
 #[test]
