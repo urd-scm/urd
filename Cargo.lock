@@ -1031,6 +1031,9 @@ dependencies = [
  "urd-cli",
  "urd-engine",
  "urd-env",
+ "urd-local",
+ "urd-meta",
+ "urd-segstore",
  "urd-types",
 ]
 
