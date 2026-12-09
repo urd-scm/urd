@@ -32,7 +32,8 @@
 //! - [`SegStore::put`] returns only when the object is **durable**: its frame is written and
 //!   synced, and the segment that holds it is durable in its directory. A put of an object
 //!   the store already holds writes nothing, and answers only once the copy it relies on is
-//!   durable.
+//!   durable; a copy the index holds is read and checked first, and one that fails its
+//!   checks is replaced by a new copy.
 //! - [`SegStore::get`] reads the frame, checks its checksum and that its bytes hash to the
 //!   id, and only then returns them. A frame that fails either check is an error
 //!   ([`StoreError::Corrupt`]), never data.
