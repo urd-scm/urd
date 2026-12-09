@@ -176,15 +176,18 @@ pub trait RepoApi: Send + Sync {
     /// content with its info. A call is not atomic: after an error, some contents may be
     /// stored, some with their records; the same call again finishes the work.
     ///
+    /// A content whose git blob id is held by the alias of another content (two contents
+    /// with one git blob id, which only a break of SHA-1 past its detection of collision
+    /// attacks can make) is stored with its info, and has no alias: the alias stays with the
+    /// other, and the call succeeds. Nothing in a repository needs the alias, only what reads
+    /// from git and what writes to it.
+    ///
     /// # Errors
     ///
     /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ITEMS`],
     /// [`Refusal::TooManyBytes`](crate::Refusal::TooManyBytes) past [`MAX_CALL_BYTES`]:
     /// then nothing is stored. [`Error::Failed`] if the store fails, for the first content
-    /// in order whose step failed. [`Error::Damaged`] if a record is wrong, or if a content
-    /// has the git blob id of another content
-    /// ([`ContentError::GitCollision`](urd_derive::ContentError::GitCollision)): then every
-    /// content of the call is stored with its info, and the alias stays with the other.
+    /// in order whose step failed. [`Error::Damaged`] if a record is wrong.
     fn put_contents(
         &self,
         contents: Vec<Vec<u8>>,

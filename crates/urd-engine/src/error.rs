@@ -199,9 +199,7 @@ pub enum Damage {
     },
     /// A record of a content, its info or the alias of its git blob id, does not decode, or
     /// contradicts the bytes of the content; or the store gave a content's id other bytes;
-    /// or two contents have one git blob id, which only a break of SHA-1 past its detection
-    /// of collision attacks can make (then both are stored with their infos, and the alias
-    /// stays with the first). [`ContentError`] says which.
+    /// [`ContentError`] says which.
     Content(ContentError),
     /// The store of objects gave what it can't hold: an object of another type under an
     /// id, an object that does not decode, or a refusal of what the engine checked first.

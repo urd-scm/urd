@@ -133,9 +133,10 @@
 //! ids, from the aliases.
 //!
 //! Two contents with one git blob id, which only a break of SHA-1 past its detection of
-//! collision attacks can make, are both stored with their infos; the alias stays with the
-//! first, and the put of the second says so ([`Damage::Content`]). A changeset may name
-//! either.
+//! collision attacks can make, are both stored with their infos, and the put of each
+//! succeeds; the alias stays with the first. A changeset may name either. Nothing in a
+//! repository needs the alias, only what reads from git and what writes to it: they find
+//! the first under that id, and must check it.
 //!
 //! # The order of writes, and crashes
 //!

@@ -369,7 +369,18 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
             first_error(join_all(puts.iter_mut().map(|put| put.put_object(objects))).await)?;
             first_error(join_all(puts.iter().map(|put| put.put_info(objects))).await)?;
         }
-        first_error(join_all(puts.iter().map(|put| put.put_alias(objects))).await)?;
+        // A content whose git id another content's alias holds is stored with its info, and
+        // the put goes on: nothing in a repository needs the alias, only what reads from git
+        // and what writes to it, which find the other content under that id.
+        first_error(
+            join_all(puts.iter().map(|put| async move {
+                match put.put_alias(objects).await {
+                    Err(ContentError::GitCollision { .. }) => Ok(()),
+                    answer => answer,
+                }
+            }))
+            .await,
+        )?;
         Ok(puts.iter().map(ContentPut::id).collect())
     }
 
