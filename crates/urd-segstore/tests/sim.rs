@@ -479,7 +479,7 @@ fn an_object_held_only_in_a_frame_this_version_cannot_read_is_unsupported() {
             store.get(object.id).await,
             Err(StoreError::Unsupported { id }) if id == object.id
         ));
-        assert!(!store.contains(object.id));
+        assert!(!store.contains(object.id).await.unwrap());
         assert_eq!(store.get(other.id).await.unwrap(), Some(other.stored()));
         // Stored in a frame it can read, the object is back.
         assert_eq!(object.put(&store).await.unwrap(), Put::Stored);
@@ -522,7 +522,7 @@ fn fail_while(faults: DiskFaults, a: &Object, b: &Object) -> (Machine, StoreErro
             Err(StoreError::Poisoned(_))
         ));
         // Memory still answers.
-        assert!(store.contains(first.id));
+        assert!(store.contains(first.id).await.unwrap());
         // Closing a poisoned store stops it all the same.
         store.close().await;
         assert!(matches!(store.get(first.id).await, Err(StoreError::Closed)));
@@ -723,7 +723,7 @@ fn a_put_of_an_object_whose_first_copy_is_being_synced_waits_for_that_sync() {
             tokio::spawn(async move { (a.put(&store).await.unwrap(), start.elapsed()) })
         };
         tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(!store.contains(a.id), "not durable yet");
+        assert!(!store.contains(a.id).await.unwrap(), "not durable yet");
         let second = a.put(&store).await.unwrap();
         let second_at = start.elapsed();
         let (first, first_at) = first.await.unwrap();
@@ -988,7 +988,7 @@ fn a_store_opened_for_reading_reads_every_object_and_writes_nothing() {
         let (reader, report) = open_reading(env.clone()).await;
         assert_eq!((report.objects, report.active), (2, None));
         for object in &objects {
-            assert!(reader.contains(object.id));
+            assert!(reader.contains(object.id).await.unwrap());
             assert_eq!(reader.get(object.id).await.unwrap(), Some(object.stored()));
         }
         assert!(matches!(new.put(&reader).await, Err(StoreError::ReadOnly)));
