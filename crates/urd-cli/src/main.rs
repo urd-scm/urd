@@ -36,7 +36,7 @@ fn main() -> ExitCode {
                 cwd,
                 vars,
                 stdout_is_terminal,
-                utc_offset_minutes: utc_offset_minutes(),
+                utc_offset: utc_offset_minutes,
             };
             runtime.block_on(urd_cli::run(RealEnv::new(), call, &mut out, &mut err))
         }

@@ -227,7 +227,7 @@ use cli::{Cli, Command};
 use output::{Json, Reply};
 
 /// What the process was given. The library reads nothing else of the process.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Call {
     /// The arguments, without the program's name.
     pub args: Vec<OsString>,
@@ -238,9 +238,10 @@ pub struct Call {
     /// Whether standard output is a terminal. Nothing depends on it yet: no colour, and
     /// never a pager.
     pub stdout_is_terminal: bool,
-    /// The offset of the local time zone from UTC at the time of the call, in minutes, east
-    /// positive; `None` if the program could not tell it. A commit records it with its time.
-    pub utc_offset_minutes: Option<i16>,
+    /// Tells the offset of the local time zone from UTC now, in minutes, east positive;
+    /// `None` if it can't tell it. Only a commit calls it, to record the offset with its
+    /// time: looking the zone up is a large part of the start of the program.
+    pub utc_offset: fn() -> Option<i16>,
 }
 
 /// Runs one command: writes its answer to `out`, and what is for a person's eyes only to
@@ -265,7 +266,7 @@ pub async fn run<E: Env>(
     let vars = Vars::new(call.vars, System::CURRENT);
     let mut context = Context::new(env, call.cwd, vars)
         .with_repository_option(repository)
-        .with_utc_offset(call.utc_offset_minutes);
+        .with_utc_offset(call.utc_offset);
     let outcome = match parsed {
         Ok(line) => dispatch(line, &mut context, out, err).await,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {

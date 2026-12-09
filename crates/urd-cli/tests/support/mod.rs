@@ -57,7 +57,7 @@ pub fn call(args: &[&str], cwd: &Path, vars: BTreeMap<String, OsString>) -> Call
         cwd: cwd.to_path_buf(),
         vars,
         stdout_is_terminal: false,
-        utc_offset_minutes: Some(0),
+        utc_offset: || Some(0),
     }
 }
 
