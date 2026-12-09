@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use common::rules::{check_contents, check_rules, content_records_of};
 use common::{Clock, changeset, default_ws, path, run, write};
 use proptest::prelude::*;
-use urd_derive::ContentInfo;
+use urd_derive::{ContentInfo, blob_content, content_info};
 use urd_engine::{Engine, Error, Failure, RepoApi};
 use urd_meta::MemMeta;
 use urd_store::{Fault, Faulty, InjectedFault, MemObjects, ObjectBackendExt, StoreError};
@@ -85,7 +85,14 @@ async fn apply(
                 .put_contents(numbers.iter().map(|&n| content(n)).collect())
                 .await?;
             for (&n, id) in numbers.iter().zip(ids) {
-                assert_eq!(id, ContentInfo::of(&content(n)).0);
+                let (expected, info) = ContentInfo::of(&content(n));
+                assert_eq!(id, expected);
+                // Answered, so every record is there, read straight from the store: a write
+                // that failed is never answered as done.
+                let below = objects.inner();
+                assert_eq!(content_info(below, id).await.unwrap(), Some(info), "{op:?}");
+                let blob = info.git.unwrap();
+                assert_eq!(blob_content(below, blob).await.unwrap(), Some(id), "{op:?}");
                 known.whole.insert(n);
                 known.stored.insert(n);
                 known.with_info.insert(n);
