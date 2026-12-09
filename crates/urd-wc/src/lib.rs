@@ -208,7 +208,8 @@
 //! never a source of truth: a file that is missing, cut short, damaged or of another
 //! version loads as an empty cache, never as a partly trusted one, and only a disk error is
 //! an error. A save replaces the file atomically and durably. Its layout is private to this
-//! crate.
+//! crate. A save rewrites the whole file: [`StatCache::gains_over`] says whether a status
+//! gained enough by it to be worth one.
 //!
 //! # Not handled
 //!
