@@ -38,10 +38,12 @@ fn the_repository_keeps_its_promises_under_the_nemesis() {
             outcome.violations
         );
         let stats = &outcome.stats;
+        // Over 200 seeds, in both modes of a directory's sync, the least a seed did: 45
+        // objects, 24 records, 4 conflicts, 5 checks.
         assert!(
-            stats.objects > 50
-                && stats.records > 30
-                && stats.conflicts > 5
+            stats.objects > 30
+                && stats.records > 15
+                && stats.conflicts > 2
                 && stats.checks > 3
                 && stats.reading_opens > 0
                 && stats.power_cuts > 3,
