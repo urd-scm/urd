@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use support::{
-    answered, executable, failed_json, in_sim, init, json, line, mkdir, no_vars, on_real, symlink,
-    under, urd, write,
+    answered, executable, failed_json, identity, in_sim, init, json, line, mkdir, no_vars, on_real,
+    symlink, under, urd, write,
 };
 use urd_cli::repository::Location;
 use urd_cli::{Exit, repo};
@@ -114,15 +114,15 @@ async fn scenarios<E: Env>(env: E, root: PathBuf) {
 fn a_directory_is_listed_at_its_path_not_by_its_name() {
     let answer = in_sim(|env| async move {
         let w = PathBuf::from("/w");
-        support::init(&env, &w).await;
+        init(&env, &w).await;
         for d in 0..20 {
             let name = format!("d{d:02}");
-            support::write(&env, &w.join(&name).join("f"), name.as_bytes()).await;
+            write(&env, &w.join(&name).join("f"), name.as_bytes()).await;
         }
-        support::write(&env, &w.join("d00").join("d19").join("g"), b"nested").await;
-        let ran = support::urd(&env, &w, &support::identity(), &["commit", "-m", "first"]).await;
+        write(&env, &w.join("d00").join("d19").join("g"), b"nested").await;
+        let ran = urd(&env, &w, &identity(), &["commit", "-m", "first"]).await;
         assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
-        support::urd(&env, &w, &support::no_vars(), &["status"]).await
+        urd(&env, &w, &no_vars(), &["status"]).await
     });
     assert_eq!(answer.exit, Exit::Ok, "{answer:?}");
     assert_eq!(answer.out, "no changes\n");
