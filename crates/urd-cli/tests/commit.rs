@@ -246,7 +246,7 @@ fn the_changeset_holds_who_when_and_a_change_id() {
         };
         let before = millis(&env);
         let call = urd_cli::Call {
-            utc_offset_minutes: Some(-300),
+            utc_offset: || Some(-300),
             ..support::call(&["commit", "-m", "when"], &w, identity())
         };
         let ran = support::run_on(env.clone(), call).await;
@@ -266,6 +266,47 @@ fn the_changeset_holds_who_when_and_a_change_id() {
     assert!(!made.snapshot);
     assert!(made.extra.is_empty());
     assert_eq!(made.signature, None);
+}
+
+/// The time zone, asked for by a call that must not ask for it.
+fn no_time_zone() -> Option<i16> {
+    panic!("the time zone was asked for")
+}
+
+/// Only a commit asks for the time zone, to record it: every other command, and a line that
+/// does not parse, starts without the cost of looking it up.
+#[test]
+fn only_a_commit_asks_for_the_time_zone() {
+    support::in_sim(|env| async move {
+        let w = PathBuf::from("/w");
+        init(&env, &w).await;
+        write(&env, &w.join("f"), b"f").await;
+        let ran = urd(&env, &w, &identity(), &["commit", "-m", "one"]).await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        write(&env, &w.join("f"), b"g").await;
+        let lines: &[(&[&str], Exit)] = &[
+            (&["init", "/v"], Exit::Ok),
+            (&["status"], Exit::Ok),
+            (&["diff"], Exit::Ok),
+            (&["log"], Exit::Ok),
+            (&["show"], Exit::Ok),
+            (&["cat", "@:f"], Exit::Ok),
+            (&["ls"], Exit::Ok),
+            (&["version"], Exit::Ok),
+            (&["--version"], Exit::Ok),
+            (&["help", "commit"], Exit::Ok),
+            (&["--help"], Exit::Ok),
+            (&["no-such-command"], Exit::Error),
+        ];
+        for (args, exit) in lines {
+            let call = urd_cli::Call {
+                utc_offset: no_time_zone,
+                ..support::call(args, &w, identity())
+            };
+            let ran = support::run_on(env.clone(), call).await;
+            assert_eq!(ran.exit, *exit, "{args:?} {ran:?}");
+        }
+    });
 }
 
 /// The document of a failure with `code`, `exit`, `message`, `hint` and `details`, and the

@@ -87,8 +87,8 @@ pub struct Context<E: Env> {
     warnings: Vec<String>,
     location: Option<Location>,
     config: Option<Config>,
-    /// The offset of the local time zone, in minutes, if the program could tell it.
-    utc_offset: Option<i16>,
+    /// Tells the offset of the local time zone, in minutes, if it can.
+    utc_offset: fn() -> Option<i16>,
 }
 
 impl<E: Env> Context<E> {
@@ -102,7 +102,7 @@ impl<E: Env> Context<E> {
             warnings: Vec::new(),
             location: None,
             config: None,
-            utc_offset: None,
+            utc_offset: || None,
         }
     }
 
@@ -113,18 +113,18 @@ impl<E: Env> Context<E> {
         self
     }
 
-    /// The same, with the offset of the local time zone from UTC, in minutes, if the
-    /// program could tell it.
+    /// The same, with `tell`, which tells the offset of the local time zone from UTC, in
+    /// minutes, if it can. Without it, the zone is unknown.
     #[must_use]
-    pub fn with_utc_offset(mut self, minutes: Option<i16>) -> Self {
-        self.utc_offset = minutes;
+    pub fn with_utc_offset(mut self, tell: fn() -> Option<i16>) -> Self {
+        self.utc_offset = tell;
         self
     }
 
-    /// The offset of the local time zone from UTC, in minutes, east positive; `None` if the
-    /// program could not tell it.
+    /// The offset of the local time zone from UTC now, in minutes, east positive; `None` if
+    /// it can't be told. Looked up at each call: only a command that records a time asks.
     pub fn utc_offset(&self) -> Option<i16> {
-        self.utc_offset
+        (self.utc_offset)()
     }
 
     /// The environment: the disk, and everything else of the outside world.
