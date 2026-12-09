@@ -177,7 +177,9 @@
 //! Never a number that grows with the tree or with the history. Besides the objects and
 //! derived values, it writes one transaction per changeset of the batch, for its index
 //! entry, and one that moves the head. A listing reads one node per level to find its
-//! place.
+//! place: [`RepoApi::list_dir`] from the top of the changeset's tree, after reading its
+//! records, and [`RepoApi::list_tree`] from the directory whose id a listing gave, so that
+//! a walk of a whole tree, as a status takes, reads each node of it once.
 //!
 //! # Changesets by the first digits of their ids
 //!

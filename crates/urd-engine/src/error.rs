@@ -90,6 +90,12 @@ pub enum Refusal {
     },
     /// A page asked with a limit of 0: a page holds at least one item.
     ZeroLimit,
+    /// A tree the repository holds no object of, to list
+    /// ([`list_tree`](crate::RepoApi::list_tree)): only a listing names a tree.
+    UnknownTree {
+        /// The tree asked for.
+        tree: TreeId,
+    },
     /// The rest of a page of history would name more changesets on a side than a range may
     /// ([`MAX_RANGE`](crate::MAX_RANGE)): the history is too wide there to be read in pages.
     TooWide {
@@ -362,6 +368,7 @@ impl fmt::Display for Refusal {
                 write!(f, "changeset {index} of the batch, {id}: {why}")
             }
             Self::ZeroLimit => f.write_str("a limit of 0: a page holds at least one item"),
+            Self::UnknownTree { tree } => write!(f, "no tree {tree} to list"),
             Self::TooWide {
                 include,
                 exclude,

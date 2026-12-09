@@ -289,6 +289,34 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     }
 }
 
+impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
+    /// A page of the entries of the stored directory `tree`, after `after`, of at most
+    /// `limit` entries, cut to [`MAX_LISTING`].
+    async fn listing(
+        &self,
+        tree: TreeId,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Listing, Error> {
+        let limit = limit.min(MAX_LISTING);
+        let fetch = StoreFetch::new(&self.objects);
+        let mut walk = match after {
+            None => tree::entries_async(tree, fetch),
+            Some(name) => tree::entries_after_async(tree, name, fetch),
+        };
+        let mut listing = Listing::default();
+        while let Some(next) = walk.next().await {
+            let (name, entry) = next.map_err(|error| tree_error(tree, error))?;
+            if listing.entries.len() == limit {
+                listing.more = true;
+                break;
+            }
+            listing.entries.push((name, entry));
+        }
+        Ok(listing)
+    }
+}
+
 /// An error of a reader of the tree whose root is `root`.
 pub(crate) fn tree_error(root: TreeId, error: FetchError<urd_store::StoreError>) -> Error {
     match error {
@@ -489,22 +517,24 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
                 Some(Entry::File { .. }) | None => return Ok(Listing::default()),
             },
         };
-        let limit = limit.min(MAX_LISTING);
-        let fetch = StoreFetch::new(&self.objects);
-        let mut walk = match after {
-            None => tree::entries_async(tree, fetch),
-            Some(name) => tree::entries_after_async(tree, name, fetch),
-        };
-        let mut listing = Listing::default();
-        while let Some(next) = walk.next().await {
-            let (name, entry) = next.map_err(|error| tree_error(tree, error))?;
-            if listing.entries.len() == limit {
-                listing.more = true;
-                break;
-            }
-            listing.entries.push((name, entry));
+        self.listing(tree, after, limit).await
+    }
+
+    async fn list_tree(
+        &self,
+        tree: TreeId,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Listing, Error> {
+        if !self
+            .objects
+            .has(tree.hash())
+            .await
+            .map_err(Error::objects)?
+        {
+            return Err(Error::Refused(Refusal::UnknownTree { tree }));
         }
-        Ok(listing)
+        self.listing(tree, after, limit).await
     }
 
     async fn find_changesets(&self, prefix: &IdPrefix) -> Result<Found, Error> {

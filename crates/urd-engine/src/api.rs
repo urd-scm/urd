@@ -6,7 +6,7 @@ use std::future::Future;
 use urd_derive::ContentInfo;
 use urd_git::oid::Oid;
 use urd_types::changeset::{Changeset, FileChange};
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix};
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Change;
 use urd_types::tree::{Entry, File};
@@ -346,6 +346,28 @@ pub trait RepoApi: Send + Sync {
         &self,
         at: ChangesetId,
         dir: Option<&RepoPath>,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> impl Future<Output = Result<Listing, Error>> + Send;
+
+    /// The entries of the stored directory `tree`, as [`list_dir`](Self::list_dir) gives
+    /// those of a directory of a changeset: in the order of names, starting after the name
+    /// `after` if one is given, at most `limit` entries, cut to [`MAX_LISTING`].
+    ///
+    /// `tree` is the id of a directory that a listing gave, in an [`Entry::Dir`]: so a walk
+    /// of a whole tree lists each directory by the id its parent's listing gave, and reads
+    /// each node once, where [`list_dir`](Self::list_dir) would read the tree from its top
+    /// for each directory. It reads one node per level of the directory's layout to find
+    /// its place, never the entries before it.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::UnknownTree`](crate::Refusal::UnknownTree) if the repository holds no
+    /// object of that id; [`Error::Failed`] if a store fails; [`Error::Damaged`] if the
+    /// tree can't be read.
+    fn list_tree(
+        &self,
+        tree: TreeId,
         after: Option<&Name>,
         limit: usize,
     ) -> impl Future<Output = Result<Listing, Error>> + Send;
