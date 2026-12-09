@@ -172,6 +172,9 @@ impl Error for OpenError {
 pub enum CallError {
     /// The repository was closed.
     Closed,
+    /// The repository was opened for reading only
+    /// ([`Local::open_reading`](crate::Local::open_reading)): nothing was written.
+    ReadOnly,
     /// The store of objects failed: its disk, damage it found, or it stopped after an
     /// earlier error of its disk.
     Objects(urd_segstore::StoreError),
@@ -196,6 +199,7 @@ impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Closed => f.write_str("the repository is closed"),
+            Self::ReadOnly => f.write_str("the repository was opened for reading only"),
             Self::Objects(error) => write!(f, "the store of objects failed: {error}"),
             Self::Meta(error) => write!(f, "the metadata store failed: {error}"),
             Self::UnknownTag { id, tag } => write!(

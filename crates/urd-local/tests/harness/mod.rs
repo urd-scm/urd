@@ -418,20 +418,24 @@ async fn run_host(
     record: Shared,
     rng: Arc<Mutex<SimRng>>,
 ) -> std::io::Result<()> {
+    // What a command that only reads finds first at each boot: everything acknowledged, the
+    // repository repaired first if a crash left it to repair. Its check stands for the
+    // first opening for writing after it, of the same disk: nothing was written between.
+    let mut checked = false;
+    if lock(&record).made
+        && let Some(local) = open_reading(&env, &options, &record).await
+    {
+        checked = check(&local, &record).await;
+        let _ = local.close().await;
+    }
     loop {
-        // What a command that only reads finds at each boot: everything acknowledged, the
-        // repository repaired first if a crash left it to repair.
-        if lock(&record).made
-            && let Some(local) = open_reading(&env, &options, &record).await
-        {
-            check(&local, &record).await;
-            let _ = local.close().await;
-        }
         let Some(local) = open_or_make(&env, &options, &record).await else {
+            checked = false;
             tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
         };
-        if check(&local, &record).await && lock(&record).phase == Phase::Chaos {
+        let checked = std::mem::take(&mut checked) || check(&local, &record).await;
+        if checked && lock(&record).phase == Phase::Chaos {
             let mut clients = JoinSet::new();
             for _ in 0..CLIENTS {
                 clients.spawn(run_client(local.clone(), record.clone(), rng.clone()));
