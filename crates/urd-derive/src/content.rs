@@ -275,17 +275,20 @@ pub struct ContentPut {
     bytes: Option<Vec<u8>>,
     info_missing: bool,
     alias_missing: bool,
+    /// Another content that the alias of its git id names, as read.
+    holder: Option<ContentId>,
 }
 
 impl ContentPut {
     /// Computes the id and the info of the content `bytes`, in one pass, and reads its info
-    /// and, if that is there, its alias: what is missing is what the next steps write.
+    /// and, if that is there, its alias: what is missing is what the next steps write. An
+    /// alias found to name another content is said by [`put_alias`](Self::put_alias), so
+    /// that the steps of the other contents of a call go on.
     ///
     /// # Errors
     ///
     /// [`ContentError::Store`] if the store fails; [`ContentError::WrongInfo`] if the store
-    /// holds another info for the content; [`ContentError::GitCollision`] if the alias of
-    /// its git id names another content; [`ContentError::Record`] if a record does not
+    /// holds another info for the content; [`ContentError::Record`] if a record does not
     /// decode.
     pub async fn read<B: ObjectBackend>(store: &B, bytes: Vec<u8>) -> Result<Self, ContentError> {
         let (id, info) = ContentInfo::of(&bytes);
@@ -295,6 +298,7 @@ impl ContentPut {
             bytes: None,
             info_missing: false,
             alias_missing: false,
+            holder: None,
         };
         match content_info(store, id).await? {
             None => {
@@ -315,13 +319,7 @@ impl ContentPut {
                     match blob_content(store, blob).await? {
                         None => put.alias_missing = true,
                         Some(holder) if holder == id => {}
-                        Some(holder) => {
-                            return Err(ContentError::GitCollision {
-                                blob,
-                                holder,
-                                content: id,
-                            });
-                        }
+                        Some(holder) => put.holder = Some(holder),
                     }
                 }
             }
@@ -374,11 +372,19 @@ impl ContentPut {
     /// # Errors
     ///
     /// [`ContentError::Store`] if the store fails; [`ContentError::GitCollision`] if
-    /// another content holds it.
+    /// another content holds the alias, found now or by [`read`](Self::read).
     pub async fn put_alias<B: ObjectBackend>(&self, store: &B) -> Result<(), ContentError> {
-        if self.alias_missing
-            && let Some(blob) = self.info.git
-        {
+        let Some(blob) = self.info.git else {
+            return Ok(());
+        };
+        if let Some(holder) = self.holder {
+            return Err(ContentError::GitCollision {
+                blob,
+                holder,
+                content: self.id,
+            });
+        }
+        if self.alias_missing {
             write_alias(store, blob, self.id).await?;
         }
         Ok(())
