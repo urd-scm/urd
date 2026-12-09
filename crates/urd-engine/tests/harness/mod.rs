@@ -1155,6 +1155,12 @@ async fn contents<M: MetaBackend>(
     let bytes: Vec<Vec<u8>> = numbers.iter().map(|&n| content(n)).collect();
     let infos: Vec<(ContentId, ContentInfo)> = bytes.iter().map(|b| ContentInfo::of(b)).collect();
     let ids: Vec<ContentId> = infos.iter().map(|(id, _)| *id).collect();
+    // Whether each put was answered before the reads: one answered while they run may
+    // come after them.
+    let put: Vec<bool> = {
+        let record = lock(record);
+        ids.iter().map(|id| record.put.contains(id)).collect()
+    };
     let found = match engine.content_infos(&ids).await {
         Ok(found) => found,
         Err(error) => return failed(record, "a read of the infos of contents", &error),
@@ -1166,8 +1172,7 @@ async fn contents<M: MetaBackend>(
     };
     let mut record = lock(record);
     record.stats.infos += 1;
-    for (((id, info), found), named) in infos.iter().zip(found).zip(named) {
-        let put = record.put.contains(id);
+    for ((((id, info), found), named), put) in infos.iter().zip(found).zip(named).zip(put) {
         let info_ok = found == Some(*info) || (!put && found.is_none());
         let named_ok = named == Some(*id) || (!put && named.is_none());
         if !info_ok || !named_ok {
