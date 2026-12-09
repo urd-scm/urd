@@ -139,11 +139,13 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
     assert_eq!(stats.trusted, (DIRS * FILES_PER_DIR) as u64);
     assert_eq!(listings, dirs as u64);
 
-    // The commit: a fixed number of syncs, and one per directory. Measured: 73 for 50
+    // The commit: a fixed number of syncs, and one per directory. Measured: 92 for 50
     // directories. Of them, 54 are of the segment of objects: one as it is made, one for
     // all contents, one for the change lists, and 51 that the engine makes as it derives
-    // the new tree at the creation, one for each directory and one for the top; 14 are of
-    // the store's metadata, 2 of the stat cache, and 3 of directories.
+    // the new tree at the creation, one for each directory and one for the top; 33 are of
+    // the store's metadata, 19 of them for the records of the thousand contents (their
+    // infos, then their aliases, each in commits of at most 256, synced twice each); 2 are
+    // of the stat cache, and 3 of directories.
     let events = between(&trace, "commit", "status");
     let syncs = events
         .iter()
@@ -153,7 +155,7 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
         "syncs of a commit of {} files: {syncs}",
         DIRS * FILES_PER_DIR
     );
-    assert!(syncs <= 23 + DIRS, "{syncs} syncs");
+    assert!(syncs <= 42 + DIRS, "{syncs} syncs");
     // A commit puts all its contents in one call, and its change lists in another.
     let puts = events
         .iter()
