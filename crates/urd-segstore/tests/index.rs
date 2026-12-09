@@ -464,6 +464,204 @@ fn a_segment_replaced_by_another_stores_makes_a_rebuild_never_a_stale_answer() {
     }
 }
 
+/// What the file at `path` holds.
+async fn read_file(env: &SimEnv, path: std::path::PathBuf) -> Vec<u8> {
+    let fs = env.fs().clone();
+    env.blocking(move || {
+        let file = fs.open(&path, &OpenOptions::read_only())?;
+        let mut bytes = vec![0; usize::try_from(file.len()?).unwrap()];
+        file.read_exact_at(&mut bytes, 0)?;
+        Ok::<_, io::Error>(bytes)
+    })
+    .await
+    .unwrap()
+}
+
+/// Opens the store of `meta` twice, and checks `objects` each time: the first opening
+/// rebuilds the index, for the reason `why`, and the second trusts it and scans nothing.
+async fn rebuilt_then_trusted(env: &SimEnv, meta: &MemMeta, objects: &[Object], why: Rebuild) {
+    for round in 0..2 {
+        let (store, report) = open(env, small(meta)).await;
+        check(&store, objects, &[]).await;
+        store.close().await;
+        if round == 0 {
+            assert_eq!(report.index, IndexOpen::Rebuild(why.clone()));
+        } else {
+            assert!(
+                matches!(report.index, IndexOpen::FromMark { .. }),
+                "{report:?}"
+            );
+            assert_eq!(report.scanned, 0);
+        }
+    }
+}
+
+#[test]
+fn a_segment_the_mark_passed_that_grew_makes_a_rebuild_never_a_lost_object() {
+    let (ours, extra) = (nine(0), Object::numbered(50, 150));
+    let mut machine = Machine::new(20, DiskFaults::default());
+    machine.run(move |env| async move {
+        let meta = MemMeta::new();
+        made(&env, &meta, &ours).await;
+        // A frame appended by hand to segment 1, which the store never writes again: the
+        // index has no entry for it, and the mark has passed it.
+        let (fs, frame) = (env.fs().clone(), extra.frame());
+        env.blocking(move || {
+            let file = fs.open(&segment_path(1), &OpenOptions::read_write())?;
+            let end = file.len()?;
+            file.write_all_at(&frame, end)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+        let all: Vec<Object> = ours.iter().chain([&extra]).cloned().collect();
+        let why = Disagreement::Length {
+            segment: 1,
+            len: 16 + 4 * frame_len(150),
+            indexed: 16 + 3 * frame_len(150),
+        };
+        rebuilt_then_trusted(&env, &meta, &all, Rebuild::Disagrees(why)).await;
+    });
+}
+
+#[test]
+fn a_segment_before_the_mark_that_the_index_does_not_know_makes_a_rebuild() {
+    let ours = nine(0);
+    let mut machine = Machine::new(21, DiskFaults::default());
+    machine.run(move |env| async move {
+        let meta = MemMeta::new();
+        made(&env, &meta, &ours).await;
+        // Segment 1 is set aside and the index rebuilt without it, then it is put back, as
+        // from a backup: the mark is in segment 3, and the index knows segment 2 only.
+        let first = read_file(&env, segment_path(1)).await;
+        let fs = env.fs().clone();
+        env.blocking(move || fs.remove_file(&segment_path(1)))
+            .await
+            .unwrap();
+        let (store, report) = open(&env, small(&meta)).await;
+        let why = Disagreement::Missing { segment: 1 };
+        assert_eq!(report.index, IndexOpen::Rebuild(Rebuild::Disagrees(why)));
+        check(&store, &ours[3..], &ours[..3]).await;
+        store.close().await;
+        write_file(&env, segment_path(1), first).await.unwrap();
+        let why = Disagreement::Unknown { segment: 1 };
+        rebuilt_then_trusted(&env, &meta, &ours, Rebuild::Disagrees(why)).await;
+    });
+}
+
+#[test]
+fn a_removal_of_the_index_cut_short_leaves_it_missing_never_short_of_entries() {
+    let objects: Vec<Object> = (0..5).map(|n| Object::numbered(n, 100)).collect();
+    let mut machine = Machine::new(22, DiskFaults::default());
+    let report = machine.run(move |env| async move {
+        let meta = MemMeta::new();
+        let (store, _) = open(&env, indexed(&meta)).await;
+        put_all(&store, &objects).await;
+        store.close().await;
+        // The removal's second transaction is refused: only its first applies.
+        let refusing = Refusing {
+            inner: meta.clone(),
+            seen: Arc::default(),
+            refused: 2,
+        };
+        assert!(Index::new(refusing, PREFIX).remove().await.is_err());
+        let (store, report) = open(&env, indexed(&meta)).await;
+        check(&store, &objects, &[]).await;
+        store.close().await;
+        report
+    });
+    assert_eq!(report.index, IndexOpen::Rebuild(Rebuild::Missing));
+}
+
+/// A frame of `object` that this version can't read: its codec is one it doesn't decode.
+fn foreign_frame(object: &Object) -> Vec<u8> {
+    let frame = Frame {
+        id: object.id,
+        tag: object.ty.tag(),
+        codec: Codec::Zstd,
+        raw_len: 100,
+        payload: b"not really zstd",
+    };
+    let mut out = Vec::new();
+    frame::encode(&frame, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn a_foreign_copy_past_the_mark_leaves_an_indexed_object_readable() {
+    let (a, b) = (Object::numbered(1, 100), Object::numbered(2, 100));
+    let foreign = foreign_frame(&a);
+    let mut machine = Machine::new(23, DiskFaults::default());
+    machine.run(move |env| async move {
+        let meta = MemMeta::new();
+        let (store, _) = open(&env, indexed(&meta)).await;
+        put_all(&store, &[a.clone(), b.clone()]).await;
+        let end = store.stats().bytes;
+        store.close().await;
+        // A copy of `a` that this version can't read follows the mark.
+        let fs = env.fs().clone();
+        env.blocking(move || {
+            let file = fs.open(&segment_path(1), &OpenOptions::read_write())?;
+            file.write_all_at(&foreign, end)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+        // The first opening scans it, and its close moves the mark past it.
+        for round in 0..2 {
+            let (store, report) = open(&env, indexed(&meta)).await;
+            assert_eq!(
+                (report.scanned > 0, report.foreign),
+                (round == 0, 1 - round)
+            );
+            check(&store, &[a.clone(), b.clone()], &[]).await;
+            store.close().await;
+        }
+    });
+}
+
+#[test]
+fn an_opening_makes_durable_the_entry_of_a_segment_past_the_mark() {
+    let (a, b) = (Object::numbered(1, 100), Object::numbered(2, 100));
+    let mut machine = Machine::new(24, DiskFaults::default());
+    let meta = MemMeta::new();
+    let kept = meta.clone();
+    let (first, second) = (a.clone(), b.clone());
+    machine.run(move |env| async move {
+        let (store, _) = open(&env, indexed(&kept)).await;
+        first.put(&store).await.unwrap();
+        store.close().await;
+        // A run that started segment 2 and synced its header, then stopped before it
+        // synced the directory: the segment's entry may vanish at a crash.
+        let fs = env.fs().clone();
+        env.blocking(move || {
+            let file = fs.open(&segment_path(2), &OpenOptions::create())?;
+            file.write_all_at(&urd_segstore::segment::header(2), 0)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+        mark(&env, "/opening").await;
+        let (store, report) = open(&env, indexed(&kept)).await;
+        mark(&env, "/opened").await;
+        assert_eq!(report.active, Some(2));
+        // Its put goes to segment 2, and relies on the opening for the segment's entry.
+        assert_eq!(second.put(&store).await.unwrap(), Put::Stored);
+        std::mem::forget(store);
+    });
+    let syncs: Vec<String> = writes(&between(&machine, "/opening", "/opened"))
+        .into_iter()
+        .filter(|event| event.split(" ->").next().map(str::trim) == Some("sync_dir /store"))
+        .collect();
+    assert_eq!(syncs.len(), 1, "{syncs:?}");
+    machine.crash();
+    machine.run(move |env| async move {
+        let (store, _) = open(&env, indexed(&meta)).await;
+        check(&store, &[a, b], &[]).await;
+        store.close().await;
+    });
+}
+
 #[test]
 fn a_rebuild_clears_the_old_entries_before_the_mark_passes_them() {
     let ours = nine(0);
