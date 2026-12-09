@@ -11,6 +11,10 @@
 //! A close is a message in the same queue: the writer answers the puts sent before it, then
 //! stops reading the queue, drops its state, its open segment with it, and only then
 //! answers the close. The puts sent after it are never written.
+//!
+//! With an index, the frames of a group wait for their entries once they are durable, never
+//! before; the writer asks the indexer to write them when a segment is sealed and when the
+//! frames waiting pass the bound of the options, and goes on without waiting.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
@@ -20,8 +24,8 @@ use tokio::sync::{mpsc, oneshot};
 use urd_env::{Env, File, FileOf, Fs, OpenOptions};
 use urd_types::Hash;
 
-use crate::index::{Location, Shared};
 use crate::segment::{self, HEADER_LEN};
+use crate::state::{self, Flush, Item, Location, Shared};
 use crate::{Put, StoreError};
 
 /// The most bytes one group writes, unless its first frame alone is larger: a bound on the
@@ -41,6 +45,8 @@ pub(crate) struct Request {
     pub(crate) id: Hash,
     /// The object's frame, encoded.
     pub(crate) frame: Vec<u8>,
+    /// Whether the put found that the index does not hold the object.
+    pub(crate) checked: bool,
     pub(crate) answer: oneshot::Sender<Result<Put, StoreError>>,
 }
 
@@ -49,6 +55,16 @@ impl Request {
         // The caller may have given up: the object is stored all the same.
         let _ = self.answer.send(result);
     }
+}
+
+/// What the writer starts from.
+pub(crate) struct Start<E: Env> {
+    /// The segment that takes appends, if any.
+    pub(crate) active: Option<Active<E>>,
+    /// The number of the next segment, if there is one.
+    pub(crate) next_number: Option<u64>,
+    /// The last segment and its length, if recovery sealed it.
+    pub(crate) sealed: Option<(u64, u64)>,
 }
 
 /// The segment that takes appends.
@@ -76,13 +92,19 @@ pub(crate) struct Writer<E: Env> {
     active: Option<Active<E>>,
     /// The number of the next segment, if there is one.
     next_number: Option<u64>,
+    /// The last segment and its length, once it is sealed: its end waits for the index
+    /// when the next segment starts.
+    sealed: Option<(u64, u64)>,
+    /// The queue of the indexer, if the store writes an index.
+    indexer: Option<mpsc::UnboundedSender<Flush>>,
 }
 
 /// One group: the frames to write and who waits for them.
 struct Group {
     bytes: Vec<u8>,
-    /// Where each new frame goes, relative to the group's start.
-    frames: Vec<(Hash, u64, u64)>,
+    /// Where each new frame goes, relative to the group's start, and whether its put found
+    /// that the index does not hold it.
+    frames: Vec<(Hash, u64, u64, bool)>,
     /// The puts of the new frames.
     stored: Vec<Request>,
     /// Puts of an object whose frame is in this group already.
@@ -106,15 +128,17 @@ impl<E: Env> Writer<E> {
     pub(crate) fn new(
         shared: Arc<Shared<E>>,
         queue: mpsc::UnboundedReceiver<Msg>,
-        active: Option<Active<E>>,
-        next_number: Option<u64>,
+        start: Start<E>,
+        indexer: Option<mpsc::UnboundedSender<Flush>>,
     ) -> Self {
         Self {
             shared,
             queue,
             waiting: VecDeque::new(),
-            active,
-            next_number,
+            active: start.active,
+            next_number: start.next_number,
+            sealed: start.sealed,
+            indexer,
         }
     }
 
@@ -202,7 +226,7 @@ impl<E: Env> Writer<E> {
         {
             // Sealed. Every group is synced before the next one starts, so the segment is
             // durable to its end already.
-            self.active = None;
+            self.sealed = self.active.take().map(|active| (active.number, active.len));
         }
         let active = match self.active.take() {
             Some(active) => active,
@@ -247,7 +271,7 @@ impl<E: Env> Writer<E> {
             ids.insert(request.id);
             group
                 .frames
-                .push((request.id, group.bytes.len() as u64, len));
+                .push((request.id, group.bytes.len() as u64, len, request.checked));
             group.bytes.extend_from_slice(&request.frame);
             group.stored.push(request);
         }
@@ -280,7 +304,10 @@ impl<E: Env> Writer<E> {
 
         let answer_early = planted!(self.shared.options, AnswerBeforeSync);
         if answer_early || planted!(self.shared.options, IndexBeforeSync) {
-            self.index(number, offset, &group.frames);
+            self.index(number, offset, &group.frames, false);
+        }
+        if planted!(self.shared.options, EntriesBeforeDurable) {
+            self.wait_for_index(number, offset, &group.frames);
         }
         let group = if answer_early {
             group.answer(&Ok(()));
@@ -292,7 +319,16 @@ impl<E: Env> Writer<E> {
         let result = self.shared.env.blocking(move || file.sync_data()).await;
         let result = result.map_err(StoreError::io);
         if result.is_ok() {
-            self.index(number, offset, group.iter().flat_map(|g| &g.frames));
+            let pending = !planted!(self.shared.options, EntriesBeforeDurable);
+            self.index(
+                number,
+                offset,
+                group.iter().flat_map(|g| &g.frames),
+                pending,
+            );
+            if pending && self.shared.flush_due() {
+                state::flush(self.indexer.as_ref());
+            }
         }
         if let Some(group) = group {
             group.answer(&result);
@@ -300,22 +336,52 @@ impl<E: Env> Writer<E> {
         result.map(|()| written)
     }
 
-    /// Indexes frames written at `offset` of the segment `number`, now durable.
+    /// Indexes frames written at `offset` of the segment `number`, now durable, in memory;
+    /// and with an index, if `pending`, they wait for their entries.
     fn index<'a>(
         &self,
         number: u64,
         offset: u64,
-        frames: impl IntoIterator<Item = &'a (Hash, u64, u64)>,
+        frames: impl IntoIterator<Item = &'a (Hash, u64, u64, bool)>,
+        pending: bool,
     ) {
+        let pending = pending && self.indexer.is_some();
         let mut state = self.shared.state();
-        for &(id, at, len) in frames {
+        for &(id, at, len, checked) in frames {
             let location = Location {
                 segment: number,
                 offset: offset + at,
                 len,
             };
-            state.index(id, location);
+            state.found(id, location, false, pending, checked);
         }
+    }
+
+    /// The deliberate bug that gives frames to the indexer before they are durable, and
+    /// asks it to write them at once.
+    fn wait_for_index(&self, number: u64, offset: u64, frames: &[(Hash, u64, u64, bool)]) {
+        if self.indexer.is_none() {
+            return;
+        }
+        {
+            let mut state = self.shared.state();
+            for &(id, at, len, checked) in frames {
+                let entry = !state.objects.contains_key(&id);
+                state.pending_bytes += len;
+                state.pending.push_back(Item::Frame {
+                    id,
+                    at: Location {
+                        segment: number,
+                        offset: offset + at,
+                        len,
+                    },
+                    foreign: false,
+                    entry,
+                    checked,
+                });
+            }
+        }
+        state::flush(self.indexer.as_ref());
     }
 
     /// Starts a new segment: creates its file (failing if it exists), writes its header,
@@ -340,10 +406,18 @@ impl<E: Env> Writer<E> {
             let fs = env.fs().clone();
             env.blocking(move || fs.sync_dir(&dir)).await?;
         }
+        let sealed = self.sealed.take().filter(|_| self.indexer.is_some());
         {
             let mut state = self.shared.state();
             state.segments.insert(number, file.clone());
             state.bytes += HEADER_LEN as u64;
+            if let Some((segment, len)) = sealed {
+                state.pending.push_back(Item::End { segment, len });
+            }
+        }
+        if sealed.is_some() {
+            // A segment was sealed: the entries waiting are written.
+            state::flush(self.indexer.as_ref());
         }
         self.next_number = number.checked_add(1);
         Ok(Active {
