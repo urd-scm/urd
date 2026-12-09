@@ -3,6 +3,8 @@
 
 use std::future::Future;
 
+use urd_derive::ContentInfo;
+use urd_git::oid::Oid;
 use urd_types::changeset::{Changeset, FileChange};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix};
 use urd_types::path::{Name, RepoPath};
@@ -12,8 +14,10 @@ use urd_types::tree::{Entry, File};
 use crate::{Error, WorkspaceName};
 
 /// The most items one call of [`put_contents`](RepoApi::put_contents),
-/// [`put_change_lists`](RepoApi::put_change_lists), [`has_contents`](RepoApi::has_contents)
-/// or [`changesets`](RepoApi::changesets) may hold.
+/// [`put_change_lists`](RepoApi::put_change_lists), [`has_contents`](RepoApi::has_contents),
+/// [`content_infos`](RepoApi::content_infos),
+/// [`contents_of_git_blobs`](RepoApi::contents_of_git_blobs) or
+/// [`changesets`](RepoApi::changesets) may hold.
 pub const MAX_ITEMS: usize = 1024;
 
 /// The most bytes one call of [`put_contents`](RepoApi::put_contents) or
@@ -159,19 +163,28 @@ pub trait RepoApi: Send + Sync {
         ids: &[ContentId],
     ) -> impl Future<Output = Result<Vec<bool>, Error>> + Send;
 
-    /// Puts `contents`, the bytes of files, and gives their ids in their order. Contents
-    /// put already succeed again, with the same id.
+    /// Puts `contents`, the bytes of files, and gives their ids in their order, with the
+    /// info of each, its size and its git blob id ([`ContentInfo`]), and the alias from its
+    /// git blob id to it. Contents put already succeed again, with the same id: found with
+    /// their records, nothing is written.
     ///
-    /// The contents of one call are put **at the same time**, so that a store that groups
-    /// its writes makes a few syncs for a thousand small contents, not a thousand. A call
-    /// is not atomic: after an error, some contents may be stored.
+    /// Each content is hashed once, its id and its git blob id in one pass. The records of
+    /// each are read first, then the contents, the infos and the aliases are written, each
+    /// step **at the same time** for the whole call and started once the step before is
+    /// durable: so a store that groups its writes makes a few syncs for a thousand small
+    /// contents, not a thousand, and an info names only a stored content, an alias only a
+    /// content with its info. A call is not atomic: after an error, some contents may be
+    /// stored, some with their records; the same call again finishes the work.
     ///
     /// # Errors
     ///
     /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ITEMS`],
     /// [`Refusal::TooManyBytes`](crate::Refusal::TooManyBytes) past [`MAX_CALL_BYTES`]:
-    /// then nothing is stored. [`Error::Failed`] if the store fails, for the first
-    /// content in order whose put failed.
+    /// then nothing is stored. [`Error::Failed`] if the store fails, for the first content
+    /// in order whose step failed. [`Error::Damaged`] if a record is wrong, or if a content
+    /// has the git blob id of another content
+    /// ([`ContentError::GitCollision`](urd_derive::ContentError::GitCollision)): then every
+    /// content of the call is stored with its info, and the alias stays with the other.
     fn put_contents(
         &self,
         contents: Vec<Vec<u8>>,
@@ -204,6 +217,40 @@ pub trait RepoApi: Send + Sync {
         id: ContentId,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Error>> + Send;
 
+    /// The info of each of the contents `ids`, in their order: its size and its git blob
+    /// id, read from its record, not from the content. `None` for contents the repository
+    /// does not hold.
+    ///
+    /// The records are read at the same time. A content stored without its info (a put
+    /// stopped between the two, or a content put straight into a store) is read once, whole,
+    /// and its info and its alias written: so the answer is `None` only for contents that
+    /// are not stored. Such contents are read one at a time.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ITEMS`];
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if a record is wrong.
+    fn content_infos(
+        &self,
+        ids: &[ContentId],
+    ) -> impl Future<Output = Result<Vec<Option<ContentInfo>>, Error>> + Send;
+
+    /// The contents whose git blob ids are `blobs`, in their order: `None` for a git blob
+    /// id that names no content the repository holds. One record read for each, at the same
+    /// time.
+    ///
+    /// A content gets its alias with its info: one stored without them (a put stopped
+    /// before them) is found once a put of it, or a read of its info, wrote them.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ITEMS`];
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if a record is wrong.
+    fn contents_of_git_blobs(
+        &self,
+        blobs: &[Oid],
+    ) -> impl Future<Output = Result<Vec<Option<ContentId>>, Error>> + Send;
+
     /// The workspace `name`, or `None` if there is none.
     ///
     /// # Errors
@@ -227,6 +274,10 @@ pub trait RepoApi: Send + Sync {
     /// to the tree of its first parent. Then it is stored and made known. When every
     /// changeset passed, one transaction moves the head. A batch whose last changeset is
     /// the head already, at version `expected`, moves nothing.
+    ///
+    /// The size of each changed file is checked against the info of its contents, which
+    /// says it without reading them: a creation reads no content, unless one has no info
+    /// (put before its info was written), which is read once and its info healed.
     ///
     /// **All or nothing for the head**: after a refusal or an error, the head did not
     /// move. The changesets made known before it stay known, and nothing names them: that

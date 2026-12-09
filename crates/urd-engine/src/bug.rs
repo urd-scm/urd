@@ -19,6 +19,9 @@ pub enum Bug {
     /// The entry of the log is appended by a transaction of its own, after the one that
     /// moves the head.
     LogApart,
+    /// The infos of the contents of a call are written before the contents: a crash between
+    /// the two leaves an info that names a content not stored.
+    InfoBeforeObject,
 }
 
 /// The rule an engine breaks: none, unless a test made it with a deliberate bug.

@@ -18,10 +18,11 @@
 //! spawned. It keeps nothing of its own between two calls: two engines over the same stores
 //! are one repository.
 //!
-//! The interface holds contents, workspaces, creating changesets and the reads that show
-//! what was created; the questions on history: changesets found by the first digits of
-//! their ids, ranges of history in pages, ancestry, merge bases and first parents; and what
-//! changed: the file changes of a changeset, and the files that differ between two. Not
+//! The interface holds contents, with what is known of each without reading it (its size
+//! and its git blob id); workspaces, creating changesets and the reads that show what was
+//! created; the questions on history: changesets found by the first digits of their ids,
+//! ranges of history in pages, ancestry, merge bases and first parents; and what changed:
+//! the file changes of a changeset, and the files that differ between two. Not
 //! here yet: references, landing, rebasing, merging, undo (the log of each workspace is
 //! written, nothing reads it back yet), snapshots, policies on paths, signatures (stored as
 //! given, never verified), access control.
@@ -84,7 +85,8 @@
 //!    ([`check_file_changes_async`](urd_types::changeset::check_file_changes_async)): every
 //!    node is there, the rules that cross nodes hold, and the layout is the one a build
 //!    gives;
-//! 5. every changed file's contents are there, of the size it states, read once each;
+//! 5. every changed file's contents are there, of the size it states, as the info of the
+//!    contents says (see [Contents](#contents)), looked up once each;
 //! 6. every copy's source is a file in the tree of the parent it names;
 //! 7. its changes apply to the tree of its first parent ([`urd_derive::apply`]'s rules).
 //!
@@ -113,6 +115,28 @@
 //!   on one workspace exactly one transaction wins and the other answers the lost race; on
 //!   different workspaces both win. Nothing takes a lock, nothing is retried by the engine.
 //!
+//! # Contents
+//!
+//! Each content has, beside it in the store of objects, two set-once records that
+//! `urd-derive` defines (see [its documentation](urd_derive#what-a-store-knows-of-a-content)):
+//! its **info** ([`ContentInfo`]), its size and its git blob id, and the **alias** from that
+//! git blob id to it. [`RepoApi::put_contents`] writes them: it reads what the records of
+//! each content hold, then writes every content, every info and every alias of the call,
+//! each step joined over the call and started once the one before is durable; contents found
+//! with their records write nothing. So an info names only a stored content, and an alias
+//! only a content with its info, whatever stops a put.
+//!
+//! The reverse may not hold: a content may be stored without its info, by a put stopped
+//! between the two or put straight into a store. Nothing fails for it: whatever needs its
+//! info, a creation or [`RepoApi::content_infos`], reads it once, writes its info and its
+//! alias, and goes on. [`RepoApi::contents_of_git_blobs`] finds contents by their git blob
+//! ids, from the aliases.
+//!
+//! Two contents with one git blob id, which only a break of SHA-1 past its detection of
+//! collision attacks can make, are both stored with their infos; the alias stays with the
+//! first, and the put of the second says so ([`Damage::Content`]). A changeset may name
+//! either.
+//!
 //! # The order of writes, and crashes
 //!
 //! Objects first, then derived values, then index entries, then the state. Nothing is ever
@@ -133,15 +157,16 @@
 //!
 //! # Costs
 //!
-//! Putting the contents of one call joins their puts, in the task of the call: a store that
-//! groups its writes, as `urd-local` does, makes a few syncs for a thousand contents, where
-//! puts one after the other would make a thousand.
+//! Putting the contents of one call hashes each once, for its id and its git blob id in one
+//! pass, reads the records of each, and joins each step of the writes, in the task of the
+//! call: a store that groups its writes, as `urd-local` does, makes a few syncs for a
+//! thousand contents, where writes one after the other would make thousands. Put again, it
+//! reads two records of each and writes nothing.
 //!
 //! Creating a changeset of `k` changed files reads:
 //!
-//! - each contents its changes name, once and whole: a store gives the length of an object
-//!   only with its bytes, so checking sizes costs the bytes of the contents, once per
-//!   creation;
+//! - the info of each contents its changes name, once: one record, never the contents,
+//!   unless they have no info, which they are read once to heal;
 //! - the tree nodes its changes touch, in proportion to `k` and to the depth of the tree,
 //!   and it writes as many;
 //! - a sharded list three times, one node at a time: to check it, to check its files, and
@@ -268,3 +293,9 @@ pub use bug::Bug;
 pub use engine::{Engine, Initialised};
 pub use error::{ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal};
 pub use name::{InvalidWorkspaceName, WorkspaceName};
+/// The info of a content, as [`RepoApi::content_infos`] gives it: re-exported from
+/// `urd-derive`, so that a caller names it through this crate.
+pub use urd_derive::ContentInfo;
+/// The id of a git object, by which [`RepoApi::contents_of_git_blobs`] finds contents:
+/// re-exported from `urd-git`, so that a caller names it through this crate.
+pub use urd_git::oid::Oid;

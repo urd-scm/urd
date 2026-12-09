@@ -16,6 +16,8 @@ bugs = []
 [dependencies]
 urd-derive = { path = "../urd-derive" }
 urd-env.workspace = true
+# The id of a git blob, by which the interface finds contents.
+urd-git = { path = "../urd-git" }
 urd-graph = { path = "../urd-graph" }
 urd-meta.workspace = true
 urd-store.workspace = true
