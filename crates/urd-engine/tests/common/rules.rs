@@ -4,7 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use urd_derive::{DeriveError, GraphRecord, RootTree, derived};
+use urd_derive::{
+    ALIAS_PREFIX, ContentError, ContentInfo, DeriveError, GraphRecord, INFO_PREFIX, RootTree,
+    alias_key, content_info, decode_alias, derived, info_key,
+};
+use urd_engine::Oid;
 use urd_engine::state::{
     Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, LOG_PREFIX, Move, WORKSPACE_PREFIX, decode_head,
 };
@@ -12,7 +16,7 @@ use urd_meta::{APPEND_SUFFIX_LEN, KeyRange, MetaBackend, MetaError};
 use urd_store::{ObjectBackend, ObjectBackendExt, StoreError};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
-use urd_types::id::ChangesetId;
+use urd_types::id::{ChangesetId, ContentId};
 use urd_types::shard::FetchError;
 
 use super::files::{Files, walk};
@@ -257,6 +261,124 @@ async fn verify<O: ObjectBackend>(
                 "the tree of {id} holds {} files, not the {} it was made with",
                 found.len(),
                 expected.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The records of contents, as read: each info by its content, each alias by its git id,
+/// with the bytes of its value.
+#[derive(Clone, Debug, Default)]
+pub struct ContentRecords {
+    pub infos: Vec<(ContentId, Vec<u8>)>,
+    pub aliases: Vec<(Oid, Vec<u8>)>,
+}
+
+/// Where a store of `urd-local` keeps its records in the metadata store.
+const RECORDS: &[u8] = b"once/";
+
+/// Every record of contents that a store of `urd-local` keeps in `meta`, under `once/`.
+pub async fn content_records_in<M: MetaBackend>(meta: &M) -> Result<ContentRecords, Problem> {
+    let scan = |prefix: &[u8]| {
+        let prefix = [RECORDS, prefix].concat();
+        async move {
+            let read = meta
+                .scan(KeyRange::prefix(&prefix), usize::MAX)
+                .await
+                .map_err(Problem::Meta)?;
+            Ok::<_, Problem>(
+                read.value
+                    .into_iter()
+                    .map(|(key, entry)| (key[prefix.len()..].to_vec(), entry.value))
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    let mut records = ContentRecords::default();
+    for (rest, value) in scan(INFO_PREFIX).await? {
+        let content = id(&rest).ok_or_else(|| broken(format!("an info of {rest:?}")))?;
+        records
+            .infos
+            .push((ContentId::from_hash(content.hash()), value));
+    }
+    for (rest, value) in scan(ALIAS_PREFIX).await? {
+        let sha1: [u8; 20] = rest
+            .as_slice()
+            .try_into()
+            .map_err(|_| broken(format!("an alias of {rest:?}")))?;
+        records.aliases.push((Oid::from_sha1(sha1), value));
+    }
+    Ok(records)
+}
+
+/// The records of contents that `objects` holds for the contents `contents`: all it can
+/// hold for them, for a store that can't list its records.
+pub async fn content_records_of<O: ObjectBackend>(
+    objects: &O,
+    contents: impl IntoIterator<Item = Vec<u8>>,
+) -> Result<ContentRecords, Problem> {
+    let mut records = ContentRecords::default();
+    for bytes in contents {
+        let (content, info) = ContentInfo::of(&bytes);
+        let found = objects
+            .record(&info_key(content))
+            .await
+            .map_err(Problem::Objects)?;
+        records.infos.extend(found.map(|value| (content, value)));
+        if let Some(blob) = info.git {
+            let found = objects
+                .record(&alias_key(blob))
+                .await
+                .map_err(Problem::Objects)?;
+            records.aliases.extend(found.map(|value| (blob, value)));
+        }
+    }
+    Ok(records)
+}
+
+/// Checks the two rules of the records of contents, read straight from `objects`: every info
+/// names a stored content and says the truth about it, its size and its git id recomputed
+/// from the bytes stored; every alias names a content whose info holds its git id. The
+/// infos of `verified` passed once, and are not read again: a content and its info never
+/// change; the others that pass are added to it.
+pub async fn check_contents<O: ObjectBackend>(
+    objects: &O,
+    records: &ContentRecords,
+    verified: &mut BTreeSet<ContentId>,
+) -> Result<(), Problem> {
+    for (content, value) in &records.infos {
+        if verified.contains(content) {
+            continue;
+        }
+        let info = ContentInfo::decode(&info_key(*content), value)
+            .map_err(|error| broken(error.to_string()))?;
+        let Some(bytes) = objects
+            .get_content(*content)
+            .await
+            .map_err(Problem::Objects)?
+        else {
+            return Err(broken(format!(
+                "the info of {content} names a content not stored"
+            )));
+        };
+        let (found, actual) = ContentInfo::of(&bytes);
+        if found != *content || info != actual {
+            return Err(broken(format!(
+                "the info of {content} says {info:?}, its bytes {actual:?}"
+            )));
+        }
+        verified.insert(*content);
+    }
+    for (blob, value) in &records.aliases {
+        let named = decode_alias(&alias_key(*blob), value).map_err(|e| broken(e.to_string()))?;
+        let info = content_info(objects, named).await.map_err(|e| match e {
+            ContentError::Store(error) => Problem::Objects(error),
+            error => broken(error.to_string()),
+        })?;
+        if info.and_then(|info| info.git) != Some(*blob) {
+            return Err(broken(format!(
+                "the alias of {blob} names {named}, whose info is {info:?}"
             )));
         }
     }

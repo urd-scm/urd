@@ -1,8 +1,8 @@
 //! The cost of a creation: on a history 10,000 changesets long, under a tree of 100,000 files
-//! in directories of mixed sizes, a changeset of `k` changed files reads its contents once
-//! each, whole, tree nodes in proportion to `k` and to the depth of the tree, and a few graph
-//! records: never a number that grows with the tree or with the history. Once with a
-//! changeset of 50,000 changes, whose list is sharded.
+//! in directories of mixed sizes, a changeset of `k` changed files reads the info of each of
+//! its contents once and no content, tree nodes in proportion to `k` and to the depth of the
+//! tree, and a few graph records: never a number that grows with the tree or with the
+//! history. Once with a changeset of 50,000 changes, whose list is sharded.
 
 #![allow(
     clippy::unwrap_used,
@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use common::stores::{Counting, CountingMeta, Log, MetaLog};
 use common::{Clock, build_changes, changeset, default_ws, encoded, path, run};
+use urd_derive::INFO_PREFIX;
 use urd_engine::{Engine, RepoApi};
 use urd_meta::MemMeta;
 use urd_store::MemObjects;
@@ -146,6 +147,7 @@ fn scenarios() -> Vec<Scenario> {
 struct Cost {
     contents: usize,
     content_bytes: u64,
+    infos: usize,
     tree_nodes: usize,
     tree_writes: usize,
     graph_records: usize,
@@ -167,6 +169,7 @@ fn cost(log: &Log, meta: &MetaLog, sizes: &BTreeMap<Hash, u64>) -> Cost {
     Cost {
         contents: log.gets_of(ObjectType::Content),
         content_bytes,
+        infos: log.records_of(INFO_PREFIX),
         tree_nodes: log.gets_of(ObjectType::Tree) + log.gets_of(ObjectType::TreeShard),
         tree_writes: log.puts.iter().filter(|(ty, _)| tree(ty)).count(),
         graph_records: log.records_of(b"derived/graph/"),
@@ -242,9 +245,10 @@ fn a_creation_reads_what_its_changes_touch_not_the_tree_nor_the_history() {
             let k = changes.len();
             eprintln!("{name}: {k} changes, a list of {nodes} nodes: {cost:?}");
 
-            // Each contents named once, read once, whole: to learn its length.
-            assert_eq!(cost.contents, numbers.len(), "{name}");
-            assert_eq!(cost.content_bytes, sizes.values().sum::<u64>(), "{name}");
+            // The info of each contents named, once, and no content: its length is there.
+            assert_eq!(cost.infos, numbers.len(), "{name}: {cost:?}");
+            assert_eq!(cost.contents, 0, "{name}: {cost:?}");
+            assert_eq!(cost.content_bytes, 0, "{name}: {cost:?}");
             // The tree: in proportion to the changes and the depth, read and written.
             let bound = k * (depth + levels);
             assert!(cost.tree_nodes <= bound, "{name}: {cost:?}");
@@ -264,7 +268,7 @@ fn a_creation_reads_what_its_changes_touch_not_the_tree_nor_the_history() {
 }
 
 #[test]
-fn contents_named_by_several_files_of_a_changeset_are_read_once() {
+fn contents_named_by_several_files_of_a_changeset_are_looked_up_once() {
     run(async {
         let objects = Counting::new(MemObjects::new());
         let meta = CountingMeta::new(MemMeta::new());
@@ -283,12 +287,7 @@ fn contents_named_by_several_files_of_a_changeset_are_read_once() {
         objects.take();
         create(&engine, vec![made.to_bytes()]).await;
         let log = objects.take();
-        let read: Vec<_> = log
-            .gets
-            .iter()
-            .filter(|(_, ty)| *ty == Some(ObjectType::Content))
-            .map(|(hash, _)| *hash)
-            .collect();
-        assert_eq!(read.len(), 2, "{read:?}");
+        assert_eq!(log.records_of(INFO_PREFIX), 2, "{log:?}");
+        assert_eq!(log.gets_of(ObjectType::Content), 0, "{log:?}");
     });
 }

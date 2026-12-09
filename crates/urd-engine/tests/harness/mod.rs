@@ -19,6 +19,8 @@
 //!   that was answered, or that lost a race, is known and indexed;
 //! - a creation whose answer was lost is whole (in the log, its changesets known) or absent
 //!   (in no log);
+//! - every info of a content names a stored content, of the size and git blob id its bytes
+//!   give, and every alias of a git blob id names a content whose info holds that id;
 //! - the history of each head, read in pages chained through their rests, is the history
 //!   the trial built, in the order of a range; and the files that differ between each head
 //!   and its first parent are those that differ between the files they were made with.
@@ -26,7 +28,8 @@
 //! And while the clients run, every answer and every read is checked against what the trial
 //! keeps: a workspace never goes back to before an answered creation, a listing or an entry
 //! of a head holds the files it was made with, a refusal names the changeset and the path
-//! that the client broke on purpose.
+//! that the client broke on purpose, the infos of contents and the contents of git blob ids
+//! are those of the contents put.
 //!
 //! `URD_ENGINE_DIR_SYNC` says what a sync of a directory makes durable on the simulated
 //! disk: `journal` (the default) or `own` (see [`DirSync`]).
@@ -39,6 +42,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
+use urd_derive::ContentInfo;
 use urd_engine::{
     Bug, ChangesetRefusal, Engine, Error, Failure, HistoryRange, Initialised, MAX_PAGE, Refusal,
     RepoApi, Workspace, WorkspaceName,
@@ -56,7 +60,9 @@ use urd_types::tree::Entry;
 
 use crate::common::files::{File, Files, apply, children, differ};
 use crate::common::history::History;
-use crate::common::rules::{Problem, State, check_known, check_logs, read_state};
+use crate::common::rules::{
+    Problem, State, check_contents, check_known, check_logs, content_records_in, read_state,
+};
 
 /// The host that runs the repository.
 pub(crate) const HOST: &str = "repo";
@@ -113,6 +119,8 @@ pub(crate) struct Stats {
     pub(crate) lost_races: usize,
     pub(crate) refused: usize,
     pub(crate) reads: usize,
+    /// Reads of the infos of contents and of the contents of git blob ids.
+    pub(crate) infos: usize,
     pub(crate) failed_calls: usize,
     /// Creations whose answer was lost: found whole after an opening, or absent.
     pub(crate) lost_whole: usize,
@@ -135,6 +143,7 @@ impl std::ops::AddAssign<&Stats> for Stats {
         self.lost_races += other.lost_races;
         self.refused += other.refused;
         self.reads += other.reads;
+        self.infos += other.infos;
         self.failed_calls += other.failed_calls;
         self.lost_whole += other.lost_whole;
         self.lost_absent += other.lost_absent;
@@ -192,6 +201,10 @@ struct Record {
     lost: Vec<Lost>,
     /// The changesets whose rules passed: what is known stays known.
     verified: BTreeSet<ChangesetId>,
+    /// The contents whose put was answered: stored, with their records.
+    put: BTreeSet<ContentId>,
+    /// The contents whose infos passed the rules: a content and its info never change.
+    verified_contents: BTreeSet<ContentId>,
     violations: Vec<String>,
     stats: Stats,
 }
@@ -541,17 +554,23 @@ async fn check<M: MetaBackend>(
             return false;
         }
     };
-    let (files, known, mut verified, last) = {
+    let (files, known, mut verified, mut verified_contents, last) = {
         let mut record = lock(record);
         check_answers(&mut record, &state);
         let last = record.phase == Phase::Finishing;
         // The last check reads everything again.
-        let verified = if last {
-            BTreeSet::new()
+        let (verified, verified_contents) = if last {
+            (BTreeSet::new(), BTreeSet::new())
         } else {
-            record.verified.clone()
+            (record.verified.clone(), record.verified_contents.clone())
         };
-        (record.files.clone(), record.known.clone(), verified, last)
+        (
+            record.files.clone(),
+            record.known.clone(),
+            verified,
+            verified_contents,
+            last,
+        )
     };
     let reached = named
         .into_iter()
@@ -564,11 +583,24 @@ async fn check<M: MetaBackend>(
             return false;
         }
     }
+    let contents = match content_records_in(meta).await {
+        Ok(records) => check_contents(local, &records, &mut verified_contents).await,
+        Err(problem) => Err(problem),
+    };
+    match contents {
+        Ok(()) => {}
+        Err(problem) if problem_by_the_disk(&problem) => return false,
+        Err(problem) => {
+            lock(record).violation(format!("after opening, the records of contents: {problem}"));
+            return false;
+        }
+    }
     if !check_questions(engine, &state, record).await {
         return false;
     }
     let mut record = lock(record);
     record.verified = verified;
+    record.verified_contents = verified_contents;
     record.stats.checks += 1;
     if record.phase == Phase::Finishing {
         record.phase = Phase::Checked;
@@ -733,8 +765,9 @@ async fn run_client<M: MetaBackend>(
         let workspace = WORKSPACES[usize::try_from(draw % 3).unwrap_or(0)];
         let go = match roll {
             0..=64 => create(&engine, &record, &rng, workspace).await,
-            65..=84 => read(&engine, &record, workspace, draw >> 8).await,
-            _ => changesets(&engine, &record, draw >> 8).await,
+            65..=81 => read(&engine, &record, workspace, draw >> 8).await,
+            82..=91 => changesets(&engine, &record, draw >> 8).await,
+            _ => contents(&engine, &record, draw >> 8).await,
         };
         if !go {
             return;
@@ -936,10 +969,11 @@ async fn create<M: MetaBackend>(
         let mut rng = lock_rng(rng);
         build(&mut record, &mut rng, now.and_then(|w| w.head))
     };
-    if !batch.contents.is_empty()
-        && let Err(error) = engine.put_contents(batch.contents.clone()).await
-    {
-        return failed(record, "a put of contents", &error);
+    if !batch.contents.is_empty() {
+        match engine.put_contents(batch.contents.clone()).await {
+            Ok(ids) => lock(record).put.extend(ids),
+            Err(error) => return failed(record, "a put of contents", &error),
+        }
     }
     let last = *batch.ids.last().unwrap();
     let floor = lock(record).floor(workspace);
@@ -1099,6 +1133,49 @@ async fn changesets<M: MetaBackend>(
         .collect();
     if found != expected {
         record.violation(format!("a read of changesets {ids:?} found {found:?}"));
+    }
+    true
+}
+
+/// Reads the infos of a few contents a client made, of one no one made, and the contents of
+/// their git blob ids, and checks them: a content whose put was answered has its info and
+/// its alias; any other has them right, or none.
+async fn contents<M: MetaBackend>(
+    engine: &Engine<SimEnv, Local<SimEnv>, M>,
+    record: &Shared,
+    draw: u64,
+) -> bool {
+    let made = lock(record).next_content;
+    let mut numbers: Vec<u64> = (0..3)
+        .filter(|_| made > 0)
+        .map(|k| (draw >> (8 * k)) % made)
+        .collect();
+    // One no one made.
+    numbers.push(made + 1_000_000);
+    let bytes: Vec<Vec<u8>> = numbers.iter().map(|&n| content(n)).collect();
+    let infos: Vec<(ContentId, ContentInfo)> = bytes.iter().map(|b| ContentInfo::of(b)).collect();
+    let ids: Vec<ContentId> = infos.iter().map(|(id, _)| *id).collect();
+    let found = match engine.content_infos(&ids).await {
+        Ok(found) => found,
+        Err(error) => return failed(record, "a read of the infos of contents", &error),
+    };
+    let blobs: Vec<_> = infos.iter().filter_map(|(_, info)| info.git).collect();
+    let named = match engine.contents_of_git_blobs(&blobs).await {
+        Ok(named) => named,
+        Err(error) => return failed(record, "a read of the contents of git blobs", &error),
+    };
+    let mut record = lock(record);
+    record.stats.infos += 1;
+    for (((id, info), found), named) in infos.iter().zip(found).zip(named) {
+        let put = record.put.contains(id);
+        let info_ok = found == Some(*info) || (!put && found.is_none());
+        let named_ok = named == Some(*id) || (!put && named.is_none());
+        if !info_ok || !named_ok {
+            record.violation(format!(
+                "contents {id}, put: {put}: its info is {found:?}, not {info:?}; its git blob \
+                 id names {named:?}"
+            ));
+        }
     }
     true
 }

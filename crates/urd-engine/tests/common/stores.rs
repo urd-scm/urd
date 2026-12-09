@@ -122,12 +122,15 @@ impl Future for Once {
     }
 }
 
-/// A store whose puts wait once before they reach the store below, and that counts the
-/// puts in flight at once: puts made at the same time all wait together.
+/// A store whose puts and writes of records wait once before they reach the store below,
+/// and that counts those in flight at once: writes made at the same time all wait together.
 #[derive(Clone)]
 pub struct InFlight<B> {
     pub inner: B,
+    /// The puts in flight, and the most so far.
     counts: Arc<Mutex<(usize, usize)>>,
+    /// The writes of records in flight, and the most so far.
+    records: Arc<Mutex<(usize, usize)>>,
 }
 
 impl<B> InFlight<B> {
@@ -135,6 +138,7 @@ impl<B> InFlight<B> {
         Self {
             inner,
             counts: Arc::default(),
+            records: Arc::default(),
         }
     }
 
@@ -142,19 +146,29 @@ impl<B> InFlight<B> {
     pub fn take_most(&self) -> usize {
         std::mem::take(&mut self.counts.lock().unwrap().1)
     }
+
+    /// The most writes of records in flight at once so far; and starts counting again.
+    pub fn take_most_records(&self) -> usize {
+        std::mem::take(&mut self.records.lock().unwrap().1)
+    }
+}
+
+/// Waits once, counted in flight in `counts` meanwhile, then gives what `call` gives.
+async fn in_flight<T>(counts: &Mutex<(usize, usize)>, call: impl Future<Output = T>) -> T {
+    {
+        let mut counts = counts.lock().unwrap();
+        counts.0 += 1;
+        counts.1 = counts.1.max(counts.0);
+    }
+    Once(false).await;
+    let answer = call.await;
+    counts.lock().unwrap().0 -= 1;
+    answer
 }
 
 impl<B: ObjectBackend> ObjectBackend for InFlight<B> {
     async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
-        {
-            let mut counts = self.counts.lock().unwrap();
-            counts.0 += 1;
-            counts.1 = counts.1.max(counts.0);
-        }
-        Once(false).await;
-        let put = self.inner.put(ty, id, bytes).await;
-        self.counts.lock().unwrap().0 -= 1;
-        put
+        in_flight(&self.counts, async { self.inner.put(ty, id, bytes).await }).await
     }
 
     fn get(&self, id: Hash) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
@@ -165,12 +179,11 @@ impl<B: ObjectBackend> ObjectBackend for InFlight<B> {
         self.inner.has(id)
     }
 
-    fn set_record(
-        &self,
-        key: Vec<u8>,
-        value: Vec<u8>,
-    ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send {
-        self.inner.set_record(key, value)
+    async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
+        in_flight(&self.records, async {
+            self.inner.set_record(key, value).await
+        })
+        .await
     }
 
     fn record(
@@ -543,5 +556,71 @@ impl<B: ObjectBackend> ObjectBackend for Hiding<B> {
         } else {
             self.inner.record(key).await
         }
+    }
+}
+
+/// A write that an [`Ordered`] store saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// An object put, by its id.
+    Object(Hash),
+    /// A record written, by its key.
+    Record(Vec<u8>),
+}
+
+/// A store that logs its writes, objects and records together, in the order they reach it.
+#[derive(Clone)]
+pub struct Ordered<B> {
+    pub inner: B,
+    log: Arc<Mutex<Vec<Written>>>,
+}
+
+impl<B> Ordered<B> {
+    pub fn new(inner: B) -> Self {
+        Self {
+            inner,
+            log: Arc::default(),
+        }
+    }
+
+    /// The writes since the last call, in order.
+    pub fn take(&self) -> Vec<Written> {
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+}
+
+impl<B: ObjectBackend> ObjectBackend for Ordered<B> {
+    fn put(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
+        self.log.lock().unwrap().push(Written::Object(id));
+        self.inner.put(ty, id, bytes)
+    }
+
+    fn get(&self, id: Hash) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
+        self.inner.get(id)
+    }
+
+    fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.inner.has(id)
+    }
+
+    fn set_record(
+        &self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send {
+        self.log.lock().unwrap().push(Written::Record(key.clone()));
+        self.inner.set_record(key, value)
+    }
+
+    fn record(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
+        self.inner.record(key)
     }
 }
