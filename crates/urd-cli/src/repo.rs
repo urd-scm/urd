@@ -22,8 +22,10 @@
 //! writes no byte to it and syncs nothing; after a crash, it repairs the store first, as
 //! [`open`] would. Only `init` and `commit` open it for writing.
 
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use urd_derive::Refusal as TreeRefusal;
@@ -34,7 +36,7 @@ use urd_engine::{
 use urd_env::Env;
 use urd_local::{Local, OpenError as LocalOpenError, Options};
 use urd_meta::MetaBackend;
-use urd_types::id::ChangesetId;
+use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_types::tree::Entry;
 use urd_wc::{
@@ -221,7 +223,7 @@ pub async fn scan_against<E: Env, A: RepoApi>(
         .await
         .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
     let loaded = cache.clone();
-    let base = ApiBase { api, head: base };
+    let base = ApiBase::new(api, base);
     let status = urd_wc::status(
         env,
         &location.top,
@@ -252,14 +254,36 @@ pub fn stat_cache(location: &Location) -> PathBuf {
 }
 
 /// The tree of a changeset, read through the engine's interface one directory at a time:
-/// the base of a status. It holds nothing: each directory is listed when the status asks
-/// for it, page after page.
-#[derive(Clone, Copy, Debug)]
+/// the base of a status. It holds nothing but the ids of the directories that its listings
+/// gave and that the status has not listed yet: the top is listed by its changeset, and
+/// every other directory by the id the listing of its parent gave
+/// ([`RepoApi::list_tree`]), so that each node of the tree is read once, never the tree
+/// again from its top. A directory whose id it does not hold is listed by its path. Each
+/// is listed when the status asks for it, page after page.
+#[derive(Debug)]
 pub struct ApiBase<'a, A> {
     /// The interface.
     pub api: &'a A,
     /// The changeset whose tree it is: `None` for the empty tree.
     pub head: Option<ChangesetId>,
+    /// The ids of the directories listed in their parent and not yet themselves, by path.
+    trees: Mutex<BTreeMap<RepoPath, TreeId>>,
+}
+
+impl<'a, A> ApiBase<'a, A> {
+    /// The tree of `head` (the empty tree if `None`), read through `api`.
+    pub fn new(api: &'a A, head: Option<ChangesetId>) -> Self {
+        Self {
+            api,
+            head,
+            trees: Mutex::default(),
+        }
+    }
+
+    /// The ids of the directories not yet listed. Nothing panics while it is held.
+    fn trees(&self) -> MutexGuard<'_, BTreeMap<RepoPath, TreeId>> {
+        self.trees.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl<A: RepoApi> BaseTree for ApiBase<'_, A> {
@@ -269,18 +293,29 @@ impl<A: RepoApi> BaseTree for ApiBase<'_, A> {
         let Some(head) = self.head else {
             return Ok(Vec::new());
         };
+        let tree = dir.and_then(|dir| self.trees().remove(dir));
         let mut entries: Vec<(Name, BaseEntry)> = Vec::new();
         loop {
             let after = entries.last().map(|(name, _)| name);
-            let listing = self.api.list_dir(head, dir, after, MAX_LISTING).await?;
+            let listing = match tree {
+                Some(tree) => self.api.list_tree(tree, after, MAX_LISTING).await?,
+                None => self.api.list_dir(head, dir, after, MAX_LISTING).await?,
+            };
             // A page that is empty can't say where the next one starts.
             let more = listing.more && !listing.entries.is_empty();
-            entries.extend(
-                listing
-                    .entries
-                    .into_iter()
-                    .map(|(name, entry)| (name, base_entry(entry))),
-            );
+            for (name, entry) in listing.entries {
+                if let Entry::Dir { tree, .. } = entry {
+                    let path = match dir {
+                        Some(dir) => dir.join(&name),
+                        None => Ok(RepoPath::from(name.clone())),
+                    };
+                    // A path too long for a repository has nothing below it to list.
+                    if let Ok(path) = path {
+                        self.trees().insert(path, tree);
+                    }
+                }
+                entries.push((name, base_entry(entry)));
+            }
             if !more {
                 return Ok(entries);
             }
