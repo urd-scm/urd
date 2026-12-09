@@ -68,7 +68,7 @@ pub const MAX_SPELLED: usize = 8;
 pub async fn document<E: Env>(args: &LogArgs, context: &mut Context<E>) -> Result<Log, Failure> {
     let location = context.repository().await?;
     let env = context.env().clone();
-    let repo = repo::open(&env, &location).await?;
+    let repo = repo::open_reading(&env, &location).await?;
     let page = page(&repo.engine, &location, args).await;
     repo.close(context).await;
     page
@@ -86,7 +86,7 @@ pub async fn text<E: Env>(
 ) -> Result<(), Stop> {
     let location = context.repository().await?;
     let env = context.env().clone();
-    let repo = repo::open(&env, &location).await?;
+    let repo = repo::open_reading(&env, &location).await?;
     let mut warnings = Vec::new();
     let written = write(&repo.engine, &location, args, parts, &mut warnings).await;
     repo.close(context).await;

@@ -157,8 +157,8 @@
 //! - `urd ls [REVISION[:PATH]] [--recursive]` lists a directory of a changeset (see
 //!   [`commands::ls`]).
 //!
-//! The commands that read write nothing to the store: only `urd diff` against the disk
-//! saves the stat cache, as `urd status` does. Ids are whole for a program and their first
+//! The commands that read write nothing to the store, which they open for reading only:
+//! only `urd diff` against the disk saves the stat cache, as `urd status` does. Ids are whole for a program and their first
 //! 12 digits for a person; paths are from the top for a program, and from the working
 //! directory for a person, but in a patch, whose paths are from the top. A path given to a
 //! command (`--after`, or after the `:` of a revision) is from the top, whatever the
