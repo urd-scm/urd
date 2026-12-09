@@ -12,7 +12,7 @@ mod support;
 
 use std::time::Duration;
 
-use support::trial::trial;
+use support::trial::{IndexStats, trial};
 use urd_segstore::Bug;
 
 /// The seeds each test tries by default: enough to catch every bug, few enough to keep
@@ -29,6 +29,7 @@ fn seeds() -> u64 {
 #[test]
 fn the_invariants_hold_over_a_seed_sweep() {
     let (mut acknowledged, mut opens, mut crashes, mut flips) = (0, 0, 0, 0);
+    let mut index = IndexStats::default();
     for seed in 0..seeds() {
         let outcome = trial(seed, Bug::None).unwrap();
         assert!(
@@ -46,11 +47,21 @@ fn the_invariants_hold_over_a_seed_sweep() {
         opens += outcome.opens;
         crashes += outcome.crashes;
         flips += outcome.flips;
+        index += outcome.index;
     }
     println!(
         "{} seeds: {acknowledged} objects acknowledged, {opens} openings, {crashes} crashes, \
-         {flips} bytes flipped",
+         {flips} bytes flipped; the index: {index:?}",
         seeds()
+    );
+    // Over the run: openings from the mark and rebuilds, clean closes, the index lost.
+    let seeds = usize::try_from(seeds()).unwrap();
+    assert!(
+        index.from_mark >= 2 * seeds
+            && index.rebuilds >= seeds
+            && index.clean_closes > 0
+            && index.lost > 0,
+        "the index did too little: {index:?}"
     );
 }
 
