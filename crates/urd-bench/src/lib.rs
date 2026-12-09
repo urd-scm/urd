@@ -208,14 +208,16 @@ Options:
 pub fn parse(args: &[String]) -> Result<Options, Failure> {
     let exe =
         os::current_exe().map_err(|error| Failure::io("find", Path::new("urd-bench"), error))?;
-    let beside = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let beside = exe.parent().map_or_else(PathBuf::new, Path::to_path_buf);
     // A test's program lives in `deps/` below the profile's directory.
     let profile = if beside.ends_with("deps") {
-        beside.parent().map(Path::to_path_buf).unwrap_or_default()
+        beside.parent().map_or_else(PathBuf::new, Path::to_path_buf)
     } else {
         beside
     };
-    let target = profile.parent().map(Path::to_path_buf).unwrap_or_default();
+    let target = profile
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf);
     let mut options = Options {
         scenarios: Vec::new(),
         files: 10_000,

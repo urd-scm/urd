@@ -407,7 +407,7 @@ fn row(
         .and_then(|git| budget.holds(git, &urd_measure));
     Row {
         scenario: name.to_owned(),
-        git_line: git_times.map(|_| git.shown()).unwrap_or_default(),
+        git_line: git_times.map_or_else(String::new, |_| git.shown()),
         urd_line: urd.shown(),
         git: git_measure,
         urd: urd_measure,
