@@ -75,7 +75,8 @@ fn git_hash(bytes: &[u8]) -> Option<Oid> {
         "git hash-object: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let line = output.stdout.strip_suffix(b"\n").unwrap();
+    // One line: the id, then the end of the line, which may be `\r\n` on Windows.
+    let line = output.stdout.trim_ascii_end();
     Some(Oid::from_hex(line).unwrap())
 }
 
