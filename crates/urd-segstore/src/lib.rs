@@ -91,6 +91,13 @@
 //! from elsewhere) is damage like any other: its frames still verify on their own, and it
 //! is never written to again.
 //!
+//! [`SegStore::open_reading`] opens a store for reading only, for a command that writes
+//! nothing: steps 2 and 4 alone. It makes no directory, removes no segment, cuts no torn
+//! tail (its frames before the tail count, and the tail is reported as damage), syncs
+//! nothing, and answers every put with [`StoreError::ReadOnly`]. What it indexes need not
+//! be durable: it answers no put that could rely on it. The next open for writing repairs
+//! what it left.
+//!
 //! Frames whose checksum is good but that this version can't read (compressed, or of a type
 //! it doesn't know) are **foreign**: the scan steps over them, so that recovery never cuts
 //! away what a later version wrote, and a get of their id answers
@@ -142,6 +149,8 @@ use urd_types::object::ObjectType;
 
 pub use error::{Corruption, StoreError};
 pub use recovery::{Damage, Recovery};
+
+use recovery::Mode;
 
 use index::{Location, Shared};
 use writer::{Msg, Request, Writer};
@@ -247,6 +256,8 @@ pub struct Stats {
 pub struct SegStore<E: Env> {
     shared: Arc<Shared<E>>,
     queue: mpsc::UnboundedSender<Msg>,
+    /// Whether it was opened for writing: one opened for reading has no writer.
+    writable: bool,
 }
 
 impl<E: Env> Clone for SegStore<E> {
@@ -254,6 +265,7 @@ impl<E: Env> Clone for SegStore<E> {
         Self {
             shared: self.shared.clone(),
             queue: self.queue.clone(),
+            writable: self.writable,
         }
     }
 }
@@ -283,7 +295,7 @@ impl<E: Env> SegStore<E> {
         dir: &Path,
         options: Options,
     ) -> Result<(Self, Recovery), StoreError> {
-        let recovered = recovery::recover(&env, dir, &options).await?;
+        let recovered = recovery::recover(&env, dir, &options, Mode::Writing).await?;
         let shared = Arc::new(Shared::new(
             env,
             dir.to_path_buf(),
@@ -298,7 +310,41 @@ impl<E: Env> SegStore<E> {
             recovered.next_number,
         );
         tokio::spawn(writer.run());
-        Ok((Self { shared, queue }, recovered.report))
+        let store = Self {
+            shared,
+            queue,
+            writable: true,
+        };
+        Ok((store, recovered.report))
+    }
+
+    /// Opens the store in `dir` for reading only: indexes what its segments hold, and writes
+    /// nothing, syncs nothing, and refuses every put with [`StoreError::ReadOnly`] (see the
+    /// [crate documentation](crate#opening-and-recovery)).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] if the disk fails, or `dir` is missing.
+    pub async fn open_reading(
+        env: E,
+        dir: &Path,
+        options: Options,
+    ) -> Result<(Self, Recovery), StoreError> {
+        let recovered = recovery::recover(&env, dir, &options, Mode::Reading).await?;
+        let shared = Arc::new(Shared::new(
+            env,
+            dir.to_path_buf(),
+            options,
+            recovered.state,
+        ));
+        // No writer takes from the queue: a close finds it gone.
+        let (queue, _) = mpsc::unbounded_channel();
+        let store = Self {
+            shared,
+            queue,
+            writable: false,
+        };
+        Ok((store, recovered.report))
     }
 
     /// Stores the object `id`, of the type whose tag is `tag`, whose bytes are `bytes`, and
@@ -307,6 +353,7 @@ impl<E: Env> SegStore<E> {
     /// # Errors
     ///
     /// - [`StoreError::Poisoned`] if the store stopped after an earlier error;
+    /// - [`StoreError::ReadOnly`] if it was opened for reading only;
     /// - [`StoreError::UnknownTag`], [`StoreError::TooLarge`] or [`StoreError::IdMismatch`]
     ///   if the object is refused, checked in this order. Nothing is written;
     /// - [`StoreError::Io`] if the disk fails: the store is poisoned. The object may or may
@@ -316,6 +363,9 @@ impl<E: Env> SegStore<E> {
     pub async fn put(&self, id: Hash, tag: u8, bytes: &[u8]) -> Result<Put, StoreError> {
         if let Some(stopped) = self.shared.state().stopped() {
             return Err(stopped);
+        }
+        if !self.writable {
+            return Err(StoreError::ReadOnly);
         }
         let ty = ObjectType::from_tag(tag).ok_or(StoreError::UnknownTag(tag))?;
         let too_large = || StoreError::TooLarge {
