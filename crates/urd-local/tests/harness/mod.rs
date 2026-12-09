@@ -422,11 +422,9 @@ async fn run_host(
     // cut: everything acknowledged, the repository repaired first. At the last boot only,
     // so that the clients keep their share of the trial's time. Its check stands for the
     // first opening for writing after it, of the same disk: nothing was written between.
+    // Tried even if no making was answered: the answer may be what the power cut took.
     let mut checked = false;
-    let reading = {
-        let record = lock(&record);
-        record.made && record.phase == Phase::Finishing
-    };
+    let reading = lock(&record).phase == Phase::Finishing;
     if reading && let Some(local) = open_reading(&env, &options, &record).await {
         checked = check(&local, &record).await;
         let _ = local.close().await;
@@ -478,13 +476,15 @@ async fn open_or_make(env: &SimEnv, options: &Options, record: &Shared) -> Optio
     }
 }
 
-/// Opens the repository for reading: `None` if the disk failed.
+/// Opens the repository for reading: `None` if the disk failed, or if there is none and
+/// none was made.
 async fn open_reading(env: &SimEnv, options: &Options, record: &Shared) -> Option<Local<SimEnv>> {
     match Local::open_reading(env.clone(), &dir(), options.clone()).await {
         Ok(local) => {
             lock(record).stats.reading_opens += 1;
             Some(local)
         }
+        Err(OpenError::NotARepository { .. }) if !lock(record).made => None,
         Err(error) => {
             let mut record = lock(record);
             record.stats.failed_opens += 1;
