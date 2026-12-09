@@ -7,7 +7,9 @@
 //! The trees hold text files with and without a last newline, empty files, lines that end
 //! with `\r\n`, executable files and links where the system has them, files added and
 //! removed, a file that becomes a directory and the reverse, and names with spaces, quotes,
-//! backslashes and letters beyond ASCII, those that the system accepts.
+//! backslashes and letters beyond ASCII, those that the system accepts. No link points to
+//! itself: `git apply` can't create a path below a link that leads to such a loop, whatever
+//! the patch.
 //!
 //! Git sees no configuration of the user or of the system, no attributes, no variable of
 //! its own, and no repository above the directory: what it does depends on the patch
@@ -96,7 +98,14 @@ fn tree() -> impl Strategy<Value = Files> {
                 _ => FileKind::Regular,
             };
             let bytes = if kind == FileKind::Symlink {
-                TARGETS[target].as_bytes().to_vec()
+                // Never a link to itself: below another link to it, a path's `lstat`
+                // fails with "too many levels of symbolic links", which `git apply` takes
+                // for an error when it creates that path, even from git's own patch.
+                let target = match TARGETS[target] {
+                    target if target == *name => "keep",
+                    target => target,
+                };
+                target.as_bytes().to_vec()
             } else {
                 TEXTS[text].to_vec()
             };
