@@ -149,14 +149,24 @@ impl<E: Env> Indexer<E> {
             self.clear = false;
         }
         let items = self.resolve(items).await?;
-        let txns = self.batches(&items);
-        let after = txns.last().map(|(_, state)| *state);
-        self.index
-            .submit(txns.into_iter().map(|(txn, _)| txn).collect())
-            .await?;
-        if let Some(state) = after {
-            self.written = state;
+        let (mut chunks, state) = self.batches(&items);
+        let mut last = chunks.pop().unwrap_or_default();
+        if !chunks.is_empty() {
+            // The entries first, at once, and the state only once every one of them is
+            // committed: a transaction the store refuses, even one that applies nothing and
+            // stops nothing, never leaves the mark past entries it did not write. Entries
+            // past the mark are never trusted, so writing them first is safe.
+            let entries = chunks
+                .into_iter()
+                .map(|writes| Txn::new(Vec::new(), writes));
+            self.index.submit(entries.collect()).await?;
         }
+        last.push(Write::Put(
+            self.index.state_key(),
+            index::encode_state(&state),
+        ));
+        self.index.submit(vec![Txn::new(Vec::new(), last)]).await?;
+        self.written = state;
         self.must_write = false;
         Ok(())
     }
@@ -185,7 +195,8 @@ impl<E: Env> Indexer<E> {
     /// Looks up the ids of the unchecked frames whose entry is to be written: one the index
     /// holds already before the trusted mark keeps its entry, if its frame still verifies
     /// (the first copy that verifies wins), but for a foreign mark that a readable frame
-    /// replaces.
+    /// replaces. An object the index holds readable is counted there already: so noted,
+    /// for the index's count and the stats.
     async fn resolve(&self, mut items: Vec<Item>) -> Result<Vec<Item>, MetaError> {
         if self.trusted == Mark::NONE {
             return Ok(items);
@@ -196,6 +207,7 @@ impl<E: Env> Indexer<E> {
                 foreign,
                 entry,
                 checked,
+                counted,
                 ..
             } = item
             else {
@@ -210,6 +222,10 @@ impl<E: Env> Indexer<E> {
             };
             if !held.at.before(self.trusted) {
                 continue;
+            }
+            if !*foreign && !held.foreign {
+                *counted = true;
+                self.shared.state().overlap += 1;
             }
             *entry = match (*foreign, held.foreign) {
                 (true, _) => false,
@@ -232,9 +248,11 @@ impl<E: Env> Indexer<E> {
             .await
     }
 
-    /// The transactions that write `items`, in order, each with the state after it.
-    fn batches(&self, items: &[Item]) -> Vec<(Txn, State)> {
-        let mut txns = Vec::new();
+    /// The writes of `items`, in order, in chunks that leave room for the state in a
+    /// transaction; and the state after all of them, which says whether the mark's segment
+    /// was sealed by damage. At least one chunk, perhaps empty.
+    fn batches(&self, items: &[Item]) -> (Vec<Vec<Write>>, State) {
+        let mut chunks = Vec::new();
         let mut state = State {
             clearing: false,
             ..self.written
@@ -251,13 +269,14 @@ impl<E: Env> Indexer<E> {
                     at,
                     foreign,
                     entry,
+                    counted,
                     ..
                 } => {
                     let unindexed = skip_last && Some(i) == last_frame;
                     if entry && !unindexed {
                         let found = Found { foreign, at };
                         writes.insert(self.index.entry_key(id), index::encode_entry(&found));
-                        if !foreign {
+                        if !foreign && !counted {
                             state.objects += 1;
                         }
                     }
@@ -278,27 +297,21 @@ impl<E: Env> Indexer<E> {
                 }
             }
             if writes.len() + 1 >= MAX_WRITES {
-                txns.push(self.txn(&mut writes, &mut state));
+                chunks.push(puts(&mut writes));
             }
         }
-        if !writes.is_empty() || txns.is_empty() {
-            txns.push(self.txn(&mut writes, &mut state));
+        if !writes.is_empty() || chunks.is_empty() {
+            chunks.push(puts(&mut writes));
         }
-        txns
-    }
-
-    /// A transaction of `writes` and the state, which says whether the mark's segment was
-    /// sealed by damage.
-    fn txn(&self, writes: &mut BTreeMap<Key, Value>, state: &mut State) -> (Txn, State) {
         state.sealed = state.last.is_some() && self.sealed == Some(state.segment);
-        let mut all: Vec<Write> = std::mem::take(writes)
-            .into_iter()
-            .map(|(key, value)| Write::Put(key, value))
-            .collect();
-        all.push(Write::Put(
-            self.index.state_key(),
-            index::encode_state(state),
-        ));
-        (Txn::new(Vec::new(), all), *state)
+        (chunks, state)
     }
+}
+
+/// The writes of `writes`, which it empties.
+fn puts(writes: &mut BTreeMap<Key, Value>) -> Vec<Write> {
+    std::mem::take(writes)
+        .into_iter()
+        .map(|(key, value)| Write::Put(key, value))
+        .collect()
 }
