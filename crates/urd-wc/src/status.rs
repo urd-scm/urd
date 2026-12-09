@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use urd_env::{EntryKind, Env, Fs, Metadata};
+use urd_types::changeset::FileKind;
 use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::path::{Name, PathError, RepoPath};
 
@@ -26,6 +27,7 @@ use crate::base::{BaseEntry, BaseTree};
 use crate::cache::{Entry, Stat, StatCache};
 use crate::filter::Filter;
 use crate::ignore::{self, Patterns};
+use crate::join::join_all;
 use crate::local::{child, name_of};
 use crate::read::{Found, read};
 use crate::state::{FileState, kind_of};
@@ -546,6 +548,8 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             Ignoring::Everything => (Ignoring::Everything, None),
         };
 
+        // The files to read, read at the same time once every entry is judged.
+        let mut pending = Vec::new();
         for name in names {
             let was = base.remove(&name);
             let found = disk.remove(&name);
@@ -569,8 +573,36 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                         dir_modified,
                     };
                     let ready = own.take_if(|(own, _)| *own == name).map(|(_, read)| read);
-                    self.entry(at, was, &found, &ignoring, ready, next).await?;
+                    pending.extend(self.entry(at, was, &found, &ignoring, ready, next).await?);
                 }
+            }
+        }
+        self.read_pending(pending, &ignoring, next).await
+    }
+
+    /// Reads the files of `pending`, [`READ_AT_ONCE`] at the same time, and judges each in
+    /// order; `ignoring` applies in their directory.
+    async fn read_pending(
+        &mut self,
+        pending: Vec<Pending>,
+        ignoring: &Ignoring,
+        next: &mut Vec<Job>,
+    ) -> Result<(), StatusError<B::Error>> {
+        let env = self.env;
+        let mut pending = pending.into_iter().peekable();
+        while pending.peek().is_some() {
+            let batch: Vec<Pending> = pending.by_ref().take(READ_AT_ONCE).collect();
+            let readings =
+                join_all(batch.iter().map(|file| read(env, &file.at.sys, file.kind))).await;
+            for (file, reading) in batch.into_iter().zip(readings) {
+                let reading = reading.map_err(|error| StatusError::Io {
+                    path: file.at.sys.clone(),
+                    error,
+                })?;
+                if let Found::Read(reading) = &reading {
+                    self.status.stats.retries += reading.retries;
+                }
+                self.judge(file.at, file.was, reading, ignoring, next);
             }
         }
         Ok(())
@@ -665,7 +697,8 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
     }
 
     /// The disk has what `found` describes at `at`, and the base `was`; `ignoring` applies
-    /// in its directory. `ready` is what reading it found already, for an ignore file.
+    /// in its directory. `ready` is what reading it found already, for an ignore file. A file
+    /// that must be read is given back, to read with the others of its directory.
     async fn entry(
         &mut self,
         at: Here,
@@ -674,7 +707,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         ignoring: &Ignoring,
         ready: Option<Found>,
         next: &mut Vec<Job>,
-    ) -> Result<(), StatusError<B::Error>> {
+    ) -> Result<Option<Pending>, StatusError<B::Error>> {
         let is_dir = found.kind == EntryKind::Dir;
         let left_out = if was.is_none() {
             self.leaves_out(&at.path, is_dir, ignoring)
@@ -684,7 +717,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         };
         if left_out {
             self.status.stats.excluded += 1;
-            return Ok(());
+            return Ok(None);
         }
         let mut kind = found.kind;
         if planted!(self.options.bug, FollowDirLinks) && kind == EntryKind::Symlink {
@@ -696,11 +729,11 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         match kind {
             EntryKind::Dir => self.disk_dir(at, was, ignoring, next),
             EntryKind::File | EntryKind::Symlink => {
-                self.file(at, was, found, ignoring, ready, next).await?;
+                return Ok(self.file(at, was, found, ignoring, ready, next));
             }
             EntryKind::Other => self.special(&at.path, was, next),
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The disk has a directory at `at`, and the base `was`; `ignoring` applies in the
@@ -752,8 +785,9 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
 
     /// The disk has a file or a link at `at`, which `found` describes, and the base `was`;
     /// `ignoring` applies in its directory. `ready` is what reading it found already, for an
-    /// ignore file: then it is neither taken from the cache nor read again.
-    async fn file(
+    /// ignore file: then it is neither taken from the cache nor read again. A file that the
+    /// cache does not vouch for is given back, to be read.
+    fn file(
         &mut self,
         at: Here,
         was: Option<BaseEntry>,
@@ -761,55 +795,58 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         ignoring: &Ignoring,
         ready: Option<Found>,
         next: &mut Vec<Job>,
-    ) -> Result<(), StatusError<B::Error>> {
-        let base_kind = match was {
-            Some(BaseEntry::File(was)) => Some(was.kind),
-            _ => None,
-        };
-        let reading = if let Some(reading) = ready {
-            reading
-        } else {
-            let is_link = found.kind == EntryKind::Symlink;
-            if !is_link && found.len > u64::from(MAX_PAYLOAD_LEN) {
-                let kind = ProblemKind::TooLarge { size: found.len };
-                self.problem(Problem::at(&at.path, kind));
-                if was == Some(BaseEntry::Dir) {
-                    next.push(Job::Removed(at.path));
-                }
-                return Ok(());
+    ) -> Option<Pending> {
+        if let Some(reading) = ready {
+            self.judge(at, was, reading, ignoring, next);
+            return None;
+        }
+        let is_link = found.kind == EntryKind::Symlink;
+        if !is_link && found.len > u64::from(MAX_PAYLOAD_LEN) {
+            let kind = ProblemKind::TooLarge { size: found.len };
+            self.problem(Problem::at(&at.path, kind));
+            if was == Some(BaseEntry::Dir) {
+                next.push(Job::Removed(at.path));
             }
-            let settle = self.options.settle();
-            if let Some(entry) = self.cache.and_then(|cache| cache.get(&at.path))
-                && entry.vouches_for(
-                    &Stat::from(found),
-                    at.dir_modified,
-                    settle,
-                    self.options.bug,
-                )
-            {
-                let entry = *entry;
-                self.status.stats.trusted += 1;
-                let now = FileState {
-                    content: entry.content,
-                    size: entry.size,
-                    kind: kind_of(entry.link, found.executable, base_kind),
-                };
-                self.entries.insert(at.path.clone(), entry);
-                self.compare(at.path, was, Some(now), next);
-                return Ok(());
-            }
-            let reading =
-                read(self.env, &at.sys, found.kind)
-                    .await
-                    .map_err(|error| StatusError::Io {
-                        path: at.sys.clone(),
-                        error,
-                    })?;
-            if let Found::Read(reading) = &reading {
-                self.status.stats.retries += reading.retries;
-            }
-            reading
-        };
+            return None;
+        }
+        let settle = self.options.settle();
+        if let Some(entry) = self.cache.and_then(|cache| cache.get(&at.path))
+            && entry.vouches_for(
+                &Stat::from(found),
+                at.dir_modified,
+                settle,
+                self.options.bug,
+            )
+        {
+            let entry = *entry;
+            self.status.stats.trusted += 1;
+            let now = FileState {
+                content: entry.content,
+                size: entry.size,
+                kind: kind_of(entry.link, found.executable, base_kind(was)),
+            };
+            self.entries.insert(at.path.clone(), entry);
+            self.compare(at.path, was, Some(now), next);
+            return None;
+        }
+        Some(Pending {
+            at,
+            was,
+            kind: found.kind,
+        })
+    }
+
+    /// The disk has a file or a link at `at`, which reading found as `reading`, and the base
+    /// `was`; `ignoring` applies in its directory.
+    fn judge(
+        &mut self,
+        at: Here,
+        was: Option<BaseEntry>,
+        reading: Found,
+        ignoring: &Ignoring,
+        next: &mut Vec<Job>,
+    ) {
+        let base_kind = base_kind(was);
         match reading {
             Found::Read(reading) => {
                 self.status.stats.read += 1;
@@ -844,7 +881,6 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             }
             Found::Became(_) => self.special(&at.path, was, next),
         }
-        Ok(())
     }
 
     /// The base has `was` at `path`, and the disk a file holding `now`, or nothing.
@@ -878,4 +914,25 @@ struct Here {
     sys: PathBuf,
     /// When the entries of its directory last changed, if that can be told.
     dir_modified: Option<SystemTime>,
+}
+
+/// How many files of a directory are read at the same time, at most: enough to keep the
+/// disk and the cores busy, few enough to bound the memory and the threads of blocking work.
+const READ_AT_ONCE: usize = 32;
+
+/// A file or a link that the cache does not vouch for, to read.
+struct Pending {
+    at: Here,
+    /// What the base holds at its path.
+    was: Option<BaseEntry>,
+    /// What the listing found: a file or a link.
+    kind: EntryKind,
+}
+
+/// The kind of the file of the base `was`, if it is one.
+fn base_kind(was: Option<BaseEntry>) -> Option<FileKind> {
+    match was {
+        Some(BaseEntry::File(was)) => Some(was.kind),
+        _ => None,
+    }
 }
