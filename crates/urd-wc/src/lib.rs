@@ -221,8 +221,8 @@
 //!   and Windows, a file renamed that way shows as removed and added.
 //! - Files larger than [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN): they are
 //!   problems until contents in chunks exist.
-//! - Watching the file system, hashing in parallel, and the lock that keeps two commands
-//!   apart.
+//! - Watching the file system, and the lock that keeps two commands apart. Files are read,
+//!   and directories listed, several at the same time, but hashed one after the other.
 
 /// Whether the deliberate bug `$bug` is on: always `false` without the feature `bugs`.
 #[cfg(feature = "bugs")]
