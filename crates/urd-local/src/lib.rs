@@ -19,7 +19,7 @@
 //! | `format` | the format mark: the 12 ASCII bytes `urd-local 1\n` ([`FORMAT_MARK`]) |
 //! | `lock` | the lock file: empty, never removed, never renamed |
 //! | `objects/` | the store of objects, a [`SegStore`] |
-//! | `meta/` | the metadata store, a [`LocalMeta`], whose file is `meta.redb` |
+//! | `meta/` | the metadata store, a [`LocalMeta`], whose file is `meta.redb`; it holds the records, the index of the store of objects, and the state of the layers above |
 //!
 //! Other programs of Urd may keep files of their own in the directory. This crate ignores
 //! every name it does not own: it never lists, reads or removes them.
@@ -78,6 +78,16 @@
 //! the lock. The system frees the lock of a process that ends, however it ends, so a lock
 //! is never left behind to remove by hand.
 //!
+//! # The index of the objects
+//!
+//! The store of objects keeps its index in the metadata store, under the keys that start
+//! with [`OBJECT_INDEX_PREFIX`] (see [`urd_segstore::Index`]), so that opening a
+//! repository reads no segment after a clean close, and only what follows the index's mark
+//! after a crash. So the metadata store opens first, and is given to the store of objects;
+//! at a close, the store of objects writes the entries it holds in memory and closes, and
+//! only then does the metadata store close. Nothing but the store of objects may write under
+//! the prefix.
+//!
 //! The lock binds only those who take it, which every program of Urd does. Opening a
 //! directory that is no repository leaves an empty `lock` in it, as the lock is taken before
 //! anything is read.
@@ -95,10 +105,11 @@
 //!
 //! A repository that a crash left is repaired first: its metadata store, marked as in use,
 //! does not open for reading, so both stores are opened for writing, which repairs them
-//! (see [`SegStore::open`] for the store of objects), closed, and opened for reading. The
-//! metadata store's mark says enough for both: a process that wrote to either opened the
-//! metadata store for writing, which marked it, and its clean close clears the mark only
-//! once the store of objects is closed, every put answered or failed.
+//! (see [`SegStore::open`] for the store of objects, which writes the entries of the frames
+//! past its index's mark as it closes), closed, and opened for reading. The metadata
+//! store's mark says enough for both: a process that wrote to either opened the metadata
+//! store for writing, which marked it, and its clean close clears the mark only once the
+//! store of objects is closed, every put answered or failed, every entry written.
 //!
 //! # Objects and records
 //!
@@ -117,7 +128,8 @@
 //! put it"; when the key is taken, its value is read and compared: equal, the answer is
 //! [`SetOnce::Same`], else [`StoreError::RecordConflict`]. The metadata store takes keys
 //! long enough for the prefix and the longest record key. [`Local::meta`] gives it for
-//! everything else; nothing but the records may write under `once/`.
+//! everything else; nothing but the records may write under `once/`, and nothing but the
+//! store of objects under `objects/`.
 //!
 //! # Durability, and errors of the disk
 //!
@@ -181,6 +193,9 @@ use lock::Refused;
 /// What the key of a set-once record starts with in the metadata store.
 pub const RECORD_PREFIX: &[u8] = b"once/";
 
+/// What the keys of the index of the store of objects start with in the metadata store.
+pub const OBJECT_INDEX_PREFIX: &[u8] = b"objects/";
+
 /// A repository in one directory: see the [crate documentation](crate).
 ///
 /// Cheap to clone: clones share one repository, and the lock. It is an [`ObjectBackend`],
@@ -220,28 +235,30 @@ struct Stores<E: Env> {
 
 impl<E: Env> Stores<E> {
     /// Opens the stores of the repository in `dir`; `half_made` says whether it has no
-    /// `format`. If the second fails, the first is closed again.
+    /// `format`. The metadata store first, as it holds the index of the store of objects;
+    /// if the store of objects fails, the metadata store is closed again.
     async fn open(
         env: &E,
         dir: &Path,
         options: &Options,
         half_made: bool,
     ) -> Result<Self, OpenError> {
-        let objects_dir = dir.join(OBJECTS_DIR);
-        let (objects, _recovery) = SegStore::open(env.clone(), &objects_dir, options.objects())
+        let meta_dir = dir.join(META_DIR);
+        let meta = open_meta(env.clone(), &meta_dir, options)
             .await
-            .map_err(|error| OpenError::Objects {
-                dir: objects_dir,
+            .map_err(|error| OpenError::Meta {
+                file: meta_dir.join(urd_meta::LOCAL_FILE),
                 half_made,
                 error,
             })?;
-        let meta_dir = dir.join(META_DIR);
-        match open_meta(env.clone(), &meta_dir, options).await {
-            Ok(meta) => Ok(Self { objects, meta }),
+        let objects_dir = dir.join(OBJECTS_DIR);
+        match SegStore::open(env.clone(), &objects_dir, options.objects(&meta)).await {
+            Ok((objects, _recovery)) => Ok(Self { objects, meta }),
             Err(error) => {
-                objects.close().await;
-                Err(OpenError::Meta {
-                    file: meta_dir.join(urd_meta::LOCAL_FILE),
+                // The error to report is the first one.
+                let _ = meta.close().await;
+                Err(OpenError::Objects {
+                    dir: objects_dir,
                     half_made,
                     error,
                 })
@@ -267,7 +284,7 @@ impl<E: Env> Stores<E> {
             return Ok(None);
         };
         let objects_dir = dir.join(OBJECTS_DIR);
-        match SegStore::open_reading(env.clone(), &objects_dir, options.objects()).await {
+        match SegStore::open_reading(env.clone(), &objects_dir, options.objects(&meta)).await {
             Ok((objects, _recovery)) => Ok(Some(Self { objects, meta })),
             Err(error) => {
                 // The error to report is the first one.
@@ -281,7 +298,8 @@ impl<E: Env> Stores<E> {
         }
     }
 
-    /// Closes both stores: once it returns, neither writes any more.
+    /// Closes both stores: once it returns, neither writes any more. The store of objects
+    /// first, as it writes its index to the metadata store as it closes.
     async fn close(&self) -> Result<(), StoreError> {
         self.objects.close().await;
         self.meta.close().await.map_err(meta_failed)
@@ -493,7 +511,8 @@ impl<E: Env> Local<E> {
     }
 
     /// The metadata store, for the state that is not a set-once record: references,
-    /// workspaces, logs. Nothing may write under [`RECORD_PREFIX`], where the records live.
+    /// workspaces, logs. Nothing may write under [`RECORD_PREFIX`], where the records live,
+    /// nor under [`OBJECT_INDEX_PREFIX`], where the index of the objects lives.
     ///
     /// It fails every call once the repository is closed.
     pub fn meta(&self) -> &(impl MetaBackend + use<E>) {
@@ -624,12 +643,15 @@ impl<E: Env> ObjectBackend for Local<E> {
         }
     }
 
-    /// Reads the index of the store of objects, in memory.
-    fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        let has = self
-            .check_open()
-            .map(|()| self.inner.stores.objects.contains(id));
-        std::future::ready(has)
+    /// Reads the index of the store of objects: in memory, then in the metadata store.
+    async fn has(&self, id: Hash) -> Result<bool, StoreError> {
+        self.check_open()?;
+        self.inner
+            .stores
+            .objects
+            .contains(id)
+            .await
+            .map_err(objects_failed)
     }
 
     /// One transaction, "if the key is absent, put the value"; when the key is taken, its

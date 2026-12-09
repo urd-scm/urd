@@ -2,10 +2,11 @@
 
 use std::time::Duration;
 
-use urd_meta::{Limits, LocalOptions};
+use urd_meta::{Limits, LocalOptions, MetaBackend};
+use urd_segstore::Index;
 use urd_store::{MAX_KEY_LEN, MAX_VALUE_LEN};
 
-use crate::RECORD_PREFIX;
+use crate::{OBJECT_INDEX_PREFIX, RECORD_PREFIX};
 
 /// The options of [`Local::init`](crate::Local::init) and [`Local::open`](crate::Local::open).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,9 +65,12 @@ impl Options {
         self
     }
 
-    /// The options of the store of objects.
-    pub(crate) fn objects(&self) -> urd_segstore::Options {
-        let options = urd_segstore::Options::default().with_segment_size(self.segment_size);
+    /// The options of the store of objects, whose index is kept in `meta`.
+    pub(crate) fn objects(&self, meta: &impl MetaBackend) -> urd_segstore::Options {
+        let index = Index::new(meta.clone(), OBJECT_INDEX_PREFIX);
+        let options = urd_segstore::Options::default()
+            .with_segment_size(self.segment_size)
+            .with_index(index);
         #[cfg(feature = "bugs")]
         if planted!(self, ObjectBeforeSync) {
             return options.with_bug(urd_segstore::Bug::AnswerBeforeSync);
