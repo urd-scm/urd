@@ -25,7 +25,7 @@ use urd_env::{Env, File, FileOf, Fs, OpenOptions};
 use urd_types::Hash;
 
 use crate::segment::{self, HEADER_LEN};
-use crate::state::{self, Flush, Item, Location, Shared};
+use crate::state::{self, Flush, Item, Location, Prior, Shared};
 use crate::{Put, StoreError};
 
 /// The most bytes one group writes, unless its first frame alone is larger: a bound on the
@@ -45,8 +45,8 @@ pub(crate) struct Request {
     pub(crate) id: Hash,
     /// The object's frame, encoded.
     pub(crate) frame: Vec<u8>,
-    /// Whether the put found that the index does not hold the object.
-    pub(crate) checked: bool,
+    /// What the put found of the object in the index.
+    pub(crate) prior: Prior,
     pub(crate) answer: oneshot::Sender<Result<Put, StoreError>>,
 }
 
@@ -104,7 +104,7 @@ struct Group {
     bytes: Vec<u8>,
     /// Where each new frame goes, relative to the group's start, and whether its put found
     /// that the index does not hold it.
-    frames: Vec<(Hash, u64, u64, bool)>,
+    frames: Vec<(Hash, u64, u64, Prior)>,
     /// The puts of the new frames.
     stored: Vec<Request>,
     /// Puts of an object whose frame is in this group already.
@@ -271,7 +271,7 @@ impl<E: Env> Writer<E> {
             ids.insert(request.id);
             group
                 .frames
-                .push((request.id, group.bytes.len() as u64, len, request.checked));
+                .push((request.id, group.bytes.len() as u64, len, request.prior));
             group.bytes.extend_from_slice(&request.frame);
             group.stored.push(request);
         }
@@ -342,30 +342,30 @@ impl<E: Env> Writer<E> {
         &self,
         number: u64,
         offset: u64,
-        frames: impl IntoIterator<Item = &'a (Hash, u64, u64, bool)>,
+        frames: impl IntoIterator<Item = &'a (Hash, u64, u64, Prior)>,
         pending: bool,
     ) {
         let pending = pending && self.indexer.is_some();
         let mut state = self.shared.state();
-        for &(id, at, len, checked) in frames {
+        for &(id, at, len, prior) in frames {
             let location = Location {
                 segment: number,
                 offset: offset + at,
                 len,
             };
-            state.found(id, location, false, pending, checked);
+            state.found(id, location, false, pending, prior);
         }
     }
 
     /// The deliberate bug that gives frames to the indexer before they are durable, and
     /// asks it to write them at once.
-    fn wait_for_index(&self, number: u64, offset: u64, frames: &[(Hash, u64, u64, bool)]) {
+    fn wait_for_index(&self, number: u64, offset: u64, frames: &[(Hash, u64, u64, Prior)]) {
         if self.indexer.is_none() {
             return;
         }
         {
             let mut state = self.shared.state();
-            for &(id, at, len, checked) in frames {
+            for &(id, at, len, prior) in frames {
                 let entry = !state.objects.contains_key(&id);
                 state.pending_bytes += len;
                 state.pending.push_back(Item::Frame {
@@ -377,7 +377,8 @@ impl<E: Env> Writer<E> {
                     },
                     foreign: false,
                     entry,
-                    checked,
+                    checked: prior != Prior::Unknown,
+                    counted: prior == Prior::Replaced,
                 });
             }
         }

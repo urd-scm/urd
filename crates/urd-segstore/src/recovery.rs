@@ -18,7 +18,7 @@ use crate::index::{Disagreement, Known, Last, Rebuild, State as IndexState};
 use crate::indexer;
 use crate::scan::{Scan, scan};
 use crate::segment::{self, HEADER_LEN};
-use crate::state::{Item, Location, Mark, State};
+use crate::state::{Item, Location, Mark, Prior, State};
 use crate::writer::{self, Active};
 use crate::{Options, StoreError};
 
@@ -204,7 +204,7 @@ pub(crate) async fn recover<E: Env>(
         state, mut report, ..
     } = recovering;
     report.segments = state.segments.len() as u64;
-    report.objects = state.indexed + state.objects.len() as u64;
+    report.objects = state.object_count();
     let next_number = match numbers.last() {
         Some(last) => last.checked_add(1),
         None => Some(1),
@@ -454,8 +454,12 @@ impl<E: Env> Recovering<'_, E> {
             };
         }
 
-        let checked = !trust.trusting || trust.trusted == Mark::NONE;
-        self.take_in(number, &scan, keep, pending, checked);
+        let prior = if !trust.trusting || trust.trusted == Mark::NONE {
+            Prior::Absent
+        } else {
+            Prior::Unknown
+        };
+        self.take_in(number, &scan, keep, pending, prior);
         if pending && !last {
             self.state.pending.push_back(Item::End {
                 segment: number,
@@ -474,8 +478,8 @@ impl<E: Env> Recovering<'_, E> {
 
     /// Takes in the frames of `scan`, of the segment `number`, that end by `keep`, in the
     /// order of their offsets, objects and foreign ones together; they wait for the index
-    /// if `pending`, `checked` as [`Item::Frame`] says.
-    fn take_in(&mut self, number: u64, scan: &Scan, keep: u64, pending: bool, checked: bool) {
+    /// if `pending`, as `prior` says of the index.
+    fn take_in(&mut self, number: u64, scan: &Scan, keep: u64, pending: bool, prior: Prior) {
         let kept = |frames: &[crate::scan::Found], foreign: bool| {
             frames
                 .iter()
@@ -497,7 +501,7 @@ impl<E: Env> Recovering<'_, E> {
                 offset,
                 len: frame.len,
             };
-            self.state.found(frame.id, at, foreign, pending, checked);
+            self.state.found(frame.id, at, foreign, pending, prior);
         }
     }
 }

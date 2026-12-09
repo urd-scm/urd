@@ -215,7 +215,7 @@ pub use recovery::{Damage, IndexOpen, Recovery};
 
 use indexer::Indexer;
 use recovery::Mode;
-use state::{Flush, Location, Mark, Shared};
+use state::{Flush, Location, Mark, Prior, Shared};
 use writer::{Msg, Request, Writer};
 
 /// The options of a store.
@@ -553,15 +553,15 @@ impl<E: Env> SegStore<E> {
         // fails its checks is replaced: the new frame's entry takes its place. If the index
         // can't tell, the frame is written all the same, and the indexer looks again before
         // it writes the entry.
-        let checked = match self.lookup(id).await {
+        let prior = match self.lookup(id).await {
             Ok(Lookup::At(location)) => {
                 if self.verifies(id, location).await {
                     return Ok(Put::AlreadyPresent);
                 }
-                true
+                Prior::Replaced
             }
-            Ok(Lookup::Foreign | Lookup::Absent) => true,
-            Err(_) => false,
+            Ok(Lookup::Foreign | Lookup::Absent) => Prior::Absent,
+            Err(_) => Prior::Unknown,
         };
         let mut encoded = Vec::new();
         let frame = Frame {
@@ -576,7 +576,7 @@ impl<E: Env> SegStore<E> {
         let request = Request {
             id,
             frame: encoded,
-            checked,
+            prior,
             answer,
         };
         if self.queue.send(Msg::Put(request)).is_err() {
@@ -741,7 +741,7 @@ impl<E: Env> SegStore<E> {
     pub fn stats(&self) -> Stats {
         let state = self.shared.state();
         Stats {
-            objects: state.indexed + state.objects.len() as u64,
+            objects: state.object_count(),
             segments: state.segments.len() as u64,
             bytes: state.bytes,
         }

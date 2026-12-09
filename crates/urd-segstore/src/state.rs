@@ -68,9 +68,24 @@ pub(crate) enum Item {
         /// Whether the index is known not to hold the id before the mark: else the indexer
         /// looks first, so that the first copy wins.
         checked: bool,
+        /// Whether the index's count of objects holds the id already: its copy before the
+        /// mark failed its checks, and this one replaces it.
+        counted: bool,
     },
     /// A segment that takes no more frames, and its length.
     End { segment: u64, len: u64 },
+}
+
+/// What the writer of a frame knows of its id in the index, before the mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Prior {
+    /// Nothing: the indexer looks before it writes the entry.
+    Unknown,
+    /// The index does not hold the id.
+    Absent,
+    /// The index holds a copy that failed its checks, which this frame replaces: the
+    /// index's count of objects holds the id already.
+    Replaced,
 }
 
 /// What the indexer is sent.
@@ -96,6 +111,9 @@ pub(crate) struct State<E: Env> {
     pub(crate) trusted: Mark,
     /// The objects the index held before `trusted`.
     pub(crate) indexed: u64,
+    /// The objects counted both in `indexed` and in `objects`: copies found in memory of
+    /// objects the index holds before `trusted`, once known.
+    pub(crate) overlap: u64,
     /// The locations the index gave, before `trusted`, during this session: they hold
     /// until the store opens again, so that an object is looked up in the index once. At
     /// most [`LOOKED_UP`]; emptied when full.
@@ -121,6 +139,7 @@ impl<E: Env> State<E> {
             foreign: BTreeSet::new(),
             trusted: Mark::NONE,
             indexed: 0,
+            overlap: 0,
             looked_up: BTreeMap::new(),
             pending: VecDeque::new(),
             pending_bytes: 0,
@@ -132,16 +151,18 @@ impl<E: Env> State<E> {
     }
 
     /// Takes in the frame of `id` at `at`, durable, foreign if `foreign`: in memory, the
-    /// first copy wins; if `pending`, it waits for the index, `checked` as [`Item::Frame`]
-    /// says. Says whether it is the first copy of a readable object in memory.
+    /// first copy wins; if `pending`, it waits for the index, as `prior` says of the index.
+    /// Says whether it is the first copy of a readable object in memory.
     pub(crate) fn found(
         &mut self,
         id: Hash,
         at: Location,
         foreign: bool,
         pending: bool,
-        checked: bool,
+        prior: Prior,
     ) -> bool {
+        let checked = prior != Prior::Unknown;
+        let counted = prior == Prior::Replaced;
         let entry = if foreign {
             !self.objects.contains_key(&id) && self.foreign.insert(id)
         } else {
@@ -153,6 +174,9 @@ impl<E: Env> State<E> {
                 std::collections::btree_map::Entry::Occupied(_) => false,
             }
         };
+        if entry && !foreign && counted {
+            self.overlap += 1;
+        }
         if pending {
             self.pending_bytes += at.len;
             self.pending.push_back(Item::Frame {
@@ -161,9 +185,16 @@ impl<E: Env> State<E> {
                 foreign,
                 entry,
                 checked,
+                counted,
             });
         }
         entry && !foreign
+    }
+
+    /// The objects the store holds: those the index held before `trusted`, and those found
+    /// in memory, each once.
+    pub(crate) fn object_count(&self) -> u64 {
+        (self.indexed + self.objects.len() as u64).saturating_sub(self.overlap)
     }
 
     /// The error of a call made once the store has stopped, if it has: closed, or poisoned.
