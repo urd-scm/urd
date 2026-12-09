@@ -102,6 +102,60 @@ fn every_scenario_answers_the_same_with_both_tools() {
 }
 
 #[test]
+fn the_scenarios_of_larger_stores_run_at_a_tiny_size() {
+    let urd = match urd() {
+        Ok(urd) => urd,
+        Err(why) if std::env::var_os("CI").is_some() => panic!("{why}"),
+        Err(why) => {
+            println!("not run: {why}");
+            return;
+        }
+    };
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bench-sizes");
+    let output = Command::new(env!("CARGO_BIN_EXE_urd-bench"))
+        .args(["open-size", "rebuild", "--sizes", "1"])
+        .args([
+            "--files",
+            "50",
+            "--history",
+            "20",
+            "--runs",
+            "1",
+            "--warmup",
+            "1",
+        ])
+        .arg("--json")
+        .arg("--dir")
+        .arg(&dir)
+        .arg("--urd")
+        .arg(&urd)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = report["rows"].as_array().unwrap();
+    let scenarios: Vec<&str> = rows
+        .iter()
+        .map(|row| row["scenario"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        scenarios,
+        [
+            "open-1mb",
+            "rebuild-read-1mb",
+            "rebuild-write-1mb",
+            "indexed-write-1mb"
+        ]
+    );
+    // A command that reads wrote nothing, though the index was missing.
+    let read = &rows[1];
+    let notes = read["notes"].to_string();
+    assert!(notes.contains("urd wrote nothing in .urd"), "{read}");
+    assert_ne!(read["holds"], false, "{read}");
+}
+
+#[test]
 fn a_scenario_that_does_not_exist_is_refused() {
     let output = Command::new(env!("CARGO_BIN_EXE_urd-bench"))
         .arg("no-such-scenario")
