@@ -163,7 +163,8 @@
 //!
 //! - A rebuild reads and hashes every segment, and holds one whole segment in memory at a
 //!   time.
-//! - A get or a put of an object before the mark reads the index, through its store.
+//! - The first get, contains or put of an object before the mark in a session reads the
+//!   index, through its store; the location it gives is kept in memory for the session.
 //! - This session's objects stay in memory until the store is opened again.
 //! - The search after damage may checksum up to a whole frame at each false start of the
 //!   magic. It only runs after damage.
@@ -609,7 +610,13 @@ impl<E: Env> SegStore<E> {
     /// opened: every later frame is in memory. Asks nothing of the index when it holds
     /// nothing trusted.
     async fn lookup(&self, id: Hash) -> Result<Lookup, StoreError> {
-        let trusted = self.shared.state().trusted;
+        let (trusted, kept) = {
+            let state = self.shared.state();
+            (state.trusted, state.looked_up.get(&id).copied())
+        };
+        if let Some(location) = kept {
+            return Ok(Lookup::At(location));
+        }
         let trust_any = planted!(self.shared.options, TrustPastMark);
         let Some(index) = &self.shared.index else {
             return Ok(Lookup::Absent);
@@ -618,11 +625,18 @@ impl<E: Env> SegStore<E> {
             return Ok(Lookup::Absent);
         }
         match index.lookup(id).await.map_err(index_failed)? {
-            Some(found) if found.at.before(trusted) || trust_any => Ok(if found.foreign {
-                Lookup::Foreign
-            } else {
-                Lookup::At(found.at)
-            }),
+            Some(found) if found.foreign && (found.at.before(trusted) || trust_any) => {
+                Ok(Lookup::Foreign)
+            }
+            Some(found) if found.at.before(trusted) => {
+                let mut state = self.shared.state();
+                if state.looked_up.len() >= state::LOOKED_UP {
+                    state.looked_up.clear();
+                }
+                state.looked_up.insert(id, found.at);
+                Ok(Lookup::At(found.at))
+            }
+            Some(found) if trust_any => Ok(Lookup::At(found.at)),
             _ => Ok(Lookup::Absent),
         }
     }

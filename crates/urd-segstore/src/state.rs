@@ -11,6 +11,9 @@ use urd_types::Hash;
 use crate::index::Index;
 use crate::{Options, StoreError};
 
+/// The most locations of the index kept in memory: about 4 MiB.
+pub(crate) const LOOKED_UP: usize = 1 << 16;
+
 /// Where the frame of an object is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Location {
@@ -93,6 +96,10 @@ pub(crate) struct State<E: Env> {
     pub(crate) trusted: Mark,
     /// The objects the index held before `trusted`.
     pub(crate) indexed: u64,
+    /// The locations the index gave, before `trusted`, during this session: they hold
+    /// until the store opens again, so that an object is looked up in the index once. At
+    /// most [`LOOKED_UP`]; emptied when full.
+    pub(crate) looked_up: BTreeMap<Hash, Location>,
     /// The frames waiting for their entries, in order, if the store writes an index.
     pub(crate) pending: VecDeque<Item>,
     /// The bytes of the frames in `pending`.
@@ -114,6 +121,7 @@ impl<E: Env> State<E> {
             foreign: BTreeSet::new(),
             trusted: Mark::NONE,
             indexed: 0,
+            looked_up: BTreeMap::new(),
             pending: VecDeque::new(),
             pending_bytes: 0,
             segments: BTreeMap::new(),
