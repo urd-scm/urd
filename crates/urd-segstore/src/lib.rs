@@ -546,11 +546,18 @@ impl<E: Env> SegStore<E> {
                 return Ok(Put::AlreadyPresent);
             }
         }
-        // What the index holds before its mark is durable: a put of it writes nothing. If
-        // the index can't tell, the frame is written all the same, and the indexer looks
-        // again before it writes the entry.
+        // What the index holds before its mark is durable: a put of it writes nothing, once
+        // its frame is read and checked, as no opening checks it any more. A copy that
+        // fails its checks is replaced: the new frame's entry takes its place. If the index
+        // can't tell, the frame is written all the same, and the indexer looks again before
+        // it writes the entry.
         let checked = match self.lookup(id).await {
-            Ok(Lookup::At(_)) => return Ok(Put::AlreadyPresent),
+            Ok(Lookup::At(location)) => {
+                if self.verifies(id, location).await {
+                    return Ok(Put::AlreadyPresent);
+                }
+                true
+            }
             Ok(Lookup::Foreign | Lookup::Absent) => true,
             Err(_) => false,
         };
@@ -583,6 +590,18 @@ impl<E: Env> SegStore<E> {
             }
         }
         answer
+    }
+
+    /// Whether the frame at `location` is the object `id`, and it verifies.
+    async fn verifies(&self, id: Hash, location: Location) -> bool {
+        let file = self.shared.state().segments.get(&location.segment).cloned();
+        let Some(file) = file else {
+            return false;
+        };
+        self.shared
+            .env
+            .blocking(move || read_object(&*file, id, location).is_ok())
+            .await
     }
 
     /// What the index says of `id`, trusted only before the mark it had when the store

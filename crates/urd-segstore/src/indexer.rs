@@ -20,7 +20,7 @@ use urd_env::Env;
 use urd_meta::{Key, MetaError, Txn, Value, Write};
 
 use crate::index::{self, Found, Index, Last, MAX_WRITES, Record, State};
-use crate::state::{Flush, Item, Mark, Shared};
+use crate::state::{Flush, Item, Location, Mark, Shared};
 
 /// The indexer's task.
 pub(crate) struct Indexer<E: Env> {
@@ -183,8 +183,9 @@ impl<E: Env> Indexer<E> {
     }
 
     /// Looks up the ids of the unchecked frames whose entry is to be written: one the index
-    /// holds already before the trusted mark keeps its entry, but for a foreign mark that a
-    /// readable frame replaces.
+    /// holds already before the trusted mark keeps its entry, if its frame still verifies
+    /// (the first copy that verifies wins), but for a foreign mark that a readable frame
+    /// replaces.
     async fn resolve(&self, mut items: Vec<Item>) -> Result<Vec<Item>, MetaError> {
         if self.trusted == Mark::NONE {
             return Ok(items);
@@ -203,15 +204,32 @@ impl<E: Env> Indexer<E> {
             if !*entry || *checked {
                 continue;
             }
-            if let Some(held) = self.index.lookup(*id).await?
-                && held.at.before(self.trusted)
-                && (*foreign || !held.foreign)
-            {
-                *entry = false;
-            }
             *checked = true;
+            let Some(held) = self.index.lookup(*id).await? else {
+                continue;
+            };
+            if !held.at.before(self.trusted) {
+                continue;
+            }
+            *entry = match (*foreign, held.foreign) {
+                (true, _) => false,
+                (false, true) => true,
+                (false, false) => !self.verifies(*id, held.at).await,
+            };
         }
         Ok(items)
+    }
+
+    /// Whether the frame at `at` is the object `id`, and verifies.
+    async fn verifies(&self, id: urd_types::Hash, at: Location) -> bool {
+        let file = self.shared.state().segments.get(&at.segment).cloned();
+        let Some(file) = file else {
+            return false;
+        };
+        self.shared
+            .env
+            .blocking(move || crate::read_object(&*file, id, at).is_ok())
+            .await
     }
 
     /// The transactions that write `items`, in order, each with the state after it.
