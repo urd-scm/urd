@@ -824,3 +824,40 @@ fn an_ignore_file_is_read_once_per_status_and_never_trusted() {
         assert_eq!(status.stats.excluded, 1);
     }
 }
+
+/// Files that have not settled are read at the same time, not one after the other: on a
+/// disk whose every operation takes 1 ms, a status that reads 64 new files takes far less
+/// simulated time than 64 readings one after the other, of 6 operations each or more.
+#[test]
+fn files_not_settled_are_read_at_the_same_time() {
+    let mut sim = SimBuilder::new(5)
+        .epoch(support::epoch())
+        .duration(Duration::from_hours(1))
+        .tick(Duration::from_millis(1))
+        .build();
+    sim.client("c", |env| async move {
+        let wc = sim_wc(env);
+        for n in 0..64 {
+            wc.write(&format!("d/f{n:02}"), format!("file {n}").as_bytes());
+        }
+        let start = tokio::time::Instant::now();
+        let status = wc
+            .status(&MemBase::new(), &ExcludeNothing, &mut StatCache::new())
+            .await;
+        let took = start.elapsed();
+        assert_eq!((status.stats.read, status.changes.len()), (64, 64));
+        assert!(took < Duration::from_millis(64 * 6 / 4), "{took:?}");
+        Ok(())
+    })
+    .unwrap();
+    let ms = Duration::from_millis(1);
+    let slow = DiskFaults {
+        min_latency: ms,
+        max_latency: ms,
+        min_sync_latency: ms,
+        max_sync_latency: ms,
+        ..DiskFaults::default()
+    };
+    sim.set_disk_faults("c", slow).unwrap();
+    sim.run().unwrap();
+}
