@@ -1022,6 +1022,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "urd-bench"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "urd-cli",
+ "urd-engine",
+ "urd-env",
+ "urd-types",
+]
+
+[[package]]
 name = "urd-cli"
 version = "0.0.0"
 dependencies = [
