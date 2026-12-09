@@ -245,6 +245,7 @@ mod base;
 mod cache;
 mod filter;
 pub mod ignore;
+mod join;
 mod local;
 mod read;
 mod state;
