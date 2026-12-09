@@ -302,7 +302,7 @@ async fn check(store: &SegStore<SimEnv>, log: &Shared, mark: Mark) -> bool {
         .collect();
     for (id, n) in acknowledged {
         let must = !lock(log).flipped.contains(&id);
-        if must && !store.contains(id) {
+        if must && matches!(store.contains(id).await, Ok(false)) {
             lock(log).violation(format!(
                 "after opening: acknowledged object {n} is not indexed"
             ));

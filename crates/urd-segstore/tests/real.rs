@@ -131,9 +131,9 @@ fn objects_put_are_got_back_and_kept_across_a_reopen() {
         assert_eq!(report.segments, 0);
         assert_eq!(store.stats(), Stats::default());
         for object in &objects {
-            assert!(!store.contains(object.id));
+            assert!(!store.contains(object.id).await.unwrap());
             assert_eq!(object.put(&store).await.unwrap(), Put::Stored);
-            assert!(store.contains(object.id));
+            assert!(store.contains(object.id).await.unwrap());
         }
         for object in &objects {
             assert_eq!(store.get(object.id).await.unwrap(), Some(object.stored()));
@@ -141,7 +141,7 @@ fn objects_put_are_got_back_and_kept_across_a_reopen() {
         }
         let missing = Object::new(ObjectType::Content, b"missing");
         assert_eq!(store.get(missing.id).await.unwrap(), None);
-        assert!(!store.contains(missing.id));
+        assert!(!store.contains(missing.id).await.unwrap());
         let bytes = 16 + objects.iter().map(Object::frame_len).sum::<u64>();
         let stats = Stats {
             objects: 3,
