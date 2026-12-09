@@ -11,7 +11,7 @@ use urd_engine::{
 };
 use urd_meta::MetaError;
 use urd_types::changeset::{Changeset, Person, Timestamp};
-use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix};
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::object::Object;
 use urd_types::path::{Name, RepoPath};
 use urd_types::tree::Entry;
@@ -26,7 +26,7 @@ pub enum Trick {
     Race,
     /// Contents put are answered with their ids, and dropped.
     Drop,
-    /// A listing gives at most two entries.
+    /// A listing, by path or by id, gives at most two entries.
     SmallPages,
     /// Contents put fail as a store under the engine fails: its disk refused.
     StoreFails,
@@ -54,6 +54,7 @@ pub struct Calls {
     pub changesets: u64,
     pub entry: u64,
     pub list_dir: u64,
+    pub list_tree: u64,
     pub find_changesets: u64,
     pub history: u64,
     /// The largest limit a page of history was asked with.
@@ -215,6 +216,21 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
             limit
         };
         self.inner.list_dir(at, dir, after, limit).await
+    }
+
+    async fn list_tree(
+        &self,
+        tree: TreeId,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Listing, Error> {
+        self.count(|calls| calls.list_tree += 1);
+        let limit = if self.trick == Trick::SmallPages {
+            limit.min(2)
+        } else {
+            limit
+        };
+        self.inner.list_tree(tree, after, limit).await
     }
 
     async fn find_changesets(&self, prefix: &IdPrefix) -> Result<Found, Error> {

@@ -319,6 +319,45 @@ fn diff_and_ls_read_what_differs_and_what_they_give() {
     assert_eq!(ls_calls.got(ObjectType::Content), 0, "{ls_calls:?}");
 }
 
+/// A status against a tree of 10,000 files in 200 directories reads each node of the tree
+/// once: the top's, then each directory's, by the id its parent's listing gave; never the
+/// tree again from its top for each directory.
+#[test]
+fn a_status_reads_each_node_of_its_base_once() {
+    let ((listings, removed), calls) = in_sim(|env| async move {
+        let w = PathBuf::from("/w");
+        init(&env, &w).await;
+        let opened = repo::open(&env, &Location::of_top(w.clone()))
+            .await
+            .unwrap();
+        let head = history::make(
+            &opened.engine,
+            &[],
+            &Files::new(),
+            &large(),
+            &Meta::message("large"),
+        )
+        .await;
+        opened.local.close().await.unwrap();
+        // No file on the disk: every file of the base is removed, and every directory of
+        // the base is listed.
+        counted!(&env, |engine, location| {
+            let spy = Spy::new(&engine, Trick::None);
+            let mut warnings = Vec::new();
+            let status = repo::scan_against(&env, &spy, &location, Some(head), &mut warnings)
+                .await
+                .unwrap();
+            (spy.calls(), status.changes.len())
+        })
+    });
+    println!("a status against a tree of {DIRS} directories: {listings:?}, {calls:?}");
+    assert_eq!(removed, DIRS * FILES_PER_DIR);
+    // The top by its changeset, every directory by its id.
+    assert_eq!((listings.list_dir, listings.list_tree), (1, DIRS as u64));
+    // Each node once: the top's few, and one or two of each directory.
+    assert!(calls.tree_nodes() <= 2 * DIRS as u64 + 10, "{calls:?}");
+}
+
 /// Writes `count` small files in `w`, `FILES_PER_DIR` to a directory, each with its own
 /// contents.
 async fn files<E: Env>(env: &E, w: &Path, count: usize) {

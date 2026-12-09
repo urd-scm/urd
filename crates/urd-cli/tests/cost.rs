@@ -130,14 +130,20 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
             opened.local.close().await.unwrap();
             mark(&env, "end").await;
             assert_eq!(scanned.status.changes, []);
-            (scanned.status.stats, spy.calls().list_dir, DIRS + 1)
+            let calls = spy.calls();
+            (
+                scanned.status.stats,
+                (calls.list_dir, calls.list_tree),
+                DIRS,
+            )
         })
     });
 
-    // The status after: no file read, one listing of each directory of the base.
+    // The status after: no file read, one listing of each directory of the base: the top
+    // by its changeset, each directory by the id the top's listing gave.
     assert_eq!(stats.read, 0, "{stats:?}");
     assert_eq!(stats.trusted, (DIRS * FILES_PER_DIR) as u64);
-    assert_eq!(listings, dirs as u64);
+    assert_eq!(listings, (1, dirs as u64));
 
     // The commit: a fixed number of syncs, and one per directory. Measured: 92 for 50
     // directories. Of them, 54 are of the segment of objects: one as it is made, one for
