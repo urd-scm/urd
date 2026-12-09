@@ -924,3 +924,130 @@ fn a_store_made_in_new_directories_survives_a_power_cut_at_any_moment() {
     );
     assert!(opening > 0 && opened > 0 && acknowledged > 0);
 }
+
+async fn open_reading(env: SimEnv) -> (SegStore<SimEnv>, Recovery) {
+    SegStore::open_reading(env, Path::new(DIR), Options::default())
+        .await
+        .unwrap()
+}
+
+/// Makes the directory `path`: an event to find in the trace.
+async fn mark(env: &SimEnv, path: &str) {
+    let (fs, path) = (env.fs().clone(), Path::new(path).to_path_buf());
+    env.blocking(move || fs.create_dir_all(&path))
+        .await
+        .unwrap();
+}
+
+/// The events of the machine's trace between the marks `from` and `to` that change the
+/// disk or wait on it.
+fn writes_between(machine: &Machine, from: &str, to: &str) -> Vec<String> {
+    let trace = machine.sim.trace();
+    let events = trace.events();
+    let at = |name: &str| {
+        let start = format!("create_dir_all {name}");
+        events
+            .iter()
+            .position(|event| event.detail.starts_with(&start))
+            .unwrap()
+    };
+    events[at(from)..at(to)]
+        .iter()
+        .filter(|event| {
+            [
+                "write ",
+                "set_len ",
+                "sync ",
+                "sync_dir ",
+                "rename ",
+                "remove_",
+            ]
+            .iter()
+            .any(|word| event.detail.starts_with(word))
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn a_store_opened_for_reading_reads_every_object_and_writes_nothing() {
+    let (a, b, c) = (
+        Object::numbered(1, 100),
+        Object::numbered(2, 600),
+        Object::numbered(3, 300),
+    );
+    let mut machine = Machine::new(1, DiskFaults::default());
+    let (objects, new) = ([a.clone(), b.clone()], c.clone());
+    machine.run(move |env| async move {
+        let (store, _) = open(env.clone(), Options::default()).await;
+        for object in &objects {
+            object.put(&store).await.unwrap();
+        }
+        store.close().await;
+        mark(&env, "/before").await;
+        let (reader, report) = open_reading(env.clone()).await;
+        assert_eq!((report.objects, report.active), (2, None));
+        for object in &objects {
+            assert!(reader.contains(object.id));
+            assert_eq!(reader.get(object.id).await.unwrap(), Some(object.stored()));
+        }
+        assert!(matches!(new.put(&reader).await, Err(StoreError::ReadOnly)));
+        reader.close().await;
+        mark(&env, "/after").await;
+        // The store opens for writing after, as it was, and takes the put.
+        let (store, _) = open(env, Options::default()).await;
+        assert_eq!(new.put(&store).await.unwrap(), Put::Stored);
+        store.close().await;
+    });
+    assert_eq!(
+        writes_between(&machine, "/before", "/after"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_store_opened_for_reading_leaves_a_torn_tail_and_an_unfinished_segment_as_they_are() {
+    let (a, b, c) = (
+        Object::numbered(1, 100),
+        Object::numbered(2, 600),
+        Object::numbered(3, 300),
+    );
+    let next = c.frame();
+    let first = segment_bytes(1, &[&a.frame(), &b.frame(), &next[..200]]);
+    let mut machine = Machine::new(2, DiskFaults::default());
+    let (objects, bytes) = ([a.clone(), b.clone()], first.clone());
+    let reports = machine.run(move |env| async move {
+        write_file(&env, segment_path(1), bytes).await.unwrap();
+        write_file(&env, segment_path(2), vec![0; 40])
+            .await
+            .unwrap();
+        mark(&env, "/before").await;
+        let (reader, read) = open_reading(env.clone()).await;
+        for object in &objects {
+            assert_eq!(reader.get(object.id).await.unwrap(), Some(object.stored()));
+        }
+        reader.close().await;
+        mark(&env, "/after").await;
+        // The open for writing repairs both, as ever.
+        let (store, written) = open(env, Options::default()).await;
+        store.close().await;
+        (read, written)
+    });
+    let (read, written) = reports;
+    assert_eq!(
+        writes_between(&machine, "/before", "/after"),
+        Vec::<String>::new()
+    );
+    // Read: the two objects, the torn tail left in place as damage, nothing removed.
+    assert_eq!((read.objects, read.torn, read.removed), (2, 0, None));
+    assert_eq!(
+        read.damaged,
+        [Damage {
+            segment: 1,
+            offset: first.len() as u64 - 200,
+            len: 200
+        }]
+    );
+    // Written: the tail cut, the unfinished segment removed.
+    assert_eq!((written.torn, written.removed), (200, Some(2)));
+}
