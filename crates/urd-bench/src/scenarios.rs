@@ -511,7 +511,8 @@ fn same_status(git: &Ran, urd: &Ran, modified: &BTreeSet<String>) -> Result<(), 
         .collect();
     let urd_modified: BTreeSet<String> = lines_after(&u, "M  ")
         .into_iter()
-        .map(str::to_owned)
+        // A path for a person has the system's separator: a backslash on Windows.
+        .map(|path| path.replace('\\', "/"))
         .collect();
     let urd_clean = if modified.is_empty() {
         u == "no changes\n"
@@ -910,6 +911,9 @@ mod tests {
         );
         assert!(same_status(&ran(dirty), &ran("M  d/x\n"), &two).is_err());
         assert!(same_status(&ran(dirty), &ran("M  d/x\nM  d/y\nA  z\n"), &two).is_err());
+        // Paths with the separator of Windows.
+        let windows = "M  d\\x\nM  d\\y\n";
+        assert_eq!(same_status(&ran(dirty), &ran(windows), &two), Ok(()));
     }
 
     /// Answers that differ stop a scenario at its first run: nothing is timed.
