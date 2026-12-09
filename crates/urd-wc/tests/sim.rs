@@ -827,7 +827,8 @@ fn an_ignore_file_is_read_once_per_status_and_never_trusted() {
 
 /// Directories are listed at the same time, not one after the other: on a disk whose every
 /// operation takes 1 ms, a status of 32 directories whose files the cache vouches for takes
-/// far less simulated time than 32 listings in a row, of 4 operations each.
+/// far less simulated time than 32 listings in a row, of 4 operations each, after the
+/// listing of the top.
 #[test]
 fn directories_are_listed_at_the_same_time() {
     let mut sim = SimBuilder::new(6)
@@ -855,7 +856,9 @@ fn directories_are_listed_at_the_same_time() {
             .await;
         let took = start.elapsed();
         assert_eq!((status.stats.trusted, status.stats.dirs), (64, 33));
-        assert!(took < Duration::from_millis(33 * 4 / 4), "{took:?}");
+        // The listing of the top alone is 34 operations: its own, its entries, and the
+        // metadata of each of its 32 directories.
+        assert!(took < Duration::from_millis(34 + 32 * 4 / 4), "{took:?}");
         Ok(())
     })
     .unwrap();

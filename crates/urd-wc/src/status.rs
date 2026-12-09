@@ -5,6 +5,14 @@
 //! the metadata of each. A file the stat cache vouches for is not read; any other is read
 //! and hashed (see [`crate::read`]), and the cache gets a new entry for it.
 //!
+//! What waits on the disk is done several at a time, in the task of the status: the
+//! directories still to scan are independent of each other, so up to [`LIST_AT_ONCE`] of
+//! them are listed, on the disk and in the base, at the same time, and then judged one
+//! after the other; the files of a directory that must be read are read up to
+//! [`READ_AT_ONCE`] at the same time, once every entry of the directory is judged, and
+//! their readings judged in the order of names. The answer is sorted at the end, so the
+//! order of the work does not show in it.
+//!
 //! The ignore file of a directory is read as soon as the directory is listed, before any of
 //! its entries is judged, and its patterns join those of the directories above: a list from
 //! the deepest up, which the jobs of the directories below share rather than copy.
@@ -304,18 +312,24 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
         in_base: true,
         ignoring: Ignoring::Rules(None),
     }];
-    while let Some(job) = jobs.pop() {
-        let mut next = Vec::new();
-        match job {
-            Job::Dir {
-                dir,
-                sys,
-                in_base,
-                ignoring,
-            } => scan.dir(dir, &sys, in_base, ignoring, &mut next).await?,
-            Job::Removed(dir) => scan.removed(&dir, &mut next).await?,
+    let follow = planted!(options.bug, FollowDirLinks);
+    while !jobs.is_empty() {
+        // The jobs on the stack are independent of each other: up to `LIST_AT_ONCE` of
+        // them have their directories listed at the same time, then each is judged in turn.
+        let batch: Vec<Job> = std::iter::from_fn(|| jobs.pop())
+            .take(LIST_AT_ONCE)
+            .collect();
+        let fetched = join_all(batch.iter().map(|job| fetch(env, scan.base, follow, job))).await;
+        for (job, fetched) in batch.into_iter().zip(fetched) {
+            let mut next = Vec::new();
+            match job {
+                Job::Dir {
+                    dir, sys, ignoring, ..
+                } => scan.dir(dir, &sys, ignoring, fetched, &mut next).await?,
+                Job::Removed(dir) => scan.removed(&dir, fetched, &mut next)?,
+            }
+            jobs.extend(next.into_iter().rev());
         }
-        jobs.extend(next.into_iter().rev());
     }
     let Scan {
         entries,
@@ -460,13 +474,14 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         self.status.problems.push(problem);
     }
 
-    /// Every file of the base under `dir` is removed.
-    async fn removed(
+    /// Every file of the base under `dir`, which `fetched` lists, is removed.
+    fn removed(
         &mut self,
         dir: &RepoPath,
+        fetched: Fetched<B::Error>,
         next: &mut Vec<Job>,
     ) -> Result<(), StatusError<B::Error>> {
-        let listed = self.base.list(Some(dir)).await.map_err(StatusError::Base)?;
+        let listed = fetched.base.map_err(StatusError::Base)?;
         for (name, entry) in listed {
             let path = match child(Some(dir), &name) {
                 Ok(path) => path,
@@ -487,31 +502,21 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         Ok(())
     }
 
-    /// Scans the directory `dir`, at `sys` on the disk, against the base's if `in_base`,
-    /// leaving out what `ignoring` and the filter leave out.
+    /// Scans the directory `dir`, at `sys` on the disk, against the base's, as `fetched`
+    /// lists both, leaving out what `ignoring` and the filter leave out.
     async fn dir(
         &mut self,
         dir: Option<RepoPath>,
         sys: &Path,
-        in_base: bool,
         ignoring: Ignoring,
+        fetched: Fetched<B::Error>,
         next: &mut Vec<Job>,
     ) -> Result<(), StatusError<B::Error>> {
-        let in_base = if in_base {
-            self.base
-                .list(dir.as_ref())
-                .await
-                .map_err(StatusError::Base)?
-        } else {
-            Vec::new()
-        };
-        let follow = planted!(self.options.bug, FollowDirLinks);
-        let listing = list(self.env, sys, dir.is_none(), follow)
-            .await
-            .map_err(|error| StatusError::Io {
-                path: sys.to_path_buf(),
-                error,
-            })?;
+        let in_base = fetched.base.map_err(StatusError::Base)?;
+        let listing = fetched.disk.map_err(|error| StatusError::Io {
+            path: sys.to_path_buf(),
+            error,
+        })?;
         let (dir_modified, on_disk) = match listing {
             Some(listing) => {
                 self.status.stats.dirs += 1;
@@ -914,6 +919,43 @@ struct Here {
     sys: PathBuf,
     /// When the entries of its directory last changed, if that can be told.
     dir_modified: Option<SystemTime>,
+}
+
+/// How many directories are listed at the same time, at most.
+const LIST_AT_ONCE: usize = 16;
+
+/// What a job reads before it is judged: the base's listing of its directory (empty if the
+/// base has none there), and the disk's, for a directory on the disk.
+struct Fetched<E> {
+    base: Result<Vec<(Name, BaseEntry)>, E>,
+    disk: io::Result<Option<Listing>>,
+}
+
+/// Reads what `job` needs, from `base` and from the disk of `env`; `follow` is the
+/// deliberate bug that follows links to directories.
+async fn fetch<E: Env, B: BaseTree>(
+    env: &E,
+    base: &B,
+    follow: bool,
+    job: &Job,
+) -> Fetched<B::Error> {
+    match job {
+        Job::Dir {
+            dir, sys, in_base, ..
+        } => {
+            let base = if *in_base {
+                base.list(dir.as_ref()).await
+            } else {
+                Ok(Vec::new())
+            };
+            let disk = list(env, sys, dir.is_none(), follow).await;
+            Fetched { base, disk }
+        }
+        Job::Removed(dir) => Fetched {
+            base: base.list(Some(dir)).await,
+            disk: Ok(None),
+        },
+    }
 }
 
 /// How many files of a directory are read at the same time, at most: enough to keep the
