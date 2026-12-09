@@ -1022,6 +1022,33 @@ fn a_store_left_by_a_crash_needs_the_open_that_repairs_it() {
     .unwrap();
 }
 
+/// A write refused by a store open for reading only says that it was not applied, and
+/// leaves the store as it was: it reads on, and refuses the next write the same way.
+#[test]
+fn a_write_refused_for_reading_only_was_not_applied_and_the_store_reads_on() {
+    in_sim(24, |env| async move {
+        let meta = open(&env).await.map_err(text)?;
+        meta.txn(put(b"k", b"v")).await.map_err(text)?;
+        meta.close().await.map_err(text)?;
+        let reader = open_reading(&env)
+            .await
+            .map_err(text)?
+            .ok_or("a store closed cleanly opens for reading")?;
+        for _ in 0..2 {
+            match reader.txn(put(b"j", b"")).await {
+                Err(error @ MetaError::ReadOnly) if error.not_applied() => {}
+                other => return Err(format!("a write answered {other:?}")),
+            }
+            let found = reader.get(b"k").await.map_err(text)?.value;
+            if found.map(|entry| entry.value) != Some(b"v".to_vec()) {
+                return Err("the store stopped reading after a refused write".to_owned());
+            }
+        }
+        reader.close().await.map_err(text)
+    })
+    .unwrap();
+}
+
 #[test]
 fn a_store_that_is_missing_does_not_open_for_reading() {
     in_sim(23, |env| async move {
