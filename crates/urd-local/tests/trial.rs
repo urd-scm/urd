@@ -43,6 +43,7 @@ fn the_repository_keeps_its_promises_under_the_nemesis() {
                 && stats.records > 30
                 && stats.conflicts > 5
                 && stats.checks > 3
+                && stats.reading_opens > 3
                 && stats.power_cuts > 3,
             "seed {seed}: the trial did too little: {stats:?}"
         );
@@ -70,6 +71,11 @@ fn the_trial_catches_an_object_answered_before_its_segment_is_synced() {
     caught(Bug::ObjectBeforeSync);
 }
 
+#[test]
+fn the_trial_catches_an_opening_for_reading_that_skips_the_repair_of_a_crash() {
+    caught(Bug::ReadingWithoutRepair);
+}
+
 /// How many of the seeds catch each deliberate bug, and which; the repository itself first.
 /// A measurement, run by hand: `URD_LOCAL_SEEDS=200 cargo test -p urd-local --test trial
 /// -- --ignored --nocapture`.
@@ -81,6 +87,7 @@ fn detection_rates() {
         None,
         Some(Bug::RecordBeforeDurable),
         Some(Bug::ObjectBeforeSync),
+        Some(Bug::ReadingWithoutRepair),
     ] {
         let mut total = Stats::default();
         let mut caught = Vec::new();
