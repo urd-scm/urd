@@ -294,6 +294,27 @@ enum Writes {
     NotTheStatCache,
 }
 
+impl Writes {
+    /// Whether urd kept to this rule, having written the files `written` of its repository
+    /// (`cache` is the stat cache, as they are shown), and the note that says so.
+    fn judge(self, written: &[String], cache: &str) -> (bool, Option<String>) {
+        match self {
+            Self::Any => (true, None),
+            Self::None if written.is_empty() => {
+                (true, Some("urd wrote nothing in .urd".to_owned()))
+            }
+            Self::None => (
+                false,
+                Some(format!("urd wrote in .urd: {}", written.join(", "))),
+            ),
+            Self::NotTheStatCache if written.iter().any(|path| path == cache) => {
+                (false, Some("urd rewrote the stat cache".to_owned()))
+            }
+            Self::NotTheStatCache => (true, Some("urd left the stat cache as it was".to_owned())),
+        }
+    }
+}
+
 /// Runs both tools once for the answers, then the warm-up runs, then the timed runs, each
 /// checked; gives the row.
 fn compare(
@@ -340,27 +361,8 @@ fn compare(
         set_cpu(measure, git_cpu, git_times.len());
     }
     set_cpu(&mut row.urd, urd_cpu, urd_times.len());
-    let mut kept = true;
-    match writes {
-        Writes::Any => {}
-        Writes::None if written.is_empty() => {
-            row.notes.push("urd wrote nothing in .urd".to_owned());
-        }
-        Writes::None => {
-            kept = false;
-            row.notes
-                .push(format!("urd wrote in .urd: {}", written.join(", ")));
-        }
-        Writes::NotTheStatCache => {
-            let cache_written = written.iter().any(|path| *path == shown(&cache, &store));
-            kept = !cache_written;
-            row.notes.push(if cache_written {
-                "urd rewrote the stat cache".to_owned()
-            } else {
-                "urd left the stat cache as it was".to_owned()
-            });
-        }
-    }
+    let (kept, note) = writes.judge(&written, &shown(&cache, &store));
+    row.notes.extend(note);
     if !kept {
         row.holds = row.holds.map(|_| false);
     }
