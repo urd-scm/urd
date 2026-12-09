@@ -1,6 +1,6 @@
 [package]
 name = "urd-segstore"
-description = "The local store of immutable objects named by their hash: append-only segment files, with an index in memory."
+description = "The local store of immutable objects named by their hash: append-only segment files, with an index kept in a metadata store."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,8 @@ bugs = []
 # `rt` for the writer task, `sync` for the channels to it.
 tokio = { workspace = true, features = ["rt", "sync"] }
 urd-env.workspace = true
+# The store of the index: a key-value store the caller gives.
+urd-meta.workspace = true
 urd-types.workspace = true
 
 [dev-dependencies]

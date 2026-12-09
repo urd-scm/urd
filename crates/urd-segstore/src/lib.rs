@@ -17,8 +17,10 @@
 //! - A segment is a 16-byte header, then one **frame** per object, in the encoding of
 //!   [`urd_types::frame`]: magic, id, type tag, codec, lengths, payload and checksum (see
 //!   [`segment`] for names and headers). This version writes uncompressed frames only.
-//! - The **index** maps an id to the segment, offset and length of its frame. It lives in
-//!   memory, and is rebuilt when the store opens, by reading the segments.
+//! - The **index** maps an id to the segment, offset and length of its frame. It is kept in
+//!   a metadata store that the caller gives ([`Options::with_index`]), and in memory for the
+//!   frames that follow its mark: see [The index](#the-index). Without one, it lives in
+//!   memory only, and every opening rebuilds it by reading every segment.
 //! - Exactly one segment is **active**: appends go to its end. When the next frame would
 //!   take it past the segment size ([`Options::with_segment_size`]), it is **sealed** and a
 //!   new segment starts, so a segment only grows past the size when one frame alone does.
@@ -34,15 +36,17 @@
 //! - [`SegStore::get`] reads the frame, checks its checksum and that its bytes hash to the
 //!   id, and only then returns them. A frame that fails either check is an error
 //!   ([`StoreError::Corrupt`]), never data.
-//! - [`SegStore::contains`] and [`SegStore::stats`] read memory only. Many tasks may call at
-//!   once, and reads never wait for appends.
+//! - [`SegStore::get`] and [`SegStore::contains`] look in memory first, then in the index;
+//!   [`SegStore::stats`] reads memory only. Many tasks may call at once, and reads never
+//!   wait for appends, nor for the index's writes.
 //! - **Fail-stop.** After any error from the disk while appending, syncing or starting a
 //!   segment, the store is **poisoned**: every later put and get fails with
 //!   [`StoreError::Poisoned`], until the store is opened again. After a failed sync nobody
 //!   knows what the disk holds; recovery finds out. Reads that fail poison nothing.
 //! - **Closing.** [`SegStore::close`] writes and answers the puts sent before it, refuses
-//!   every later put and get with [`StoreError::Closed`], and returns only once nothing more
-//!   will be written: then another store may open the directory.
+//!   every later put and get with [`StoreError::Closed`], writes the entries of the frames
+//!   past the index's mark, and returns only once nothing more will be written: then
+//!   another store may open the directory, and the index's store be closed.
 //!
 //! # Group commit
 //!
@@ -56,47 +60,98 @@
 //! then the directory is synced; only then may a put into it be answered. Every group is
 //! synced before the next one starts, so a segment is durable to its end when it is sealed.
 //!
+//! # The index
+//!
+//! Reading and hashing every segment at every opening costs a millisecond or so per MiB of
+//! objects: more than the commands that open a store. So the index is kept in a
+//! [`urd_meta::MetaBackend`] that the caller gives, under a prefix it chooses
+//! ([`Index`]): a repository passes its own metadata store, whose transactions are already
+//! made durable, and safe across crashes. It holds an **entry** per object (where its frame
+//! is, or that the store holds it only in foreign frames), and a **state**: the layout's
+//! version, the count of objects, and the **mark**, a segment and an offset. One rule holds
+//! in every durable state of the metadata store:
+//!
+//! - every frame that verifies before the mark is indexed, at its first copy;
+//! - every entry before the mark names a frame that was durable, and verified, when the
+//!   entry was written;
+//! - an entry at or past the mark is never trusted: a rebuild under way may have left it.
+//!
+//! Entries are written in the order of their frames, each transaction moving the mark to
+//! the end of the frames it covers. **A put never waits for the index**: it is answered
+//! once its frame is durable, and the frame waits for its entry in memory. The entries are
+//! written in the background, after the frames they name are durable, never before: when
+//! the store closes, when a segment is sealed, and when the frames waiting pass a bound
+//! ([`Options::with_index_lag`], 64 MiB by default), so that an opening after a crash
+//! scans about that much. A failure of the metadata store fails no put and poisons nothing:
+//! the store writes no more entries until it is opened again, and the next opening scans
+//! from the mark the index reached.
+//!
+//! Reads look in memory first (the frames past the mark, and this session's puts), then in
+//! the index, and read the frame and check it as before. So an opening no longer scans the
+//! segments before the mark: damage there is found by the get that reads it
+//! ([`StoreError::Corrupt`]), as damage that comes after an opening always was. A scrub that
+//! reads every segment is not part of this crate yet.
+//!
 //! # Opening, and recovery
 //!
 //! Recovery **never trusts position, only frames that verify**: a frame counts when it
 //! decodes with a good checksum, a known type, an uncompressed payload, and bytes that hash
 //! to its id. Such a frame *is* the object with that id, wherever it was found, so indexing
-//! it can never return wrong data. [`SegStore::open`]:
+//! it can never return wrong data. The index is trusted only up to its mark, and only if
+//! the segments agree with it. [`SegStore::open`]:
 //!
-//! 1. creates the directory if it is missing, and makes its entry durable;
-//! 2. lists the segments: the files named exactly as [`segment::file_name`] names them.
+//! 1. reads the index's state and the records of the segments its mark has passed;
+//! 2. creates the directory if it is missing, and makes its entry durable, unless the index
+//!    says that an earlier opening made it so;
+//! 3. lists the segments: the files named exactly as [`segment::file_name`] names them.
 //!    Anything else is left alone, and counted;
-//! 3. removes the last segment if its creation didn't finish: it is shorter than its header,
+//! 4. removes the last segment if its creation didn't finish: it is shorter than its header,
 //!    or holds only zeros. It can hold no frame;
-//! 4. scans each segment from its header with [`scan::scan`], and indexes every frame that
-//!    verifies; an object found twice is indexed at its first copy. Where a frame doesn't
-//!    verify, the scan searches forward for the frame magic, and goes on from the first
-//!    frame that verifies there: the bytes skipped are a **damaged range**;
-//! 5. decides the fate of the last segment:
+//! 5. checks that the segments agree with the index: every segment the mark has passed is
+//!    there, as long as it was then, with its last indexed frame where the index says; the
+//!    mark's segment is there, at least as long as the mark, with the frame just before the
+//!    mark (a header read each). A missing index, a state of another layout, a rebuild that
+//!    did not finish, or segments that disagree make a **rebuild**: every segment is
+//!    scanned, as without an index, then the index is cleared and written again, in the
+//!    background. Clearing comes before the mark moves past anything, so that no stale
+//!    entry is ever trusted;
+//! 6. scans from the mark, through every later segment, with [`scan::scan`], and indexes
+//!    every frame that verifies, in memory; an object found twice is indexed at its first
+//!    copy. Where a frame doesn't verify, the scan searches forward for the frame magic, and
+//!    goes on from the first frame that verifies there: the bytes skipped are a **damaged
+//!    range**;
+//! 7. decides the fate of the last segment:
 //!    - it scanned clean to its end: it stays the active segment;
 //!    - it ends with damage after which nothing verifies (a write cut short, a frame half
 //!      written, a tail of zeros): that is a **torn tail**. It is cut at the end of the last
 //!      frame, and the segment stays active;
-//!    - damage is followed by frames that verify, or its header is damaged: nothing in it
-//!      changes. It is sealed as it is, and the next put starts a new segment.
+//!    - damage is followed by frames that verify, or its header is damaged, or the index
+//!      says that damage before its mark sealed it: nothing in it changes. It is sealed as
+//!      it is, and the next put starts a new segment.
 //!
-//!    In every case the last segment is synced, since after a process restart it may hold
-//!    writes that were never synced, and the index is about to rely on them;
-//! 6. leaves damage in sealed segments as it is, and reports it;
-//! 7. syncs the directory.
+//!    The last segment is synced if it holds anything past the mark, since after a process
+//!    restart it may hold writes that were never synced, and the store is about to rely on
+//!    them;
+//! 8. leaves damage in sealed segments as it is, and reports what it scanned;
+//! 9. syncs the directory, unless every segment is the mark's or before it and nothing was
+//!    removed: the directory's entries of indexed segments are durable already.
 //!
-//! It returns a [`Recovery`] report: segments, frames and objects indexed, bytes cut from a
-//! torn tail, each damaged range left in place, and more. Recovery fails only if the disk
-//! fails. A segment whose header doesn't match its name (a flipped byte, a file copied
-//! from elsewhere) is damage like any other: its frames still verify on their own, and it
-//! is never written to again.
+//! So after a clean close an opening writes nothing, syncs nothing, and reads no frame.
+//!
+//! It returns a [`Recovery`] report: what it made of the index, and why; segments, frames
+//! scanned and objects indexed, bytes scanned and cut from a torn tail, each damaged range
+//! left in place, and more. Recovery fails only if the disk fails: a failure of the
+//! metadata store makes a rebuild. A segment whose header doesn't match its name (a flipped
+//! byte, a file copied from elsewhere) is damage like any other: its frames still verify on
+//! their own, and it is never written to again.
 //!
 //! [`SegStore::open_reading`] opens a store for reading only, for a command that writes
-//! nothing: steps 2 and 4 alone. It makes no directory, removes no segment, cuts no torn
-//! tail (its frames before the tail count, and the tail is reported as damage), syncs
-//! nothing, and answers every put with [`StoreError::ReadOnly`]. What it indexes need not
-//! be durable: it answers no put that could rely on it. The next open for writing repairs
-//! what it left.
+//! nothing: steps 1, 3, 5 and 6 alone. It makes no directory, removes no segment, cuts no
+//! torn tail (its frames before the tail count, and the tail is reported as damage), syncs
+//! nothing, writes nothing to the index, and answers every put with
+//! [`StoreError::ReadOnly`]. An index that is missing or disagrees makes it scan every
+//! segment in memory. What it indexes need not be durable: it answers no put that could
+//! rely on it. The next open for writing repairs what it left, and writes the index.
 //!
 //! Frames whose checksum is good but that this version can't read (compressed, or of a type
 //! it doesn't know) are **foreign**: the scan steps over them, so that recovery never cuts
@@ -105,8 +160,10 @@
 //!
 //! # Known costs
 //!
-//! - Opening reads and hashes every segment, and holds one whole segment in memory at a
-//!   time. A persistent index will remove this.
+//! - A rebuild reads and hashes every segment, and holds one whole segment in memory at a
+//!   time.
+//! - A get or a put of an object before the mark reads the index, through its store.
+//! - This session's objects stay in memory until the store is opened again.
 //! - The search after damage may checksum up to a whole frame at each false start of the
 //!   magic. It only runs after damage.
 //! - Every segment stays open, for reads.
@@ -131,9 +188,11 @@ macro_rules! planted {
 
 mod error;
 mod index;
+mod indexer;
 mod recovery;
 pub mod scan;
 pub mod segment;
+mod state;
 mod writer;
 
 use std::fmt;
@@ -143,22 +202,26 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
 use urd_env::{Env, File};
+use urd_meta::MetaError;
 use urd_types::Hash;
 use urd_types::frame::{self, Codec, Frame, MAX_PAYLOAD_LEN};
 use urd_types::object::ObjectType;
 
 pub use error::{Corruption, StoreError};
-pub use recovery::{Damage, Recovery};
+pub use index::{Disagreement, Index, Rebuild};
+pub use recovery::{Damage, IndexOpen, Recovery};
 
+use indexer::Indexer;
 use recovery::Mode;
-
-use index::{Location, Shared};
+use state::{Flush, Location, Mark, Shared};
 use writer::{Msg, Request, Writer};
 
 /// The options of a store.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Options {
     segment_size: u64,
+    index: Option<Index>,
+    index_lag: u64,
     #[cfg(feature = "bugs")]
     bug: Bug,
 }
@@ -166,6 +229,9 @@ pub struct Options {
 impl Options {
     /// The default segment size: 1 GiB.
     pub const DEFAULT_SEGMENT_SIZE: u64 = 1 << 30;
+
+    /// The default bound of the frames past the index's mark: 64 MiB.
+    pub const DEFAULT_INDEX_LAG: u64 = 64 << 20;
 
     /// The segment size: a segment is sealed when the next frame would take it past this
     /// many bytes. A segment always holds at least one frame, however small the size.
@@ -180,6 +246,35 @@ impl Options {
         self.segment_size
     }
 
+    /// Keeps the index in `index`, so that an opening reads no segment after a clean close,
+    /// and only what follows the index's mark after a crash: see the
+    /// [crate documentation](crate#the-index). Without one, every opening scans every
+    /// segment.
+    #[must_use]
+    pub fn with_index(mut self, index: Index) -> Self {
+        self.index = Some(index);
+        self
+    }
+
+    /// The index, if the store has one.
+    pub fn index(&self) -> Option<&Index> {
+        self.index.as_ref()
+    }
+
+    /// The bound of the frames past the index's mark: once the frames waiting for their
+    /// entries pass this many bytes, their entries are written, in the background. So an
+    /// opening after a crash scans about this much, and a segment more at most.
+    #[must_use]
+    pub fn with_index_lag(mut self, bytes: u64) -> Self {
+        self.index_lag = bytes;
+        self
+    }
+
+    /// The bound of the frames past the index's mark.
+    pub fn index_lag(&self) -> u64 {
+        self.index_lag
+    }
+
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
     #[cfg(feature = "bugs")]
     #[must_use]
@@ -190,9 +285,12 @@ impl Options {
 }
 
 impl Default for Options {
+    /// Segments of 1 GiB, no index, and a bound of 64 MiB for one.
     fn default() -> Self {
         Self {
             segment_size: Self::DEFAULT_SEGMENT_SIZE,
+            index: None,
+            index_lag: Self::DEFAULT_INDEX_LAG,
             #[cfg(feature = "bugs")]
             bug: Bug::None,
         }
@@ -217,6 +315,22 @@ pub enum Bug {
     /// Recovery cuts the last segment at its first damage, even when frames that verify
     /// follow it.
     CutAtFirstDamage,
+    /// Frames wait for their entries once written, before their sync, and the indexer is
+    /// asked to write them at once.
+    EntriesBeforeDurable,
+    /// The indexer moves the mark past the last frame it was given without writing that
+    /// frame's entry.
+    MarkPastUnindexed,
+    /// A read trusts an entry of the index at or past the mark.
+    TrustPastMark,
+    /// A rebuild writes its entries without clearing the index first.
+    RebuildWithoutClear,
+    /// An opening trusts the index over segments shorter than its frames, or changed.
+    TrustShorterSegment,
+    /// A store open for reading writes the index when it closes.
+    ReaderWrites,
+    /// A put waits for the entry of its frame to be written before it answers.
+    PutWaitsForIndex,
 }
 
 /// What a put did.
@@ -256,6 +370,8 @@ pub struct Stats {
 pub struct SegStore<E: Env> {
     shared: Arc<Shared<E>>,
     queue: mpsc::UnboundedSender<Msg>,
+    /// The queue of the indexer, if the store writes an index.
+    indexer: Option<mpsc::UnboundedSender<Flush>>,
     /// Whether it was opened for writing: one opened for reading has no writer.
     writable: bool,
 }
@@ -265,9 +381,17 @@ impl<E: Env> Clone for SegStore<E> {
         Self {
             shared: self.shared.clone(),
             queue: self.queue.clone(),
+            indexer: self.indexer.clone(),
             writable: self.writable,
         }
     }
+}
+
+/// Where the index says an object is, or that it holds it only in a foreign frame.
+enum Lookup {
+    At(Location),
+    Foreign,
+    Absent,
 }
 
 impl<E: Env> fmt::Debug for SegStore<E> {
@@ -285,42 +409,55 @@ impl<E: Env> SegStore<E> {
     /// absolute path: the entry of a directory in the working directory can't be made
     /// durable.
     ///
-    /// Spawns the writer task with `tokio::spawn`, so it must run inside a tokio runtime.
+    /// Spawns the writer task, and the indexer's with an index, with `tokio::spawn`, so it
+    /// must run inside a tokio runtime.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Io`] if the disk fails.
+    /// [`StoreError::Io`] if the disk fails. A failure of the index's store fails nothing:
+    /// the opening scans every segment.
     pub async fn open(
         env: E,
         dir: &Path,
         options: Options,
     ) -> Result<(Self, Recovery), StoreError> {
         let recovered = recovery::recover(&env, dir, &options, Mode::Writing).await?;
+        let index = options.index.clone();
         let shared = Arc::new(Shared::new(
             env,
             dir.to_path_buf(),
             options,
             recovered.state,
         ));
+        let indexer = match (index, recovered.indexer) {
+            (Some(index), Some(start)) => {
+                let (indexer, receiver) = mpsc::unbounded_channel();
+                tokio::spawn(Indexer::new(shared.clone(), index, receiver, start).run());
+                Some(indexer)
+            }
+            _ => None,
+        };
         let (queue, receiver) = mpsc::unbounded_channel();
-        let writer = Writer::new(
-            shared.clone(),
-            receiver,
-            recovered.active,
-            recovered.next_number,
-        );
+        let writer = Writer::new(shared.clone(), receiver, recovered.writer, indexer.clone());
         tokio::spawn(writer.run());
+        if shared.flush_due() {
+            // What the opening scanned passes the bound already.
+            state::flush(indexer.as_ref());
+        }
         let store = Self {
             shared,
             queue,
+            indexer,
             writable: true,
         };
         Ok((store, recovered.report))
     }
 
-    /// Opens the store in `dir` for reading only: indexes what its segments hold, and writes
-    /// nothing, syncs nothing, and refuses every put with [`StoreError::ReadOnly`] (see the
-    /// [crate documentation](crate#opening-and-recovery)).
+    /// Opens the store in `dir` for reading only: reads the index, scans what follows its
+    /// mark, and writes nothing, syncs nothing, not even to the index, and refuses every put
+    /// with [`StoreError::ReadOnly`] (see the
+    /// [crate documentation](crate#opening-and-recovery)). The index's store may be open for
+    /// reading only.
     ///
     /// # Errors
     ///
@@ -330,18 +467,39 @@ impl<E: Env> SegStore<E> {
         dir: &Path,
         options: Options,
     ) -> Result<(Self, Recovery), StoreError> {
-        let recovered = recovery::recover(&env, dir, &options, Mode::Reading).await?;
+        let mut recovered = recovery::recover(&env, dir, &options, Mode::Reading).await?;
+        let index = options.index.clone();
+        let writes = planted!(options, ReaderWrites);
+        if !writes {
+            recovered.state.pending.clear();
+        }
         let shared = Arc::new(Shared::new(
             env,
             dir.to_path_buf(),
             options,
             recovered.state,
         ));
+        // The deliberate bug that has a reader write the index.
+        let indexer = match index.filter(|_| writes) {
+            Some(index) => {
+                let (indexer, receiver) = mpsc::unbounded_channel();
+                let start = indexer::Start {
+                    written: index::State::EMPTY,
+                    trusted: Mark::NONE,
+                    rebuild: true,
+                    sealed: None,
+                };
+                tokio::spawn(Indexer::new(shared.clone(), index, receiver, start).run());
+                Some(indexer)
+            }
+            None => None,
+        };
         // No writer takes from the queue: a close finds it gone.
         let (queue, _) = mpsc::unbounded_channel();
         let store = Self {
             shared,
             queue,
+            indexer,
             writable: false,
         };
         Ok((store, recovered.report))
@@ -388,6 +546,14 @@ impl<E: Env> SegStore<E> {
                 return Ok(Put::AlreadyPresent);
             }
         }
+        // What the index holds before its mark is durable: a put of it writes nothing. If
+        // the index can't tell, the frame is written all the same, and the indexer looks
+        // again before it writes the entry.
+        let checked = match self.lookup(id).await {
+            Ok(Lookup::At(_)) => return Ok(Put::AlreadyPresent),
+            Ok(Lookup::Foreign | Lookup::Absent) => true,
+            Err(_) => false,
+        };
         let mut encoded = Vec::new();
         let frame = Frame {
             id,
@@ -401,12 +567,44 @@ impl<E: Env> SegStore<E> {
         let request = Request {
             id,
             frame: encoded,
+            checked,
             answer,
         };
         if self.queue.send(Msg::Put(request)).is_err() {
             return Err(self.writer_gone());
         }
-        answered.await.unwrap_or_else(|_| Err(self.writer_gone()))
+        let answer = answered.await.unwrap_or_else(|_| Err(self.writer_gone()));
+        if planted!(self.shared.options, PutWaitsForIndex)
+            && let Some(indexer) = &self.indexer
+        {
+            let (written, wait) = oneshot::channel();
+            if indexer.send(Flush::Tell(written)).is_ok() {
+                let _ = wait.await;
+            }
+        }
+        answer
+    }
+
+    /// What the index says of `id`, trusted only before the mark it had when the store
+    /// opened: every later frame is in memory. Asks nothing of the index when it holds
+    /// nothing trusted.
+    async fn lookup(&self, id: Hash) -> Result<Lookup, StoreError> {
+        let trusted = self.shared.state().trusted;
+        let trust_any = planted!(self.shared.options, TrustPastMark);
+        let Some(index) = &self.shared.index else {
+            return Ok(Lookup::Absent);
+        };
+        if trusted == Mark::NONE && !trust_any {
+            return Ok(Lookup::Absent);
+        }
+        match index.lookup(id).await.map_err(index_failed)? {
+            Some(found) if found.at.before(trusted) || trust_any => Ok(if found.foreign {
+                Lookup::Foreign
+            } else {
+                Lookup::At(found.at)
+            }),
+            _ => Ok(Lookup::Absent),
+        }
     }
 
     /// The object `id`, if the store holds it.
@@ -417,21 +615,31 @@ impl<E: Env> SegStore<E> {
     /// - [`StoreError::Corrupt`] if its frame fails its checks;
     /// - [`StoreError::Unsupported`] if the store holds it only in a frame this version
     ///   can't read;
-    /// - [`StoreError::Io`] if the disk fails. The store is not poisoned.
+    /// - [`StoreError::Io`] if the disk fails, or the index's store. The store is not
+    ///   poisoned.
     pub async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
-        let (location, file) = {
+        let (in_memory, foreign) = {
             let state = self.shared.state();
             if let Some(stopped) = state.stopped() {
                 return Err(stopped);
             }
-            let Some(&location) = state.objects.get(&id) else {
-                return if state.foreign.contains(&id) {
-                    Err(StoreError::Unsupported { id })
-                } else {
-                    Ok(None)
-                };
-            };
-            (location, state.segments.get(&location.segment).cloned())
+            (state.objects.get(&id).copied(), state.foreign.contains(&id))
+        };
+        let location = match in_memory {
+            Some(location) => location,
+            None => match self.lookup(id).await? {
+                Lookup::At(location) => location,
+                Lookup::Foreign => return Err(StoreError::Unsupported { id }),
+                Lookup::Absent if foreign => return Err(StoreError::Unsupported { id }),
+                Lookup::Absent => return Ok(None),
+            },
+        };
+        let file = {
+            let state = self.shared.state();
+            if let Some(stopped) = state.stopped() {
+                return Err(stopped);
+            }
+            state.segments.get(&location.segment).cloned()
         };
         let corrupt = |why| StoreError::Corrupt {
             id,
@@ -454,12 +662,15 @@ impl<E: Env> SegStore<E> {
     }
 
     /// Closes the store, for every clone: every later put and get fails with
-    /// [`StoreError::Closed`], the puts sent before are written and answered, and the
-    /// segment files are closed. Returns once nothing more will be written, so that another
-    /// store may then open the directory. Closing again, or closing a store poisoned by an
-    /// error, returns as soon as the writer has stopped.
+    /// [`StoreError::Closed`], the puts sent before are written and answered, the entries of
+    /// the frames past the index's mark are written, and the segment files are closed.
+    /// Returns once nothing more will be written, to the segments or to the index, so that
+    /// another store may then open the directory, and the index's store be closed. Closing
+    /// again, or closing a store poisoned by an error, returns as soon as the writer and the
+    /// indexer have stopped: a store poisoned writes nothing more to its index.
     ///
-    /// [`SegStore::contains`] and [`SegStore::stats`] go on answering from memory.
+    /// [`SegStore::contains`] and [`SegStore::stats`] go on answering, from memory and
+    /// from the index while its store is open.
     pub async fn close(&self) {
         self.shared.state().closed = true;
         let (closed, done) = oneshot::channel();
@@ -468,20 +679,35 @@ impl<E: Env> SegStore<E> {
             // same.
             let _ = done.await;
         }
+        if let Some(indexer) = &self.indexer {
+            let (closed, done) = oneshot::channel();
+            if indexer.send(Flush::Close(closed)).is_ok() {
+                // An error says that the indexer stopped: it writes nothing more.
+                let _ = done.await;
+            }
+        }
         self.shared.state().segments.clear();
     }
 
     /// Whether the store holds the object `id`, durably, in a frame it can read. Reads
-    /// memory only.
-    pub fn contains(&self, id: Hash) -> bool {
-        self.shared.state().objects.contains_key(&id)
+    /// memory, then the index.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] if the index's store fails.
+    pub async fn contains(&self, id: Hash) -> Result<bool, StoreError> {
+        if self.shared.state().objects.contains_key(&id) {
+            return Ok(true);
+        }
+        Ok(matches!(self.lookup(id).await?, Lookup::At(_)))
     }
 
-    /// The size of the store. Reads memory only.
+    /// The size of the store. Reads memory only: the objects the index held when the store
+    /// opened, and those found since.
     pub fn stats(&self) -> Stats {
         let state = self.shared.state();
         Stats {
-            objects: state.objects.len() as u64,
+            objects: state.indexed + state.objects.len() as u64,
             segments: state.segments.len() as u64,
             bytes: state.bytes,
         }
@@ -495,6 +721,12 @@ impl<E: Env> SegStore<E> {
             ))))
         })
     }
+}
+
+/// The error of a read that the index's store failed: an error of the disk to the caller,
+/// as the store's own disk errors are, with the store's error as its cause.
+fn index_failed(error: MetaError) -> StoreError {
+    StoreError::io(io::Error::other(error))
 }
 
 /// Why a frame couldn't be read.

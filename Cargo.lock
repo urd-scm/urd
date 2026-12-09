@@ -1150,6 +1150,7 @@ dependencies = [
  "proptest",
  "tokio",
  "urd-env",
+ "urd-meta",
  "urd-segstore",
  "urd-types",
 ]
