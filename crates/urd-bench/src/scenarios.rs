@@ -864,6 +864,58 @@ mod tests {
     const URD_LOG: &str =
         "changeset 1\nauthor B\n\n    last\n\nchangeset 2\nparents x\n\n    empty 3\n";
 
+    fn measure(median_ms: f64) -> Measure {
+        Measure::of(&[Duration::from_secs_f64(median_ms / 1000.0)], None)
+    }
+
+    #[test]
+    fn a_budget_holds_within_its_ratio_and_its_milliseconds() {
+        let read_only = Budget::Ratio {
+            ratio: 2.0,
+            ms: Some(10.0),
+        };
+        let git = measure(4.0);
+        assert_eq!(read_only.holds(&git, &measure(8.0)), Some(true));
+        // Past the ratio, or past the milliseconds within the ratio.
+        assert_eq!(read_only.holds(&git, &measure(9.0)), Some(false));
+        assert_eq!(read_only.holds(&measure(6.0), &measure(11.0)), Some(false));
+        let twice = Budget::Ratio {
+            ratio: 2.0,
+            ms: None,
+        };
+        assert_eq!(twice.holds(&measure(60.0), &measure(110.0)), Some(true));
+        assert_eq!(Budget::None.holds(&git, &measure(1000.0)), None);
+    }
+
+    #[test]
+    fn what_urd_wrote_in_its_repository_is_judged_by_what_the_scenario_lets_it_write() {
+        let cache = "wc/stat-cache";
+        let nothing: &[String] = &[];
+        let meta = ["meta/meta.redb".to_owned()];
+        let both = [meta[0].clone(), cache.to_owned()];
+        assert_eq!(Writes::Any.judge(&both, cache), (true, None));
+        let (kept, note) = Writes::None.judge(nothing, cache);
+        assert_eq!(
+            (kept, note.as_deref()),
+            (true, Some("urd wrote nothing in .urd"))
+        );
+        let (kept, note) = Writes::None.judge(&meta, cache);
+        assert_eq!(
+            (kept, note.as_deref()),
+            (false, Some("urd wrote in .urd: meta/meta.redb"))
+        );
+        let (kept, note) = Writes::NotTheStatCache.judge(&meta, cache);
+        assert_eq!(
+            (kept, note.as_deref()),
+            (true, Some("urd left the stat cache as it was"))
+        );
+        let (kept, note) = Writes::NotTheStatCache.judge(&both, cache);
+        assert_eq!(
+            (kept, note.as_deref()),
+            (false, Some("urd rewrote the stat cache"))
+        );
+    }
+
     #[test]
     fn logs_of_the_same_messages_answer_the_same() {
         assert_eq!(same_log(&ran(GIT_LOG), &ran(URD_LOG), 2), Ok(()));
