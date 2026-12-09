@@ -217,7 +217,11 @@ fn a_content_stored_without_its_info_is_healed_by_a_read_of_its_info() {
             [None]
         );
         objects.take();
-        assert_eq!(engine.content_infos(&[id]).await.unwrap(), [Some(info)]);
+        // Named twice in one call, it is healed once.
+        assert_eq!(
+            engine.content_infos(&[id, id]).await.unwrap(),
+            [Some(info), Some(info)]
+        );
         let log = objects.take();
         assert_eq!(log.gets_of(ObjectType::Content), 1);
         assert_eq!(
