@@ -69,30 +69,49 @@ struct Read<F> {
     scan: Scan,
 }
 
+/// How a store is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// For writing: recovery repairs what it finds, and makes durable what it indexes.
+    Writing,
+    /// For reading only: recovery writes nothing and syncs nothing. A torn tail is left in
+    /// place, as damage, and a last segment whose creation did not finish is left out: the
+    /// next open for writing repairs both. What it indexes need not be durable, as a store
+    /// open for reading answers no put that could rely on it.
+    Reading,
+}
+
 /// Opens the store in `dir`: see the [module documentation](self).
 pub(crate) async fn recover<E: Env>(
     env: &E,
     dir: &Path,
     options: &Options,
+    mode: Mode,
 ) -> Result<Recovered<E>, StoreError> {
     let mut recovering = Recovering {
         env,
         dir: dir.to_path_buf(),
         options,
+        mode,
         state: State::new(),
         report: Recovery::default(),
         active: None,
     };
 
-    let fs = env.fs().clone();
-    let at = recovering.dir.clone();
-    env.blocking(move || make_dir(&fs, &at)).await?;
+    if mode == Mode::Writing {
+        let fs = env.fs().clone();
+        let at = recovering.dir.clone();
+        env.blocking(move || make_dir(&fs, &at)).await?;
+    }
 
     let mut numbers = recovering.list().await?;
     if let Some(&last) = numbers.last()
         && recovering.remove_if_unfinished(last).await?
     {
-        recovering.report.removed = numbers.pop();
+        let unfinished = numbers.pop();
+        if mode == Mode::Writing {
+            recovering.report.removed = unfinished;
+        }
     }
     for (i, &number) in numbers.iter().enumerate() {
         recovering.segment(number, i + 1 == numbers.len()).await?;
@@ -100,9 +119,11 @@ pub(crate) async fn recover<E: Env>(
 
     // Makes durable the removal above, and the entries of segments that an earlier run
     // created but may have stopped before syncing.
-    let fs = env.fs().clone();
-    let at = recovering.dir.clone();
-    env.blocking(move || fs.sync_dir(&at)).await?;
+    if mode == Mode::Writing {
+        let fs = env.fs().clone();
+        let at = recovering.dir.clone();
+        env.blocking(move || fs.sync_dir(&at)).await?;
+    }
 
     let Recovering {
         state,
@@ -129,6 +150,7 @@ struct Recovering<'a, E: Env> {
     env: &'a E,
     dir: PathBuf,
     options: &'a Options,
+    mode: Mode,
     state: State<E>,
     report: Recovery,
     active: Option<Active<E>>,
@@ -152,14 +174,16 @@ impl<E: Env> Recovering<'_, E> {
         Ok(numbers)
     }
 
-    /// Removes the segment `number` if its creation didn't finish: it holds no frame.
+    /// Removes the segment `number` if its creation didn't finish: it holds no frame. Open
+    /// for reading, only says whether it did not.
     async fn remove_if_unfinished(&self, number: u64) -> io::Result<bool> {
         let fs = self.env.fs().clone();
         let path = self.dir.join(segment::file_name(number));
+        let writing = self.mode == Mode::Writing;
         self.env
             .blocking(move || {
                 let unfinished = unfinished(&fs.open(&path, &OpenOptions::read_only())?)?;
-                if unfinished {
+                if unfinished && writing {
                     fs.remove_file(&path)?;
                 }
                 Ok(unfinished)
@@ -171,6 +195,7 @@ impl<E: Env> Recovering<'_, E> {
     async fn segment(&mut self, number: u64, last: bool) -> io::Result<()> {
         let fs = self.env.fs().clone();
         let path = self.dir.join(segment::file_name(number));
+        let writing = self.mode == Mode::Writing;
         let Read {
             file,
             mut len,
@@ -178,7 +203,7 @@ impl<E: Env> Recovering<'_, E> {
             scan,
         } = self
             .env
-            .blocking(move || read_segment(&fs, &path, number, last))
+            .blocking(move || read_segment(&fs, &path, number, last && writing))
             .await?;
         let file = Arc::new(file);
         // Frames beyond this offset are cut away, not indexed.
@@ -193,7 +218,14 @@ impl<E: Env> Recovering<'_, E> {
             }
         }
 
-        if last {
+        if last && !writing {
+            // Left as it is: the frames before a torn tail count, and the tail is damage.
+            if let Tail::Cut(at) | Tail::CutAtFirstDamage(at) =
+                Tail::of(header_ok, &scan, len, &damaged, self.options)
+            {
+                keep = at;
+            }
+        } else if last {
             let tail = Tail::of(header_ok, &scan, len, &damaged, self.options);
             if let Tail::Cut(at) | Tail::CutAtFirstDamage(at) = tail {
                 let cutting = file.clone();
@@ -313,9 +345,15 @@ fn read_all<F: File>(file: &F, len: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Opens the segment at `path`, for writing too if it is the last, reads it and scans it.
-fn read_segment<F: Fs>(fs: &F, path: &Path, number: u64, last: bool) -> io::Result<Read<F::File>> {
-    let options = if last {
+/// Opens the segment at `path`, for writing too if `appended` (the last segment of a store
+/// opened for writing), reads it and scans it.
+fn read_segment<F: Fs>(
+    fs: &F,
+    path: &Path,
+    number: u64,
+    appended: bool,
+) -> io::Result<Read<F::File>> {
+    let options = if appended {
         OpenOptions::read_write()
     } else {
         OpenOptions::read_only()

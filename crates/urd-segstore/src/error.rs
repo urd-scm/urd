@@ -57,6 +57,10 @@ pub enum StoreError {
     /// The store was closed ([`SegStore::close`](crate::SegStore::close)), and refuses every
     /// put and get.
     Closed,
+    /// The store was opened for reading only
+    /// ([`SegStore::open_reading`](crate::SegStore::open_reading)), and refuses every put.
+    /// Nothing was written.
+    ReadOnly,
 }
 
 /// What is wrong with a frame that fails its checks when it is read.
@@ -116,6 +120,7 @@ impl fmt::Display for StoreError {
             ),
             Self::OutOfSegmentNumbers => f.write_str("every segment number is taken"),
             Self::Closed => f.write_str("the store is closed"),
+            Self::ReadOnly => f.write_str("the store was opened for reading only"),
         }
     }
 }
