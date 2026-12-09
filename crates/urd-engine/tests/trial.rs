@@ -59,6 +59,7 @@ fn the_engine_keeps_its_rules_under_the_nemesis() {
             && per_seed(total.lost_races, 3)
             && 2 * total.refused as u64 >= seeds
             && per_seed(total.reads, 15)
+            && per_seed(total.infos, 3)
             && per_seed(total.checks, 5)
             && per_seed(total.questions, 5)
             && per_seed(total.pages, 10)
@@ -118,6 +119,13 @@ fn the_trial_catches_a_log_entry_apart_from_its_move() {
     caught(Bug::LogApart);
 }
 
+/// Caught by a power cut between an info and its content: an info names a content that is not
+/// stored.
+#[test]
+fn the_trial_catches_an_info_written_before_its_content() {
+    caught(Bug::InfoBeforeObject);
+}
+
 /// How many of the seeds catch each deliberate bug, and which; the engine itself first. A
 /// measurement, run by hand: `URD_ENGINE_SEEDS=200 cargo test -p urd-engine --test trial
 /// -- --ignored --nocapture`.
@@ -131,6 +139,7 @@ fn detection_rates() {
         Some(Bug::HeadWithoutCondition),
         Some(Bug::IndexAfterHead),
         Some(Bug::LogApart),
+        Some(Bug::InfoBeforeObject),
     ] {
         let mut total = Stats::default();
         let mut caught = Vec::new();
