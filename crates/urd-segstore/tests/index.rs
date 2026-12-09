@@ -23,8 +23,8 @@ use tokio::time::Instant;
 use urd_env::sim::{CrashMode, DiskFaults, SimEnv};
 use urd_env::{Env, File, Fs, OpenOptions};
 use urd_meta::{
-    Entry, Key, KeyRange, LocalMeta, LocalOptions, MemMeta, MetaBackend, MetaError, Outcome, Read,
-    Txn,
+    Entry, InvalidTxn, Key, KeyRange, LocalMeta, LocalOptions, MemMeta, MetaBackend, MetaError,
+    Outcome, Read, Txn,
 };
 use urd_segstore::{
     Bug, Disagreement, Index, IndexOpen, Options, Put, Rebuild, Recovery, SegStore, StoreError,
@@ -910,6 +910,133 @@ fn a_put_replaces_an_indexed_copy_that_fails_its_checks() {
     });
     assert_eq!(reports.0.scanned, frame_len(300));
     assert_eq!(reports.1.scanned, 0);
+    // The index counts `a` once, though it holds it at its second copy.
+    assert_eq!(reports.1.objects, 2);
+}
+
+#[test]
+fn an_object_stored_again_counts_once() {
+    let (a, b) = (Object::numbered(1, 300), Object::numbered(2, 300));
+    let mut machine = Machine::new(16, DiskFaults::default());
+    let counts = machine.run(move |env| async move {
+        let meta = MemMeta::new();
+        let (store, _) = open(&env, indexed(&meta)).await;
+        put_all(&store, &[a.clone(), b.clone()]).await;
+        store.close().await;
+        // A byte of the payload of `a` flips: a put of `a` writes another copy.
+        let fs = env.fs().clone();
+        env.blocking(move || {
+            let file = fs.open(&segment_path(1), &OpenOptions::read_write())?;
+            file.write_all_at(&[0xff], 16 + 100)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+        let (store, _) = open(&env, indexed(&meta)).await;
+        assert_eq!(a.put(&store).await.unwrap(), Put::Stored);
+        let replaced = store.stats().objects;
+        store.close().await;
+        let (store, reopened) = open(&env, indexed(&meta)).await;
+        let end = store.stats().bytes;
+        store.close().await;
+        // A copy of `b`, which the index holds before its mark, follows the mark.
+        let copy = b.frame();
+        let fs = env.fs().clone();
+        env.blocking(move || {
+            let file = fs.open(&segment_path(1), &OpenOptions::read_write())?;
+            file.write_all_at(&copy, end)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+        let (store, found) = open(&env, indexed(&meta)).await;
+        assert_eq!(found.scanned, frame_len(300));
+        store.close().await;
+        let (store, written) = open(&env, indexed(&meta)).await;
+        check(&store, &[a, b], &[]).await;
+        let stats = store.stats().objects;
+        store.close().await;
+        (replaced, reopened.objects, written.objects, stats)
+    });
+    assert_eq!(counts, (2, 2, 2, 2));
+}
+
+/// A metadata store in memory that refuses its `refused`-th transaction (from 1) as
+/// invalid, which applies nothing and stops nothing, as a store with smaller limits would.
+#[derive(Clone, Debug)]
+struct Refusing {
+    inner: MemMeta,
+    seen: Arc<AtomicI64>,
+    refused: i64,
+}
+
+impl MetaBackend for Refusing {
+    fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
+        let n = self.seen.fetch_add(1, Ordering::SeqCst) + 1;
+        let applied = (n != self.refused).then(|| self.inner.txn(txn));
+        async move {
+            match applied {
+                Some(applied) => applied.await,
+                None => Err(MetaError::Invalid(InvalidTxn::TooManyOps {
+                    count: 1000,
+                    max: 100,
+                })),
+            }
+        }
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Read<Vec<(Key, Entry)>>, MetaError>> + Send {
+        self.inner.scan(range, limit)
+    }
+}
+
+#[test]
+fn a_refused_transaction_of_a_flush_moves_no_mark_past_its_entries() {
+    // 2,500 entries: a flush of three transactions. Each refused in turn.
+    let objects: Vec<Object> = (0..2_500).map(|n| Object::numbered(n, 20)).collect();
+    for refused in 1..=3 {
+        let mut machine = Machine::new(17, DiskFaults::default());
+        let all = objects.clone();
+        let report = machine.run(move |env| async move {
+            let meta = MemMeta::new();
+            let refusing = Refusing {
+                inner: meta.clone(),
+                seen: Arc::default(),
+                refused,
+            };
+            let (store, _) = open(&env, indexed(&refusing)).await;
+            let mut puts = tokio::task::JoinSet::new();
+            for chunk in all.chunks(250) {
+                let (store, chunk) = (store.clone(), chunk.to_vec());
+                puts.spawn(async move { put_all(&store, &chunk).await });
+            }
+            while let Some(done) = puts.join_next().await {
+                done.unwrap();
+            }
+            store.close().await;
+            let (store, report) = open(&env, indexed(&meta)).await;
+            check(&store, &all, &[]).await;
+            store.close().await;
+            report
+        });
+        // Every object is found: the index trusted only entries it holds, or was rebuilt.
+        assert!(
+            matches!(report.index, IndexOpen::Rebuild(_))
+                || report.scanned == 2_500 * frame_len(20),
+            "transaction {refused} refused: {report:?}"
+        );
+    }
 }
 
 /// A metadata store in memory that counts its reads of one key.
