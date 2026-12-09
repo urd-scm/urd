@@ -104,6 +104,8 @@ pub(crate) struct Stats {
     pub(crate) failed_calls: usize,
     pub(crate) checks: usize,
     pub(crate) failed_opens: usize,
+    /// Openings for reading, each checked.
+    pub(crate) reading_opens: usize,
     pub(crate) power_cuts: usize,
     pub(crate) restarts: usize,
     pub(crate) disk_faults: usize,
@@ -118,6 +120,7 @@ impl std::ops::AddAssign<&Stats> for Stats {
         self.failed_calls += other.failed_calls;
         self.checks += other.checks;
         self.failed_opens += other.failed_opens;
+        self.reading_opens += other.reading_opens;
         self.power_cuts += other.power_cuts;
         self.restarts += other.restarts;
         self.disk_faults += other.disk_faults;
@@ -416,6 +419,14 @@ async fn run_host(
     rng: Arc<Mutex<SimRng>>,
 ) -> std::io::Result<()> {
     loop {
+        // What a command that only reads finds at each boot: everything acknowledged, the
+        // repository repaired first if a crash left it to repair.
+        if lock(&record).made
+            && let Some(local) = open_reading(&env, &options, &record).await
+        {
+            check(&local, &record).await;
+            let _ = local.close().await;
+        }
         let Some(local) = open_or_make(&env, &options, &record).await else {
             tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
@@ -454,6 +465,26 @@ async fn open_or_make(env: &SimEnv, options: &Options, record: &Shared) -> Optio
             record.stats.failed_opens += 1;
             if !open_by_the_disk(&error) {
                 record.violation(format!("an opening failed other than by the disk: {error}"));
+            }
+            None
+        }
+    }
+}
+
+/// Opens the repository for reading: `None` if the disk failed.
+async fn open_reading(env: &SimEnv, options: &Options, record: &Shared) -> Option<Local<SimEnv>> {
+    match Local::open_reading(env.clone(), &dir(), options.clone()).await {
+        Ok(local) => {
+            lock(record).stats.reading_opens += 1;
+            Some(local)
+        }
+        Err(error) => {
+            let mut record = lock(record);
+            record.stats.failed_opens += 1;
+            if !open_by_the_disk(&error) {
+                record.violation(format!(
+                    "an opening for reading failed other than by the disk: {error}"
+                ));
             }
             None
         }
