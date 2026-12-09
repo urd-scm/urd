@@ -97,14 +97,14 @@ fn the_trial_catches_a_head_moved_before_its_tree() {
     caught(Bug::HeadBeforeTree);
 }
 
-/// Caught at 3 of the 8 default seeds with `journal` directory syncs, at 5 with `own`: two
-/// clients move one head from the same version, and its log breaks.
+/// Caught at 5 of the 8 default seeds, in both modes of directory syncs: two clients move one
+/// head from the same version, and its log breaks.
 #[test]
 fn the_trial_catches_a_head_moved_without_its_condition() {
     caught(Bug::HeadWithoutCondition);
 }
 
-/// Caught at 8 of the 8 default seeds with `journal` directory syncs, at 7 with `own`: a
+/// Caught at 7 of the 8 default seeds with `journal` directory syncs, at 5 with `own`: a
 /// power cut between the move and the index leaves a head without its index entry.
 #[test]
 fn the_trial_catches_index_entries_written_after_the_head() {
@@ -119,8 +119,8 @@ fn the_trial_catches_a_log_entry_apart_from_its_move() {
     caught(Bug::LogApart);
 }
 
-/// Caught by a power cut between an info and its content: an info names a content that is not
-/// stored.
+/// Caught at 5 of the 8 default seeds, in both modes of directory syncs: a power cut between
+/// an info and its content leaves an info that names a content not stored.
 #[test]
 fn the_trial_catches_an_info_written_before_its_content() {
     caught(Bug::InfoBeforeObject);

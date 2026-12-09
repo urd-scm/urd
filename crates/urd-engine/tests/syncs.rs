@@ -62,6 +62,10 @@ fn a_thousand_contents_in_one_call_make_a_few_syncs() {
                 engine.put_contents(contents.clone()).await.unwrap();
                 step.store(call, Ordering::SeqCst);
             }
+            // Closed once the test read the trace: a close syncs the stores.
+            while go.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             local.close().await.unwrap();
             std::future::pending::<std::io::Result<()>>().await
         }
@@ -75,6 +79,7 @@ fn a_thousand_contents_in_one_call_make_a_few_syncs() {
     go.store(3, Ordering::SeqCst);
     until(&mut sim, &step, 3);
     let again = sim.trace().len();
+    go.store(4, Ordering::SeqCst);
 
     let trace = sim.trace();
     let first = (
@@ -90,8 +95,11 @@ fn a_thousand_contents_in_one_call_make_a_few_syncs() {
          store; put again: {} and {}",
         first.0, first.1, second.0, second.1
     );
-    assert!((1..=20).contains(&first.0), "{first:?}");
-    assert!((1..=12).contains(&first.1), "{first:?}");
+    // Measured: 2 of the store of objects; 19 of the metadata store, which groups at most
+    // 256 transactions in one commit and syncs each commit twice: the thousand infos, then
+    // the thousand aliases, take about five commits each.
+    assert!((1..=4).contains(&first.0), "{first:?}");
+    assert!((1..=24).contains(&first.1), "{first:?}");
     // Found with their records: nothing is written.
     assert_eq!(second, (0, 0));
 }
