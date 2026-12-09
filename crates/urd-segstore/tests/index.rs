@@ -867,6 +867,52 @@ fn a_torn_tail_past_the_mark_is_cut_back_to_it() {
 }
 
 #[test]
+fn a_put_replaces_an_indexed_copy_that_fails_its_checks() {
+    let (a, b) = (Object::numbered(1, 300), Object::numbered(2, 300));
+    let mut machine = Machine::new(14, DiskFaults::default());
+    let meta = MemMeta::new();
+    let kept = meta.clone();
+    let (object, other) = (a.clone(), b.clone());
+    machine.run(move |env| async move {
+        let (store, _) = open(&env, indexed(&kept)).await;
+        put_all(&store, &[object.clone(), other]).await;
+        store.close().await;
+        // A byte of the payload of `a` flips, before the mark: no opening sees it.
+        let fs = env.fs().clone();
+        env.blocking(move || {
+            let file = fs.open(&segment_path(1), &OpenOptions::read_write())?;
+            file.write_all_at(&[0xff], 16 + 100)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+        let (store, report) = open(&env, indexed(&kept)).await;
+        assert_eq!(report.scanned, 0);
+        assert!(matches!(
+            store.get(object.id).await,
+            Err(StoreError::Corrupt { .. })
+        ));
+        // The put finds the copy damaged, and writes another.
+        assert_eq!(object.put(&store).await.unwrap(), Put::Stored);
+        assert_eq!(store.get(object.id).await.unwrap(), Some(object.stored()));
+        std::mem::forget(store);
+    });
+    // The power goes before the new entry is written: the new copy follows the mark.
+    machine.crash();
+    let reports = machine.run(move |env| async move {
+        let (store, crashed) = open(&env, indexed(&meta)).await;
+        check(&store, &[a.clone(), b.clone()], &[]).await;
+        store.close().await;
+        let (store, closed) = open(&env, indexed(&meta)).await;
+        check(&store, &[a, b], &[]).await;
+        store.close().await;
+        (crashed, closed)
+    });
+    assert_eq!(reports.0.scanned, frame_len(300));
+    assert_eq!(reports.1.scanned, 0);
+}
+
+#[test]
 fn a_put_of_an_object_the_index_holds_writes_nothing() {
     let objects: Vec<Object> = (0..4).map(|n| Object::numbered(n, 100)).collect();
     let mut machine = Machine::new(13, DiskFaults::default());
