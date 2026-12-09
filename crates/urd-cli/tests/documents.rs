@@ -472,6 +472,72 @@ fn a_directory_ends_before_a_sibling_whose_name_goes_on_with_a_dot() {
     );
 }
 
+/// `--context` sets how many unchanged lines surround each change, in the three forms of a
+/// patch: between two changesets, against the disk, and in `show`.
+#[test]
+fn a_patch_has_the_context_it_is_asked_for() {
+    let ran = in_sim(|env: SimEnv| async move {
+        let w = PathBuf::from("/w");
+        init(&env, &w).await;
+        for (text, message) in [
+            (&b"1\n2\n3\n4\n5\n6\n7\n"[..], "one"),
+            (b"1\n2\n3\nfour\n5\n6\n7\n", "two"),
+        ] {
+            support::write(&env, &w.join("f"), text).await;
+            let ran = urd(&env, &w, &support::identity(), &["commit", "-m", message]).await;
+            assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        }
+        support::write(&env, &w.join("f"), b"1\n2\n3\nfour\n5\n6\nseven\n").await;
+        let mut ran = Vec::new();
+        for line in [
+            &["diff", "--from", "@~1", "--to", "@", "--context", "1"][..],
+            &["diff", "--context", "1"],
+            &["show", "--context", "1"],
+        ] {
+            ran.push(urd(&env, &w, &no_vars(), line).await);
+        }
+        ran
+    });
+    let head = "diff --git a/f b/f\n--- a/f\n+++ b/f\n";
+    let between = format!("{head}@@ -3,3 +3,3 @@\n 3\n-4\n+four\n 5\n");
+    assert_eq!(ran[0], answered(&between));
+    assert_eq!(
+        ran[1],
+        answered(&format!("{head}@@ -6,2 +6,2 @@\n 6\n-7\n+seven\n"))
+    );
+    assert_eq!(ran[2].exit, Exit::Ok, "{:?}", ran[2]);
+    assert!(
+        ran[2].out.ends_with(&format!("\n\n{between}")),
+        "{:?}",
+        ran[2]
+    );
+}
+
+/// The bytes of a file go under `text` when they are UTF-8, a NUL among them included, and
+/// under `base64` otherwise.
+#[test]
+fn a_file_of_utf8_with_a_nul_is_text() {
+    let ran = in_sim(|env: SimEnv| async move {
+        let w = PathBuf::from("/w");
+        init(&env, &w).await;
+        support::write(&env, &w.join("nul"), b"a\0b").await;
+        support::write(&env, &w.join("bytes"), b"a\xffb").await;
+        let ran = urd(&env, &w, &support::identity(), &["commit", "-m", "x"]).await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        let mut ran = Vec::new();
+        for path in ["@:nul", "@:bytes"] {
+            ran.push(urd(&env, &w, &no_vars(), &["cat", path, "--json"]).await);
+        }
+        ran
+    });
+    let nul: serde_json::Value = serde_json::from_str(&ran[0].out).unwrap();
+    assert_eq!(nul["text"], "a\u{0}b");
+    assert!(nul.get("base64").is_none(), "{nul}");
+    let bytes: serde_json::Value = serde_json::from_str(&ran[1].out).unwrap();
+    assert_eq!(bytes["base64"], "Yf9i");
+    assert!(bytes.get("text").is_none(), "{bytes}");
+}
+
 /// What can't be tracked, in a diff against the disk: a warning a line, and the array
 /// `problems` of the document, as `urd status` writes it; the exit code is 0.
 #[test]

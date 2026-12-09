@@ -127,7 +127,31 @@ fn log_of_a_page_reads_the_page_and_a_person_asks_bounded_pages() {
                 .count();
             (shown, spy.calls())
         });
-        (page_calls, cut, person)
+        // Part of it, for a person who gives a limit over a page.
+        let (limited, _) = counted!(&env, |engine, location| {
+            let spy = Spy::new(&engine, Trick::None);
+            let mut out = Vec::new();
+            let mut warnings = Vec::new();
+            let args = LogArgs {
+                limit: Some(2500),
+                ..LogArgs::default()
+            };
+            log::write(
+                &spy,
+                &location,
+                &args,
+                &mut Parts::new(&mut out),
+                &mut warnings,
+            )
+            .await
+            .unwrap();
+            let shown = String::from_utf8(out)
+                .unwrap()
+                .matches("changeset ")
+                .count();
+            (shown, spy.calls())
+        });
+        (page_calls, cut, (person, limited))
     });
     println!("log --limit 10 on {HISTORY} changesets: {page_calls:?}");
     // The ten changesets, and about a record of the graph for each. Measured: 10 and 12.
@@ -135,11 +159,36 @@ fn log_of_a_page_reads_the_page_and_a_person_asks_bounded_pages() {
     assert!(page_calls.records <= 20, "{page_calls:?}");
     assert!(page_calls.all() <= 30, "{page_calls:?}");
     assert_eq!(cut, 1000);
-    let (shown, calls) = person;
+    let ((shown, calls), (limited, limited_calls)) = person;
     println!("a person's log of {HISTORY} changesets: {calls:?}");
     assert_eq!(shown, HISTORY);
     assert_eq!(calls.history, (HISTORY / PERSON_PAGE) as u64);
     assert_eq!(calls.largest_history, PERSON_PAGE as u64);
+    // A limit of 2,500 is asked in pages of a hundred too, not in pages of the engine's
+    // largest.
+    assert_eq!(limited, 2500);
+    assert_eq!(limited_calls.history, 25, "{limited_calls:?}");
+    assert_eq!(limited_calls.largest_history, PERSON_PAGE as u64);
+}
+
+/// Against the disk the page is cut from the status, not asked of the engine: a limit over
+/// the bound is cut to it there too.
+#[test]
+fn a_limit_over_the_bound_is_cut_against_the_disk() {
+    let document = support::on_real(|env, dir| async move {
+        let w = dir.join("w");
+        init(&env, &w).await;
+        for n in 0..1001 {
+            support::write(&env, &w.join(format!("f{n:04}")), b"x\n").await;
+        }
+        let ran = urd(&env, &w, &no_vars(), &["diff", "--json", "--limit", "5000"]).await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        serde_json::from_str::<serde_json::Value>(&ran.out).unwrap()
+    });
+    let changes = document["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1000);
+    assert_eq!(changes[999]["path"], "f0999");
+    assert_eq!(document["more"], true);
 }
 
 #[test]
