@@ -912,6 +912,63 @@ fn a_put_replaces_an_indexed_copy_that_fails_its_checks() {
     assert_eq!(reports.1.scanned, 0);
 }
 
+/// A metadata store in memory that counts its reads of one key.
+#[derive(Clone, Debug)]
+struct Counting {
+    inner: MemMeta,
+    gets: Arc<AtomicI64>,
+}
+
+impl MetaBackend for Counting {
+    fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
+        self.inner.txn(txn)
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Read<Vec<(Key, Entry)>>, MetaError>> + Send {
+        self.inner.scan(range, limit)
+    }
+}
+
+#[test]
+fn the_index_is_asked_once_per_object_in_a_session() {
+    let objects: Vec<Object> = (0..3).map(|n| Object::numbered(n, 100)).collect();
+    let mut machine = Machine::new(15, DiskFaults::default());
+    let gets = machine.run(move |env| async move {
+        let meta = MemMeta::new();
+        let (store, _) = open(&env, indexed(&meta)).await;
+        put_all(&store, &objects).await;
+        store.close().await;
+        let counting = Counting {
+            inner: meta,
+            gets: Arc::default(),
+        };
+        let (store, _) = open(&env, indexed(&counting)).await;
+        for _ in 0..3 {
+            check(&store, &objects, &[]).await;
+            for object in &objects {
+                assert_eq!(object.put(&store).await.unwrap(), Put::AlreadyPresent);
+            }
+        }
+        store.close().await;
+        counting.gets.load(Ordering::SeqCst)
+    });
+    // One read of the index per object: every later get, contains or put finds the
+    // location in memory.
+    assert_eq!(gets, 3);
+}
+
 #[test]
 fn a_put_of_an_object_the_index_holds_writes_nothing() {
     let objects: Vec<Object> = (0..4).map(|n| Object::numbered(n, 100)).collect();
