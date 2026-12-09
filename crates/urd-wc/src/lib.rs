@@ -266,6 +266,7 @@ pub struct Options {
     admin_dir: String,
     ignore_file: Option<String>,
     settle: Duration,
+    read_budget: u64,
     bug: Planted,
 }
 
@@ -279,6 +280,11 @@ impl Options {
 
     /// The name of the ignore files, by default.
     pub const DEFAULT_IGNORE_FILE: &str = ".urdignore";
+
+    /// How many bytes of the files it reads a status holds at most, by default: the largest
+    /// file it takes, [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN), so that it
+    /// holds no more than reading the files one at a time would.
+    pub const DEFAULT_READ_BUDGET: u64 = urd_types::frame::MAX_PAYLOAD_LEN as u64;
 
     /// The administrative directory: the one at the root named `name`, which a status
     /// leaves out, on the disk and in the base.
@@ -314,6 +320,15 @@ impl Options {
         self
     }
 
+    /// How many bytes of the files it reads a status holds at most: the files of a
+    /// directory that it must read are read several at a time, as many as their lengths, as
+    /// the listing gave them, fit in `bytes`, and at least one, whatever its length.
+    #[must_use]
+    pub fn with_read_budget(mut self, bytes: u64) -> Self {
+        self.read_budget = bytes;
+        self
+    }
+
     /// The name of the administrative directory.
     pub fn admin_dir(&self) -> &str {
         &self.admin_dir
@@ -327,6 +342,11 @@ impl Options {
     /// How long a file must have settled.
     pub fn settle(&self) -> Duration {
         self.settle
+    }
+
+    /// How many bytes of the files it reads a status holds at most.
+    pub fn read_budget(&self) -> u64 {
+        self.read_budget
     }
 
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
@@ -344,6 +364,7 @@ impl Default for Options {
             admin_dir: Self::DEFAULT_ADMIN_DIR.to_owned(),
             ignore_file: Some(Self::DEFAULT_IGNORE_FILE.to_owned()),
             settle: Self::DEFAULT_SETTLE,
+            read_budget: Self::DEFAULT_READ_BUDGET,
             bug: NO_BUG,
         }
     }

@@ -9,8 +9,9 @@
 //! directories still to scan are independent of each other, so up to [`LIST_AT_ONCE`] of
 //! them are listed, on the disk and in the base, at the same time, and then judged one
 //! after the other; the files of a directory that must be read are read up to
-//! [`READ_AT_ONCE`] at the same time, once every entry of the directory is judged, and
-//! their readings judged in the order of names. The answer is sorted at the end, so the
+//! [`READ_AT_ONCE`] at the same time, as many as fit in the budget of bytes
+//! ([`Options::read_budget`](crate::Options::read_budget)), once every entry of the
+//! directory is judged, and their readings judged in the order of names. The answer is sorted at the end, so the
 //! order of the work does not show in it.
 //!
 //! The ignore file of a directory is read as soon as the directory is listed, before any of
@@ -585,18 +586,27 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         self.read_pending(pending, &ignoring, next).await
     }
 
-    /// Reads the files of `pending`, [`READ_AT_ONCE`] at the same time, and judges each in
-    /// order; `ignoring` applies in their directory.
+    /// Reads the files of `pending`, up to [`READ_AT_ONCE`] at the same time and as many as
+    /// fit in the budget of bytes, and judges each in order; `ignoring` applies in their
+    /// directory.
     async fn read_pending(
         &mut self,
         pending: Vec<Pending>,
         ignoring: &Ignoring,
         next: &mut Vec<Job>,
     ) -> Result<(), StatusError<B::Error>> {
-        let env = self.env;
+        let (env, budget) = (self.env, self.options.read_budget());
         let mut pending = pending.into_iter().peekable();
         while pending.peek().is_some() {
-            let batch: Vec<Pending> = pending.by_ref().take(READ_AT_ONCE).collect();
+            // At least one file, whatever its length.
+            let (mut batch, mut bytes) = (Vec::new(), 0_u64);
+            while let Some(file) = pending.next_if(|file: &Pending| {
+                batch.is_empty()
+                    || (batch.len() < READ_AT_ONCE && bytes.saturating_add(file.len) <= budget)
+            }) {
+                bytes = bytes.saturating_add(file.len);
+                batch.push(file);
+            }
             let readings =
                 join_all(batch.iter().map(|file| read(env, &file.at.sys, file.kind))).await;
             for (file, reading) in batch.into_iter().zip(readings) {
@@ -838,6 +848,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             at,
             was,
             kind: found.kind,
+            len: found.len,
         })
     }
 
@@ -959,7 +970,8 @@ async fn fetch<E: Env, B: BaseTree>(
 }
 
 /// How many files of a directory are read at the same time, at most: enough to keep the
-/// disk and the cores busy, few enough to bound the memory and the threads of blocking work.
+/// disk and the cores busy, few enough to bound the threads of blocking work. The memory is
+/// bounded by the budget of bytes.
 const READ_AT_ONCE: usize = 32;
 
 /// A file or a link that the cache does not vouch for, to read.
@@ -969,6 +981,8 @@ struct Pending {
     was: Option<BaseEntry>,
     /// What the listing found: a file or a link.
     kind: EntryKind,
+    /// Its length, as the listing found it.
+    len: u64,
 }
 
 /// The kind of the file of the base `was`, if it is one.
