@@ -825,6 +825,52 @@ fn an_ignore_file_is_read_once_per_status_and_never_trusted() {
     }
 }
 
+/// Directories are listed at the same time, not one after the other: on a disk whose every
+/// operation takes 1 ms, a status of 32 directories whose files the cache vouches for takes
+/// far less simulated time than 32 listings in a row, of 4 operations each.
+#[test]
+fn directories_are_listed_at_the_same_time() {
+    let mut sim = SimBuilder::new(6)
+        .epoch(support::epoch())
+        .duration(Duration::from_hours(1))
+        .tick(Duration::from_millis(1))
+        .build();
+    sim.client("c", |env| async move {
+        let mut wc = sim_wc(env);
+        wc.options = Options::default().with_settle(Duration::from_secs(1));
+        for d in 0..32 {
+            for f in 0..2 {
+                wc.write(&format!("d{d:02}/f{f}"), format!("file {d} {f}").as_bytes());
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut cache = StatCache::new();
+        let first = wc
+            .status(&MemBase::new(), &ExcludeNothing, &mut cache)
+            .await;
+        assert_eq!(first.stats.read, 64);
+        let start = tokio::time::Instant::now();
+        let status = wc
+            .status(&MemBase::new(), &ExcludeNothing, &mut cache)
+            .await;
+        let took = start.elapsed();
+        assert_eq!((status.stats.trusted, status.stats.dirs), (64, 33));
+        assert!(took < Duration::from_millis(33 * 4 / 4), "{took:?}");
+        Ok(())
+    })
+    .unwrap();
+    let ms = Duration::from_millis(1);
+    let slow = DiskFaults {
+        min_latency: ms,
+        max_latency: ms,
+        min_sync_latency: ms,
+        max_sync_latency: ms,
+        ..DiskFaults::default()
+    };
+    sim.set_disk_faults("c", slow).unwrap();
+    sim.run().unwrap();
+}
+
 /// Files that have not settled are read at the same time, not one after the other: on a
 /// disk whose every operation takes 1 ms, a status that reads 64 new files takes far less
 /// simulated time than 64 readings one after the other, of 6 operations each or more.
