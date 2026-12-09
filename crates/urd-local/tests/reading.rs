@@ -160,7 +160,8 @@ fn a_repository_left_by_a_crash_is_repaired_before_it_is_read() {
     );
     assert_eq!((&found, &again), (&expected, &expected));
     // The first opening repaired what the crash left; the second found nothing to repair.
-    assert!(!writes_between(&machine, "/first", "/second").is_empty());
+    let repair = writes_between(&machine, "/first", "/second");
+    assert!(!repair.is_empty(), "nothing was repaired");
     assert_eq!(
         writes_between(&machine, "/second", "/end"),
         Vec::<String>::new()

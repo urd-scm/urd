@@ -82,6 +82,24 @@
 //! directory that is no repository leaves an empty `lock` in it, as the lock is taken before
 //! anything is read.
 //!
+//! # Reading only
+//!
+//! [`Local::open`] opens both stores for writing, and that writes and syncs even when the
+//! command then only reads: the metadata store marks its file as in use and clears the mark
+//! at the close, and the store of objects syncs its last segment and its directory.
+//! [`Local::open_reading`] is for a command that writes nothing. It takes the lock and reads
+//! `format` as `open` does, then opens both stores for reading only
+//! ([`LocalMeta::open_reading`], [`SegStore::open_reading`]): after a clean close it writes
+//! no byte and syncs nothing, and every write is refused ([`CallError::ReadOnly`] for an
+//! object or a record, [`urd_meta::MetaError::ReadOnly`] for a transaction).
+//!
+//! A repository that a crash left is repaired first: its metadata store, marked as in use,
+//! does not open for reading, so both stores are opened for writing, which repairs them
+//! (see [`SegStore::open`] for the store of objects), closed, and opened for reading. The
+//! metadata store's mark says enough for both: a process that wrote to either opened the
+//! metadata store for writing, which marked it, and its clean close clears the mark only
+//! once the store of objects is closed, every put answered or failed.
+//!
 //! # Objects and records
 //!
 //! [`Local`] is an [`ObjectBackend`]. An object is a frame of the store of objects, and its
@@ -182,6 +200,8 @@ impl<E: Env> Clone for Local<E> {
 struct Inner<E: Env> {
     dir: PathBuf,
     stores: Stores<E>,
+    /// Whether it was opened for writing: one opened for reading refuses every write.
+    writable: bool,
     closed: AtomicBool,
     /// Asks the keeper of the lock to close the stores and free the lock. Dropped with the
     /// last clone, which asks the same.
@@ -223,6 +243,38 @@ impl<E: Env> Stores<E> {
                 Err(OpenError::Meta {
                     file: meta_dir.join(urd_meta::LOCAL_FILE),
                     half_made,
+                    error,
+                })
+            }
+        }
+    }
+
+    /// Opens the stores of the repository in `dir` for reading only, if it was closed
+    /// cleanly: `None` if a crash left its metadata store to repair. Writes nothing.
+    async fn open_reading(
+        env: &E,
+        dir: &Path,
+        options: &Options,
+    ) -> Result<Option<Self>, OpenError> {
+        let meta_dir = dir.join(META_DIR);
+        let meta_error = |error| OpenError::Meta {
+            file: meta_dir.join(urd_meta::LOCAL_FILE),
+            half_made: false,
+            error,
+        };
+        let opened = LocalMeta::open_reading(env.clone(), &meta_dir, Options::meta()).await;
+        let Some(meta) = opened.map_err(meta_error)? else {
+            return Ok(None);
+        };
+        let objects_dir = dir.join(OBJECTS_DIR);
+        match SegStore::open_reading(env.clone(), &objects_dir, options.objects()).await {
+            Ok((objects, _recovery)) => Ok(Some(Self { objects, meta })),
+            Err(error) => {
+                // The error to report is the first one.
+                let _ = meta.close().await;
+                Err(OpenError::Objects {
+                    dir: objects_dir,
+                    half_made: false,
                     error,
                 })
             }
@@ -309,7 +361,7 @@ impl<E: Env> Local<E> {
             let _ = stores.close().await;
             return Err(error);
         }
-        Ok(Self::start(dir, stores, lock))
+        Ok(Self::start(dir, stores, lock, true))
     }
 
     /// Opens the repository in `dir`.
@@ -329,7 +381,58 @@ impl<E: Env> Local<E> {
         if planted!(options, StoresBeforeLock) {
             return Self::open_stores_first(env, dir, options).await;
         }
-        let lock = match lock::take(&env, dir, options.lock_wait()).await {
+        let lock = Self::locked(&env, dir, &options).await?;
+        let stores = Stores::open(&env, dir, &options, false).await?;
+        Ok(Self::start(dir, stores, lock, true))
+    }
+
+    /// Opens the repository in `dir` for reading only, for a command that writes nothing:
+    /// see the [crate documentation](crate#reading-only).
+    ///
+    /// Spawns tasks with `tokio::spawn`, so it must run inside a tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Local::open`].
+    pub async fn open_reading(env: E, dir: &Path, options: Options) -> Result<Self, OpenError> {
+        let lock = Self::locked(&env, dir, &options).await?;
+        let stores = match Stores::open_reading(&env, dir, &options).await? {
+            Some(stores) => stores,
+            None if planted!(options, ReadingWithoutRepair) => {
+                return Err(OpenError::Meta {
+                    file: dir.join(META_DIR).join(urd_meta::LOCAL_FILE),
+                    half_made: false,
+                    error: urd_meta::MetaError::Corrupt("left by a crash".to_owned()),
+                });
+            }
+            None => {
+                // A crash left the repository to repair: an open for writing repairs both
+                // stores, and a close leaves them clean for reading.
+                let stores = Stores::open(&env, dir, &options, false).await?;
+                stores.objects.close().await;
+                stores.meta.close().await.map_err(|error| OpenError::Meta {
+                    file: dir.join(META_DIR).join(urd_meta::LOCAL_FILE),
+                    half_made: false,
+                    error,
+                })?;
+                Stores::open_reading(&env, dir, &options)
+                    .await?
+                    .ok_or_else(|| OpenError::Meta {
+                        file: dir.join(META_DIR).join(urd_meta::LOCAL_FILE),
+                        half_made: false,
+                        error: urd_meta::MetaError::Corrupt(
+                            "the store needs a repair again right after one".to_owned(),
+                        ),
+                    })?
+            }
+        };
+        Ok(Self::start(dir, stores, lock, false))
+    }
+
+    /// Takes the lock of the repository in `dir`, and checks its format and that both its
+    /// stores are there.
+    async fn locked(env: &E, dir: &Path, options: &Options) -> Result<LockOf<E>, OpenError> {
+        let lock = match lock::take(env, dir, options.lock_wait()).await {
             Ok(lock) => lock,
             Err(Refused::Failed(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(OpenError::NotARepository {
@@ -363,8 +466,7 @@ impl<E: Env> Local<E> {
             }
             Some(_) => {}
         }
-        let stores = Stores::open(&env, dir, &options, false).await?;
-        Ok(Self::start(dir, stores, lock))
+        Ok(lock)
     }
 
     /// [`Local::open`] with the deliberate bug that opens the stores before it takes the
@@ -372,17 +474,18 @@ impl<E: Env> Local<E> {
     async fn open_stores_first(env: E, dir: &Path, options: Options) -> Result<Self, OpenError> {
         let stores = Stores::open(&env, dir, &options, false).await?;
         let lock = take_lock(&env, dir, &options).await?;
-        Ok(Self::start(dir, stores, lock))
+        Ok(Self::start(dir, stores, lock, true))
     }
 
-    /// The repository over `stores`, whose lock is `lock`.
-    fn start(dir: &Path, stores: Stores<E>, lock: LockOf<E>) -> Self {
+    /// The repository over `stores`, whose lock is `lock`, open for writing if `writable`.
+    fn start(dir: &Path, stores: Stores<E>, lock: LockOf<E>, writable: bool) -> Self {
         let (keeper, asked) = mpsc::unbounded_channel();
         tokio::spawn(keep(stores.clone(), lock, asked));
         Self {
             inner: Arc::new(Inner {
                 dir: dir.to_path_buf(),
                 stores,
+                writable,
                 closed: AtomicBool::new(false),
                 keeper,
             }),
@@ -414,6 +517,15 @@ impl<E: Env> Local<E> {
         }
         // An error says that the keeper stopped without answering, with its runtime.
         closed.await.unwrap_or(Ok(()))
+    }
+
+    /// Fails once the repository is closed, or if it was opened for reading.
+    fn check_writable(&self) -> Result<(), StoreError> {
+        self.check_open()?;
+        if !self.inner.writable {
+            return Err(StoreError::failed(CallError::ReadOnly));
+        }
+        Ok(())
     }
 
     /// Fails once the repository is closed.
@@ -483,7 +595,7 @@ impl<E: Env> ObjectBackend for Local<E> {
     /// checks its id before anything reaches the disk, and answers once it is durable there.
     async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
         check_length(ty, id, &bytes)?;
-        self.check_open()?;
+        self.check_writable()?;
         match self.inner.stores.objects.put(id, ty.tag(), &bytes).await {
             Ok(urd_segstore::Put::Stored) => Ok(Put::Stored),
             Ok(urd_segstore::Put::AlreadyPresent) => Ok(Put::AlreadyThere),
@@ -524,7 +636,7 @@ impl<E: Env> ObjectBackend for Local<E> {
     /// value is read, once durable, and compared.
     async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
         check_record(&key, &value)?;
-        self.check_open()?;
+        self.check_writable()?;
         let meta = &self.inner.stores.meta;
         let stored = record_key(&key);
         let txn = Txn::new(

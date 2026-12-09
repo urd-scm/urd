@@ -103,4 +103,7 @@ pub enum Bug {
     ObjectBeforeSync,
     /// [`Local::open`](crate::Local::open) opens the stores before it takes the lock.
     StoresBeforeLock,
+    /// [`Local::open_reading`](crate::Local::open_reading) does not repair what a crash
+    /// left, and fails where it must answer.
+    ReadingWithoutRepair,
 }
