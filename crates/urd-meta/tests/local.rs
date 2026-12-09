@@ -924,6 +924,119 @@ fn a_store_made_in_new_directories_keeps_its_first_answer_after_a_power_cut() {
     }
 }
 
+async fn open_reading<E: Env>(env: &E) -> Result<Option<LocalMeta<E>>, MetaError> {
+    LocalMeta::open_reading(env.clone(), &dir(), LocalOptions::default()).await
+}
+
+/// The events of `trace` between `from` and `to` that change the disk or wait on it.
+fn writes(trace: &Trace, from: usize, to: usize) -> Vec<String> {
+    trace.events()[from..to]
+        .iter()
+        .filter(|event| event.kind == EventKind::Disk)
+        .filter(|event| {
+            [
+                "write ",
+                "set_len ",
+                "sync ",
+                "sync_dir ",
+                "rename ",
+                "remove_",
+            ]
+            .iter()
+            .any(|word| event.detail.starts_with(word))
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[test]
+fn a_store_closed_cleanly_opens_for_reading_without_a_write_or_a_sync() {
+    let mut sim = Sim::new(21);
+    sim.client("test", |env| async move {
+        let meta = open(&env).await.map_err(io_error)?;
+        meta.txn(put(b"k", b"v")).await.map_err(io_error)?;
+        let before = everything(&meta).await.map_err(io_error)?;
+        meta.close().await.map_err(io_error)?;
+        mark(&env, "/before")?;
+        let reader = open_reading(&env)
+            .await
+            .map_err(io_error)?
+            .ok_or_else(|| io_error("a store closed cleanly opens for reading"))?;
+        let read = everything(&reader).await.map_err(io_error)?;
+        if read != before {
+            return Err(io_error(format!("before {before:?}, read {read:?}")));
+        }
+        match reader.txn(put(b"j", b"")).await {
+            Err(MetaError::ReadOnly) => {}
+            other => return Err(io_error(format!("a write answered {other:?}"))),
+        }
+        reader.close().await.map_err(io_error)?;
+        mark(&env, "/after")?;
+        // Reading left the store as it was: it opens for writing, and goes on.
+        let meta = open(&env).await.map_err(io_error)?;
+        let next = meta.txn(put(b"j", b"")).await.map_err(io_error)?;
+        if next != (Outcome::Committed { revision: 2 }) {
+            return Err(io_error(format!("the revision went on as {next:?}")));
+        }
+        meta.close().await.map_err(io_error)
+    })
+    .unwrap();
+    sim.run().unwrap();
+    let trace = sim.trace();
+    let before = find(&trace, 0, |e| e.starts_with("create_dir_all /before "));
+    let after = find(&trace, before, |e| e.starts_with("create_dir_all /after "));
+    assert!(
+        !file_events(&trace, before, after).is_empty(),
+        "the store was not read"
+    );
+    assert_eq!(writes(&trace, before, after), Vec::<String>::new());
+}
+
+#[test]
+fn a_store_left_by_a_crash_needs_the_open_that_repairs_it() {
+    in_sim(22, |env| async move {
+        let meta = open(&env).await.map_err(text)?;
+        meta.txn(put(b"k", b"v")).await.map_err(text)?;
+        // Dropped without a close, as a crash would leave it.
+        drop(meta);
+        if open_reading(&env).await.map_err(text)?.is_some() {
+            return Err("a store left by a crash opened for reading".to_owned());
+        }
+        let meta = open(&env).await.map_err(text)?;
+        let found = meta.get(b"k").await.map_err(text)?.value;
+        if found.map(|entry| entry.value) != Some(b"v".to_vec()) {
+            return Err("the repair lost the answered commit".to_owned());
+        }
+        meta.close().await.map_err(text)?;
+        let reader = open_reading(&env)
+            .await
+            .map_err(text)?
+            .ok_or("a store repaired and closed opens for reading")?;
+        let found = reader.get(b"k").await.map_err(text)?.value;
+        reader.close().await.map_err(text)?;
+        if found.map(|entry| entry.value) != Some(b"v".to_vec()) {
+            return Err("reading lost the answered commit".to_owned());
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_store_that_is_missing_does_not_open_for_reading() {
+    in_sim(23, |env| async move {
+        if open_reading(&env).await.map_err(text)?.is_some() {
+            return Err("a missing store opened for reading".to_owned());
+        }
+        // Nor is anything made for it.
+        if env.fs().metadata(&dir()).is_ok() {
+            return Err("reading made the store's directory".to_owned());
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// The index of the first event at or after `from` that `is_it` picks.
 fn find(trace: &Trace, from: usize, is_it: impl Fn(&str) -> bool) -> usize {
     trace.events()[from..]
