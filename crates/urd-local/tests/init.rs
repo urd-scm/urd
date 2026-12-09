@@ -177,12 +177,12 @@ fn moments() -> Vec<(&'static str, String)> {
             format!("open {} ", display(&repo().join("format"))),
         ),
         (
-            "open the store of objects",
-            format!("create_dir_all {} ", display(&repo().join("objects"))),
-        ),
-        (
             "open the metadata store",
             format!("create_dir_all {} ", display(&repo().join("meta"))),
+        ),
+        (
+            "open the store of objects",
+            format!("create_dir_all {} ", display(&repo().join("objects"))),
         ),
         ("write the draft", format!("open {draft} ")),
         ("sync the draft", format!("sync {draft} ")),
@@ -191,8 +191,8 @@ fn moments() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// The steps in which the stores open: after the store of objects began, until the mark
-/// is written.
+/// The steps in which the stores open: after the metadata store began, until the mark is
+/// written.
 const OPENING_STORES: std::ops::RangeInclusive<usize> = 5..=6;
 
 /// The step of `init` in which the power cut of `trace` landed: the number of moments
