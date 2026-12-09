@@ -768,6 +768,51 @@ mod tests {
         assert!(!odd.vouches_for(&now, dir, Duration::MAX, none));
     }
 
+    /// A cache of `entries`, read in the boot `n`.
+    fn cache(n: u8, entries: &[(&str, Entry)]) -> StatCache {
+        let mut cache = StatCache::new();
+        let entries = entries
+            .iter()
+            .map(|(path, entry)| (RepoPath::new(*path).unwrap(), *entry))
+            .collect();
+        cache.replace(entries, Some(boot(n)));
+        cache
+    }
+
+    #[test]
+    fn a_cache_gains_by_a_settled_entry_a_path_gone_or_another_boot() {
+        let (old, settled, unsettled) = (checked_at(2000), checked_at(3000), checked_at(1100));
+        let before = cache(1, &[("a", old), ("b", old)]);
+        // The same: nothing gained.
+        assert!(!before.gains_over(&before, SETTLE));
+        // An entry read again, or a new one, whose file has not settled: the next status
+        // reads that file again anyway.
+        let changed = cache(1, &[("a", unsettled), ("b", old)]);
+        assert!(!changed.gains_over(&before, SETTLE));
+        let added = cache(1, &[("a", old), ("ab", unsettled), ("b", old)]);
+        assert!(!added.gains_over(&before, SETTLE));
+        // An entry whose file has settled since it was last checked, new or read again.
+        let changed = cache(1, &[("a", settled), ("b", old)]);
+        assert!(changed.gains_over(&before, SETTLE));
+        let added = cache(1, &[("a", old), ("b", old), ("c", settled)]);
+        assert!(added.gains_over(&before, SETTLE));
+        // A path gone.
+        let gone = cache(1, &[("b", old)]);
+        assert!(gone.gains_over(&before, SETTLE));
+        let gone = cache(1, &[("a", old)]);
+        assert!(gone.gains_over(&before, SETTLE));
+        // Another boot, or one that can't be told.
+        let other = cache(2, &[("a", old), ("b", old)]);
+        assert!(other.gains_over(&before, SETTLE));
+        let mut unknown = before.clone();
+        unknown.boot = None;
+        assert!(unknown.gains_over(&before, SETTLE));
+        // From an empty cache, in the same boot: only settled entries gain.
+        let empty = cache(1, &[]);
+        assert!(!cache(1, &[("a", unsettled)]).gains_over(&empty, SETTLE));
+        assert!(cache(1, &[("a", settled)]).gains_over(&empty, SETTLE));
+    }
+
     #[test]
     fn an_entry_with_an_id_vouches_only_for_that_file_whatever_its_directory() {
         let none = NO_BUG;
