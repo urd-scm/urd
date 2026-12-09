@@ -425,6 +425,41 @@ fn line(top: &Path, n: usize) -> Result<(), Failure> {
     .await)
 }
 
+/// Removes the index of the store of objects of the urd repository whose working copy is
+/// `top`, from its metadata store: the next command scans every segment, and one that
+/// opens the repository for writing writes the index again. No urd may run meanwhile.
+///
+/// # Errors
+///
+/// If the repository's metadata store is missing, or fails.
+pub fn remove_index(top: &Path) -> Result<(), Failure> {
+    let meta = top
+        .join(urd_cli::repository::DIR_NAME)
+        .join(urd_cli::repo::STORE_DIR)
+        .join(urd_local::META_DIR);
+    if !os::exists(&meta.join(urd_meta::LOCAL_FILE)) {
+        return Err(Failure::Urd(format!(
+            "no metadata store in {}",
+            meta.display()
+        )));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| Failure::io("start a runtime for", &meta, error))?;
+    let failed = |error: urd_meta::MetaError| Failure::Urd(error.to_string());
+    runtime.block_on(async {
+        let options = urd_meta::LocalOptions::default();
+        let store = urd_meta::LocalMeta::open(RealEnv::new(), &meta, options)
+            .await
+            .map_err(failed)?;
+        let index = urd_segstore::Index::new(store.clone(), urd_local::OBJECT_INDEX_PREFIX);
+        let removed = index.remove().await;
+        let closed = store.close().await;
+        removed.and(closed).map_err(failed)
+    })
+}
+
 /// The urd side of `data` with `megabytes` MiB more of objects in its store, made once in
 /// `dir` and reused when it was made for the same shape and size.
 ///

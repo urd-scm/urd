@@ -33,7 +33,7 @@ pub const DEFAULT: &[&str] = &[
 ];
 
 /// The scenarios that run only when named: they make large data of their own.
-pub const NAMED_ONLY: &[&str] = &["open-size"];
+pub const NAMED_ONLY: &[&str] = &["open-size", "rebuild"];
 
 /// The processes of the scenario `parallel`.
 pub const PARALLEL: usize = 8;
@@ -167,6 +167,7 @@ pub fn run(ctx: &Ctx<'_>, name: &str) -> Result<Vec<Row>, Failure> {
         "settle-costs" => settle_costs(ctx),
         "commit" => commit(ctx).map(one),
         "open-size" => open_size(ctx),
+        "rebuild" => rebuild(ctx),
         _ => {
             let simple =
                 simple(ctx, name).ok_or_else(|| Failure::Usage(format!("no scenario {name}")))?;
@@ -842,6 +843,117 @@ fn open_size(ctx: &Ctx<'_>) -> Result<Vec<Row>, Failure> {
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// What an opening costs when the index of the store of objects is missing, on stores of
+/// the sizes asked: the index is removed before each run. A command that only reads
+/// (`urd log --limit 1`) scans every segment in memory, and must write nothing; a command
+/// that writes (`urd commit` with nothing to commit) scans every segment and writes the
+/// index again as it closes. The same commit with the index there, for the difference.
+fn rebuild(ctx: &Ctx<'_>) -> Result<Vec<Row>, Failure> {
+    let mut rows = Vec::new();
+    for &megabytes in &ctx.options.sizes {
+        let data = data::padded(&ctx.options.dir, ctx.data, megabytes)?;
+        let log = ctx.tools.urd(&data, &data.urd, &["log", "--limit", "1"]);
+        let commit = ctx
+            .tools
+            .urd(&data, &data.urd, &["commit", "-m", "nothing"]);
+        let store = data.urd.join(".urd");
+        let cache = store.join("wc").join("stat-cache");
+        let (mut read, mut written, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+        let mut wrote = Vec::new();
+        for run in 0..ctx.options.warmup + ctx.options.runs {
+            data::remove_index(&data.urd)?;
+            let before =
+                os::looks(&store).map_err(|error| Failure::io("look at", &store, error))?;
+            let ran = data::must(&log)?;
+            let after = os::looks(&store).map_err(|error| Failure::io("look at", &store, error))?;
+            wrote.extend(changed(&before, &after, &store));
+            let rebuilt = {
+                data::remove_index(&data.urd)?;
+                nothing_to_commit(&commit)?
+            };
+            let indexed = nothing_to_commit(&commit)?;
+            if run >= ctx.options.warmup {
+                read.push(ran.wall);
+                written.push(rebuilt);
+                kept.push(indexed);
+            }
+        }
+        let mut row = solo(&format!("rebuild-read-{megabytes}mb"), &log.shown(), &read);
+        let (holds, note) = Writes::None.judge(&wrote, &shown(&cache, &store));
+        row.notes.extend(note);
+        if !holds {
+            row.holds = Some(false);
+        }
+        row.notes
+            .push("the index removed before each run: every segment scanned".to_owned());
+        rows.push(row);
+        let mut row = solo(
+            &format!("rebuild-write-{megabytes}mb"),
+            &commit.shown(),
+            &written,
+        );
+        row.notes
+            .push("the index removed before each run: scanned, and written again".to_owned());
+        rows.push(row);
+        let mut row = solo(
+            &format!("indexed-write-{megabytes}mb"),
+            &commit.shown(),
+            &kept,
+        );
+        row.notes
+            .push("the same commit, the index there".to_owned());
+        rows.push(row);
+        let objects: u64 = os::looks(&store.join("store").join("objects"))
+            .map_err(|error| Failure::io("look at", &store, error))?
+            .values()
+            .map(|look| look.len)
+            .sum();
+        for row in rows.iter_mut().rev().take(3) {
+            row.notes
+                .push(format!("store of objects: {} MiB", objects >> 20));
+        }
+    }
+    Ok(rows)
+}
+
+/// The files of `store` that differ between `before` and `after`, as they are shown.
+fn changed(
+    before: &std::collections::BTreeMap<std::path::PathBuf, os::Look>,
+    after: &std::collections::BTreeMap<std::path::PathBuf, os::Look>,
+    store: &Path,
+) -> Vec<String> {
+    after
+        .iter()
+        .filter(|(path, look)| before.get(*path) != Some(look))
+        .map(|(path, _)| shown(path, store))
+        .chain(
+            before
+                .keys()
+                .filter(|path| !after.contains_key(*path))
+                .map(|path| shown(path, store)),
+        )
+        .collect()
+}
+
+/// Runs `commit`, which must find nothing to commit, and gives its time.
+fn nothing_to_commit(commit: &Line) -> Result<Duration, Failure> {
+    let ran = os::run(commit).map_err(|error| Failure::Tool {
+        line: commit.shown(),
+        why: error.to_string(),
+    })?;
+    if ran.ok || !ran.err_text().contains("nothing to commit") {
+        return Err(Failure::Tool {
+            line: commit.shown(),
+            why: format!(
+                "it must find nothing to commit: exit {:?}: {}",
+                ran.code,
+                ran.err_text().trim()
+            ),
+        });
+    }
+    Ok(ran.wall)
 }
 
 #[cfg(test)]

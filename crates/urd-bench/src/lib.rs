@@ -54,6 +54,7 @@
 //! | `settle-costs` | | `sync -f`, a mark of the file system's clock | none: what a sooner trust would cost |
 //! | `commit` | `git commit -a` | `urd commit` | 2x git: ten files written just before |
 //! | `open-size` | | `urd log --limit 1` on larger stores (`--sizes`) | none; runs only when named |
+//! | `rebuild` | | on the same stores, the index removed before each run: `urd log --limit 1` (scans every segment, writes nothing), `urd commit` with nothing to commit (scans, and writes the index again); and that commit with the index there | none, but the log writes nothing; runs only when named |
 //!
 //! "Writes nothing" is checked on the files of `.urd`: their lengths and times, before and
 //! after the timed runs.
@@ -103,7 +104,7 @@ pub struct Options {
     pub git: PathBuf,
     /// Where the data is made.
     pub dir: PathBuf,
-    /// The sizes of the stores of `open-size`, in MiB.
+    /// The sizes of the stores of `open-size` and `rebuild`, in MiB.
     pub sizes: Vec<u64>,
 }
 
@@ -184,9 +185,9 @@ urd-bench [SCENARIO]... [OPTIONS]
 
 Times the same commands of urd and git on the same repositories.
 
-Scenarios (all but open-size when none is named):
+Scenarios (all but open-size and rebuild when none is named):
   start open log show cat ls status diff status-dirty status-fresh parallel
-  settle-costs commit open-size
+  settle-costs commit open-size rebuild
 
 Options:
   --files N      files in the working copy (10000)
@@ -197,7 +198,7 @@ Options:
   --urd PATH     the urd to run (the one beside this program)
   --git PATH     the git to run (git, on the path)
   --dir PATH     where the data is made (bench/ in this program's target directory)
-  --sizes MB,..  the sizes of the stores of open-size (10,100,1000)
+  --sizes MB,..  the sizes of the stores of open-size and rebuild (10,100,1000)
 ";
 
 /// Reads the command line `args`, without the program's name.

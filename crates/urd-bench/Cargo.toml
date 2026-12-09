@@ -20,6 +20,10 @@ tokio = { workspace = true, features = ["rt"] }
 urd-cli = { path = "../urd-cli" }
 urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true
+# To remove the index of the store of objects from the metadata store, for `rebuild`.
+urd-local = { path = "../urd-local" }
+urd-meta.workspace = true
+urd-segstore.workspace = true
 urd-types.workspace = true
 
 [lints]
