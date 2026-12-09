@@ -6,8 +6,8 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use urd_engine::{
-    ChangesPage, Created, Error, Failure, FilesPage, Found, HistoryPage, Listing, RepoApi,
-    Workspace, WorkspaceName,
+    ChangesPage, ContentInfo, Created, Error, Failure, FilesPage, Found, HistoryPage, Listing, Oid,
+    RepoApi, Workspace, WorkspaceName,
 };
 use urd_meta::MetaError;
 use urd_types::changeset::{Changeset, Person, Timestamp};
@@ -161,6 +161,17 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
     async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
         self.count(|calls| calls.read_content += 1);
         self.inner.read_content(id).await
+    }
+
+    // What is known of contents without reading them, which no command asks yet: passed on,
+    // not counted.
+
+    async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
+        self.inner.content_infos(ids).await
+    }
+
+    async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
+        self.inner.contents_of_git_blobs(blobs).await
     }
 
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
