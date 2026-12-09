@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::fmt;
 
-use urd_derive::DeriveError;
+use urd_derive::{ContentError, DeriveError};
 use urd_meta::MetaError;
 use urd_store::StoreError;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
@@ -197,6 +197,12 @@ pub enum Damage {
         /// What the reader found.
         error: ReadError,
     },
+    /// A record of a content, its info or the alias of its git blob id, does not decode, or
+    /// contradicts the bytes of the content; or the store gave a content's id other bytes;
+    /// or two contents have one git blob id, which only a break of SHA-1 past its detection
+    /// of collision attacks can make (then both are stored with their infos, and the alias
+    /// stays with the first). [`ContentError`] says which.
+    Content(ContentError),
     /// The store of objects gave what it can't hold: an object of another type under an
     /// id, an object that does not decode, or a refusal of what the engine checked first.
     Objects(StoreError),
@@ -265,6 +271,15 @@ impl Error {
                 Self::damaged(Damage::Meta(error))
             }
             _ => Self::Failed(Failure::Meta(error)),
+        }
+    }
+
+    /// A failure of a read or a write of the records of contents: the store's failure, or
+    /// damage.
+    pub(crate) fn content(error: ContentError) -> Self {
+        match error {
+            ContentError::Store(error) => Self::objects(error),
+            error => Self::damaged(Damage::Content(error)),
         }
     }
 
@@ -431,6 +446,7 @@ impl fmt::Display for Damage {
         match self {
             Self::State(error) => error.fmt(f),
             Self::Derived(error) => error.fmt(f),
+            Self::Content(error) => error.fmt(f),
             Self::Tree { root, error } => write!(f, "the tree {root}: {error}"),
             Self::ChangeList { top, error } => {
                 write!(f, "the list of file changes {top}: {error}")
@@ -461,6 +477,7 @@ impl StdError for Damage {
         match self {
             Self::State(error) => Some(error),
             Self::Derived(error) => Some(error),
+            Self::Content(error) => Some(error),
             Self::Tree { error, .. } | Self::ChangeList { error, .. } => Some(error),
             Self::Objects(error) => Some(error),
             Self::Meta(error) => Some(error),

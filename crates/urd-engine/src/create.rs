@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use urd_derive::{DeriveError, GraphRecord, RootTree, derive};
+use urd_derive::{DeriveError, GraphRecord, RootTree, derive, healed_info};
 use urd_env::Env;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
-use urd_store::{ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
+use urd_store::{ObjectBackend, StoreError, StoreFetch};
 use urd_types::changeset::{
     Changeset, FileChange, FileChanges, check_file_changes_async, file_changes_async,
 };
@@ -158,8 +158,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Batch<'_, E, O, M> {
 
     /// Checks the changed files of the changeset `id`, at `index` in the batch, in the
     /// order of their paths: each file's contents are there, of the size it states, and a
-    /// copy's source is a file of the parent it names. Contents named by several files are
-    /// read once.
+    /// copy's source is a file of the parent it names. The info of contents named by several
+    /// files is read once.
     async fn check_files(
         &mut self,
         index: usize,
@@ -192,7 +192,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Batch<'_, E, O, M> {
         Ok(())
     }
 
-    /// Checks the change of `path`; `sizes` holds the lengths of the contents read so far.
+    /// Checks the change of `path`; `sizes` holds the lengths of the contents met so far.
     async fn check_file(
         &mut self,
         index: usize,
@@ -214,12 +214,11 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Batch<'_, E, O, M> {
         let actual = if let Some(&actual) = sizes.get(content) {
             actual
         } else {
-            // A store gives an object's length only with its bytes.
-            let Some(bytes) = engine
-                .objects
-                .get_content(*content)
+            // The length is in the info of the contents: they are read, once, only to heal
+            // an info that is missing.
+            let Some(info) = healed_info(&engine.objects, *content)
                 .await
-                .map_err(Error::objects)?
+                .map_err(Error::content)?
             else {
                 return Err(refusal(
                     index,
@@ -230,9 +229,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Batch<'_, E, O, M> {
                     },
                 ));
             };
-            let actual = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            sizes.insert(*content, actual);
-            actual
+            sizes.insert(*content, info.size);
+            info.size
         };
         if actual != *size {
             return Err(refusal(

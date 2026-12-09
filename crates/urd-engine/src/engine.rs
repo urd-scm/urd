@@ -1,10 +1,15 @@
 //! The engine: the interface over two stores and a clock.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::UNIX_EPOCH;
 
-use urd_derive::{DeriveError, GraphRecord, RootTree, What, derived};
+use urd_derive::{
+    ContentError, ContentInfo, ContentPut, DeriveError, GraphRecord, RootTree, What, blob_content,
+    content_info, derived, heal_info,
+};
 use urd_env::Env;
+use urd_git::oid::Oid;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
 use urd_store::{ObjectBackend, ObjectBackendExt, StoreFetch};
 use urd_types::changeset::{Changeset, FileChangeList};
@@ -312,6 +317,14 @@ fn check_call(count: usize, bytes: impl Iterator<Item = usize>) -> Result<(), Er
     Ok(())
 }
 
+/// The first error of the answers of one step of a put, in the order of the call.
+fn first_error(answers: Vec<Result<(), ContentError>>) -> Result<(), Error> {
+    answers
+        .into_iter()
+        .collect::<Result<(), _>>()
+        .map_err(Error::content)
+}
+
 /// Refuses a list of `count` ids past [`MAX_ITEMS`].
 fn check_ids(count: usize) -> Result<(), Error> {
     if count > MAX_ITEMS {
@@ -335,16 +348,29 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
 
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
         check_call(contents.len(), contents.iter().map(Vec::len))?;
-        let answers = join_all(
+        let objects = &self.objects;
+        // What the records of each content hold, read at the same time.
+        let read = join_all(
             contents
                 .into_iter()
-                .map(|bytes| self.objects.put_content(bytes)),
+                .map(|bytes| ContentPut::read(objects, bytes)),
         )
         .await;
-        answers
+        let mut puts = read
             .into_iter()
-            .map(|answer| answer.map_err(Error::objects))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Error::content)?;
+        // Every content, then every info, then every alias: each step joined over the call,
+        // and started once the step before is durable for every content.
+        if planted!(self, InfoBeforeObject) {
+            first_error(join_all(puts.iter().map(|put| put.put_info(objects))).await)?;
+            first_error(join_all(puts.iter_mut().map(|put| put.put_object(objects))).await)?;
+        } else {
+            first_error(join_all(puts.iter_mut().map(|put| put.put_object(objects))).await)?;
+            first_error(join_all(puts.iter().map(|put| put.put_info(objects))).await)?;
+        }
+        first_error(join_all(puts.iter().map(|put| put.put_alias(objects))).await)?;
+        Ok(puts.iter().map(ContentPut::id).collect())
     }
 
     async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
@@ -368,6 +394,38 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
 
     async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
         self.objects.get_content(id).await.map_err(Error::objects)
+    }
+
+    async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
+        check_ids(ids.len())?;
+        let read = join_all(ids.iter().map(|&id| content_info(&self.objects, id))).await;
+        let mut healed = BTreeMap::new();
+        let mut infos = Vec::with_capacity(ids.len());
+        for (&id, info) in ids.iter().zip(read) {
+            let mut info = info.map_err(Error::content)?;
+            if info.is_none() {
+                info = if let Some(&healed) = healed.get(&id) {
+                    healed
+                } else {
+                    // Healed one at a time: a content is read whole, and a call holds at
+                    // most one in memory, whatever their sizes.
+                    let found = heal_info(&self.objects, id).await.map_err(Error::content)?;
+                    healed.insert(id, found);
+                    found
+                };
+            }
+            infos.push(info);
+        }
+        Ok(infos)
+    }
+
+    async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
+        check_ids(blobs.len())?;
+        join_all(blobs.iter().map(|&blob| blob_content(&self.objects, blob)))
+            .await
+            .into_iter()
+            .map(|answer| answer.map_err(Error::content))
+            .collect()
     }
 
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
