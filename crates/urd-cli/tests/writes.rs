@@ -17,7 +17,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use support::{identity, init, mkdir, no_vars, urd, write};
-use urd_cli::Exit;
+use urd_cli::repository::Location;
+use urd_cli::{Exit, repo};
 use urd_env::sim::{EventKind, SimBuilder, SimEnv, Trace};
 
 /// Runs `test` as the one client of a simulation, and gives what it returned and the trace.
@@ -76,6 +77,67 @@ fn writes_between(trace: &Trace, from: &str, to: &str) -> Vec<String> {
         })
         .cloned()
         .collect()
+}
+
+/// How many times the stat cache was saved between the marks `from` and `to`: each save
+/// renames its new file into place.
+fn cache_saves(trace: &Trace, from: &str, to: &str) -> usize {
+    writes_between(trace, from, to)
+        .iter()
+        .filter(|detail| detail.starts_with("rename /w/.urd/wc/stat-cache.tmp"))
+        .count()
+}
+
+/// A status right after ten files were edited reads them, and saves no stat cache: an
+/// entry of a file that has not settled gains nothing, as the next status reads the file
+/// again anyway. Once they settled, a status reads them once more and saves the cache once;
+/// the status after it trusts them, and saves nothing.
+#[test]
+fn a_status_saves_the_stat_cache_only_when_it_gains_something() {
+    let ((answers, trusted), trace) = traced(|env| {
+        Box::pin(async move {
+            let w = PathBuf::from("/w");
+            init(&env, &w).await;
+            let names: Vec<String> = (0..20).map(|n| format!("d{}/f{n:02}", n % 4)).collect();
+            for name in &names {
+                write(&env, &support::under(&w, name), name.as_bytes()).await;
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let ran = urd(&env, &w, &identity(), &["commit", "-m", "first"]).await;
+            assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+            for name in &names[..10] {
+                write(&env, &support::under(&w, name), b"edited").await;
+            }
+            let mut answers = Vec::new();
+            for mark in ["fresh", "again"] {
+                mkdir(&env, &Path::new("/marks").join(format!("{mark}-before"))).await;
+                answers.push(urd(&env, &w, &no_vars(), &["status"]).await.out);
+                mkdir(&env, &Path::new("/marks").join(format!("{mark}-after"))).await;
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            for mark in ["settled", "after"] {
+                mkdir(&env, &Path::new("/marks").join(format!("{mark}-before"))).await;
+                answers.push(urd(&env, &w, &no_vars(), &["status"]).await.out);
+                mkdir(&env, &Path::new("/marks").join(format!("{mark}-after"))).await;
+            }
+            let location = Location::of_top(w);
+            let opened = repo::open_reading(&env, &location).await.unwrap();
+            let mut warnings = Vec::new();
+            let scanned = repo::scan(&env, &opened.engine, &location, &mut warnings)
+                .await
+                .unwrap();
+            opened.local.close().await.unwrap();
+            (answers, scanned.status.stats)
+        })
+    });
+    for answer in &answers {
+        assert_eq!(answer.lines().count(), 10, "{answer}");
+    }
+    assert_eq!(cache_saves(&trace, "fresh-before", "fresh-after"), 0);
+    assert_eq!(cache_saves(&trace, "again-before", "again-after"), 0);
+    assert_eq!(cache_saves(&trace, "settled-before", "settled-after"), 1);
+    assert_eq!(cache_saves(&trace, "after-before", "after-after"), 0);
+    assert_eq!((trusted.read, trusted.trusted), (0, 20), "{trusted:?}");
 }
 
 /// The command lines that only read, each with a name for its marks.
