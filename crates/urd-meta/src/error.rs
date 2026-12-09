@@ -8,13 +8,17 @@ use crate::txn::InvalidTxn;
 
 /// Why a call to a store failed.
 ///
-/// Only [`MetaError::Invalid`] says that a transaction was not applied. After any other error
-/// from [`MetaBackend::txn`](crate::MetaBackend::txn), the transaction may or may not have
-/// been applied: read the state to find out.
+/// Only [`MetaError::Invalid`] and [`MetaError::ReadOnly`] say that a transaction was not
+/// applied. After any other error from [`MetaBackend::txn`](crate::MetaBackend::txn), the
+/// transaction may or may not have been applied: read the state to find out.
 #[derive(Clone, Debug)]
 pub enum MetaError {
     /// The transaction breaks a rule; it was not applied, and nothing changed.
     Invalid(InvalidTxn),
+    /// The store was opened for reading only
+    /// ([`LocalMeta::open_reading`](crate::LocalMeta::open_reading)): the transaction was
+    /// not applied, and nothing changed.
+    ReadOnly,
     /// The disk failed. The store is now poisoned: every later call fails, until it is opened
     /// again.
     Io(Arc<io::Error>),
@@ -32,9 +36,9 @@ pub enum MetaError {
 
 impl MetaError {
     /// Whether the error says that the transaction was not applied: only
-    /// [`MetaError::Invalid`] does.
+    /// [`MetaError::Invalid`] and [`MetaError::ReadOnly`] do.
     pub fn not_applied(&self) -> bool {
-        matches!(self, Self::Invalid(_))
+        matches!(self, Self::Invalid(_) | Self::ReadOnly)
     }
 }
 
@@ -42,6 +46,7 @@ impl fmt::Display for MetaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(why) => write!(f, "invalid transaction: {why}"),
+            Self::ReadOnly => f.write_str("the store was opened for reading only"),
             Self::Io(error) => write!(f, "the disk failed: {error}"),
             Self::Corrupt(why) => write!(f, "the store's file is damaged: {why}"),
             Self::Poisoned => f.write_str("an earlier error stopped the store: open it again"),
