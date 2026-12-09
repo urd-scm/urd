@@ -420,9 +420,10 @@ fn a_half_made_repository_whose_store_does_not_open_is_kept_and_named() {
             .collect();
         assert_eq!(after, before);
 
-        // A store of objects that is a file is no directory: the same.
+        // A store of objects that is a file is no directory: the same. (The metadata store
+        // opens first, so the failed making above made no `objects`.)
         env.fs().remove_file(&file).unwrap();
-        env.fs().remove_dir(&repo().join("objects")).unwrap();
+        assert!(env.fs().metadata(&repo().join("objects")).is_err());
         write(env.fs(), &repo().join("objects"), b"not a directory");
         match init(&env).await.unwrap_err() {
             OpenError::Objects { dir, half_made, .. } => {
