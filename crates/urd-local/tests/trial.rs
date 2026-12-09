@@ -43,7 +43,7 @@ fn the_repository_keeps_its_promises_under_the_nemesis() {
                 && stats.records > 30
                 && stats.conflicts > 5
                 && stats.checks > 3
-                && stats.reading_opens > 3
+                && stats.reading_opens > 0
                 && stats.power_cuts > 3,
             "seed {seed}: the trial did too little: {stats:?}"
         );

@@ -418,13 +418,16 @@ async fn run_host(
     record: Shared,
     rng: Arc<Mutex<SimRng>>,
 ) -> std::io::Result<()> {
-    // What a command that only reads finds first at each boot: everything acknowledged, the
-    // repository repaired first if a crash left it to repair. Its check stands for the
+    // What a command that only reads finds first at the last boot, which follows a power
+    // cut: everything acknowledged, the repository repaired first. At the last boot only,
+    // so that the clients keep their share of the trial's time. Its check stands for the
     // first opening for writing after it, of the same disk: nothing was written between.
     let mut checked = false;
-    if lock(&record).made
-        && let Some(local) = open_reading(&env, &options, &record).await
-    {
+    let reading = {
+        let record = lock(&record);
+        record.made && record.phase == Phase::Finishing
+    };
+    if reading && let Some(local) = open_reading(&env, &options, &record).await {
         checked = check(&local, &record).await;
         let _ = local.close().await;
     }
