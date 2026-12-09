@@ -82,7 +82,7 @@ fn open_written(write: impl FnOnce(&WriteTransaction) + Send + 'static) -> Resul
                 .open(&at.join(LOCAL_FILE), &OpenOptions::create_new())
                 .unwrap();
             let db = Db::start(file, LocalOptions::default().cache_bytes).unwrap();
-            let txn = begin_write(&db.database).unwrap();
+            let txn = begin_write(db.database.writer().unwrap()).unwrap();
             write(&txn);
             txn.commit().unwrap();
             db.close().unwrap();

@@ -16,6 +16,16 @@
 //! Any error of the disk or of `redb` poisons the store: every later call fails, and nothing
 //! more is written, until it is opened again.
 //!
+//! # Reading only
+//!
+//! Opening a store for writing writes to its file and syncs it: `redb` marks the file as in
+//! use, so that a crash leaves it marked and the next open repairs it, and a close that
+//! ends cleanly records the state of its allocator and clears the mark. A command that only
+//! reads needs none of that. [`LocalMeta::open_reading`] opens a store that was closed
+//! cleanly without writing a byte or syncing anything, and refuses every transaction with
+//! [`MetaError::ReadOnly`]. A store that a crash left marked needs its repair: then it does
+//! not open for reading, and the caller opens it with [`LocalMeta::open`], which repairs it.
+//!
 //! # The file
 //!
 //! The store is one file, [`LOCAL_FILE`], in the directory it is given. A new store is made
@@ -35,8 +45,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use redb::{
-    Builder, Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
-    TableDefinition, WriteTransaction,
+    Builder, Database, DatabaseError, ReadOnlyDatabase, ReadOnlyTable, ReadTransaction,
+    ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
 use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 use urd_env::{Env, File, Fs, OpenOptions};
@@ -112,6 +122,9 @@ pub struct LocalMeta<E: Env> {
 struct Shared<E> {
     env: E,
     limits: Limits,
+    /// Whether the store was opened for writing: a store opened for reading has no
+    /// committer, and refuses every transaction.
+    writable: bool,
     queue: mpsc::UnboundedSender<Msg>,
     db: Arc<RwLock<Option<Db>>>,
     status: Arc<Status>,
@@ -200,7 +213,10 @@ impl Status {
     fn note(&self, error: &MetaError) {
         if !matches!(
             error,
-            MetaError::Invalid(_) | MetaError::Closed | MetaError::RevisionExhausted
+            MetaError::Invalid(_)
+                | MetaError::ReadOnly
+                | MetaError::Closed
+                | MetaError::RevisionExhausted
         ) {
             self.poisoned.store(true, Ordering::SeqCst);
         }
@@ -212,7 +228,30 @@ impl Status {
 struct Db {
     // Fields drop in order: the gate shuts before the database drops.
     shut: ShutOnDrop,
-    database: Database,
+    database: Handle,
+}
+
+/// The database, open for writing or for reading only.
+enum Handle {
+    Writer(Database),
+    Reader(ReadOnlyDatabase),
+}
+
+impl Handle {
+    fn begin_read(&self) -> Result<ReadTransaction, redb::TransactionError> {
+        match self {
+            Self::Writer(database) => database.begin_read(),
+            Self::Reader(database) => database.begin_read(),
+        }
+    }
+
+    /// The database, if it is open for writing.
+    fn writer(&self) -> Result<&Database, MetaError> {
+        match self {
+            Self::Writer(database) => Ok(database),
+            Self::Reader(_) => Err(MetaError::ReadOnly),
+        }
+    }
 }
 
 struct ShutOnDrop(Gate);
@@ -234,14 +273,36 @@ impl Db {
             .map_err(engine)?;
         Ok(Self {
             shut: ShutOnDrop(gate),
-            database,
+            database: Handle::Writer(database),
         })
     }
 
-    /// Closes the database cleanly, on the disk.
+    /// The database over `file`, for reading only: `None` if it needs a repair, which only
+    /// an open for writing makes. Writes nothing to `file`, and syncs nothing.
+    fn start_reading(file: impl File, cache_bytes: usize) -> Result<Option<Self>, MetaError> {
+        let gate = Gate::default();
+        let storage = FileStorage::new(file, gate.clone());
+        let opened = Builder::new()
+            .set_cache_size(cache_bytes)
+            .open_read_only_with_backend(storage);
+        match opened {
+            Ok(database) => Ok(Some(Self {
+                shut: ShutOnDrop(gate),
+                database: Handle::Reader(database),
+            })),
+            // How `redb` says that a crash left the file to repair.
+            Err(DatabaseError::RepairAborted) => Ok(None),
+            Err(error) => Err(engine(error)),
+        }
+    }
+
+    /// Closes the database cleanly, on the disk: for reading only, without a write.
     fn close(self) -> Result<(), MetaError> {
         let Self { shut, database } = self;
-        let closed = database.close().map_err(engine);
+        let closed = match database {
+            Handle::Writer(database) => database.close().map_err(engine),
+            Handle::Reader(database) => database.close().map_err(engine),
+        };
         drop(shut);
         closed
     }
@@ -300,32 +361,75 @@ impl<E: Env> LocalMeta<E> {
                 open_db(&fs, &dir.join(LOCAL_FILE), cache_bytes)
             })
             .await?;
+        Ok(Self::started(env, db, revision, &options, breaks))
+    }
+
+    /// Opens the store in the directory `dir` for reading only, if it was closed cleanly:
+    /// writes nothing and syncs nothing, and refuses every transaction with
+    /// [`MetaError::ReadOnly`]. `None` if there is no store in `dir`, or if a crash left it
+    /// to repair: then [`LocalMeta::open`] makes it, or repairs it.
+    ///
+    /// # Errors
+    ///
+    /// [`MetaError::Io`] if the disk fails, [`MetaError::Corrupt`] if the file isn't a store
+    /// this code can read.
+    pub async fn open_reading(
+        env: E,
+        dir: &Path,
+        options: LocalOptions,
+    ) -> Result<Option<Self>, MetaError> {
+        let cache_bytes = options.cache_bytes;
+        let (fs, path) = (env.fs().clone(), dir.join(LOCAL_FILE));
+        let opened = env
+            .blocking(move || {
+                let file = match fs.open(&path, &OpenOptions::read_only()) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(disk(error)),
+                };
+                let Some(db) = Db::start_reading(file, cache_bytes)? else {
+                    return Ok(None);
+                };
+                let revision = check_format(&db.database)?;
+                Ok(Some((db, revision)))
+            })
+            .await?;
+        Ok(opened
+            .map(|(db, revision)| Self::started(env, db, revision, &options, Breaks::default())))
+    }
+
+    /// The store over `db`, at `revision`: with a committer if `db` is open for writing.
+    fn started(env: E, db: Db, revision: u64, options: &LocalOptions, breaks: Breaks) -> Self {
+        let writable = matches!(db.database, Handle::Writer(_));
         let db = Arc::new(RwLock::new(Some(db)));
         let status = Arc::new(Status::default());
         let (queue, inbox) = mpsc::unbounded_channel();
         let durable = Arc::new(Durable::new(revision));
-        let committer = Committer {
-            env: env.clone(),
-            db: db.clone(),
-            status: status.clone(),
-            durable: durable.clone(),
-            inbox,
-            max_txns: options.max_group_txns.max(1),
-            max_bytes: options.max_group_bytes,
-            breaks,
-        };
-        tokio::spawn(committer.run());
-        Ok(Self {
+        if writable {
+            let committer = Committer {
+                env: env.clone(),
+                db: db.clone(),
+                status: status.clone(),
+                durable: durable.clone(),
+                inbox,
+                max_txns: options.max_group_txns.max(1),
+                max_bytes: options.max_group_bytes,
+                breaks,
+            };
+            tokio::spawn(committer.run());
+        }
+        Self {
             shared: Arc::new(Shared {
                 env,
                 limits: options.limits,
+                writable,
                 queue,
                 db,
                 status,
                 durable,
                 breaks,
             }),
-        })
+        }
     }
 
     /// Closes the store: answers the transactions submitted before, refuses every later
@@ -359,6 +463,9 @@ impl<E: Env> LocalMeta<E> {
         let shared = &self.shared;
         txn.validate(&shared.limits)?;
         shared.status.check()?;
+        if !shared.writable {
+            return Err(MetaError::ReadOnly);
+        }
         let (answer, answered) = oneshot::channel();
         shared
             .queue
@@ -550,7 +657,7 @@ impl<E: Env> Committer<E> {
             self.env
                 .blocking(move || {
                     let db = db.as_ref().ok_or(MetaError::Closed)?;
-                    apply_group(&db.database, &txns, |outcomes| {
+                    apply_group(db.database.writer()?, &txns, |outcomes| {
                         for (answer, outcome) in early.into_iter().zip(outcomes) {
                             let _ = answer.send(outcome.clone());
                         }
@@ -824,7 +931,7 @@ fn make_if_missing<F: Fs>(fs: &F, dir: &Path, cache_bytes: usize) -> Result<bool
     }
     let file = fs.open(&fresh, &OpenOptions::create_new()).map_err(disk)?;
     let db = Db::start(file, cache_bytes)?;
-    let write = begin_write(&db.database)?;
+    let write = begin_write(db.database.writer()?)?;
     {
         let _entries = write.open_table(ENTRIES).map_err(engine)?;
         let mut state = write.open_table(STATE).map_err(engine)?;
@@ -868,7 +975,7 @@ fn open_db<F: Fs>(fs: &F, path: &Path, cache_bytes: usize) -> Result<(Db, u64), 
 }
 
 /// Checks that the database is a store of this format, and returns its revision.
-fn check_format(db: &Database) -> Result<u64, MetaError> {
+fn check_format(db: &Handle) -> Result<u64, MetaError> {
     let read = db.begin_read().map_err(engine)?;
     let state = read.open_table(STATE).map_err(engine)?;
     let format = state
