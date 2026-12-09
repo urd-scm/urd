@@ -91,6 +91,12 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    /// Whether the file had settled when this entry was read: rule 4 of the rule of trust,
+    /// so that the entry may vouch for it next time.
+    fn settled(&self, settle: Duration) -> bool {
+        self.checked_after(self.modified, settle)
+    }
+
     /// Whether this entry, of a cache read in the machine's current boot, vouches for the
     /// file that `found` describes now, in a directory whose entries last changed at
     /// `dir_modified` (`None`: unknown), so that the file need not be read: rules 2 to 5 of
@@ -169,6 +175,39 @@ impl StatCache {
 
     pub(crate) fn get(&self, path: &RepoPath) -> Option<&Entry> {
         self.entries.get(path)
+    }
+
+    /// Whether this cache, brought up to date by a status, gains something over `before`,
+    /// the one that status started from, so that saving it is worth its cost: it was read
+    /// in another boot, a path of `before` is gone from it, or it has an entry that `before`
+    /// lacks or holds otherwise and whose file had settled when it was read (`settle`, as
+    /// [`Options::settle`](crate::Options::settle) says).
+    ///
+    /// An entry of a file that had not settled gains nothing: the next status reads that
+    /// file again whatever the cache holds. Not saving can only make a later status read
+    /// more, never trust what it should not: the file keeps the entry it had, which no
+    /// longer matches it.
+    pub fn gains_over(&self, before: &StatCache, settle: Duration) -> bool {
+        if self.boot != before.boot {
+            return true;
+        }
+        // Both in the order of paths: one pass over the two.
+        let (mut now, mut was) = (self.entries.iter().peekable(), before.entries.iter());
+        for (path, old) in &mut was {
+            // The entries before this path are new.
+            while let Some((_, new)) = now.next_if(|(new_path, _)| *new_path < path) {
+                if new.settled(settle) {
+                    return true;
+                }
+            }
+            match now.next_if(|(new_path, _)| *new_path == path) {
+                // Gone.
+                None => return true,
+                Some((_, new)) if new != old && new.settled(settle) => return true,
+                Some(_) => {}
+            }
+        }
+        now.any(|(_, new)| new.settled(settle))
     }
 
     /// Replaces the entries by `entries`, read in `boot`.

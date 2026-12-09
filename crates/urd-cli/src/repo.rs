@@ -178,7 +178,9 @@ pub struct Scanned {
 
 /// Reads the workspace `default` through `api`, and compares the working copy at
 /// `location` with the tree of its head: what `urd status` does, and the first step of
-/// `urd commit`. The stat cache is loaded first, and saved after if the status changed it:
+/// `urd commit`. The stat cache is loaded first, and saved after if the status gained
+/// something by it ([`StatCache::gains_over`]: not for files that have not settled, which
+/// the next status reads again anyway):
 /// a save that fails is a warning, pushed to `warnings`, as the next status only reads more
 /// files for it.
 ///
@@ -224,20 +226,21 @@ pub async fn scan_against<E: Env, A: RepoApi>(
         .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
     let loaded = cache.clone();
     let base = ApiBase::new(api, base);
+    let options = WcOptions::default();
     let status = urd_wc::status(
         env,
         &location.top,
         &base,
         &ExcludeNothing,
         &mut cache,
-        &WcOptions::default(),
+        &options,
     )
     .await
     .map_err(|error| match error {
         StatusError::Io { path, error } => Failure::io("can't read", Some(&path), &error),
         StatusError::Base(error) => engine_failure(&error, location),
     })?;
-    if cache != loaded
+    if cache.gains_over(&loaded, options.settle())
         && let Err(error) = cache.save(env, &path).await
     {
         warnings.push(format!(
