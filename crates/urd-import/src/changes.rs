@@ -576,8 +576,7 @@ fn child_bytes(parent: Option<&RepoPath>, name: &[u8]) -> Vec<u8> {
 
 /// The bytes of the path `path`; empty for the root.
 fn path_bytes(path: Option<&RepoPath>) -> Vec<u8> {
-    path.map(|path| path.as_str().as_bytes().to_vec())
-        .unwrap_or_default()
+    path.map_or_else(Vec::new, |path| path.as_str().as_bytes().to_vec())
 }
 
 /// Whether the mode `mode` is a directory's, as git's order sees it.
@@ -678,8 +677,7 @@ fn breakages(bytes: &[u8], unreadable: Option<TreeError>) -> Vec<Breakage> {
         .map(|irregularity| Breakage::Entry {
             name: entries
                 .get(irregularity.index())
-                .map(|entry| entry.name().to_vec())
-                .unwrap_or_default(),
+                .map_or_else(Vec::new, |entry| entry.name().to_vec()),
             irregularity,
         })
         .collect();

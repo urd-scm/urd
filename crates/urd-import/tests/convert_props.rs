@@ -63,8 +63,7 @@ fn history(seed: u64) -> (MemoryRepository, Vec<Drawn>) {
         }
         let mut leaves = parents
             .first()
-            .map(|&p| states[p].clone())
-            .unwrap_or_default();
+            .map_or_else(BTreeMap::new, |&p| states[p].clone());
         for _ in 0..=rng.below(5) {
             let depth = 1 + rng.below(3);
             let path: Vec<&str> = (0..depth).map(|_| rng.pick(&names)).collect();
