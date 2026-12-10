@@ -54,8 +54,11 @@
 //!
 //! The data of a blob, and of a file or a note given inline, may be larger than memory: it is
 //! given to the caller as a reader of exactly its bytes ([`Reader::data`]), which the caller
-//! reads, or skips by asking for the next command. Messages and signatures are held whole,
-//! up to [`MAX_HELD`] bytes.
+//! reads, or skips by asking for the next command. Whether the line feed followed it is
+//! known once it is read ([`DataReader::finish`]), so the writer takes it after the bytes
+//! ([`Writer::data`], then [`Writer::line_feed`]): a data is copied from a reader to a
+//! writer without being held. Messages and signatures are held whole, up to [`MAX_HELD`]
+//! bytes.
 //!
 //! # Memory
 //!

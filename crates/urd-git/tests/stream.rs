@@ -58,7 +58,10 @@ fn write(items: &[Item]) -> Result<Vec<u8>, WriteError> {
         match item {
             Item::Command(command) => writer.command(command)?,
             Item::Data(bytes, line_feed) => {
-                writer.data(bytes.len() as u64, &mut &bytes[..], *line_feed)?;
+                writer.data(bytes.len() as u64, &mut &bytes[..])?;
+                if *line_feed {
+                    writer.line_feed()?;
+                }
             }
         }
     }
@@ -1377,9 +1380,24 @@ fn the_writer_refuses_what_git_would_refuse_in_context() {
     let mut writer = Writer::new(Vec::new());
     writer.command(&Command::Blob(Blob::default())).unwrap();
     assert!(matches!(
-        writer.data(5, &mut &b"abc"[..], true),
+        writer.data(5, &mut &b"abc"[..]),
         Err(WriteError::ShortData { said: 5, given: 3 })
     ));
+
+    // The line feed after a data comes only right after one.
+    let mut writer = Writer::new(Vec::new());
+    assert!(matches!(writer.line_feed(), Err(WriteError::NoLineFeed)));
+    writer.command(&Command::Blob(Blob::default())).unwrap();
+    assert!(matches!(writer.line_feed(), Err(WriteError::NoLineFeed)));
+    writer.data(0, &mut &b""[..]).unwrap();
+    writer.line_feed().unwrap();
+    assert!(matches!(writer.line_feed(), Err(WriteError::NoLineFeed)));
+    writer.command(&main_command()).unwrap();
+    assert!(matches!(writer.line_feed(), Err(WriteError::NoLineFeed)));
+    assert_eq!(
+        writer.finish().unwrap(),
+        format!("blob\ndata 0\n\ncommit refs/heads/main\n{C}data 0\n\n").as_bytes()
+    );
 
     // A date not of the stream's format.
     let now = Ident::new(Some(b"N"), b"n", b"now", DateFormat::Now).unwrap();
