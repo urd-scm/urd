@@ -31,9 +31,10 @@ impl Default for Options {
 }
 
 impl Options {
-    /// How long to wait for the lock when another holds it, in the environment's time: it is
-    /// tried again every [`LOCK_RETRY`](crate::LOCK_RETRY), the last time when the wait has
-    /// passed. With no wait, the default, it is tried once. An opening for reading that finds
+    /// How long to wait for the lock when another holds it, in the environment's time, the
+    /// lock's turnstile included (one wait for both): it is tried again every
+    /// [`LOCK_RETRY`](crate::LOCK_RETRY), the last time when the wait has passed. With no
+    /// wait, the default, it is tried once. An opening for reading that finds
     /// the repository to repair waits once more, for the lock alone (see the
     /// [crate documentation](crate#reading-only)).
     #[must_use]

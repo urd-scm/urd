@@ -19,6 +19,11 @@ pub const FORMAT_FILE: &str = "format";
 /// The name of the lock file: empty, never removed, never renamed.
 pub const LOCK_FILE: &str = "lock";
 
+/// The name of the turnstile of the lock, a lock file of its own that every opening passes
+/// before it takes the lock (see the [crate documentation](crate#the-lock)): empty, never
+/// removed, never renamed, made by the first opening that needs it.
+pub const INTENT_FILE: &str = "intent";
+
 /// The name of the directory of the store of objects.
 pub const OBJECTS_DIR: &str = "objects";
 
