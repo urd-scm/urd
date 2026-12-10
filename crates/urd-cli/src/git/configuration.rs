@@ -279,7 +279,7 @@ mod tests {
     fn values(text: &str) -> Result<Vec<String>, usize> {
         let mut found = Vec::new();
         parse(text, |section, subsection, key, value| {
-            let sub = subsection.map(|sub| format!("{sub}.")).unwrap_or_default();
+            let sub = subsection.map_or_else(String::new, |sub| format!("{sub}."));
             found.push(format!(
                 "{section}.{sub}{key}={}",
                 value.unwrap_or("(none)")
