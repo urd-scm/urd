@@ -145,26 +145,27 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
     assert_eq!(stats.trusted, (DIRS * FILES_PER_DIR) as u64);
     assert_eq!(listings, (1, dirs as u64));
 
-    // The commit: a fixed number of syncs, and one per directory. Measured: 92 for 50
-    // directories. Of them, 54 are of the segment of objects: one as it is made, one for
-    // all contents, one for the change lists, and 51 that the engine makes as it derives
-    // the new tree at the creation, one for each directory and one for the top; 33 are of
-    // the store's metadata, 19 of them for the records of the thousand contents (their
-    // infos, then their aliases, each in commits of at most 256, synced twice each); 2 are
-    // of the stat cache, and 3 of directories. Since the store of objects keeps its index
-    // in the metadata store: 94. The opening syncs none of the store of objects, and the
-    // close writes the index's thousand entries and more in two transactions, the second,
-    // with the mark, only once the first is committed: two commits, of two syncs each.
+    // The commit: a fixed number of syncs, whatever the number of files and directories, as
+    // everything is held back until one barrier. Of the store: one as the metadata store
+    // opens; at the barrier, the segment, which the commit made, and its directory, then the
+    // metadata's commit, of two syncs, which holds the records of the thousand contents and
+    // the index's entries of every object; four at the metadata store's own close. And the
+    // stat cache's two. (Before the barrier: 94, one per directory and more.)
     let events = between(&trace, "commit", "status");
-    let syncs = events
+    let syncs: Vec<&String> = events
         .iter()
         .filter(|detail| detail.starts_with("sync ") || detail.starts_with("sync_dir "))
-        .count();
+        .collect();
     println!(
-        "syncs of a commit of {} files: {syncs}",
-        DIRS * FILES_PER_DIR
+        "syncs of a commit of {} files: {}: {syncs:#?}",
+        DIRS * FILES_PER_DIR,
+        syncs.len()
     );
-    assert!(syncs <= 44 + DIRS, "{syncs} syncs");
+    let store = syncs
+        .iter()
+        .filter(|sync| sync.contains("/w/.urd/store"))
+        .count();
+    assert!(store <= 9, "{store} syncs of the store");
     // A commit puts all its contents in one call, and its change lists in another.
     let puts = events
         .iter()
@@ -215,7 +216,8 @@ fn syncs_by_call(events: &[String]) -> Vec<(String, String)> {
 }
 
 /// The syncs of a commit of ten files, each with the call that makes it: the commit of
-/// `urd commit`, through a spy that marks each call of the engine in the trace.
+/// `urd commit`, through a spy that marks each call of the engine in the trace, then its
+/// barrier and its close.
 #[test]
 fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
     let ((), trace) = traced(|env| {
@@ -224,7 +226,7 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
             ten_files_edited(&env, &w).await;
             let location = Location::of_top(w.clone());
             mark(&env, "open").await;
-            let opened = repo::open(&env, &location).await.unwrap();
+            let opened = repo::open_deferred(&env, &location).await.unwrap();
             let count = std::sync::atomic::AtomicUsize::new(0);
             let marker = env.clone();
             let marks = Box::new(move |call: &str| {
@@ -247,6 +249,8 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
             let mut warnings = Vec::new();
             let made = commit::commit(&env, &spy, &location, &w, what, &mut warnings).await;
             made.unwrap();
+            mark(&env, "barrier").await;
+            opened.local.barrier().await.unwrap();
             mark(&env, "close").await;
             opened.local.close().await.unwrap();
             mark(&env, "end").await;
@@ -267,19 +271,20 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
         // The status saves the stat cache, after its last listing of the base.
         ("list_tree", "sync /w/.urd/wc/stat-cache.tmp"),
         ("list_tree", "sync_dir /w/.urd/wc"),
-        // The ten contents, put at once: one group of the segment, then their infos and
-        // their aliases, each a commit of two syncs.
-        ("put_contents", segment),
+        // The contents, the changeset and its tree are put, their records set, the head
+        // moved, all held back: no commit is made durable. But the metadata store's file
+        // grows for the records of the contents, and `redb` syncs a file that grows, so
+        // that its length is durable before any header names it; it writes no header.
+        ("put_contents", meta),
+        // The barrier syncs the segment, then commits the metadata once, in two phases,
+        // with the index's entries.
+        ("barrier", segment),
+        ("barrier", meta),
+        ("barrier", meta),
     ];
-    expected.extend([("put_contents", meta); 4]);
-    // The changeset and the nodes of its tree, the top and five directories, put one after
-    // the other, a group each; then four commits of the metadata store: the record of the
-    // tree derived, the record of the graph, the index entry, and the head with its log.
-    expected.extend([("create_changesets", segment); 7]);
-    expected.extend([("create_changesets", meta); 8]);
-    // The close: the index of the objects, one commit; then the metadata store's own close,
-    // a commit of the state of its allocator, and its header marked clean, flushed twice.
-    expected.extend([("close", meta); 6]);
+    // The close has nothing to make durable: the metadata store's own close, a commit of
+    // the state of its allocator, and its header marked clean, flushed twice.
+    expected.extend([("close", meta); 4]);
     assert_eq!(shown, expected, "{shown:#?}");
 }
 
@@ -308,10 +313,18 @@ fn a_commit_of_ten_files_makes_few_syncs() {
     for sync in &syncs {
         println!("  {sync}");
     }
-    // Measured: 29. Opening the repository syncs nothing of the store of objects, as its
-    // index says what is durable; closing it writes the index in one commit of the
-    // metadata store, of two syncs.
-    assert!(syncs.len() <= 29, "{} syncs: {syncs:#?}", syncs.len());
+    // Of the store: one at the opening, three at the barrier (the segment, then the two
+    // phases of the metadata's commit), four at the metadata store's own close. Measured:
+    // 8. The stat cache's save syncs nothing.
+    let store: Vec<&String> = syncs
+        .iter()
+        .filter(|sync| sync.contains("/w/.urd/store"))
+        .collect();
+    assert!(
+        store.len() <= 8,
+        "{} syncs of the store: {store:#?}",
+        store.len()
+    );
     // The opening and the status come before the stat cache is saved, which syncs nothing.
     let objects = events
         .iter()

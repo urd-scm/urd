@@ -124,6 +124,25 @@ pub async fn open<E: Env>(
     over(env, local, location).await
 }
 
+/// Opens the repository at `location` as [`open`] does, deferring durability to a barrier:
+/// what the command writes answers once applied, and is durable only after
+/// [`Local::barrier`] or the close (see `urd-local`). For `commit`, which makes one barrier
+/// before it answers.
+///
+/// # Errors
+///
+/// As [`open`].
+pub async fn open_deferred<E: Env>(
+    env: &E,
+    location: &Location,
+) -> Result<Repo<E, impl MetaBackend + use<E>>, Failure> {
+    let store = store_dir(location);
+    let local = Local::open(env.clone(), &store, store_options().with_defer(true))
+        .await
+        .map_err(|error| local_failure(&error, location))?;
+    over(env, local, location).await
+}
+
 /// Opens the repository at `location` for reading only, for a command that writes nothing
 /// to the store: after a clean close it writes no byte and syncs nothing, and after a crash
 /// it repairs the store first (see `urd-local`). The lock is taken shared, with the other
