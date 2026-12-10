@@ -333,7 +333,7 @@ fn a_power_cut_right_after_committed_keeps_the_new_head() {
             },
         );
         let said = said.borrow().clone();
-        let head = found.map(|head| head.to_string()).unwrap_or_default();
+        let head = found.map_or_else(String::new, |head| head.to_string());
         let short = &head[..head.len().min(12)];
         assert!(
             !short.is_empty() && said.starts_with(&format!("committed {short}:")),
