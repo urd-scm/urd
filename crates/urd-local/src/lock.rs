@@ -1,4 +1,4 @@
-//! Taking the lock of a repository, waiting for it if asked to.
+//! Taking the lock of a repository, shared or alone, waiting for it if asked to.
 
 use std::io;
 use std::path::Path;
@@ -20,12 +20,13 @@ pub(crate) enum Refused {
     Failed(io::Error),
 }
 
-/// Takes the exclusive lock of the repository in `dir`. When another holds it, tries again
-/// every [`LOCK_RETRY`] until `wait` has passed, the last time when it has; with no wait,
-/// tries once.
+/// Takes the lock of the repository in `dir` as `kind`. When another holds it in a way that
+/// excludes `kind`, tries again every [`LOCK_RETRY`] until `wait` has passed, the last time
+/// when it has; with no wait, tries once.
 pub(crate) async fn take<E: Env>(
     env: &E,
     dir: &Path,
+    kind: LockKind,
     wait: Duration,
 ) -> Result<LockOf<E>, Refused> {
     let path = dir.join(LOCK_FILE);
@@ -34,7 +35,7 @@ pub(crate) async fn take<E: Env>(
     loop {
         let (fs, at) = (env.fs().clone(), path.clone());
         let taken = env
-            .blocking(move || fs.try_lock(&at, LockKind::Exclusive))
+            .blocking(move || fs.try_lock(&at, kind))
             .await
             .map_err(Refused::Failed)?;
         if let Some(lock) = taken {

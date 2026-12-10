@@ -8,7 +8,8 @@ use urd_store::{MAX_KEY_LEN, MAX_VALUE_LEN};
 
 use crate::{OBJECT_INDEX_PREFIX, RECORD_PREFIX};
 
-/// The options of [`Local::init`](crate::Local::init) and [`Local::open`](crate::Local::open).
+/// The options of [`Local::init`](crate::Local::init), [`Local::open`](crate::Local::open)
+/// and [`Local::open_reading`](crate::Local::open_reading).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     lock_wait: Duration,
@@ -32,7 +33,9 @@ impl Default for Options {
 impl Options {
     /// How long to wait for the lock when another holds it, in the environment's time: it is
     /// tried again every [`LOCK_RETRY`](crate::LOCK_RETRY), the last time when the wait has
-    /// passed. With no wait, the default, it is tried once.
+    /// passed. With no wait, the default, it is tried once. An opening for reading that finds
+    /// the repository to repair waits once more, for the lock alone (see the
+    /// [crate documentation](crate#reading-only)).
     #[must_use]
     pub fn with_lock_wait(mut self, wait: Duration) -> Self {
         self.lock_wait = wait;

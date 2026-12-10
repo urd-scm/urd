@@ -3,8 +3,9 @@
 //! The rest of Urd reaches objects and set-once records through [`ObjectBackend`], and the
 //! small mutable state of a repository through [`MetaBackend`]. On one machine, both live
 //! in one directory, which this crate lays out, marks with its format and locks, so that
-//! one process at a time uses it. [`Local`] opens the two stores in it together: objects in
-//! a [`SegStore`], records and everything else in a [`LocalMeta`].
+//! one process at a time writes to it, while any number of others may read it when none
+//! writes. [`Local`] opens the two stores in it together: objects in a [`SegStore`],
+//! records and everything else in a [`LocalMeta`].
 //!
 //! It knows nothing of changesets, trees or working copies: the layers above give objects
 //! and keys their meaning. It reaches the disk only through [`Env`], so that its
@@ -65,13 +66,22 @@
 //!
 //! # The lock
 //!
-//! [`Local::init`] and [`Local::open`] take the exclusive lock of `lock` (see
-//! [`Fs::try_lock`](urd_env::Fs::try_lock)) before they read or write anything else in the
-//! directory, `format` included, and the repository holds it until [`Local::close`], or
-//! until its last clone is dropped. When another holds it, they try again every
-//! [`LOCK_RETRY`] (50 ms) of the environment's time until [`Options::with_lock_wait`] has
-//! passed, by default at once, then fail with [`OpenError::Busy`]. Nothing else is tried
-//! again.
+//! Every opening takes the lock of `lock` (see [`Fs::try_lock`](urd_env::Fs::try_lock))
+//! before it reads or writes anything else in the directory, `format` included, and the
+//! repository holds it until [`Local::close`], or until its last clone is dropped:
+//!
+//! - [`Local::init`] and [`Local::open`] take it **alone**: a repository that may write
+//!   excludes every other opening, whether it writes or reads;
+//! - [`Local::open_reading`] takes it **shared**, with any number of other readers and no
+//!   writer: see [Reading only](#reading-only) for the one case where it takes it alone.
+//!
+//! So a reader always sees a repository that no writer is changing. When another holds the
+//! lock in a way that excludes the opening, it tries again every [`LOCK_RETRY`] (50 ms) of
+//! the environment's time until [`Options::with_lock_wait`] has passed, by default at once,
+//! then fails with [`OpenError::Busy`]. Nothing else is tried again.
+//!
+//! The lock keeps no queue: readers that keep arriving can delay a writer for as long as
+//! one of them holds the lock at each of its tries.
 //!
 //! The two stores are opened only under the lock, and closed before it is freed: when the
 //! last clone is dropped without a close, a task of the repository closes them, then frees
@@ -97,19 +107,36 @@
 //! [`Local::open`] opens both stores for writing, and that writes and syncs even when the
 //! command then only reads: the metadata store marks its file as in use and clears the mark
 //! at the close, and the store of objects syncs its last segment and its directory.
-//! [`Local::open_reading`] is for a command that writes nothing. It takes the lock and reads
-//! `format` as `open` does, then opens both stores for reading only
+//! [`Local::open_reading`] is for a command that writes nothing. It takes the lock shared
+//! and reads `format` as `open` does, then opens both stores for reading only
 //! ([`LocalMeta::open_reading`], [`SegStore::open_reading`]): after a clean close it writes
 //! no byte and syncs nothing, and every write is refused ([`CallError::ReadOnly`] for an
-//! object or a record, [`urd_meta::MetaError::ReadOnly`] for a transaction).
+//! object or a record, [`urd_meta::MetaError::ReadOnly`] for a transaction). Readers share
+//! the files of the stores, each opened for reading only; the metadata store reads its file
+//! through its own storage, so its database takes no lock of its own.
 //!
 //! A repository that a crash left is repaired first: its metadata store, marked as in use,
-//! does not open for reading, so both stores are opened for writing, which repairs them
-//! (see [`SegStore::open`] for the store of objects, which writes the entries of the frames
-//! past its index's mark as it closes), closed, and opened for reading. The metadata
-//! store's mark says enough for both: a process that wrote to either opened the metadata
-//! store for writing, which marked it, and its clean close clears the mark only once the
-//! store of objects is closed, every put answered or failed, every entry written.
+//! does not open for reading. The metadata store's mark says enough for both stores: a
+//! process that wrote to either opened the metadata store for writing, which marked it,
+//! and its clean close clears the mark only once the store of objects is closed, every put
+//! answered or failed, every entry written. A repair writes, and a reader never writes
+//! under a shared hold, so the reader that finds the mark:
+//!
+//! 1. closes what it opened, and frees its shared hold;
+//! 2. takes the lock alone, waiting for it as an opening does, a whole
+//!    [`Options::with_lock_wait`] again: the wait for the shared hold was for a writer, and
+//!    this one is for the other readers of the same crash, one of which repairs while the
+//!    others wait. So it waits at most twice the wait in all;
+//! 3. **checks again**, as another process may have repaired the repository, or written to
+//!    it, between 1 and 2: if the stores now open for reading, it reads; otherwise it
+//!    repairs them, opening both for writing (see [`SegStore::open`] for the store of
+//!    objects, which writes the entries of the frames past its index's mark as it closes),
+//!    closing them, and opening them for reading;
+//! 4. keeps the lock alone until it closes. It does not turn it into a shared hold again:
+//!    the systems do that by freeing it first, which would let a writer in under its reads.
+//!
+//! A writer that slips in between 1 and 2 changes nothing to this: step 3 opens the stores
+//! afresh, and sees what it wrote.
 //!
 //! # Objects and records
 //!
@@ -172,7 +199,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{mpsc, oneshot};
-use urd_env::{Env, LockOf};
+use urd_env::{Env, LockKind, LockOf};
 use urd_meta::{Cond, LocalMeta, MetaBackend, Outcome, Txn, Write};
 use urd_segstore::SegStore;
 use urd_store::{ObjectBackend, Put, SetOnce, StoreError, Stored, check_key, check_record};
@@ -399,13 +426,15 @@ impl<E: Env> Local<E> {
         if planted!(options, StoresBeforeLock) {
             return Self::open_stores_first(env, dir, options).await;
         }
-        let lock = Self::locked(&env, dir, &options).await?;
+        let lock = Self::locked(&env, dir, &options, LockKind::Exclusive).await?;
         let stores = Stores::open(&env, dir, &options, false).await?;
         Ok(Self::start(dir, stores, lock, true))
     }
 
     /// Opens the repository in `dir` for reading only, for a command that writes nothing:
-    /// see the [crate documentation](crate#reading-only).
+    /// see the [crate documentation](crate#reading-only). It shares the lock with other
+    /// readers; if a crash left the repository to repair, it takes the lock alone instead,
+    /// repairs, and keeps the lock alone until it closes.
     ///
     /// Spawns tasks with `tokio::spawn`, so it must run inside a tokio runtime.
     ///
@@ -413,44 +442,61 @@ impl<E: Env> Local<E> {
     ///
     /// Those of [`Local::open`].
     pub async fn open_reading(env: E, dir: &Path, options: Options) -> Result<Self, OpenError> {
-        let lock = Self::locked(&env, dir, &options).await?;
+        let shared = Self::locked(&env, dir, &options, LockKind::Shared).await?;
+        if let Some(stores) = Stores::open_reading(&env, dir, &options).await? {
+            return Ok(Self::start(dir, stores, shared, false));
+        }
+        if planted!(options, ReadingWithoutRepair) {
+            return Err(OpenError::Meta {
+                file: dir.join(META_DIR).join(urd_meta::LOCAL_FILE),
+                half_made: false,
+                error: urd_meta::MetaError::Corrupt("left by a crash".to_owned()),
+            });
+        }
+        // A crash left the repository to repair, which writes: only the holder of the lock
+        // alone may. The shared hold is given up first, as no system turns a shared lock
+        // into an exclusive one without freeing it between.
+        drop(shared);
+        let alone = Self::locked(&env, dir, &options, LockKind::Exclusive).await?;
+        // Another process may have repaired it meanwhile, or written to it.
         let stores = match Stores::open_reading(&env, dir, &options).await? {
             Some(stores) => stores,
-            None if planted!(options, ReadingWithoutRepair) => {
-                return Err(OpenError::Meta {
-                    file: dir.join(META_DIR).join(urd_meta::LOCAL_FILE),
-                    half_made: false,
-                    error: urd_meta::MetaError::Corrupt("left by a crash".to_owned()),
-                });
-            }
-            None => {
-                // A crash left the repository to repair: an open for writing repairs both
-                // stores, and a close leaves them clean for reading.
-                let stores = Stores::open(&env, dir, &options, false).await?;
-                stores.objects.close().await;
-                stores.meta.close().await.map_err(|error| OpenError::Meta {
-                    file: dir.join(META_DIR).join(urd_meta::LOCAL_FILE),
-                    half_made: false,
-                    error,
-                })?;
-                Stores::open_reading(&env, dir, &options)
-                    .await?
-                    .ok_or_else(|| OpenError::Meta {
-                        file: dir.join(META_DIR).join(urd_meta::LOCAL_FILE),
-                        half_made: false,
-                        error: urd_meta::MetaError::Corrupt(
-                            "the store needs a repair again right after one".to_owned(),
-                        ),
-                    })?
-            }
+            None => Self::repaired(&env, dir, &options).await?,
         };
-        Ok(Self::start(dir, stores, lock, false))
+        // Kept alone until the close: freed now, it would let a writer in under the reads.
+        Ok(Self::start(dir, stores, alone, false))
     }
 
-    /// Takes the lock of the repository in `dir`, and checks its format and that both its
-    /// stores are there.
-    async fn locked(env: &E, dir: &Path, options: &Options) -> Result<LockOf<E>, OpenError> {
-        let lock = match lock::take(env, dir, options.lock_wait()).await {
+    /// Repairs the repository in `dir`, which a crash left to repair, and opens it for
+    /// reading: an open for writing repairs both stores, and a close leaves them clean. Only
+    /// under the lock alone.
+    async fn repaired(env: &E, dir: &Path, options: &Options) -> Result<Stores<E>, OpenError> {
+        let meta_error = |error| OpenError::Meta {
+            file: dir.join(META_DIR).join(urd_meta::LOCAL_FILE),
+            half_made: false,
+            error,
+        };
+        let stores = Stores::open(env, dir, options, false).await?;
+        stores.objects.close().await;
+        stores.meta.close().await.map_err(meta_error)?;
+        Stores::open_reading(env, dir, options)
+            .await?
+            .ok_or_else(|| {
+                meta_error(urd_meta::MetaError::Corrupt(
+                    "the store needs a repair again right after one".to_owned(),
+                ))
+            })
+    }
+
+    /// Takes the lock of the repository in `dir` as `kind`, and checks its format and that
+    /// both its stores are there.
+    async fn locked(
+        env: &E,
+        dir: &Path,
+        options: &Options,
+        kind: LockKind,
+    ) -> Result<LockOf<E>, OpenError> {
+        let lock = match lock::take(env, dir, kind, options.lock_wait()).await {
             Ok(lock) => lock,
             Err(Refused::Failed(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(OpenError::NotARepository {
@@ -556,10 +602,10 @@ impl<E: Env> Local<E> {
     }
 }
 
-/// Takes the lock of the repository in `dir`, as `init` does: a missing directory is an
-/// error of the disk.
+/// Takes the lock of the repository in `dir` alone, as `init` does: a missing directory is
+/// an error of the disk.
 async fn take_lock<E: Env>(env: &E, dir: &Path, options: &Options) -> Result<LockOf<E>, OpenError> {
-    lock::take(env, dir, options.lock_wait())
+    lock::take(env, dir, LockKind::Exclusive, options.lock_wait())
         .await
         .map_err(|refused| refused_error(dir, refused))
 }
