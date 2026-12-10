@@ -8,9 +8,11 @@
 //! - The *user* edits files from the seed, in bursts with pauses between: creates,
 //!   overwrites (with the same length), truncates, renames, removes, makes links, flips the
 //!   executable bit, writes several files of one length at once, renames one of those over
-//!   another, turns a directory into a file and back, empties a directory, and writes or
-//!   removes ignore files, of names that are never directories. She often edits the same
-//!   file again and again.
+//!   another, turns a directory into a file and back, empties a directory, writes or removes
+//!   ignore files of both names (`.urdignore`, `.gitignore`), and git's exclusions and her
+//!   global file, which name files and directories, include again and anchor; and she makes a
+//!   repository in a directory (Urd's, git's as a directory or as a file) and unmakes it. She
+//!   often edits the same file again and again.
 //! - The *system* stands for the operating system: every 5 to 20 seconds it syncs every
 //!   file and directory, so each change is on the disk within some thirty seconds. Nothing
 //!   else syncs the user's files.
@@ -24,10 +26,14 @@
 //!   after the user's next overwrite, restarts the process, makes the disk fail for a
 //!   while, and flips bytes of the cache file.
 //!
+//! On a machine whose command follows git's rules, the command reads git's exclusions and
+//! the global file before each status, and gives their patterns to it.
+//!
 //! The invariants, checked by the machine as it goes:
 //! - every status that completes while no edit is in flight equals the truth, which the
 //!   trial computes by reading every file of the simulated disk itself, in one piece of
-//!   blocking work;
+//!   blocking work: its changes, and as its problems the repositories that nothing leaves
+//!   out;
 //! - a status never fails while the disk is healthy;
 //! - the cache loads as the last one saved, or one whose save was under way or failed, or
 //!   as an empty one only if none was saved yet or a byte of it was flipped since; after a
@@ -36,7 +42,7 @@
 //! - at the end, with everything settled, a status reads no file but the ignore files; on a
 //!   system that can't tell its boot, it trusts none.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -47,7 +53,10 @@ use tokio::sync::Notify;
 use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv, SimError, SimRng, Trace};
 use urd_env::{EntryKind, Env, File, Fs, OpenOptions};
 use urd_types::path::RepoPath;
-use urd_wc::{Bug, ExcludeNothing, FileState, MemBase, Options, StatCache, Status};
+use urd_wc::ignore::Patterns;
+use urd_wc::{
+    Bug, ExcludeNothing, FileState, GitRules, MemBase, Options, ProblemKind, StatCache, Status,
+};
 
 use super::{epoch, oracle};
 
@@ -74,10 +83,37 @@ const GEN: usize = 4;
 const SWAPS: [&str; 3] = ["c", "x", "a/b"];
 /// The directories the user empties.
 const EMPTIED: [&str; 4] = ["a", "a/b", "tmp", "gen"];
-/// Where the user writes ignore files, and what they hold: names that are never
-/// directories, so that the comparison of the tests reads them as names.
+/// Where the user writes ignore files, of which names, and what they hold: lines that the
+/// comparison of the tests reads (see [`oracle::Rules`]).
 const IGNORED: [&str; 2] = ["", "a"];
-const IGNORE_TEXTS: [&str; 5] = ["", "f2\n", "l1\n", "f1\nl1\n", "# f2\nf2\n"];
+const IGNORE_NAMES: [&str; 2] = [".urdignore", ".gitignore"];
+const IGNORE_TEXTS: [&str; 9] = [
+    "",
+    "f2\n",
+    "l1\n",
+    "f1\nl1\n",
+    "# f2\nf2\n",
+    "!f2\n",
+    "n\n",
+    "!f1\nc/\n",
+    "/f2\n!l1\n",
+];
+/// Git's exclusions and the user's global file, and what they hold.
+const OUTSIDE: [&str; 2] = ["/wc/.git/info/exclude", "/home/global"];
+const OUTSIDE_TEXTS: [&str; 8] = [
+    "",
+    "f2\n",
+    "/f1\n",
+    "!f2\n",
+    "a/f2\n",
+    "n/\n",
+    "f1\nl1\n",
+    "!f1\n",
+];
+/// Where the user makes a repository, and how many kinds she makes: Urd's, git's as a
+/// directory, and git's as a file.
+const NESTS: [&str; 4] = ["n", "c", "a/b", "tmp"];
+const NEST_KINDS: usize = 3;
 /// The targets of the user's links: files, directories, and nothing.
 const TARGETS: [&str; 6] = ["f1", "a", "a/b", "../f2", "b", "nowhere"];
 /// The lengths of what the user writes: several cross a sector.
@@ -169,6 +205,8 @@ struct Log {
     commits: u64,
     /// Statuses against an older commit.
     others: u64,
+    /// Statuses checked while a repository was in the working copy, not left out.
+    nested: u64,
     violations: Vec<String>,
 }
 
@@ -193,10 +231,13 @@ pub(crate) struct Outcome {
     pub(crate) flips: u64,
     pub(crate) commits: u64,
     pub(crate) others: u64,
+    /// Statuses checked while a repository was in the working copy, not left out.
+    pub(crate) nested: u64,
     pub(crate) simulated: Duration,
 }
 
-/// What the machine's system tells, and whether the command takes the file system's clock.
+/// What the machine's system tells, whether the command takes the file system's clock, and
+/// whether it follows git's rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Setup {
     /// Its boot.
@@ -205,6 +246,8 @@ pub(crate) struct Setup {
     pub(crate) ids: bool,
     /// The clock of the file system, and the sync of a whole one.
     pub(crate) clock: Clock,
+    /// Git's rules.
+    pub(crate) git: bool,
 }
 
 /// Whether the command's statuses take the file system's clock from a clock file, and
@@ -220,11 +263,12 @@ pub(crate) enum Clock {
 }
 
 impl Setup {
-    /// Both, as Linux, macOS and Windows do, and no clock file.
+    /// Both, as Linux, macOS and Windows do, and no clock file, nor git's rules.
     pub(crate) const DEFAULT: Self = Self {
         boots: true,
         ids: true,
         clock: Clock::None,
+        git: false,
     };
 
     /// Both, with a clock file, on a system that syncs a whole file system: what the command
@@ -234,9 +278,15 @@ impl Setup {
         ..Self::DEFAULT
     };
 
+    /// The default, in a git checkout.
+    pub(crate) const GIT: Self = Self {
+        git: true,
+        ..Self::DEFAULT
+    };
+
     /// Every setup, the default first. Without a boot nothing is trusted, so the clock is
-    /// tried only with one.
-    pub(crate) const ALL: [Self; 7] = [
+    /// tried only with one; git's rules are tried with and without ids.
+    pub(crate) const ALL: [Self; 9] = [
         Self::DEFAULT,
         Self {
             boots: false,
@@ -259,6 +309,12 @@ impl Setup {
         Self {
             clock: Clock::Unsynced,
             ..Self::DEFAULT
+        },
+        Self::GIT,
+        Self {
+            ids: false,
+            git: true,
+            ..Self::CLOCKED
         },
     ];
 
@@ -320,6 +376,7 @@ pub(crate) fn trial(seed: u64, setup: Setup, bug: Bug) -> Result<Outcome, SimErr
         flips: 0,
         commits: 0,
         others: 0,
+        nested: 0,
         violations: Vec::new(),
     }));
     let shared = log.clone();
@@ -359,6 +416,7 @@ pub(crate) fn trial(seed: u64, setup: Setup, bug: Bug) -> Result<Outcome, SimErr
         flips: log.flips,
         commits: log.commits,
         others: log.others,
+        nested: log.nested,
         simulated: sim.elapsed(),
     })
 }
@@ -374,6 +432,7 @@ async fn machine(env: SimEnv, log: Shared) -> io::Result<()> {
     let fs = env.fs().clone();
     env.blocking(move || {
         fs.create_dir_all(&Path::new(ROOT).join(ADMIN))?;
+        fs.create_dir_all(Path::new("/home"))?;
         fs.sync_dir(Path::new("/"))?;
         fs.sync_dir(Path::new(ROOT))
     })
@@ -466,10 +525,26 @@ enum Edit {
     Empty {
         dir: usize,
     },
-    /// Writes an ignore file, or removes it.
+    /// Writes an ignore file of one of the names, or removes it.
     Ignore {
+        name: usize,
         dir: usize,
         text: Option<usize>,
+    },
+    /// Writes git's exclusions or the global file, or removes it.
+    Outside {
+        which: usize,
+        text: Option<usize>,
+    },
+    /// Makes a repository of one of the kinds in a directory, with a file beside it.
+    Nest {
+        dir: usize,
+        kind: usize,
+        seed: u64,
+    },
+    /// Unmakes the repositories of a directory.
+    Unnest {
+        dir: usize,
     },
 }
 
@@ -486,7 +561,7 @@ impl Edit {
         };
         let len = LENS[rng.index(LENS.len())];
         let seed = rng.next_u64();
-        match rng.below(50) {
+        match rng.below(54) {
             0..=8 => Self::Write { path, len, seed },
             9..=19 => Self::Overwrite { path, seed },
             20..=21 => Self::Truncate { path, len },
@@ -528,13 +603,26 @@ impl Edit {
                     }
                 } else {
                     Self::Ignore {
+                        name: rng.index(IGNORE_NAMES.len()),
                         dir: rng.index(IGNORED.len()),
                         text: rng.chance(0.8).then(|| rng.index(IGNORE_TEXTS.len())),
                     }
                 }
             }
-            _ => Self::Replace {
+            48..=49 => Self::Replace {
                 dir: if rng.chance(0.5) { GEN } else { generated },
+            },
+            50 => Self::Nest {
+                dir: rng.index(NESTS.len()),
+                kind: rng.index(NEST_KINDS),
+                seed,
+            },
+            51 => Self::Unnest {
+                dir: rng.index(NESTS.len()),
+            },
+            _ => Self::Outside {
+                which: rng.index(OUTSIDE.len()),
+                text: rng.chance(0.8).then(|| rng.index(OUTSIDE_TEXTS.len())),
             },
         }
     }
@@ -652,12 +740,38 @@ fn apply<F: Fs>(fs: &F, edit: &Edit) -> io::Result<()> {
             }
             Ok(())
         }
-        Edit::Ignore { dir, text } => {
-            let path = at(IGNORED[dir]).join(".urdignore");
+        Edit::Ignore { name, dir, text } => {
+            let path = at(IGNORED[dir]).join(IGNORE_NAMES[name]);
             match text {
                 Some(text) => write(fs, &path, IGNORE_TEXTS[text].as_bytes()),
                 None => fs.remove_file(&path),
             }
+        }
+        Edit::Outside { which, text } => {
+            let path = Path::new(OUTSIDE[which]);
+            match text {
+                Some(text) => write(fs, path, OUTSIDE_TEXTS[text].as_bytes()),
+                None => fs.remove_file(path),
+            }
+        }
+        Edit::Nest { dir, kind, seed } => {
+            let dir = at(NESTS[dir]);
+            write(fs, &dir.join("f1"), &bytes(seed, 5))?;
+            match kind {
+                0 => write(fs, &dir.join(".urd").join("config.toml"), b""),
+                1 => write(fs, &dir.join(".git").join("HEAD"), b"ref: refs/heads/main\n"),
+                _ => write(fs, &dir.join(".git"), b"gitdir: ../.git/worktrees/n\n"),
+            }
+        }
+        Edit::Unnest { dir } => {
+            let dir = at(NESTS[dir]);
+            for name in [".urd", ".git"] {
+                match remove_tree(fs, &dir.join(name)) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    done => done?,
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -688,7 +802,10 @@ async fn user(env: SimEnv, log: Shared) {
                 Edit::Swap { .. }
                 | Edit::Replace { .. }
                 | Edit::Empty { .. }
-                | Edit::Ignore { .. } => {}
+                | Edit::Ignore { .. }
+                | Edit::Outside { .. }
+                | Edit::Nest { .. }
+                | Edit::Unnest { .. } => {}
             }
             (wait, edit)
         };
@@ -722,22 +839,54 @@ fn faulty_since(log: &Log, mark: (u64, u64)) -> bool {
     mark.0 != mark.1 || log.breaks != mark.0
 }
 
+/// What the truth of the trial is: the files a status must report, and the repositories it
+/// must report as problems.
+type Truth = (BTreeMap<RepoPath, FileState>, BTreeSet<RepoPath>);
+
+/// The bytes of the file at `path`, as text; `None` if there is none. To be called inside
+/// one piece of blocking work.
+fn read_text<F: Fs>(fs: &F, path: &Path) -> io::Result<Option<String>> {
+    let file = match fs.open(path, &OpenOptions::read_only()) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut bytes = vec![0; usize::try_from(file.len()?).unwrap_or(0)];
+    file.read_exact_at(&mut bytes, 0)?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// The texts of git's exclusions and of the global file, the files a command that follows
+/// git's rules reads before a status: empty where there is none.
+fn outside_texts<F: Fs>(fs: &F) -> io::Result<Vec<String>> {
+    OUTSIDE
+        .iter()
+        .map(|path| Ok(read_text(fs, Path::new(path))?.unwrap_or_default()))
+        .collect()
+}
+
 /// The truth about the working copy, read in one piece of blocking work: what the disk
 /// holds, as a status must see it against `base`, with the filter and the ignore files if
-/// `filtered`, or everything. `None` if the disk failed.
-async fn truth(
-    env: &SimEnv,
-    base: &MemBase,
-    filtered: bool,
-) -> Option<BTreeMap<RepoPath, FileState>> {
+/// `filtered`, or everything but the repositories in it; with git's rules if `git`. `None`
+/// if the disk failed.
+async fn truth(env: &SimEnv, base: &MemBase, filtered: bool, git: bool) -> Option<Truth> {
     let (fs, base) = (env.fs().clone(), base.clone());
     env.blocking(move || {
-        let (filter, ignore): (&dyn urd_wc::Filter, _) = if filtered {
-            (&filter, Some(".urdignore"))
-        } else {
-            (&ExcludeNothing, None)
+        let mut rules = oracle::Rules {
+            git,
+            ..oracle::Rules::default()
         };
-        oracle::truth_ignoring(&fs, Path::new(ROOT), &base, filter, ADMIN, ignore).ok()
+        let filter: &dyn urd_wc::Filter = if filtered {
+            rules.names.push(".urdignore".to_owned());
+            if git {
+                rules.names.push(".gitignore".to_owned());
+                rules.outside = outside_texts(&fs).ok()?;
+            }
+            &filter
+        } else {
+            &ExcludeNothing
+        };
+        oracle::truth_with(&fs, Path::new(ROOT), &base, filter, ADMIN, &rules).ok()
     })
     .await
 }
@@ -830,7 +979,7 @@ async fn status_checked(
     quiet: bool,
     other: Option<usize>,
 ) -> Option<Status> {
-    let (base, bug, edits, mark, clock) = {
+    let (base, bug, edits, mark, setup) = {
         let mut log = lock(log);
         log.statuses += 1;
         let base = match other {
@@ -842,13 +991,31 @@ async fn status_checked(
             log.bug,
             log.edits,
             (log.breaks, log.heals),
-            log.setup.clock,
+            log.setup,
         )
     };
     let options = Options::default().with_bug(bug);
-    let options = match clock {
+    let options = match setup.clock {
         Clock::None => options,
         Clock::Synced | Clock::Unsynced => options.with_clock_file(Path::new(CLOCK)),
+    };
+    // Git's exclusions and the global file, read once before the status, as a command does.
+    let options = if setup.git {
+        let fs = env.fs().clone();
+        let Ok(texts) = env.blocking(move || outside_texts(&fs)).await else {
+            let mut log = lock(log);
+            if !faulty_since(&log, mark) {
+                let what = format!("status {}: git's files failed on a healthy disk", log.statuses);
+                log.violations.push(what);
+            }
+            return None;
+        };
+        let rules = texts.iter().fold(GitRules::new(), |rules, text| {
+            rules.with_patterns(Patterns::parse(text))
+        });
+        options.with_git_rules(rules)
+    } else {
+        options
     };
     // Only the head is recorded.
     let options = if other.is_none() {
@@ -877,11 +1044,19 @@ async fn status_checked(
     if !quiet || lock(log).edits != edits {
         return None;
     }
-    let truth = truth(env, &base, true).await?;
+    let (truth, nested) = truth(env, &base, true, setup.git).await?;
     let expected = oracle::changes(&base, &truth);
+    let problems: BTreeSet<RepoPath> = status
+        .problems
+        .iter()
+        .filter(|problem| problem.kind == ProblemKind::NestedRepository)
+        .filter_map(urd_wc::Problem::path)
+        .collect();
     let mut log = lock(log);
     log.checked += 1;
-    if status.changes != expected || !status.problems.is_empty() {
+    log.nested += u64::from(!nested.is_empty());
+    if status.changes != expected || problems != nested || status.problems.len() != nested.len()
+    {
         let wrong: Vec<String> = status
             .changes
             .iter()
@@ -896,7 +1071,8 @@ async fn status_checked(
         // When, as the trace counts time: from the start of the simulation.
         let at = env.now().duration_since(epoch()).unwrap_or_default();
         let what = format!(
-            "status {} at {at:?}, against {}: wrong {wrong:?}, missed {missed:?}, problems {:?}",
+            "status {} at {at:?}, against {}: wrong {wrong:?}, missed {missed:?}, problems \
+             {:?}, repositories {nested:?}",
             log.statuses,
             other.map_or_else(|| "the head".to_owned(), |back| format!("{back} back")),
             status.problems
@@ -921,9 +1097,13 @@ async fn run(env: &SimEnv, log: &Shared, quiet: bool, commit: bool, other: bool)
     };
     let checked = status_checked(env, log, &mut cache, quiet, other).await;
     if checked.is_some() && commit && other.is_none() {
-        // The base becomes everything the disk holds, ignored files included.
-        let base = lock(log).base.clone();
-        if let Some(all) = truth(env, &base, false).await
+        // The base becomes everything the disk holds, ignored files included, but the
+        // repositories in it.
+        let (base, git) = {
+            let log = lock(log);
+            (log.base.clone(), log.setup.git)
+        };
+        if let Some((all, _)) = truth(env, &base, false, git).await
             && let Ok(base) = MemBase::from_files(all)
         {
             let mut log = lock(log);

@@ -20,9 +20,10 @@ use std::time::Duration;
 use urd_env::sim::SimBuilder;
 use urd_types::changeset::FileKind;
 use urd_types::path::{Name, RepoPath};
+use urd_wc::ignore::Patterns;
 use urd_wc::{
-    BaseEntry, BaseTree, Change, ExcludeNothing, FileState, MemBase, ProblemKind, StatCache,
-    Status, Token,
+    BaseEntry, BaseTree, Change, ExcludeNothing, FileState, GitRules, MemBase, ProblemKind,
+    StatCache, Status, Token,
 };
 
 use support::{Machine, Wc, added, file, modified, p, removed, sim_wc};
@@ -622,4 +623,188 @@ fn a_directory_whose_ignore_file_is_a_problem_is_judged_at_every_status() {
     }
     // The root is level once recorded; `sub` never is.
     assert_eq!(statuses[2].stats.level, 1, "{:?}", statuses[2].stats);
+}
+
+/// The paths of the problems of `status`.
+fn problem_paths(status: &Status) -> Vec<String> {
+    status
+        .problems
+        .iter()
+        .map(|problem| {
+            assert_eq!(problem.kind, ProblemKind::NestedRepository, "{problem:?}");
+            problem.path().unwrap().to_string()
+        })
+        .collect()
+}
+
+/// A repository made in a directory recorded level is found at every status after, the
+/// directory's parent level or not: where the base holds the directory, and where it does
+/// not; one that an ignore line leaves out is nothing, and its directory stays level.
+#[test]
+fn a_repository_made_in_a_level_directory_is_judged_at_every_status() {
+    let mut machine = Machine::new(SimBuilder::new(13));
+    let found = machine.run(|env| async move {
+        let wc = sim_wc(env);
+        written(&wc).await;
+        let base = Counted::new(first_base());
+        let mut cache = StatCache::new();
+        status(&wc, &base, &mut cache, true).await;
+        let level = status(&wc, &base, &mut cache, true).await;
+        assert_eq!(level.stats.level, DIRS as u64 + 1);
+        wc.mkdir("d2/.urd");
+        wc.write("d3/n/.urd/x", b"x");
+        wc.write("d3/n/a", b"a");
+        // Left out by the root's `*.log`.
+        wc.write("d4/m.log/.urd/x", b"x");
+        wc.settle().await;
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            let status = status(&wc, &base, &mut cache, true).await;
+            let fresh = status_without_cache(&wc, &base.base).await;
+            assert_eq!(status.changes, fresh.changes);
+            assert_eq!(status.problems, fresh.problems);
+            found.push((problem_paths(&status), status.changes, status.stats.level));
+        }
+        found
+    });
+    for (n, (problems, changes, level)) in found.into_iter().enumerate() {
+        assert_eq!(problems, ["d2", "d3/n"], "status {n}");
+        assert_eq!(changes, [], "status {n}");
+        // The root and every directory but `d2`, a repository now, and `d3`, which holds
+        // one: `d4` too, as what it gained is left out.
+        assert_eq!(level, DIRS as u64 - 1, "status {n}");
+    }
+}
+
+/// With git's rules, the patterns from outside the tree are those given to each status: a
+/// directory recorded level while they left a file out is judged again once they don't.
+#[test]
+fn the_patterns_from_outside_the_tree_are_those_of_each_status() {
+    let mut machine = Machine::new(SimBuilder::new(12));
+    let found = machine.run(|env| async move {
+        let wc = sim_wc(env);
+        written(&wc).await;
+        wc.write("d1/x.tmp", b"x");
+        wc.settle().await;
+        let base = Counted::new(first_base());
+        let mut cache = StatCache::new();
+        let mut found = Vec::new();
+        for outside in ["*.tmp\n", "*.tmp\n", "", "*.tmp\n", ""] {
+            let rules = GitRules::new().with_patterns(Patterns::parse(outside));
+            let options = wc.options.clone().with_git_rules(rules).against_head();
+            let status = urd_wc::status(&wc.env, &wc.root, &base, &ExcludeNothing, &mut cache, &options)
+                .await
+                .unwrap();
+            let fresh = urd_wc::status(
+                &wc.env,
+                &wc.root,
+                &base.base,
+                &ExcludeNothing,
+                &mut StatCache::new(),
+                &options,
+            )
+            .await
+            .unwrap();
+            assert_eq!(status.changes, fresh.changes, "{outside:?}");
+            found.push((status.changes.len(), status.stats.level));
+        }
+        found
+    });
+    let level = DIRS as u64 + 1;
+    assert_eq!(
+        found,
+        [(0, 0), (0, level), (1, level - 1), (0, level - 1), (1, level - 1)]
+    );
+}
+
+/// The disk events of the trace of `machine` from `from` on that name `dir` or a path below
+/// it.
+fn events_at(machine: &Machine, from: usize, dir: &str) -> (Vec<String>, Vec<String>) {
+    let events = events(machine, from);
+    let (at, below) = (format!(" {dir} "), format!(" {dir}/"));
+    (
+        events
+            .iter()
+            .filter(|event| event.contains(&at))
+            .cloned()
+            .collect(),
+        events
+            .iter()
+            .filter(|event| event.contains(&below))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// A status beside a repository of 10,000 files reads nothing of it: nothing at all when an
+/// ignore line leaves it out; otherwise its top, listed once to know it is one, and nothing
+/// below it. The same for a git checkout with git's rules.
+#[test]
+fn a_status_beside_a_nested_repository_reads_nothing_of_it() {
+    let mut machine = Machine::new(SimBuilder::new(14));
+    machine.run(|env| async move {
+        let wc = sim_wc(env);
+        wc.write("a", b"a");
+        for d in 0..100 {
+            for f in 0..100 {
+                wc.write(&format!("inner/d{d}/f{f}"), b"x");
+            }
+        }
+        wc.write("inner/.urd/config.toml", b"");
+        for d in 0..10 {
+            for f in 0..100 {
+                wc.write(&format!("clone/d{d}/f{f}"), b"x");
+            }
+        }
+        wc.write("clone/.git/HEAD", b"ref: refs/heads/main\n");
+    });
+    for (ignored, git) in [(false, false), (false, true), (true, true)] {
+        let start = machine.sim.trace().events().len();
+        let found = machine.run(move |env| async move {
+            let wc = sim_wc(env);
+            if ignored {
+                wc.write(".urdignore", b"inner/\nclone/\n");
+            }
+            let options = if git {
+                wc.options.clone().with_git_rules(GitRules::new())
+            } else {
+                wc.options.clone()
+            };
+            let status = urd_wc::status(
+                &wc.env,
+                &wc.root,
+                &MemBase::new(),
+                &ExcludeNothing,
+                &mut StatCache::new(),
+                &options,
+            )
+            .await
+            .unwrap();
+            if ignored {
+                wc.remove(".urdignore");
+            }
+            status
+        });
+        let mut nested = vec!["/wc/inner"];
+        if git {
+            nested.push("/wc/clone");
+        }
+        for dir in nested {
+            let (at, below) = events_at(&machine, start, dir);
+            assert_eq!(below, Vec::<String>::new(), "{dir}, ignored: {ignored}");
+            if ignored {
+                assert_eq!(at, Vec::<String>::new(), "{dir}");
+            } else {
+                // Its own metadata, and its listing.
+                assert_eq!(at.len(), 2, "{dir}: {at:#?}");
+                assert!(at[1].starts_with(&format!("read_dir_with_metadata {dir} ")), "{at:#?}");
+            }
+        }
+        let expected: &[&str] = match (ignored, git) {
+            (true, _) => &[],
+            (false, false) => &["inner"],
+            (false, true) => &["clone", "inner"],
+        };
+        assert_eq!(problem_paths(&found), expected, "ignored: {ignored}, git: {git}");
+    }
 }

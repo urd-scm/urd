@@ -56,6 +56,10 @@ on_the_real_disk!(
     a_file_that_becomes_a_directory_is_judged_again,
     ignore_files_can_be_named_or_turned_off,
     the_filter_and_the_ignore_files_both_apply,
+    git_rules_decide_in_git_s_order,
+    without_git_s_rules_git_s_files_are_files,
+    a_nested_repository_is_not_entered,
+    with_git_s_rules_a_git_checkout_inside_is_a_repository,
 );
 
 #[test]

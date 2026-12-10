@@ -7,10 +7,10 @@ use std::sync::Mutex;
 
 use urd_env::Env;
 use urd_types::path::{Name, RepoPath};
-use urd_wc::ignore::MAX_LEN;
+use urd_wc::ignore::{MAX_LEN, Patterns};
 use urd_wc::{
-    Change, ExcludeNothing, MemBase, Options, ProblemKind, StatCache, Status, StatusError,
-    VerifyError, read_verified,
+    Change, ExcludeNothing, GitRules, MemBase, Options, ProblemKind, StatCache, Status,
+    StatusError, VerifyError, read_verified,
 };
 
 use crate::support::{Wc, added, base, exe, file, link, modified, p, removed};
@@ -135,8 +135,8 @@ pub(crate) async fn the_filter_is_asked_only_about_what_the_base_lacks<E: Env>(w
     assert_eq!(status.stats.excluded, 3);
 }
 
-/// The administrative directory is left out, on the disk and in the base, and only at the
-/// root; the options name it.
+/// The administrative directory is left out, on the disk and in the base, at the root; below
+/// it, a directory that holds one is a repository of its own. The options name it.
 pub(crate) async fn the_administrative_directory_is_left_out<E: Env>(wc: &Wc<E>) {
     let old = base(&[(".urd/x", file(b"base")), ("a/.urd/y", file(b"y"))]);
     wc.write(".urd/cache", b"mine");
@@ -145,7 +145,11 @@ pub(crate) async fn the_administrative_directory_is_left_out<E: Env>(wc: &Wc<E>)
     let status = wc
         .status(&old, &ExcludeNothing, &mut StatCache::new())
         .await;
-    assert_eq!(status.changes, [added("a/.urd/z", file(b"z"))]);
+    assert_eq!(status.changes, []);
+    assert_eq!(
+        problems(&status),
+        [("a".to_owned(), ProblemKind::NestedRepository)]
+    );
 
     let options = Options::default().with_admin_dir(&Name::new("a").unwrap());
     let mut cache = StatCache::new();
@@ -711,4 +715,197 @@ pub(crate) async fn the_filter_and_the_ignore_files_both_apply<E: Env>(wc: &Wc<E
     );
     // `a.log`, `b.tmp` and `tmp`.
     assert_eq!(status.stats.excluded, 3);
+}
+
+/// The problems of `status`, each by its path and its kind.
+fn problems(status: &Status) -> Vec<(String, ProblemKind)> {
+    status
+        .problems
+        .iter()
+        .map(|problem| (problem.path().unwrap().to_string(), problem.kind))
+        .collect()
+}
+
+/// Git's rules with the patterns of `exclude`, then of `global`, from outside the tree.
+fn git_rules(exclude: &str, global: &str) -> GitRules {
+    GitRules::new()
+        .with_patterns(Patterns::parse(exclude))
+        .with_patterns(Patterns::parse(global))
+}
+
+/// The tree of the scenarios of git's rules: ignore files of both kinds at the root and in
+/// `d`, git's directory at the root, and a file for each case.
+fn git_tree<E: Env>(wc: &Wc<E>) {
+    // In one directory, its own file decides before `.gitignore`.
+    wc.write(".urdignore", b"!own.log\nown.txt\n");
+    wc.write(".gitignore", b"*.log\n!own.txt\n!x.tmp\n");
+    wc.write("d/.gitignore", b"!deep.log\n");
+    wc.write(".git/HEAD", b"ref: refs/heads/main\n");
+    wc.write(".git/info/exclude", b"*.tmp\n");
+    for path in [
+        "own.log",
+        "own.txt",
+        "a.log",
+        "x.tmp",
+        "y.tmp",
+        "z.bak",
+        "w.bak",
+        "top",
+        "d/top",
+        "d/mid",
+        "e/d/mid",
+        "d/deep.log",
+        "d/other.log",
+    ] {
+        wc.write(path, b"x");
+    }
+}
+
+/// With git's rules: in each directory its own ignore file, then `.gitignore`, the deeper
+/// directory first; then the patterns from outside the tree, the first given first, from
+/// the root only; and git's directory at the root left out, in the base too.
+pub(crate) async fn git_rules_decide_in_git_s_order<E: Env>(wc: &Wc<E>) {
+    git_tree(wc);
+    let old = base(&[(".git/old", file(b"old"))]);
+    let rules = git_rules("*.tmp\n!z.bak\nd/mid\n", "*.bak\n/top\n");
+    let options = wc.options.clone().with_git_rules(rules);
+    let status = status_with(wc, &old, &options).await;
+    assert_eq!(
+        added_paths(&status),
+        [
+            ".gitignore",
+            ".urdignore",
+            "d/.gitignore",
+            "d/deep.log",
+            "d/top",
+            "e/d/mid",
+            "own.log",
+            "x.tmp",
+            "z.bak",
+        ]
+    );
+    assert!(status.problems.is_empty(), "{:?}", status.problems);
+    // `a.log`, `own.txt`, `y.tmp`, `w.bak`, `top`, `d/mid` and `d/other.log`.
+    assert_eq!(status.stats.excluded, 7);
+    assert_eq!(status.stats.ignore_files, 3);
+    assert_eq!(options.git_rules().unwrap().outside().len(), 2);
+}
+
+/// Without git's rules, git's files are files like the others: `.gitignore` applies nothing,
+/// and git's directory is a directory.
+pub(crate) async fn without_git_s_rules_git_s_files_are_files<E: Env>(wc: &Wc<E>) {
+    git_tree(wc);
+    wc.write("g/.git/HEAD", b"ref: refs/heads/main\n");
+    let status = status_with(wc, &base(&[]), &wc.options).await;
+    assert!(wc.options.git_rules().is_none());
+    assert_eq!(
+        added_paths(&status),
+        [
+            ".git/HEAD",
+            ".git/info/exclude",
+            ".gitignore",
+            ".urdignore",
+            "a.log",
+            "d/.gitignore",
+            "d/deep.log",
+            "d/mid",
+            "d/other.log",
+            "d/top",
+            "e/d/mid",
+            "g/.git/HEAD",
+            "own.log",
+            "top",
+            "w.bak",
+            "x.tmp",
+            "y.tmp",
+            "z.bak",
+        ]
+    );
+    assert!(status.problems.is_empty(), "{:?}", status.problems);
+}
+
+/// A directory below the root that holds `.urd`, whole or not, is a repository of its own:
+/// never entered, nothing if an ignore line leaves it out, a problem otherwise, even where
+/// the base holds it, whose files below it are not reported removed. A file named `.urd` is a
+/// file.
+pub(crate) async fn a_nested_repository_is_not_entered<E: Env>(wc: &Wc<E>) {
+    let old = base(&[("held/f", file(b"f")), ("held/sub/g", file(b"g"))]);
+    wc.write(".urdignore", b"skipped/\n");
+    wc.write("inner/.urd/config.toml", b"");
+    wc.write("inner/a", b"a");
+    wc.write("inner/d/b", b"b");
+    wc.write("skipped/.urd/x", b"x");
+    wc.write("skipped/a", b"a");
+    wc.write("held/f", b"changed");
+    wc.mkdir("held/.urd");
+    wc.write("held/new", b"new");
+    wc.write("deep/er/.urd/store/x", b"x");
+    wc.write("deep/er/a", b"a");
+    wc.write("plain/a", b"a");
+    wc.write("file/.urd", b"not a directory");
+    let status = status_with(wc, &old, &wc.options).await;
+    assert_eq!(
+        added_paths(&status),
+        [".urdignore", "file/.urd", "plain/a"]
+    );
+    assert_eq!(
+        problems(&status),
+        [
+            ("deep/er".to_owned(), ProblemKind::NestedRepository),
+            ("held".to_owned(), ProblemKind::NestedRepository),
+            ("inner".to_owned(), ProblemKind::NestedRepository),
+        ]
+    );
+    // The root, `deep`, `deep/er`, `file`, `held`, `inner` and `plain`: each repository's
+    // top is listed, which is how it is known to be one, and nothing below it.
+    assert_eq!(status.stats.dirs, 7);
+    assert_eq!(status.stats.read, 3);
+    // `skipped`.
+    assert_eq!(status.stats.excluded, 1);
+}
+
+/// With git's rules, a directory below the root that holds `.git`, as a directory, as a
+/// file (a worktree's, a submodule's) or as a link, is a repository of its own too; without
+/// them it is not.
+pub(crate) async fn with_git_s_rules_a_git_checkout_inside_is_a_repository<E: Env>(
+    wc: &Wc<E>,
+) {
+    wc.write("clone/.git/HEAD", b"ref: refs/heads/main\n");
+    wc.write("clone/a", b"a");
+    wc.write("worktree/.git", b"gitdir: ../clone/.git/worktrees/w\n");
+    wc.write("worktree/a", b"a");
+    wc.write("left/.git/HEAD", b"ref: refs/heads/main\n");
+    wc.write("left/a", b"a");
+    wc.write(".gitignore", b"left/\n");
+    let links = wc.link("../clone/.git", "linked/.git");
+    wc.write("linked/a", b"a");
+    let options = wc.options.clone().with_git_rules(GitRules::new());
+    let status = status_with(wc, &base(&[]), &options).await;
+    assert_eq!(added_paths(&status), [".gitignore"]);
+    let mut expected = vec!["clone"];
+    if links {
+        expected.push("linked");
+    }
+    expected.push("worktree");
+    assert_eq!(
+        problems(&status),
+        expected
+            .iter()
+            .map(|path| ((*path).to_owned(), ProblemKind::NestedRepository))
+            .collect::<Vec<_>>()
+    );
+    let status = status_with(wc, &base(&[]), &wc.options).await;
+    let mut expected = vec![
+        ".gitignore",
+        "clone/.git/HEAD",
+        "clone/a",
+        "left/.git/HEAD",
+        "left/a",
+    ];
+    if links {
+        expected.extend(["linked/.git", "linked/a"]);
+    }
+    expected.extend(["worktree/.git", "worktree/a"]);
+    assert_eq!(added_paths(&status), expected);
+    assert!(status.problems.is_empty(), "{:?}", status.problems);
 }
