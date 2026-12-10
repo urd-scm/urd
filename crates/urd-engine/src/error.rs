@@ -7,13 +7,14 @@ use std::fmt;
 use urd_derive::{ContentError, DeriveError};
 use urd_meta::MetaError;
 use urd_store::StoreError;
+use urd_types::Hash;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
 use urd_types::object::ObjectError;
 use urd_types::path::RepoPath;
 use urd_types::shard::{DiffError, ReadError};
 
-use crate::Workspace;
 use crate::state::StateError;
+use crate::{Ref, RefName, SourceId, SourceName, Tag, Workspace};
 
 /// Why a call of [`RepoApi`](crate::RepoApi) failed.
 ///
@@ -25,7 +26,7 @@ use crate::state::StateError;
 ///   same refusal.
 /// - [`Unknown`](Self::Unknown): a read is at a changeset the repository does not know.
 /// - [`Moved`](Self::Moved): a creation lost its race. It carries the workspace as it is
-///   now.
+///   now. [`RefMoved`](Self::RefMoved) is the same for a ref.
 /// - [`Failed`](Self::Failed): a store failed, or is busy: worth a retry, which is always
 ///   safe (every write can be sent twice).
 /// - [`Damaged`](Self::Damaged): something stored is wrong, or missing though it must be
@@ -43,6 +44,13 @@ pub enum Error {
     Moved {
         /// The workspace as it is now: `None` if there is no workspace of that name.
         now: Option<Workspace>,
+    },
+    /// The ref is not as the call expected, and not at the changeset it names: a move found
+    /// it at another version, or found none; a making found it made at another changeset or
+    /// with other rules. Another call moved it, or made it, first; nothing changed.
+    RefMoved {
+        /// The ref as it is now: `None` if there is no ref of that name.
+        now: Option<Ref>,
     },
     /// A store failed, or is busy: see [`Failure`].
     Failed(Failure),
@@ -105,6 +113,84 @@ pub enum Refusal {
         exclude: usize,
         /// The most a side may name.
         max: usize,
+    },
+    /// A ref or a tag at a changeset the repository does not know: changesets are made
+    /// known first.
+    UnknownChangeset(ChangesetId),
+    /// A ref whose name would be a directory of another ref's, or the other way round
+    /// (`a` and `a/b`): the other is there.
+    RefClash {
+        /// The name of the ref to make.
+        name: RefName,
+        /// The ref there.
+        other: RefName,
+    },
+    /// A tag whose name would be a directory of another tag's, or the other way round: the
+    /// other is there.
+    TagClash {
+        /// The name of the tag to make.
+        name: RefName,
+        /// The tag there.
+        other: RefName,
+    },
+    /// A move of a ref that moves only forward, to a changeset that does not descend from
+    /// its head.
+    NotForward {
+        /// The ref.
+        name: RefName,
+        /// Its head.
+        head: ChangesetId,
+        /// The changeset it was to move to.
+        to: ChangesetId,
+    },
+    /// A tag made already, with another value: a tag is never moved.
+    TagExists {
+        /// The tag.
+        name: RefName,
+        /// What it is. Boxed, as it is large.
+        there: Box<Tag>,
+    },
+    /// A tag whose value would be larger than the largest value of the metadata store.
+    TagTooLarge {
+        /// The length of its value, in bytes.
+        len: usize,
+        /// The most a value may be.
+        max: usize,
+    },
+    /// A source declared already, with the hash of another configuration: an import
+    /// resumed with another configuration would fork its history.
+    SourceDeclared {
+        /// The source.
+        source: SourceName,
+        /// The hash it was declared with.
+        recorded: Hash,
+    },
+    /// Entries of a map of a source that is not declared: a source is declared first.
+    Undeclared {
+        /// The source.
+        source: SourceName,
+    },
+    /// Entry `index` of a write of a map names a changeset the repository does not know:
+    /// an entry is written after its changeset is known.
+    MapUnknown {
+        /// Its place in the call, from 0.
+        index: usize,
+        /// Its id.
+        id: SourceId,
+        /// The changeset it names.
+        changeset: ChangesetId,
+    },
+    /// Entry `index` of a write of a map gives an id another changeset than the one it is
+    /// mapped to, by the map or earlier in the call: an entry is set once.
+    MapConflict {
+        /// Its place in the call, from 0.
+        index: usize,
+        /// Its id.
+        id: SourceId,
+        /// The changeset the id is mapped to.
+        mapped: ChangesetId,
+        /// The changeset the entry gives it.
+        given: ChangesetId,
     },
 }
 
@@ -215,6 +301,16 @@ pub enum Damage {
     /// A key of the index of changesets is not the prefix of the index followed by the 32
     /// bytes of an id.
     IndexKey {
+        /// The key.
+        key: Vec<u8>,
+    },
+    /// A key of a ref or a tag whose name is not a name ([`RefName`]).
+    NameKey {
+        /// The key.
+        key: Vec<u8>,
+    },
+    /// A key that says refs or tags are named below a directory, with none below it.
+    Directory {
         /// The key.
         key: Vec<u8>,
     },
@@ -333,6 +429,19 @@ impl fmt::Display for Error {
                 "the workspace is not at the version expected: it is at version {version}, \
                  at {head}"
             ),
+            Self::RefMoved { now: None } => {
+                f.write_str("the ref is not as expected: there is no such ref")
+            }
+            Self::RefMoved { now: Some(now) } => write!(
+                f,
+                "the ref is not as expected: it is at version {}, at {}, moving {}",
+                now.version,
+                now.head,
+                match now.rules.moves {
+                    crate::Moves::Forward => "only forward",
+                    crate::Moves::Anywhere => "anywhere",
+                }
+            ),
             Self::Failed(failure) => failure.fmt(f),
             Self::Damaged(damage) => write!(f, "the repository is damaged: {damage}"),
         }
@@ -345,7 +454,7 @@ impl StdError for Error {
             Self::Refused(refusal) => Some(refusal),
             Self::Failed(failure) => Some(failure),
             Self::Damaged(damage) => Some(&**damage),
-            Self::Unknown(_) | Self::Moved { .. } => None,
+            Self::Unknown(_) | Self::Moved { .. } | Self::RefMoved { .. } => None,
         }
     }
 }
@@ -377,6 +486,58 @@ impl fmt::Display for Refusal {
                 f,
                 "the rest of the history is too wide to page: {include} changesets to start \
                  from and {exclude} to stop at, more than {max} on one side"
+            ),
+            Self::UnknownChangeset(id) => write!(f, "changeset {id} is not known"),
+            Self::RefClash { name, other } => write!(
+                f,
+                "the ref {name} can't be made beside the ref {other}: one name would be a \
+                 directory of the other"
+            ),
+            Self::TagClash { name, other } => write!(
+                f,
+                "the tag {name} can't be made beside the tag {other}: one name would be a \
+                 directory of the other"
+            ),
+            Self::NotForward { name, head, to } => write!(
+                f,
+                "the ref {name} moves only forward, and {to} does not descend from its head, \
+                 {head}"
+            ),
+            Self::TagExists { name, there } => write!(
+                f,
+                "the tag {name} is there already, at {}{}",
+                there.changeset,
+                if there.annotation.is_some() {
+                    ", annotated"
+                } else {
+                    ""
+                }
+            ),
+            Self::TagTooLarge { len, max } => {
+                write!(f, "a tag of {len} bytes, more than {max}")
+            }
+            Self::SourceDeclared { source, recorded } => write!(
+                f,
+                "the source {source} is declared with another configuration, whose hash is \
+                 {recorded}"
+            ),
+            Self::Undeclared { source } => write!(f, "the source {source} is not declared"),
+            Self::MapUnknown {
+                index,
+                id,
+                changeset,
+            } => write!(
+                f,
+                "entry {index}, of {id}, names changeset {changeset}, which is not known"
+            ),
+            Self::MapConflict {
+                index,
+                id,
+                mapped,
+                given,
+            } => write!(
+                f,
+                "entry {index} maps {id} to {given}, and it is mapped to {mapped}"
             ),
         }
     }
@@ -463,6 +624,16 @@ impl fmt::Display for Damage {
                 "the key \"{}\" of the index of changesets is not that of an id",
                 key.escape_ascii()
             ),
+            Self::NameKey { key } => write!(
+                f,
+                "the key \"{}\" holds no name of a ref or a tag",
+                key.escape_ascii()
+            ),
+            Self::Directory { key } => write!(
+                f,
+                "the key \"{}\" says a name is below a directory, and none is",
+                key.escape_ascii()
+            ),
             Self::Diff {
                 before,
                 after,
@@ -486,7 +657,7 @@ impl StdError for Damage {
             Self::Tree { error, .. } | Self::ChangeList { error, .. } => Some(error),
             Self::Objects(error) => Some(error),
             Self::Meta(error) => Some(error),
-            Self::IndexKey { .. } => None,
+            Self::IndexKey { .. } | Self::NameKey { .. } | Self::Directory { .. } => None,
             Self::Diff { error, .. } => Some(error),
         }
     }

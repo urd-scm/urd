@@ -22,6 +22,15 @@ pub enum Bug {
     /// The infos of the contents of a call are written before the contents: a crash between
     /// the two leaves an info that names a content not stored.
     InfoBeforeObject,
+    /// A ref moves whatever its version: the transaction has no condition.
+    RefMoveWithoutCondition,
+    /// The entry of the log of a ref is appended by a transaction of its own, after the one
+    /// that makes or moves the ref.
+    RefLogApart,
+    /// A second making of a tag with another value writes it over the first.
+    TagOverwritten,
+    /// An entry of a map is written whether its changeset is known or not.
+    EntryBeforeChangeset,
 }
 
 /// The rule an engine breaks: none, unless a test made it with a deliberate bug.

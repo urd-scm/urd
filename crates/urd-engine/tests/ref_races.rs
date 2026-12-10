@@ -145,9 +145,10 @@ fn a_ref_and_its_directory_made_at_once_one_wins() {
     for (a, b) in [("a", "a/b"), ("a/b/c", "a")] {
         run(async {
             let (one, other, objects, gated, c) = two(b"ref/").await;
+            let (name_a, name_b) = (name(a), name(b));
             let (first, second) = tokio::join!(
-                one.make_ref(&name(a), c[0], RefRules::default()),
-                other.make_ref(&name(b), c[0], RefRules::default())
+                one.make_ref(&name_a, c[0], RefRules::default()),
+                other.make_ref(&name_b, c[0], RefRules::default())
             );
             let (won, lost) = one_wins(first, second);
             assert_eq!(won.head, c[0]);

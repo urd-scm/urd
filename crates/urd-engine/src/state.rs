@@ -33,10 +33,10 @@
 //!
 //! No name of a ref is the directory of another (`a` and `a/b`): making a ref puts a key
 //! `refdir/<directory>` for each directory of its name, in the transaction that makes it,
-//! on the condition that no ref is named as one of those directories, nor as a directory
-//! key already says something is below the name. So two refs made at once whose names clash
-//! can't both be made: each transaction holds a condition the other's write breaks. Tags
-//! keep their own keys alike, under `tag/` and `tagdir/`.
+//! on the conditions that no ref is named as one of those directories, and that no key
+//! `refdir/<name>` says a ref is below its own name. So two refs made at once whose names
+//! clash can't both be made: each transaction holds a condition the other's writes break.
+//! Tags keep their own keys alike, under `tag/` and `tagdir/`.
 //!
 //! The declaration of a source is written once, by the first declaration, and its value
 //! never changes. Each write of entries of its map puts it again, unchanged, on the

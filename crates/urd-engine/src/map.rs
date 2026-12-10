@@ -1,0 +1,190 @@
+//! The sources of an import, each declared once with the hash of its configuration, and the
+//! map of each: from an id the source gives a commit to the changeset it became, set once.
+//!
+//! Two writes of one map could each read an entry absent and write it with two changesets.
+//! A condition on each entry would hold them apart, but two operations an entry (the
+//! condition and the write) leave a transaction of the metadata store room for 512 entries
+//! only. So the declaration of the source keeps them apart: each write of entries reads it
+//! first, then the entries, and puts it again, unchanged, on the condition of the version
+//! it read. A write between the two reads changes that version: the later write finds its
+//! condition broken, reads again, and finds the entries the other wrote.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use urd_env::Env;
+use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
+use urd_store::ObjectBackend;
+use urd_types::Hash;
+use urd_types::id::ChangesetId;
+
+use crate::engine::{Engine, Known, check_ids};
+use crate::join::join_all;
+use crate::state::{
+    decode_declaration, decode_mapped, encode_declaration, encode_mapped, map_key, source_key,
+};
+use crate::{Error, MAX_ENTRIES, Refusal, SourceId, SourceName};
+
+/// The hash of the configuration `source` was declared with, if it was: one read.
+pub(crate) async fn declaration<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    source: &SourceName,
+) -> Result<Option<Hash>, Error> {
+    let key = source_key(source);
+    let read = engine.meta.get(&key).await.map_err(Error::meta)?;
+    Ok(read
+        .value
+        .map(|entry| decode_declaration(&key, &entry.value))
+        .transpose()?)
+}
+
+/// Declares `source` with the hash of its configuration `config`, unless it is declared
+/// with it. See [`RepoApi::declare_source`](crate::RepoApi::declare_source).
+pub(crate) async fn declare<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    source: &SourceName,
+    config: Hash,
+) -> Result<(), Error> {
+    let key = source_key(source);
+    loop {
+        if let Some(recorded) = declaration(engine, source).await? {
+            if recorded == config {
+                return Ok(());
+            }
+            return Err(Error::Refused(Refusal::SourceDeclared {
+                source: source.clone(),
+                recorded,
+            }));
+        }
+        let txn = Txn::new(
+            vec![Cond::Absent(key.clone())],
+            vec![Write::Put(key.clone(), encode_declaration(config))],
+        );
+        match engine.meta.txn(txn).await.map_err(Error::meta)? {
+            Outcome::Committed { .. } => return Ok(()),
+            // Declared by another call since it was read: read it.
+            Outcome::Conflict { .. } => {}
+        }
+    }
+}
+
+/// The changesets the ids `ids` of `source` became, in their order. See
+/// [`RepoApi::mapped_ids`](crate::RepoApi::mapped_ids).
+pub(crate) async fn mapped_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    source: &SourceName,
+    ids: &[SourceId],
+) -> Result<Vec<Option<ChangesetId>>, Error> {
+    check_ids(ids.len())?;
+    let reads = join_all(ids.iter().map(|id| entry(engine, source, id))).await;
+    reads.into_iter().collect()
+}
+
+/// The changeset the id `id` of `source` became, if it is mapped.
+async fn entry<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    source: &SourceName,
+    id: &SourceId,
+) -> Result<Option<ChangesetId>, Error> {
+    let key = map_key(source, id);
+    let read = engine.meta.get(&key).await.map_err(Error::meta)?;
+    Ok(read
+        .value
+        .map(|found| decode_mapped(&key, &found.value))
+        .transpose()?)
+}
+
+/// Writes the entries `entries` of the map of `source`, those not there yet. See
+/// [`RepoApi::map_ids`](crate::RepoApi::map_ids).
+pub(crate) async fn map_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    source: &SourceName,
+    entries: Vec<(SourceId, ChangesetId)>,
+) -> Result<(), Error> {
+    if entries.len() > MAX_ENTRIES {
+        return Err(Error::Refused(Refusal::TooManyItems {
+            count: entries.len(),
+            max: MAX_ENTRIES,
+        }));
+    }
+    let key = source_key(source);
+    // Whether each changeset is known, looked up once: what is known stays known.
+    let mut known: BTreeMap<ChangesetId, Known> = BTreeMap::new();
+    loop {
+        // The declaration, and the version of the map: read before the entries.
+        let read = engine.meta.get(&key).await.map_err(Error::meta)?;
+        let Some(declared) = read.value else {
+            return Err(Error::Refused(Refusal::Undeclared {
+                source: source.clone(),
+            }));
+        };
+        decode_declaration(&key, &declared.value)?;
+        let ids: BTreeSet<&SourceId> = entries.iter().map(|(id, _)| id).collect();
+        let reads = join_all(ids.iter().map(|id| entry(engine, source, id))).await;
+        let mut mapped = BTreeMap::new();
+        for (id, read) in ids.into_iter().zip(reads) {
+            if let Some(changeset) = read? {
+                mapped.insert(id, changeset);
+            }
+        }
+        let unseen: BTreeSet<ChangesetId> = entries
+            .iter()
+            .filter(|(id, changeset)| !mapped.contains_key(id) && !known.contains_key(changeset))
+            .map(|(_, changeset)| *changeset)
+            .collect();
+        let found = join_all(unseen.iter().map(|&id| engine.known(id))).await;
+        for (id, found) in unseen.into_iter().zip(found) {
+            known.insert(id, found?);
+        }
+
+        // Each entry in order: one mapped already, by the map or earlier in the call, must
+        // name the same changeset; a new one, a known changeset.
+        let mut new: BTreeMap<&SourceId, ChangesetId> = BTreeMap::new();
+        for (index, (id, changeset)) in entries.iter().enumerate() {
+            if let Some(&was) = mapped.get(id).or_else(|| new.get(id)) {
+                if was != *changeset {
+                    return Err(Error::Refused(Refusal::MapConflict {
+                        index,
+                        id: id.clone(),
+                        mapped: was,
+                        given: *changeset,
+                    }));
+                }
+                continue;
+            }
+            if known.get(changeset) == Some(&Known::No) && !planted!(engine, EntryBeforeChangeset) {
+                return Err(Error::Refused(Refusal::MapUnknown {
+                    index,
+                    id: id.clone(),
+                    changeset: *changeset,
+                }));
+            }
+            new.insert(id, *changeset);
+        }
+        if new.is_empty() {
+            return Ok(());
+        }
+        // A changeset an entry names has its index entry, as one a head names.
+        let unindexed: BTreeSet<ChangesetId> = new
+            .values()
+            .copied()
+            .filter(|changeset| known.get(changeset) == Some(&Known::Unindexed))
+            .collect();
+        if !unindexed.is_empty() {
+            let unindexed: Vec<_> = unindexed.into_iter().collect();
+            engine.index(&unindexed).await?;
+            known.extend(unindexed.into_iter().map(|id| (id, Known::Indexed)));
+        }
+
+        let mut writes = vec![Write::Put(key.clone(), declared.value)];
+        writes.extend(
+            new.iter()
+                .map(|(id, changeset)| Write::Put(map_key(source, id), encode_mapped(*changeset))),
+        );
+        let txn = Txn::new(vec![Cond::VersionEq(key.clone(), declared.version)], writes);
+        match engine.meta.txn(txn).await.map_err(Error::meta)? {
+            Outcome::Committed { .. } => return Ok(()),
+            // Another write of the map came between: read again what it wrote.
+            Outcome::Conflict { .. } => {}
+        }
+    }
+}
