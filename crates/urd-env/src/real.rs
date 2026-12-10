@@ -928,6 +928,65 @@ mod boot_tests {
 }
 
 #[cfg(test)]
+mod listing_tests {
+    use std::ffi::OsString;
+    use std::time::UNIX_EPOCH;
+
+    use super::*;
+
+    fn file(len: u64) -> Metadata {
+        Metadata {
+            kind: EntryKind::File,
+            len,
+            modified: UNIX_EPOCH,
+            executable: None,
+            id: None,
+            file_system: None,
+        }
+    }
+
+    /// The names of `listed`, each described as a file of its length, but those that
+    /// `gone` names, removed meanwhile, and `broken`, which the system fails to tell.
+    fn listing(
+        listed: &[&str],
+        gone: &[&str],
+        broken: &[&str],
+    ) -> io::Result<Vec<(OsString, Metadata)>> {
+        let entries = listed.iter().map(|name| Ok(OsString::from(name)));
+        with_metadata(entries, OsString::clone, |name| {
+            let text = name.to_str().unwrap_or_default();
+            if gone.contains(&text) {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            } else if broken.contains(&text) {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(file(text.len() as u64))
+            }
+        })
+    }
+
+    #[test]
+    fn entries_are_sorted_and_those_gone_since_the_listing_left_out() {
+        let found = listing(&["ccc", "a", "bb"], &[], &[]).unwrap();
+        let expected =
+            [("a", 1), ("bb", 2), ("ccc", 3)].map(|(name, len)| (OsString::from(name), file(len)));
+        assert_eq!(found, expected);
+        let found = listing(&["ccc", "a", "bb"], &["bb"], &[]).unwrap();
+        assert_eq!(found, [expected[0].clone(), expected[2].clone()]);
+        assert_eq!(listing(&["a"], &["a"], &[]).unwrap(), []);
+    }
+
+    #[test]
+    fn any_other_failure_fails_the_whole_listing() {
+        let error = listing(&["a", "bb", "ccc"], &["a"], &["ccc"]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        let entries = [Ok(OsString::from("a")), Err(io::Error::other("cut"))];
+        let error = with_metadata(entries, OsString::clone, |_| Ok(file(0))).unwrap_err();
+        assert_eq!(error.to_string(), "cut");
+    }
+}
+
+#[cfg(test)]
 #[cfg(unix)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
