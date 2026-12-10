@@ -14,7 +14,7 @@
 mod common;
 mod harness;
 
-use harness::{Stats, trial, trial_of};
+use harness::{Setup, Stats, trial, trial_in, trial_of};
 use urd_engine::Bug;
 
 /// The seeds each test tries by default: enough to catch every deliberate bug, few enough
@@ -66,6 +66,38 @@ fn the_engine_keeps_its_rules_under_the_nemesis() {
             && per_seed(total.questions, 5)
             && per_seed(total.pages, 10)
             && per_seed(total.power_cuts, 5),
+        "{seeds} seeds did too little: {total:?}"
+    );
+}
+
+#[test]
+fn the_engine_keeps_its_rules_over_a_repository_that_defers_durability() {
+    let seeds = seeds();
+    let mut total = Stats::default();
+    for seed in 0..seeds {
+        let outcome = trial_in(Setup::Deferred, seed, None);
+        assert!(
+            outcome.violations.is_empty(),
+            "seed {seed}: {:#?}",
+            outcome.violations
+        );
+        let stats = &outcome.stats;
+        eprintln!("seed {seed}: {stats:?}");
+        assert!(
+            stats.created >= 1 && stats.checks >= 1 && stats.power_cuts >= 1,
+            "seed {seed}: the trial did nothing: {stats:?}"
+        );
+        total += stats;
+    }
+    println!("{seeds} seeds, deferred: {total:?}");
+    let per_seed = |count: usize, floor: u64| count as u64 >= floor * seeds;
+    assert!(
+        per_seed(total.created, 10)
+            && per_seed(total.barriers, 3)
+            && per_seed(total.checks, 5)
+            && per_seed(total.questions, 5)
+            && per_seed(total.power_cuts, 5)
+            && total.lost_whole + total.lost_absent > 0,
         "{seeds} seeds did too little: {total:?}"
     );
 }
@@ -135,19 +167,20 @@ fn the_trial_catches_an_info_written_before_its_content() {
 #[ignore = "a measurement, run by hand"]
 fn detection_rates() {
     let seeds = seeds();
-    for bug in [
-        None,
-        Some(Bug::HeadBeforeTree),
-        Some(Bug::HeadWithoutCondition),
-        Some(Bug::IndexAfterHead),
-        Some(Bug::LogApart),
-        Some(Bug::InfoBeforeObject),
+    for (setup, bug) in [
+        (Setup::Durable, None),
+        (Setup::Durable, Some(Bug::HeadBeforeTree)),
+        (Setup::Durable, Some(Bug::HeadWithoutCondition)),
+        (Setup::Durable, Some(Bug::IndexAfterHead)),
+        (Setup::Durable, Some(Bug::LogApart)),
+        (Setup::Durable, Some(Bug::InfoBeforeObject)),
+        (Setup::Deferred, None),
     ] {
         let mut total = Stats::default();
         let mut caught = Vec::new();
         let mut first = None;
         for seed in 0..seeds {
-            let outcome = trial_of(seed, bug);
+            let outcome = trial_in(setup, seed, bug);
             total += &outcome.stats;
             if let Some(why) = outcome.violations.into_iter().next() {
                 first.get_or_insert((seed, why));
@@ -155,7 +188,8 @@ fn detection_rates() {
             }
         }
         println!(
-            "{bug:?}: caught at {} of {seeds} seeds: {caught:?}\n  first: {first:?}\n  {total:?}",
+            "{setup:?} {bug:?}: caught at {} of {seeds} seeds: {caught:?}\n  first: \
+             {first:?}\n  {total:?}",
             caught.len()
         );
     }

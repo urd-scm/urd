@@ -14,16 +14,19 @@ use crate::{OBJECT_INDEX_PREFIX, RECORD_PREFIX};
 pub struct Options {
     lock_wait: Duration,
     segment_size: u64,
+    defer: bool,
     #[cfg(feature = "bugs")]
     pub(crate) bug: Option<Bug>,
 }
 
 impl Default for Options {
-    /// No wait for the lock, and the segment store's default segment size.
+    /// No wait for the lock, the segment store's default segment size, and every call
+    /// answered once durable.
     fn default() -> Self {
         Self {
             lock_wait: Duration::ZERO,
             segment_size: urd_segstore::Options::DEFAULT_SEGMENT_SIZE,
+            defer: false,
             #[cfg(feature = "bugs")]
             bug: None,
         }
@@ -59,6 +62,28 @@ impl Options {
     /// The size of a segment.
     pub fn segment_size(&self) -> u64 {
         self.segment_size
+    }
+
+    /// Whether a repository opened for writing defers durability to a barrier: its puts,
+    /// records and transactions answer once applied, and [`Local::barrier`] or the close
+    /// makes them durable, in order (see the [crate documentation](crate#deferring-durability-to-a-barrier)).
+    /// Off by default: every call answers once durable. A repository opened for reading
+    /// writes nothing, and ignores it.
+    ///
+    /// Safe only because a repository that writes holds its lock alone, which [`Local`]
+    /// always takes: no other process sees what a power cut could still undo.
+    ///
+    /// [`Local`]: crate::Local
+    /// [`Local::barrier`]: crate::Local::barrier
+    #[must_use]
+    pub fn with_defer(mut self, defer: bool) -> Self {
+        self.defer = defer;
+        self
+    }
+
+    /// Whether a repository opened for writing defers durability to a barrier.
+    pub fn defers(&self) -> bool {
+        self.defer
     }
 
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
@@ -114,4 +139,12 @@ pub enum Bug {
     /// [`Local::open_reading`](crate::Local::open_reading) does not repair what a crash
     /// left, and fails where it must answer.
     ReadingWithoutRepair,
+    /// In a repository that defers durability, a barrier commits the metadata durably
+    /// before it syncs the objects.
+    MetaBeforeObjects,
+    /// In a repository that defers durability, the metadata store commits every group
+    /// durably all the same, before any barrier: its own deliberate bug.
+    DurableMidSession,
+    /// In a repository that defers durability, a put does not wait for a barrier under way.
+    PutsPassBarrier,
 }

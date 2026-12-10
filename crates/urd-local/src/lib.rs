@@ -617,6 +617,15 @@ impl<E: Env> Local<E> {
         closed.await.unwrap_or(Ok(()))
     }
 
+    /// Returns once every write answered before it is durable.
+    ///
+    /// # Errors
+    ///
+    /// If a store fails.
+    pub async fn barrier(&self) -> Result<(), StoreError> {
+        self.check_open()
+    }
+
     /// Fails once the repository is closed, or if it was opened for reading.
     fn check_writable(&self) -> Result<(), StoreError> {
         self.check_open()?;
