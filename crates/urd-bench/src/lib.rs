@@ -48,8 +48,8 @@
 //! | `ls` | `git ls-tree HEAD` | `urd ls @` | 2x git, 10 ms, writes nothing |
 //! | `status` | `git status` | `urd status` | 2x git, writes nothing |
 //! | `diff` | `git diff` | `urd diff` | 2x git, writes nothing |
-//! | `status-dirty` | `git status` | `urd status` | 2x git, the stat cache not rewritten: ten files written just before |
-//! | `status-fresh` | `git status` | `urd status` | none: every file written just before |
+//! | `status-dirty` | `git status` | `urd status` | 2x git, writes the clock at most: ten files written just before |
+//! | `status-fresh` | `git status` | `urd status` | none, but writes the clock at most after its first run: every file written just before |
 //! | `parallel` | 8 `git status` at once | 8 `urd status` at once | none |
 //! | `settle-costs` | | `sync -f`, a mark of the file system's clock | none: what a sooner trust would cost |
 //! | `commit` | `git commit -a` | `urd commit` | 2x git: ten files written just before |
@@ -57,7 +57,8 @@
 //! | `rebuild` | | on the same stores, the index removed before each run: `urd log --limit 1` (scans every segment, writes nothing), `urd commit` with nothing to commit (scans, and writes the index again); and that commit with the index there | none, but the log writes nothing; runs only when named |
 //!
 //! "Writes nothing" is checked on the files of `.urd`: their lengths and times, before and
-//! after the timed runs.
+//! after the timed runs. "The clock at most" lets urd write `.urd/wc/clock` alone, which a
+//! status writes before it reads files written just before.
 //!
 //! # In the tests
 //!

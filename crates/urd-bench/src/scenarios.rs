@@ -290,28 +290,29 @@ enum Writes {
     /// Nothing: the scenario notes whether a timed run wrote, and the budget fails if one
     /// did.
     None,
-    /// Anything but the stat cache: the scenario notes whether it was written, and the
-    /// budget fails if it was.
-    NotTheStatCache,
+    /// The clock file at most, which a status writes before it reads files written just
+    /// before, and on a system that can't sync a whole file system writes at every run: the
+    /// scenario notes what was written, and the budget fails if anything else was, the stat
+    /// cache included.
+    TheClockAtMost,
 }
 
 impl Writes {
     /// Whether urd kept to this rule, having written the files `written` of its repository
-    /// (`cache` is the stat cache, as they are shown), and the note that says so.
-    fn judge(self, written: &[String], cache: &str) -> (bool, Option<String>) {
+    /// (`clock` is the clock file, as they are shown), and the note that says so.
+    fn judge(self, written: &[String], clock: &str) -> (bool, Option<String>) {
         match self {
             Self::Any => (true, None),
-            Self::None if written.is_empty() => {
+            Self::None | Self::TheClockAtMost if written.is_empty() => {
                 (true, Some("urd wrote nothing in .urd".to_owned()))
             }
-            Self::None => (
+            Self::TheClockAtMost if written.iter().all(|path| path == clock) => {
+                (true, Some("urd wrote only the clock in .urd".to_owned()))
+            }
+            Self::None | Self::TheClockAtMost => (
                 false,
                 Some(format!("urd wrote in .urd: {}", written.join(", "))),
             ),
-            Self::NotTheStatCache if written.iter().any(|path| path == cache) => {
-                (false, Some("urd rewrote the stat cache".to_owned()))
-            }
-            Self::NotTheStatCache => (true, Some("urd left the stat cache as it was".to_owned())),
         }
     }
 }
@@ -333,7 +334,7 @@ fn compare(
         checked(name, check, &data::must(git)?, &data::must(urd)?)?;
     }
     let store = ctx.data.urd.join(".urd");
-    let cache = store.join("wc").join("stat-cache");
+    let clock = store.join("wc").join("clock");
     let before = os::looks(&store).map_err(|error| Failure::io("look at", &store, error))?;
     let (mut git_times, mut urd_times) = (Vec::new(), Vec::new());
     let (mut git_cpu, mut urd_cpu) = (Some(os::Cpu::default()), Some(os::Cpu::default()));
@@ -362,7 +363,7 @@ fn compare(
         set_cpu(measure, git_cpu, git_times.len());
     }
     set_cpu(&mut row.urd, urd_cpu, urd_times.len());
-    let (kept, note) = writes.judge(&written, &shown(&cache, &store));
+    let (kept, note) = writes.judge(&written, &shown(&clock, &store));
     row.notes.extend(note);
     if !kept {
         row.holds = row.holds.map(|_| false);
@@ -560,8 +561,10 @@ fn past() -> SystemTime {
     os::wall_clock() - Duration::from_hours(24)
 }
 
-/// `status` with 10 files written just before: urd reads them, git too, and urd must not
-/// rewrite its stat cache for them.
+/// `status` with 10 files written just before: urd reads them, git too. Where the system
+/// syncs a whole file system, urd's first status (untimed) takes the file system's clock and
+/// saves its stat cache, and the timed ones trust the ten files and write nothing; elsewhere
+/// each reads them again and writes the clock, and none rewrites the stat cache.
 fn status_dirty(ctx: &Ctx<'_>) -> Result<Row, Failure> {
     let data = ctx.data;
     settle(ctx)?;
@@ -577,15 +580,17 @@ fn status_dirty(ctx: &Ctx<'_>) -> Result<Row, Failure> {
             ratio: 2.0,
             ms: None,
         },
-        Writes::NotTheStatCache,
+        Writes::TheClockAtMost,
     );
     write_changed(data, Version::Head, Some(past()))?;
     settle(ctx)?;
     row
 }
 
-/// `status` with every file's time set to now: urd reads every file at every status until
-/// they settle, git once. No budget: the numbers for a decision on the rule of trust.
+/// `status` with every file's time set to now: git reads every file once; so does urd where
+/// the system syncs a whole file system, at its first status, which takes the file system's
+/// clock and syncs once, and elsewhere at every status until they settle. No budget; the
+/// timed runs, after the first, may write the clock and nothing else.
 fn status_fresh(ctx: &Ctx<'_>) -> Result<Row, Failure> {
     let data = ctx.data;
     settle(ctx)?;
@@ -605,7 +610,7 @@ fn status_fresh(ctx: &Ctx<'_>) -> Result<Row, Failure> {
         &urd,
         &check,
         Budget::None,
-        Writes::Any,
+        Writes::TheClockAtMost,
     )?;
     let took = os::since(start);
     if let Some(git) = row.git.as_mut() {
@@ -859,7 +864,7 @@ fn rebuild(ctx: &Ctx<'_>) -> Result<Vec<Row>, Failure> {
             .tools
             .urd(&data, &data.urd, &["commit", "-m", "nothing"]);
         let store = data.urd.join(".urd");
-        let cache = store.join("wc").join("stat-cache");
+        let clock = store.join("wc").join("clock");
         let (mut read, mut written, mut kept) = (Vec::new(), Vec::new(), Vec::new());
         let mut wrote = Vec::new();
         for run in 0..ctx.options.warmup + ctx.options.runs {
@@ -881,7 +886,7 @@ fn rebuild(ctx: &Ctx<'_>) -> Result<Vec<Row>, Failure> {
             }
         }
         let mut row = solo(&format!("rebuild-read-{megabytes}mb"), &log.shown(), &read);
-        let (holds, note) = Writes::None.judge(&wrote, &shown(&cache, &store));
+        let (holds, note) = Writes::None.judge(&wrote, &shown(&clock, &store));
         row.notes.extend(note);
         if !holds {
             row.holds = Some(false);
