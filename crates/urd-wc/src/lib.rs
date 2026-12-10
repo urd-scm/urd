@@ -34,7 +34,10 @@
 //!   nor unchanged. The one exception is an ignore file that can't be applied (see
 //!   "Ignored files"): a problem, and still a file with its change.
 //! - The **base** is reached through [`BaseTree`], one directory at a time, so that this
-//!   crate needs no store. [`MemBase`] holds one in memory.
+//!   crate needs no store. [`MemBase`] holds one in memory. A base may give a [`Token`] for
+//!   each directory, which names what it lists to any depth, as the id of a stored
+//!   directory does: then a status lists nothing of the base where the working copy is
+//!   level with it (see "The rule of trust").
 //! - The **ignore files** of the working copy (see "Ignored files") and the **filter**
 //!   ([`Filter`]), which a caller gives, say which paths that the base lacks are left out; a
 //!   directory left out is not entered. A path that the base holds is never left out: the
@@ -247,14 +250,52 @@
 //! `settle`, and once more after, unless the file system's clock vouches for them. Where
 //! they have ids, only the files that changed are read.
 //!
+//! **A directory level with the base.** The cache keeps its entries by directory, and a
+//! status against the head of the working copy ([`Options::against_head`]) records, for a
+//! directory that it found **level** with the base, the base's [`Token`] for it: level is
+//! no change and no problem among the directory's own entries (every file of the base there
+//! and equal to it, every directory of the base a directory, every other name left out),
+//! whatever its subdirectories hold. With the token, the cache records the token of each
+//! subdirectory of the base, and the kind each file has in the base. The next status that
+//! reaches the directory with the same token from the base (the root's from the base, a
+//! subdirectory's from its parent's listing of the base, or from its parent's record if the
+//! parent was level again), and finds on the disk exactly the recorded names but names left
+//! out, every file vouched for by its entry under the rules above, with today the kind it
+//! has in the base, every recorded subdirectory a directory, and the ignore file, read as
+//! always, holding what was recorded: finds it level again, lists nothing of the base for
+//! it, and reaches its subdirectories with the tokens recorded. Anything else (a file to
+//! read, a name more or less, another kind, another token) lists the base, and judges the
+//! directory entry by entry.
+//!
+//! Why this is sound: a token names one listing, to any depth, so what the cache recorded
+//! of the base under that token is what the base lists now; each entry was equal to the
+//! base's file when the directory was found level; an entry that vouches says that its file
+//! holds what it held when it was read. So each file equals the base's, without asking the
+//! base. A status against another base uses the tokens it finds where they match, and
+//! leaves what the cache recorded of the head as it was.
+//!
 //! # The cache file
 //!
 //! [`StatCache::load`] and [`StatCache::save`] keep the cache in a file. It is a shortcut,
 //! never a source of truth: a file that is missing, cut short, damaged or of another
 //! version loads as an empty cache, never as a partly trusted one, and only a disk error is
-//! an error. A save replaces the file atomically and durably. Its layout is private to this
-//! crate. A save rewrites the whole file: [`StatCache::gains_over`] says whether a status
-//! gained enough by it to be worth one.
+//! an error. Its layout is private to this crate. A save rewrites the whole file:
+//! [`StatCache::worth_saving`] says whether the status that brought it up to date gained
+//! enough by it to be worth one.
+//!
+//! **A save syncs nothing**: the new file is written beside the old one and renamed over
+//! it. That is enough, as nothing in the file must outlive a crash:
+//!
+//! - after a crash of the process alone, the system still holds what was written, and the
+//!   rename left the old file or the new one;
+//! - after a power cut, or a crash of the system, the boot differs (rule 1), and no entry
+//!   of the file vouches for anything, whatever it holds; a file cut short, or with parts
+//!   of two saves, fails its checksum and is an empty cache;
+//! - an older file that comes back, as a rename lost, is safe: each of its entries was true
+//!   when it was read, and vouches only for a file that still looks the same, and each of
+//!   its tokens for a directory whose files all still vouch.
+//!
+//! What a lost save costs is the files read again, once.
 //!
 //! # Not handled
 //!
@@ -299,7 +340,7 @@ mod status;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use base::{BaseConflict, BaseEntry, BaseTree, MemBase};
+pub use base::{BaseConflict, BaseEntry, BaseTree, MemBase, Token};
 pub use cache::StatCache;
 pub use filter::{ExcludeNothing, Filter};
 pub use read::{VerifyError, read_verified};
@@ -314,6 +355,7 @@ pub struct Options {
     settle: Duration,
     read_budget: u64,
     clock_file: Option<PathBuf>,
+    against_head: bool,
     bug: Planted,
 }
 
@@ -391,6 +433,20 @@ impl Options {
         self
     }
 
+    /// The base is the head of the working copy, the tree it was last brought to: the
+    /// status records in the cache which directories it found level with it, so that the
+    /// next status lists nothing of the base there (see the rule of trust in the [crate
+    /// documentation](crate)).
+    ///
+    /// Not by default: a status against another base, as a diff against an older changeset,
+    /// uses what the cache recorded where its directories match, and leaves it as it was,
+    /// so that the next status against the head lists no more than before.
+    #[must_use]
+    pub fn against_head(mut self) -> Self {
+        self.against_head = true;
+        self
+    }
+
     /// The name of the administrative directory.
     pub fn admin_dir(&self) -> &str {
         &self.admin_dir
@@ -416,6 +472,11 @@ impl Options {
         self.clock_file.as_deref()
     }
 
+    /// Whether the base is the head of the working copy: see [`Options::against_head`].
+    pub fn is_against_head(&self) -> bool {
+        self.against_head
+    }
+
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
     #[cfg(feature = "bugs")]
     #[must_use]
@@ -433,6 +494,7 @@ impl Default for Options {
             settle: Self::DEFAULT_SETTLE,
             read_budget: Self::DEFAULT_READ_BUDGET,
             clock_file: None,
+            against_head: false,
             bug: NO_BUG,
         }
     }
@@ -460,12 +522,9 @@ pub enum Bug {
     /// The cache vouches for a file without comparing its id with the entry's, so that a
     /// file renamed over another of the same size and time passes for it.
     IgnoreFileId,
-    /// A damaged cache file is partly trusted: its checksum is not checked, and what
-    /// decodes before the damage is kept (with [`StatCache::load_with_bug`]).
+    /// A damaged cache file is partly trusted: its checksum is not checked, and the blocks
+    /// that decode before the damage are kept (with [`StatCache::load_with_bug`]).
     TrustDamagedCache,
-    /// A save renames its new file over the old one without syncing it first (with
-    /// [`StatCache::save_with_bug`]).
-    SaveWithoutSync,
     /// The filter is asked about the paths of the base too.
     FilterBasePaths,
     /// A link to a directory is entered as the directory.
