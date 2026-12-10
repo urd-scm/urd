@@ -1003,31 +1003,44 @@ mod tests {
 
     #[test]
     fn what_urd_wrote_in_its_repository_is_judged_by_what_the_scenario_lets_it_write() {
-        let cache = "wc/stat-cache";
+        let clock = "wc/clock";
         let nothing: &[String] = &[];
         let meta = ["meta/meta.redb".to_owned()];
-        let both = [meta[0].clone(), cache.to_owned()];
-        assert_eq!(Writes::Any.judge(&both, cache), (true, None));
-        let (kept, note) = Writes::None.judge(nothing, cache);
+        let cache = ["wc/stat-cache".to_owned()];
+        let ticked = [clock.to_owned()];
+        let both = [clock.to_owned(), cache[0].clone()];
+        assert_eq!(Writes::Any.judge(&both, clock), (true, None));
+        let (kept, note) = Writes::None.judge(nothing, clock);
         assert_eq!(
             (kept, note.as_deref()),
             (true, Some("urd wrote nothing in .urd"))
         );
-        let (kept, note) = Writes::None.judge(&meta, cache);
+        let (kept, note) = Writes::None.judge(&meta, clock);
         assert_eq!(
             (kept, note.as_deref()),
             (false, Some("urd wrote in .urd: meta/meta.redb"))
         );
-        let (kept, note) = Writes::NotTheStatCache.judge(&meta, cache);
+        // A status that reads files written just before may write the clock, and only it.
+        let (kept, note) = Writes::None.judge(&ticked, clock);
         assert_eq!(
             (kept, note.as_deref()),
-            (true, Some("urd left the stat cache as it was"))
+            (false, Some("urd wrote in .urd: wc/clock"))
         );
-        let (kept, note) = Writes::NotTheStatCache.judge(&both, cache);
+        let (kept, note) = Writes::TheClockAtMost.judge(nothing, clock);
         assert_eq!(
             (kept, note.as_deref()),
-            (false, Some("urd rewrote the stat cache"))
+            (true, Some("urd wrote nothing in .urd"))
         );
+        let (kept, note) = Writes::TheClockAtMost.judge(&ticked, clock);
+        assert_eq!(
+            (kept, note.as_deref()),
+            (true, Some("urd wrote only the clock in .urd"))
+        );
+        for other in [&cache[..], &both, &meta] {
+            let (kept, note) = Writes::TheClockAtMost.judge(other, clock);
+            let expected = format!("urd wrote in .urd: {}", other.join(", "));
+            assert_eq!((kept, note), (false, Some(expected)), "{other:?}");
+        }
     }
 
     #[test]
