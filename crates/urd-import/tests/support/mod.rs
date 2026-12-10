@@ -296,15 +296,34 @@ impl Scratch {
 /// repository `dir`, and any other command with `otherwise`, a command of the shell.
 #[cfg(unix)]
 pub fn fake_git(scratch: &Scratch, name: &str, dir: &Path, otherwise: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let program = scratch.path(name);
     let text = format!(
         "#!/bin/sh\ncase \"$*\" in\nversion) printf 'git version 2.56.1\\n' ;;\n*rev-parse*) printf '%s\\nsha1\\nfalse\\ninfo/grafts\\nfalse\\n\\n.\\n' '{}' ;;\n*) {otherwise} ;;\nesac\n",
         dir.display()
     );
-    fs::write(&program, text).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    script(scratch, name, &text)
+}
+
+/// A program of the shell, on Unix, named `name` in `scratch`, whose text is `text`.
+///
+/// Another process writes it: a program can't start while any process has its file open
+/// for writing ("text file busy"), and a process that another thread of this one starts
+/// holds, for a moment, a copy of what this one has open.
+#[cfg(unix)]
+pub fn script(scratch: &Scratch, name: &str, text: &str) -> PathBuf {
+    let program = scratch.path(name);
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&program)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
     program
 }
 

@@ -246,18 +246,14 @@ fn a_symbolic_reference_that_names_nothing_is_not_listed() {
 #[cfg(unix)]
 #[test]
 fn a_tag_of_a_tag_is_peeled_to_its_end_whatever_git_peels() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let Some(scratch) = Scratch::new() else {
         return;
     };
-    let program = scratch.path("peel-once-git");
-    std::fs::write(
-        &program,
+    let program = support::script(
+        &scratch,
+        "peel-once-git",
         "#!/bin/sh\nif [ \"$1\" = for-each-ref ]; then\n  exec git for-each-ref '--format=%(objectname)%00%(object)%00%(type)%00%(symref)%00%(refname)'\nfi\nexec git \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     // Every history with an annotated tag has a tag of it, and some a tag of that.
     let mut tags_of_tags = 0;
     for seed in 0..12 {
