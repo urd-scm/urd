@@ -11,6 +11,9 @@
 //! sorted by name, each block in the bytes the file keeps. A loaded cache is the file's bytes
 //! and an index of its blocks, sorted by path: a status finds a directory's block once, by
 //! its path, then walks it beside the directory's listing, and nothing is made per entry.
+//! The load checks that every block and entry is one this version writes, in order, without
+//! decoding them; an entry is decoded when a status walks its block, and one whose times
+//! this system can't hold (written on another) vouches for nothing.
 //! The status writes the new cache as it goes, a block per directory, and copies a block as
 //! its bytes where every entry is the old one.
 //!
@@ -169,6 +172,9 @@ pub(crate) enum Record {
     },
     /// A subdirectory of the base, in a block with a token, and its token.
     Dir(Token),
+    /// A file or a link whose times this system can't hold, as a file written on another
+    /// system may have: it vouches for nothing, and its directory is not level.
+    Unreadable,
 }
 
 impl Entry {
@@ -717,11 +723,11 @@ pub(crate) fn gains_over(new: &StatCache, old: &StatCache, settle: Duration) -> 
     }
 }
 
-/// The files and links of `entries`: each name, and its entry.
+/// The files and links of `entries` that this system can read: each name, and its entry.
 fn files(entries: Entries<'_>) -> impl Iterator<Item = (&[u8], Entry)> {
     entries.filter_map(|(name, record)| match record {
         Record::File { entry, .. } => Some((name, entry)),
-        Record::Dir(_) => None,
+        Record::Dir(_) | Record::Unreadable => None,
     })
 }
 
@@ -934,16 +940,6 @@ impl<'a> Reader<'a> {
         self.array().map(u32::from_le_bytes)
     }
 
-    fn u64(&mut self) -> Option<u64> {
-        self.array().map(u64::from_le_bytes)
-    }
-
-    fn time(&mut self) -> Option<SystemTime> {
-        let secs = i64::from_le_bytes(self.array()?);
-        let nanos = u32::from_le_bytes(self.array()?);
-        time_from((secs, nanos))
-    }
-
     /// Reads *maybe N*: the bytes, or none.
     fn maybe<const N: usize>(&mut self) -> Result<Option<[u8; N]>, Damaged> {
         match (self.u8(), self.array::<N>()) {
@@ -953,45 +949,130 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Reads *maybe time*: the time, or none.
-    fn maybe_time(&mut self) -> Result<Option<SystemTime>, Damaged> {
-        match self.maybe::<12>()? {
-            None => Ok(None),
-            Some(bytes) => Reader { bytes: &bytes }.time().map(Some).ok_or(Damaged),
-        }
+    /// Reads an entry of a block whose having a token is `token`, as bytes: its name and
+    /// what follows it, checked to be what this version writes, but for the times a
+    /// system may not hold. `None` if it is not.
+    fn raw(&mut self, token: bool) -> Option<(&'a [u8], Raw<'a>)> {
+        let len = self.u8()?;
+        let name = self.take(usize::from(len))?;
+        let raw = match self.u8()? {
+            kind @ (FILE | LINK) => {
+                let fields: &[u8; FILE_LEN] = self.take(FILE_LEN)?.try_into().ok()?;
+                let link = kind == LINK;
+                if !well_formed(fields, token, link) {
+                    return None;
+                }
+                Raw::File { link, fields }
+            }
+            DIR if token => Raw::Dir(self.array()?),
+            _ => return None,
+        };
+        Some((name, raw))
     }
 
     /// Reads an entry of a block whose having a token is `token`: its name and what it
     /// records. `None` if it is not one this version writes.
     fn record(&mut self, token: bool) -> Option<(&'a [u8], Record)> {
-        let len = self.u8()?;
-        let name = self.take(usize::from(len))?;
-        let record = match self.u8()? {
-            kind @ (FILE | LINK) => {
-                let entry = Entry {
-                    link: kind == LINK,
-                    len: self.u64()?,
-                    modified: self.time()?,
-                    id: self.maybe().ok()?.map(FileId::from_bytes),
-                    size: self.u64()?,
-                    content: ContentId::from_hash(Hash::from_bytes(self.array()?)),
-                    checked: self.time()?,
-                    clock: self.maybe_time().ok()?,
-                };
-                let base = match (self.u8()?, token, entry.link) {
-                    (0, false, _) => None,
-                    (1, true, false) => Some(FileKind::Regular),
-                    (2, true, false) => Some(FileKind::Executable),
-                    (3, true, true) => Some(FileKind::Symlink),
-                    _ => return None,
-                };
-                Record::File { entry, base }
-            }
-            DIR if token => Record::Dir(Token::from_bytes(self.array()?)),
-            _ => return None,
-        };
-        Some((name, record))
+        let (name, raw) = self.raw(token)?;
+        Some((name, raw.record()))
     }
+}
+
+/// An entry of a block, as its bytes.
+enum Raw<'a> {
+    /// A file or a link: its fields after its kind.
+    File {
+        link: bool,
+        fields: &'a [u8; FILE_LEN],
+    },
+    /// A subdirectory, and its token.
+    Dir([u8; 32]),
+}
+
+impl Raw<'_> {
+    /// What the entry records: [`Record::Unreadable`] for a file whose times this system
+    /// can't hold.
+    fn record(&self) -> Record {
+        match *self {
+            Self::File { link, fields } => match file_entry(link, fields) {
+                Some(entry) => Record::File {
+                    entry,
+                    base: match fields[102] {
+                        1 => Some(FileKind::Regular),
+                        2 => Some(FileKind::Executable),
+                        3 => Some(FileKind::Symlink),
+                        _ => None,
+                    },
+                },
+                None => Record::Unreadable,
+            },
+            Self::Dir(token) => Record::Dir(Token::from_bytes(token)),
+        }
+    }
+}
+
+/// The `N` bytes of `fields` from `at`.
+fn bytes_at<const N: usize>(fields: &[u8; FILE_LEN], at: usize) -> [u8; N] {
+    let mut out = [0; N];
+    if let Some(found) = fields.get(at..at + N) {
+        out.copy_from_slice(found);
+    }
+    out
+}
+
+/// The time written at `at` in `fields`, if this system can hold it.
+fn time_at(fields: &[u8; FILE_LEN], at: usize) -> Option<SystemTime> {
+    let secs = i64::from_le_bytes(bytes_at(fields, at));
+    let nanos = u32::from_le_bytes(bytes_at(fields, at + 8));
+    time_from((secs, nanos))
+}
+
+/// The entry of a file or a link, a link if `link`, written as `fields`, if this system can
+/// hold its times. The layout: length at 0, modified at 8, the id's tag at 20 and its bytes
+/// at 21, size at 37, content at 45, checked at 77, the clock's tag at 89 and its time at
+/// 90, the kind in the base at 102.
+fn file_entry(link: bool, fields: &[u8; FILE_LEN]) -> Option<Entry> {
+    Some(Entry {
+        link,
+        len: u64::from_le_bytes(bytes_at(fields, 0)),
+        modified: time_at(fields, 8)?,
+        id: (fields[20] == 1).then(|| FileId::from_bytes(bytes_at(fields, 21))),
+        size: u64::from_le_bytes(bytes_at(fields, 37)),
+        content: ContentId::from_hash(Hash::from_bytes(bytes_at(fields, 45))),
+        checked: time_at(fields, 77)?,
+        clock: match fields[89] {
+            1 => Some(time_at(fields, 90)?),
+            _ => None,
+        },
+    })
+}
+
+/// Whether `fields`, of a file or a link (`link`) in a block whose having a token is
+/// `token`, are as this version writes them: every tag 0 with zeros or 1, nanoseconds
+/// below a second, a kind in the base where the block has a token and only there, the kind
+/// of a link for a link. Whether this system can hold the times is not looked at.
+fn well_formed(fields: &[u8; FILE_LEN], token: bool, link: bool) -> bool {
+    let nanos = |at: usize| u32::from_le_bytes(bytes_at(fields, at + 8)) < 1_000_000_000;
+    let zeros = |from: usize, to: usize| {
+        fields
+            .get(from..to)
+            .is_some_and(|z| z.iter().all(|&b| b == 0))
+    };
+    let id = match fields[20] {
+        0 => zeros(21, 37),
+        1 => true,
+        _ => false,
+    };
+    let clock = match fields[89] {
+        0 => zeros(90, 102),
+        1 => nanos(90),
+        _ => false,
+    };
+    let base = matches!(
+        (fields[102], token, link),
+        (0, false, _) | (1 | 2, true, false) | (3, true, true)
+    );
+    nanos(8) && nanos(77) && id && clock && base
 }
 
 /// Whether `name` is the name of a file or a directory, as [`urd_types::path::Name`] says,
@@ -1069,12 +1150,13 @@ fn read_block(reader: &mut Reader<'_>, start: usize, after: Option<&[u8]>) -> Op
     let mut files = 0;
     let mut last: Option<&[u8]> = None;
     for _ in 0..count {
-        let (name, record) = reader.record(token.is_some())?;
+        // Read as bytes, not decoded: what a status walks, it decodes then.
+        let (name, raw) = reader.raw(token.is_some())?;
         if !valid_name(name) || last.is_some_and(|last| last >= name) {
             return None;
         }
         last = Some(name);
-        files += u32::from(matches!(record, Record::File { .. }));
+        files += u32::from(matches!(raw, Raw::File { .. }));
     }
     Some(Block {
         start,

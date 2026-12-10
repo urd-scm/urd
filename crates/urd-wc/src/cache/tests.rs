@@ -871,7 +871,7 @@ fn a_clock_whose_sync_failed_is_taken_from_every_entry_that_recorded_it() {
         .iter()
         .map(|(_, record)| match record {
             Record::File { entry, .. } => *entry,
-            Record::Dir(_) => panic!("no directory in `d`"),
+            Record::Dir(_) | Record::Unreadable => panic!("only files in `d`"),
         })
         .collect();
     assert_eq!(entries, [without, other, checked_at(2000)]);
@@ -906,4 +906,29 @@ fn an_entry_with_an_id_vouches_only_for_that_file_whatever_its_directory() {
     // An entry without an id never vouches for a file that has one.
     let found = Stat { id: id(1), ..now };
     assert!(!checked_at(1120).vouches_for(&found, dir, SETTLE, none));
+}
+
+#[test]
+fn an_entry_of_a_time_this_system_cannot_hold_is_unreadable_and_the_block_whole() {
+    // The farthest time the layout holds: Linux holds it, Windows does not.
+    let mut far = file_entry("b", None);
+    let modified = 1 + 1 + 1 + 8;
+    far[modified..modified + 8].copy_from_slice(&i64::MAX.to_le_bytes());
+    let entries = [file_entry("a", None), far, file_entry("c", None)];
+    let cache = decode(file_of(&[block_of("", None, &entries)]), NO_BUG).unwrap();
+    assert_eq!(cache.len(), 3);
+    let root = cache.block(None).unwrap();
+    let found: Vec<(String, bool)> = cache
+        .entries(&root)
+        .map(|(name, record)| {
+            let name = String::from_utf8(name.to_vec()).unwrap();
+            (name, matches!(record, Record::File { .. }))
+        })
+        .collect();
+    let held = time_from((i64::MAX, 0)).is_some();
+    let expected = [("a", true), ("b", held), ("c", true)].map(|(n, f)| (n.to_owned(), f));
+    assert_eq!(found, expected);
+    if !held {
+        assert_eq!(cache.entries(&root).nth(1).unwrap().1, Record::Unreadable);
+    }
 }
