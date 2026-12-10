@@ -36,6 +36,15 @@
 //! say what git said. That thread ends when the last process that holds the pipe ends, and
 //! the drop waits for it too: so a process that git starts itself, and that inherits the
 //! pipe, is waited for as well.
+//!
+//! That matters on Windows, where the `git.exe` found on the path is often a launcher that
+//! starts the real git as its child, gives it its handles, and waits for it, in no job
+//! object: killing the launcher leaves the real git running. That git ends on its own once
+//! its input and output are closed: at the end of its input when it waits for a request,
+//! on the closed pipe when it writes; a walk that computes before it writes ends when it
+//! first writes. The drop returns once it has ended, since it holds the pipe of its
+//! standard error until then. (The standard library starts children one at a time on
+//! Windows, so no other child holds that pipe.)
 
 #![allow(
     clippy::disallowed_methods,
