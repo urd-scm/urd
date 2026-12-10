@@ -35,6 +35,9 @@
 //! The formats of git's objects are known by the crate `urd-git`; this crate gives them a
 //! meaning for Urd and leaves the store of changesets to the engine.
 
+pub mod changes;
+pub mod config;
+pub mod convert;
 pub mod error;
 pub mod git;
 pub mod memory;
