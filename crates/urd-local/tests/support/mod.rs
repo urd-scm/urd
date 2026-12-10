@@ -218,14 +218,36 @@ pub(crate) fn waiting(wait: Duration) -> Options {
     Options::default().with_lock_wait(wait)
 }
 
-/// The lock of the repository in [`repo`], taken by the test itself as `kind`, as another
-/// process would hold it.
-pub(crate) async fn hold<E: Env>(env: &E, kind: LockKind) -> LockOf<E> {
-    let (fs, at) = (env.fs().clone(), repo().join("lock"));
+/// The lock file `name` of the repository in [`repo`] (`lock`, or its turnstile `intent`),
+/// taken by the test itself as `kind`, as another process would hold it.
+pub(crate) async fn hold<E: Env>(env: &E, name: &str, kind: LockKind) -> LockOf<E> {
+    let (fs, at) = (env.fs().clone(), repo().join(name));
     env.blocking(move || fs.try_lock(&at, kind))
         .await
         .unwrap()
         .unwrap()
+}
+
+/// The events of both lock files of the repository in `events`, the lock and its
+/// turnstile, without the numbers of the locks: `lock intent shared taken`, `unlock lock
+/// exclusive` and the like, with the position of each in `events`.
+pub(crate) fn lock_file_events(events: &[String]) -> Vec<(usize, String)> {
+    let mut found = Vec::new();
+    for (at, event) in events.iter().enumerate() {
+        for name in ["intent", "lock"] {
+            let path = repo().join(name).display().to_string();
+            if let Some(rest) = event.strip_prefix(&format!("lock {path} ")) {
+                if let Some((kind, outcome)) = rest.split_once(" -> ") {
+                    let outcome = outcome.split(' ').next().unwrap_or_default();
+                    found.push((at, format!("lock {name} {kind} {outcome}")));
+                }
+            } else if let Some(rest) = event.strip_prefix(&format!("unlock {path} ")) {
+                let kind = rest.split(' ').next().unwrap_or_default();
+                found.push((at, format!("unlock {name} {kind}")));
+            }
+        }
+    }
+    found
 }
 
 /// The lock events of the repository in `events`, without the numbers of the locks: `lock

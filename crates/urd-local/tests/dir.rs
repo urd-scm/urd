@@ -44,6 +44,7 @@ fn a_new_repository_holds_its_mark_its_lock_and_its_two_stores() {
     // The names are stored: they never change.
     let expected = [
         (PathBuf::from("format"), EntryKind::File),
+        (PathBuf::from("intent"), EntryKind::File),
         (PathBuf::from("lock"), EntryKind::File),
         (PathBuf::from("meta"), EntryKind::Dir),
         (Path::new("meta").join("meta.redb"), EntryKind::File),
@@ -53,6 +54,7 @@ fn a_new_repository_holds_its_mark_its_lock_and_its_two_stores() {
     assert_eq!(FORMAT_MARK, b"urd-local 1\n");
     assert_eq!(machine.file(&format_file()).unwrap(), b"urd-local 1\n");
     assert_eq!(machine.file(&repo().join("lock")).unwrap(), b"");
+    assert_eq!(machine.file(&repo().join("intent")).unwrap(), b"");
 }
 
 #[test]
