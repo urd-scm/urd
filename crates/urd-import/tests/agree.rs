@@ -147,7 +147,7 @@ fn both_readers_answer_the_same() {
         check_walk(&scratch, &repo, &git, &memory, &all, &[]);
         check_walk(&scratch, &repo, &git, &memory, &[], &[]);
         for _ in 0..4 {
-            let reach: Vec<Oid> = (0..1 + rng.below(4))
+            let reach: Vec<Oid> = (0..=rng.below(4))
                 .map(|_| rng.pick(&history.ends))
                 .collect();
             let leave_out: Vec<Oid> = (0..rng.below(3)).map(|_| rng.pick(&history.ends)).collect();

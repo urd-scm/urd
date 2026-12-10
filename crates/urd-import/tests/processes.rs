@@ -126,9 +126,9 @@ fn readers_dropped_after_an_error_leave_no_process() {
     scratch.write_objects(&repo, &[(Kind::Blob, good.clone())]);
     let good_id = oid(Kind::Blob, &good).unwrap();
     let wrong_id = oid(Kind::Blob, &other).unwrap();
-    let to = scratch.loose(&repo, wrong_id);
+    let to = support::loose(&repo, wrong_id);
     fs::create_dir_all(to.parent().unwrap()).unwrap();
-    fs::copy(scratch.loose(&repo, good_id), &to).unwrap();
+    fs::copy(support::loose(&repo, good_id), &to).unwrap();
     let source = GitRepository::open(&repo).unwrap();
     for _ in 0..50 {
         let mut reader = source.reader().unwrap();

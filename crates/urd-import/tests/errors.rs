@@ -138,10 +138,66 @@ fn a_repository_of_sha256_ids_or_a_shallow_one_is_not_read() {
     }
 }
 
+#[test]
+fn a_repository_with_grafts_is_not_read() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    // Git walks a commit with the parents its grafts give it, not those it holds, whatever
+    // replace references are told: such a history would not import as it is.
+    let history = history(9, false);
+    let child = history
+        .commits
+        .iter()
+        .copied()
+        .find(|&id| !parents_held(&history, id).is_empty())
+        .unwrap();
+    for working in [false, true] {
+        let (top, git_dir) = if working {
+            let work = scratch.path("work");
+            let output = scratch
+                .git()
+                .args(["init", "-q"])
+                .arg(&work)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            (work.clone(), work.join(".git"))
+        } else {
+            let repo = scratch.init_bare("grafted.git", RefFormat::Files);
+            (repo.clone(), repo)
+        };
+        scratch.write_objects(&git_dir, &history.objects);
+        assert!(GitRepository::open(&top).is_ok());
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+        fs::write(git_dir.join("info").join("grafts"), format!("{child}\n")).unwrap();
+        match GitRepository::open(&top) {
+            Err(Error::Unsupported { path, what }) => {
+                assert_eq!(path, top);
+                assert!(what.contains("grafts"), "{what}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The parents of the commit `id` of `history`, as its bytes give them.
+fn parents_held(history: &support::History, id: Oid) -> Vec<Oid> {
+    let (_, bytes) = history
+        .objects
+        .iter()
+        .find(|(kind, bytes)| *kind == Kind::Commit && oid(*kind, bytes).unwrap() == id)
+        .unwrap();
+    urd_git::commit::Commit::parse(bytes)
+        .unwrap()
+        .parents()
+        .to_vec()
+}
+
 /// A blob of `len` bytes that zlib can't shrink.
 fn incompressible(seed: u64, len: usize) -> Vec<u8> {
     let mut rng = Rng::new(seed);
-    (0..len).map(|_| rng.next() as u8).collect()
+    (0..len).map(|_| rng.next().to_le_bytes()[0]).collect()
 }
 
 #[test]
@@ -161,7 +217,7 @@ fn git_ending_in_the_middle_of_an_answer_is_an_error_and_a_new_reader_works() {
     // Git streams a blob over this size: it writes the header of the answer, then the bytes
     // as it inflates them, and dies where the file ends.
     scratch.ok_in(&repo, &["config", "core.bigFileThreshold", "1k"], b"");
-    let loose = scratch.loose(&repo, big_id);
+    let loose = support::loose(&repo, big_id);
     let whole = fs::read(&loose).unwrap();
     let mut permissions = fs::metadata(&loose).unwrap().permissions();
     #[allow(
@@ -189,7 +245,7 @@ fn git_ending_in_the_middle_of_an_answer_is_an_error_and_a_new_reader_works() {
             command, message, ..
         }) => {
             assert_eq!(command, "cat-file");
-            assert!(!message.is_empty());
+            assert_ne!(message, "");
         }
         other => panic!("{other:?}"),
     }
@@ -261,7 +317,7 @@ fn fake_git(scratch: &Scratch, dir: &Path, script: &str) -> std::path::PathBuf {
 
     let program = scratch.path("fake-git");
     let text = format!(
-        "#!/bin/sh\ncase \"$*\" in\n*rev-parse*) printf '%s\\nsha1\\nfalse\\n' '{}' ;;\n*) {script} ;;\nesac\n",
+        "#!/bin/sh\ncase \"$*\" in\n*rev-parse*) printf '%s\\nsha1\\nfalse\\ninfo/grafts\\n' '{}' ;;\n*) {script} ;;\nesac\n",
         dir.display()
     );
     fs::write(&program, text).unwrap();
@@ -426,8 +482,8 @@ fn a_tag_of_a_missing_object_fails_the_references() {
     assert!(matches!(memory.references(), Err(Error::Missing(id)) if id == absent));
     // A walk from it names what is missing, whichever reader walks.
     for result in [
-        git.commits(&[tag_id], &[]).map(|walk| walk.count()),
-        memory.commits(&[tag_id], &[]).map(|walk| walk.count()),
+        git.commits(&[tag_id], &[]).map(Iterator::count),
+        memory.commits(&[tag_id], &[]).map(Iterator::count),
     ] {
         assert!(
             matches!(result, Err(Error::Missing(id)) if id == absent),
