@@ -1,6 +1,7 @@
 //! Commands at once on one repository, in the simulation: a command that writes waits for
 //! the lock of the others, up to its limit, and makes the others wait for it; commands that
-//! only read run together, and the save of the stat cache never waits.
+//! only read run together, and the save of the stat cache never waits. The lock of the
+//! stat cache is tried on a real disk too.
 
 #![allow(
     clippy::unwrap_used,
