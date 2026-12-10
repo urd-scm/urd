@@ -94,7 +94,7 @@ async fn scenarios<E: Env>(env: E, root: PathBuf) {
     assert_eq!(
         ran,
         answered(&format!(
-            "{{\"schema\":\"urd.init.v1\",\"top\":{}}}\n",
+            "{{\"schema\":\"urd.init.v1\",\"top\":{},\"git\":null}}\n",
             json(&made)
         ))
     );
@@ -115,14 +115,12 @@ async fn scenarios<E: Env>(env: E, root: PathBuf) {
     );
     assert_eq!(held(&env, &w).await, before);
 
-    // Inside a working copy, at any depth below its top.
+    // Inside a working copy, at any depth below its top: a repository of its own.
     let deep = under(&root, "w/a/b");
     mkdir(&env, &deep).await;
     let ran = urd(&env, &deep, &no_vars(), &["init", "--json"]).await;
-    assert_eq!(ran.exit, Exit::Error, "{ran:?}");
-    let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
-    assert_eq!(document["code"], "inside-repository");
-    assert_eq!(held(&env, &w).await.len(), before.len() + 2);
+    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+    whole(&env, &top(&root, "w/a/b")).await;
 }
 
 #[test]
@@ -169,38 +167,234 @@ fn a_whole_repository_is_refused() {
 }
 
 #[test]
-fn a_repository_inside_a_working_copy_is_refused() {
-    let ran = in_sim(|env| async move {
+fn a_repository_inside_a_working_copy_is_made() {
+    let (ran, outer, inner) = in_sim(|env| async move {
         mkdir(&env, Path::new("/w")).await;
         assert_eq!(
             urd(&env, Path::new("/w"), &no_vars(), &["init"]).await.exit,
             Exit::Ok
         );
-        // The directory need not exist: it would be made.
-        urd(
+        let before = snapshot(&env, Path::new("/w/.urd")).await;
+        // The directory need not exist: it is made.
+        let ran = urd(
             &env,
             Path::new("/w"),
             &no_vars(),
             &["init", "a/b", "--json"],
         )
-        .await
+        .await;
+        whole(&env, Path::new("/w/a/b")).await;
+        // The outer repository is as it was.
+        let outer = snapshot(&env, Path::new("/w/.urd")).await == before;
+        // Each repository's commands find their own.
+        let inner = urd(&env, Path::new("/w/a/b"), &no_vars(), &["status", "--json"]).await;
+        (ran, outer, inner)
     });
-    let (inner, outer) = (top(Path::new("/"), "w/a/b"), top(Path::new("/"), "w"));
-    let message = format!(
-        "{} is inside the working copy of the repository in {}",
-        inner.display(),
-        outer.display()
+    let inner_top = top(Path::new("/"), "w/a/b");
+    assert_eq!(
+        ran,
+        answered(&format!(
+            "{{\"schema\":\"urd.init.v1\",\"top\":{},\"git\":null}}\n",
+            json(&inner_top)
+        ))
     );
-    let hint = "a working copy can't hold another: make the repository elsewhere";
-    let document = format!(
-        "{{\"schema\":\"urd.error.v1\",\"code\":\"inside-repository\",\"exit\":1,\
-         \"message\":{},\"hint\":\"{hint}\",\"details\":{{\"top\":{},\"outer\":{}}}}}",
-        serde_json::to_string(&message).unwrap(),
-        json(&inner),
-        json(&outer)
+    assert!(outer);
+    assert_eq!(
+        inner,
+        answered("{\"schema\":\"urd.status.v1\",\"head\":null,\"changes\":[],\"problems\":[]}\n")
     );
-    let err = format!("urd: {message}\nhint: {hint}\n");
-    assert_eq!(ran, failed_json(Exit::Error, &document, &err));
+}
+
+/// What `init` leaves of git's files and its configuration in the working copy `w`: the
+/// lines of `.git/info/exclude`, and `.urd/config.toml`, if they are there.
+async fn git_files<E: Env>(env: &E, w: &Path) -> (Option<String>, Option<String>) {
+    let files = snapshot(env, w).await;
+    let text = |path: PathBuf| {
+        files
+            .get(&path)
+            .map(|bytes| String::from_utf8(bytes.clone()).unwrap())
+    };
+    (
+        text(Path::new(".git").join("info").join("exclude")),
+        text(Path::new(".urd").join("config.toml")),
+    )
+}
+
+/// The configuration `init` writes in a git checkout.
+const GIT_CONFIG: &str = "# Made by `urd init` in a git checkout: a status follows git's ignore \
+                          rules too.\n[ignore]\ngit = true\n";
+
+#[test]
+fn in_a_git_checkout_init_follows_git_s_rules_and_excludes_its_directory() {
+    // `.git/info/exclude` missing (as `git init --template=` leaves it), with other lines,
+    // and with a last line that does not end.
+    for (exclude, after) in [
+        (None, "/.urd/\n"),
+        (Some("# git's own\n*.o\n"), "# git's own\n*.o\n/.urd/\n"),
+        (Some("*.o"), "*.o\n/.urd/\n"),
+    ] {
+        let (ran, files) = in_sim(move |env| async move {
+            let w = Path::new("/w");
+            mkdir(&env, &w.join(".git")).await;
+            if let Some(text) = exclude {
+                write(
+                    &env,
+                    &w.join(".git").join("info").join("exclude"),
+                    text.as_bytes(),
+                )
+                .await;
+            }
+            let ran = urd(&env, w, &no_vars(), &["init"]).await;
+            (ran, git_files(&env, w).await)
+        });
+        let w = top(Path::new("/"), "w");
+        let (config, exclude_file) = (
+            w.join(".urd").join("config.toml"),
+            w.join(".git").join("info").join("exclude"),
+        );
+        assert_eq!(
+            ran,
+            answered(&format!(
+                "made a repository in {}\nin a git checkout: it follows git's ignore rules \
+                 (`ignore.git` in {})\nadded /.urd/ to {}\n",
+                w.display(),
+                config.display(),
+                exclude_file.display()
+            )),
+            "{exclude:?}"
+        );
+        assert_eq!(
+            files,
+            (Some(after.to_owned()), Some(GIT_CONFIG.to_owned())),
+            "{exclude:?}"
+        );
+    }
+}
+
+#[test]
+fn init_run_again_adds_its_line_once_and_on_a_whole_repository_changes_nothing() {
+    let (first, again, whole_again, files) = in_sim(|env| async move {
+        let w = Path::new("/w");
+        // As a cut left it: the key and the line written, the store not made.
+        write(
+            &env,
+            &w.join(".git").join("info").join("exclude"),
+            b"*.o\n/.urd/\n",
+        )
+        .await;
+        write(
+            &env,
+            &w.join(".urd").join("config.toml"),
+            GIT_CONFIG.as_bytes(),
+        )
+        .await;
+        let first = urd(&env, w, &no_vars(), &["init", "--json"]).await;
+        let files = git_files(&env, w).await;
+        // Whole now: run again, it changes nothing, even where the line was taken out.
+        write(&env, &w.join(".git").join("info").join("exclude"), b"*.o\n").await;
+        let again = urd(&env, w, &no_vars(), &["init", "--json"]).await;
+        let whole_again = git_files(&env, w).await;
+        (first, again, whole_again, files)
+    });
+    let w = top(Path::new("/"), "w");
+    let exclude = w.join(".git").join("info").join("exclude");
+    assert_eq!(
+        first,
+        answered(&format!(
+            "{{\"schema\":\"urd.init.v1\",\"top\":{},\"git\":{{\"ignore_rules\":true,\
+             \"exclude\":{},\"added\":false}}}}\n",
+            json(&w),
+            json(&exclude)
+        ))
+    );
+    assert_eq!(
+        files,
+        (
+            Some("*.o\n/.urd/\n".to_owned()),
+            Some(GIT_CONFIG.to_owned())
+        )
+    );
+    assert_eq!(again.exit, Exit::Error, "{again:?}");
+    assert!(again.out.contains("\"already-a-repository\""), "{again:?}");
+    assert_eq!(
+        whole_again,
+        (Some("*.o\n".to_owned()), Some(GIT_CONFIG.to_owned()))
+    );
+}
+
+#[test]
+fn a_configuration_there_before_keeps_its_word() {
+    // Made by hand before `init`: what it says of git's rules stands; without a word, the
+    // key is added after what it holds.
+    for (before, after, follows) in [
+        ("[ignore]\ngit = false\n", "[ignore]\ngit = false\n", false),
+        (
+            "[user]\nname = \"Ann\"\n",
+            "[user]\nname = \"Ann\"\n\n[ignore]\ngit = true\n",
+            true,
+        ),
+    ] {
+        let (ran, files) = in_sim(move |env| async move {
+            let w = Path::new("/w");
+            mkdir(&env, &w.join(".git")).await;
+            write(&env, &w.join(".urd").join("config.toml"), before.as_bytes()).await;
+            let ran = urd(&env, w, &no_vars(), &["init", "--json"]).await;
+            (ran, git_files(&env, w).await)
+        });
+        let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+        assert_eq!(document["git"]["ignore_rules"], follows, "{ran:?}");
+        assert_eq!(files.1.as_deref(), Some(after), "{before:?}");
+    }
+}
+
+#[test]
+fn in_a_git_worktree_the_line_goes_to_the_common_directory() {
+    // `.git` is a file, as in a worktree of git: its directory is the main checkout's.
+    let (ran, files) = in_sim(|env| async move {
+        let main = Path::new("/main");
+        let w = Path::new("/w");
+        let worktree = main.join(".git").join("worktrees").join("w");
+        write(&env, &worktree.join("commondir"), b"../..\n").await;
+        write(&env, &w.join(".git"), b"gitdir: /main/.git/worktrees/w\n").await;
+        let ran = urd(&env, w, &no_vars(), &["init", "--json"]).await;
+        (ran, git_files(&env, main).await)
+    });
+    let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+    assert_eq!(document["git"]["ignore_rules"], true, "{ran:?}");
+    assert_eq!(document["git"]["added"], true, "{ran:?}");
+    // `..` taken by names, from the worktree's directory as `.git` names it.
+    let exclude = Path::new("/main/.git/worktrees/w")
+        .components()
+        .take(3)
+        .collect::<PathBuf>()
+        .join("info")
+        .join("exclude");
+    assert_eq!(
+        document["git"]["exclude"],
+        exclude.display().to_string(),
+        "{ran:?}"
+    );
+    assert_eq!(files.0.as_deref(), Some("/.urd/\n"));
+}
+
+#[test]
+fn elsewhere_init_says_nothing_of_git() {
+    let (ran, files) = in_sim(|env| async move {
+        let w = Path::new("/w");
+        mkdir(&env, w).await;
+        // A `.git` above the top does not count: only one in it.
+        mkdir(&env, Path::new("/.git")).await;
+        let ran = urd(&env, w, &no_vars(), &["init"]).await;
+        (ran, git_files(&env, w).await)
+    });
+    assert_eq!(
+        ran,
+        answered(&format!(
+            "made a repository in {}\n",
+            top(Path::new("/"), "w").display()
+        ))
+    );
+    assert_eq!(files, (None, None));
 }
 
 #[test]

@@ -568,6 +568,71 @@ fn the_files_are_read_from_a_real_disk() {
     assert_eq!(config.user_email.unwrap().source, Source::File(repo));
 }
 
+// ----- git's rules -----
+
+#[test]
+fn ignore_git_is_a_flag_the_repository_s_file_wins_on() {
+    type Row = (
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<(bool, &'static str)>,
+    );
+    let rows: Vec<Row> = vec![
+        (None, None, None),
+        (None, Some("[ignore]\ngit = true\n"), Some((true, REPO))),
+        (Some("ignore.git = true\n"), None, Some((true, USER))),
+        (
+            Some("ignore.git = true\n"),
+            Some("ignore = { git = false }\n"),
+            Some((false, REPO)),
+        ),
+        (
+            Some("[ignore]\ngit = false\n"),
+            Some(BOTH_B),
+            Some((false, USER)),
+        ),
+    ];
+    for (user, repository, expected) in rows {
+        let (config, warnings) = load(user, repository, "/w", &[]);
+        let config = config.unwrap();
+        let expected = expected.map(|(value, file)| Setting {
+            value,
+            source: Source::File(path(file)),
+        });
+        assert_eq!(config.ignore_git, expected, "{user:?} {repository:?}");
+        let follows = expected.as_ref().is_some_and(|setting| setting.value);
+        assert_eq!(config.follows_git_rules(), follows);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    assert_eq!(config::IGNORE_GIT, "ignore.git");
+}
+
+#[test]
+fn ignore_git_of_the_wrong_type_says_where_and_which() {
+    for (text, key, at) in [
+        ("[ignore]\ngit = \"yes\"\n", "ignore.git", (2, 7)),
+        ("ignore = 1\n", "ignore", (1, 10)),
+    ] {
+        let failure = invalid(text.as_bytes());
+        assert_eq!(failure.code, Code::InvalidConfig, "{text:?}");
+        assert_eq!(
+            place(&failure),
+            (Some(at.0), Some(at.1), Some(key.to_owned())),
+            "{text:?}"
+        );
+    }
+    // A key of the table this version does not know is a warning.
+    let (config, warnings) = load(Some("[ignore]\ngit = true\nother = 1\n"), None, "/w", &[]);
+    assert!(config.unwrap().follows_git_rules());
+    assert_eq!(
+        warnings,
+        [format!(
+            "{}:3:1: unknown key `ignore.other`, ignored",
+            user_text()
+        )]
+    );
+}
+
 #[test]
 fn parse_is_the_rule_of_one_file() {
     let (settings, warnings) =
