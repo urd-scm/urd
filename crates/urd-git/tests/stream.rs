@@ -33,11 +33,7 @@ enum Item {
 
 /// The error a reader of a data gave through `io::Error`.
 fn data_error(error: io::Error) -> ReadError {
-    *error
-        .into_inner()
-        .expect("an error of the stream")
-        .downcast::<ReadError>()
-        .unwrap()
+    *error.into_inner().unwrap().downcast::<ReadError>().unwrap()
 }
 
 /// Every command and data of `stream`, read to the end.
@@ -98,6 +94,9 @@ fn refused_at(stream: &[u8], is: impl Fn(&ReadErrorKind) -> bool) -> u64 {
     assert!(is(&kind), "{kind:?} for {}", stream.escape_ascii());
     line
 }
+
+/// A stream, the line where it is refused, and the kind of refusal.
+type Refused = (String, u64, fn(&ReadErrorKind) -> bool);
 
 fn end(kind: &ReadErrorKind) -> bool {
     matches!(kind, ReadErrorKind::End { .. })
@@ -193,6 +192,10 @@ fn bytes(data: &[u8], line_feed: bool) -> Item {
 
 /// Every command, and every part of each, in one stream.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one stream, then every command it holds"
+)]
 fn every_command_and_part_is_read() {
     let stream = format!(
         "feature date-format=raw\n\
@@ -704,6 +707,10 @@ fn people_are_read_as_git_reads_them() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the cases of each format, side by side"
+)]
 fn dates_are_checked_in_the_stream_s_format() {
     let raw_ok: [&[u8]; 7] = [
         b"0 +0000",
@@ -915,7 +922,7 @@ fn every_refusal_says_its_line() {
     let commit = format!("commit refs/heads/main\nmark :1\n{C}data 0\n");
     // Line 5 is the first after `commit`.
     let after = |line: &str| format!("{commit}{line}\n");
-    let cases: Vec<(String, u64, fn(&ReadErrorKind) -> bool)> = vec![
+    let cases: Vec<Refused> = vec![
         ("hello\n".to_owned(), 1, expected),
         ("blob\ndata 0\n\n\n".to_owned(), 4, expected),
         ("blob\ndata x\n".to_owned(), 2, expected),
@@ -1159,6 +1166,10 @@ fn lines_and_messages_are_bounded() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every command, then the bytes of each"
+)]
 fn the_writer_writes_what_git_writes() {
     let items = vec![
         cmd(Command::Feature(Feature::new(b"done", None).unwrap())),
@@ -1404,6 +1415,10 @@ fn main_command() -> Command {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the cases of each part, side by side"
+)]
 fn parts_refuse_what_the_stream_or_git_would_not_take() {
     assert_eq!(Mark::new(0), None);
     assert_eq!(mark(7).get(), 7);

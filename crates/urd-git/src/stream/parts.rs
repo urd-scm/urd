@@ -203,7 +203,9 @@ impl Modify {
     /// [`PartError::Inline`] for a gitlink or a directory given inline: git takes only a
     /// mark or an id for them.
     pub fn new(mode: EntryKind, data: DataRef, path: Path) -> Result<Self, PartError> {
-        let _ = (mode, data);
+        if data == DataRef::Inline && matches!(mode, EntryKind::Gitlink | EntryKind::Directory) {
+            return Err(PartError::Inline);
+        }
         Ok(Self { mode, data, path })
     }
 
@@ -241,8 +243,13 @@ pub enum DateFormat {
 impl DateFormat {
     /// The format of this name, if there is one.
     pub fn from_name(name: &[u8]) -> Option<Self> {
-        let _ = name;
-        None
+        match name {
+            b"raw" => Some(Self::Raw),
+            b"raw-permissive" => Some(Self::RawPermissive),
+            b"rfc2822" => Some(Self::Rfc2822),
+            b"now" => Some(Self::Now),
+            _ => None,
+        }
     }
 
     /// The name of the format.
@@ -262,9 +269,65 @@ impl DateFormat {
     /// [`PartError::Date`] at the first byte that is wrong, or at the length of the date if
     /// it ends too soon.
     pub fn check(self, date: &[u8]) -> Result<(), PartError> {
-        let _ = date;
-        Ok(())
+        let wrong = |at| Err(PartError::Date { at });
+        match self {
+            Self::Raw => raw_date(date, MAX_RAW_ZONE).map(|_| ()).or_else(wrong),
+            Self::RawPermissive => raw_date(date, u64::MAX).map(|_| ()).or_else(wrong),
+            Self::Rfc2822 if date.is_empty() => wrong(0),
+            Self::Rfc2822 => check_text(date).or_else(wrong),
+            Self::Now if date == b"now" => Ok(()),
+            Self::Now => wrong(0),
+        }
     }
+}
+
+/// The largest number of a zone that git takes in a raw date.
+const MAX_RAW_ZONE: u64 = 1400;
+
+/// Reads a raw date: a `-` or not, digits, a space, `+` or `-`, digits to the end, each
+/// number fitting a `u64` (as git's `strtoul` on a 64-bit system), the zone's at most
+/// `max_zone`. Gives the seconds (with their sign) and the offset of the zone, or the
+/// offset of what is wrong: of a byte, of the end, or of a number too large.
+fn raw_date(date: &[u8], max_zone: u64) -> Result<(i128, usize), usize> {
+    let negative = date.first() == Some(&b'-');
+    let digits_start = usize::from(negative);
+    let (seconds, at) = digits(date, digits_start).ok_or(0usize)?;
+    if at == digits_start {
+        return Err(at);
+    }
+    if date.get(at) != Some(&b' ') {
+        return Err(at);
+    }
+    let zone = at + 1;
+    if !matches!(date.get(zone), Some(b'+' | b'-')) {
+        return Err(zone);
+    }
+    let (minutes, end) = digits(date, zone + 1).ok_or(zone)?;
+    if end == zone + 1 {
+        return Err(end);
+    }
+    if end != date.len() {
+        return Err(end);
+    }
+    if minutes > max_zone {
+        return Err(zone);
+    }
+    let seconds = i128::from(seconds);
+    Ok((if negative { -seconds } else { seconds }, zone))
+}
+
+/// The number of the decimal digits from `start` on, and the offset after them; `None` if
+/// it does not fit a `u64`.
+pub(super) fn digits(bytes: &[u8], start: usize) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    let mut at = start;
+    while let Some(&digit @ b'0'..=b'9') = bytes.get(at) {
+        value = value
+            .checked_mul(10)?
+            .checked_add(u64::from(digit - b'0'))?;
+        at += 1;
+    }
+    Some((value, at))
 }
 
 /// A person, with the time of what they did: the `author`, `committer` or `tagger` line.
@@ -297,7 +360,18 @@ impl Ident {
         date: &[u8],
         format: DateFormat,
     ) -> Result<Self, PartError> {
-        let _ = format;
+        // Neither holds the bytes that end it, nor what ends the line or its text.
+        let stray = |part: &[u8]| {
+            part.iter()
+                .position(|b| matches!(b, b'<' | b'>' | b'\n' | b'\0'))
+        };
+        if let Some(at) = name.and_then(stray) {
+            return Err(PartError::Name { at });
+        }
+        if let Some(at) = stray(email) {
+            return Err(PartError::Email { at });
+        }
+        format.check(date)?;
         Ok(Self {
             name: name.map(<[u8]>::to_vec),
             email: email.to_vec(),
@@ -323,7 +397,8 @@ impl Ident {
     /// The seconds since the Unix epoch and the text of the zone, if the date is a raw one
     /// and the seconds fit an `i64`.
     pub fn raw_date(&self) -> Option<(i64, &[u8])> {
-        None
+        let (seconds, zone) = raw_date(&self.date, u64::MAX).ok()?;
+        Some((i64::try_from(seconds).ok()?, &self.date[zone..]))
     }
 }
 
@@ -436,10 +511,20 @@ impl Feature {
     /// for an empty name or a `=` in it (at that byte), or for a `date-format` whose argument
     /// is not a [`DateFormat`] (at 0).
     pub fn new(name: &[u8], argument: Option<&[u8]>) -> Result<Self, PartError> {
-        Ok(Self {
+        let feature = Self {
             name: Text::new(name)?,
             argument: argument.map(Text::new).transpose()?,
-        })
+        };
+        if name.is_empty() {
+            return Err(PartError::Feature { at: 0 });
+        }
+        if let Some(at) = name.iter().position(|&b| b == b'=') {
+            return Err(PartError::Feature { at });
+        }
+        if name == DATE_FORMAT && feature.date_format().is_none() {
+            return Err(PartError::Feature { at: 0 });
+        }
+        Ok(feature)
     }
 
     /// The name.
@@ -454,9 +539,15 @@ impl Feature {
 
     /// The date format this feature declares, if it is `date-format`.
     pub fn date_format(&self) -> Option<DateFormat> {
-        None
+        if self.name() != DATE_FORMAT {
+            return None;
+        }
+        DateFormat::from_name(self.argument()?)
     }
 }
+
+/// The name of the feature that declares the date format.
+const DATE_FORMAT: &[u8] = b"date-format";
 
 /// Why bytes can't be a part of a command: the stream could not carry them, git would refuse
 /// them, or they would be read back as another part. Each says where, an offset in the bytes
@@ -530,26 +621,74 @@ impl fmt::Display for PartError {
 
 impl std::error::Error for PartError {}
 
-/// The offset of the first line feed or NUL.
-fn check_text(bytes: &[u8]) -> Result<(), usize> {
-    let _ = bytes;
-    Ok(())
+/// The offset of the first line feed or NUL, if there is one.
+pub(super) fn check_text(bytes: &[u8]) -> Result<(), usize> {
+    match bytes.iter().position(|&b| b == b'\n' || b == 0) {
+        Some(at) => Err(at),
+        None => Ok(()),
+    }
 }
 
 /// Where git's `check_refname_format`, one level allowed, refuses a name.
 fn check_ref_name(name: &[u8]) -> Result<(), usize> {
-    let _ = name;
+    if name.is_empty() || name == b"@" {
+        return Err(0);
+    }
+    let mut start = 0;
+    for component in name.split(|&b| b == b'/') {
+        if component.is_empty() || component[0] == b'.' {
+            return Err(start);
+        }
+        if component.ends_with(b".lock") {
+            return Err(start + component.len() - b".lock".len());
+        }
+        let mut last = 0;
+        for (i, &byte) in component.iter().enumerate() {
+            match byte {
+                0..=0x1f | 0x7f | b' ' | b':' | b'?' | b'[' | b'\\' | b'^' | b'~' | b'*' => {
+                    return Err(start + i);
+                }
+                b'.' if last == b'.' => return Err(start + i - 1),
+                b'{' if last == b'@' => return Err(start + i - 1),
+                _ => {}
+            }
+            last = byte;
+        }
+        start += component.len() + 1;
+    }
+    if name.ends_with(b".") {
+        return Err(name.len() - 1);
+    }
     Ok(())
 }
 
-/// Where a path is not in canonical form.
+/// Where a path is not in canonical form: at a NUL, or at the start of a component that is
+/// empty, `.` or `..`.
 fn check_path(path: &[u8]) -> Result<(), usize> {
-    let _ = path;
+    if let Some(at) = path.iter().position(|&b| b == 0) {
+        return Err(at);
+    }
+    let mut start = 0;
+    for component in path.split(|&b| b == b'/') {
+        if matches!(component, b"" | b"." | b"..") {
+            return Err(start);
+        }
+        start += component.len() + 1;
+    }
     Ok(())
 }
 
-/// Where a revision is wrong.
+/// Where a revision is wrong: empty, or read back as a mark or a full id, at 0; at a line
+/// feed or a NUL.
 fn check_revision(text: &[u8]) -> Result<(), usize> {
-    let _ = text;
-    Ok(())
+    if text.is_empty() || text[0] == b':' || is_full_id(text) {
+        return Err(0);
+    }
+    check_text(text)
+}
+
+/// Whether `text` is forty hexadecimal digits, of either case: what the reader takes for a
+/// full id.
+pub(super) fn is_full_id(text: &[u8]) -> bool {
+    text.len() == 40 && text.iter().all(u8::is_ascii_hexdigit)
 }
