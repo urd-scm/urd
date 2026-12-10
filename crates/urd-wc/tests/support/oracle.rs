@@ -76,9 +76,12 @@ impl Walk<'_> {
             return Ok(BTreeSet::new());
         };
         let path = dir.join(name);
+        // A disk that fails is no answer: never taken for a file that is not there.
         match fs.metadata(&path) {
             Ok(found) if found.kind == EntryKind::File => {}
-            _ => return Ok(BTreeSet::new()),
+            Ok(_) => return Ok(BTreeSet::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+            Err(error) => return Err(error),
         }
         let file = fs.open(&path, &OpenOptions::read_only())?;
         let mut bytes = vec![0; usize::try_from(file.len()?).unwrap()];
