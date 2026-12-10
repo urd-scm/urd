@@ -168,8 +168,7 @@ pub fn run(ctx: &Ctx<'_>, name: &str) -> Result<Vec<Row>, Failure> {
         "parallel" => parallel(ctx).map(one),
         "parallel-commit" => parallel_commit(ctx).map(one),
         "settle-costs" => settle_costs(ctx),
-        "commit" => commit(ctx).map(one),
-        "status-after-commit" => status_after_commit(ctx).map(one),
+        "commit" => commit(ctx),
         "open-size" => open_size(ctx),
         "rebuild" => rebuild(ctx),
         _ => {
@@ -793,56 +792,106 @@ fn together(line: &Line) -> Result<(Vec<Ran>, Duration), Failure> {
 }
 
 /// `commit` of 10 files changed just before, each run: `git commit -a` against `urd
-/// commit`.
-fn commit(ctx: &Ctx<'_>) -> Result<Row, Failure> {
+/// commit`. Git twice: as installed, which syncs nothing, and with `core.fsync=all`, which
+/// syncs what it writes, as urd does; each on files of its own, the same urd times against
+/// both. Two rows.
+fn commit(ctx: &Ctx<'_>) -> Result<Vec<Row>, Failure> {
     let data = ctx.data;
     settle(ctx)?;
     let git = ctx
         .tools
         .git(data, &data.git, &["commit", "-q", "-a", "-m", "ten files"]);
+    let git_synced = ctx.tools.git(
+        data,
+        &data.git,
+        &[
+            "-c",
+            "core.fsync=all",
+            "commit",
+            "-q",
+            "-a",
+            "-m",
+            "ten files",
+        ],
+    );
     let git_count = ctx
         .tools
         .git(data, &data.git, &["show", "--stat", "--format=", "HEAD"]);
     let urd = ctx
         .tools
         .urd(data, &data.urd, &["commit", "-m", "ten files"]);
-    let (mut git_times, mut urd_times) = (Vec::new(), Vec::new());
-    let (mut git_cpu, mut urd_cpu) = (Some(os::Cpu::default()), Some(os::Cpu::default()));
+    let (mut git_times, mut synced_times, mut urd_times) = (Vec::new(), Vec::new(), Vec::new());
+    let mut cpu = [Some(os::Cpu::default()); 3];
     let runs = ctx.options.warmup + ctx.options.runs;
+    let git_files = format!("{CHANGED} files changed");
+    let git_counted = |line: &Line| -> Result<(), Failure> {
+        let stat = data::must(&git_count)?.out_text();
+        if stat.contains(&git_files) {
+            return Ok(());
+        }
+        Err(Failure::Answers {
+            scenario: "commit".to_owned(),
+            why: format!("`{}` committed {stat:?}", line.shown()),
+        })
+    };
     for run in 0..runs {
-        let n = u32::try_from(run + 1).unwrap_or(u32::MAX);
+        let n = u32::try_from(2 * run + 1).unwrap_or(u32::MAX);
         write_changed(data, Version::Edited(n), None)?;
         let (g, u) = (data::must(&git)?, data::must(&urd)?);
-        let stat = data::must(&git_count)?.out_text();
+        git_counted(&git)?;
         let urd_said = u.out_text();
-        let git_files = format!("{CHANGED} files changed");
-        if !stat.contains(&git_files)
-            || !urd_said.contains(&format!("0 added, {CHANGED} modified, 0 removed"))
-        {
+        if !urd_said.contains(&format!("0 added, {CHANGED} modified, 0 removed")) {
             return Err(Failure::Answers {
                 scenario: "commit".to_owned(),
-                why: format!("git committed {stat:?}, urd {urd_said:?}"),
+                why: format!("urd committed {urd_said:?}"),
             });
         }
+        for index in data.shape.changed() {
+            data::write_file(&data.git, data.shape, index, Version::Edited(n + 1), None)?;
+        }
+        let s = data::must(&git_synced)?;
+        git_counted(&git_synced)?;
         if run >= ctx.options.warmup {
             git_times.push(g.wall);
+            synced_times.push(s.wall);
             urd_times.push(u.wall);
-            git_cpu = add_cpu(git_cpu, g.cpu);
-            urd_cpu = add_cpu(urd_cpu, u.cpu);
+            for (total, ran) in cpu.iter_mut().zip([g.cpu, s.cpu, u.cpu]) {
+                *total = add_cpu(*total, ran);
+            }
         }
     }
     let budget = Budget::Ratio {
         ratio: 2.0,
         ms: None,
     };
-    let mut row = row("commit", &git, &urd, Some(&git_times), &urd_times, budget);
-    if let Some(measure) = row.git.as_mut() {
-        set_cpu(measure, git_cpu, git_times.len());
+    let mut rows = Vec::new();
+    for (name, line, times, git_cpu, note) in [
+        (
+            "commit",
+            &git,
+            &git_times,
+            cpu[0],
+            "git as installed, which syncs nothing",
+        ),
+        (
+            "commit-git-fsync",
+            &git_synced,
+            &synced_times,
+            cpu[1],
+            "git with core.fsync=all, which syncs what it writes; the same urd runs",
+        ),
+    ] {
+        let mut row = row(name, line, &urd, Some(times), &urd_times, budget);
+        if let Some(measure) = row.git.as_mut() {
+            set_cpu(measure, git_cpu, times.len());
+        }
+        set_cpu(&mut row.urd, cpu[2], urd_times.len());
+        row.notes.push(format!(
+            "{CHANGED} files written just before each commit; {note}"
+        ));
+        rows.push(row);
     }
-    set_cpu(&mut row.urd, urd_cpu, urd_times.len());
-    row.notes
-        .push(format!("{CHANGED} files written just before each commit"));
-    Ok(row)
+    Ok(rows)
 }
 
 /// The first `status` after a commit of ten files in five directories, at each run: both

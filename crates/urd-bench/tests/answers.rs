@@ -100,6 +100,7 @@ fn every_scenario_answers_the_same_with_both_tools() {
         "parallel",
         "clock-mark",
         "commit",
+        "commit-git-fsync",
     ] {
         assert!(scenarios.contains(&scenario), "{scenario}: {scenarios:?}");
     }
