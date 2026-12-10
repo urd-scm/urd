@@ -116,6 +116,8 @@ enum Op {
         batch: Vec<Spec>,
         expected: Expected,
     },
+    /// Makes a batch known without moving any head.
+    PutChangesets(Vec<Spec>),
     /// Sends again the last batch that moved the head of a workspace, at its version or at
     /// the one before.
     Resend {
@@ -290,6 +292,11 @@ fn op() -> impl Strategy<Value = Op> {
                 batch,
                 expected
             }),
+        4 => prop_oneof![
+            1 => Just(Vec::new()),
+            15 => prop::collection::vec(spec(), 1..4),
+        ]
+        .prop_map(Op::PutChangesets),
         2 => (0..WORKSPACES.len(), any::<bool>())
             .prop_map(|(workspace, stale)| Op::Resend { workspace, stale }),
         1 => (0..WORKSPACES.len()).prop_map(Op::Workspace),
@@ -543,6 +550,19 @@ impl Model {
             None if expected == 0 => Outcome::Moves(last),
             now => Outcome::Gives(Err(Error::Moved { now })),
         }
+    }
+
+    /// Makes the changesets `batch` known, moving nothing: what a creation does before it
+    /// moves its head.
+    fn put(&mut self, batch: &[Vec<u8>], big: &Big) -> Result<Vec<ChangesetId>, Refusal> {
+        if batch.is_empty() {
+            return Err(Refusal::EmptyBatch);
+        }
+        batch
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| self.add(index, bytes, big))
+            .collect()
     }
 
     /// Checks changeset `index` of a batch and makes it known.
@@ -1207,6 +1227,30 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
                 };
                 create(engine, &mut model, seen, name, bytes, expected, &big).await;
             }
+            Op::PutChangesets(batch) => {
+                let mut ids = Vec::new();
+                let mut bytes = Vec::new();
+                for spec in &batch {
+                    let made = model.make(spec, &ids, &big);
+                    ids.push(encoded_id(&made));
+                    bytes.push(made);
+                }
+                let heads = model.workspaces.clone();
+                let found = engine.put_changesets(bytes.clone()).await;
+                let expected = model.put(&bytes, &big);
+                note(seen, put_kind(&expected));
+                match (found, expected) {
+                    (Ok(found), Ok(expected)) => assert_eq!(found, expected),
+                    (Err(Error::Refused(found)), Err(expected)) => assert_eq!(found, expected),
+                    (found, expected) => panic!("{found:?}, not {expected:?}"),
+                }
+                // No head moved.
+                for (name, head) in heads {
+                    let ws = WorkspaceName::new(&name).unwrap();
+                    let now = engine.workspace(&ws).await.unwrap();
+                    assert_eq!(now.map(|w| (w.head, w.version)), Some(head));
+                }
+            }
             Op::Resend { workspace, stale } => {
                 let name = WORKSPACES[workspace];
                 let Some(bytes) = model.sent.get(name).cloned() else {
@@ -1404,6 +1448,26 @@ fn kind(outcome: &Outcome) -> &'static str {
     }
 }
 
+/// The kind of the outcome of a put of changesets, to count them.
+fn put_kind(outcome: &Result<Vec<ChangesetId>, Refusal>) -> &'static str {
+    match outcome {
+        Ok(_) => "put: known",
+        Err(Refusal::EmptyBatch) => "put: an empty batch",
+        Err(Refusal::Changeset { why, .. }) => match **why {
+            ChangesetRefusal::Undecodable(_) => "put: undecodable",
+            ChangesetRefusal::UnknownParent(_) => "put: an unknown parent",
+            ChangesetRefusal::Snapshot => "put: a snapshot",
+            ChangesetRefusal::MissingNode(_) => "put: a missing node",
+            ChangesetRefusal::MissingContent { .. } => "put: missing contents",
+            ChangesetRefusal::WrongSize { .. } => "put: a wrong size",
+            ChangesetRefusal::CopySource { .. } => "put: a copy from no file",
+            ChangesetRefusal::Tree(_) => "put: changes that do not apply",
+            _ => "put: another refusal",
+        },
+        Err(_) => "put: another error",
+    }
+}
+
 /// Every outcome the model can give.
 const KINDS: &[&str] = &[
     "the head moves",
@@ -1418,6 +1482,16 @@ const KINDS: &[&str] = &[
     "a wrong size",
     "a copy from no file",
     "changes that do not apply",
+    "put: known",
+    "put: an empty batch",
+    "put: undecodable",
+    "put: an unknown parent",
+    "put: a snapshot",
+    "put: a missing node",
+    "put: missing contents",
+    "put: a wrong size",
+    "put: a copy from no file",
+    "put: changes that do not apply",
 ];
 
 #[test]
