@@ -53,8 +53,8 @@
 //! | `parallel` | 8 `git status` at once | 8 `urd status` at once | none |
 //! | `parallel-commit` | | `urd commit` started right after 8 `urd status` at once, in a copy of the data, against the same commit alone | none: how long it waited, against the lock's wait |
 //! | `settle-costs` | | `sync -f`, a mark of the file system's clock | none: what a sooner trust would cost |
-//! | `commit` | `git commit -a` | `urd commit` | 2x git: ten files written just before |
-//! | `status-after-commit` | `git status` | `urd status` | 1.3x urd's next status: the first after a commit of ten files in five directories |
+//! | `commit` | `git commit -a`, as installed: it syncs nothing | `urd commit` | 2x git: ten files written just before |
+//! | `commit-git-fsync` | `git -c core.fsync=all commit -a`: it syncs what it writes | the same runs of `urd commit` | 2x git; a row of `commit`, which makes both |
 //! | `open-size` | | `urd log --limit 1` on larger stores (`--sizes`) | none; runs only when named |
 //! | `rebuild` | | on the same stores, the index removed before each run: `urd log --limit 1` (scans every segment, writes nothing), `urd commit` with nothing to commit (scans, and writes the index again); and that commit with the index there | none, but the log writes nothing; runs only when named |
 //!
