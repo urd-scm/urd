@@ -95,6 +95,47 @@ fn a_special_file_is_a_problem() {
     });
 }
 
+/// What a load and a save of a stat cache cost on the real disk: the cache file that
+/// `URD_WC_CACHE` names, as a status left it, is loaded, then saved beside itself, twenty
+/// times; the fastest and the median of each are printed. A measure, not a check: run it in
+/// release, with `--ignored --nocapture`.
+#[test]
+#[ignore = "a measure, of a cache file given"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "measures the real time a load and a save take"
+)]
+fn the_costs_of_a_load_and_a_save() {
+    let Some(path) = std::env::var_os("URD_WC_CACHE").map(std::path::PathBuf::from) else {
+        println!("no cache to measure: set URD_WC_CACHE to the path of one");
+        return;
+    };
+    let env = urd_env::RealEnv::new();
+    let beside = path.with_file_name("stat-cache.measured");
+    let (mut loads, mut saves) = (Vec::new(), Vec::new());
+    let mut files = 0;
+    support::runtime().block_on(async {
+        for _ in 0..20 {
+            let start = std::time::Instant::now();
+            let cache = StatCache::load(&env, &path).await.unwrap();
+            loads.push(start.elapsed());
+            files = cache.len();
+            let start = std::time::Instant::now();
+            cache.save(&env, &beside).await.unwrap();
+            saves.push(start.elapsed());
+        }
+    });
+    let bytes = env.fs().metadata(&beside).unwrap().len;
+    env.fs().remove_file(&beside).unwrap();
+    loads.sort();
+    saves.sort();
+    println!(
+        "a cache of {files} files, {bytes} bytes: load {:?} fastest, {:?} median; save {:?} \
+         fastest, {:?} median",
+        loads[0], loads[10], saves[0], saves[10]
+    );
+}
+
 /// A name or a link target that is not UTF-8 is a problem. Some systems (macOS) refuse
 /// such names: then there is nothing to see.
 #[cfg(unix)]
