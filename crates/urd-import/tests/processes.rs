@@ -151,3 +151,42 @@ fn readers_dropped_after_an_error_leave_no_process() {
     drop(source);
     no_process_runs_in(&repo);
 }
+
+/// A process that neither reads nor writes, as git computing a long walk before it writes
+/// anything, is stopped when its reader is dropped, not waited for until it ends.
+#[cfg(unix)]
+#[test]
+fn a_process_that_neither_reads_nor_writes_is_stopped_on_drop() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    // It answers `rev-parse` as git does, and then waits a thousand seconds, reading and
+    // writing nothing, in place of the shell (so killing it stops the wait).
+    let program = scratch.path("idle-git");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n*rev-parse*) printf '%s\\nsha1\\nfalse\\ninfo/grafts\\n' '{}' ;;\n*) exec sleep 1000 ;;\nesac\n",
+            scratch.dir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let source = GitRepository::open_with(&program, scratch.path("anywhere")).unwrap();
+    let reader = source.reader().unwrap();
+    let id = reader.process_id();
+    let (dropped, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(reader);
+        let _ = dropped.send(());
+    });
+    assert!(
+        done.recv_timeout(Duration::from_secs(30)).is_ok(),
+        "the reader was not dropped in 30 seconds: its process was waited for, not stopped"
+    );
+    gone(id);
+}
