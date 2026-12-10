@@ -937,6 +937,7 @@ fn every_object_here_converts_the_same_through_git() {
     scratch.write_objects(&path, &repo.objects);
     let git = GitRepository::open(&path).unwrap();
     for bytes in &commits {
+        let mut by_default = None;
         for config in [Config::default(), Config::keep_going()] {
             let (in_memory, store) = (Store::default(), Store::default());
             let memory = convert_in(&repo.memory, &in_memory, bytes, &[], config);
@@ -945,6 +946,12 @@ fn every_object_here_converts_the_same_through_git() {
                 (Ok(memory), Ok(through_git)) => {
                     assert_eq!(memory, through_git);
                     assert_eq!(*in_memory.nodes.borrow(), *store.nodes.borrow());
+                    // What converts by default converts the same kept going: keeping going
+                    // changes only what would fail.
+                    match &by_default {
+                        None => by_default = Some(memory),
+                        Some(first) => assert_eq!(*first, memory),
+                    }
                 }
                 (Err(memory), Err(through_git)) => {
                     assert_eq!(memory.to_string(), through_git.to_string());
