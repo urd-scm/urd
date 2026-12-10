@@ -265,7 +265,7 @@ impl Maker<'_> {
 }
 
 /// Makes the history of `seed`, and checks the law on every changeset.
-async fn check(scratch: &Scratch, seed: u64, seen: &mut Seen) {
+async fn check(scratch: &Scratch, seed: u64, tally: &mut Seen) {
     let mut rng = Rng::new(seed);
     let mut bytes = vec![Vec::new()];
     for b in 0..6 {
@@ -293,7 +293,7 @@ async fn check(scratch: &Scratch, seed: u64, seen: &mut Seen) {
         empty: 0,
         history: History::new(store.clone()),
         made: Vec::new(),
-        seen,
+        seen: tally,
     };
     let count = 15 + maker.rng.below(15);
     for i in 0..count {
@@ -304,7 +304,7 @@ async fn check(scratch: &Scratch, seed: u64, seen: &mut Seen) {
 
     // Every other seed derives the last changeset first, with its ancestors on the way;
     // the others derive each changeset in the order it was made.
-    if seed % 2 == 0 {
+    if seed.is_multiple_of(2) {
         derive::<GitTree, _>(&store, maker.made.last().unwrap().changeset)
             .await
             .unwrap();
