@@ -1,0 +1,435 @@
+//! A store that defers its syncs: a put is answered once its group is written, and a get
+//! finds it at once; [`SegStore::sync`] makes durable what was written, the segment and the
+//! directory of a segment the session created, and only then does the index take the
+//! entries of those frames. A seal syncs first. A power cut loses any of the puts written
+//! since the last sync, never one before it, and what it leaves, a range that does not
+//! verify followed by frames that do included, opens, keeps every object synced, and takes
+//! puts.
+
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
+
+mod support;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use support::{DIR, Machine, Object, segment_path};
+use urd_env::sim::{CrashMode, DiskFaults, SimEnv};
+use urd_env::{Env, File, Fs, OpenOptions};
+use urd_meta::{LocalMeta, LocalOptions};
+use urd_segstore::{Index, Options, Put, Recovery, SegStore, StoreError, segment};
+
+/// The directory of the metadata store that holds the index.
+const META: &str = "/meta";
+
+/// The options of a store that defers its syncs, with its index in `meta`.
+fn deferred(meta: &LocalMeta<SimEnv>) -> Options {
+    Options::default()
+        .with_index(Index::new(meta.clone(), b"objects/".to_vec()))
+        .with_defer(true)
+}
+
+async fn local_meta(env: &SimEnv) -> LocalMeta<SimEnv> {
+    LocalMeta::open(env.clone(), Path::new(META), LocalOptions::default())
+        .await
+        .unwrap()
+}
+
+async fn open(env: &SimEnv, options: Options) -> (SegStore<SimEnv>, Recovery) {
+    SegStore::open(env.clone(), Path::new(DIR), options)
+        .await
+        .unwrap()
+}
+
+/// Leaves a mark in the trace: the making of the directory `path`.
+async fn mark(env: &SimEnv, path: &str) {
+    let (fs, path) = (env.fs().clone(), Path::new(path).to_path_buf());
+    env.blocking(move || fs.create_dir_all(&path))
+        .await
+        .unwrap();
+}
+
+/// The disk events between the marks `from` and `to`.
+fn between(machine: &Machine, from: &str, to: &str) -> Vec<String> {
+    let events = machine.disk_events(0);
+    let at = |name: &str| {
+        let start = format!("create_dir_all {name} ");
+        events
+            .iter()
+            .position(|event| event.starts_with(&start))
+            .unwrap()
+    };
+    events[at(from)..at(to)].to_vec()
+}
+
+/// The syncs among `events`, of files and of directories, each with what it syncs.
+fn syncs(events: &[String]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|event| event.starts_with("sync ") || event.starts_with("sync_dir "))
+        .map(|event| event.split(" ->").next().unwrap().to_owned())
+        .collect()
+}
+
+/// The sync of the segment `number`, as the trace shows it.
+fn segment_sync(number: u64) -> String {
+    format!("sync {}", segment_path(number).display())
+}
+
+/// The sync of the store's directory, as the trace shows it.
+fn dir_sync() -> String {
+    format!("sync_dir {DIR}")
+}
+
+/// Checks that each of `objects` is returned with its bytes or is absent, never other bytes
+/// nor damage, and that `contains` agrees; returns those that are there.
+async fn present(store: &SegStore<SimEnv>, objects: &[Object]) -> Vec<Object> {
+    let mut there = Vec::new();
+    for object in objects {
+        match store.get(object.id).await {
+            Ok(Some(stored)) => {
+                assert_eq!(stored, object.stored(), "other bytes");
+                there.push(object.clone());
+            }
+            Ok(None) => {}
+            Err(error) => panic!("a get failed: {error}"),
+        }
+        let contains = store.contains(object.id).await.unwrap();
+        assert_eq!(contains, there.last() == Some(object), "contains disagrees");
+    }
+    there
+}
+
+#[test]
+fn a_deferred_put_is_answered_with_no_sync_and_a_get_finds_it_at_once() {
+    let objects: Vec<Object> = (0..5).map(|n| Object::numbered(n, 300)).collect();
+    let mut machine = Machine::new(1, DiskFaults::default());
+    let all = objects.clone();
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        mark(&env, "/put").await;
+        for object in &all {
+            assert_eq!(object.put(&store).await.unwrap(), Put::Stored);
+        }
+        mark(&env, "/answered").await;
+        assert_eq!(present(&store, &all).await, all);
+        store.close().await;
+        meta.close().await.unwrap();
+    });
+    assert_eq!(
+        syncs(&between(&machine, "/put", "/answered")),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_sync_makes_what_was_written_durable_before_the_index_takes_it() {
+    let objects: Vec<Object> = (0..5).map(|n| Object::numbered(n, 300)).collect();
+    let mut machine = Machine::new(2, DiskFaults::default());
+    let all = objects.clone();
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        for object in &all {
+            object.put(&store).await.unwrap();
+        }
+        mark(&env, "/sync").await;
+        store.sync().await.unwrap();
+        mark(&env, "/synced").await;
+        // A sync with nothing written since syncs nothing.
+        store.sync().await.unwrap();
+        mark(&env, "/again").await;
+    });
+    // The segment, which this session made, then its directory; then the index's entries,
+    // in the metadata store.
+    let events = between(&machine, "/sync", "/synced");
+    let synced = syncs(&events);
+    assert_eq!(synced[..2], [segment_sync(1), dir_sync()], "{synced:#?}");
+    let first_entry = events
+        .iter()
+        .position(|event| event.starts_with("write /meta/"))
+        .unwrap();
+    let last_object_sync = events
+        .iter()
+        .rposition(|event| event.starts_with("sync /store") || event.starts_with("sync_dir /store"))
+        .unwrap();
+    assert!(last_object_sync < first_entry, "{events:#?}");
+    assert_eq!(
+        syncs(&between(&machine, "/synced", "/again")),
+        Vec::<String>::new()
+    );
+
+    // The power goes: everything synced is there, and indexed before the mark.
+    machine.crash();
+    let all = objects.clone();
+    let report = machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, report) = open(&env, deferred(&meta)).await;
+        assert_eq!(present(&store, &all).await, all);
+        report
+    });
+    assert_eq!(report.scanned, 0, "{report:?}");
+}
+
+#[test]
+fn a_power_cut_loses_any_put_written_since_the_last_sync_and_none_before() {
+    let synced: Vec<Object> = (0..6).map(|n| Object::numbered(n, 400)).collect();
+    let after: Vec<Object> = (6..12).map(|n| Object::numbered(n, 400)).collect();
+    for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
+        for seed in 0..6 {
+            let mut machine = Machine::new(seed, DiskFaults::default());
+            let (first, then) = (synced.clone(), after.clone());
+            machine.run(move |env| async move {
+                let meta = local_meta(&env).await;
+                let (store, _) = open(&env, deferred(&meta)).await;
+                for object in &first {
+                    object.put(&store).await.unwrap();
+                }
+                store.sync().await.unwrap();
+                // One at a time: a group each, so that a crash may keep any of them.
+                for object in &then {
+                    object.put(&store).await.unwrap();
+                }
+            });
+            machine.set_faults(DiskFaults {
+                crash_mode: mode,
+                ..DiskFaults::default()
+            });
+            machine.crash();
+            let (first, then) = (synced.clone(), after.clone());
+            let new = Object::numbered(100, 400);
+            let later = new.clone();
+            machine.run(move |env| async move {
+                let meta = local_meta(&env).await;
+                let (store, _) = open(&env, deferred(&meta)).await;
+                assert_eq!(
+                    present(&store, &first).await,
+                    first,
+                    "{mode:?}, seed {seed}"
+                );
+                present(&store, &then).await;
+                // It takes puts, and makes them durable.
+                assert_eq!(later.put(&store).await.unwrap(), Put::Stored);
+                store.sync().await.unwrap();
+            });
+            machine.crash();
+            let (first, new) = (synced.clone(), vec![new]);
+            machine.run(move |env| async move {
+                let meta = local_meta(&env).await;
+                let (store, _) = open(&env, deferred(&meta)).await;
+                assert_eq!(
+                    present(&store, &first).await,
+                    first,
+                    "{mode:?}, seed {seed}"
+                );
+                assert_eq!(present(&store, &new).await, new, "{mode:?}, seed {seed}");
+            });
+        }
+    }
+}
+
+#[test]
+fn a_range_never_synced_before_frames_that_verify_opens_keeps_the_synced_and_takes_puts() {
+    let (a, b, c, d) = (
+        Object::numbered(1, 300),
+        Object::numbered(2, 300),
+        Object::numbered(3, 300),
+        Object::numbered(4, 300),
+    );
+    let mut machine = Machine::new(3, DiskFaults::default());
+    let (first, second, third) = (a.clone(), b.clone(), c.clone());
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        first.put(&store).await.unwrap();
+        store.sync().await.unwrap();
+        second.put(&store).await.unwrap();
+        third.put(&store).await.unwrap();
+    });
+    // What a power cut may leave: the write of `b` never reached the disk, the later one of
+    // `c` did. Made by hand, from a restart that keeps every write.
+    machine.restart();
+    let at = (segment::HEADER_LEN + a.frame().len()) as u64;
+    let len = b.frame().len();
+    machine.run(move |env| async move {
+        let fs = env.fs().clone();
+        env.blocking(move || {
+            let file = fs.open(&segment_path(1), &OpenOptions::read_write())?;
+            file.write_all_at(&vec![0; len], at)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+    });
+    let (kept, lost, later, new) = (a.clone(), b.clone(), c.clone(), d.clone());
+    let report = machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, report) = open(&env, deferred(&meta)).await;
+        let all = [kept.clone(), lost, later.clone()];
+        assert_eq!(present(&store, &all).await, [kept, later]);
+        assert_eq!(new.put(&store).await.unwrap(), Put::Stored);
+        store.sync().await.unwrap();
+        report
+    });
+    // The range is reported, and the segment sealed as it is: the put went to a new one.
+    assert_eq!(report.damaged.len(), 1, "{report:?}");
+    assert_eq!(report.active, None, "{report:?}");
+    machine.crash();
+    let all = vec![a.clone(), c.clone(), d.clone()];
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, report) = open(&env, deferred(&meta)).await;
+        assert_eq!(present(&store, &all).await, all);
+        assert_eq!(report.active, Some(2), "{report:?}");
+    });
+}
+
+#[test]
+fn a_seal_syncs_first_and_a_new_segment_waits_for_the_sync_call() {
+    // Segments of two frames: the third put seals the first segment.
+    let objects: Vec<Object> = (0..4).map(|n| Object::numbered(n, 500)).collect();
+    let size = (segment::HEADER_LEN + 2 * objects[0].frame().len()) as u64;
+    let mut machine = Machine::new(4, DiskFaults::default());
+    let all = objects.clone();
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let options = deferred(&meta).with_segment_size(size);
+        let (store, _) = open(&env, options).await;
+        mark(&env, "/put").await;
+        for object in &all[..3] {
+            object.put(&store).await.unwrap();
+        }
+        mark(&env, "/sealed").await;
+        all[3].put(&store).await.unwrap();
+        mark(&env, "/sync").await;
+        store.sync().await.unwrap();
+        mark(&env, "/synced").await;
+        store.close().await;
+        meta.close().await.unwrap();
+    });
+    let events = between(&machine, "/put", "/sealed");
+    let made = format!("open {} ", segment_path(2).display());
+    let second = events
+        .iter()
+        .position(|event| event.starts_with(&made))
+        .unwrap();
+    // Before the second segment is made, the first is synced, and its directory, which
+    // this session made; after it, nothing of the second is synced.
+    assert_eq!(
+        syncs(&events[..second]),
+        [segment_sync(1), dir_sync()],
+        "{events:#?}"
+    );
+    let objects_syncs = |events: &[String]| {
+        syncs(events)
+            .into_iter()
+            .filter(|sync| sync.contains(DIR))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(objects_syncs(&events[second..]), Vec::<String>::new());
+    assert_eq!(
+        objects_syncs(&between(&machine, "/sealed", "/sync")),
+        Vec::<String>::new()
+    );
+    // The sync call syncs the new segment, and its directory.
+    assert_eq!(
+        objects_syncs(&between(&machine, "/sync", "/synced")),
+        [segment_sync(2), dir_sync()]
+    );
+}
+
+/// The first boot puts six objects and syncs, then puts six more, syncs every other one,
+/// with the syncs of the disk slow; the power goes after `steps` steps of that.
+fn cut_while_syncing(seed: u64, mode: CrashMode, steps: u64) -> Option<Vec<Object>> {
+    let objects: Vec<Object> = (0..12).map(|n| Object::numbered(n, 700)).collect();
+    let mut machine = Machine::new(seed, DiskFaults::default());
+    let small = (segment::HEADER_LEN + 3 * objects[0].frame().len()) as u64;
+    let all = objects.clone();
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = done.clone();
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta).with_segment_size(small)).await;
+        for object in &all[..6] {
+            object.put(&store).await.unwrap();
+        }
+        store.sync().await.unwrap();
+        tokio::spawn(async move {
+            for (i, object) in all[6..].iter().enumerate() {
+                object.put(&store).await.unwrap();
+                if i % 2 == 1 {
+                    store.sync().await.unwrap();
+                }
+            }
+            finished.store(true, Ordering::SeqCst);
+            drop(meta);
+        });
+    });
+    machine.set_faults(DiskFaults {
+        crash_mode: mode,
+        min_latency: std::time::Duration::from_millis(1),
+        max_latency: std::time::Duration::from_millis(2),
+        min_sync_latency: std::time::Duration::from_millis(2),
+        max_sync_latency: std::time::Duration::from_millis(5),
+        ..DiskFaults::default()
+    });
+    for _ in 0..steps {
+        machine.sim.step().unwrap();
+        if done.load(Ordering::SeqCst) {
+            return None;
+        }
+    }
+    machine.crash();
+    machine.set_faults(DiskFaults::default());
+    Some(machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta).with_segment_size(small)).await;
+        // Every object the index or the scan finds is returned whole: no entry names a
+        // frame that the power cut lost.
+        present(&store, &objects).await
+    }))
+}
+
+#[test]
+fn after_a_power_cut_at_any_moment_every_object_found_is_whole() {
+    for (mode, seed) in [(CrashMode::Prefix, 5), (CrashMode::AnySubset, 6)] {
+        let first: Vec<Object> = (0..6).map(|n| Object::numbered(n, 700)).collect();
+        let mut cuts = 0;
+        for steps in 0.. {
+            let Some(there) = cut_while_syncing(seed, mode, steps) else {
+                break;
+            };
+            // What was synced before the cuts is always there.
+            assert_eq!(there[..6], first[..], "{mode:?}, cut after {steps} steps");
+            cuts += 1;
+        }
+        assert!(cuts > 10, "{mode:?}: {cuts} cuts");
+    }
+}
+
+#[test]
+fn a_sync_on_a_disk_that_fails_poisons_the_store() {
+    let mut machine = Machine::new(7, DiskFaults::default());
+    let failed = machine.run(|env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        Object::numbered(1, 300).put(&store).await.unwrap();
+        store
+    });
+    machine.set_faults(DiskFaults {
+        sync_error: 1.0,
+        ..DiskFaults::default()
+    });
+    let said = machine.run(move |_env| async move {
+        let sync = failed.sync().await;
+        let put = Object::numbered(2, 300).put(&failed).await;
+        format!(
+            "{} {}",
+            matches!(sync, Err(StoreError::Io(_))),
+            matches!(put, Err(StoreError::Poisoned(_)))
+        )
+    });
+    assert_eq!(said, "true true");
+}

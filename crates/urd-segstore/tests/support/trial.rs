@@ -25,6 +25,12 @@
 //! store the same content, so that a put often finds the first copy on its way to the
 //! disk. The nemesis acts at random times, but prefers moments when puts wait for the
 //! disk.
+//!
+//! **The setup that defers** ([`Setup::Deferred`]) opens the store to defer its syncs, and
+//! its index's metadata store to defer durability, as a repository does. A task syncs the
+//! store, then makes a barrier of the metadata store, at moments the seed chooses: only
+//! then are the puts answered before it acknowledged, as a clean close acknowledges every
+//! put answered before it. A get must still find every put answered in its session.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -65,6 +71,20 @@ const RECENT: u64 = 32;
 const fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
+
+/// How the store is run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Setup {
+    /// Every put answered once durable, as the store's default.
+    #[default]
+    Durable,
+    /// The store defers its syncs, and its index's metadata store its durability: a task
+    /// syncs both at moments of the seed.
+    Deferred,
+}
+
+/// The longest the task of the deferred setup waits before its next sync.
+const SYNC_EVERY: Duration = Duration::from_millis(30);
 
 /// The object numbered `n`: 1 to 997 bytes long, so that frames cross sector boundaries.
 fn object(n: u64) -> Object {
@@ -109,8 +129,14 @@ enum Phase {
     reason = "each flag is one fact the checks of an opening read"
 )]
 struct Log {
+    setup: Setup,
     /// The objects the store acknowledged, by id, with their numbers.
     acknowledged: BTreeMap<Hash, u64>,
+    /// In the deferred setup, the puts answered in this session and not yet acknowledged,
+    /// in order: a get finds them, a power cut may lose them.
+    answered: Vec<(Hash, u64)>,
+    /// The syncs of the deferred setup that answered.
+    pub(crate) syncs: usize,
     /// The ids whose frame a flipped byte hit since the store last acknowledged them.
     flipped: BTreeSet<Hash>,
     /// Every damaged range an opening reported.
@@ -190,6 +216,36 @@ impl Log {
 
     fn violation(&mut self, what: String) {
         self.violations.push(what);
+    }
+
+    /// Notes that the store answered a put of object `n`, of id `id`: acknowledged in the
+    /// durable setup; in the deferred one, once a sync or a clean close covers it.
+    fn answer(&mut self, id: Hash, n: u64) {
+        match self.setup {
+            Setup::Durable => self.acknowledge(id, n),
+            Setup::Deferred => self.answered.push((id, n)),
+        }
+    }
+
+    fn acknowledge(&mut self, id: Hash, n: u64) {
+        self.acknowledged.insert(id, n);
+        self.flipped.remove(&id);
+    }
+
+    /// Acknowledges the first `count` puts answered in this session: a sync, or a clean
+    /// close, called once they were answered, returned.
+    fn acknowledge_answered(&mut self, count: usize) {
+        let count = count.min(self.answered.len());
+        for (id, n) in self.answered.drain(..count).collect::<Vec<_>>() {
+            self.acknowledge(id, n);
+        }
+    }
+
+    /// Whether a get of `id` must find it: acknowledged, or answered in this session, and
+    /// not hit by a flipped byte since.
+    fn must_find(&self, id: Hash) -> bool {
+        let answered = self.answered.iter().any(|&(answered, _)| answered == id);
+        (self.acknowledged.contains_key(&id) || answered) && !self.flipped.contains(&id)
     }
 
     /// Notes that the machine lost the index.
@@ -326,6 +382,8 @@ pub(crate) struct Outcome {
     pub(crate) flips: usize,
     pub(crate) index: IndexStats,
     pub(crate) simulated: Duration,
+    /// The syncs of the deferred setup that answered.
+    pub(crate) syncs: usize,
 }
 
 /// What a sync of a directory makes durable on the simulated disk, as
@@ -346,16 +404,26 @@ pub(crate) fn dir_sync() -> DirSync {
 
 /// Runs the trial for `seed`, with `bug` switched on.
 pub(crate) fn trial(seed: u64, bug: Bug) -> Result<Outcome, SimError> {
+    trial_in(Setup::Durable, seed, bug)
+}
+
+/// Runs the trial for `seed` in `setup`, with `bug` switched on.
+pub(crate) fn trial_in(setup: Setup, seed: u64, bug: Bug) -> Result<Outcome, SimError> {
     let mut sim = SimBuilder::new(seed)
         .duration(Duration::from_hours(1))
         .dir_sync(dir_sync())
         .build();
     let log: Shared = Arc::default();
-    // No index is written yet.
-    lock(&log).index_lost = true;
+    {
+        let mut log = lock(&log);
+        log.setup = setup;
+        // No index is written yet.
+        log.index_lost = true;
+    }
     let options = Options::default()
         .with_segment_size(SEGMENT_SIZE)
         .with_index_lag(INDEX_LAG)
+        .with_defer(setup == Setup::Deferred)
         .with_bug(bug);
     let shared = log.clone();
     sim.host(HOST, move |env| {
@@ -394,6 +462,7 @@ pub(crate) fn trial(seed: u64, bug: Bug) -> Result<Outcome, SimError> {
         flips: log.flips,
         index: log.index,
         simulated: sim.elapsed(),
+        syncs: log.syncs,
     })
 }
 
@@ -401,12 +470,18 @@ pub(crate) fn trial(seed: u64, bug: Bug) -> Result<Outcome, SimError> {
 /// runs the workload until the store stops (fail-stop: the process exits, and the nemesis
 /// starts it again), or until the machine closes it cleanly, to open it again.
 async fn machine(env: SimEnv, log: Shared, options: Options) -> io::Result<()> {
-    let mut mark = {
+    let (mut mark, setup) = {
         let mut log = lock(&log);
-        // The puts of the last boot, if any, will never return.
+        // The puts of the last boot, if any, will never return; those it answered and no
+        // sync covered may be lost.
         log.puts_in_flight = 0;
         log.closing = false;
-        log.mark()
+        log.answered.clear();
+        (log.mark(), log.setup)
+    };
+    let meta_options = LocalOptions {
+        defer: setup == Setup::Deferred,
+        ..LocalOptions::default()
     };
     let chaos = lock(&log).phase == Phase::Chaos;
     let draw = env.random_u64()?;
@@ -424,11 +499,10 @@ async fn machine(env: SimEnv, log: Shared, options: Options) -> io::Result<()> {
     }
     let mut lose = chaos && draw % 16 == 1;
     loop {
-        let meta =
-            match LocalMeta::open(env.clone(), Path::new(META), LocalOptions::default()).await {
-                Ok(meta) => meta,
-                Err(error) => return failed_by_disk(&log, mark, &error.to_string()),
-            };
+        let meta = match LocalMeta::open(env.clone(), Path::new(META), meta_options.clone()).await {
+            Ok(meta) => meta,
+            Err(error) => return failed_by_disk(&log, mark, &error.to_string()),
+        };
         let index = Index::new(meta.clone(), PREFIX);
         if std::mem::take(&mut lose) {
             // The index is removed through its store: noted first, as above.
@@ -463,15 +537,27 @@ async fn machine(env: SimEnv, log: Shared, options: Options) -> io::Result<()> {
         let close_after = (draw >> 8)
             .is_multiple_of(4)
             .then(|| Duration::from_millis(20 + (draw >> 16) % 300));
-        if !run_workload(&env, &store, &log, close_after).await {
+        if !run_workload(&env, &store, &meta, &log, close_after).await {
             return Err(io::Error::other("the store stopped"));
         }
         // A clean close: the store, then its index's store. Clean only if nothing failed
-        // since the opening: an index whose store failed is written no more.
+        // since the opening: an index whose store failed is written no more. In the
+        // deferred setup, the store is synced first, as a repository does, so that a
+        // failure says so: then the puts it answered are not acknowledged.
+        let answered = lock(&log).answered.len();
+        let synced = setup == Setup::Durable || store.sync().await.is_ok();
         store.close().await;
-        let closed = meta.close().await;
+        let closed = if synced {
+            meta.close().await
+        } else {
+            meta.abandon();
+            Err(urd_meta::MetaError::Poisoned)
+        };
         let mut log = lock(&log);
         log.closing = false;
+        if closed.is_ok() {
+            log.acknowledge_answered(answered);
+        }
         if closed.is_ok() && !log.faulty_since(mark) {
             log.closed_cleanly = true;
             log.rebuilding = false;
@@ -482,16 +568,21 @@ async fn machine(env: SimEnv, log: Shared, options: Options) -> io::Result<()> {
 }
 
 /// Runs the workload on `store` until the store stops, or, if `close_after` is given, until
-/// that time has passed and every worker returned. Says whether the store still runs.
+/// that time has passed and every worker returned. Says whether the store still runs. In
+/// the deferred setup, a task syncs the store and its index's store, `meta`, beside it.
 async fn run_workload(
     env: &SimEnv,
     store: &SegStore<SimEnv>,
+    meta: &LocalMeta<SimEnv>,
     log: &Shared,
     close_after: Option<Duration>,
 ) -> bool {
     let mut workers = JoinSet::new();
     for _ in 0..WORKERS {
         workers.spawn(work(env.clone(), store.clone(), log.clone()));
+    }
+    if lock(log).setup == Setup::Deferred {
+        workers.spawn(syncs(env.clone(), store.clone(), meta.clone(), log.clone()));
     }
     let Some(after) = close_after else {
         // A worker returns only once the store has stopped.
@@ -506,6 +597,29 @@ async fn run_workload(
     lock(log).closing = true;
     while workers.join_next().await.is_some() {}
     !matches!(store.get(object(0).id).await, Err(StoreError::Poisoned(_)))
+}
+
+/// The task of the deferred setup: at moments of the seed, syncs the store, then makes a
+/// barrier of its index's store, and acknowledges the puts answered before; until either
+/// fails, or the machine closes the store.
+async fn syncs(env: SimEnv, store: SegStore<SimEnv>, meta: LocalMeta<SimEnv>, log: Shared) {
+    loop {
+        if lock(&log).closing {
+            return;
+        }
+        let Ok(draw) = env.random_u64() else {
+            return;
+        };
+        let pause = Duration::from_micros(draw % (SYNC_EVERY.as_micros() as u64));
+        tokio::time::sleep(pause).await;
+        let answered = lock(&log).answered.len();
+        if store.sync().await.is_err() || meta.barrier().await.is_err() {
+            return;
+        }
+        let mut log = lock(&log);
+        log.acknowledge_answered(answered);
+        log.syncs += 1;
+    }
 }
 
 /// Notes a failure of the disk while the machine prepares the store, which only a disk
@@ -619,8 +733,7 @@ async fn put(store: &SegStore<SimEnv>, log: &Shared, n: u64) -> bool {
     log.puts_in_flight -= 1;
     match put {
         Ok(_) => {
-            log.acknowledged.insert(object.id, n);
-            log.flipped.remove(&object.id);
+            log.answer(object.id, n);
             true
         }
         // Closed only by the machine, which closes it cleanly.
@@ -637,8 +750,7 @@ async fn get(store: &SegStore<SimEnv>, log: &Shared, n: u64) -> bool {
     let id = object(n).id;
     let (must, mark) = {
         let log = lock(log);
-        let must = log.acknowledged.contains_key(&id) && !log.flipped.contains(&id);
-        (must, log.mark())
+        (log.must_find(id), log.mark())
     };
     let got = store.get(id).await;
     let mut log = lock(log);
