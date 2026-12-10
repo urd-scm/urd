@@ -607,7 +607,7 @@ fn a_directory_whose_ignore_file_is_a_problem_is_judged_at_every_status() {
         status
             .problems
             .iter()
-            .map(|problem| (problem.path(), problem.kind.clone()))
+            .map(|problem| (problem.path(), problem.kind))
             .collect()
     };
     let expected = vec![(Some(p("sub/.urdignore")), ProblemKind::IgnoreNotUtf8)];
