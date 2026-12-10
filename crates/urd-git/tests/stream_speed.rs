@@ -206,7 +206,7 @@ fn small_commits() {
         };
         stream.extend(
             format!(
-                "blob\nmark :{blob}\ndata 12\nfile {i:07}\n\ncommit refs/heads/main\n\
+                "blob\nmark :{blob}\ndata 12\nfile {i:07}\ncommit refs/heads/main\n\
                  mark :{commit}\nauthor A U Thor <a@example.com> {} +0100\n\
                  committer C O Mitter <c@example.com> {} +0100\ndata 15\nchange {i:07}\n\
                  {from}M 100644 :{blob} dir/{}/file.txt\n\n",
@@ -355,6 +355,8 @@ fn a_whole_repository() {
         "--signed-tags=verbatim",
         "--signed-commits=verbatim",
         "--reencode=no",
+        // Without it, git stops at a tag of a tag (git.git has `v1.0rc6`).
+        "--mark-tags",
     ];
 
     // Git's export, then reading it, then reading and writing it, in turn.
