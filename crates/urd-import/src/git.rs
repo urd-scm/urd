@@ -69,10 +69,15 @@ const HEADER_MAX: u64 = 256;
 /// The longest line of a walk read: a commit and twenty-five thousand parents.
 const LINE_MAX: u64 = 1 << 20;
 
-/// The format of `git for-each-ref`: the id, the peeled id, the target of a symbolic
-/// reference, the name, separated by zeros. The name is last, so that nothing in it can
-/// move the fields before it.
-const REFERENCE_FORMAT: &str = "--format=%(objectname)%00%(*objectname)%00%(symref)%00%(refname)";
+/// The format of `git for-each-ref`: the id, the peeled id and its kind, the target of a
+/// symbolic reference, the name, separated by zeros. The name is last, so that nothing in
+/// it can move the fields before it.
+///
+/// Git peels a tag of a tag to its end here only since 2.44; before, one step only. The
+/// kind of what it peeled to says whether it stopped at a tag, from which the reader goes
+/// on.
+const REFERENCE_FORMAT: &str =
+    "--format=%(objectname)%00%(*objectname)%00%(*objecttype)%00%(symref)%00%(refname)";
 
 /// A git repository on disk, read through `git`. See the [module documentation](self).
 ///
@@ -236,22 +241,36 @@ impl Repository for GitRepository {
             what: what.to_owned(),
         };
         let mut references = Vec::new();
+        // A reader, opened for the first tag that git did not peel to its end.
+        let mut reader = None;
         for line in lines(&out).map_err(|()| bad("a line without its end"))? {
-            let mut fields = line.splitn(4, |&byte| byte == 0);
-            let (Some(target), Some(peeled), Some(symbolic), Some(name)) =
-                (fields.next(), fields.next(), fields.next(), fields.next())
-            else {
-                return Err(bad("a line without its four fields"));
+            let mut fields = line.splitn(5, |&byte| byte == 0);
+            let (Some(target), Some(peeled), Some(peeled_kind), Some(symbolic), Some(name)) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
+                return Err(bad("a line without its five fields"));
             };
             let id = |hex: &[u8]| Oid::from_hex(hex).map_err(|_| bad("an id that does not read"));
+            let mut peeled = if peeled.is_empty() {
+                None
+            } else {
+                Some(id(peeled)?)
+            };
+            if let Some(tag) = peeled.filter(|_| peeled_kind == b"tag") {
+                let reader = match &mut reader {
+                    Some(reader) => reader,
+                    None => reader.insert(self.reader()?),
+                };
+                peeled = peel::to_end(reader, tag)?;
+            }
             references.push(Reference {
                 name: name.to_vec(),
                 target: id(target)?,
-                peeled: if peeled.is_empty() {
-                    None
-                } else {
-                    Some(id(peeled)?)
-                },
+                peeled,
                 symbolic: (!symbolic.is_empty()).then(|| symbolic.to_vec()),
             });
         }
