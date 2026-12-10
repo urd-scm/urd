@@ -98,17 +98,15 @@ fn a_repository_that_defers_keeps_its_promises_under_the_nemesis() {
         );
         let stats = &outcome.stats;
         assert!(
-            stats.objects > 30
-                && stats.records > 15
-                && stats.checks > 3
-                && stats.barriers > 0
-                && stats.power_cuts > 3,
+            stats.objects > 30 && stats.records > 15 && stats.checks > 3 && stats.power_cuts > 3,
             "seed {seed}: the trial did too little: {stats:?}"
         );
         total += stats;
     }
     println!("{} seeds, deferred: {total:?}", seeds());
-    // Over the default seeds, 8 barriers and 265 links checked at the least, by seed 1.
+    // Over the default seeds: 40 barriers and 2,079 links checked. A seed may make no
+    // barrier that answers, when power cuts come close together (seed 13 of 200, with
+    // directories synced each on its own): the floors are over the run.
     assert!(
         total.barriers as u64 > 2 * seeds() && total.links as u64 > 10 * seeds(),
         "the trial did too little: {total:?}"
