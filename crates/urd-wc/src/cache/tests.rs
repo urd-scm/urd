@@ -30,12 +30,12 @@ fn p(path: &str) -> RepoPath {
 }
 
 /// The kind in the base of the file of `entry`, as a level block records it.
-fn kind(entry: &Entry) -> Option<FileKind> {
-    Some(if entry.link {
+fn kind(entry: &Entry) -> FileKind {
+    if entry.link {
         FileKind::Symlink
     } else {
         FileKind::Regular
-    })
+    }
 }
 
 /// A block to write: its directory, its token, and its entries, files and directories.
@@ -94,12 +94,12 @@ fn sample() -> StatCache {
                     Item::File {
                         name: "a",
                         entry: level[0].1,
-                        base: kind(&level[0].1),
+                        base: Some(kind(&level[0].1)),
                     },
                     Item::File {
                         name: "a.b",
                         entry: entry(3),
-                        base: kind(&entry(3)),
+                        base: Some(kind(&entry(3))),
                     },
                     Item::Dir {
                         name: "z",
@@ -121,8 +121,11 @@ fn sample() -> StatCache {
     )
 }
 
+/// A block as a test reads it: its path, its token, and its entries by name.
+type Read = (String, Option<Token>, Vec<(String, Record)>);
+
 /// What `cache` records, block by block, in the order of paths.
-fn records(cache: &StatCache) -> Vec<(String, Option<Token>, Vec<(String, Record)>)> {
+fn records(cache: &StatCache) -> Vec<Read> {
     cache
         .blocks
         .iter()

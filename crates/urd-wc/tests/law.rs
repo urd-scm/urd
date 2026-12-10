@@ -241,7 +241,7 @@ fn run(setup: Setup, first: Vec<Edit>, rounds: Vec<(Vec<Edit>, Then, usize)>) ->
         // The commits, the head last.
         let mut commits = vec![MemBase::new()];
         // Every cache a status left.
-        let mut caches = vec![StatCache::new()];
+        let mut kept = vec![StatCache::new()];
         for (round, (edits, then, pick)) in rounds.iter().enumerate() {
             for edit in edits {
                 apply(&wc, edit).await;
@@ -268,7 +268,7 @@ fn run(setup: Setup, first: Vec<Edit>, rounds: Vec<(Vec<Edit>, Then, usize)>) ->
             } else {
                 options.clone()
             };
-            let mut cache = caches[pick % caches.len()].clone();
+            let mut cache = kept[pick % kept.len()].clone();
             let cached = urd_wc::status(
                 &wc.env,
                 &wc.root,
@@ -292,7 +292,7 @@ fn run(setup: Setup, first: Vec<Edit>, rounds: Vec<(Vec<Edit>, Then, usize)>) ->
             if answer(&cached) != answer(&fresh) {
                 out.borrow_mut().push(format!(
                     "round {round} ({then:?}, cache {}): with the cache\n{}\nwithout\n{}",
-                    pick % caches.len(),
+                    pick % kept.len(),
                     answer(&cached),
                     answer(&fresh)
                 ));
@@ -303,7 +303,7 @@ fn run(setup: Setup, first: Vec<Edit>, rounds: Vec<(Vec<Edit>, Then, usize)>) ->
                 cache.save(&wc.env, path).await.unwrap();
                 cache = StatCache::load(&wc.env, path).await.unwrap();
             }
-            caches.push(cache);
+            kept.push(cache);
         }
         Ok(())
     })

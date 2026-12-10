@@ -116,6 +116,10 @@ enum Phase {
 }
 
 /// What the trial knows, outside the simulated disk.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the trial, each a flag"
+)]
 struct Log {
     user: SimRng,
     command: SimRng,
