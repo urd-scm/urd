@@ -12,18 +12,20 @@
 //! renamed over it, and the directory synced.
 //!
 //! The layout is private to this crate and may change at any version; nothing else reads
-//! it. A file of another version, older ones included, is an empty cache. Version 2, all
-//! numbers little-endian, where *maybe 16* is `u8` 0 then 16 zero bytes for none, or `u8` 1
-//! then the 16 bytes:
+//! it. A file of another version, older ones included, is an empty cache. Version 3, all
+//! numbers little-endian, where a *time* is seconds `i64` and nanoseconds `u32` from the
+//! Unix epoch, and *maybe* is `u8` 0 then zero bytes for none, or `u8` 1 then the value:
 //!
 //! | Part | Bytes |
 //! |---|---|
 //! | magic | `urd-stat` (8) |
 //! | version | `u32` |
-//! | boot in which the entries were read | maybe 16 |
+//! | boot in which the entries were read | maybe 16 bytes |
 //! | number of entries | `u64` |
-//! | each entry, in the order of paths | path length `u16`, path (UTF-8), kind `u8` (0: file, 1: link), length `u64`, modified (seconds `i64` and nanoseconds `u32` from the Unix epoch), file id (maybe 16), size `u64`, content id (32), checked (as modified) |
+//! | each entry, in the order of paths | path length `u16`, path (UTF-8), kind `u8` (0: file, 1: link), length `u64`, modified (time), file id (maybe 16 bytes), size `u64`, content id (32), checked (time), the file system's clock (maybe time) |
 //! | checksum | the BLAKE3 hash of every byte before it (32) |
+//!
+//! Version 2 had no clock.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -88,13 +90,31 @@ pub(crate) struct Entry {
     /// The reading of the wall clock taken before its metadata was read, for the reading
     /// that made this entry.
     pub(crate) checked: SystemTime,
+    /// The time of the file system's clock read before its metadata, for the reading that
+    /// made this entry, kept only once a sync of that file system made what was read
+    /// durable: see "The file system's clock" in the crate documentation.
+    pub(crate) clock: Option<SystemTime>,
 }
 
 impl Entry {
-    /// Whether the file had settled when this entry was read: rule 4 of the rule of trust,
-    /// so that the entry may vouch for it next time.
-    fn settled(&self, settle: Duration) -> bool {
-        self.checked_after(self.modified, settle)
+    /// What the system said of the file when this entry was read.
+    pub(crate) fn stat(&self) -> Stat {
+        Stat {
+            kind: if self.link {
+                EntryKind::Symlink
+            } else {
+                EntryKind::File
+            },
+            len: self.len,
+            modified: self.modified,
+            id: self.id,
+        }
+    }
+
+    /// Whether this entry may vouch for its file next time, as far as the file's own time
+    /// goes: rule 4 of the rule of trust. Its directory is not looked at.
+    fn trustworthy(&self, settle: Duration) -> bool {
+        self.checked_after(self.modified, settle) || self.clock_after(self.modified, NO_BUG)
     }
 
     /// Whether this entry, of a cache read in the machine's current boot, vouches for the
@@ -108,12 +128,8 @@ impl Entry {
         settle: Duration,
         bug: Planted,
     ) -> bool {
-        let kind = if self.link {
-            EntryKind::Symlink
-        } else {
-            EntryKind::File
-        };
-        if found.kind != kind || found.len != self.len || found.modified != self.modified {
+        let recorded = self.stat();
+        if found.kind != recorded.kind || found.len != self.len || found.modified != self.modified {
             return false;
         }
         if planted!(bug, TrustUnsettled) {
@@ -123,13 +139,17 @@ impl Entry {
         if found.id != self.id && !planted!(bug, IgnoreFileId) {
             return false;
         }
-        if !self.checked_after(self.modified, settle) {
+        if !(self.checked_after(self.modified, settle) || self.clock_after(self.modified, bug)) {
             return false;
         }
         if self.id.is_some() && found.id.is_some() || planted!(bug, IgnoreDirectoryTime) {
             return true;
         }
-        dir_modified.is_some_and(|dir| self.checked_after(dir, settle))
+        dir_modified.is_some_and(|dir| {
+            self.checked_after(dir, settle)
+                || self.clock_after(dir, bug)
+                || self.clock.is_some() && planted!(bug, IgnoreDirectoryClock)
+        })
     }
 
     /// Whether the entry was checked at least `settle` after `time`. Never, if that
@@ -137,6 +157,14 @@ impl Entry {
     fn checked_after(&self, time: SystemTime, settle: Duration) -> bool {
         time.checked_add(settle)
             .is_some_and(|settled| self.checked >= settled)
+    }
+
+    /// Whether the entry recorded the file system's clock strictly after `time`: then
+    /// anything that changed after the reading has a time of the clock or later, never
+    /// `time`.
+    fn clock_after(&self, time: SystemTime, bug: Planted) -> bool {
+        self.clock
+            .is_some_and(|clock| time < clock || time == clock && planted!(bug, TrustClockTie))
     }
 }
 
@@ -180,12 +208,15 @@ impl StatCache {
     /// Whether this cache, brought up to date by a status, gains something over `before`,
     /// the one that status started from, so that saving it is worth its cost: it was read
     /// in another boot, a path of `before` is gone from it, or it has an entry that `before`
-    /// lacks or holds otherwise and whose file had settled when it was read (`settle`, as
-    /// [`Options::settle`](crate::Options::settle) says).
+    /// lacks or holds otherwise and that may vouch for its file next time: its file had
+    /// settled when it was read (`settle`, as
+    /// [`Options::settle`](crate::Options::settle) says), or the file system's clock had
+    /// passed its time and a sync made it durable (see the rule of trust in the [crate
+    /// documentation](crate)).
     ///
-    /// An entry of a file that had not settled gains nothing: the next status reads that
-    /// file again whatever the cache holds. Not saving can only make a later status read
-    /// more, never trust what it should not: the file keeps the entry it had, which no
+    /// Any other entry of a file that had not settled gains nothing: the next status reads
+    /// that file again whatever the cache holds. Not saving can only make a later status
+    /// read more, never trust what it should not: the file keeps the entry it had, which no
     /// longer matches it.
     pub fn gains_over(&self, before: &StatCache, settle: Duration) -> bool {
         if self.boot != before.boot {
@@ -196,18 +227,18 @@ impl StatCache {
         for (path, old) in &mut was {
             // The entries before this path are new.
             while let Some((_, new)) = now.next_if(|(new_path, _)| *new_path < path) {
-                if new.settled(settle) {
+                if new.trustworthy(settle) {
                     return true;
                 }
             }
             match now.next_if(|(new_path, _)| *new_path == path) {
                 // Gone.
                 None => return true,
-                Some((_, new)) if new != old && new.settled(settle) => return true,
+                Some((_, new)) if new != old && new.trustworthy(settle) => return true,
                 Some(_) => {}
             }
         }
-        now.any(|(_, new)| new.settled(settle))
+        now.any(|(_, new)| new.trustworthy(settle))
     }
 
     /// Replaces the entries by `entries`, read in `boot`.
@@ -332,10 +363,11 @@ fn read_whole<F: Fs>(fs: &F, path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 const MAGIC: [u8; 8] = *b"urd-stat";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 /// The bytes of a file that keeps `entries`, read in `boot`. An entry whose times can't be
-/// written (more than 2^63 seconds from 1970) is left out: it will be read again.
+/// written (more than 2^63 seconds from 1970) is left out: it will be read again. So is the
+/// clock of an entry if it can't be written: the file will wait to settle.
 fn encode(boot: Option<Boot>, entries: &BTreeMap<RepoPath, Entry>) -> Vec<u8> {
     let mut body = Vec::new();
     let mut count: u64 = 0;
@@ -356,6 +388,13 @@ fn encode(boot: Option<Boot>, entries: &BTreeMap<RepoPath, Entry>) -> Vec<u8> {
         body.extend_from_slice(&entry.size.to_le_bytes());
         body.extend_from_slice(entry.content.hash().as_bytes());
         push_time(&mut body, checked);
+        match entry.clock.and_then(time_parts) {
+            Some(clock) => {
+                body.push(1);
+                push_time(&mut body, clock);
+            }
+            None => body.extend_from_slice(&[0; 13]),
+        }
         count += 1;
     }
     let mut out = Vec::with_capacity(MAGIC.len() + 4 + 17 + 8 + body.len() + Hash::LEN);
@@ -439,11 +478,23 @@ impl<'a> Reader<'a> {
         time_from((secs, nanos))
     }
 
-    /// Reads *maybe 16*: the bytes, or none.
+    /// Reads *maybe 16 bytes*: the bytes, or none.
     fn maybe(&mut self) -> Result<Option<[u8; 16]>, Damaged> {
         match (self.array::<1>(), self.array::<16>()) {
             (Some([0]), Some(bytes)) if bytes == [0; 16] => Ok(None),
             (Some([1]), Some(bytes)) => Ok(Some(bytes)),
+            _ => Err(Damaged),
+        }
+    }
+
+    /// Reads *maybe time*: the time, or none.
+    fn maybe_time(&mut self) -> Result<Option<SystemTime>, Damaged> {
+        match (self.array::<1>(), self.array::<12>()) {
+            (Some([0]), Some(bytes)) if bytes == [0; 12] => Ok(None),
+            (Some([1]), Some(bytes)) => {
+                let time = Reader { bytes: &bytes }.time().ok_or(Damaged)?;
+                Ok(Some(time))
+            }
             _ => Err(Damaged),
         }
     }
@@ -463,6 +514,7 @@ impl<'a> Reader<'a> {
         let size = self.u64()?;
         let content = ContentId::from_hash(Hash::from_bytes(self.array()?));
         let checked = self.time()?;
+        let clock = self.maybe_time().ok()?;
         let entry = Entry {
             link,
             len,
@@ -471,6 +523,7 @@ impl<'a> Reader<'a> {
             content,
             size,
             checked,
+            clock,
         };
         Some((path, entry))
     }

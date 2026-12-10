@@ -8,7 +8,8 @@
 //! unchanged, without reading it. That shortcut is where version control systems go wrong,
 //! and this crate is about taking it only when it is safe.
 //!
-//! Nothing here writes to the working copy.
+//! Nothing here writes to the working copy, but for the clock file that a caller may name
+//! (see "The rule of trust").
 //!
 //! # The model
 //!
@@ -131,10 +132,12 @@
 //! The cache records the machine's **boot** in which its entries were read
 //! ([`Env::boot`](urd_env::Env::boot)), and keeps, for each file and link: its kind (file
 //! or link), size, modification time, **id** ([`Metadata::id`](urd_env::Metadata::id), if
-//! the system gives one), content id, and `checked`, the reading of
+//! the system gives one), content id, `checked`, the reading of
 //! [`Env::now`](urd_env::Env::now) taken **before** its metadata was read for the reading
-//! that made the entry. A file is taken from the cache, and not read, only if all of these
-//! hold:
+//! that made the entry, and for some entries read before they settled, `clock`: the time of
+//! the **file system's clock**, read before that metadata too, kept only once a sync made
+//! what was read durable (see "The file system's clock" below). A file is taken from the
+//! cache, and not read, only if all of these hold:
 //!
 //! 1. the cache was read in the machine's current **boot**. When the system can't tell its
 //!    boot, or fails to, no entry is trusted;
@@ -143,21 +146,45 @@
 //!    not the one an entry with an id describes, nor the reverse; an entry and a file that
 //!    both have none pass this rule, and rule 5 applies;
 //! 4. the entry is **settled**: `checked ≥ modified + settle`, where `settle` is an option
-//!    ([`Options::settle`]), two minutes by default;
+//!    ([`Options::settle`]), two minutes by default; or it has a `clock`, and
+//!    `modified < clock`, strictly;
 //! 5. **only where the entry or the file has no id**, the entry is settled after its
-//!    **directory** too: `checked ≥ D + settle`, where `D` is the modification time that the
-//!    directory holding the file has now (the time its entries last changed). If that time
-//!    can't be told, as for files directly in a root given as a link, the file is read.
+//!    **directory** too: `checked ≥ D + settle`, or it has a `clock` and `D < clock`,
+//!    strictly, where `D` is the modification time that the directory holding the file has
+//!    now (the time its entries last changed). If that time can't be told, as for files
+//!    directly in a root given as a link, the file is read.
 //!
 //! Otherwise the file is read and hashed, and its entry replaced, with a new `checked`.
 //! Entries of paths that are gone are dropped, and the cache records the boot of this
 //! status: after a boot that changed, every file is read once, and the next statuses trust
-//! what it read. Why this is enough:
+//! what it read.
+//!
+//! **The file system's clock.** Where the options name a clock file
+//! ([`Options::with_clock_file`]), a status that is about to read a file younger than
+//! `settle` (as the listing of its directory shows it, or the directory itself where files
+//! have no id) first writes a byte to that file and reads back its modification time: the
+//! time that the file system's own clock had reached, at the file system's resolution. It
+//! does so once, and before it reads the metadata of any file whose entry records that time.
+//! A file read after it, on the clock file's file system
+//! ([`Metadata::file_system`](urd_env::Metadata::file_system)), gets the time as its entry's
+//! `clock` if that lets the next status trust it. Once every file is read, and before it
+//! returns, the status syncs that file system once
+//! ([`Fs::sync_fs`](urd_env::Fs::sync_fs)); if that fails, or the system can't (macOS,
+//! Windows), the entries keep no `clock`. Nothing of this fails a status: a clock file that
+//! can't be written or read only leaves the files to settle. A status that reads no file
+//! younger than `settle` writes no clock and syncs nothing; neither does one that only
+//! trusts entries: the sync is paid once, by the status that read the files.
+//!
+//! Why this is enough:
 //!
 //! - **Two changes within one tick of the file system's clock** give the file one time.
 //!   If it was read long after its time, a later change gives it a later time: the clock
 //!   moved on by more than a tick. If it was read soon after its time, the entry is not
-//!   settled (rule 4), and the file is read again next time.
+//!   settled (rule 4), and the file is read again next time. With a `clock`: the clock file
+//!   got its time from the file system's clock before the file's metadata was read, so any
+//!   change to the file after the reading gets that time or a later one, never the recorded
+//!   one, which is strictly earlier. An equal time may be the clock's own tick, in which the
+//!   file could change again after the reading: it is not enough.
 //! - **A power cut, or a crash of the system,** can leave a file with the size and time
 //!   that were recorded and other bytes: zeros, or an older content. It can also do the
 //!   reverse: keep bytes written after the entry was read, and give the file back the time
@@ -165,6 +192,11 @@
 //!   [`Metadata::modified`](urd_env::Metadata::modified)). Nothing in the file tells either
 //!   from a file that never changed. But either changes the boot, and rule 1 then trusts
 //!   no entry read before.
+//! - **A disk that loses its power alone** (a removable drive pulled out, a file server
+//!   that crashes) can lose what was not written back while the machine runs on, with the
+//!   same boot. An entry with a `clock` was read before a sync of its file system that
+//!   succeeded: what it describes was durable before the entry could be trusted. An entry
+//!   that settled relies on the system writing content back within `settle`.
 //! - **A system that can't tell its boot** (`Env::boot` fails) never trusts its cache:
 //!   every status reads every file. Nothing else tells whether a power cut came between two
 //!   statuses.
@@ -174,33 +206,46 @@
 //!   over or swapped with another: each of its files has another id than the one recorded
 //!   at its path. Where they have none, a rename changes the entries of the directory, and
 //!   so its time, which rule 5 sees: a file is only trusted when its directory's entries
-//!   have not changed since `settle` before it was read.
+//!   have not changed since `settle` before it was read, or since the file system's clock
+//!   was read before it was.
 //! - **An id taken again**: once a file is removed, a later file may get its id. The later
 //!   file was made after the entry was checked, which was at least `settle` after the
-//!   recorded time: its time is later, unless set on purpose (see below), and rule 2 sees
-//!   it.
-//! - **A time in the future** of [`Env::now`](urd_env::Env::now) is never settled. The file
-//!   system's clock and the machine's may disagree: every rule here only ever errs towards
-//!   reading the file.
+//!   recorded time, or after the clock had passed it: its time is later, unless set on
+//!   purpose (see below), and rule 2 sees it.
+//! - **A time in the future** of [`Env::now`](urd_env::Env::now) is never settled, nor one
+//!   at or after the `clock`. The file system's clock and the machine's may disagree: every
+//!   rule here only ever errs towards reading the file.
+//! - **Several statuses at once** may write the clock file at the same time. Each reads the
+//!   time back after its own write and before its own reads of metadata, so any time it
+//!   reads, its own or another's, was the file system's before those reads: what the
+//!   argument above needs.
 //!
 //! **The known limits.** The boot is the machine's, and only the machine's
 //! ([`Env::boot`](urd_env::Env::boot) says so): a working copy on a disk that can lose its
 //! power on its own, as a removable drive pulled out or a file server that crashes, can
-//! lose writes while the machine runs on, and then a trusted entry can be wrong. The rule
-//! also can't see a file whose time was set back on purpose to the recorded one with the
-//! same size (as `cp -p`, `rsync -t` and archive tools do): over the same file, or, where
-//! files have ids, in place of one that was removed if the new file took its id. Where
-//! files have no ids, it can't see a whole directory moved over or swapped with another
-//! whose files have the same sizes and times (only the directory that holds a file is
-//! looked at, not the ones above it). Nor can it see a clock set back so far that a change
-//! lands on a recorded time. The file systems' times have a coarse resolution (up to two
-//! seconds), and the file system's clock may lag the machine's (on a file server): `settle`
-//! must exceed both together.
+//! lose writes while the machine runs on, and then an entry that settled can be wrong. The
+//! rule also can't see a file whose time was set back on purpose to the recorded one with
+//! the same size (as `cp -p`, `rsync -t` and archive tools do): over the same file, or,
+//! where files have ids, in place of one that was removed if the new file took its id.
+//! Where files have no ids, it can't see a whole directory moved over or swapped with
+//! another whose files have the same sizes and times (only the directory that holds a file
+//! is looked at, not the ones above it). Nor can it see a clock set back so far that a
+//! change lands on a recorded time, the file system's clock included. The file systems'
+//! times have a coarse resolution (up to two seconds), and the file system's clock may lag
+//! the machine's (on a file server): `settle` must exceed both together.
+//!
+//! **Where files still wait for `settle`**: without a clock file; on macOS and Windows,
+//! which have no call that syncs a whole file system; for a file on another file system
+//! than the clock file's (a mount inside the working copy), as neither the clock nor the
+//! sync is its own; where the clock file can't be written, or a file system can't be told;
+//! and where the sync fails. And the sync writes back all that waits on the file system,
+//! the working copy's or not: a status that reads files written just before pays, once,
+//! for whatever else was written there.
 //!
 //! Rule 5 has a cost where files have no ids: when a directory's entries change (a file
 //! created, removed or renamed in it), every file in it is read at each status during
-//! `settle`, and once more after. Where they have ids, only the files that changed are
-//! read.
+//! `settle`, and once more after, unless the file system's clock vouches for them. Where
+//! they have ids, only the files that changed are read.
 //!
 //! # The cache file
 //!
@@ -251,6 +296,7 @@ mod read;
 mod state;
 mod status;
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use base::{BaseConflict, BaseEntry, BaseTree, MemBase};
@@ -267,6 +313,7 @@ pub struct Options {
     ignore_file: Option<String>,
     settle: Duration,
     read_budget: u64,
+    clock_file: Option<PathBuf>,
     bug: Planted,
 }
 
@@ -329,6 +376,21 @@ impl Options {
         self
     }
 
+    /// The clock file: a file at `path` that a status writes, to read back the time of the
+    /// file system's clock, before it reads a file younger than `settle`. Then such a file
+    /// need not wait for `settle` to be trusted, where the system can sync a whole file
+    /// system (see the rule of trust in the [crate documentation](crate)).
+    ///
+    /// None by default: every file waits for `settle`. The file is written and never read:
+    /// put it where the status leaves it out, as in the administrative directory, in a
+    /// directory that exists. A status that reads no file younger than `settle` never
+    /// writes it. Where it can't be written, files wait for `settle`, silently.
+    #[must_use]
+    pub fn with_clock_file(mut self, path: &Path) -> Self {
+        self.clock_file = Some(path.to_path_buf());
+        self
+    }
+
     /// The name of the administrative directory.
     pub fn admin_dir(&self) -> &str {
         &self.admin_dir
@@ -349,6 +411,11 @@ impl Options {
         self.read_budget
     }
 
+    /// The clock file, if a status takes the file system's clock.
+    pub fn clock_file(&self) -> Option<&Path> {
+        self.clock_file.as_deref()
+    }
+
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
     #[cfg(feature = "bugs")]
     #[must_use]
@@ -365,6 +432,7 @@ impl Default for Options {
             ignore_file: Some(Self::DEFAULT_IGNORE_FILE.to_owned()),
             settle: Self::DEFAULT_SETTLE,
             read_budget: Self::DEFAULT_READ_BUDGET,
+            clock_file: None,
             bug: NO_BUG,
         }
     }
@@ -402,6 +470,22 @@ pub enum Bug {
     FilterBasePaths,
     /// A link to a directory is entered as the directory.
     FollowDirLinks,
+    /// The file system's clock vouches for a file, or a directory, whose time equals it,
+    /// where a change in the same tick after the reading gives that time again.
+    TrustClockTie,
+    /// Where files have no id, the file system's clock vouches for a file without looking
+    /// at its directory's time, so that a file renamed over it after the clock passes for it.
+    IgnoreDirectoryClock,
+    /// The file system's clock is read after the files it vouches for, so that a change
+    /// between the reading and the clock passes unseen.
+    ClockAfterReads,
+    /// The file system is synced right after the clock is read, before the files are: what
+    /// was read after the sync is trusted without being durable.
+    SyncBeforeReads,
+    /// Entries keep the file system's clock when the sync failed or is unsupported.
+    TrustUnsynced,
+    /// The clock vouches for a file on another file system than the clock file's.
+    IgnoreFileSystem,
 }
 
 /// The deliberate bug in force: a [`Bug`] with the feature `bugs`.

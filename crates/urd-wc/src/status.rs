@@ -17,6 +17,13 @@
 //! The ignore file of a directory is read as soon as the directory is listed, before any of
 //! its entries is judged, and its patterns join those of the directories above: a list from
 //! the deepest up, which the jobs of the directories below share rather than copy.
+//!
+//! With a clock file, the file system's clock is taken before the first batch of readings
+//! that holds a file younger than `settle`, as its listing shows it, and never again in the
+//! status. A batch's readings are judged before the next batch is read, so a reading judged
+//! while the clock is taken was made after it: only such a reading may record it. A file that
+//! turns out younger than its listing showed, read before the clock, records none, and is
+//! read again next time. The sync comes once every file is read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -26,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use urd_env::{EntryKind, Env, Fs, Metadata};
+use urd_env::{EntryKind, Env, File, FileId, FileSystemId, Fs, Metadata, OpenOptions};
 use urd_types::changeset::FileKind;
 use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::path::{Name, PathError, RepoPath};
@@ -283,11 +290,16 @@ impl<B: std::error::Error + 'static> std::error::Error for StatusError<B> {
 /// new entry, the entries of paths that are gone are dropped, and it records the boot it
 /// was read in. It is left as it was if the status fails.
 ///
+/// With a clock file ([`Options::with_clock_file`](crate::Options::with_clock_file)), a
+/// status about to read a file younger than `settle` writes that file once, and syncs the
+/// file system it is on once before it returns, so that the next status may trust what it
+/// read (see "The file system's clock" in the [crate documentation](crate)).
+///
 /// # Errors
 ///
 /// If a directory can't be listed, a file or a link can't be read, or the base can't be
 /// listed. A file that was listed and is gone when it is read was removed meanwhile, and is
-/// treated as absent.
+/// treated as absent. Neither the clock file nor the sync fails a status.
 pub async fn status<E: Env, B: BaseTree, F: Filter>(
     env: &E,
     root: &Path,
@@ -306,6 +318,10 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
         cache: cache.read_in(boot, options.bug).then_some(&*cache),
         entries: BTreeMap::new(),
         status: Status::default(),
+        began: options.clock_file().map(|_| env.now()),
+        clock: Clock::NotYet,
+        clocked: false,
+        synced_early: None,
     };
     let mut jobs = vec![Job::Dir {
         dir: None,
@@ -333,10 +349,27 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
         }
     }
     let Scan {
-        entries,
+        mut entries,
         mut status,
+        clock,
+        clocked,
+        synced_early,
         ..
     } = scan;
+    // What the clock vouches for must be durable before an entry may say so.
+    if let (Clock::Taken { time, .. }, true) = (clock, clocked) {
+        let synced = match synced_early {
+            Some(synced) => synced,
+            None => sync_clock(env, options).await,
+        };
+        if !synced && !planted!(options.bug, TrustUnsynced) {
+            // Some entries trusted from the cache may have the same clock, from a status in
+            // the same tick: they lose it too, which only costs a reading.
+            for entry in entries.values_mut() {
+                entry.clock = entry.clock.filter(|clock| *clock != time);
+            }
+        }
+    }
     cache.replace(entries, boot);
     status.changes.sort_by(|a, b| a.path().cmp(b.path()));
     status.problems.sort_by(|a, b| a.key().cmp(&b.key()));
@@ -464,6 +497,70 @@ struct Scan<'a, E, B, F> {
     /// The new entries of the cache.
     entries: BTreeMap<RepoPath, Entry>,
     status: Status,
+    /// When the status began, read only where it has a clock file: what tells, from a
+    /// listing, a file younger than `settle`.
+    began: Option<SystemTime>,
+    /// The file system's clock, once taken.
+    clock: Clock,
+    /// Whether an entry recorded the clock: then the status syncs the clock's file system
+    /// before it returns.
+    clocked: bool,
+    /// Whether the sync went well, if it was made right after the clock: with the deliberate
+    /// bug that does so.
+    synced_early: Option<bool>,
+}
+
+/// The file system's clock, as a status takes it from the clock file: see "The file
+/// system's clock" in the [crate documentation](crate).
+#[derive(Clone, Copy, Debug)]
+enum Clock {
+    /// Not taken yet: no file younger than `settle` was about to be read.
+    NotYet,
+    /// The time the clock file was given, and the file system it is on.
+    Taken {
+        time: SystemTime,
+        file_system: FileSystemId,
+    },
+    /// None to be had: there is no clock file, or it could not be written or read, or its
+    /// file system can't be told. Files wait to settle.
+    Missing,
+}
+
+/// Writes a byte to the clock file of `options` and reads back its time and its file
+/// system, in one piece of blocking work: the file system's clock.
+async fn take_clock<E: Env>(env: &E, options: &Options) -> Clock {
+    let Some(path) = options.clock_file() else {
+        return Clock::Missing;
+    };
+    let (fs, path) = (env.fs().clone(), path.to_path_buf());
+    let taken = env
+        .blocking(move || {
+            let file = fs.open(&path, &OpenOptions::create())?;
+            file.write_all_at(&[0], 0)?;
+            file.metadata()
+        })
+        .await;
+    match taken {
+        Ok(Metadata {
+            modified,
+            file_system: Some(file_system),
+            ..
+        }) => Clock::Taken {
+            time: modified,
+            file_system,
+        },
+        // A failure only leaves the files to settle.
+        _ => Clock::Missing,
+    }
+}
+
+/// Syncs the file system of the clock file of `options`: whether it went well.
+async fn sync_clock<E: Env>(env: &E, options: &Options) -> bool {
+    let Some(path) = options.clock_file() else {
+        return false;
+    };
+    let (fs, path) = (env.fs().clone(), path.to_path_buf());
+    env.blocking(move || fs.sync_fs(&path)).await.is_ok()
 }
 
 impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
@@ -607,8 +704,17 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 bytes = bytes.saturating_add(file.len);
                 batch.push(file);
             }
+            // The clock before the metadata of any file it may vouch for.
+            let after = planted!(self.options.bug, ClockAfterReads);
+            let young = batch.iter().any(|file| self.young(file));
+            if !after && young {
+                self.clock_once().await;
+            }
             let readings =
                 join_all(batch.iter().map(|file| read(env, &file.at.sys, file.kind))).await;
+            if after && young {
+                self.clock_once().await;
+            }
             for (file, reading) in batch.into_iter().zip(readings) {
                 let reading = reading.map_err(|error| StatusError::Io {
                     path: file.at.sys.clone(),
@@ -617,10 +723,70 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 if let Found::Read(reading) = &reading {
                     self.status.stats.retries += reading.retries;
                 }
-                self.judge(file.at, file.was, reading, ignoring, next);
+                self.judge(file.at, file.was, reading, ignoring, next, true);
             }
         }
         Ok(())
+    }
+
+    /// Whether the file of `pending` looks younger than `settle` from its listing, or, where
+    /// it has no id, its directory does, so that the clock may vouch for it once it is read.
+    /// Never without a clock file.
+    fn young(&self, pending: &Pending) -> bool {
+        let Some(began) = self.began else {
+            return false;
+        };
+        let settle = self.options.settle();
+        let unsettled = |time: SystemTime| time.checked_add(settle).is_none_or(|at| at > began);
+        unsettled(pending.modified)
+            || pending.id.is_none() && pending.at.dir_modified.is_some_and(unsettled)
+    }
+
+    /// Takes the file system's clock, if it was not taken yet: once per status.
+    async fn clock_once(&mut self) {
+        if !matches!(self.clock, Clock::NotYet) {
+            return;
+        }
+        self.clock = take_clock(self.env, self.options).await;
+        if matches!(self.clock, Clock::Taken { .. }) && planted!(self.options.bug, SyncBeforeReads)
+        {
+            self.synced_early = Some(sync_clock(self.env, self.options).await);
+        }
+    }
+
+    /// The time of the clock for the entry that a reading on `file_system` made, in a
+    /// directory whose entries last changed at `dir_modified`: if the clock was taken before
+    /// the reading, on that file system, and it lets the next status trust the entry where
+    /// nothing else does. The reading happened after the clock if the clock is taken now:
+    /// it is only taken before the files of a batch are read, and their readings are judged
+    /// before the next.
+    fn clock_for(
+        &self,
+        entry: &Entry,
+        file_system: Option<FileSystemId>,
+        dir_modified: Option<SystemTime>,
+    ) -> Option<SystemTime> {
+        let Clock::Taken {
+            time,
+            file_system: clock_fs,
+        } = self.clock
+        else {
+            return None;
+        };
+        if file_system != Some(clock_fs) && !planted!(self.options.bug, IgnoreFileSystem) {
+            return None;
+        }
+        let (stat, settle, bug) = (entry.stat(), self.options.settle(), self.options.bug);
+        if entry.vouches_for(&stat, dir_modified, settle, bug) {
+            // Settled already: the clock adds nothing, and costs a sync.
+            return None;
+        }
+        let with = Entry {
+            clock: Some(time),
+            ..*entry
+        };
+        with.vouches_for(&stat, dir_modified, settle, bug)
+            .then_some(time)
     }
 
     /// Reads the ignore file of the directory `dir`, at `sys`, if `disk` lists one that is a
@@ -812,7 +978,8 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         next: &mut Vec<Job>,
     ) -> Option<Pending> {
         if let Some(reading) = ready {
-            self.judge(at, was, reading, ignoring, next);
+            // Read before its directory's other files, and never trusted: no clock for it.
+            self.judge(at, was, reading, ignoring, next, false);
             return None;
         }
         let is_link = found.kind == EntryKind::Symlink;
@@ -849,11 +1016,14 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             was,
             kind: found.kind,
             len: found.len,
+            modified: found.modified,
+            id: found.id,
         })
     }
 
     /// The disk has a file or a link at `at`, which reading found as `reading`, and the base
-    /// `was`; `ignoring` applies in its directory.
+    /// `was`; `ignoring` applies in its directory. `may_clock` says whether the reading may
+    /// record the file system's clock, if one was taken before it.
     fn judge(
         &mut self,
         at: Here,
@@ -861,6 +1031,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         reading: Found,
         ignoring: &Ignoring,
         next: &mut Vec<Job>,
+        may_clock: bool,
     ) {
         let base_kind = base_kind(was);
         match reading {
@@ -868,7 +1039,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 self.status.stats.read += 1;
                 let kind = kind_of(reading.link, reading.executable, base_kind);
                 let now = FileState::of(&reading.bytes, kind);
-                let entry = Entry {
+                let mut entry = Entry {
                     link: reading.link,
                     len: reading.stat.len,
                     modified: reading.stat.modified,
@@ -876,7 +1047,12 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                     content: now.content,
                     size: now.size,
                     checked: reading.checked,
+                    clock: None,
                 };
+                if may_clock {
+                    entry.clock = self.clock_for(&entry, reading.file_system, at.dir_modified);
+                    self.clocked |= entry.clock.is_some();
+                }
                 self.entries.insert(at.path.clone(), entry);
                 self.compare(at.path, was, Some(now), next);
             }
@@ -983,6 +1159,10 @@ struct Pending {
     kind: EntryKind,
     /// Its length, as the listing found it.
     len: u64,
+    /// Its modification time, as the listing found it.
+    modified: SystemTime,
+    /// Its id, as the listing found it.
+    id: Option<FileId>,
 }
 
 /// The kind of the file of the base `was`, if it is one.
