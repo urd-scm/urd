@@ -209,7 +209,7 @@ fn decoding_refuses_what_is_not_written() {
     let x = "0909090909090909090909090909090909090909090909090909090909090909";
     let refused = [
         // Not canonical CBOR, or not a map.
-        "".to_owned(),
+        String::new(),
         "ff".to_owned(),
         format!("a1 00 54 {e} 00"),
         format!("81 54 {e}"),
@@ -233,7 +233,7 @@ fn decoding_refuses_what_is_not_written() {
         "a1 01 a2 00 04 01 40".to_owned(),
         // A path that is not a path.
         format!("a1 01 a3 00 00 01 64 612f2f62 02 58 20 {c}"),
-        format!("a1 01 a3 00 01 01 40 02 61 73"),
+        "a1 01 a3 00 01 01 40 02 61 73".to_owned(),
         // A field of the wrong type.
         format!("a1 01 a3 00 00 01 43 642f66 02 58 20 {c}"),
         "a1 01 a2 00 03 01 60".to_owned(),

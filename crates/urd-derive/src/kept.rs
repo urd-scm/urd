@@ -196,6 +196,17 @@ impl Kept {
     /// The bytes of what is kept: canonical CBOR, the map `{0: entries, 1: modes}`, each
     /// array left out when it is empty, each item as a change that puts it.
     pub fn to_bytes(&self) -> Vec<u8> {
+        encode(&self.to_value())
+    }
+
+    /// What is kept, from the bytes [`to_bytes`](Self::to_bytes) writes; `None` for bytes it
+    /// does not write.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::from_value(cbor::decode(bytes).ok()?)
+    }
+
+    /// The value [`to_bytes`](Self::to_bytes) encodes.
+    pub(crate) fn to_value(&self) -> Value {
         let mut fields = Vec::new();
         if !self.outside.is_empty() {
             let items = self
@@ -223,13 +234,13 @@ impl Kept {
                 .collect();
             fields.push((1, Value::Array(items)));
         }
-        encode(&Value::Map(fields))
+        Value::Map(fields)
     }
 
-    /// What is kept, from the bytes [`to_bytes`](Self::to_bytes) writes; `None` for bytes it
-    /// does not write.
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let Ok(Value::Map(fields)) = cbor::decode(bytes) else {
+    /// What is kept, from the value [`to_value`](Self::to_value) gives; `None` for a value it
+    /// does not give.
+    pub(crate) fn from_value(value: Value) -> Option<Self> {
+        let Value::Map(fields) = value else {
             return None;
         };
         let mut kept = Self::default();

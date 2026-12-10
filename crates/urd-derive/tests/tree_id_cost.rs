@@ -1,7 +1,7 @@
 //! What git's tree of a changeset reads and writes, counted on a tree of 10,000 files in
 //! 100 directories of 100 files (`t0/s0/f00` to `t9/s9/f99`), its first parent's derived:
 //!
-//! - ten files changed in five directories read only those five directories, the
+//! - ten files touched in five directories read only those five directories, the
 //!   directories above them up to the root, the info of each file in the five, and the
 //!   record of each directory in the directories read; they write the record of each of
 //!   those directories and the mapping, and no object;
@@ -144,8 +144,8 @@ fn ten_files_in_five_directories_read_those_directories_and_the_ones_above() {
     run(async {
         let mut base = base(BTreeMap::new()).await;
         let mut changes = Changes::new();
-        let changed = [(0, 0), (2, 3), (4, 5), (6, 7), (8, 9)];
-        for (i, (t, s)) in changed.into_iter().enumerate() {
+        let touched = [(0, 0), (2, 3), (4, 5), (6, 7), (8, 9)];
+        for (i, (t, s)) in touched.into_iter().enumerate() {
             for f in [10, 11] {
                 let (change, content) = contents(&base.store, 100_000 + i as u64 * 10 + f).await;
                 changes.insert(file_path(t, s, f), change);
@@ -157,7 +157,7 @@ fn ten_files_in_five_directories_read_those_directories_and_the_ones_above() {
 
         // The nodes of the five directories, of those above them and of the root, each once.
         let read = read_dirs(&log, &dirs, child);
-        let mut expected: Vec<String> = changed
+        let mut expected: Vec<String> = touched
             .iter()
             .flat_map(|(t, s)| [format!("t{t}"), format!("t{t}/s{s}")])
             .chain([String::new()])
@@ -171,7 +171,7 @@ fn ten_files_in_five_directories_read_those_directories_and_the_ones_above() {
             .files
             .iter()
             .filter(|(path, _)| {
-                changed
+                touched
                     .iter()
                     .any(|(t, s)| path.as_str().starts_with(&format!("t{t}/s{s}/")))
             })
@@ -228,8 +228,10 @@ fn a_directory_on_the_way_to_a_submodule_is_read_again_and_its_neighbours_are_no
             read_dirs(&log, &dirs, child),
             ["", "t3", "t3/s4", "t7", "t7/s1"]
         );
-        // Its files' infos are read again too: 100 there, 100 in the directory changed.
+        // Its files' infos are read again too: 100 there, 100 in the directory touched.
         assert_eq!(log.read_under(INFO_PREFIX).len(), 200);
+        // The records of the plain directories in the root, in `t7` and in `t3`.
+        assert_eq!(log.read_under(GIT_TREE_PREFIX).len(), 9 + 10 + 9);
         // Nothing is recorded on the way to the submodule.
         assert_eq!(log.written_under(GIT_TREE_PREFIX).len(), 2);
 
@@ -237,6 +239,7 @@ fn a_directory_on_the_way_to_a_submodule_is_read_again_and_its_neighbours_are_no
         let (grandchild, log, dirs) = base.count(child, &Changes::new()).await;
         assert_eq!(read_dirs(&log, &dirs, grandchild), ["", "t3", "t3/s4"]);
         assert_eq!(log.read_under(INFO_PREFIX).len(), 100);
+        assert_eq!(log.read_under(GIT_TREE_PREFIX).len(), 9 + 9);
         assert_eq!(log.written_under(GIT_TREE_PREFIX).len(), 0);
     });
 }

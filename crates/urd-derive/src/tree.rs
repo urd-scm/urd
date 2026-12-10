@@ -448,7 +448,7 @@ impl<'a, B: ObjectBackend> Pass<'a, B> {
 }
 
 /// A failure of a reader of stored maps: `what` names what it read, whose root is `root`.
-fn fetch_error(what: What, root: Hash, error: FetchError<StoreError>) -> DeriveError {
+pub(crate) fn fetch_error(what: What, root: Hash, error: FetchError<StoreError>) -> DeriveError {
     match error {
         FetchError::Fetch(error) => DeriveError::Store(error),
         FetchError::Read(error) => read_error(what, root, error),

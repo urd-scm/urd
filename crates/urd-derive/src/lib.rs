@@ -417,10 +417,22 @@
 //!
 //! Computing git's tree of a changeset whose first parent's is derived reads the changeset,
 //! the mappings of its parents and of its tree, what its first parent keeps (when it is
-//! stored apart), and, for each directory that is not recorded (one that differs from the
-//! first parent's, or one on the way to something kept): every node of the directory, the
-//! info of each file in it and the record of each directory in it. It writes the record of
-//! each plain directory it computes, and its mapping.
+//! stored apart), the record of its root when nothing is kept, and, for each directory that
+//! is not recorded (one that differs from the first parent's, or one on the way to something
+//! kept): every node of the directory, the info of each file in it and the record of each
+//! plain directory in it. It writes the record of each plain directory it computes, and its
+//! mapping. So its reads follow the directories that differ, and their sizes: a file
+//! changed in a directory of 100 files reads the infos of those 100, not of the 10,000 of
+//! the tree (the record of a directory holds its git id, not the ids of its entries).
+//!
+//! The tests hold it to that on a tree of 10,000 files in 100 directories of 100, its first
+//! parent's derived. Counted there:
+//!
+//! | Changes | Nodes read | Infos read | Records of directories read | Records written |
+//! |---|---|---|---|---|
+//! | ten files in five directories (in five directories above them) | 11 | 500 | 61 | 11, and the mapping |
+//! | one file, with a submodule kept in another directory | 5 | 200 | 28 | 2, and the mapping |
+//! | none, with that submodule | 3 | 100 | 18 | the mapping |
 //!
 //! # What a store knows of a content
 //!

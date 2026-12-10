@@ -116,11 +116,11 @@ impl Scratch {
     /// Runs git with `args`, `stdin` on its input, and gives what it wrote, after checking
     /// that it succeeded.
     pub fn run(&self, args: &[impl AsRef<OsStr>], stdin: &[u8]) -> Vec<u8> {
-        self.run_with(self.git(), args, stdin)
+        Self::run_with(self.git(), args, stdin)
     }
 
     /// As [`run`](Self::run), with the command `git` made by the caller.
-    pub fn run_with(&self, mut git: Command, args: &[impl AsRef<OsStr>], stdin: &[u8]) -> Vec<u8> {
+    pub fn run_with(mut git: Command, args: &[impl AsRef<OsStr>], stdin: &[u8]) -> Vec<u8> {
         git.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -184,10 +184,10 @@ impl Scratch {
         }
         let mut git = self.git();
         git.env("GIT_INDEX_FILE", &index);
-        self.run_with(git, &args, b"");
+        Self::run_with(git, &args, b"");
         let mut git = self.git();
         git.env("GIT_INDEX_FILE", &index);
-        Self::id(&self.run_with(git, &["write-tree"], b""))
+        Self::id(&Self::run_with(git, &["write-tree"], b""))
     }
 
     /// The tree git's index writes for the lines `lines` of `git update-index
@@ -197,10 +197,10 @@ impl Scratch {
         let _ = fs::remove_file(&index);
         let mut git = self.git();
         git.env("GIT_INDEX_FILE", &index);
-        self.run_with(git, &["update-index", "--index-info"], lines);
+        Self::run_with(git, &["update-index", "--index-info"], lines);
         let mut git = self.git();
         git.env("GIT_INDEX_FILE", &index);
-        Self::id(&self.run_with(git, &["write-tree"], b""))
+        Self::id(&Self::run_with(git, &["write-tree"], b""))
     }
 
     /// The tree `git mktree` makes of `entries`, `(mode, kind, id, name)`: git sorts them

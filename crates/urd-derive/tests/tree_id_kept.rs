@@ -55,7 +55,10 @@ fn damage(key: KeptKey, problem: KeptProblem) -> KeptDamage {
     KeptDamage { key, problem }
 }
 
-fn listed(kept: &Kept) -> (Vec<(Vec<u8>, String)>, Vec<(String, String)>) {
+/// What is kept, as lists: each entry's path with its mode and id, each mode's path with it.
+type Listed = (Vec<(Vec<u8>, String)>, Vec<(String, String)>);
+
+fn listed(kept: &Kept) -> Listed {
     (
         kept.outside()
             .map(|(path, mode, id)| (path.to_vec(), format!("{mode} {id}")))
@@ -214,7 +217,7 @@ fn a_removal_of_what_is_not_kept_is_damage() {
 }
 
 #[test]
-fn keys_not_laid_out_as_the_rule_says_are_damage() {
+fn entries_not_laid_out_as_the_rule_says_are_damage() {
     let id = Value::Bytes(oid(SUBMODULE).as_bytes().to_vec());
     let put = |path: Value, mode: &str| {
         Value::Map(vec![
@@ -308,6 +311,19 @@ fn keys_not_laid_out_as_the_rule_says_are_damage() {
         );
     }
 
+    // Bytes that are not canonical CBOR.
+    let changeset = with(BTreeMap::from([(
+        OUTSIDE_KEY.to_owned(),
+        vec![0x81, 0xa0, 0x00],
+    )]));
+    assert_eq!(
+        Kept::default().after(&changeset),
+        Err(damage(KeptKey::Outside, KeptProblem::Layout))
+    );
+}
+
+#[test]
+fn modes_not_laid_out_as_the_rule_says_are_damage() {
     let mode = |path: &str, mode: &str| {
         Value::Map(vec![
             (0, Value::Text(path.to_owned())),
@@ -364,16 +380,6 @@ fn keys_not_laid_out_as_the_rule_says_are_damage() {
             "{value:?}"
         );
     }
-
-    // Bytes that are not canonical CBOR.
-    let changeset = with(BTreeMap::from([(
-        OUTSIDE_KEY.to_owned(),
-        vec![0x81, 0xa0, 0x00],
-    )]));
-    assert_eq!(
-        Kept::default().after(&changeset),
-        Err(damage(KeptKey::Outside, KeptProblem::Layout))
-    );
 
     // The modes git writes otherwise that the rule takes.
     for text in ["100664", "100600", "100775", "040000", "120777", "40755"] {

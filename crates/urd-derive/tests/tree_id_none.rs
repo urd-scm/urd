@@ -66,7 +66,7 @@ fn a_file_without_a_git_blob_id_leaves_the_tree_without_one() {
         let (ok, ok_id) = stored(&store, b"ok\n", FileKind::Regular).await;
         let (bad, content) = without_git_id(&store, b"attack\n").await;
         let c0 = history
-            .commit(&[], &changes([("d/f", bad), ("e/g", ok.clone())]))
+            .commit(&[], &changes([("d/f", bad), ("a/g", ok.clone())]))
             .await;
         let none = Err(NoGitTree::NoBlobId {
             path: path("d/f"),
@@ -74,7 +74,8 @@ fn a_file_without_a_git_blob_id_leaves_the_tree_without_one() {
         });
         assert_eq!(derive::<GitTree, _>(&store, c0).await.unwrap().id, none);
 
-        // The directory beside it is recorded; the one that holds it, and the root, are not.
+        // The directory before it in the walk is recorded; the one that holds it, and the
+        // root, are not.
         let RootTree(root) = derive::<RootTree, _>(&store, c0).await.unwrap();
         let tree = Tree::read_async(root, urd_store::StoreFetch::new(&store))
             .await
@@ -85,7 +86,7 @@ fn a_file_without_a_git_blob_id_leaves_the_tree_without_one() {
         };
         assert!(
             store
-                .record(&git_tree_key(dir("e")))
+                .record(&git_tree_key(dir("a")))
                 .await
                 .unwrap()
                 .is_some()
@@ -107,7 +108,7 @@ fn a_file_without_a_git_blob_id_leaves_the_tree_without_one() {
             .await;
         let expected = git_model(
             &leaves(&[
-                ("e/g", FileKind::Regular, ok_id),
+                ("a/g", FileKind::Regular, ok_id),
                 ("h", FileKind::Regular, ok_id),
             ]),
             &BTreeMap::new(),
@@ -286,8 +287,10 @@ fn what_is_kept_is_held_when_small_stored_apart_when_large_and_shared() {
         let (f, _) = stored(&store, b"f\n", FileKind::Regular).await;
         let sub = oid(SUBMODULE);
 
-        // A history that keeps nothing writes nothing for it.
+        // A history that keeps nothing writes nothing for it. (The objects of Urd's tree are
+        // written by its own derivation, first.)
         let c0 = history.commit(&[], &changes([("f", f.clone())])).await;
+        derive::<RootTree, _>(&store, c0).await.unwrap();
         store.take();
         let value = derive::<GitTree, _>(&store, c0).await.unwrap();
         assert_eq!(value.kept, KeptValue::Nothing);
@@ -313,6 +316,7 @@ fn what_is_kept_is_held_when_small_stored_apart_when_large_and_shared() {
         let c2 = history
             .commit_with(&[c1], &Changes::new(), kept_extra(&many, &[]))
             .await;
+        derive::<RootTree, _>(&store, c2).await.unwrap();
         store.take();
         let value = derive::<GitTree, _>(&store, c2).await.unwrap();
         let KeptValue::Stored(content) = value.kept else {
@@ -326,14 +330,15 @@ fn what_is_kept_is_held_when_small_stored_apart_when_large_and_shared() {
 
         // Its children that change nothing of it name the same content, and write none.
         let c3 = history.commit(&[c2], &changes([("g", f)])).await;
+        let RootTree(root) = derive::<RootTree, _>(&store, c3).await.unwrap();
         store.take();
         let value = derive::<GitTree, _>(&store, c3).await.unwrap();
         assert_eq!(value.kept, KeptValue::Stored(content));
-        assert_eq!(store.take().puts, []);
+        let log = store.take();
+        assert_eq!(log.puts, []);
 
         // No record of a directory's git id is written for the root, on the way to them.
-        let RootTree(root) = derive::<RootTree, _>(&store, c3).await.unwrap();
         assert_eq!(store.inner.record(&git_tree_key(root)).await.unwrap(), None);
-        assert!(GIT_TREE_PREFIX.starts_with(b"tree/"));
+        assert_eq!(log.written_under(GIT_TREE_PREFIX), Vec::<&[u8]>::new());
     });
 }

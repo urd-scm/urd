@@ -3,17 +3,27 @@
 //! changeset reads what differs from its first parent, not the whole tree. See the [crate
 //! documentation](crate#gits-tree-of-a-changeset).
 
+use std::borrow::Cow;
 use std::fmt;
-use std::future::Future;
+use std::ops::Bound;
 
-use urd_git::oid::Oid;
-use urd_store::ObjectBackend;
-use urd_types::changeset::Changeset;
+use urd_git::oid::{Kind, Oid, oid};
+use urd_git::tree::{EntryKind, compare};
+use urd_store::{ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
+use urd_types::Hash;
+use urd_types::cbor::{self, Value};
+use urd_types::changeset::{Changeset, FileKind};
 use urd_types::id::{ChangesetId, ContentId, TreeId};
-use urd_types::path::RepoPath;
+use urd_types::object::ObjectType;
+use urd_types::path::{Name, RepoPath};
+use urd_types::tree::{self, Entry};
 
-use crate::kept::{Kept, KeptDamage};
-use crate::{DeriveError, Derived};
+use crate::kept::{
+    Kept, KeptDamage, KeptKey, KeptProblem, MODES_KEY, OUTSIDE_KEY, Outside, PathKey, encode,
+    is_outside_path, mode_kind,
+};
+use crate::tree::fetch_error;
+use crate::{ContentError, DeriveError, Derived, RootTree, What, derive, healed_info};
 
 /// What the key of the record of git's id of a directory starts with: the 32 bytes of the
 /// directory's [`TreeId`] follow.
@@ -94,30 +104,686 @@ impl Derived for GitTree {
     const NAME: &'static str = "git-tree";
     const VERSION: u32 = 1;
 
-    fn derive<B: ObjectBackend>(
+    /// What the first parent keeps, with the changeset's keys applied; then git's tree of
+    /// the changeset's tree with it.
+    async fn derive<B: ObjectBackend>(
         store: &B,
         id: ChangesetId,
         changeset: &Changeset,
         parents: &[Self],
-    ) -> impl Future<Output = Result<Self, DeriveError>> + Send {
-        let _ = (store, id, changeset, parents);
-        async move {
-            Err(DeriveError::Missing {
-                what: crate::What::Mapping,
-                id: urd_types::Hash::from_bytes([0; 32]),
-            })
-        }
+    ) -> Result<Self, DeriveError> {
+        let before = match parents.first() {
+            None => KeptValue::Nothing,
+            // What the first parent keeps is not known: nor is what this one keeps.
+            Some(Self {
+                id: Err(damaged @ NoGitTree::Damaged { .. }),
+                ..
+            }) => {
+                return Ok(Self {
+                    id: Err(damaged.clone()),
+                    kept: KeptValue::Nothing,
+                });
+            }
+            Some(parent) => parent.kept.clone(),
+        };
+        let changes =
+            changeset.extra.contains_key(OUTSIDE_KEY) || changeset.extra.contains_key(MODES_KEY);
+        let (kept, value) = if changes {
+            match load(store, &before).await?.after(changeset) {
+                Ok(after) => {
+                    let value = keep(store, &after).await?;
+                    (after, value)
+                }
+                Err(damage) => {
+                    return Ok(Self {
+                        id: Err(NoGitTree::Damaged {
+                            changeset: id,
+                            damage,
+                        }),
+                        kept: KeptValue::Nothing,
+                    });
+                }
+            }
+        } else {
+            (load(store, &before).await?, before)
+        };
+        let RootTree(root) = derive::<RootTree, B>(store, id).await?;
+        let tree = git_id(store, root, &kept).await?;
+        Ok(Self {
+            id: tree,
+            kept: value,
+        })
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        Vec::new()
+        let mut fields = Vec::new();
+        match &self.id {
+            Ok(id) => fields.push((0, Value::Bytes(id.as_bytes().to_vec()))),
+            Err(why) => fields.push((1, why.to_value())),
+        }
+        match &self.kept {
+            KeptValue::Nothing => {}
+            KeptValue::Held(kept) => fields.push((2, kept.to_value())),
+            KeptValue::Stored(content) => {
+                fields.push((3, Value::Bytes(content.hash().as_bytes().to_vec())));
+            }
+        }
+        encode(&Value::Map(fields))
     }
 
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let _ = bytes;
-        None
+        let Ok(Value::Map(fields)) = cbor::decode(bytes) else {
+            return None;
+        };
+        let mut fields = fields.into_iter();
+        let id = match fields.next()? {
+            (0, Value::Bytes(id)) => Ok(Oid::from_sha1(id.try_into().ok()?)),
+            (1, why) => Err(NoGitTree::from_value(why)?),
+            _ => return None,
+        };
+        let kept = match fields.next() {
+            None => KeptValue::Nothing,
+            Some((2, value)) => {
+                let kept = Kept::from_value(value)?;
+                // Written only when something is kept, in at most `MAX_HELD` bytes.
+                if kept.is_empty() || kept.to_bytes().len() > MAX_HELD {
+                    return None;
+                }
+                KeptValue::Held(kept)
+            }
+            Some((3, Value::Bytes(content))) => {
+                KeptValue::Stored(ContentId::from_hash(hash(&content)?))
+            }
+            Some(_) => return None,
+        };
+        if fields.next().is_some()
+            || (matches!(id, Err(NoGitTree::Damaged { .. })) && kept != KeptValue::Nothing)
+        {
+            return None;
+        }
+        Some(Self { id, kept })
     }
 }
+
+/// The hash whose 32 bytes are `bytes`.
+fn hash(bytes: &[u8]) -> Option<Hash> {
+    Some(Hash::from_bytes(<[u8; Hash::LEN]>::try_from(bytes).ok()?))
+}
+
+impl NoGitTree {
+    /// The map that says why, in a value: see the [crate
+    /// documentation](crate#the-value).
+    fn to_value(&self) -> Value {
+        let id = |hash: Hash| Value::Bytes(hash.as_bytes().to_vec());
+        match self {
+            Self::NoBlobId { path, content } => Value::Map(vec![
+                (0, Value::Unsigned(0)),
+                (1, Value::Text(path.as_str().to_owned())),
+                (2, id(content.hash())),
+            ]),
+            Self::Clash { outside, path } => Value::Map(vec![
+                (0, Value::Unsigned(1)),
+                (1, Value::Bytes(outside.clone())),
+                (2, Value::Text(path.as_str().to_owned())),
+            ]),
+            Self::Damaged { changeset, damage } => {
+                let key = match damage.key {
+                    KeptKey::Outside => 0,
+                    KeptKey::Modes => 1,
+                };
+                let (problem, index) = match damage.problem {
+                    KeptProblem::Layout => (0, None),
+                    KeptProblem::Item(index) => (1, Some(index)),
+                    KeptProblem::Order(index) => (2, Some(index)),
+                    KeptProblem::NotKept(index) => (3, Some(index)),
+                    KeptProblem::Nested(index) => (4, Some(index)),
+                };
+                let mut fields = vec![
+                    (0, Value::Unsigned(2)),
+                    (1, id(changeset.hash())),
+                    (2, Value::Unsigned(key)),
+                    (3, Value::Unsigned(problem)),
+                ];
+                fields.extend(index.map(|index| (4, Value::Unsigned(index))));
+                Value::Map(fields)
+            }
+            Self::Collision { path } => Value::Map(vec![
+                (0, Value::Unsigned(3)),
+                (1, Value::Bytes(path.clone())),
+            ]),
+        }
+    }
+
+    /// Why, from the map [`to_value`](Self::to_value) gives; `None` for another value.
+    fn from_value(value: Value) -> Option<Self> {
+        let Value::Map(fields) = value else {
+            return None;
+        };
+        Some(match fields.as_slice() {
+            [
+                (0, Value::Unsigned(0)),
+                (1, Value::Text(path)),
+                (2, Value::Bytes(content)),
+            ] => Self::NoBlobId {
+                path: RepoPath::new(path.as_str()).ok()?,
+                content: ContentId::from_hash(hash(content)?),
+            },
+            [
+                (0, Value::Unsigned(1)),
+                (1, Value::Bytes(outside)),
+                (2, Value::Text(path)),
+            ] if is_outside_path(outside) => Self::Clash {
+                outside: outside.clone(),
+                path: RepoPath::new(path.as_str()).ok()?,
+            },
+            [
+                (0, Value::Unsigned(2)),
+                (1, Value::Bytes(changeset)),
+                (2, Value::Unsigned(key)),
+                (3, Value::Unsigned(problem)),
+                index @ ..,
+            ] => {
+                let key = match key {
+                    0 => KeptKey::Outside,
+                    1 => KeptKey::Modes,
+                    _ => return None,
+                };
+                let problem = match (problem, index) {
+                    (0, []) => KeptProblem::Layout,
+                    (1, [(4, Value::Unsigned(index))]) => KeptProblem::Item(*index),
+                    (2, [(4, Value::Unsigned(index))]) => KeptProblem::Order(*index),
+                    (3, [(4, Value::Unsigned(index))]) => KeptProblem::NotKept(*index),
+                    (4, [(4, Value::Unsigned(index))]) => KeptProblem::Nested(*index),
+                    _ => return None,
+                };
+                Self::Damaged {
+                    changeset: ChangesetId::from_hash(hash(changeset)?),
+                    damage: KeptDamage { key, problem },
+                }
+            }
+            [(0, Value::Unsigned(3)), (1, Value::Bytes(path))]
+                if path.is_empty() || is_outside_path(path) =>
+            {
+                Self::Collision { path: path.clone() }
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// What a value says is kept, read.
+async fn load<B: ObjectBackend>(store: &B, value: &KeptValue) -> Result<Kept, DeriveError> {
+    match value {
+        KeptValue::Nothing => Ok(Kept::default()),
+        KeptValue::Held(kept) => Ok(kept.clone()),
+        KeptValue::Stored(content) => {
+            let id = content.hash();
+            match store.get_content(*content).await {
+                Ok(Some(bytes)) => Kept::from_bytes(&bytes)
+                    .ok_or_else(|| DeriveError::damaged(What::Content, id, NotKept)),
+                Ok(None) => Err(DeriveError::Missing {
+                    what: What::Content,
+                    id,
+                }),
+                Err(error) => Err(store_error(What::Content, id, error)),
+            }
+        }
+    }
+}
+
+/// What is kept, as a value holds it: stored apart past [`MAX_HELD`] bytes, durably, before
+/// the value names it.
+async fn keep<B: ObjectBackend>(store: &B, kept: &Kept) -> Result<KeptValue, DeriveError> {
+    if kept.is_empty() {
+        return Ok(KeptValue::Nothing);
+    }
+    let bytes = kept.to_bytes();
+    if bytes.len() <= MAX_HELD {
+        return Ok(KeptValue::Held(kept.clone()));
+    }
+    let hash = ObjectType::Content.hash(&bytes);
+    store
+        .put(ObjectType::Content, hash, bytes)
+        .await
+        .map_err(DeriveError::Store)?;
+    Ok(KeptValue::Stored(ContentId::from_hash(hash)))
+}
+
+/// The error of a read of the store of `what`, `id`: the store's failure, or damage.
+fn store_error(what: What, id: Hash, error: StoreError) -> DeriveError {
+    match error {
+        StoreError::Failed(_) => DeriveError::Store(error),
+        error => DeriveError::damaged(what, id, error),
+    }
+}
+
+/// The error of a read of the info of `content`: the store's failure, or damage.
+fn content_error(content: ContentId, error: ContentError) -> DeriveError {
+    match error {
+        ContentError::Store(error) => DeriveError::Store(error),
+        error => DeriveError::damaged(What::Content, content.hash(), error),
+    }
+}
+
+/// An entry of git's tree being made: its mode, its name, its id, and whether git's order
+/// sees a directory in it.
+struct GitEntry<'k> {
+    mode: Cow<'k, [u8]>,
+    name: Vec<u8>,
+    id: Oid,
+    dir: bool,
+}
+
+/// What a directory of git's tree holds, as it is taken in the order of names.
+enum Item {
+    /// A file of Urd's tree.
+    File {
+        name: Name,
+        content: ContentId,
+        kind: FileKind,
+    },
+    /// A directory of Urd's tree; `plain` when nothing kept is below it.
+    Dir {
+        name: Name,
+        tree: TreeId,
+        plain: bool,
+    },
+    /// An entry kept outside Urd's tree.
+    Leaf { name: Vec<u8>, outside: Outside },
+    /// A directory of git's tree that holds only entries kept outside.
+    Only { name: Vec<u8> },
+}
+
+/// What is kept below a directory, under one name of it.
+enum Below<'k> {
+    /// The entry kept at that name.
+    Leaf(&'k Outside),
+    /// A directory that holds entries kept: the path of the first.
+    Dir(&'k [u8]),
+}
+
+/// A directory of git's tree being made.
+struct Frame<'k> {
+    /// The bytes of its path; empty for the root.
+    path: Vec<u8>,
+    /// Its path in Urd's tree, for a directory of Urd's tree below the root.
+    urd: Option<RepoPath>,
+    /// The tree it is recorded by, for a plain directory.
+    record: Option<TreeId>,
+    /// What it holds, not taken yet: the next last.
+    items: Vec<Item>,
+    /// Its entries made so far.
+    entries: Vec<GitEntry<'k>>,
+}
+
+/// Git's id of the tree `root` of Urd with what `kept` keeps outside it, or why it has none.
+///
+/// A walk of the tree, depth first in the order of names, with a stack of its own: a plain
+/// directory is taken from its record when it has one, and recorded once its id is
+/// computed; any other is read, and computed.
+async fn git_id<B: ObjectBackend>(
+    store: &B,
+    root: TreeId,
+    kept: &Kept,
+) -> Result<Result<Oid, NoGitTree>, DeriveError> {
+    let plain = kept.is_empty();
+    if plain && let Some(id) = recorded(store, root).await? {
+        return Ok(Ok(id));
+    }
+    // The directory being made, and those above it, the root first.
+    let mut top = match frame(store, kept, Vec::new(), None, Some(root), plain).await? {
+        Ok(frame) => frame,
+        Err(why) => return Ok(Err(why)),
+    };
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    loop {
+        match top.items.pop() {
+            Some(Item::File {
+                name,
+                content,
+                kind,
+            }) => {
+                let info = healed_info(store, content)
+                    .await
+                    .map_err(|error| content_error(content, error))?
+                    .ok_or(DeriveError::Missing {
+                        what: What::Content,
+                        id: content.hash(),
+                    })?;
+                let Some(id) = info.git else {
+                    let path = urd_path(top.urd.as_ref(), &name, root)?;
+                    return Ok(Err(NoGitTree::NoBlobId { path, content }));
+                };
+                let kind = match kind {
+                    FileKind::Regular => EntryKind::File,
+                    FileKind::Executable => EntryKind::Executable,
+                    FileKind::Symlink => EntryKind::Symlink,
+                };
+                let name = name.into_string().into_bytes();
+                let mode = mode(kept, &top.path, &name, kind);
+                top.entries.push(GitEntry {
+                    mode,
+                    name,
+                    id,
+                    dir: false,
+                });
+            }
+            Some(Item::Dir { name, tree, plain }) => {
+                if plain && let Some(id) = recorded(store, tree).await? {
+                    let name = name.into_string().into_bytes();
+                    let mode = mode(kept, &top.path, &name, EntryKind::Directory);
+                    top.entries.push(GitEntry {
+                        mode,
+                        name,
+                        id,
+                        dir: true,
+                    });
+                    continue;
+                }
+                let path = child(&top.path, name.as_str().as_bytes());
+                let urd = urd_path(top.urd.as_ref(), &name, tree)?;
+                match frame(store, kept, path, Some(urd), Some(tree), plain).await? {
+                    Ok(frame) => stack.push(std::mem::replace(&mut top, frame)),
+                    Err(why) => return Ok(Err(why)),
+                }
+            }
+            Some(Item::Leaf { name, outside }) => {
+                let dir = mode_kind(outside.mode.as_bytes()) == Some(EntryKind::Directory);
+                top.entries.push(GitEntry {
+                    mode: Cow::Owned(outside.mode.into_bytes()),
+                    name,
+                    id: outside.id,
+                    dir,
+                });
+            }
+            Some(Item::Only { name }) => {
+                let path = child(&top.path, &name);
+                match frame(store, kept, path, None, None, false).await? {
+                    Ok(frame) => stack.push(std::mem::replace(&mut top, frame)),
+                    Err(why) => return Ok(Err(why)),
+                }
+            }
+            None => {
+                let Ok(id) = oid(Kind::Tree, &write(std::mem::take(&mut top.entries))) else {
+                    return Ok(Err(NoGitTree::Collision { path: top.path }));
+                };
+                if let Some(tree) = top.record {
+                    record(store, tree, id).await?;
+                }
+                let Some(parent) = stack.pop() else {
+                    return Ok(Ok(id));
+                };
+                let done = std::mem::replace(&mut top, parent);
+                let name = done.path[parent_len(&top.path)..].to_vec();
+                let mode = mode(kept, &top.path, &name, EntryKind::Directory);
+                top.entries.push(GitEntry {
+                    mode,
+                    name,
+                    id,
+                    dir: true,
+                });
+            }
+        }
+    }
+}
+
+/// Where the name of a child of the directory at `path` starts in the child's path.
+fn parent_len(path: &[u8]) -> usize {
+    if path.is_empty() { 0 } else { path.len() + 1 }
+}
+
+/// The bytes of the path of `name` in the directory at `dir`.
+fn child(dir: &[u8], name: &[u8]) -> Vec<u8> {
+    if dir.is_empty() {
+        return name.to_vec();
+    }
+    let mut path = Vec::with_capacity(dir.len() + 1 + name.len());
+    path.extend_from_slice(dir);
+    path.push(b'/');
+    path.extend_from_slice(name);
+    path
+}
+
+/// The path in Urd's tree of `name`, in the directory at `dir` (the root if `None`), whose
+/// tree is `tree`, for a message.
+fn urd_path(dir: Option<&RepoPath>, name: &Name, tree: TreeId) -> Result<RepoPath, DeriveError> {
+    match dir {
+        None => Ok(RepoPath::from(name.clone())),
+        // A path of a tree derived from changesets is a path: a longer one is in a tree
+        // that is not.
+        Some(dir) => dir
+            .join(name)
+            .map_err(|error| DeriveError::damaged(What::Tree, tree.hash(), error)),
+    }
+}
+
+/// The paths below the directory at `dir`, as bounds of Urd's order of paths.
+fn below(dir: &[u8]) -> (Bound<PathKey>, Bound<PathKey>) {
+    if dir.is_empty() {
+        return (Bound::Unbounded, Bound::Unbounded);
+    }
+    // The byte `/` reads as 0: the paths below `dir` are those from `dir` and 0 to `dir`
+    // and 1, and no path holds a 0.
+    let from = [dir, b"/"].concat();
+    let to = [dir, &[1]].concat();
+    (Bound::Included(PathKey(from)), Bound::Excluded(PathKey(to)))
+}
+
+/// The mode of the entry `name` of kind `kind`, in the directory at `dir`: the mode kept
+/// at its path, if it means that kind, else the one git writes for it.
+fn mode<'k>(kept: &'k Kept, dir: &[u8], name: &[u8], kind: EntryKind) -> Cow<'k, [u8]> {
+    if !kept.modes.is_empty()
+        && let Some(mode) = kept.modes.get(&PathKey(child(dir, name)))
+        && mode_kind(mode.as_bytes()) == Some(kind)
+    {
+        return Cow::Borrowed(mode.as_bytes());
+    }
+    Cow::Borrowed(kind.mode())
+}
+
+/// What the directory at `path` of git's tree holds: the entries of Urd's tree `tree`, if
+/// it is one, and those kept outside below `path`, in the order of names. `plain` when
+/// nothing kept is below it, so that it is recorded by its tree.
+async fn frame<'k, B: ObjectBackend>(
+    store: &B,
+    kept: &'k Kept,
+    path: Vec<u8>,
+    urd: Option<RepoPath>,
+    tree: Option<TreeId>,
+    plain: bool,
+) -> Result<Result<Frame<'k>, NoGitTree>, DeriveError> {
+    let mut entries = Vec::new();
+    if let Some(tree) = tree {
+        let mut walk = tree::entries_async(tree, StoreFetch::new(store));
+        while let Some(next) = walk.next().await {
+            entries.push(next.map_err(|error| fetch_error(What::Tree, tree.hash(), error))?);
+        }
+    }
+    // The entries kept below `path`, by their first name below it.
+    let mut kept_below: Vec<(&'k [u8], Below<'k>)> = Vec::new();
+    for (key, outside) in kept.outside.range(below(&path)) {
+        let rest = &key.0[parent_len(&path)..];
+        match rest.iter().position(|&b| b == b'/') {
+            None => kept_below.push((rest, Below::Leaf(outside))),
+            Some(at) => {
+                let first = &rest[..at];
+                if kept_below.last().is_none_or(|(name, _)| *name != first) {
+                    kept_below.push((first, Below::Dir(key.0.as_slice())));
+                }
+            }
+        }
+    }
+    let mut items = Vec::with_capacity(entries.len() + kept_below.len());
+    let mut urd_entries = entries.into_iter().peekable();
+    let mut kept_entries = kept_below.into_iter().peekable();
+    loop {
+        let order = match (urd_entries.peek(), kept_entries.peek()) {
+            (None, None) => break,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some((name, _)), Some((first, _))) => name.as_str().as_bytes().cmp(first),
+        };
+        let urd_next = if order.is_le() {
+            urd_entries.next()
+        } else {
+            None
+        };
+        let kept_next = if order.is_ge() {
+            kept_entries.next()
+        } else {
+            None
+        };
+        items.push(match (urd_next, kept_next) {
+            (Some((name, Entry::File { content, kind, .. })), None) => Item::File {
+                name,
+                content,
+                kind,
+            },
+            (Some((name, Entry::Dir { tree: inner, .. })), None) => {
+                let plain = !modes_below(kept, &child(&path, name.as_str().as_bytes()));
+                Item::Dir {
+                    name,
+                    tree: inner,
+                    plain,
+                }
+            }
+            (None, Some((name, Below::Leaf(outside)))) => Item::Leaf {
+                name: name.to_vec(),
+                outside: outside.clone(),
+            },
+            (None, Some((name, Below::Dir(_)))) => Item::Only {
+                name: name.to_vec(),
+            },
+            // Entries kept below a directory of Urd's tree: it is not plain.
+            (Some((name, Entry::Dir { tree: inner, .. })), Some((_, Below::Dir(_)))) => Item::Dir {
+                name,
+                tree: inner,
+                plain: false,
+            },
+            // An entry kept at the path of an entry of Urd's tree, or below a file of it.
+            (Some((name, _)), Some((first, outside))) => {
+                let outside = match outside {
+                    Below::Leaf(_) => child(&path, first),
+                    Below::Dir(first_below) => first_below.to_vec(),
+                };
+                let path = match (urd.as_ref(), tree) {
+                    (Some(dir), Some(tree)) => urd_path(Some(dir), &name, tree)?,
+                    _ => RepoPath::from(name),
+                };
+                return Ok(Err(NoGitTree::Clash { outside, path }));
+            }
+            (None, None) => break,
+        });
+    }
+    items.reverse();
+    Ok(Ok(Frame {
+        path,
+        urd,
+        record: if plain { tree } else { None },
+        items,
+        entries: Vec::new(),
+    }))
+}
+
+/// Whether a mode is kept below the directory at `dir`.
+fn modes_below(kept: &Kept, dir: &[u8]) -> bool {
+    !kept.modes.is_empty() && kept.modes.range(below(dir)).next().is_some()
+}
+
+/// The bytes of git's tree of `entries`, in git's order.
+fn write(mut entries: Vec<GitEntry<'_>>) -> Vec<u8> {
+    // The names of a directory are distinct, none holds a `/`: git's order is total there.
+    entries.sort_by(|a, b| compare(&a.name, a.dir, &b.name, b.dir));
+    let len = entries
+        .iter()
+        .map(|entry| entry.mode.len() + entry.name.len() + 22)
+        .sum();
+    let mut bytes = Vec::with_capacity(len);
+    for entry in entries {
+        bytes.extend_from_slice(&entry.mode);
+        bytes.push(b' ');
+        bytes.extend_from_slice(&entry.name);
+        bytes.push(0);
+        bytes.extend_from_slice(entry.id.as_bytes());
+    }
+    bytes
+}
+
+/// The git id the record of the directory `tree` holds, if it has one.
+async fn recorded<B: ObjectBackend>(store: &B, tree: TreeId) -> Result<Option<Oid>, DeriveError> {
+    let Some(bytes) = store
+        .record(&git_tree_key(tree))
+        .await
+        .map_err(DeriveError::Store)?
+    else {
+        return Ok(None);
+    };
+    match <[u8; 20]>::try_from(bytes.as_slice()) {
+        Ok(id) => Ok(Some(Oid::from_sha1(id))),
+        Err(_) => Err(DeriveError::damaged(
+            What::GitTreeRecord,
+            tree.hash(),
+            WrongRecord::Length(bytes.len()),
+        )),
+    }
+}
+
+/// Records `id` as git's id of the directory `tree`.
+async fn record<B: ObjectBackend>(store: &B, tree: TreeId, id: Oid) -> Result<(), DeriveError> {
+    match store
+        .set_record(git_tree_key(tree), id.as_bytes().to_vec())
+        .await
+    {
+        Ok(_) => Ok(()),
+        // Two computations of one fact disagree: said loudly, never overwritten.
+        Err(StoreError::RecordConflict { existing, .. }) => Err(DeriveError::damaged(
+            What::GitTreeRecord,
+            tree.hash(),
+            WrongRecord::Differs {
+                stored: existing,
+                computed: id,
+            },
+        )),
+        Err(error) => Err(DeriveError::Store(error)),
+    }
+}
+
+/// What is wrong with the record of a directory's git id.
+#[derive(Debug)]
+enum WrongRecord {
+    /// It is not 20 bytes long: its length.
+    Length(usize),
+    /// It holds another id than the one computed.
+    Differs { stored: Vec<u8>, computed: Oid },
+}
+
+impl fmt::Display for WrongRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Length(len) => write!(f, "it is {len} bytes long, not the 20 of a git id"),
+            Self::Differs { stored, computed } => write!(
+                f,
+                "it holds {}, and the directory's git id is {computed}: two computations \
+                 disagree",
+                stored.escape_ascii()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WrongRecord {}
+
+/// The bytes of a content that are not what is kept, as a value stored it.
+#[derive(Debug)]
+struct NotKept;
+
+impl fmt::Display for NotKept {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("its bytes are not what a changeset keeps outside Urd's tree")
+    }
+}
+
+impl std::error::Error for NotKept {}
 
 impl fmt::Display for NoGitTree {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
