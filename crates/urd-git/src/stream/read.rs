@@ -776,10 +776,24 @@ impl<R: BufRead> Reader<R> {
 }
 
 /// The number of line feeds in `bytes`.
+///
+/// Every byte of a data passes here, so it looks at eight at a time: in a word, the bytes
+/// that are a line feed become zeros, and a zero byte is the one whose low seven bits plus
+/// `0x7f` do not carry into its high bit, and whose high bit is clear (no carry crosses
+/// bytes). Their high bits, gathered, are summed by a multiplication.
 fn count_feeds(bytes: &[u8]) -> u64 {
-    // A sum of flags, which the compiler turns into wide comparisons: every byte of a data
-    // passes here.
-    bytes.iter().map(|&b| u64::from(b == b'\n')).sum()
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const FEEDS: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let (words, rest) = bytes.as_chunks::<8>();
+    let mut count = 0;
+    for &word in words {
+        let word = u64::from_ne_bytes(word) ^ FEEDS;
+        let zeros = !(((word & LOW) + LOW) | word) & !LOW;
+        // One bit per zero byte, at the bottom of each byte; their sum in the top byte.
+        count += ((zeros >> 7).wrapping_mul(ONES)) >> 56;
+    }
+    count + rest.iter().map(|&b| u64::from(b == b'\n')).sum::<u64>()
 }
 
 /// The bytes of a data, read from the stream as the caller reads them. See [`Reader::data`].
@@ -1185,5 +1199,33 @@ impl From<ReadError> for io::Error {
             _ => io::ErrorKind::InvalidData,
         };
         io::Error::new(kind, error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::collection::vec;
+    use proptest::prelude::*;
+
+    use super::count_feeds;
+
+    proptest! {
+        /// The count eight bytes at a time is the count byte by byte, among bytes that are
+        /// near a line feed in their bits, from any start in a word.
+        #[test]
+        fn line_feeds_are_counted_as_one_byte_at_a_time_would(
+            bytes in vec(
+                prop_oneof![
+                    3 => prop::sample::select(vec![0x0a, 0x8a, 0x0b, 0x09, 0x00, 0xff, 0x7f, 0x80]),
+                    1 => any::<u8>(),
+                ],
+                0..100,
+            ),
+            start in 0usize..8,
+        ) {
+            let bytes = &bytes[start.min(bytes.len())..];
+            let expected: u64 = bytes.iter().map(|&b| u64::from(b == b'\n')).sum();
+            prop_assert_eq!(count_feeds(bytes), expected);
+        }
     }
 }
