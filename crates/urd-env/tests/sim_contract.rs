@@ -72,6 +72,36 @@ fn file_ids_meet_the_contract_on_disks_that_give_none() {
 }
 
 #[test]
+fn file_systems_meet_the_contract() {
+    for ids in [true, false] {
+        let mut sim = SimBuilder::new(10).file_ids(ids).build();
+        sim.client("me", |env| async move {
+            env.fs().create_dir_all(Path::new("/scratch"))?;
+            let told = contract::file_systems(&env, Path::new("/scratch")).await;
+            assert!(told, "told, with ids or without");
+            Ok(())
+        })
+        .unwrap();
+        sim.run().unwrap();
+    }
+}
+
+#[test]
+fn a_sync_of_a_file_system_meets_the_contract_both_ways() {
+    for on in [true, false] {
+        let mut sim = SimBuilder::new(11).sync_fs(on).build();
+        sim.client("me", move |env| async move {
+            env.fs().create_dir_all(Path::new("/scratch"))?;
+            let supported = contract::sync_fs(&env, Path::new("/scratch")).await;
+            assert_eq!(supported, on, "supported by default, and not with the option");
+            Ok(())
+        })
+        .unwrap();
+        sim.run().unwrap();
+    }
+}
+
+#[test]
 fn file_locks_meet_the_contract() {
     let mut sim = Sim::new(5);
     sim.client("me", |env| async move {

@@ -589,6 +589,82 @@ fn ids_in<F: Fs>(fs: &F, root: &Path) -> bool {
     true
 }
 
+/// Checks which file system entries are on, in a fresh directory `dir` that already exists,
+/// and returns whether the implementation tells it.
+pub(crate) async fn file_systems<E: Env>(env: &E, dir: &Path) -> bool {
+    let fs = env.fs().clone();
+    let root = dir.join("file-systems");
+    env.blocking(move || file_systems_in(&fs, &root)).await
+}
+
+fn file_systems_in<F: Fs>(fs: &F, root: &Path) -> bool {
+    fs.create_dir_all(&root.join("sub")).unwrap();
+    let (a, b) = (root.join("a"), root.join("sub").join("b"));
+    write_new(fs, &a, b"a");
+    write_new(fs, &b, b"b");
+    let on = |path: &Path| fs.metadata(path).unwrap().file_system;
+    let handle = fs.open(&a, &OpenOptions::read_only()).unwrap();
+    let Some(first) = on(&a) else {
+        println!("file systems: none told here, so only checked that none is told");
+        for path in [&b, root, &root.join("sub")] {
+            assert_eq!(on(path), None, "{}", path.display());
+        }
+        assert_eq!(handle.metadata().unwrap().file_system, None, "an open file");
+        return false;
+    };
+    // Two files of one directory and of another, the directories, an open file: one file
+    // system, as one disk holds them all.
+    for path in [&a, &b, root, &root.join("sub")] {
+        assert_eq!(on(path), Some(first), "{}", path.display());
+    }
+    assert_eq!(
+        handle.metadata().unwrap().file_system,
+        Some(first),
+        "an open file"
+    );
+    // Renamed within it, a file stays on it.
+    let moved = root.join("moved");
+    fs.rename(&b, &moved).unwrap();
+    assert_eq!(on(&moved), Some(first), "renamed");
+    true
+}
+
+/// Checks [`Fs::sync_fs`], in a fresh directory `dir` that already exists: it syncs the
+/// file system of a file or of a directory, and fails for a path that names nothing; or it
+/// is unsupported, whatever the path. Returns whether it is supported.
+pub(crate) async fn sync_fs<E: Env>(env: &E, dir: &Path) -> bool {
+    let fs = env.fs().clone();
+    let root = dir.join("sync-fs");
+    env.blocking(move || {
+        fs.create_dir_all(&root).unwrap();
+        let file = root.join("file");
+        write_new(&fs, &file, b"content");
+        let missing = root.join("missing");
+        let found: Vec<io::Result<()>> = [&file, &root, &missing]
+            .into_iter()
+            .map(|path| fs.sync_fs(path))
+            .collect();
+        if let Err(err) = &found[0]
+            && err.kind() == io::ErrorKind::Unsupported
+        {
+            println!("sync_fs: unsupported here ({err}), whatever the path");
+            for (what, found) in ["a directory", "a missing path"].iter().zip(&found[1..]) {
+                let err = found.as_ref().unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{what}: {err}");
+            }
+            return false;
+        }
+        assert!(found[0].is_ok(), "a file: {:?}", found[0]);
+        assert!(found[1].is_ok(), "a directory: {:?}", found[1]);
+        let err = found[2].as_ref().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "a missing path: {err}");
+        // What was written stays as it was.
+        assert_eq!(read_all(&fs, &file), b"content");
+        true
+    })
+    .await
+}
+
 /// Checks that writing never moves a file's time back. Time passes between the changes, so
 /// that an implementation with fine times shows a time that goes back; the contract only
 /// asks for times that don't.

@@ -432,6 +432,38 @@ fn one_journal_keeps_the_new_file_when_only_its_directory_is_synced() {
     }
 }
 
+/// `/a/b/c/f` made with its data, nothing synced, then a sync of the whole file system,
+/// then `/late` made after it.
+fn everything_then_a_sync_of_the_file_system(env: &SimEnv) -> io::Result<()> {
+    let fs = env.fs();
+    fs.create_dir_all(Path::new("/a/b/c"))?;
+    let file = fs.open(Path::new("/a/b/c/f"), &OpenOptions::create_new())?;
+    file.write_all_at(b"data", 0)?;
+    fs.sync_fs(Path::new("/a/b/c/f"))?;
+    fs.create_dir_all(Path::new("/late"))
+}
+
+#[test]
+fn a_sync_of_the_file_system_keeps_every_change_made_before_it_in_both_modes() {
+    for mode in [DirSync::Journal, DirSync::Own] {
+        let mut late = BTreeSet::new();
+        for seed in 0..100 {
+            let tree = after_crash(
+                with(seed, mode),
+                DiskFaults::default(),
+                None,
+                |env| async move { everything_then_a_sync_of_the_file_system(&env) },
+            );
+            let kept = tree.contains_key("/late");
+            late.insert(kept);
+            let tree: Tree = tree.into_iter().filter(|(path, _)| path != "/late").collect();
+            assert_eq!(depth(&tree, seed), 4, "{mode:?}, seed {seed}");
+        }
+        // What came after it is not covered: a crash may lose it.
+        assert_eq!(late, BTreeSet::from([false, true]), "{mode:?}");
+    }
+}
+
 /// The durable directories `dirs`, each in the root.
 fn durable_dirs(env: &SimEnv, dirs: &[&str]) -> io::Result<()> {
     for dir in dirs {
