@@ -484,6 +484,37 @@ fn a_status_of_settled_files_writes_no_clock() {
     assert_eq!(made, None, "no clock file was ever made");
 }
 
+/// Files that settled long ago, read by a status that also meets a file written in the tick
+/// of the clock: the clock is taken, but it vouches for nothing. The settled files need no
+/// clock to be trusted, and the young file's time is the clock's own, so nothing is synced.
+#[test]
+fn a_clock_taken_among_settled_files_syncs_nothing_when_it_vouches_for_nothing() {
+    let mut machine = machine(Duration::from_secs(1), true);
+    machine.run(move |env| async move {
+        let wc = wc_with(env, clocked(Bug::None));
+        for path in FILES {
+            wc.write(path, path.as_bytes());
+        }
+        tokio::time::sleep(Options::DEFAULT_SETTLE + ms(1_000)).await;
+    });
+    let start = machine.sim.trace().events().len();
+    let (status, young, clock) = machine.run(move |env| async move {
+        let wc = wc_with(env, clocked(Bug::None));
+        wc.write("g", b"g");
+        let status = wc
+            .status(&MemBase::new(), &ExcludeNothing, &mut StatCache::new())
+            .await;
+        let young = wc.env.fs().metadata(&wc.at("g")).unwrap().modified;
+        let clock = wc.env.fs().metadata(Path::new(CLOCK)).unwrap().modified;
+        (status, young, clock)
+    });
+    assert_eq!(young, clock, "the young file is in the tick of the clock");
+    assert_eq!(status.stats.read, N + 1);
+    let events = disk_events(&machine, start);
+    assert_eq!(count(&events, &format!("write {CLOCK}")), 1, "{events:#?}");
+    assert_eq!(count(&events, "sync_fs "), 0, "{events:#?}");
+}
+
 /// On the real disk: two statuses of files written a moment before, with the default
 /// `settle`. Linux syncs a whole file system, so the second trusts them; the other systems
 /// can't, so they wait to settle.
