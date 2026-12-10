@@ -1090,20 +1090,18 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             work.entries.sort_by(|a, b| a.0.cmp(&b.0));
         }
         let complete = work.subdirs.iter().all(|(_, token)| token.is_some());
-        let token = if self.options.is_against_head() {
-            token.filter(|_| level && complete)
-        } else {
-            // Not the head: the block keeps what it recorded of the head, token and all, if
-            // its entries are the same.
-            if let (Some(old), Some(block)) = (self.old, old_block)
-                && StatCache::token(&block).is_some()
-                && same_entries(old, &block, &work.entries)
-            {
-                self.writer.copy(old, &block);
-                return;
-            }
-            None
-        };
+        let head = self.options.is_against_head();
+        let token = token.filter(|_| head && level && complete);
+        // Its entries all the old ones, and its token the old one (the same token, the same
+        // subdirectories): the old block, as its bytes. Not against the head, the block
+        // keeps what it recorded of the head, token and all, if its entries are the same.
+        if let (Some(old), Some(block)) = (self.old, old_block)
+            && (!head || StatCache::token(&block) == token)
+            && same_entries(old, &block, &work.entries)
+        {
+            self.writer.copy(old, &block);
+            return;
+        }
         let mut items = Vec::with_capacity(work.entries.len() + work.subdirs.len());
         let mut subdirs = work
             .subdirs
