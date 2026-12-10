@@ -373,6 +373,60 @@ fn an_answer_that_does_not_read_is_an_error() {
     }
 }
 
+/// What git says last is what a failure keeps of its errors, however much it said before:
+/// the end of a long message, not its start.
+#[cfg(unix)]
+#[test]
+fn a_failure_keeps_the_last_words_of_git() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.init_bare("r.git", RefFormat::Files);
+    let tree = b"".to_vec();
+    let tree_id = oid(Kind::Tree, &tree).unwrap();
+    let root =
+        format!("tree {tree_id}\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nroot\n")
+            .into_bytes();
+    let root_id = oid(Kind::Commit, &root).unwrap();
+    scratch.write_objects(&repo, &[(Kind::Tree, tree), (Kind::Commit, root)]);
+    // A walk that says some 30 KB of warnings, then why it fails.
+    let program = support::script(
+        &scratch,
+        "talkative-git",
+        "#!/bin/sh\n\
+         for word in \"$@\"; do\n\
+           if [ \"$word\" = rev-list ]; then\n\
+             cat >/dev/null\n\
+             i=0\n\
+             while [ $i -lt 400 ]; do\n\
+               echo \"warning: line $i of the many that come before the reason\" >&2\n\
+               i=$((i + 1))\n\
+             done\n\
+             echo 'fatal: the last words' >&2\n\
+             exit 128\n\
+           fi\n\
+         done\n\
+         exec git \"$@\"\n",
+    );
+    let git = GitRepository::open_with(&program, &repo).unwrap();
+    let result: Result<Vec<_>, _> = git.commits(&[root_id], &[]).unwrap().collect();
+    match result {
+        Err(Error::Failed {
+            command, message, ..
+        }) => {
+            assert_eq!(command, "rev-list");
+            let end = &message[message.len().saturating_sub(100)..];
+            assert!(
+                message.ends_with("fatal: the last words"),
+                "{} bytes kept, ending {end:?}",
+                message.len()
+            );
+            assert!(message.len() <= 8 << 10, "{} bytes kept", message.len());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_repository_git_refuses_says_what_git_said() {
