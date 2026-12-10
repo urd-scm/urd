@@ -29,7 +29,9 @@ pub const MAX_VALUE_LEN: usize = 64 << 10;
 /// when it and this list disagree, one of them has a bug.
 ///
 /// 1. **[`put`](Self::put) returns once the object is durable.** After `Ok`, every later
-///    [`get`](Self::get) finds it, whatever happens to the process or the machine.
+///    [`get`](Self::get) finds it, whatever happens to the process or the machine. A store
+///    opened to defer durability answers once the object is applied, and its barrier makes
+///    it durable.
 /// 2. **`put` checks the object.** If `ty.hash(&bytes) != id`, it fails with
 ///    [`StoreError::WrongId`], which gives both ids, and stores nothing. An object longer
 ///    than [`MAX_PAYLOAD_LEN`] is refused too, with [`StoreError::ObjectTooLong`]. When
@@ -44,7 +46,8 @@ pub const MAX_VALUE_LEN: usize = 64 << 10;
 /// 5. **[`has`](Self::has) is true exactly when `get` would return the object.** It may be
 ///    cheaper than `get`.
 /// 6. **[`set_record`](Self::set_record) sets a key once.** On a missing key it stores the
-///    value, returns once the value is durable, and says [`SetOnce::Stored`]. On a key
+///    value, returns once the value is durable (in a store opened to defer durability, once
+///    it is applied, and its barrier makes it durable), and says [`SetOnce::Stored`]. On a key
 ///    that holds the same value, it stores nothing and says [`SetOnce::Same`]. On a key
 ///    that holds **another** value, it fails with [`StoreError::RecordConflict`], which
 ///    carries the key and the value already there, and changes nothing. Of several tasks

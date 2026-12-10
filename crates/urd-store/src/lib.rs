@@ -33,7 +33,9 @@
 //!
 //! Every [`ObjectBackend`] keeps nine promises, which its documentation spells out:
 //!
-//! 1. `put` returns once the object is durable: every later `get` finds it.
+//! 1. `put` returns once the object is durable: every later `get` finds it. A store opened
+//!    to defer durability answers once the object is applied, and its barrier makes it
+//!    durable.
 //! 2. `put` checks that the bytes hash to the id, under the type, and the length; if not,
 //!    it stores nothing.
 //! 3. `put` of an object that is there already stores nothing and says so; many tasks may
