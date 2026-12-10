@@ -1,6 +1,7 @@
 //! A repository opened for reading: after a clean close it writes nothing and syncs
 //! nothing, and refuses every write; after a crash it is repaired first, so that it still
-//! answers with everything acknowledged.
+//! answers with everything acknowledged. Readers share the lock; the one that repairs takes
+//! it alone, after it gave up its shared hold, and keeps it until it closes.
 
 #![allow(
     clippy::unwrap_used,
@@ -10,8 +11,14 @@
 
 mod support;
 
-use support::{Machine, Object, init, mark, open, repo};
-use urd_env::sim::SimEnv;
+use std::time::Duration;
+
+use support::{
+    Machine, Object, check_lock_states, hold, init, lock_events, mark, open, opened_for_writing,
+    repo, waiting,
+};
+use urd_env::sim::{DiskFaults, SimEnv};
+use urd_env::{Env, LockKind};
 use urd_local::{CallError, Local, OpenError, Options};
 use urd_meta::{MetaBackend, MetaError, Txn, Write};
 use urd_store::{ObjectBackend, Put, StoreError, Stored};
@@ -176,13 +183,260 @@ fn an_opening_for_reading_takes_the_lock() {
         made(&env, &object).await;
         let reading = open_reading(&env).await.unwrap();
         assert!(matches!(open(&env).await, Err(OpenError::Busy { .. })));
+        // Another reader shares it.
+        let other = open_reading(&env).await.unwrap();
+        reading.close().await.unwrap();
+        assert!(matches!(open(&env).await, Err(OpenError::Busy { .. })));
+        other.close().await.unwrap();
+        open(&env).await.unwrap().close().await.unwrap();
+    });
+}
+
+/// Makes the repository with `object` and the record `k`, and leaves it open when the
+/// power goes: what a crash leaves to repair.
+fn left_by_a_crash(machine: &mut Machine, object: &Object) {
+    let left = object.clone();
+    machine.run(move |env| async move {
+        let local = init(&env).await.unwrap();
+        local
+            .put(left.ty, left.id, left.bytes.clone())
+            .await
+            .unwrap();
+        local
+            .set_record(b"k".to_vec(), b"v".to_vec())
+            .await
+            .unwrap();
+        // Held open when the power goes.
+        std::mem::forget(local);
+    });
+    machine.crash();
+}
+
+/// What a repository holding `object` and the record `k` answers of them.
+fn expected(object: &Object) -> (Option<Stored>, Option<Vec<u8>>) {
+    (
+        Some(Stored {
+            ty: object.ty,
+            bytes: object.bytes.clone(),
+        }),
+        Some(b"v".to_vec()),
+    )
+}
+
+/// The disk events of the machine between the marks `from` and `to`.
+fn between(machine: &Machine, from: &str, to: &str) -> Vec<String> {
+    let events = machine.disk_events(0);
+    let at = |name: &str| support::find(&events, 0, &format!("create_dir_all {name} ")).unwrap();
+    events[at(from) + 1..at(to)].to_vec()
+}
+
+#[test]
+fn after_a_crash_two_readers_at_once_repair_once_and_both_answer() {
+    let mut machine = Machine::new(5);
+    let object = Object::numbered(1, 100);
+    left_by_a_crash(&mut machine, &object);
+    let read_both = object.clone();
+    let found = machine.run(move |env| async move {
+        mark(&env, "/start");
+        let reader = |env: SimEnv, object: Object| async move {
+            let local = Local::open_reading(env, &repo(), waiting(Duration::from_secs(1)))
+                .await
+                .unwrap();
+            let found = read(&local, &object).await;
+            local.close().await.unwrap();
+            found
+        };
+        let found = tokio::join!(
+            reader(env.clone(), read_both.clone()),
+            reader(env.clone(), read_both)
+        );
+        mark(&env, "/end");
+        found
+    });
+    assert_eq!(found, (expected(&object), expected(&object)));
+    let events = between(&machine, "/start", "/end");
+    // One repair, by one of them, under the lock alone; no store open for reading meanwhile.
+    assert_eq!(opened_for_writing(&events).len(), 1, "{events:#?}");
+    check_lock_states(&events).unwrap();
+    // Both found what the crash left under a shared hold, and took the lock alone after it,
+    // one after the other.
+    let locks: Vec<String> = lock_events(&events)
+        .into_iter()
+        .map(|(_, said)| said)
+        .filter(|said| said.ends_with("taken"))
+        .collect();
+    assert_eq!(
+        locks,
+        [
+            "lock shared taken",
+            "lock shared taken",
+            "lock exclusive taken",
+            "lock exclusive taken"
+        ]
+    );
+}
+
+#[test]
+fn a_reader_that_repairs_holds_the_lock_alone_until_it_closes() {
+    let mut machine = Machine::new(6);
+    let object = Object::numbered(1, 100);
+    left_by_a_crash(&mut machine, &object);
+    let read_it = object.clone();
+    let found = machine.run(move |env| async move {
+        mark(&env, "/start");
+        let local = open_reading(&env).await.unwrap();
+        // Nobody else gets in, reader or writer, while it reads.
+        assert!(matches!(open(&env).await, Err(OpenError::Busy { .. })));
         assert!(matches!(
             open_reading(&env).await,
             Err(OpenError::Busy { .. })
         ));
-        reading.close().await.unwrap();
-        open(&env).await.unwrap().close().await.unwrap();
+        let found = read(&local, &read_it).await;
+        mark(&env, "/read");
+        local.close().await.unwrap();
+        mark(&env, "/end");
+        found
     });
+    assert_eq!(found, expected(&object));
+    let events = between(&machine, "/start", "/end");
+    let locks = lock_events(&events);
+    let said: Vec<&str> = locks.iter().map(|(_, said)| said.as_str()).collect();
+    assert_eq!(
+        said,
+        [
+            "lock shared taken",
+            "unlock shared",
+            "lock exclusive taken",
+            "lock exclusive refused",
+            "lock shared refused",
+            "unlock exclusive"
+        ],
+        "{events:#?}"
+    );
+    // The repair, then the reads, under the lock alone.
+    let read_at = support::find(&events, 0, "create_dir_all /read ").unwrap();
+    assert_eq!(opened_for_writing(&events).len(), 1, "{events:#?}");
+    assert!(locks[2].0 < opened_for_writing(&events)[0]);
+    assert!(locks[5].0 > read_at, "{events:#?}");
+    check_lock_states(&events).unwrap();
+}
+
+#[test]
+fn a_commit_between_a_readers_release_and_its_take_alone_is_in_its_answer() {
+    let mut machine = Machine::new(7);
+    let (object, later) = (Object::numbered(1, 100), Object::numbered(2, 100));
+    left_by_a_crash(&mut machine, &object);
+    let (read_it, put_it) = (object.clone(), later.clone());
+    let found = machine.run(move |env| async move {
+        mark(&env, "/start");
+        // Another reader holds the lock shared for the first 60 ms: the reader below takes
+        // it shared too, finds what the crash left, and can't take it alone until then.
+        let held = hold(&env, LockKind::Shared).await;
+        let wait = waiting(Duration::from_secs(1));
+        let reader = async {
+            let local = Local::open_reading(env.clone(), &repo(), wait.clone())
+                .await
+                .unwrap();
+            let found = (
+                read(&local, &read_it).await,
+                local.get(put_it.id).await.unwrap(),
+                local.record(b"j").await.unwrap(),
+            );
+            local.close().await.unwrap();
+            found
+        };
+        // A commit, started 20 ms in: it takes the lock alone at 70 ms, before the reader
+        // tries again at 100 ms.
+        let writer = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let local = Local::open(env.clone(), &repo(), wait.clone())
+                .await
+                .unwrap();
+            let (ty, id, bytes) = (put_it.ty, put_it.id, put_it.bytes.clone());
+            local.put(ty, id, bytes).await.unwrap();
+            local
+                .set_record(b"j".to_vec(), b"w".to_vec())
+                .await
+                .unwrap();
+            local.close().await.unwrap();
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drop(held);
+        };
+        let (found, (), ()) = tokio::join!(reader, writer, release);
+        mark(&env, "/end");
+        found
+    });
+    let (old, record) = expected(&object);
+    let new = Some(Stored {
+        ty: later.ty,
+        bytes: later.bytes.clone(),
+    });
+    assert_eq!(found, ((old, record), new, Some(b"w".to_vec())));
+    let events = between(&machine, "/start", "/end");
+    // The commit took the lock alone between the reader's release and its own take, and
+    // repaired; the reader, checking again, found nothing left to repair.
+    let taken: Vec<usize> = lock_events(&events)
+        .into_iter()
+        .filter(|(_, said)| said == "lock exclusive taken")
+        .map(|(at, _)| at)
+        .collect();
+    let writing = opened_for_writing(&events);
+    assert_eq!(taken.len(), 2, "{events:#?}");
+    assert_eq!(writing.len(), 1, "{events:#?}");
+    assert!(
+        taken[0] < writing[0] && writing[0] < taken[1],
+        "{events:#?}"
+    );
+    check_lock_states(&events).unwrap();
+}
+
+/// A repair whose last step the disk refuses: the entries of the objects past the index's
+/// mark, written as the store of objects closes, find the disk full. The metadata store
+/// stops, and closes as a crash would, still to repair: the opening fails by the disk,
+/// never as a damaged repository.
+#[test]
+fn a_repair_that_the_disk_stops_fails_by_the_disk() {
+    let mut machine = Machine::new(8);
+    machine.run(|env| async move {
+        let local = init(&env).await.unwrap();
+        let first = Object::numbered(1, 100);
+        local.put(first.ty, first.id, first.bytes).await.unwrap();
+        local.close().await.unwrap();
+        let local = open(&env).await.unwrap();
+        for n in 2..8 {
+            let object = Object::numbered(n, 300);
+            local.put(object.ty, object.id, object.bytes).await.unwrap();
+        }
+        // Held open when the power goes: the objects are past the index's mark.
+        std::mem::forget(local);
+    });
+    machine.crash();
+    let used = machine.run(|env| async move {
+        support::listing(env.fs(), &repo())
+            .into_iter()
+            .filter_map(|(_, _, bytes)| bytes)
+            .map(|bytes| bytes.len() as u64)
+            .sum::<u64>()
+    });
+    let full = DiskFaults {
+        capacity: Some(used),
+        ..DiskFaults::default()
+    };
+    machine.sim.set_disk_faults(support::HOST, full).unwrap();
+    let opened = machine.run(|env| async move { open_reading(&env).await.map(|_| ()) });
+    let error = opened.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            OpenError::Meta {
+                error: MetaError::Poisoned | MetaError::Io(_),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]

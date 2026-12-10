@@ -46,12 +46,18 @@ fn the_repository_keeps_its_promises_under_the_nemesis() {
                 && stats.conflicts > 2
                 && stats.checks > 3
                 && stats.reading_opens > 0
+                && stats.readers_at_once > 0
                 && stats.power_cuts > 3,
             "seed {seed}: the trial did too little: {stats:?}"
         );
         total += stats;
     }
     println!("{} seeds: {total:?}", seeds());
+    // About one seed in two has readers after a close known to be clean.
+    assert!(
+        total.quiet_sessions > 0,
+        "no readers after a clean close: {total:?}"
+    );
 }
 
 /// Fails unless the trial catches the deliberate bug `bug` within the seeds.

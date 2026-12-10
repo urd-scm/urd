@@ -19,6 +19,12 @@
 //! first opening makes the repository; an opening that finds none after it was made, or
 //! that fails other than by the disk, breaks the promises too.
 //!
+//! Readers, several at once, open the repository for reading and check it the same way at
+//! every boot, before the clients, and after every close of the repository. After a power
+//! cut they find it to repair, and one of them repairs it while the others wait. After a
+//! clean close, they must write nothing in the repository: the trace is marked around them,
+//! and checked once the trial ends.
+//!
 //! `URD_LOCAL_DIR_SYNC` says what a sync of a directory makes durable on the simulated
 //! disk: `journal` (the default) or `own` (see [`DirSync`]).
 
@@ -33,7 +39,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
-use urd_env::sim::{CrashMode, DirSync, DiskFaults, Sim, SimBuilder, SimEnv, SimRng, Trace};
+use urd_env::sim::{
+    CrashMode, DirSync, DiskFaults, EventKind, Sim, SimBuilder, SimEnv, SimRng, Trace,
+};
+use urd_env::{Env, Fs};
 use urd_local::{Bug, CallError, Local, OpenError, Options};
 use urd_meta::MetaError;
 use urd_store::{MemObjects, ObjectBackend, SetOnce, StoreError, Stored};
@@ -52,6 +61,14 @@ const KEYS: u64 = 12;
 const SEGMENT_SIZE: u64 = 16 << 10;
 /// How many of the newest objects count as recent.
 const RECENT: u64 = 24;
+/// The readers that open the repository at once.
+const READERS: usize = 3;
+/// How long a reader waits for the lock: while one of them repairs what a power cut left,
+/// the others wait for it.
+const READ_WAIT: Duration = Duration::from_secs(1);
+/// The least and the most time the clients run before the repository is closed, if no call
+/// failed first.
+const SESSION: (Duration, Duration) = (Duration::from_millis(5), Duration::from_millis(50));
 
 fn dir() -> PathBuf {
     PathBuf::from("/repo")
@@ -106,6 +123,10 @@ pub(crate) struct Stats {
     pub(crate) failed_opens: usize,
     /// Openings for reading, each checked.
     pub(crate) reading_opens: usize,
+    /// Shared holds of the lock taken while another was held: readers at the same time.
+    pub(crate) readers_at_once: usize,
+    /// Readers after a clean close, whose writes were checked: none.
+    pub(crate) quiet_sessions: usize,
     pub(crate) power_cuts: usize,
     pub(crate) restarts: usize,
     pub(crate) disk_faults: usize,
@@ -121,6 +142,8 @@ impl std::ops::AddAssign<&Stats> for Stats {
         self.checks += other.checks;
         self.failed_opens += other.failed_opens;
         self.reading_opens += other.reading_opens;
+        self.readers_at_once += other.readers_at_once;
+        self.quiet_sessions += other.quiet_sessions;
         self.power_cuts += other.power_cuts;
         self.restarts += other.restarts;
         self.disk_faults += other.disk_faults;
@@ -152,6 +175,11 @@ struct Record {
     sent: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
     /// The acknowledged calls, applied: objects and records.
     model: MemObjects,
+    /// The sessions of readers after a clean close, so far: each is marked in the trace.
+    sessions: u64,
+    /// How many times the nemesis set faults that make the disk fail, and whether it can
+    /// fail now.
+    disk: (u64, bool),
     violations: Vec<String>,
     stats: Stats,
 }
@@ -173,6 +201,16 @@ fn now<F: Future>(future: F) -> F::Output {
 impl Record {
     fn violation(&mut self, what: String) {
         self.violations.push(what);
+    }
+
+    /// Notes that the nemesis set the faults of the disk to `faults`.
+    fn set_disk(&mut self, faults: &DiskFaults) {
+        let faulty = faults.read_error > 0.0
+            || faults.write_error > 0.0
+            || faults.sync_error > 0.0
+            || faults.capacity.is_some();
+        let times = self.disk.0 + u64::from(faulty);
+        self.disk = (times, faulty);
     }
 
     /// The number of a recent object, from `draw`.
@@ -297,18 +335,100 @@ pub(crate) fn trial_of(seed: u64, bug: Option<Bug>) -> TrialOutcome {
     })
     .unwrap();
     let mut stats = Stats::default();
-    nemesis(&mut sim, &mut stats);
+    nemesis(&mut sim, &mut stats, &record);
     finish(&mut sim, &record);
     let simulated = sim.elapsed();
     let trace = sim.trace();
     let mut record = lock(&record);
     stats += &record.stats;
+    stats.readers_at_once = readers_at_once(&trace);
+    let sessions = record.sessions;
+    stats.quiet_sessions = check_quiet(&trace, sessions, &mut record.violations);
     TrialOutcome {
         violations: std::mem::take(&mut record.violations),
         trace,
         simulated,
         stats,
     }
+}
+
+/// The disk events of `trace`, faults included: an operation that the disk refused was
+/// asked all the same.
+fn disk_events(trace: &Trace) -> impl Iterator<Item = &str> {
+    trace
+        .events()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::Disk | EventKind::Fault))
+        .map(|event| event.detail.as_str())
+}
+
+/// How many times the lock of the repository was taken shared while another holder had it
+/// shared.
+fn readers_at_once(trace: &Trace) -> usize {
+    let path = dir().join(urd_local::LOCK_FILE).display().to_string();
+    let (taken, freed) = (
+        format!("lock {path} shared -> taken "),
+        format!("unlock {path} shared "),
+    );
+    let mut held = BTreeSet::new();
+    let mut at_once = 0;
+    for event in disk_events(trace) {
+        if let Some(number) = event.strip_prefix(&taken) {
+            if !held.is_empty() {
+                at_once += 1;
+            }
+            held.insert(number.to_owned());
+        } else if let Some(number) = event.strip_prefix(&freed) {
+            held.remove(number);
+        }
+    }
+    at_once
+}
+
+/// The mark of the trace at the end `end` (`from` or `to`) of the session of readers `n`.
+fn session_mark(n: u64, end: &str) -> PathBuf {
+    PathBuf::from(format!("/marks/{n}-{end}"))
+}
+
+/// Checks that the readers of each of the first `sessions` sessions after a clean close
+/// wrote nothing in the repository, and returns how many sessions were checked: those whose
+/// two marks the disk made, in one life of the host.
+fn check_quiet(trace: &Trace, sessions: u64, violations: &mut Vec<String>) -> usize {
+    let events: Vec<&str> = disk_events(trace).collect();
+    let made = |n: u64, end: &str| {
+        let mark = format!("create_dir_all {} -> ok", session_mark(n, end).display());
+        events.iter().position(|event| *event == mark)
+    };
+    let inside = dir().display().to_string();
+    let changes = [
+        "write ",
+        "set_len ",
+        "sync ",
+        "sync_dir ",
+        "rename ",
+        "remove_",
+        "create_dir_all ",
+    ];
+    let mut checked = 0;
+    for n in 1..=sessions {
+        let (Some(from), Some(to)) = (made(n, "from"), made(n, "to")) else {
+            continue;
+        };
+        checked += 1;
+        let written: Vec<&str> = events[from + 1..to]
+            .iter()
+            .filter(|event| {
+                changes.iter().any(|change| event.starts_with(change)) && event.contains(&inside)
+            })
+            .copied()
+            .collect();
+        if !written.is_empty() {
+            violations.push(format!(
+                "readers after a clean close wrote, in session {n}: {written:?}"
+            ));
+        }
+    }
+    checked
 }
 
 /// The bytes of the files of the repository on the disk of the host, roughly: its
@@ -342,10 +462,10 @@ fn healthy() -> DiskFaults {
 
 /// Cuts the power, restarts, and makes the disk fail and fill, at moments of the seed, for
 /// [`DURATION`].
-fn nemesis(sim: &mut Sim<'_>, stats: &mut Stats) {
+fn nemesis(sim: &mut Sim<'_>, stats: &mut Stats, record: &Shared) {
     let mut rng = sim.rng("nemesis");
     let mut faults = healthy();
-    sim.set_disk_faults(HOST, faults.clone()).unwrap();
+    set_faults(sim, record, &faults);
     while sim.elapsed() < DURATION {
         let pause = rng.duration(Duration::from_millis(1), Duration::from_millis(40));
         sim.run_for(pause).unwrap();
@@ -356,7 +476,7 @@ fn nemesis(sim: &mut Sim<'_>, stats: &mut Stats) {
                 } else {
                     CrashMode::AnySubset
                 };
-                sim.set_disk_faults(HOST, faults.clone()).unwrap();
+                set_faults(sim, record, &faults);
                 sim.crash(HOST).unwrap();
                 sim.restart(HOST).unwrap();
                 stats.power_cuts += 1;
@@ -372,12 +492,12 @@ fn nemesis(sim: &mut Sim<'_>, stats: &mut Stats) {
                     1 => faults.write_error = p,
                     _ => faults.sync_error = p,
                 }
-                sim.set_disk_faults(HOST, faults.clone()).unwrap();
+                set_faults(sim, record, &faults);
                 stats.disk_faults += 1;
             }
             9 => {
                 faults.capacity = Some(used(sim) + rng.below(64 << 10));
-                sim.set_disk_faults(HOST, faults.clone()).unwrap();
+                set_faults(sim, record, &faults);
                 stats.disk_faults += 1;
             }
             10..=14 => {
@@ -385,18 +505,24 @@ fn nemesis(sim: &mut Sim<'_>, stats: &mut Stats) {
                     crash_mode: faults.crash_mode,
                     ..healthy()
                 };
-                sim.set_disk_faults(HOST, faults.clone()).unwrap();
+                set_faults(sim, record, &faults);
             }
             _ => {}
         }
     }
 }
 
+/// Sets the faults of the disk, and notes them in `record`.
+fn set_faults(sim: &mut Sim<'_>, record: &Shared, faults: &DiskFaults) {
+    sim.set_disk_faults(HOST, faults.clone()).unwrap();
+    lock(record).set_disk(faults);
+}
+
 /// Heals the disk, cuts the power one last time so that nothing more is answered, and
 /// waits for the repository to open again and be checked.
 fn finish(sim: &mut Sim<'_>, record: &Shared) {
     lock(record).phase = Phase::Finishing;
-    sim.set_disk_faults(HOST, healthy()).unwrap();
+    set_faults(sim, record, &healthy());
     sim.crash(HOST).unwrap();
     sim.restart(HOST).unwrap();
     let deadline = sim.elapsed() + Duration::from_secs(10);
@@ -410,44 +536,102 @@ fn finish(sim: &mut Sim<'_>, record: &Shared) {
     }
 }
 
-/// The software of the host, at each boot: opens the repository (makes it the first
-/// time), checks it, runs the clients until one fails, closes it, and again.
+/// The software of the host, at each boot: readers may check the repository first; then it
+/// opens it (makes it the first time), checks it unless the readers did, runs the clients
+/// until one fails or their time is up, closes it, and again, with readers after each close.
 async fn run_host(
     env: SimEnv,
     options: Options,
     record: Shared,
     rng: Arc<Mutex<SimRng>>,
 ) -> std::io::Result<()> {
-    // What a command that only reads finds first at the last boot, which follows a power
-    // cut: everything acknowledged, the repository repaired first. At the last boot only,
-    // so that the clients keep their share of the trial's time. Its check stands for the
-    // first opening for writing after it, of the same disk: nothing was written between.
-    // Tried even if no making was answered: the answer may be what the power cut took.
-    let mut checked = false;
-    let reading = lock(&record).phase == Phase::Finishing;
-    if reading && let Some(local) = open_reading(&env, &options, &record).await {
-        checked = check(&local, &record).await;
-        let _ = local.close().await;
-    }
+    // What commands that only read find first at a boot, which follows a power cut or a
+    // restart: everything acknowledged, the repository repaired first by one of them. At the
+    // last boot, theirs is the check that counts. Their check stands for the first opening
+    // for writing after it, of the same disk: nothing was written between. Tried even if no
+    // making was answered: the answer may be what the power cut took. At half the boots
+    // only, and always at the last: the readers that wait for the one that repairs wait
+    // whole retries of the lock, time that the clients lose.
+    let last = lock(&record).phase == Phase::Finishing;
+    let mut read = last || lock_rng(&rng).chance(0.25);
+    let mut clean = false;
     loop {
+        let checked = read && read_together(&env, &options, &record, clean).await;
+        // The disk as the session starts: a close is known clean only if it could not fail
+        // meanwhile, as a store that the disk stopped closes as a crash would, without an
+        // error.
+        let disk = lock(&record).disk;
         let Some(local) = open_or_make(&env, &options, &record).await else {
-            checked = false;
+            (read, clean) = (false, false);
             tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
         };
-        let checked = std::mem::take(&mut checked) || check(&local, &record).await;
+        let checked = checked || check(&local, &record).await;
         if checked && lock(&record).phase == Phase::Chaos {
             let mut clients = JoinSet::new();
             for _ in 0..CLIENTS {
                 clients.spawn(run_client(local.clone(), record.clone(), rng.clone()));
             }
-            // A client returns once a call failed.
-            let _ = clients.join_next().await;
+            // A client returns once a call failed. The time is up sooner or later, so that
+            // some closes are clean, and readers follow them.
+            let session = lock_rng(&rng).duration(SESSION.0, SESSION.1);
+            tokio::select! {
+                biased;
+                _ = clients.join_next() => {}
+                () = tokio::time::sleep(session) => {}
+            }
             clients.shutdown().await;
         }
-        let _ = local.close().await;
+        let closed = local.close().await.is_ok();
+        clean = closed && !disk.1 && lock(&record).disk == disk;
+        read = closed;
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+}
+
+/// [`READERS`] readers at once, each of which opens the repository for reading, checks it,
+/// and closes it: whether one of them checked it. After a clean close (`clean`), the trace
+/// is marked around them, so that the end of the trial checks that they wrote nothing.
+async fn read_together(env: &SimEnv, options: &Options, record: &Shared, clean: bool) -> bool {
+    let session = clean.then(|| {
+        let mut record = lock(record);
+        record.sessions += 1;
+        record.sessions
+    });
+    if let Some(n) = session {
+        mark(env, session_mark(n, "from")).await;
+    }
+    let options = options.clone().with_lock_wait(READ_WAIT);
+    let mut readers = JoinSet::new();
+    for _ in 0..READERS {
+        readers.spawn(read_once(env.clone(), options.clone(), record.clone()));
+    }
+    let mut checked = false;
+    while let Some(done) = readers.join_next().await {
+        checked |= done.unwrap_or(false);
+    }
+    if let Some(n) = session {
+        mark(env, session_mark(n, "to")).await;
+    }
+    checked
+}
+
+/// A reader: opens the repository for reading, checks it, and closes it. Whether it
+/// checked it.
+async fn read_once(env: SimEnv, options: Options, record: Shared) -> bool {
+    let Some(local) = open_reading(&env, &options, &record).await else {
+        return false;
+    };
+    let checked = check(&local, &record).await;
+    let _ = local.close().await;
+    checked
+}
+
+/// Marks the trace with a directory made at `path`. A mark that the disk refuses is no
+/// mark: what it would have marked is not checked.
+async fn mark(env: &SimEnv, path: PathBuf) {
+    let fs = env.fs().clone();
+    let _ = env.blocking(move || fs.create_dir_all(&path)).await;
 }
 
 /// Opens the repository, or makes it if there is none and none was made: `None` if the

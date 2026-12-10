@@ -1,6 +1,6 @@
 //! The lock of a repository: taken before anything else is read, held until the close or
 //! the last clone, waited for if asked, freed by a crash, and freed only once both stores
-//! are closed.
+//! are closed. Shared by the openings for reading, alone for every other.
 
 #![allow(
     clippy::unwrap_used,
@@ -15,13 +15,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use support::{
-    Machine, Object, find, in_sim, init, mark, open, remove_tree, repo, runtime, scratch_dir,
+    Machine, Object, find, in_sim, init, lock_events, mark, open, open_reading, remove_tree, repo,
+    runtime, scratch_dir,
 };
 use tokio::time::Instant;
 use urd_env::RealEnv;
 use urd_env::sim::SimEnv;
 use urd_local::{Bug, LOCK_RETRY, Local, OpenError, Options};
-use urd_store::ObjectBackend;
+use urd_store::{ObjectBackend, Stored};
 
 type Held = Rc<RefCell<Option<Local<SimEnv>>>>;
 
@@ -267,6 +268,163 @@ fn a_refused_open_touches_neither_store() {
         }
         drop(holder);
     }
+}
+
+#[test]
+fn two_openings_for_reading_hold_the_lock_at_once() {
+    let mut machine = Machine::new(1);
+    let from = machine.events();
+    let object = Object::numbered(1, 100);
+    let expected = Some(Stored {
+        ty: object.ty,
+        bytes: object.bytes.clone(),
+    });
+    let found = machine.run(move |env| async move {
+        let local = init(&env).await.unwrap();
+        local.put(object.ty, object.id, object.bytes).await.unwrap();
+        local.close().await.unwrap();
+        mark(&env, "/start");
+        let first = open_reading(&env).await.unwrap();
+        let second = open_reading(&env).await.unwrap();
+        // Both answer while both are open.
+        let found = (
+            first.get(object.id).await.unwrap(),
+            second.get(object.id).await.unwrap(),
+        );
+        first.close().await.unwrap();
+        second.close().await.unwrap();
+        mark(&env, "/end");
+        found
+    });
+    assert_eq!(found, (expected.clone(), expected));
+    let locks: Vec<String> = lock_events(&between_marks(&machine, from))
+        .into_iter()
+        .map(|(_, said)| said)
+        .collect();
+    assert_eq!(
+        locks,
+        [
+            "lock shared taken",
+            "lock shared taken",
+            "unlock shared",
+            "unlock shared"
+        ]
+    );
+}
+
+#[test]
+fn an_open_or_an_init_while_a_reader_holds_the_lock_is_busy_or_waits() {
+    in_sim(1, |env| async move {
+        init(&env).await.unwrap().close().await.unwrap();
+        let reader = open_reading(&env).await.unwrap();
+        let start = Instant::now();
+        let error = open(&env).await.unwrap_err();
+        assert!(is_busy(&error), "{error:?}");
+        let error = init(&env).await.unwrap_err();
+        assert!(is_busy(&error), "{error:?}");
+        assert!(start.elapsed() < Duration::from_millis(10));
+        let start = Instant::now();
+        let closing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            reader.close().await.unwrap();
+        });
+        let writer = Local::open(env.clone(), &repo(), waiting(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        let took = start.elapsed();
+        closing.await.unwrap();
+        // Tried at 0, 50, 100 and 150 ms.
+        assert!(
+            took >= 3 * LOCK_RETRY && took < 3 * LOCK_RETRY + Duration::from_millis(10),
+            "{took:?}"
+        );
+        writer.close().await.unwrap();
+    });
+}
+
+#[test]
+fn an_opening_for_reading_while_a_writer_holds_the_lock_is_busy_or_waits() {
+    in_sim(1, |env| async move {
+        let writer = init(&env).await.unwrap();
+        let start = Instant::now();
+        let error = open_reading(&env).await.unwrap_err();
+        assert!(is_busy(&error), "{error:?}");
+        assert!(start.elapsed() < Duration::from_millis(10));
+        let start = Instant::now();
+        let closing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            writer.close().await.unwrap();
+        });
+        let reader = Local::open_reading(env.clone(), &repo(), waiting(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        let took = start.elapsed();
+        closing.await.unwrap();
+        assert!(
+            took >= 3 * LOCK_RETRY && took < 3 * LOCK_RETRY + Duration::from_millis(10),
+            "{took:?}"
+        );
+        reader.close().await.unwrap();
+    });
+}
+
+#[test]
+fn an_opening_for_reading_takes_the_lock_shared_before_anything_else_is_read() {
+    let mut machine = Machine::new(1);
+    let from = machine.events();
+    machine.run(|env| async move {
+        init(&env).await.unwrap().close().await.unwrap();
+        mark(&env, "/start");
+        open_reading(&env).await.unwrap().close().await.unwrap();
+        mark(&env, "/end");
+    });
+    let events = between_marks(&machine, from);
+    let inside = format!("{}", repo().join("x").display());
+    let inside = inside.trim_end_matches('x');
+    let first_inside = events.iter().find(|event| event.contains(inside)).unwrap();
+    assert!(
+        first_inside.starts_with(&format!("lock {} shared", lock_path())),
+        "{events:#?}"
+    );
+}
+
+#[test]
+fn readers_share_the_lock_and_exclude_writers_on_a_real_disk() {
+    let env = RealEnv::new();
+    let scratch = scratch_dir(&env);
+    let dir = scratch.join("repo");
+    let busy = |opened: Result<Local<RealEnv>, OpenError>| {
+        assert!(matches!(opened, Err(OpenError::Busy { .. })), "{opened:?}");
+    };
+    runtime().block_on(async {
+        let reading = || Local::open_reading(env.clone(), &dir, Options::default());
+        Local::init(env.clone(), &dir, Options::default())
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        // Two readers of one process, each through a handle of its own.
+        let first = reading().await.unwrap();
+        let second = reading().await.unwrap();
+        busy(Local::open(env.clone(), &dir, Options::default()).await);
+        busy(Local::init(env.clone(), &dir, Options::default()).await);
+        first.close().await.unwrap();
+        busy(Local::open(env.clone(), &dir, Options::default()).await);
+        // A writer that waits gets in once the last reader closes.
+        let writing = Local::open(env.clone(), &dir, waiting(Duration::from_secs(10)));
+        let (writer, closed) = tokio::join!(writing, async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            second.close().await
+        });
+        closed.unwrap();
+        let writer = writer.unwrap();
+        // And a reader is busy while it holds the lock.
+        busy(reading().await);
+        writer.close().await.unwrap();
+        reading().await.unwrap().close().await.unwrap();
+    });
+    remove_tree(&env, &scratch);
 }
 
 #[test]
