@@ -20,6 +20,21 @@ pub(crate) fn truth<F: Fs>(
     filter: &dyn Filter,
     admin: &str,
 ) -> io::Result<BTreeMap<RepoPath, FileState>> {
+    truth_ignoring(fs, root, base, filter, admin, None)
+}
+
+/// The same, and what the base lacks is left out too where the files named `ignore` say,
+/// in the directory that holds them or any below. They are read as lists of names, a line
+/// each, blank lines and comments apart: so they must hold only names of files, without
+/// any character a pattern reads otherwise, and with no directory of those names.
+pub(crate) fn truth_ignoring<F: Fs>(
+    fs: &F,
+    root: &Path,
+    base: &MemBase,
+    filter: &dyn Filter,
+    admin: &str,
+    ignore: Option<&str>,
+) -> io::Result<BTreeMap<RepoPath, FileState>> {
     let files = base.files();
     let mut held: BTreeSet<RepoPath> = BTreeSet::new();
     for path in files.keys() {
@@ -30,40 +45,109 @@ pub(crate) fn truth<F: Fs>(
         }
     }
     let mut out = BTreeMap::new();
-    walk(fs, root, None, &files, &held, filter, admin, &mut out)?;
+    let mut walk = Walk {
+        files: &files,
+        held: &held,
+        filter,
+        admin,
+        ignore,
+        ignored: Vec::new(),
+    };
+    walk.dir(fs, root, None, &mut out)?;
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments, reason = "a plain recursive walk")]
-fn walk<F: Fs>(
-    fs: &F,
-    dir: &Path,
-    at: Option<&RepoPath>,
-    files: &BTreeMap<RepoPath, FileState>,
-    held: &BTreeSet<RepoPath>,
-    filter: &dyn Filter,
-    admin: &str,
-    out: &mut BTreeMap<RepoPath, FileState>,
-) -> io::Result<()> {
-    for entry in fs.read_dir(dir)? {
-        let name = entry.name.to_str().unwrap();
-        if at.is_none() && name == admin {
-            continue;
-        }
-        let path = match at {
-            Some(at) => RepoPath::new(format!("{at}/{name}")).unwrap(),
-            None => RepoPath::new(name).unwrap(),
+/// What a walk of the working copy needs as it goes down.
+struct Walk<'a> {
+    files: &'a BTreeMap<RepoPath, FileState>,
+    held: &'a BTreeSet<RepoPath>,
+    filter: &'a dyn Filter,
+    admin: &'a str,
+    ignore: Option<&'a str>,
+    /// The names that the ignore files of the directories above leave out, and the one's of
+    /// the directory walked.
+    ignored: Vec<BTreeSet<String>>,
+}
+
+impl Walk<'_> {
+    /// The names that the ignore file of `dir` leaves out, if it has one that applies.
+    fn ignore_file<F: Fs>(&self, fs: &F, dir: &Path) -> io::Result<BTreeSet<String>> {
+        let Some(name) = self.ignore else {
+            return Ok(BTreeSet::new());
         };
-        let sys = dir.join(&entry.name);
-        let found = fs.metadata(&sys)?;
-        let is_dir = found.kind == EntryKind::Dir;
-        if !held.contains(&path) && filter.excludes(&path, is_dir) {
-            continue;
+        let path = dir.join(name);
+        match fs.metadata(&path) {
+            Ok(found) if found.kind == EntryKind::File => {}
+            _ => return Ok(BTreeSet::new()),
         }
+        let file = fs.open(&path, &OpenOptions::read_only())?;
+        let mut bytes = vec![0; usize::try_from(file.len()?).unwrap()];
+        file.read_exact_at(&mut bytes, 0)?;
+        let text = String::from_utf8(bytes).unwrap();
+        Ok(text
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn dir<F: Fs>(
+        &mut self,
+        fs: &F,
+        dir: &Path,
+        at: Option<&RepoPath>,
+        out: &mut BTreeMap<RepoPath, FileState>,
+    ) -> io::Result<()> {
+        let names = self.ignore_file(fs, dir)?;
+        self.ignored.push(names);
+        let walked = self.entries(fs, dir, at, out);
+        self.ignored.pop();
+        walked
+    }
+
+    fn entries<F: Fs>(
+        &mut self,
+        fs: &F,
+        dir: &Path,
+        at: Option<&RepoPath>,
+        out: &mut BTreeMap<RepoPath, FileState>,
+    ) -> io::Result<()> {
+        let (files, held, filter, admin) = (self.files, self.held, self.filter, self.admin);
+        for entry in fs.read_dir(dir)? {
+            let name = entry.name.to_str().unwrap();
+            if at.is_none() && name == admin {
+                continue;
+            }
+            let path = match at {
+                Some(at) => RepoPath::new(format!("{at}/{name}")).unwrap(),
+                None => RepoPath::new(name).unwrap(),
+            };
+            let sys = dir.join(&entry.name);
+            let found = fs.metadata(&sys)?;
+            let is_dir = found.kind == EntryKind::Dir;
+            let ignored = self.ignored.iter().any(|names| names.contains(name));
+            if !held.contains(&path) && (filter.excludes(&path, is_dir) || ignored) {
+                continue;
+            }
+            self.entry(fs, &sys, &path, &found, files, out)?;
+        }
+        Ok(())
+    }
+
+    fn entry<F: Fs>(
+        &mut self,
+        fs: &F,
+        sys: &Path,
+        path: &RepoPath,
+        found: &urd_env::Metadata,
+        files: &BTreeMap<RepoPath, FileState>,
+        out: &mut BTreeMap<RepoPath, FileState>,
+    ) -> io::Result<()> {
+        let path = path.clone();
         match found.kind {
-            EntryKind::Dir => walk(fs, &sys, Some(&path), files, held, filter, admin, out)?,
+            EntryKind::Dir => self.dir(fs, sys, Some(&path), out)?,
             EntryKind::Symlink => {
-                let target = fs.read_link(&sys)?;
+                let target = fs.read_link(sys)?;
                 let text = target.to_str().unwrap();
                 let text = if cfg!(windows) {
                     text.replace('\\', "/")
@@ -73,7 +157,7 @@ fn walk<F: Fs>(
                 out.insert(path, FileState::of(text.as_bytes(), FileKind::Symlink));
             }
             EntryKind::File => {
-                let file = fs.open(&sys, &OpenOptions::read_only())?;
+                let file = fs.open(sys, &OpenOptions::read_only())?;
                 let mut bytes = vec![0; usize::try_from(file.len()?).unwrap()];
                 file.read_exact_at(&mut bytes, 0)?;
                 let base_kind = files.get(&path).map(|state| state.kind);
@@ -89,8 +173,8 @@ fn walk<F: Fs>(
             }
             EntryKind::Other => panic!("the tests make no special files here"),
         }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The changes from `base` to `truth`, in the order of paths.

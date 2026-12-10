@@ -8,15 +8,18 @@
 //! - The *user* edits files from the seed, in bursts with pauses between: creates,
 //!   overwrites (with the same length), truncates, renames, removes, makes links, flips the
 //!   executable bit, writes several files of one length at once, renames one of those over
-//!   another, and turns a directory into a file and back. She often edits the same file
-//!   again and again.
+//!   another, turns a directory into a file and back, empties a directory, and writes or
+//!   removes ignore files, of names that are never directories. She often edits the same
+//!   file again and again.
 //! - The *system* stands for the operating system: every 5 to 20 seconds it syncs every
 //!   file and directory, so each change is on the disk within some thirty seconds. Nothing
 //!   else syncs the user's files.
 //! - The *command* runs whenever the machine starts, before she edits anything, then at
 //!   times from the seed, half of them right after an edit: it loads the cache, asks for
-//!   the status and saves the cache. Most times it asks the user to wait meanwhile;
-//!   sometimes it commits, and the base becomes what the disk holds.
+//!   the status and saves the cache, with no sync. Most times it asks the user to wait
+//!   meanwhile; sometimes it commits, and the base becomes what the disk holds, the head; and
+//!   sometimes it asks for the status against an older commit, which records nothing of
+//!   that base in the cache.
 //! - The *nemesis* cuts the power in both crash modes, at times from the seed or right
 //!   after the user's next overwrite, restarts the process, makes the disk fail for a
 //!   while, and flips bytes of the cache file.
@@ -27,9 +30,11 @@
 //!   blocking work;
 //! - a status never fails while the disk is healthy;
 //! - the cache loads as the last one saved, or one whose save was under way or failed, or
-//!   as an empty one only if none was saved yet or a byte of it was flipped since;
-//! - at the end, with everything settled, a status reads no file; on a system that can't
-//!   tell its boot, it trusts none.
+//!   as an empty one only if none was saved yet or a byte of it was flipped since; after a
+//!   power cut since the last save, as any one ever saved, or an empty one, as a save syncs
+//!   nothing;
+//! - at the end, with everything settled, a status reads no file but the ignore files; on a
+//!   system that can't tell its boot, it trusts none.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -67,6 +72,12 @@ const DIRS: [&str; 5] = ["", "a", "a/b", "tmp", "gen"];
 const GEN: usize = 4;
 /// The paths that are a file at times and a directory at others.
 const SWAPS: [&str; 3] = ["c", "x", "a/b"];
+/// The directories the user empties.
+const EMPTIED: [&str; 4] = ["a", "a/b", "tmp", "gen"];
+/// Where the user writes ignore files, and what they hold: names that are never
+/// directories, so that the comparison of the tests reads them as names.
+const IGNORED: [&str; 2] = ["", "a"];
+const IGNORE_TEXTS: [&str; 5] = ["", "f2\n", "l1\n", "f1\nl1\n", "# f2\nf2\n"];
 /// The targets of the user's links: files, directories, and nothing.
 const TARGETS: [&str; 6] = ["f1", "a", "a/b", "../f2", "b", "nowhere"];
 /// The lengths of what the user writes: several cross a sector.
@@ -111,8 +122,10 @@ struct Log {
     system: SimRng,
     bug: Bug,
     setup: Setup,
-    /// The base the statuses compare with: the last commit.
+    /// The base the statuses compare with: the last commit, the head.
     base: MemBase,
+    /// The commits before it, the oldest first.
+    history: Vec<MemBase>,
     /// An edit is in flight.
     editing: bool,
     /// The command asked the user to wait.
@@ -129,6 +142,11 @@ struct Log {
     saved: Option<StatCache>,
     /// Caches whose save began since, and may have reached the disk.
     attempts: Vec<StatCache>,
+    /// Every cache whose save began, since the start.
+    ever: Vec<StatCache>,
+    /// The power was cut since the last save that completed: the file may be any cache
+    /// saved before, or none.
+    cut_since_save: bool,
     /// A byte of the cache file was flipped since the last save.
     flipped: bool,
     /// How many times the disk broke, and how many times it healed: it has faults while
@@ -140,9 +158,13 @@ struct Log {
     checked: u64,
     read: u64,
     trusted: u64,
+    /// Directories found level with the base again.
+    level: u64,
     crashes: u64,
     flips: u64,
     commits: u64,
+    /// Statuses against an older commit.
+    others: u64,
     violations: Vec<String>,
 }
 
@@ -162,9 +184,11 @@ pub(crate) struct Outcome {
     pub(crate) checked: u64,
     pub(crate) read: u64,
     pub(crate) trusted: u64,
+    pub(crate) level: u64,
     pub(crate) crashes: u64,
     pub(crate) flips: u64,
     pub(crate) commits: u64,
+    pub(crate) others: u64,
     pub(crate) simulated: Duration,
 }
 
@@ -267,6 +291,7 @@ pub(crate) fn trial(seed: u64, setup: Setup, bug: Bug) -> Result<Outcome, SimErr
         bug,
         setup,
         base: MemBase::new(),
+        history: Vec::new(),
         editing: false,
         quiet: false,
         edits: 0,
@@ -276,6 +301,8 @@ pub(crate) fn trial(seed: u64, setup: Setup, bug: Bug) -> Result<Outcome, SimErr
         generated: 0,
         saved: None,
         attempts: Vec::new(),
+        ever: Vec::new(),
+        cut_since_save: false,
         flipped: false,
         heals: 0,
         breaks: 0,
@@ -284,9 +311,11 @@ pub(crate) fn trial(seed: u64, setup: Setup, bug: Bug) -> Result<Outcome, SimErr
         checked: 0,
         read: 0,
         trusted: 0,
+        level: 0,
         crashes: 0,
         flips: 0,
         commits: 0,
+        others: 0,
         violations: Vec::new(),
     }));
     let shared = log.clone();
@@ -321,9 +350,11 @@ pub(crate) fn trial(seed: u64, setup: Setup, bug: Bug) -> Result<Outcome, SimErr
         checked: log.checked,
         read: log.read,
         trusted: log.trusted,
+        level: log.level,
         crashes: log.crashes,
         flips: log.flips,
         commits: log.commits,
+        others: log.others,
         simulated: sim.elapsed(),
     })
 }
@@ -344,7 +375,7 @@ async fn machine(env: SimEnv, log: Shared) -> io::Result<()> {
     })
     .await?;
     // When the machine starts again, she first asks what it holds.
-    run(&env, &log, true, false).await;
+    run(&env, &log, true, false, false).await;
     tokio::spawn(system(env.clone(), log.clone()));
     tokio::spawn(user(env.clone(), log.clone()));
     command(env, log).await
@@ -427,6 +458,15 @@ enum Edit {
     Replace {
         dir: usize,
     },
+    /// Removes everything in a directory, and leaves it.
+    Empty {
+        dir: usize,
+    },
+    /// Writes an ignore file, or removes it.
+    Ignore {
+        dir: usize,
+        text: Option<usize>,
+    },
 }
 
 impl Edit {
@@ -473,10 +513,22 @@ impl Edit {
                 len,
                 seed,
             },
-            45..=47 => Self::Swap {
+            45..=46 => Self::Swap {
                 path: rng.index(SWAPS.len()),
                 seed,
             },
+            47 => {
+                if rng.chance(0.3) {
+                    Self::Empty {
+                        dir: rng.index(EMPTIED.len()),
+                    }
+                } else {
+                    Self::Ignore {
+                        dir: rng.index(IGNORED.len()),
+                        text: rng.chance(0.8).then(|| rng.index(IGNORE_TEXTS.len())),
+                    }
+                }
+            }
             _ => Self::Replace {
                 dir: if rng.chance(0.5) { GEN } else { generated },
             },
@@ -589,6 +641,20 @@ fn apply<F: Fs>(fs: &F, edit: &Edit) -> io::Result<()> {
             let dir = at(DIRS[dir]);
             fs.rename(&dir.join("f2"), &dir.join("f1"))
         }
+        Edit::Empty { dir } => {
+            let dir = at(EMPTIED[dir]);
+            for entry in fs.read_dir(&dir)? {
+                remove_tree(fs, &dir.join(&entry.name))?;
+            }
+            Ok(())
+        }
+        Edit::Ignore { dir, text } => {
+            let path = at(IGNORED[dir]).join(".urdignore");
+            match text {
+                Some(text) => write(fs, &path, IGNORE_TEXTS[text].as_bytes()),
+                None => fs.remove_file(&path),
+            }
+        }
     }
 }
 
@@ -615,7 +681,10 @@ async fn user(env: SimEnv, log: Shared) {
                 | Edit::Link { path, .. }
                 | Edit::Executable { path, .. } => log.last = path,
                 Edit::Generate { dir, .. } => log.generated = dir,
-                Edit::Swap { .. } | Edit::Replace { .. } => {}
+                Edit::Swap { .. }
+                | Edit::Replace { .. }
+                | Edit::Empty { .. }
+                | Edit::Ignore { .. } => {}
             }
             (wait, edit)
         };
@@ -650,7 +719,8 @@ fn faulty_since(log: &Log, mark: (u64, u64)) -> bool {
 }
 
 /// The truth about the working copy, read in one piece of blocking work: what the disk
-/// holds, as a status must see it against `base`. `None` if the disk failed.
+/// holds, as a status must see it against `base`, with the filter and the ignore files if
+/// `filtered`, or everything. `None` if the disk failed.
 async fn truth(
     env: &SimEnv,
     base: &MemBase,
@@ -658,8 +728,12 @@ async fn truth(
 ) -> Option<BTreeMap<RepoPath, FileState>> {
     let (fs, base) = (env.fs().clone(), base.clone());
     env.blocking(move || {
-        let filter: &dyn urd_wc::Filter = if filtered { &filter } else { &ExcludeNothing };
-        oracle::truth(&fs, Path::new(ROOT), &base, filter, ADMIN).ok()
+        let (filter, ignore): (&dyn urd_wc::Filter, _) = if filtered {
+            (&filter, Some(".urdignore"))
+        } else {
+            (&ExcludeNothing, None)
+        };
+        oracle::truth_ignoring(&fs, Path::new(ROOT), &base, filter, ADMIN, ignore).ok()
     })
     .await
 }
@@ -668,7 +742,7 @@ async fn truth(
 /// as a person does, within 300 ms of an edit.
 async fn command(env: SimEnv, log: Shared) -> io::Result<()> {
     loop {
-        let (wait, after_edit, quiet, commit, phase) = {
+        let (wait, after_edit, quiet, commit, other, phase) = {
             let mut log = lock(&log);
             let after_edit = log.command.chance(0.5);
             let wait = if after_edit {
@@ -678,7 +752,8 @@ async fn command(env: SimEnv, log: Shared) -> io::Result<()> {
             };
             let quiet = log.command.chance(0.7);
             let commit = log.command.chance(0.1);
-            (wait, after_edit, quiet, commit, log.phase)
+            let other = log.command.chance(0.15);
+            (wait, after_edit, quiet, commit, other, log.phase)
         };
         match phase {
             Phase::Chaos => {}
@@ -697,7 +772,7 @@ async fn command(env: SimEnv, log: Shared) -> io::Result<()> {
                 tokio::time::sleep(ms(10)).await;
             }
         }
-        run(&env, &log, quiet, commit).await;
+        run(&env, &log, quiet, commit, other).await;
         lock(&log).quiet = false;
     }
 }
@@ -709,8 +784,10 @@ async fn load(env: &SimEnv, log: &Shared) -> Option<StatCache> {
         .await
         .ok()?;
     let mut log = lock(log);
-    let known = log.saved.as_ref() == Some(&cache) || log.attempts.contains(&cache);
-    let empty_allowed = log.saved.is_none() || log.flipped;
+    let known = log.saved.as_ref() == Some(&cache)
+        || log.attempts.contains(&cache)
+        || log.cut_since_save && log.ever.contains(&cache);
+    let empty_allowed = log.saved.is_none() || log.flipped || log.cut_since_save;
     if !(known || cache.is_empty() && empty_allowed) {
         let what = format!(
             "status {}: the cache loaded with {} entries is none that was saved",
@@ -724,20 +801,19 @@ async fn load(env: &SimEnv, log: &Shared) -> Option<StatCache> {
 
 /// Saves the cache.
 async fn save(env: &SimEnv, log: &Shared, cache: StatCache) {
-    let bug = {
+    {
         let mut log = lock(log);
         log.attempts.push(cache.clone());
-        log.bug
-    };
-    if cache
-        .save_with_bug(env, Path::new(CACHE), bug)
-        .await
-        .is_ok()
-    {
+        if !log.ever.contains(&cache) {
+            log.ever.push(cache.clone());
+        }
+    }
+    if cache.save(env, Path::new(CACHE)).await.is_ok() {
         let mut log = lock(log);
         log.saved = Some(cache);
         log.attempts.clear();
         log.flipped = false;
+        log.cut_since_save = false;
     }
 }
 
@@ -748,12 +824,17 @@ async fn status_checked(
     log: &Shared,
     cache: &mut StatCache,
     quiet: bool,
+    other: Option<usize>,
 ) -> Option<Status> {
     let (base, bug, edits, mark, clock) = {
         let mut log = lock(log);
         log.statuses += 1;
+        let base = match other {
+            Some(back) => log.history[log.history.len() - 1 - back].clone(),
+            None => log.base.clone(),
+        };
         (
-            log.base.clone(),
+            base,
             log.bug,
             log.edits,
             (log.breaks, log.heals),
@@ -764,6 +845,12 @@ async fn status_checked(
     let options = match clock {
         Clock::None => options,
         Clock::Synced | Clock::Unsynced => options.with_clock_file(Path::new(CLOCK)),
+    };
+    // Only the head is recorded.
+    let options = if other.is_none() {
+        options.against_head()
+    } else {
+        options
     };
     let found = urd_wc::status(env, Path::new(ROOT), &base, &filter, cache, &options).await;
     let status = match found {
@@ -781,6 +868,7 @@ async fn status_checked(
         let mut log = lock(log);
         log.read += status.stats.read;
         log.trusted += status.stats.trusted;
+        log.level += status.stats.level;
     }
     if !quiet || lock(log).edits != edits {
         return None;
@@ -811,19 +899,28 @@ async fn status_checked(
 }
 
 /// One run of the command.
-async fn run(env: &SimEnv, log: &Shared, quiet: bool, commit: bool) {
+async fn run(env: &SimEnv, log: &Shared, quiet: bool, commit: bool, other: bool) {
     let Some(mut cache) = load(env, log).await else {
         return;
     };
-    let checked = status_checked(env, log, &mut cache, quiet).await;
-    if checked.is_some() && commit {
+    // An older commit, how far back.
+    let other = {
+        let mut log = lock(log);
+        let commits = log.history.len();
+        let other = (other && commits > 0).then(|| log.command.index(commits));
+        log.others += u64::from(other.is_some());
+        other
+    };
+    let checked = status_checked(env, log, &mut cache, quiet, other).await;
+    if checked.is_some() && commit && other.is_none() {
         // The base becomes everything the disk holds, ignored files included.
         let base = lock(log).base.clone();
         if let Some(all) = truth(env, &base, false).await
             && let Ok(base) = MemBase::from_files(all)
         {
             let mut log = lock(log);
-            log.base = base;
+            let before = std::mem::replace(&mut log.base, base);
+            log.history.push(before);
             log.commits += 1;
         }
     }
@@ -831,7 +928,7 @@ async fn run(env: &SimEnv, log: &Shared, quiet: bool, commit: bool) {
 }
 
 /// The end: once everything has settled, a status that is right, then one that reads
-/// nothing, or, on a system that can't tell its boot, trusts nothing.
+/// nothing but the ignore files, or, on a system that can't tell its boot, trusts nothing.
 async fn finish(env: &SimEnv, log: &Shared) -> io::Result<()> {
     lock(log).quiet = true;
     while lock(log).editing {
@@ -841,20 +938,24 @@ async fn finish(env: &SimEnv, log: &Shared) -> io::Result<()> {
     let Some(mut cache) = load(env, log).await else {
         return Err(io::Error::other("the last load failed"));
     };
-    if status_checked(env, log, &mut cache, true).await.is_none() {
+    if status_checked(env, log, &mut cache, true, None)
+        .await
+        .is_none()
+    {
         lock(log)
             .violations
             .push("the last status but one failed".to_owned());
     }
     save(env, log, cache.clone()).await;
     let boots = lock(log).setup.boots;
-    match status_checked(env, log, &mut cache, true).await {
-        Some(status) if boots && status.stats.read == 0 => {}
+    match status_checked(env, log, &mut cache, true, None).await {
+        // Nothing but the ignore files, which are read at every status.
+        Some(status) if boots && status.stats.read == status.stats.ignore_files => {}
         Some(status) if !boots && status.stats.trusted == 0 => {}
         Some(status) => {
             let what = format!(
-                "the last status read {} files and trusted {}",
-                status.stats.read, status.stats.trusted
+                "the last status read {} files, {} of them ignore files, and trusted {}",
+                status.stats.read, status.stats.ignore_files, status.stats.trusted
             );
             lock(log).violations.push(what);
         }
@@ -886,7 +987,9 @@ fn cut(sim: &mut Sim<'_>, log: &Shared, rng: &mut SimRng) -> Result<(), SimError
     sim.set_disk_faults(HOST, faults)?;
     if sim.is_running(HOST)? {
         sim.crash(HOST)?;
-        lock(log).crashes += 1;
+        let mut log = lock(log);
+        log.crashes += 1;
+        log.cut_since_save = true;
     }
     Ok(())
 }

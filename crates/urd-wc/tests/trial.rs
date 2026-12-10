@@ -31,7 +31,7 @@ fn seeds() -> u64 {
 /// `part` modulo `parts`, and checks every invariant held.
 fn sweep(part: u64, parts: u64) {
     for setup in Setup::ALL {
-        let (mut checked, mut trusted, mut read) = (0, 0, 0);
+        let (mut checked, mut trusted, mut read, mut level) = (0, 0, 0, 0);
         for seed in (0..seeds()).filter(|seed| seed % parts == part) {
             let outcome = trial(seed, setup, Bug::None).unwrap();
             if let Some(violation) = outcome.violations.first() {
@@ -44,8 +44,12 @@ fn sweep(part: u64, parts: u64) {
             checked += outcome.checked;
             trusted += outcome.trusted;
             read += outcome.read;
+            level += outcome.level;
         }
-        println!("{setup:?}: {checked} statuses checked; {trusted} files trusted, {read} read");
+        println!(
+            "{setup:?}: {checked} statuses checked; {trusted} files trusted, {read} read; \
+             {level} directories level again"
+        );
     }
 }
 
@@ -108,7 +112,6 @@ caught!(
     trusting_an_entry_of_another_boot_is_caught: TrustOtherBoot on Setup::DEFAULT,
     ignoring_the_id_of_a_file_is_caught: IgnoreFileId on Setup::DEFAULT,
     trusting_part_of_a_damaged_cache_is_caught: TrustDamagedCache on Setup::DEFAULT,
-    saving_the_cache_without_a_sync_is_caught: SaveWithoutSync on Setup::DEFAULT,
     asking_the_filter_about_paths_of_the_base_is_caught: FilterBasePaths on Setup::DEFAULT,
     entering_a_link_to_a_directory_is_caught: FollowDirLinks on Setup::DEFAULT,
     trusting_a_time_equal_to_the_clock_is_caught: TrustClockTie on Setup::CLOCKED,
@@ -157,7 +160,6 @@ fn detection_rates_and_speed() {
             Bug::TrustOtherBoot,
             Bug::IgnoreFileId,
             Bug::TrustDamagedCache,
-            Bug::SaveWithoutSync,
             Bug::FilterBasePaths,
             Bug::FollowDirLinks,
             Bug::TrustClockTie,
@@ -168,20 +170,21 @@ fn detection_rates_and_speed() {
             Bug::IgnoreFileSystem,
         ] {
             let mut caught = Vec::new();
-            let (mut statuses, mut checked, mut crashes) = (0, 0, 0);
+            let (mut statuses, mut checked, mut crashes, mut others) = (0, 0, 0, 0);
             for seed in 0..seeds() {
                 let outcome = trial(seed, setup, bug).unwrap();
                 simulated += outcome.simulated;
                 statuses += outcome.statuses;
                 checked += outcome.checked;
                 crashes += outcome.crashes;
+                others += outcome.others;
                 if !outcome.violations.is_empty() {
                     caught.push(seed);
                 }
             }
             println!(
                 "{setup:?} {bug:?}: caught by {}/{} seeds {caught:?}; {statuses} statuses, \
-                 {checked} checked, {crashes} power cuts",
+                 {checked} checked, {others} against an older commit, {crashes} power cuts",
                 caught.len(),
                 seeds()
             );
