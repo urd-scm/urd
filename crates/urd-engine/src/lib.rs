@@ -290,14 +290,18 @@ mod query;
 pub mod state;
 
 pub use api::{
-    ChangesPage, Created, FilesPage, Found, HistoryPage, HistoryRange, Listing, MAX_BATCH,
-    MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE, MAX_RANGE, RepoApi, Workspace,
+    Annotation, ChangesPage, Created, FilesPage, Found, HistoryPage, HistoryRange, Listing,
+    MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE,
+    MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag, TagsPage, Workspace,
 };
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
 pub use engine::{Engine, Initialised};
 pub use error::{ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal};
-pub use name::{InvalidWorkspaceName, WorkspaceName};
+pub use name::{
+    InvalidRefName, InvalidSourceId, InvalidSourceName, InvalidWorkspaceName, RefName, SourceId,
+    SourceName, WorkspaceName,
+};
 /// The info of a content, as [`RepoApi::content_infos`] gives it: re-exported from
 /// `urd-derive`, so that a caller names it through this crate.
 pub use urd_derive::ContentInfo;
