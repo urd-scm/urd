@@ -164,76 +164,7 @@ impl GitRepository {
                 },
             );
         }
-        let bad = |what: &str| Error::BadAnswer {
-            command: "rev-parse",
-            what: what.to_owned(),
-        };
-        let lines: Vec<&[u8]> = output.stdout.split(|&byte| byte == b'\n').collect();
-        let [
-            git_dir,
-            format,
-            shallow,
-            grafts,
-            in_work_tree,
-            prefix,
-            relative,
-            ..,
-        ] = lines.as_slice()
-        else {
-            return Err(bad("fewer lines than asked for"));
-        };
-        let git_dir = Some(*git_dir)
-            .filter(|line| !line.is_empty())
-            .and_then(path_from_bytes)
-            .ok_or_else(|| bad("no directory"))?;
-        // The repository is at the path itself: the top of a working directory, or a git
-        // directory itself; not a directory inside either.
-        let at_the_path = match *in_work_tree {
-            b"true" => prefix.is_empty(),
-            b"false" => *relative == b".",
-            _ => return Err(bad("no answer to whether it is in a working directory")),
-        };
-        if !at_the_path {
-            return Err(Error::NotARepository {
-                path: path.to_owned(),
-                message: format!(
-                    "it is inside the repository {}, not at its top",
-                    git_dir.display()
-                ),
-            });
-        }
-        if *format != b"sha1" {
-            return Err(Error::Unsupported {
-                path: path.to_owned(),
-                what: format!("its ids are {}, not sha1", String::from_utf8_lossy(format)),
-            });
-        }
-        match *shallow {
-            b"false" => {}
-            b"true" => {
-                return Err(Error::Unsupported {
-                    path: path.to_owned(),
-                    what: "it is shallow: its history is cut".to_owned(),
-                });
-            }
-            _ => return Err(bad("no answer to whether it is shallow")),
-        }
-        // Git gives a commit the parents its grafts say, not those it holds, even without
-        // replace references: such a history is not the one its objects hold.
-        let grafts = Some(*grafts)
-            .filter(|line| !line.is_empty())
-            .and_then(path_from_bytes)
-            .ok_or_else(|| bad("no path of the grafts"))?;
-        if exists(&absolute.join(grafts)).map_err(|error| Error::Io {
-            doing: "looking for the grafts of the repository",
-            error,
-        })? {
-            return Err(Error::Unsupported {
-                path: path.to_owned(),
-                what: "it has grafts (info/grafts): git would walk parents its commits do not hold"
-                    .to_owned(),
-            });
-        }
+        let git_dir = found(path, &absolute, &output.stdout)?;
         Ok(Self { program, git_dir })
     }
 
@@ -830,6 +761,83 @@ fn write_revisions(input: &mut impl io::Write, reach: &[Oid], leave_out: &[Oid])
         writeln!(input, "^{id}")?;
     }
     input.flush()
+}
+
+/// The git directory that `git rev-parse`, run in `absolute` (the path `path` made
+/// absolute) by [`GitRepository::open_with`], says it found, once checked: that it is at
+/// the path itself, that its ids are SHA-1, that it is not shallow and has no grafts.
+fn found(path: &Path, absolute: &Path, out: &[u8]) -> Result<PathBuf, Error> {
+    let bad = |what: &str| Error::BadAnswer {
+        command: "rev-parse",
+        what: what.to_owned(),
+    };
+    let lines: Vec<&[u8]> = out.split(|&byte| byte == b'\n').collect();
+    let [
+        git_dir,
+        format,
+        shallow,
+        grafts,
+        in_work_tree,
+        prefix,
+        relative,
+        ..,
+    ] = lines.as_slice()
+    else {
+        return Err(bad("fewer lines than asked for"));
+    };
+    let git_dir = Some(*git_dir)
+        .filter(|line| !line.is_empty())
+        .and_then(path_from_bytes)
+        .ok_or_else(|| bad("no directory"))?;
+    // The repository is at the path itself: the top of a working directory, or a git
+    // directory itself; not a directory inside either.
+    let at_the_path = match *in_work_tree {
+        b"true" => prefix.is_empty(),
+        b"false" => *relative == b".",
+        _ => return Err(bad("no answer to whether it is in a working directory")),
+    };
+    if !at_the_path {
+        return Err(Error::NotARepository {
+            path: path.to_owned(),
+            message: format!(
+                "it is inside the repository {}, not at its top",
+                git_dir.display()
+            ),
+        });
+    }
+    if *format != b"sha1" {
+        return Err(Error::Unsupported {
+            path: path.to_owned(),
+            what: format!("its ids are {}, not sha1", String::from_utf8_lossy(format)),
+        });
+    }
+    match *shallow {
+        b"false" => {}
+        b"true" => {
+            return Err(Error::Unsupported {
+                path: path.to_owned(),
+                what: "it is shallow: its history is cut".to_owned(),
+            });
+        }
+        _ => return Err(bad("no answer to whether it is shallow")),
+    }
+    // Git gives a commit the parents its grafts say, not those it holds, even without
+    // replace references: such a history is not the one its objects hold.
+    let grafts = Some(*grafts)
+        .filter(|line| !line.is_empty())
+        .and_then(path_from_bytes)
+        .ok_or_else(|| bad("no path of the grafts"))?;
+    if exists(&absolute.join(grafts)).map_err(|error| Error::Io {
+        doing: "looking for the grafts of the repository",
+        error,
+    })? {
+        return Err(Error::Unsupported {
+            path: path.to_owned(),
+            what: "it has grafts (info/grafts): git would walk parents its commits do not hold"
+                .to_owned(),
+        });
+    }
+    Ok(git_dir)
 }
 
 /// Checks that `program` is a git the reader works with: [`OLDEST`] or later.
