@@ -217,9 +217,12 @@ fn write(items: &[Item]) -> Vec<u8> {
     for item in items {
         match item {
             Item::Command(command) => writer.command(command).unwrap(),
-            Item::Data(bytes, line_feed) => writer
-                .data(bytes.len() as u64, &mut &bytes[..], *line_feed)
-                .unwrap(),
+            Item::Data(bytes, line_feed) => {
+                writer.data(bytes.len() as u64, &mut &bytes[..]).unwrap();
+                if *line_feed {
+                    writer.line_feed().unwrap();
+                }
+            }
         }
     }
     writer.finish().unwrap()

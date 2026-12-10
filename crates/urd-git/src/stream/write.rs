@@ -19,7 +19,8 @@ use crate::tree::EntryKind;
 /// # use urd_git::stream::{Blob, Command, Mark, Writer};
 /// let mut writer = Writer::new(Vec::new());
 /// writer.command(&Command::Blob(Blob { mark: Mark::new(1), original_oid: None }))?;
-/// writer.data(6, &mut &b"hello\n"[..], true)?;
+/// writer.data(6, &mut &b"hello\n"[..])?;
+/// writer.line_feed()?;
 /// writer.command(&Command::Done)?;
 /// assert_eq!(writer.finish()?, b"blob\nmark :1\ndata 6\nhello\n\ndone\n");
 /// # Ok::<(), urd_git::stream::WriteError>(())
@@ -51,8 +52,20 @@ enum State {
         /// Whether the command was a file command of a commit.
         in_commit: bool,
     },
+    /// Right after a data, where its optional line feed may come.
+    DataEnded {
+        /// Whether the data was a file's of a commit.
+        in_commit: bool,
+    },
     /// After `done`.
     Ended,
+}
+
+impl State {
+    /// Where the writer is after a data, and the line feed after it if there is one.
+    fn after_data(in_commit: bool) -> Self {
+        if in_commit { Self::InCommit } else { Self::Top }
+    }
 }
 
 /// The size of the buffer a data is copied through.
@@ -83,6 +96,7 @@ impl<W: Write> Writer<W> {
         match self.state {
             State::Due { .. } => return Err(WriteError::DataDue),
             State::Ended => return Err(WriteError::AfterDone),
+            State::DataEnded { in_commit } => self.state = State::after_data(in_commit),
             State::Top | State::InCommit => {}
         }
         let preamble = matches!(command, Command::Feature(_) | Command::Option(_));
@@ -105,20 +119,15 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    /// Writes the data of the last command: `count` bytes read from `data`, then the optional
-    /// line feed if `line_feed`.
+    /// Writes the data of the last command: `count` bytes read from `data`. The optional line
+    /// feed after it may follow, with [`line_feed`](Self::line_feed).
     ///
     /// # Errors
     ///
     /// [`WriteError::NoData`] if the last command has no data to come,
     /// [`WriteError::ShortData`] if `data` ends before `count` bytes, and the errors of the
     /// input and the output.
-    pub fn data(
-        &mut self,
-        count: u64,
-        data: &mut impl Read,
-        line_feed: bool,
-    ) -> Result<(), WriteError> {
+    pub fn data(&mut self, count: u64, data: &mut impl Read) -> Result<(), WriteError> {
         let State::Due { in_commit } = self.state else {
             return Err(WriteError::NoData);
         };
@@ -147,14 +156,25 @@ impl<W: Write> Writer<W> {
             self.output.write_all(&self.copy[..n])?;
             left -= n as u64;
         }
-        if line_feed {
-            self.output.write_all(b"\n")?;
-        }
-        self.state = if in_commit {
-            State::InCommit
-        } else {
-            State::Top
+        self.state = State::DataEnded { in_commit };
+        Ok(())
+    }
+
+    /// Writes the optional line feed after the data just written. It is not part of the
+    /// data, and the reader tells whether it was there
+    /// ([`DataReader::finish`](super::DataReader::finish)): what is read after the data, as
+    /// a copy from a reader to this writer needs.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::NoLineFeed`] if the last thing written is not a data, and the errors of
+    /// the output.
+    pub fn line_feed(&mut self) -> Result<(), WriteError> {
+        let State::DataEnded { in_commit } = self.state else {
+            return Err(WriteError::NoLineFeed);
         };
+        self.output.write_all(b"\n")?;
+        self.state = State::after_data(in_commit);
         Ok(())
     }
 
@@ -544,6 +564,8 @@ pub enum WriteError {
     DataDue,
     /// A data came where no command asked for one.
     NoData,
+    /// A line feed came where no data ends.
+    NoLineFeed,
     /// The input of a data ended before the bytes said.
     ShortData {
         /// The number of bytes said.
@@ -574,6 +596,7 @@ impl fmt::Display for WriteError {
             Self::Io(error) => write!(f, "{error}"),
             Self::DataDue => f.write_str("the data of the last command is due"),
             Self::NoData => f.write_str("no command asks for a data"),
+            Self::NoLineFeed => f.write_str("a line feed where no data ends"),
             Self::ShortData { said, given } => {
                 write!(f, "a data of {said} bytes was said, {given} were given")
             }
