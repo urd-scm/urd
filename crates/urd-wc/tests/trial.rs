@@ -80,8 +80,14 @@ fn caught(setup: Setup, bug: Bug) -> Option<(u64, String)> {
 
 /// A system that tells no file ids: there, the directory's time is what sees a rename.
 const NO_IDS: Setup = Setup {
-    boots: true,
     ids: false,
+    ..Setup::DEFAULT
+};
+
+/// The same, with a clock file, on a system that syncs a whole file system.
+const CLOCKED_NO_IDS: Setup = Setup {
+    ids: false,
+    ..Setup::CLOCKED
 };
 
 macro_rules! caught {
@@ -105,6 +111,8 @@ caught!(
     saving_the_cache_without_a_sync_is_caught: SaveWithoutSync on Setup::DEFAULT,
     asking_the_filter_about_paths_of_the_base_is_caught: FilterBasePaths on Setup::DEFAULT,
     entering_a_link_to_a_directory_is_caught: FollowDirLinks on Setup::DEFAULT,
+    trusting_a_time_equal_to_the_clock_is_caught: TrustClockTie on Setup::CLOCKED,
+    ignoring_the_directory_against_the_clock_is_caught: IgnoreDirectoryClock on CLOCKED_NO_IDS,
 );
 
 /// The setup that `URD_WC_SETUP` names, if any.
@@ -152,6 +160,12 @@ fn detection_rates_and_speed() {
             Bug::SaveWithoutSync,
             Bug::FilterBasePaths,
             Bug::FollowDirLinks,
+            Bug::TrustClockTie,
+            Bug::IgnoreDirectoryClock,
+            Bug::ClockAfterReads,
+            Bug::SyncBeforeReads,
+            Bug::TrustUnsynced,
+            Bug::IgnoreFileSystem,
         ] {
             let mut caught = Vec::new();
             let (mut statuses, mut checked, mut crashes) = (0, 0, 0);

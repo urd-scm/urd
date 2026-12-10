@@ -40,6 +40,27 @@ fn one_seed_gives_one_trial() {
 }
 
 #[test]
+fn one_seed_gives_one_trial_with_the_clock_of_the_file_system() {
+    for seed in [6, 7] {
+        let first = trial(seed, Setup::CLOCKED, Bug::None).unwrap();
+        let second = trial(seed, Setup::CLOCKED, Bug::None).unwrap();
+        assert_eq!(
+            first.trace.digest(),
+            second.trace.digest(),
+            "seed {seed}: the runs part at {}",
+            difference(&first.trace, &second.trace)
+        );
+        let synced = first
+            .trace
+            .events()
+            .iter()
+            .filter(|event| event.detail.starts_with("sync_fs "))
+            .count();
+        assert!(synced > 0, "seed {seed}: no status synced the file system");
+    }
+}
+
+#[test]
 fn different_seeds_give_different_trials() {
     let a = trial(1, Setup::DEFAULT, Bug::None).unwrap();
     let b = trial(2, Setup::DEFAULT, Bug::None).unwrap();
