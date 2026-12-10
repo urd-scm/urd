@@ -66,11 +66,16 @@ pub struct Calls {
     pub largest_changed_files: u64,
 }
 
+/// What a [`Spy`] calls with the name of each call that a commit or a status makes, before
+/// passing it on: a mark in the trace, say.
+pub type Marks<'a> = Box<dyn Fn(&str) + Send + Sync + 'a>;
+
 /// A door to `inner` that counts the calls, and plays `trick`.
 pub struct Spy<'a, A> {
     pub inner: &'a A,
     pub trick: Trick,
     pub calls: Mutex<Calls>,
+    pub marks: Option<Marks<'a>>,
 }
 
 impl<'a, A: RepoApi> Spy<'a, A> {
@@ -79,6 +84,22 @@ impl<'a, A: RepoApi> Spy<'a, A> {
             inner,
             trick,
             calls: Mutex::default(),
+            marks: None,
+        }
+    }
+
+    /// A door to `inner` that plays no trick, and calls `marks` with the name of each call
+    /// that a commit or a status makes.
+    pub fn marking(inner: &'a A, marks: Marks<'a>) -> Self {
+        Self {
+            marks: Some(marks),
+            ..Self::new(inner, Trick::None)
+        }
+    }
+
+    fn mark(&self, call: &str) {
+        if let Some(marks) = &self.marks {
+            marks(call);
         }
     }
 
@@ -121,6 +142,7 @@ impl<'a, A: RepoApi> Spy<'a, A> {
 
 impl<A: RepoApi> RepoApi for Spy<'_, A> {
     async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        self.mark("has_contents");
         self.count(|calls| {
             calls.has_contents += 1;
             calls.asked += ids.len() as u64;
@@ -132,6 +154,7 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
     }
 
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
+        self.mark("put_contents");
         self.count(|calls| {
             calls.put_contents += 1;
             calls.put += contents.len() as u64;
@@ -153,6 +176,7 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
     }
 
     async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
+        self.mark("put_change_lists");
         self.count(|calls| {
             calls.put_change_lists += 1;
             calls.nodes += nodes.len() as u64;
@@ -177,6 +201,7 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
     }
 
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
+        self.mark("workspace");
         self.count(|calls| calls.workspace += 1);
         self.inner.workspace(name).await
     }
@@ -187,6 +212,7 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         changesets: Vec<Vec<u8>>,
         expected: u64,
     ) -> Result<Created, Error> {
+        self.mark("create_changesets");
         self.count(|calls| calls.create_changesets += 1);
         self.inner
             .create_changesets(workspace, changesets, expected)
@@ -210,6 +236,7 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         after: Option<&Name>,
         limit: usize,
     ) -> Result<Listing, Error> {
+        self.mark("list_dir");
         self.count(|calls| calls.list_dir += 1);
         let limit = if self.trick == Trick::SmallPages {
             limit.min(2)
@@ -230,6 +257,7 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         after: Option<&Name>,
         limit: usize,
     ) -> Result<Listing, Error> {
+        self.mark("list_tree");
         self.count(|calls| calls.list_tree += 1);
         let limit = if self.trick == Trick::SmallPages {
             limit.min(2)
