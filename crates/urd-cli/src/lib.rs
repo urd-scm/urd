@@ -110,7 +110,7 @@
 //! | `incomplete-repository` | 1 | the repository's making did not finish: `urd init` run again finishes it |
 //! | `already-a-repository` | 1 | `init` where a whole repository is |
 //! | `inside-repository` | 1 | `init` inside the working copy of another repository |
-//! | `in-use` | 4 | another command held the repository's lock for the whole wait, 5 seconds |
+//! | `in-use` | 4 | another command held the repository's lock for the whole wait, 5 seconds (up to twice that for a command that only reads and finds the repository left by a crash) |
 //! | `unknown-format` | 1 | a later version made the repository |
 //! | `damaged-repository` | 1 | the repository holds something wrong, or lacks a part it must have |
 //! | `empty-message` | 1 | a commit was given a message with nothing in it |
