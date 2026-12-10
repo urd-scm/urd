@@ -244,6 +244,17 @@ fn the_last_of_git_s_files_of_configuration_wins() {
             vec![],
             Some(path("/included")),
         ),
+        // That directory, not the home, wherever the including file is: here the
+        // repository's own file includes `extra`, beside it in `.git`.
+        (
+            vec![
+                ("/w/.git/config", "[include]\n\tpath = extra\n".to_owned()),
+                ("/w/.git/extra", named("/beside")),
+                ("/home/u/extra", named("/in-the-home")),
+            ],
+            vec![],
+            Some(path("/beside")),
+        ),
     ];
     check(rows);
 }
