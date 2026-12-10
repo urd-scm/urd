@@ -157,7 +157,6 @@ fn readers_dropped_after_an_error_leave_no_process() {
 #[cfg(unix)]
 #[test]
 fn a_process_that_neither_reads_nor_writes_is_stopped_on_drop() {
-    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -166,16 +165,7 @@ fn a_process_that_neither_reads_nor_writes_is_stopped_on_drop() {
     };
     // It answers `rev-parse` as git does, and then waits a thousand seconds, reading and
     // writing nothing, in place of the shell (so killing it stops the wait).
-    let program = scratch.path("idle-git");
-    fs::write(
-        &program,
-        format!(
-            "#!/bin/sh\ncase \"$*\" in\n*rev-parse*) printf '%s\\nsha1\\nfalse\\ninfo/grafts\\n' '{}' ;;\n*) exec sleep 1000 ;;\nesac\n",
-            scratch.dir.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let program = support::fake_git(&scratch, "idle-git", &scratch.dir, "exec sleep 1000");
     let source = GitRepository::open_with(&program, scratch.path("anywhere")).unwrap();
     let reader = source.reader().unwrap();
     let id = reader.process_id();
