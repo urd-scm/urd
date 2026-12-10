@@ -486,3 +486,76 @@ fn a_sync_on_a_disk_that_fails_poisons_the_store() {
     });
     assert_eq!(said, "true true");
 }
+
+/// A close of a store that defers makes durable what was written since the last sync: a
+/// power cut after the close keeps every object put before it, in both crash modes.
+#[test]
+fn a_close_makes_durable_what_was_written_since_the_last_sync() {
+    let objects: Vec<Object> = (0..8).map(|n| Object::numbered(n, 400)).collect();
+    for mode in [CrashMode::Prefix, CrashMode::AnySubset] {
+        for seed in 0..6 {
+            let mut machine = Machine::new(seed, DiskFaults::default());
+            let all = objects.clone();
+            machine.run(move |env| async move {
+                let meta = local_meta(&env).await;
+                let (store, _) = open(&env, deferred(&meta)).await;
+                for object in &all {
+                    object.put(&store).await.unwrap();
+                }
+                store.close().await;
+                meta.close().await.unwrap();
+            });
+            machine.set_faults(DiskFaults {
+                crash_mode: mode,
+                ..DiskFaults::default()
+            });
+            machine.crash();
+            let all = objects.clone();
+            machine.run(move |env| async move {
+                let meta = local_meta(&env).await;
+                let (store, _) = open(&env, deferred(&meta)).await;
+                assert_eq!(present(&store, &all).await, all, "{mode:?}, seed {seed}");
+            });
+        }
+    }
+}
+
+/// With an index that is due at once, and a slow disk, a sync still writes no entry of the
+/// index before the segment and its directory are synced: the frames reach the index only
+/// once durable, whatever the bound on the frames that wait.
+#[test]
+fn a_sync_with_the_index_due_at_once_writes_no_entry_before_the_segment_is_synced() {
+    let objects: Vec<Object> = (0..5).map(|n| Object::numbered(n, 300)).collect();
+    let mut machine = Machine::new(
+        7,
+        DiskFaults {
+            min_sync_latency: std::time::Duration::from_millis(5),
+            max_sync_latency: std::time::Duration::from_millis(5),
+            ..DiskFaults::default()
+        },
+    );
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta).with_index_lag(1)).await;
+        for object in &objects {
+            object.put(&store).await.unwrap();
+        }
+        mark(&env, "/sync").await;
+        store.sync().await.unwrap();
+        mark(&env, "/synced").await;
+    });
+    let events = between(&machine, "/sync", "/synced");
+    let meta_write = format!(
+        "write {}",
+        Path::new(META).join(urd_meta::LOCAL_FILE).display()
+    );
+    let first_entry = events
+        .iter()
+        .position(|event| event.starts_with(&meta_write))
+        .unwrap();
+    let last_object_sync = events
+        .iter()
+        .rposition(|event| event.starts_with("sync /store") || event.starts_with("sync_dir /store"))
+        .unwrap();
+    assert!(last_object_sync < first_entry, "{events:#?}");
+}
