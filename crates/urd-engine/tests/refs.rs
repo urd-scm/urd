@@ -16,7 +16,7 @@ use urd_derive::{GraphRecord, RootTree, derive};
 use urd_engine::state::{RefCause, RefMove, index_key, ref_log_prefix};
 use urd_engine::{
     Annotation, Engine, Error, MAX_ENTRIES, MAX_ITEMS, MAX_PAGE, Moves, Ref, RefName, RefRules,
-    Refusal, RepoApi, SourceId, SourceName, Tag,
+    Refusal, RepoApi, SourceId, SourceName, Tag, Tagger,
 };
 use urd_meta::{Entry, Key, KeyRange, MemMeta, MetaBackend, MetaError, Outcome, Read, Txn};
 use urd_store::ObjectBackend;
@@ -401,14 +401,16 @@ fn annotated(changeset: ChangesetId, message: &str) -> Tag {
     Tag {
         changeset,
         annotation: Some(Annotation {
-            tagger: Person {
-                name: "Ada".into(),
-                email: "ada@example.com".into(),
-            },
-            time: Timestamp {
-                millis: 1_000,
-                offset_minutes: 120,
-            },
+            tagger: Some(Tagger {
+                person: Person {
+                    name: "Ada".into(),
+                    email: "ada@example.com".into(),
+                },
+                time: Timestamp {
+                    millis: 1_000,
+                    offset_minutes: 120,
+                },
+            }),
             message: message.into(),
             extra: BTreeMap::from([("import.git.sha1".to_owned(), vec![7; 20])]),
         }),
@@ -463,6 +465,37 @@ fn a_tag_is_made_once() {
             }
         );
         assert_eq!(engine.tag(&name("v3")).await.unwrap(), None);
+        check_rules(&repo.objects, &repo.meta).await.unwrap();
+    });
+}
+
+#[test]
+fn an_annotated_tag_may_have_no_tagger() {
+    run(async {
+        let repo = Repo::new().await;
+        let engine = &repo.engine;
+        let c = line(&repo, None, 0, 1).await[0];
+        // As git's oldest tags: an object, a type, a name and a message, no tagger line.
+        let mut untagged = annotated(c, "Test-release for wider distribution.\n");
+        untagged.annotation.as_mut().unwrap().tagger = None;
+        let v0 = name("v0.99");
+        engine.make_tag(&v0, untagged.clone()).await.unwrap();
+        assert_eq!(engine.tag(&v0).await.unwrap(), Some(untagged.clone()));
+        engine.make_tag(&v0, untagged.clone()).await.unwrap();
+        // With a tagger it is another tag.
+        assert_eq!(
+            refusal(
+                engine
+                    .make_tag(&v0, annotated(c, "Test-release for wider distribution.\n"))
+                    .await
+            ),
+            Refusal::TagExists {
+                name: v0.clone(),
+                there: Box::new(untagged.clone())
+            }
+        );
+        let page = engine.tags(None, 10).await.unwrap();
+        assert_eq!(page.tags, [(v0, untagged)]);
         check_rules(&repo.objects, &repo.meta).await.unwrap();
     });
 }

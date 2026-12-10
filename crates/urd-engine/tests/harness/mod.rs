@@ -178,8 +178,10 @@ pub(crate) struct Stats {
     pub(crate) ref_moves: usize,
     pub(crate) ref_refusals: usize,
     pub(crate) ref_races: usize,
-    /// Tags made, and makings refused as another value is there.
+    /// Tags made, those of them annotated with no tagger, and makings refused as another
+    /// value is there.
     pub(crate) tags: usize,
+    pub(crate) untagged: usize,
     pub(crate) tag_refusals: usize,
     /// Changesets put without a head, entries of the map written, and writes of the map or
     /// declarations refused.
@@ -194,6 +196,7 @@ impl std::ops::AddAssign<&Stats> for Stats {
         self.ref_refusals += other.ref_refusals;
         self.ref_races += other.ref_races;
         self.tags += other.tags;
+        self.untagged += other.untagged;
         self.tag_refusals += other.tag_refusals;
         self.puts += other.puts;
         self.entries += other.entries;

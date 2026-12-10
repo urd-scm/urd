@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use urd_engine::{
     Annotation, Engine, Error, Moves, Ref, RefName, RefRules, Refusal, RepoApi, SourceId,
-    SourceName, Tag,
+    SourceName, Tag, Tagger,
 };
 use urd_env::sim::{SimEnv, SimRng};
 use urd_local::Local;
@@ -223,19 +223,21 @@ fn check_move(
     }
 }
 
-/// A tag at `at`, annotated by `note`.
+/// A tag at `at`, annotated by `note`: one note in four has no tagger, as git's oldest tags.
 fn tag_of(at: ChangesetId, note: Option<u64>) -> Tag {
     Tag {
         changeset: at,
         annotation: note.map(|n| Annotation {
-            tagger: Person {
-                name: "client".into(),
-                email: "client@example.com".into(),
-            },
-            time: Timestamp {
-                millis: i64::try_from(n).unwrap_or(0),
-                offset_minutes: 60,
-            },
+            tagger: (!n.is_multiple_of(4)).then(|| Tagger {
+                person: Person {
+                    name: "client".into(),
+                    email: "client@example.com".into(),
+                },
+                time: Timestamp {
+                    millis: i64::try_from(n).unwrap_or(0),
+                    offset_minutes: 60,
+                },
+            }),
             message: format!("tag {n}\n"),
             extra: BTreeMap::from([("n".to_owned(), n.to_be_bytes().to_vec())]),
         }),
@@ -287,6 +289,9 @@ pub(super) async fn make_tag<M: MetaBackend>(
     match (answer, there) {
         (Ok(()), None) => {
             record.stats.tags += 1;
+            if tag.annotation.as_ref().is_some_and(|a| a.tagger.is_none()) {
+                record.stats.untagged += 1;
+            }
             record.tags_answered.insert(text);
             true
         }

@@ -74,6 +74,7 @@ fn the_engine_keeps_its_rules_under_the_nemesis() {
             && per_seed(total.puts, 3)
             && per_seed(total.entries, 3)
             && per_seed(total.tags, 1)
+            && total.untagged > 0
             && total.ref_races > 0
             && total.ref_refusals > 0
             && total.tag_refusals > 0
@@ -114,7 +115,8 @@ fn the_engine_keeps_its_rules_over_a_repository_that_defers_durability() {
             && total.lost_whole + total.lost_absent > 0
             && per_seed(total.ref_moves, 3)
             && per_seed(total.entries, 3)
-            && per_seed(total.tags, 1),
+            && per_seed(total.tags, 1)
+            && total.untagged > 0,
         "{seeds} seeds did too little: {total:?}"
     );
 }

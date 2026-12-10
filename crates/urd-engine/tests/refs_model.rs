@@ -19,7 +19,7 @@ use proptest::test_runner::TestRunner;
 use urd_engine::state::{RefCause, RefMove, ref_log_prefix};
 use urd_engine::{
     Annotation, Error, MAX_PAGE, Moves, Ref, RefName, RefRules, RefsPage, Refusal, RepoApi,
-    SourceId, SourceName, Tag, TagsPage,
+    SourceId, SourceName, Tag, Tagger, TagsPage,
 };
 use urd_meta::{KeyRange, MetaBackend};
 use urd_types::Hash;
@@ -174,14 +174,17 @@ fn tag_of(at: ChangesetId, note: Option<u8>) -> Tag {
     Tag {
         changeset: at,
         annotation: note.map(|n| Annotation {
-            tagger: Person {
-                name: "Ada".into(),
-                email: String::new(),
-            },
-            time: Timestamp {
-                millis: i64::from(n),
-                offset_minutes: -60,
-            },
+            // Note 0 has no tagger, as git's oldest tags.
+            tagger: (n > 0).then(|| Tagger {
+                person: Person {
+                    name: "Ada".into(),
+                    email: String::new(),
+                },
+                time: Timestamp {
+                    millis: i64::from(n),
+                    offset_minutes: -60,
+                },
+            }),
             message: format!("note {n}"),
             extra: BTreeMap::from([("n".to_owned(), vec![n])]),
         }),
@@ -407,6 +410,9 @@ async fn make_tag(engine: &MemEngine, model: &mut Model, seen: &Seen, n: usize, 
     } else {
         found.unwrap();
         note(seen, "tag: made");
+        if tag.annotation.as_ref().is_some_and(|a| a.tagger.is_none()) {
+            note(seen, "tag: made with no tagger");
+        }
         model.tags.insert(key, tag);
         return;
     };
@@ -682,6 +688,7 @@ const KINDS: &[&str] = &[
     "move: not forward",
     "refs: more",
     "tag: made",
+    "tag: made with no tagger",
     "tag: made again",
     "tag: unknown changeset",
     "tag: another there",
