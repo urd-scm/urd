@@ -67,13 +67,26 @@ fn all_added() -> Vec<urd_wc::Change> {
 /// `bug`, on a disk whose times are in steps of `grain`.
 fn changed_in_the_tick_of_the_clock(grain: Duration, bug: Bug) -> (Status, Status) {
     let mut machine = machine(grain, true);
-    machine.run(move |env| async move {
+    let old = base(&[("f", file(b"aaaa"))]);
+    let prepared = old.clone();
+    let (first, cache) = machine.run(move |env| async move {
         let wc = wc_with(env, clocked(bug));
-        let old = base(&[("f", file(b"aaaa"))]);
         tokio::time::sleep(ms(100)).await;
         wc.write("f", b"aaaa");
         let mut cache = StatCache::new();
-        let first = wc.status(&old, &ExcludeNothing, &mut cache).await;
+        let first = wc.status(&prepared, &ExcludeNothing, &mut cache).await;
+        (first, cache)
+    });
+    // The clock vouches for nothing it read: nothing to sync.
+    let synced = disk_events(&machine, 0)
+        .iter()
+        .filter(|event| event.starts_with("sync_fs "))
+        .count();
+    if bug == Bug::None {
+        assert_eq!(synced, 0, "{grain:?}: synced for nothing");
+    }
+    let second = machine.run(move |env| async move {
+        let wc = wc_with(env, clocked(bug));
         tokio::time::sleep(ms(300)).await;
         wc.overwrite("f", b"bbbb");
         let found = wc.env.fs().metadata(&wc.at("f")).unwrap();
@@ -85,9 +98,10 @@ fn changed_in_the_tick_of_the_clock(grain: Duration, bug: Bug) -> (Status, Statu
         let clock = wc.env.fs().metadata(Path::new(CLOCK)).unwrap();
         assert_eq!(clock.modified, support::epoch(), "and the clock too");
         tokio::time::sleep(grain).await;
-        let second = wc.status(&old, &ExcludeNothing, &mut cache).await;
-        (first, second)
-    })
+        let mut cache = cache;
+        wc.status(&old, &ExcludeNothing, &mut cache).await
+    });
+    (first, second)
 }
 
 #[test]
@@ -295,6 +309,44 @@ fn where_files_have_no_ids_a_directory_changed_in_the_tick_of_the_clock_is_read(
         // has its size and its time, and passes for it.
         let (_, broken) = renamed_in_the_tick_of_the_clock(grain, Bug::IgnoreDirectoryClock);
         assert_eq!(broken.changes, [removed("d/y", file(b"yyyy"))], "{grain:?}");
+    }
+}
+
+/// On a disk that gives no ids, with times in steps of `grain`: files that settled long
+/// ago in `d`, then a file made and removed there, so that only the directory is young:
+/// what three statuses read and trusted.
+fn a_young_directory_of_settled_files(grain: Duration) -> [(u64, u64); 3] {
+    let mut machine = machine(grain, false);
+    machine.run(move |env| async move {
+        let wc = wc_with(env, clocked(Bug::None));
+        let old = base(&[("d/x", file(b"x")), ("d/y", file(b"y"))]);
+        wc.write("d/x", b"x");
+        wc.write("d/y", b"y");
+        tokio::time::sleep(Options::DEFAULT_SETTLE + grain).await;
+        let mut cache = StatCache::new();
+        let first = wc.status(&old, &ExcludeNothing, &mut cache).await;
+        wc.write("d/tmp", b"gone");
+        wc.remove("d/tmp");
+        tokio::time::sleep(grain + ms(100)).await;
+        let mut found = vec![(first.stats.read, first.stats.trusted)];
+        for _ in 0..2 {
+            let status = wc.status(&old, &ExcludeNothing, &mut cache).await;
+            assert_eq!(status.changes, []);
+            found.push((status.stats.read, status.stats.trusted));
+        }
+        found.try_into().unwrap()
+    })
+}
+
+#[test]
+fn where_files_have_no_ids_a_young_directory_makes_its_files_read_once() {
+    for grain in GRAINS {
+        // Read for the directory's sake, with the clock; then trusted.
+        assert_eq!(
+            a_young_directory_of_settled_files(grain),
+            [(2, 0), (2, 0), (0, 2)],
+            "{grain:?}"
+        );
     }
 }
 
