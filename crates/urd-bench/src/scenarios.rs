@@ -31,6 +31,7 @@ pub const DEFAULT: &[&str] = &[
     "parallel-commit",
     "settle-costs",
     "commit",
+    "status-after-commit",
 ];
 
 /// The scenarios that run only when named: they make large data of their own.
@@ -168,6 +169,7 @@ pub fn run(ctx: &Ctx<'_>, name: &str) -> Result<Vec<Row>, Failure> {
         "parallel-commit" => parallel_commit(ctx).map(one),
         "settle-costs" => settle_costs(ctx),
         "commit" => commit(ctx).map(one),
+        "status-after-commit" => status_after_commit(ctx).map(one),
         "open-size" => open_size(ctx),
         "rebuild" => rebuild(ctx),
         _ => {
@@ -840,6 +842,65 @@ fn commit(ctx: &Ctx<'_>) -> Result<Row, Failure> {
     set_cpu(&mut row.urd, urd_cpu, urd_times.len());
     row.notes
         .push(format!("{CHANGED} files written just before each commit"));
+    Ok(row)
+}
+
+/// The first `status` after a commit of ten files in five directories, at each run: both
+/// tools commit, untimed, and their statuses are timed; urd's next status too, which its
+/// first is held to: at most 1.3 times it, as the first lists the base's directories that
+/// the commit changed, and no other. The commits stay in the data.
+fn status_after_commit(ctx: &Ctx<'_>) -> Result<Row, Failure> {
+    let data = ctx.data;
+    settle(ctx)?;
+    let message = "five directories";
+    let git_commit = ctx
+        .tools
+        .git(data, &data.git, &["commit", "-q", "-a", "-m", message]);
+    let urd_commit = ctx.tools.urd(data, &data.urd, &["commit", "-m", message]);
+    let git = ctx.tools.git(data, &data.git, &["status"]);
+    let urd = ctx.tools.urd(data, &data.urd, &["status"]);
+    let none = BTreeSet::new();
+    let check = |g: &Ran, u: &Ran| same_status(g, u, &none);
+    let paired = data.shape.paired();
+    let (mut git_times, mut urd_times, mut next_times) = (Vec::new(), Vec::new(), Vec::new());
+    let runs = ctx.options.warmup + ctx.options.runs;
+    for run in 0..runs {
+        let n = u32::try_from(1000 + run).unwrap_or(u32::MAX);
+        for top in [&data.git, &data.urd] {
+            for &index in &paired {
+                data::write_file(top, data.shape, index, Version::Edited(n), None)?;
+            }
+        }
+        data::must(&git_commit)?;
+        data::must(&urd_commit)?;
+        let (g, u) = (data::must(&git)?, data::must(&urd)?);
+        checked("status-after-commit", &check, &g, &u)?;
+        let next = data::must(&urd)?;
+        checked("status-after-commit", &check, &g, &next)?;
+        if run >= ctx.options.warmup {
+            git_times.push(g.wall);
+            urd_times.push(u.wall);
+            next_times.push(next.wall);
+        }
+    }
+    let mut row = row(
+        "status-after-commit",
+        &git,
+        &urd,
+        Some(&git_times),
+        &urd_times,
+        Budget::None,
+    );
+    let next = Measure::of(&next_times, None);
+    let ratio = row.urd.median_ms / next.median_ms.max(f64::MIN_POSITIVE);
+    "<= 1.3x urd's next status".clone_into(&mut row.budget);
+    row.holds = Some(ratio <= 1.3);
+    row.notes.push(format!(
+        "{} files committed in 5 directories just before each run; urd's next status: \
+         median {:.2} ms, so {ratio:.2}x",
+        paired.len(),
+        next.median_ms
+    ));
     Ok(row)
 }
 

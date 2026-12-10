@@ -62,6 +62,20 @@ impl Shape {
         (0..CHANGED.min(self.files)).map(|i| i * step).collect()
     }
 
+    /// The files that the scenario `status-after-commit` changes: two in each of five
+    /// directories spread over the tree, or fewer where the tree is small.
+    pub fn paired(self) -> Vec<usize> {
+        let dirs = self.files.div_ceil(FILES_PER_DIR);
+        let step = (dirs / 5).max(1);
+        (0..dirs.min(5))
+            .flat_map(|i| {
+                let first = i * step * FILES_PER_DIR;
+                [first, first + 1]
+            })
+            .filter(|&index| index < self.files)
+            .collect()
+    }
+
     /// A file of the root, that no change touches: for `cat`.
     pub fn quiet_file(self) -> usize {
         self.files - 1
@@ -525,4 +539,41 @@ fn pad(top: &Path, megabytes: u64) -> Result<(), Failure> {
         Ok(())
     }
     .await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The directories of the files `indices`, each once.
+    fn dirs(indices: &[usize]) -> Vec<String> {
+        let mut dirs: Vec<String> = indices
+            .iter()
+            .map(|&index| Shape::path(index)[..4].to_owned())
+            .collect();
+        dirs.dedup();
+        dirs
+    }
+
+    #[test]
+    fn the_files_of_a_commit_in_five_directories_are_two_in_each() {
+        let shape = Shape {
+            files: 10_000,
+            history: 2,
+        };
+        let paired = shape.paired();
+        assert_eq!(paired.len(), 10);
+        assert_eq!(dirs(&paired), ["d000", "d040", "d080", "d120", "d160"]);
+        // A small tree: as many as it holds.
+        let small = Shape {
+            files: 120,
+            history: 2,
+        };
+        assert_eq!(small.paired(), [0, 1, 50, 51, 100, 101]);
+        let tiny = Shape {
+            files: 1,
+            history: 2,
+        };
+        assert_eq!(tiny.paired(), [0]);
+    }
 }
