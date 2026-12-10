@@ -893,9 +893,13 @@ async fn status_checked(
             .filter(|change| !status.changes.contains(change))
             .map(|change| format!("{change:?}"))
             .collect();
+        // When, as the trace counts time: from the start of the simulation.
+        let at = env.now().duration_since(epoch()).unwrap_or_default();
         let what = format!(
-            "status {}: wrong {wrong:?}, missed {missed:?}, problems {:?}",
-            log.statuses, status.problems
+            "status {} at {at:?}, against {}: wrong {wrong:?}, missed {missed:?}, problems {:?}",
+            log.statuses,
+            other.map_or_else(|| "the head".to_owned(), |back| format!("{back} back")),
+            status.problems
         );
         log.violations.push(what);
     }
