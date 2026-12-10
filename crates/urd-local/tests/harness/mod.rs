@@ -53,8 +53,9 @@ use urd_types::object::ObjectType;
 
 /// The host that runs the repository.
 pub(crate) const HOST: &str = "repo";
-/// The simulated time the nemesis acts, before the final check.
-pub(crate) const DURATION: Duration = Duration::from_secs(1);
+/// The simulated time the nemesis acts, before the final check: long enough for the
+/// clients to do enough, though readers take a part of it.
+pub(crate) const DURATION: Duration = Duration::from_millis(1500);
 /// The clients: tasks of the host, each one call at a time.
 const CLIENTS: usize = 6;
 /// The keys of the records: few, so that clients set the same ones.
@@ -70,7 +71,7 @@ const READERS: usize = 3;
 const READ_WAIT: Duration = Duration::from_secs(1);
 /// The least and the most time the clients run before the repository is closed, if no call
 /// failed first.
-const SESSION: (Duration, Duration) = (Duration::from_millis(5), Duration::from_millis(50));
+const SESSION: (Duration, Duration) = (Duration::from_millis(20), Duration::from_millis(120));
 
 fn dir() -> PathBuf {
     PathBuf::from("/repo")

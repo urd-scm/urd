@@ -38,8 +38,9 @@ fn the_repository_keeps_its_promises_under_the_nemesis() {
             outcome.violations
         );
         let stats = &outcome.stats;
-        // Over 200 seeds, in both modes of a directory's sync, the least a seed did: 45
-        // objects, 24 records, 4 conflicts, 5 checks.
+        // Over 200 seeds, in both modes of a directory's sync (a debug build), the least a
+        // seed did: 96 objects, 46 records, 6 conflicts, 12 checks, 1 opening for reading,
+        // 10 shared holds taken beside another.
         assert!(
             stats.objects > 30
                 && stats.records > 15
@@ -53,7 +54,8 @@ fn the_repository_keeps_its_promises_under_the_nemesis() {
         total += stats;
     }
     println!("{} seeds: {total:?}", seeds());
-    // About one seed in two has readers after a close known to be clean.
+    // About one seed in four has readers after a close known to be clean: 51 and 49 of 200
+    // in the two modes, and 2 and 1 of the first 8.
     assert!(
         total.quiet_sessions > 0,
         "no readers after a clean close: {total:?}"
