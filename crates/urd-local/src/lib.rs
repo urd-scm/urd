@@ -131,7 +131,9 @@
 //!    it, between 1 and 2: if the stores now open for reading, it reads; otherwise it
 //!    repairs them, opening both for writing (see [`SegStore::open`] for the store of
 //!    objects, which writes the entries of the frames past its index's mark as it closes),
-//!    closing them, and opening them for reading;
+//!    closing them, and opening them for reading. If the disk stops the metadata store
+//!    meanwhile, as those entries may, the store closes as a crash would, still to repair,
+//!    and the opening fails with the error that stopped it;
 //! 4. keeps the lock alone until it closes. It does not turn it into a shared hold again:
 //!    the systems do that by freeing it first, which would let a writer in under its reads.
 //!
