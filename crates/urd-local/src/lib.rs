@@ -184,7 +184,9 @@
 //! # Durability, and errors of the disk
 //!
 //! A `put` or a `set_record` that returned survives a power cut: each store answers only
-//! once what it wrote is durable, and this crate never answers before its store.
+//! once what it wrote is durable, and this crate never answers before its store. A
+//! repository opened to defer durability answers once applied, and its barrier makes it
+//! durable: see below.
 //!
 //! After an error of the disk, the store that met it stops, in its own way: the store of
 //! objects refuses every later put and get, the metadata store every later call, each until
@@ -193,6 +195,41 @@
 //! fails with [`StoreError::Failed`], whose cause, a [`CallError`], says which store
 //! stopped and why, while the other store may go on. The remedy is to
 //! [close](Local::close) the repository and open it again.
+//!
+//! # Deferring durability to a barrier
+//!
+//! Each call of a store that answers once durable pays its own syncs, and the layers above
+//! make their calls one after the other: a commit of ten files would sync the disk about
+//! thirty times. A repository opened for writing with [`Options::with_defer`] instead
+//! answers its puts, its records and the transactions of its metadata store once they are
+//! **applied**: every later call sees them, and none is promised to the disk yet.
+//! [`Local::barrier`] makes everything answered before it durable, in this order:
+//!
+//! 1. the store of objects syncs what it wrote: its segment, and its directory if the
+//!    session made a segment ([`SegStore::sync`]);
+//! 2. the index of the store of objects takes the entries of those frames, so that its
+//!    mark is where the barrier is;
+//! 3. the metadata store commits durably, in two phases, every transaction held back and
+//!    the index's entries, in one commit ([`LocalMeta::barrier`]).
+//!
+//! So the metadata moves in one step: after a power cut it is as the last barrier left it,
+//! or as the one in flight would have, never a part of it; and the objects written since
+//! may be there or not, as nothing durable names them. **No durable commit of the metadata
+//! comes before the objects it may name are synced**, whatever the callers do: in a
+//! repository that defers, the metadata store commits durably only at a barrier and at the
+//! close, each after the objects' sync; a put waits while a barrier runs, so that no object
+//! is answered between the objects' sync and the metadata's commit; and if the objects'
+//! sync fails, the metadata store is abandoned ([`LocalMeta::abandon`]): what it held back
+//! never becomes durable. A barrier with nothing held back syncs nothing.
+//!
+//! **A close is a barrier first**: the objects synced and their entries written, then the
+//! metadata store's close commits all it held back in its own commit. If that fails, the
+//! close says so: a repository that held back writes never closes with `Ok` unless they are
+//! durable.
+//!
+//! **Safe only alone.** A repository that writes holds the lock alone, so that no other
+//! process sees a state a power cut could still undo; [`Local`] always takes it. A
+//! repository opened for reading writes nothing, and the option changes nothing for it.
 
 /// Whether the deliberate bug `$bug` is on: always `false` without the feature `bugs`.
 #[cfg(feature = "bugs")]
@@ -221,7 +258,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use urd_env::{Env, LockKind, LockOf};
 use urd_meta::{Cond, LocalMeta, MetaBackend, Outcome, Txn, Write};
 use urd_segstore::SegStore;
@@ -283,9 +320,28 @@ type Closed = oneshot::Sender<Result<(), StoreError>>;
 struct Stores<E: Env> {
     objects: SegStore<E>,
     meta: LocalMeta<E>,
+    /// Whether they defer durability to a barrier.
+    defer: bool,
+    /// The gate that a put passes while it runs, and that a barrier, or a close, shuts
+    /// while it makes the stores durable: so no object is answered during a barrier, and
+    /// no transaction that a barrier commits can name an object it did not sync.
+    gate: Arc<RwLock<()>>,
+    /// The options, for their deliberate bug.
+    options: Options,
 }
 
 impl<E: Env> Stores<E> {
+    /// The two stores over `objects` and `meta`, opened with `options`.
+    fn of(objects: SegStore<E>, meta: LocalMeta<E>, options: &Options, writing: bool) -> Self {
+        Self {
+            objects,
+            meta,
+            defer: writing && options.defers(),
+            gate: Arc::new(RwLock::new(())),
+            options: options.clone(),
+        }
+    }
+
     /// Opens the stores of the repository in `dir`; `half_made` says whether it has no
     /// `format`. The metadata store first, as it holds the index of the store of objects;
     /// if the store of objects fails, the metadata store is closed again.
@@ -304,8 +360,9 @@ impl<E: Env> Stores<E> {
                 error,
             })?;
         let objects_dir = dir.join(OBJECTS_DIR);
-        match SegStore::open(env.clone(), &objects_dir, options.objects(&meta)).await {
-            Ok((objects, _recovery)) => Ok(Self { objects, meta }),
+        let objects_options = options.objects(&meta).with_defer(options.defers());
+        match SegStore::open(env.clone(), &objects_dir, objects_options).await {
+            Ok((objects, _recovery)) => Ok(Self::of(objects, meta, options, true)),
             Err(error) => {
                 // The error to report is the first one.
                 let _ = meta.close().await;
@@ -337,7 +394,7 @@ impl<E: Env> Stores<E> {
         };
         let objects_dir = dir.join(OBJECTS_DIR);
         match SegStore::open_reading(env.clone(), &objects_dir, options.objects(&meta)).await {
-            Ok((objects, _recovery)) => Ok(Some(Self { objects, meta })),
+            Ok((objects, _recovery)) => Ok(Some(Self::of(objects, meta, options, false))),
             Err(error) => {
                 // The error to report is the first one.
                 let _ = meta.close().await;
@@ -351,26 +408,76 @@ impl<E: Env> Stores<E> {
     }
 
     /// Closes both stores: once it returns, neither writes any more. The store of objects
-    /// first, as it writes its index to the metadata store as it closes.
+    /// first, as it writes its index to the metadata store as it closes. In stores that
+    /// defer, a barrier first: the objects synced and their entries written, then the
+    /// metadata store's close commits all it held back, or the close fails.
     async fn close(&self) -> Result<(), StoreError> {
+        let synced = if self.defer {
+            let _shut = self.gate.write().await;
+            self.sync_objects().await
+        } else {
+            Ok(())
+        };
         self.objects.close().await;
-        self.meta.close().await.map_err(meta_failed)
+        let closed = self.meta.close().await.map_err(meta_failed);
+        synced.and(closed)
+    }
+
+    /// Makes everything answered before it durable, in order: the objects, then their index
+    /// entries and every transaction held back, in one commit of the metadata store. Shuts
+    /// the gate meanwhile. Nothing to do in stores that do not defer.
+    async fn barrier(&self) -> Result<(), StoreError> {
+        if !self.defer {
+            return Ok(());
+        }
+        let _shut = self.gate.write().await;
+        if planted!(self.options, MetaBeforeObjects) {
+            self.meta.barrier().await.map_err(meta_failed)?;
+            return self.objects.sync().await.map_err(objects_failed);
+        }
+        self.sync_objects().await?;
+        self.meta.barrier().await.map_err(meta_failed)
+    }
+
+    /// Syncs what the store of objects wrote, and has its index take their entries. If that
+    /// fails, the metadata store is abandoned: what it holds back may name objects that are
+    /// not durable, and must never become durable.
+    async fn sync_objects(&self) -> Result<(), StoreError> {
+        match self.objects.sync().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.meta.abandon();
+                Err(objects_failed(error))
+            }
+        }
     }
 }
 
-/// Opens the metadata store in `dir`, with the deliberate bug of the options if any.
+/// Opens the metadata store in `dir` for writing, deferring durability if the options say
+/// so, with the deliberate bug of the options if any.
 async fn open_meta<E: Env>(
     env: E,
     dir: &Path,
     options: &Options,
 ) -> Result<LocalMeta<E>, urd_meta::MetaError> {
+    let meta_options = urd_meta::LocalOptions {
+        defer: options.defers(),
+        ..Options::meta()
+    };
     #[cfg(feature = "bugs")]
-    if planted!(options, RecordBeforeDurable) {
-        let bug = urd_meta::Bug::AnswerBeforeDurable;
-        return LocalMeta::open_with_bug(env, dir, Options::meta(), bug).await;
+    {
+        let bug = if planted!(options, RecordBeforeDurable) {
+            Some(urd_meta::Bug::AnswerBeforeDurable)
+        } else if planted!(options, DurableMidSession) {
+            Some(urd_meta::Bug::DurableMidSession)
+        } else {
+            None
+        };
+        if let Some(bug) = bug {
+            return LocalMeta::open_with_bug(env, dir, meta_options, bug).await;
+        }
     }
-    let _ = options;
-    LocalMeta::open(env, dir, Options::meta()).await
+    LocalMeta::open(env, dir, meta_options).await
 }
 
 /// Holds the lock of a repository until its stores are closed: when a close asks it, or
@@ -600,12 +707,14 @@ impl<E: Env> Local<E> {
 
     /// Closes the repository, for every clone: answers the calls made before, closes both
     /// stores, and frees the lock. After it, every call fails. Closing again does nothing
-    /// more.
+    /// more. A repository that defers durability makes a barrier first: what it held back
+    /// is durable once the close answers `Ok`.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Failed`] if the disk fails while the metadata store closes its file:
-    /// the stores are closed and the lock free all the same.
+    /// [`StoreError::Failed`] if the disk fails while the metadata store closes its file,
+    /// or, in a repository that defers, if what it held back can't be made durable: the
+    /// stores are closed and the lock free all the same.
     pub async fn close(&self) -> Result<(), StoreError> {
         self.inner.closed.store(true, Ordering::SeqCst);
         let (answer, closed) = oneshot::channel();
@@ -617,13 +726,28 @@ impl<E: Env> Local<E> {
         closed.await.unwrap_or(Ok(()))
     }
 
-    /// Returns once every write answered before it is durable.
+    /// Returns once every write answered before it is durable: in a repository that defers
+    /// durability ([`Options::with_defer`]), it syncs what the store of objects wrote, the
+    /// segment and its directory if the session made it, then has the index take their
+    /// entries, then commits the metadata store durably, in two phases, with every
+    /// transaction held back: see [Deferring durability to a
+    /// barrier](crate#deferring-durability-to-a-barrier). With nothing held back it syncs
+    /// nothing. In a repository that does not defer, and in one open for reading, everything
+    /// answered is durable already: it does nothing.
     ///
     /// # Errors
     ///
-    /// If a store fails.
+    /// [`StoreError::Failed`] if the repository is closed, or a store fails: a failure of
+    /// the store of objects stops the metadata store too, so that nothing it held back ever
+    /// becomes durable; after one of the metadata store, what it held back may or may not be
+    /// durable, all of it or none. Either way, the repository must be closed and opened
+    /// again.
     pub async fn barrier(&self) -> Result<(), StoreError> {
-        self.check_open()
+        self.check_open()?;
+        if !self.inner.writable {
+            return Ok(());
+        }
+        self.inner.stores.barrier().await
     }
 
     /// Fails once the repository is closed, or if it was opened for reading.
@@ -703,7 +827,17 @@ impl<E: Env> ObjectBackend for Local<E> {
     async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
         check_length(ty, id, &bytes)?;
         self.check_writable()?;
-        match self.inner.stores.objects.put(id, ty.tag(), &bytes).await {
+        let stores = &self.inner.stores;
+        // In a repository that defers, a put waits for a barrier under way: an object
+        // answered after the barrier synced the objects could be named by a transaction it
+        // then makes durable.
+        let passes = stores.defer && !planted!(stores.options, PutsPassBarrier);
+        let _passing = if passes {
+            Some(stores.gate.read().await)
+        } else {
+            None
+        };
+        match stores.objects.put(id, ty.tag(), &bytes).await {
             Ok(urd_segstore::Put::Stored) => Ok(Put::Stored),
             Ok(urd_segstore::Put::AlreadyPresent) => Ok(Put::AlreadyThere),
             // The refusals of the contract, as every store gives them.

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use support::{Machine, Object, mark, repo};
 use urd_env::sim::{CrashMode, DiskFaults, SimEnv};
-use urd_local::{Local, Options};
+use urd_local::{Bug, Local, Options};
 use urd_meta::{MetaBackend, Txn, Write};
 use urd_store::{ObjectBackend, Stored};
 
@@ -293,6 +293,24 @@ fn a_close_that_can_not_make_its_writes_durable_says_so_and_keeps_the_last_barri
 
 #[test]
 fn a_put_that_comes_during_a_barrier_is_answered_after_it() {
+    assert_eq!(
+        answers_of_a_put_during_a_barrier(deferred()),
+        ["barrier", "put"]
+    );
+}
+
+#[test]
+fn the_check_of_the_gate_catches_puts_that_pass_a_barrier() {
+    let passing = deferred().with_bug(Bug::PutsPassBarrier);
+    assert_eq!(
+        answers_of_a_put_during_a_barrier(passing),
+        ["put", "barrier"]
+    );
+}
+
+/// The order of the answers to a barrier, slow to sync, and to a put sent while it runs,
+/// in a repository opened with `options`.
+fn answers_of_a_put_during_a_barrier(options: Options) -> Vec<&'static str> {
     let mut machine = Machine::with_faults(
         3,
         DiskFaults {
@@ -304,7 +322,7 @@ fn a_put_that_comes_during_a_barrier_is_answered_after_it() {
     let order: Arc<Mutex<Vec<&'static str>>> = Arc::default();
     let log = order.clone();
     machine.run(move |env| async move {
-        let local = init(&env).await;
+        let local = Local::init(env.clone(), &repo(), options).await.unwrap();
         let first = Object::numbered(1, 400);
         local
             .put(first.ty, first.id, first.bytes.clone())
@@ -328,7 +346,7 @@ fn a_put_that_comes_during_a_barrier_is_answered_after_it() {
         barrier.await.unwrap();
         local.close().await.unwrap();
     });
-    assert_eq!(*order.lock().unwrap(), ["barrier", "put"]);
+    order.lock().unwrap().clone()
 }
 
 #[test]
