@@ -27,10 +27,12 @@
 //! disk.
 //!
 //! **The setup that defers** ([`Setup::Deferred`]) opens the store to defer its syncs, and
-//! its index's metadata store to defer durability, as a repository does. A task syncs the
-//! store, then makes a barrier of the metadata store, at moments the seed chooses: only
-//! then are the puts answered before it acknowledged, as a clean close acknowledges every
-//! put answered before it. A get must still find every put answered in its session.
+//! at odd seeds its index's metadata store to defer durability, as a repository does; at
+//! even seeds that store makes each entry durable as it is written, so that an entry
+//! written for a frame not yet synced shows at once. A task syncs the store, then makes a
+//! barrier of the metadata store, at moments the seed chooses: only then are the puts
+//! answered before it acknowledged, as a clean close acknowledges every put answered before
+//! it. A get must still find every put answered in its session.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -130,6 +132,8 @@ enum Phase {
 )]
 struct Log {
     setup: Setup,
+    /// Whether the index's metadata store defers its durability too.
+    index_defers: bool,
     /// The objects the store acknowledged, by id, with their numbers.
     acknowledged: BTreeMap<Hash, u64>,
     /// In the deferred setup, the puts answered in this session and not yet acknowledged,
@@ -417,6 +421,7 @@ pub(crate) fn trial_in(setup: Setup, seed: u64, bug: Bug) -> Result<Outcome, Sim
     {
         let mut log = lock(&log);
         log.setup = setup;
+        log.index_defers = setup == Setup::Deferred && seed % 2 == 1;
         // No index is written yet.
         log.index_lost = true;
     }
@@ -470,17 +475,17 @@ pub(crate) fn trial_in(setup: Setup, seed: u64, bug: Bug) -> Result<Outcome, Sim
 /// runs the workload until the store stops (fail-stop: the process exits, and the nemesis
 /// starts it again), or until the machine closes it cleanly, to open it again.
 async fn machine(env: SimEnv, log: Shared, options: Options) -> io::Result<()> {
-    let (mut mark, setup) = {
+    let (mut mark, setup, index_defers) = {
         let mut log = lock(&log);
         // The puts of the last boot, if any, will never return; those it answered and no
         // sync covered may be lost.
         log.puts_in_flight = 0;
         log.closing = false;
         log.answered.clear();
-        (log.mark(), log.setup)
+        (log.mark(), log.setup, log.index_defers)
     };
     let meta_options = LocalOptions {
-        defer: setup == Setup::Deferred,
+        defer: index_defers,
         ..LocalOptions::default()
     };
     let chaos = lock(&log).phase == Phase::Chaos;
@@ -610,7 +615,8 @@ async fn syncs(env: SimEnv, store: SegStore<SimEnv>, meta: LocalMeta<SimEnv>, lo
         let Ok(draw) = env.random_u64() else {
             return;
         };
-        let pause = Duration::from_micros(draw % (SYNC_EVERY.as_micros() as u64));
+        let most = u64::try_from(SYNC_EVERY.as_micros()).unwrap_or(1);
+        let pause = Duration::from_micros(draw % most);
         tokio::time::sleep(pause).await;
         let answered = lock(&log).answered.len();
         if store.sync().await.is_err() || meta.barrier().await.is_err() {

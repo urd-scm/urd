@@ -15,6 +15,14 @@
 //! With an index, the frames of a group wait for their entries once they are durable, never
 //! before; the writer asks the indexer to write them when a segment is sealed and when the
 //! frames waiting pass the bound of the options, and goes on without waiting.
+//!
+//! In a store that defers its syncs, a group is written and answered with no sync: its
+//! frames are in memory for every get, and wait to be synced before they wait for their
+//! entries. A sync, a message in the same queue, takes no message after it until every put
+//! before it is written; then it syncs the active segment, and the directory if this
+//! session made a segment since the last sync, and only then hands the frames to the index.
+//! A seal does the same first, so that a sealed segment is durable to its end; and so does a
+//! close.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
@@ -36,9 +44,15 @@ const MAX_GROUP: u64 = 16 << 20;
 pub(crate) enum Msg {
     /// A put.
     Put(Request),
+    /// A sync: write the puts sent before, make what was written durable, and say how it
+    /// went.
+    Sync(Synced),
     /// A close: answer the puts sent before, then stop, and answer this once stopped.
     Close(oneshot::Sender<()>),
 }
+
+/// The answer to a sync.
+pub(crate) type Synced = oneshot::Sender<Result<(), StoreError>>;
 
 /// A put waiting for the writer.
 pub(crate) struct Request {
@@ -97,6 +111,17 @@ pub(crate) struct Writer<E: Env> {
     sealed: Option<(u64, u64)>,
     /// The queue of the indexer, if the store writes an index.
     indexer: Option<mpsc::UnboundedSender<Flush>>,
+    /// The syncs asked, answered once every put before them is written and synced.
+    syncs: Vec<Synced>,
+    /// In a store that defers its syncs: what waits for the index once synced, from the
+    /// frames written since the last sync.
+    unsynced: Vec<Item>,
+    /// In a store that defers its syncs: whether the active segment holds writes not
+    /// synced, its header included.
+    dirty: bool,
+    /// In a store that defers its syncs: whether the directory holds the entry of a segment
+    /// this session made, not synced.
+    dir_dirty: bool,
 }
 
 /// One group: the frames to write and who waits for them.
@@ -139,7 +164,16 @@ impl<E: Env> Writer<E> {
             next_number: start.next_number,
             sealed: start.sealed,
             indexer,
+            syncs: Vec::new(),
+            unsynced: Vec::new(),
+            dirty: false,
+            dir_dirty: false,
         }
+    }
+
+    /// Whether the store defers its syncs.
+    fn defers(&self) -> bool {
+        self.shared.options.defer
     }
 
     /// Runs until every handle of the store is gone, the store is closed, or the disk fails.
@@ -160,42 +194,107 @@ impl<E: Env> Writer<E> {
         // The close that stops the writer, once one came: nothing after it is read.
         let mut closing = None;
         loop {
-            if closing.is_none() {
+            // A sync asked stops the reading too, until it is done: the puts after it wait.
+            if closing.is_none() && self.syncs.is_empty() {
                 if self.waiting.is_empty() {
                     match self.queue.recv().await {
                         Some(msg) => self.take(msg, &mut closing),
                         None => return None,
                     }
                 }
-                while closing.is_none() {
+                while closing.is_none() && self.syncs.is_empty() {
                     let Ok(msg) = self.queue.try_recv() else {
                         break;
                     };
                     self.take(msg, &mut closing);
                 }
             }
-            if self.waiting.is_empty() {
-                // Only once closing: every put sent before the close is answered.
-                return closing;
-            }
-            if let Err(error) = self.commit_group().await {
-                // Fail-stop: nobody knows what the disk holds now, so stop before anyone
-                // is told otherwise. Every put still waiting was waiting for this append,
-                // so it gets the error itself; puts sent later find the store poisoned.
-                self.shared.poison(&error);
-                for request in self.waiting.drain(..) {
-                    request.answer(Err(error.clone()));
+            if !self.waiting.is_empty() {
+                if let Err(error) = self.commit_group().await {
+                    self.fail(&error);
+                    return closing;
                 }
+                continue;
+            }
+            // Every put sent before is written: a sync, or a close, makes them durable.
+            if !self.syncs.is_empty() || closing.is_some() {
+                let synced = self.sync().await;
+                for done in self.syncs.drain(..) {
+                    let _ = done.send(synced.clone());
+                }
+                if let Err(error) = synced {
+                    self.fail(&error);
+                    return closing;
+                }
+            }
+            if closing.is_some() {
+                // Every put sent before the close is answered.
                 return closing;
             }
         }
     }
 
-    /// Takes a message from the queue: a put waits for its group, a close stops the reading.
+    /// Fail-stop: nobody knows what the disk holds now, so stop before anyone is told
+    /// otherwise. Every put still waiting was waiting for this append, so it gets the error
+    /// itself, and so does every sync; puts sent later find the store poisoned.
+    fn fail(&mut self, error: &StoreError) {
+        self.shared.poison(error);
+        for request in self.waiting.drain(..) {
+            request.answer(Err(error.clone()));
+        }
+        for done in self.syncs.drain(..) {
+            let _ = done.send(Err(error.clone()));
+        }
+    }
+
+    /// Takes a message from the queue: a put waits for its group, a sync and a close stop
+    /// the reading.
     fn take(&mut self, msg: Msg, closing: &mut Option<oneshot::Sender<()>>) {
         match msg {
             Msg::Put(request) => self.waiting.push_back(request),
+            Msg::Sync(done) => self.syncs.push(done),
             Msg::Close(closed) => *closing = Some(closed),
+        }
+    }
+
+    /// Makes what was written durable: the active segment if it holds writes not synced,
+    /// then the directory if this session made a segment since; and only then hands the
+    /// frames written since the last sync to the index. Syncs nothing if nothing is to be
+    /// synced: in a store that does not defer, nothing ever is.
+    async fn sync(&mut self) -> Result<(), StoreError> {
+        let env = &self.shared.env;
+        if self.dirty {
+            if let Some(active) = &self.active {
+                let file = active.file.clone();
+                env.blocking(move || file.sync_data()).await?;
+            }
+            self.dirty = false;
+        }
+        if self.dir_dirty {
+            if !planted!(self.shared.options, SyncSkipsDirectory) {
+                let (fs, dir) = (env.fs().clone(), self.shared.dir.clone());
+                env.blocking(move || fs.sync_dir(&dir)).await?;
+            }
+            self.dir_dirty = false;
+        }
+        self.release();
+        Ok(())
+    }
+
+    /// The frames written since the last sync, now durable, wait for their entries; the
+    /// indexer is asked to write them if they pass the bound.
+    fn release(&mut self) {
+        if self.unsynced.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.shared.state();
+            for item in self.unsynced.drain(..) {
+                state.wait_for_index(item);
+            }
+        }
+        if self.shared.flush_due() {
+            state::flush(self.indexer.as_ref());
         }
     }
 
@@ -225,7 +324,14 @@ impl<E: Env> Writer<E> {
             .is_some_and(|active| active.has_frames() && active.len + first_len > size)
         {
             // Sealed. Every group is synced before the next one starts, so the segment is
-            // durable to its end already.
+            // durable to its end already; in a store that defers its syncs, it is synced
+            // now, and its directory if this session made it.
+            if self.defers() {
+                if planted!(self.shared.options, SealWithoutSync) {
+                    self.dirty = false;
+                }
+                self.sync().await?;
+            }
             self.sealed = self.active.take().map(|active| (active.number, active.len));
         }
         let active = match self.active.take() {
@@ -279,9 +385,10 @@ impl<E: Env> Writer<E> {
     }
 
     /// Writes `group` at `offset` of the segment `number`, syncs it, indexes its frames
-    /// and answers its puts. Returns how many bytes it wrote.
+    /// and answers its puts. Returns how many bytes it wrote. In a store that defers its
+    /// syncs, answers once written: the frames wait for the next sync.
     async fn append(
-        &self,
+        &mut self,
         number: u64,
         offset: u64,
         file: Arc<FileOf<E>>,
@@ -301,6 +408,11 @@ impl<E: Env> Writer<E> {
             return Err(error);
         }
         self.shared.state().bytes += written;
+        if self.defers() {
+            self.written(number, offset, &group.frames);
+            group.answer(&Ok(()));
+            return Ok(written);
+        }
 
         let answer_early = planted!(self.shared.options, AnswerBeforeSync);
         if answer_early || planted!(self.shared.options, IndexBeforeSync) {
@@ -334,6 +446,37 @@ impl<E: Env> Writer<E> {
             group.answer(&result);
         }
         result.map(|()| written)
+    }
+
+    /// In a store that defers its syncs: takes in the frames written at `offset` of the
+    /// segment `number`, not synced, in memory, where a get finds them; with an index, they
+    /// wait for the next sync before they wait for their entries.
+    fn written(&mut self, number: u64, offset: u64, frames: &[(Hash, u64, u64, Prior)]) {
+        self.dirty = true;
+        // The deliberate bug that hands them to the index before their sync.
+        let early = planted!(self.shared.options, PendingBeforeSync);
+        {
+            let mut state = self.shared.state();
+            for &(id, at, len, prior) in frames {
+                let location = Location {
+                    segment: number,
+                    offset: offset + at,
+                    len,
+                };
+                let item = state.take_in(id, location, false, prior);
+                if self.indexer.is_none() {
+                    continue;
+                }
+                if early {
+                    state.wait_for_index(item);
+                } else {
+                    self.unsynced.push(item);
+                }
+            }
+        }
+        if early && self.shared.flush_due() {
+            state::flush(self.indexer.as_ref());
+        }
     }
 
     /// Indexes frames written at `offset` of the segment `number`, now durable, in memory;
@@ -386,7 +529,8 @@ impl<E: Env> Writer<E> {
     }
 
     /// Starts a new segment: creates its file (failing if it exists), writes its header,
-    /// syncs it, then syncs the directory. Only then may a put into it be answered.
+    /// syncs it, then syncs the directory. Only then may a put into it be answered. In a
+    /// store that defers its syncs, both syncs wait for the next sync, or the seal.
     async fn start_segment(&mut self) -> Result<Active<E>, StoreError> {
         let number = self.next_number.ok_or(StoreError::OutOfSegmentNumbers)?;
         let env = &self.shared.env;
@@ -401,11 +545,16 @@ impl<E: Env> Writer<E> {
             })
             .await?;
         let file = Arc::new(file);
-        let syncing = file.clone();
-        env.blocking(move || syncing.sync_data()).await?;
-        if !planted!(self.shared.options, SkipDirectorySync) {
-            let fs = env.fs().clone();
-            env.blocking(move || fs.sync_dir(&dir)).await?;
+        if self.shared.options.defer {
+            self.dirty = true;
+            self.dir_dirty = true;
+        } else {
+            let syncing = file.clone();
+            env.blocking(move || syncing.sync_data()).await?;
+            if !planted!(self.shared.options, SkipDirectorySync) {
+                let fs = env.fs().clone();
+                env.blocking(move || fs.sync_dir(&dir)).await?;
+            }
         }
         let sealed = self.sealed.take().filter(|_| self.indexer.is_some());
         {

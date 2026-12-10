@@ -3,7 +3,9 @@
 //! See the crate documentation for the rules. In short: the index is trusted up to its mark
 //! if the segments agree with it, and what follows the mark is scanned; only frames that
 //! verify are indexed; a torn tail of the last segment is cut; anything else that is
-//! damaged is left as it is, and reported.
+//! damaged is left as it is, and reported. After a store that defers its syncs, a range
+//! that does not verify followed by frames that do may be a write that was never synced:
+//! the same rules keep it safe, and it is no failure.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -187,6 +189,7 @@ pub(crate) async fn recover<E: Env>(
     };
     let pending = writing && options.index.is_some();
     let tail = recovering.segments(opened, &trust, pending).await?;
+    fail_on_damage(options, tail.as_ref(), &recovering.report)?;
 
     // Makes durable the removal above, and the entries of segments that an earlier run
     // created but may have stopped before syncing. A store whose segments are all indexed
@@ -233,6 +236,27 @@ pub(crate) async fn recover<E: Env>(
         indexer,
         report,
     })
+}
+
+/// The deliberate bug that fails an opening whose last segment was sealed for a damaged
+/// range, which may be a write that was never synced: always `Ok` without it.
+fn fail_on_damage<E: Env>(
+    options: &Options,
+    tail: Option<&(u64, Fate<E>)>,
+    report: &Recovery,
+) -> Result<(), StoreError> {
+    if planted!(options, FailOnDamage)
+        && matches!(tail, Some((_, Fate::Sealed { .. })))
+        && let Some(damage) = report.damaged.first()
+    {
+        return Err(StoreError::Corrupt {
+            id: urd_types::Hash::from_bytes([0; 32]),
+            segment: damage.segment,
+            offset: damage.offset,
+            why: crate::Corruption::OtherFrame,
+        });
+    }
+    Ok(())
 }
 
 /// What an opening does with the index.

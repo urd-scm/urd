@@ -6,7 +6,11 @@
 //! verify followed by frames that do included, opens, keeps every object synced, and takes
 //! puts.
 
-#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 
 mod support;
 

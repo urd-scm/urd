@@ -33,7 +33,9 @@
 //!   synced, and the segment that holds it is durable in its directory. A put of an object
 //!   the store already holds writes nothing, and answers only once the copy it relies on is
 //!   durable; a copy the index holds is read and checked first, and one that fails its
-//!   checks is replaced by a new copy.
+//!   checks is replaced by a new copy. A store that defers its syncs answers once the frame
+//!   is written, and [`SegStore::sync`] makes it durable: see [Deferring the
+//!   syncs](#deferring-the-syncs).
 //! - [`SegStore::get`] reads the frame, checks its checksum and that its bytes hash to the
 //!   id, and only then returns them. A frame that fails either check is an error
 //!   ([`StoreError::Corrupt`]), never data.
@@ -60,6 +62,28 @@
 //! A new segment is created (failing if its file exists), given its header and synced,
 //! then the directory is synced; only then may a put into it be answered. Every group is
 //! synced before the next one starts, so a segment is durable to its end when it is sealed.
+//!
+//! # Deferring the syncs
+//!
+//! A caller that makes many puts one after the other, and needs them durable only at some
+//! point, opens the store with [`Options::with_defer`]. Then a group is written, and its
+//! puts answered, with no sync: a get and a contains find each object as soon as its put is
+//! answered, and a power cut may lose it. [`SegStore::sync`] makes durable every put
+//! answered before it: it syncs the active segment, then the directory if the session made
+//! a segment since the last sync, and only then hands their frames to the index. So an
+//! entry is written only for a frame that is synced, never before: in every durable state of
+//! the index's store, the mark is at or before the last sync. The rest keeps its rules:
+//!
+//! - a segment is synced before it is sealed, and its directory if the session made it, so
+//!   that a sealed segment is durable to its end: the only syncs outside a sync call;
+//! - a new segment's own sync and its directory's wait for the next sync call, or its seal;
+//! - the close syncs what was written before it stops.
+//!
+//! What was written after the last sync may be cut anywhere by a power cut, not only at its
+//! end: a range that does not verify may be followed by frames that do. The rules of
+//! recovery keep it safe as they are: only frames that verify count, such a segment is
+//! sealed as it is, and nothing is lost that a sync made durable. Such a range is reported as
+//! a damaged range, which it may not be: a write that was never synced.
 //!
 //! # The index
 //!
@@ -752,15 +776,40 @@ impl<E: Env> SegStore<E> {
         self.shared.state().segments.clear();
     }
 
-    /// Syncs what the store wrote and answered, and has the index take the entries of those
-    /// frames.
+    /// Makes every put answered before it durable, and has the index take the entries of
+    /// their frames: in a store that defers its syncs, it syncs the active segment if it
+    /// holds writes not synced, then the directory if the session made a segment since, then
+    /// hands the frames to the indexer and waits for their entries to be written to the
+    /// index's store. With nothing written since, it syncs nothing. Puts sent after it wait
+    /// until it is done. See [Deferring the syncs](crate#deferring-the-syncs).
+    ///
+    /// In a store that does not defer, every put answered is durable already: it only waits
+    /// for the entries. In a store open for reading, it does nothing.
     ///
     /// # Errors
     ///
-    /// If the disk fails.
+    /// [`StoreError::Io`] if the disk fails, which poisons the store: the puts since the last
+    /// sync may or may not be durable, as the next opening finds. [`StoreError::Poisoned`] or
+    /// [`StoreError::Closed`] if the store stopped before. A failure of the index's store
+    /// fails nothing, as for a put.
     pub async fn sync(&self) -> Result<(), StoreError> {
         if let Some(stopped) = self.shared.state().stopped() {
             return Err(stopped);
+        }
+        if !self.writable {
+            return Ok(());
+        }
+        let (done, synced) = oneshot::channel();
+        if self.queue.send(Msg::Sync(done)).is_err() {
+            return Err(self.writer_gone());
+        }
+        synced.await.unwrap_or_else(|_| Err(self.writer_gone()))?;
+        if let Some(indexer) = &self.indexer {
+            let (written, wait) = oneshot::channel();
+            if indexer.send(Flush::Tell(written)).is_ok() {
+                // An error says the indexer stopped: it writes nothing more.
+                let _ = wait.await;
+            }
         }
         Ok(())
     }
