@@ -847,3 +847,121 @@ fn one_seed_gives_one_run_of_links_times_and_bits() {
     let traces: BTreeSet<[u8; 32]> = (0..4).map(|seed| run(seed).0.digest()).collect();
     assert!(traces.len() > 1, "the seed decides");
 }
+
+/// The entries of a directory, each with its metadata.
+type Listed = Vec<(std::ffi::OsString, Metadata)>;
+
+/// A directory listed with the metadata of its entries is one operation of the disk: one
+/// event in the trace, one latency; and what it gives is what the listing and the metadata
+/// of each entry give.
+#[test]
+fn a_listing_with_metadata_is_one_operation() {
+    let faults = DiskFaults {
+        min_latency: Duration::from_millis(10),
+        max_latency: Duration::from_millis(10),
+        ..DiskFaults::default()
+    };
+    let mut sim = SimBuilder::new(5).epoch(epoch()).build();
+    let found: Rc<RefCell<Option<(Listed, Listed, Duration)>>> = Rc::default();
+    let out = found.clone();
+    sim.client("c", move |env| async move {
+        let fs = env.fs().clone();
+        env.blocking(move || {
+            fs.create_dir_all(Path::new("/d/sub"))?;
+            for name in ["a", "b", "c"] {
+                let file = fs.open(&Path::new("/d").join(name), &OpenOptions::create_new())?;
+                file.write_all_at(name.as_bytes(), 0)?;
+            }
+            fs.symlink(Path::new("a"), Path::new("/d/link"))
+        })
+        .await?;
+        let start = tokio::time::Instant::now();
+        let fs = env.fs().clone();
+        let listed = env
+            .blocking(move || fs.read_dir_with_metadata(Path::new("/d")))
+            .await?;
+        let took = start.elapsed();
+        let fs = env.fs().clone();
+        let one_by_one = env
+            .blocking(move || {
+                fs.read_dir(Path::new("/d"))?
+                    .into_iter()
+                    .map(|entry| {
+                        let found = fs.metadata(&Path::new("/d").join(&entry.name))?;
+                        Ok((entry.name, found))
+                    })
+                    .collect::<io::Result<Vec<_>>>()
+            })
+            .await?;
+        *out.borrow_mut() = Some((listed, one_by_one, took));
+        Ok(())
+    })
+    .unwrap();
+    sim.set_disk_faults("c", faults).unwrap();
+    sim.run().unwrap();
+    let (listed, one_by_one, took) = found.take().unwrap();
+    assert_eq!(listed, one_by_one);
+    let kinds: Vec<(&str, EntryKind)> = listed
+        .iter()
+        .map(|(name, found)| (name.to_str().unwrap(), found.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("a", EntryKind::File),
+            ("b", EntryKind::File),
+            ("c", EntryKind::File),
+            ("link", EntryKind::Symlink),
+            ("sub", EntryKind::Dir),
+        ]
+    );
+    assert_eq!(took, Duration::from_millis(10), "one operation");
+    let events: Vec<String> = sim
+        .trace()
+        .events()
+        .iter()
+        .map(|event| event.detail.clone())
+        .filter(|detail| detail.starts_with("read_dir_with_metadata "))
+        .collect();
+    assert_eq!(events, ["read_dir_with_metadata /d -> 5 entries"]);
+}
+
+/// A listing with metadata fails whole when the disk fails a read: a fault never leaves an
+/// entry out.
+#[test]
+fn a_listing_with_metadata_fails_whole_on_a_fault() {
+    let mut sim = SimBuilder::new(6).epoch(epoch()).build();
+    let found: Rc<RefCell<Vec<io::Result<usize>>>> = Rc::default();
+    let out = found.clone();
+    sim.client("c", move |env| async move {
+        let fs = env.fs().clone();
+        env.blocking(move || {
+            fs.create_dir_all(Path::new("/d"))?;
+            for name in ["a", "b", "c"] {
+                fs.open(&Path::new("/d").join(name), &OpenOptions::create_new())?;
+            }
+            Ok::<(), io::Error>(())
+        })
+        .await?;
+        for _ in 0..40 {
+            let fs = env.fs().clone();
+            let listed = env
+                .blocking(move || fs.read_dir_with_metadata(Path::new("/d")))
+                .await;
+            out.borrow_mut().push(listed.map(|listed| listed.len()));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let faults = DiskFaults {
+        read_error: 0.3,
+        ..DiskFaults::default()
+    };
+    sim.set_disk_faults("c", faults).unwrap();
+    sim.run().unwrap();
+    let found = found.take();
+    assert!(found.iter().any(Result::is_err), "no fault in 40 tries");
+    for listed in found.iter().flatten() {
+        assert_eq!(*listed, 3, "a listing that succeeds is whole");
+    }
+}

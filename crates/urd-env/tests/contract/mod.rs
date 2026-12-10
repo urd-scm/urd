@@ -40,6 +40,7 @@ pub(crate) async fn file_system<E: Env>(env: &E, dir: &Path) {
         open_files_describe_themselves(&fs, &dir);
         executable_bit(&fs, &dir);
         symbolic_links(&fs, &dir);
+        listings_with_metadata(&fs, &dir);
     })
     .await;
     modification_times(env, &dir).await;
@@ -495,6 +496,98 @@ fn symbolic_links<F: Fs>(fs: &F, dir: &Path) {
     assert_eq!(
         names(fs, &root),
         ["absolute", "dangling", "real-dir", "target"]
+    );
+}
+
+/// What `read_dir` and `metadata` say of the directory `dir`: each entry, sorted by name,
+/// with what is at its path, links not followed.
+fn listed_one_by_one<F: Fs>(fs: &F, dir: &Path) -> Vec<(std::ffi::OsString, Metadata)> {
+    fs.read_dir(dir)
+        .unwrap()
+        .into_iter()
+        .map(|entry| {
+            let found = fs.metadata(&dir.join(&entry.name)).unwrap();
+            assert_eq!(found.kind, entry.kind, "{entry:?}");
+            (entry.name, found)
+        })
+        .collect()
+}
+
+fn listings_with_metadata<F: Fs>(fs: &F, dir: &Path) {
+    let root = dir.join("listed");
+    fs.create_dir_all(&root.join("sub").join("deeper")).unwrap();
+    write_new(fs, &root.join("sub").join("inside"), b"inside");
+    // Bytewise: `Z` first, then the others; no two names differ only by case.
+    for (name, content) in [
+        ("b", &b"bb"[..]),
+        ("Z", b"z"),
+        ("a.txt", b"a text"),
+        ("e", b""),
+    ] {
+        write_new(fs, &root.join(name), content);
+    }
+    if fs.metadata(&root.join("b")).unwrap().executable.is_some() {
+        fs.set_executable(&root.join("b"), true).unwrap();
+    }
+    let links = fs.symlink(Path::new("sub"), &root.join("to-sub")).is_ok()
+        && fs
+            .symlink(Path::new("nowhere"), &root.join("dangling"))
+            .is_ok();
+    if !links {
+        println!("listings with metadata: links refused here, so listed without them");
+    }
+
+    // The same as one call per entry, whatever each entry is.
+    let listed = fs.read_dir_with_metadata(&root).unwrap();
+    assert_eq!(listed, listed_one_by_one(fs, &root));
+    let names: Vec<&str> = listed
+        .iter()
+        .map(|(name, _)| name.to_str().unwrap())
+        .collect();
+    let mut expected = vec!["Z", "a.txt", "b", "e", "sub"];
+    if links {
+        expected.extend(["dangling", "to-sub"]);
+        expected.sort_unstable();
+    }
+    assert_eq!(names, expected, "sorted by name, bytewise");
+    for (name, found) in &listed {
+        let kind = match name.to_str().unwrap() {
+            "sub" => EntryKind::Dir,
+            "dangling" | "to-sub" => EntryKind::Symlink,
+            _ => EntryKind::File,
+        };
+        assert_eq!(found.kind, kind, "{name:?}: links are not followed");
+    }
+    let b = &listed[2].1;
+    assert_eq!(b.len, 2);
+    assert_ne!(b.executable, Some(false), "the bit, where there is one");
+
+    // A directory below, and through a link at the end of the path, which is followed as
+    // `read_dir` follows it.
+    let sub = fs.read_dir_with_metadata(&root.join("sub")).unwrap();
+    assert_eq!(sub, listed_one_by_one(fs, &root.join("sub")));
+    assert_eq!(sub.len(), 2);
+    if links {
+        let through = fs.read_dir_with_metadata(&root.join("to-sub")).unwrap();
+        assert_eq!(through.len(), 2);
+        for ((name, found), (via, seen)) in sub.iter().zip(&through) {
+            assert_eq!((name, found.kind, found.len), (via, seen.kind, seen.len));
+        }
+    }
+
+    // An empty directory, and what is no directory.
+    assert_eq!(
+        fs.read_dir_with_metadata(&root.join("sub").join("deeper"))
+            .unwrap(),
+        []
+    );
+    let err = fs
+        .read_dir_with_metadata(&root.join("missing"))
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(
+        fs.read_dir_with_metadata(&root.join("b")).is_err(),
+        "a file"
     );
 }
 
