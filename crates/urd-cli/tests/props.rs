@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use proptest::prelude::*;
 use support::{executable, identity, in_sim, init, urd};
+use urd_cli::git::IgnoreRules;
 use urd_cli::repository::Location;
 use urd_cli::{Exit, repo};
 use urd_engine::{MAX_LISTING, RepoApi, WorkspaceName};
@@ -258,9 +259,15 @@ async fn rounds(env: SimEnv, rounds: Vec<Vec<Edit>>) -> bool {
         tokio::time::sleep(Duration::from_secs(150)).await;
         let opened = repo::open(&env, &location).await.unwrap();
         let mut warnings = Vec::new();
-        let before = repo::scan(&env, &opened.engine, &location, &mut warnings)
-            .await
-            .unwrap();
+        let before = repo::scan(
+            &env,
+            &opened.engine,
+            &location,
+            &IgnoreRules::urd(),
+            &mut warnings,
+        )
+        .await
+        .unwrap();
         opened.local.close().await.unwrap();
         let ran = urd(&env, &w, &identity(), &["commit", "-m", "round"]).await;
         if before.status.changes.is_empty() {
@@ -289,9 +296,15 @@ async fn rounds(env: SimEnv, rounds: Vec<Vec<Edit>>) -> bool {
         sharded |= matches!(made.file_changes, FileChanges::Sharded(_));
         assert_eq!(tree(&opened.engine, head).await, files(&env, &w).await);
         let mut warnings = Vec::new();
-        let after = repo::scan(&env, &opened.engine, &location, &mut warnings)
-            .await
-            .unwrap();
+        let after = repo::scan(
+            &env,
+            &opened.engine,
+            &location,
+            &IgnoreRules::urd(),
+            &mut warnings,
+        )
+        .await
+        .unwrap();
         opened.local.close().await.unwrap();
         assert_eq!(after.status.changes, []);
         assert_eq!(after.status.stats.read, 0);

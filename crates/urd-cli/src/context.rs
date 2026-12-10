@@ -10,6 +10,7 @@ use urd_types::changeset::Person;
 
 use crate::config::{self, Config};
 use crate::failure::{Code, Failure};
+use crate::git::IgnoreRules;
 use crate::repository::{self, Location, Origin};
 
 /// The variable that names the top of the working copy, as `-R` does.
@@ -220,5 +221,20 @@ impl<E: Env> Context<E> {
     /// errors of [`Context::config`].
     pub async fn identity(&mut self) -> Result<Person, Failure> {
         self.config().await?.identity()
+    }
+
+    /// The ignore rules a status follows, as the configuration says: git's too where
+    /// `ignore.git` is true, its files found through the variables of the call.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Context::config`].
+    pub async fn ignore_rules(&mut self) -> Result<IgnoreRules, Failure> {
+        let follows = self.config().await?.follows_git_rules();
+        Ok(if follows {
+            IgnoreRules::git(self.vars.clone())
+        } else {
+            IgnoreRules::urd()
+        })
     }
 }

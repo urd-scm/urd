@@ -18,6 +18,7 @@ use std::time::Duration;
 use support::{Failing, call, identity, in_sim, init, no_vars, urd, urd_raw, write};
 use urd_cli::cli::{DiffArgs, LogArgs};
 use urd_cli::commands::{diff, log};
+use urd_cli::git::IgnoreRules;
 use urd_cli::repository::Location;
 use urd_cli::{Code, Exit, Parts, Stop, repo};
 use urd_engine::Engine;
@@ -155,6 +156,7 @@ async fn failing_at(env: &SimEnv, w: &Path, n: Option<u64>) -> Vec<(Vec<u8>, Str
                                 w,
                                 sides,
                                 &asked,
+                                &IgnoreRules::urd(),
                                 &mut parts,
                                 &mut warnings,
                             )
