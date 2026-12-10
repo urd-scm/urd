@@ -583,6 +583,13 @@ async fn boot<M: MetaBackend>(
     let made = Engine::init(env.clone(), local.clone(), meta.clone()).await;
     let mut engine = match made {
         Ok((engine, made)) => {
+            // In a repository that defers, the state made is held back: made once a
+            // barrier makes it durable, as a making that answers leaves it.
+            let deferred = lock(record).setup == Setup::Deferred;
+            if made == Initialised::Made && deferred && local.barrier().await.is_err() {
+                lock(record).stats.failed_opens += 1;
+                return;
+            }
             let mut record = lock(record);
             if made == Initialised::Made && record.made {
                 record.violation("the engine's state was made a second time".into());
