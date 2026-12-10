@@ -639,9 +639,9 @@ struct Contrary {
 }
 
 impl MetaBackend for Contrary {
-    async fn txn(&self, _: Txn) -> Result<Outcome, MetaError> {
+    fn txn(&self, _: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
         self.txns.fetch_add(1, Ordering::SeqCst);
-        Ok(Outcome::Conflict { failed: vec![0] })
+        std::future::ready(Ok(Outcome::Conflict { failed: vec![0] }))
     }
 
     fn get(
