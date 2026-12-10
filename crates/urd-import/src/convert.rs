@@ -72,15 +72,21 @@
 //! [`Change::Mode`]: crate::changes::Change::Mode
 //! [`FileChangesBuilder`]: urd_types::changeset::FileChangesBuilder
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use urd_git::commit::Commit;
+use urd_git::headed::Header;
 use urd_git::oid::Oid;
-use urd_types::changeset::Changeset;
+use urd_types::cbor::{self, Value};
+use urd_types::changeset::{
+    BuiltFileChanges, Changeset, FileChange, FileChangesBuilder, Person, Timestamp,
+};
 use urd_types::id::{ChangesetId, ContentId, PatchId};
+use urd_types::path::RepoPath;
 use urd_types::shard::{BuildError, NewObject};
 
-use crate::changes::{Broken, Change, ChangesError};
+use crate::changes::{Broken, Change, ChangesError, Outside};
 use crate::config::Config;
 use crate::source::ObjectReader;
 
@@ -325,11 +331,430 @@ where
     E: Into<Box<dyn std::error::Error + Send + Sync>>,
     S: FnMut(NewObject),
 {
-    let _ = (commit, parents, changes, content, sink, config);
-    Err(ConvertError {
-        commit: id,
-        kind: ConvertErrorKind::NoTree,
+    let fail = |kind| ConvertError { commit: id, kind };
+    let (kept, kept_commits) = kept_parents(commit, parents).map_err(fail)?;
+    let people = People::of(commit);
+    let mut changeset = people.changeset(config).map_err(fail)?;
+    changeset.parents.clone_from(&kept);
+    let message = commit.message().unwrap_or_default();
+    changeset.message = String::from_utf8_lossy(message).into_owned();
+
+    let builder = FileChangesBuilder::new(&kept, sink);
+    let taken = take(changes, content, builder).map_err(fail)?;
+    changeset.file_changes = taken.built.file_changes;
+
+    // What `extra` keeps.
+    let extra = &mut changeset.extra;
+    extra.insert(SHA1.to_owned(), encode_bytes(id.as_bytes()));
+    let rest = commit.rest();
+    if !rest.is_empty() {
+        let mut bytes = Vec::new();
+        for header in rest {
+            bytes.extend_from_slice(header.name());
+            bytes.push(b' ');
+            bytes.extend_from_slice(header.text());
+            bytes.push(b'\n');
+        }
+        extra.insert(HEADERS.to_owned(), encode_bytes(&bytes));
+    }
+    if let Some(line) = people.author
+        && written(&changeset.author, changeset.author_time).as_deref() != Some(line)
+    {
+        extra.insert(AUTHOR.to_owned(), encode_bytes(line));
+    }
+    if let (Some(line), Some(committer), Some(time)) = (
+        people.committer,
+        &changeset.committer,
+        changeset.commit_time,
+    ) && written(committer, time).as_deref() != Some(line)
+    {
+        extra.insert(COMMITTER.to_owned(), encode_bytes(line));
+    }
+    if std::str::from_utf8(message).is_err() {
+        extra.insert(MESSAGE.to_owned(), encode_bytes(message));
+    }
+    if !taken.outside.is_empty() {
+        extra.insert(OUTSIDE.to_owned(), encode(&Value::Array(taken.outside)));
+    }
+    if !taken.modes.is_empty() {
+        extra.insert(MODES.to_owned(), encode(&Value::Array(taken.modes)));
+    }
+
+    // The last resort: what the fields and the keys can't give back is kept whole.
+    let bytes = commit.to_bytes();
+    let exact = commit.tree().is_some_and(|tree| {
+        git_commit(&changeset, tree, &kept_commits).is_ok_and(|back| back == bytes)
+    });
+    if !exact {
+        let extra = &mut changeset.extra;
+        for key in [HEADERS, AUTHOR, COMMITTER, MESSAGE] {
+            extra.remove(key);
+        }
+        extra.insert(RAW.to_owned(), encode_bytes(&bytes));
+    }
+    Ok(Converted {
+        changeset,
+        patch_id: taken.built.patch_id,
+        broken: taken.broken,
     })
+}
+
+/// The parents of `commit` as a changeset has them, and their commits: `parents`, one per
+/// parent of the commit, with a parent named twice kept once, at its first place.
+fn kept_parents(
+    commit: &Commit<'_>,
+    parents: &[ChangesetId],
+) -> Result<(Vec<ChangesetId>, Vec<Oid>), ConvertErrorKind> {
+    let commits = commit.parents();
+    if parents.len() != commits.len() {
+        return Err(ConvertErrorKind::Parents {
+            given: parents.len(),
+            needed: commits.len(),
+        });
+    }
+    let mut kept: Vec<ChangesetId> = Vec::with_capacity(parents.len());
+    let mut kept_commits: Vec<Oid> = Vec::with_capacity(parents.len());
+    for (&parent, &commit) in parents.iter().zip(commits) {
+        if !kept.contains(&parent) {
+            kept.push(parent);
+            kept_commits.push(commit);
+        }
+    }
+    Ok((kept, kept_commits))
+}
+
+/// The lines of the people of a commit, from its first block of headers, where git reads
+/// them: `None` where the block does not hold one.
+struct People<'c> {
+    author: Option<&'c [u8]>,
+    committer: Option<&'c [u8]>,
+}
+
+impl<'c> People<'c> {
+    fn of(commit: &'c Commit<'_>) -> Self {
+        let headers = commit.headers();
+        let block = usize::from(commit.tree().is_some()) + commit.parents().len();
+        let author = commit
+            .tree()
+            .and(headers.get(block))
+            .filter(|header| header.name() == b"author")
+            .map(Header::text);
+        let committer = author
+            .and(headers.get(block + 1))
+            .filter(|header| header.name() == b"committer")
+            .map(Header::text);
+        Self { author, committer }
+    }
+
+    /// A changeset of these people and nothing else: the committer and its time are set
+    /// only if its line is not the author's.
+    fn changeset(&self, config: Config) -> Result<Changeset, ConvertErrorKind> {
+        let (author, author_time) = match self.author {
+            Some(line) => person(line, Role::Author, config)?,
+            None => (
+                no_one(),
+                Timestamp {
+                    millis: 0,
+                    offset_minutes: 0,
+                },
+            ),
+        };
+        let mut changeset = Changeset::new(author, author_time);
+        if let Some(line) = self.committer
+            && Some(line) != self.author
+        {
+            let (committer, commit_time) = person(line, Role::Committer, config)?;
+            changeset.committer = Some(committer);
+            changeset.commit_time = Some(commit_time);
+        }
+        Ok(changeset)
+    }
+}
+
+/// The changes of a tree, taken: the file changes built, the items of [`OUTSIDE`] and
+/// [`MODES`], and what was broken.
+struct Taken {
+    built: BuiltFileChanges,
+    outside: Vec<Value>,
+    modes: Vec<Value>,
+    broken: Vec<Broken>,
+}
+
+/// Takes `changes`: each file to `builder`, its content from `content`, each entry kept
+/// outside and each mode as an item, each broken tree as it is.
+fn take<I, F, E, S>(
+    changes: I,
+    mut content: F,
+    mut builder: FileChangesBuilder<S>,
+) -> Result<Taken, ConvertErrorKind>
+where
+    I: IntoIterator<Item = Result<Change, ChangesError>>,
+    F: FnMut(Oid) -> Result<(ContentId, u64), E>,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    S: FnMut(NewObject),
+{
+    let mut outside: Vec<Value> = Vec::new();
+    let mut last_outside: Option<Vec<u8>> = None;
+    let mut modes: Vec<Value> = Vec::new();
+    let mut last_mode: Option<RepoPath> = None;
+    let mut broken = Vec::new();
+    for change in changes {
+        match change.map_err(ConvertErrorKind::Changes)? {
+            Change::File { path, new, .. } => {
+                let change = match new {
+                    Some(blob) => {
+                        let (content, size) =
+                            content(blob.id).map_err(|error| ConvertErrorKind::Content {
+                                id: blob.id,
+                                error: error.into(),
+                            })?;
+                        FileChange::Change {
+                            content,
+                            size,
+                            kind: blob.kind,
+                            copy_from: None,
+                        }
+                    }
+                    None => FileChange::Delete,
+                };
+                builder
+                    .push(path, change)
+                    .map_err(ConvertErrorKind::FileChanges)?;
+            }
+            Change::Outside { path, now } => {
+                if last_outside
+                    .as_deref()
+                    .is_some_and(|last| order(last, &path) != Ordering::Less)
+                {
+                    return Err(ConvertErrorKind::Order { path });
+                }
+                outside.push(outside_value(&path, now));
+                last_outside = Some(path);
+            }
+            Change::Mode { path, now } => {
+                if last_mode.as_ref().is_some_and(|last| *last >= path) {
+                    let path = path.as_str().as_bytes().to_vec();
+                    return Err(ConvertErrorKind::Order { path });
+                }
+                modes.push(mode_value(&path, now));
+                last_mode = Some(path);
+            }
+            Change::Broken(found) => broken.push(found),
+        }
+    }
+    let built = builder.finish().map_err(ConvertErrorKind::FileChanges)?;
+    Ok(Taken {
+        built,
+        outside,
+        modes,
+        broken,
+    })
+}
+
+/// A person whose line is missing: no name, no email.
+fn no_one() -> Person {
+    Person {
+        name: String::new(),
+        email: String::new(),
+    }
+}
+
+/// The person and the time of the line `line`, of `role`, read as git reads it. A time or a
+/// zone that does not fit Urd's fields fails, or with the configuration that keeps going,
+/// takes the nearest value.
+fn person(
+    line: &[u8],
+    role: Role,
+    config: Config,
+) -> Result<(Person, Timestamp), ConvertErrorKind> {
+    let parts = Parts::read(line);
+    let millis = parts.seconds.saturating_mul(1000);
+    let fitted = i64::try_from(millis)
+        .ok()
+        .zip(i16::try_from(parts.minutes).ok());
+    let time = match fitted {
+        Some((millis, offset_minutes)) => Timestamp {
+            millis,
+            offset_minutes,
+        },
+        None if config.keep_going => Timestamp {
+            millis: clamp(millis),
+            offset_minutes: clamp(parts.minutes),
+        },
+        None => {
+            return Err(ConvertErrorKind::Time {
+                role,
+                line: line.to_vec(),
+            });
+        }
+    };
+    let person = Person {
+        name: String::from_utf8_lossy(parts.name).into_owned(),
+        email: String::from_utf8_lossy(parts.email).into_owned(),
+    };
+    Ok((person, time))
+}
+
+/// `value`, or the nearest value of `T`.
+fn clamp<T: TryFrom<i128> + Bounded>(value: i128) -> T {
+    T::try_from(value).unwrap_or(if value < 0 { T::MIN } else { T::MAX })
+}
+
+/// The smallest and the largest values of an integer.
+trait Bounded {
+    const MIN: Self;
+    const MAX: Self;
+}
+
+impl Bounded for i64 {
+    const MIN: Self = i64::MIN;
+    const MAX: Self = i64::MAX;
+}
+
+impl Bounded for i16 {
+    const MIN: Self = i16::MIN;
+    const MAX: Self = i16::MAX;
+}
+
+/// The parts of the line of a person, as git reads them.
+struct Parts<'a> {
+    name: &'a [u8],
+    email: &'a [u8],
+    /// The seconds; 0 if there are none.
+    seconds: i128,
+    /// The zone's offset in minutes east; 0 if there is none.
+    minutes: i128,
+}
+
+impl<'a> Parts<'a> {
+    /// Reads a line as git does: the name up to the first `<`, without the white space
+    /// before it; the email up to the first `>` after it; after the last `>`, the seconds
+    /// and the zone, if there are any. The numbers are those `urd-git` reads, where it
+    /// reads the line.
+    fn read(line: &'a [u8]) -> Self {
+        let lt = line.iter().position(|&b| b == b'<');
+        let name_end = lt.unwrap_or(line.len());
+        let name = line[..name_end].trim_ascii_end();
+        let after = lt.map_or(&line[line.len()..], |lt| &line[lt + 1..]);
+        let email = after
+            .iter()
+            .position(|&b| b == b'>')
+            .map_or(after, |gt| &after[..gt]);
+        let (seconds, minutes) = if let Ok(person) = urd_git::person::Person::parse(line) {
+            (
+                i128::from(person.seconds()),
+                i128::from(person.minutes_east()),
+            )
+        } else {
+            Self::time(line)
+        };
+        Self {
+            name,
+            email,
+            seconds,
+            minutes,
+        }
+    }
+
+    /// The seconds and the zone's minutes of a line that `urd-git` does not read: after its
+    /// last `>`, the seconds, a `-` or not then digits, and the zone, a sign then digits,
+    /// each after white space; 0 for what is not there.
+    fn time(line: &[u8]) -> (i128, i128) {
+        let rest = line
+            .iter()
+            .rposition(|&b| b == b'>')
+            .map_or(&line[line.len()..], |gt| &line[gt + 1..]);
+        let rest = rest.trim_ascii_start();
+        let (seconds, rest) = match rest.split_first() {
+            Some((b'-', digits)) => {
+                let (seconds, rest) = number(digits);
+                (-seconds, rest)
+            }
+            _ => number(rest),
+        };
+        let rest = rest.trim_ascii_start();
+        let minutes = match rest.split_first() {
+            Some((&sign @ (b'+' | b'-'), digits)) => {
+                let (zone, _) = number(digits);
+                let minutes = (zone / 100).saturating_mul(60).saturating_add(zone % 100);
+                if sign == b'-' { -minutes } else { minutes }
+            }
+            _ => 0,
+        };
+        (seconds, minutes)
+    }
+}
+
+/// The number of the digits that `bytes` start with, 0 if there are none, and what follows
+/// them. A number too large for any field is given as a value too large for any.
+fn number(bytes: &[u8]) -> (i128, &[u8]) {
+    let len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    let value = bytes[..len].iter().fold(0i128, |value, &digit| {
+        value
+            .saturating_mul(10)
+            .saturating_add(i128::from(digit - b'0'))
+    });
+    (value, &bytes[len..])
+}
+
+/// The line git would write for `person` at `time`, if it can write one.
+fn written(person: &Person, time: Timestamp) -> Option<Vec<u8>> {
+    urd_git::person::Person::new(
+        person.name.as_bytes(),
+        person.email.as_bytes(),
+        time.millis.div_euclid(1000),
+        i32::from(time.offset_minutes),
+    )
+    .ok()
+    .map(|person| person.as_bytes().to_vec())
+}
+
+/// Urd's order of paths, on their bytes: `/` read as 0.
+fn order(a: &[u8], b: &[u8]) -> Ordering {
+    let key = |&b: &u8| if b == b'/' { 0 } else { b };
+    a.iter().map(key).cmp(b.iter().map(key))
+}
+
+/// An item of [`OUTSIDE`].
+fn outside_value(path: &[u8], now: Option<Outside>) -> Value {
+    let mut fields = vec![(0, Value::Bytes(path.to_vec()))];
+    if let Some(now) = now {
+        fields.push((1, Value::Text(now.mode)));
+        fields.push((2, Value::Bytes(now.id.as_bytes().to_vec())));
+    }
+    Value::Map(fields)
+}
+
+/// An item of [`MODES`].
+fn mode_value(path: &RepoPath, now: Option<String>) -> Value {
+    let mut fields = vec![(0, Value::Text(path.as_str().to_owned()))];
+    if let Some(mode) = now {
+        fields.push((1, Value::Text(mode)));
+    }
+    Value::Map(fields)
+}
+
+/// The canonical CBOR of `value`, whose maps have their keys in order and which nests
+/// three deep at most, so that it always encodes.
+fn encode(value: &Value) -> Vec<u8> {
+    cbor::encode(value).unwrap_or_default()
+}
+
+/// The canonical CBOR of the byte string `bytes`.
+fn encode_bytes(bytes: &[u8]) -> Vec<u8> {
+    encode(&Value::Bytes(bytes.to_vec()))
+}
+
+/// The byte string the key `key` of `changeset`'s `extra` holds, if it is there.
+fn key_bytes(changeset: &Changeset, key: &'static str) -> Result<Option<Vec<u8>>, GitCommitError> {
+    changeset
+        .extra
+        .get(key)
+        .map(|value| match cbor::decode(value) {
+            Ok(Value::Bytes(bytes)) => Ok(bytes),
+            _ => Err(GitCommitError::Key(key)),
+        })
+        .transpose()
 }
 
 /// The bytes of the git commit that `changeset` stands for, whose tree is `tree` and whose
@@ -349,8 +774,44 @@ pub fn git_commit(
     tree: Oid,
     parents: &[Oid],
 ) -> Result<Vec<u8>, GitCommitError> {
-    let _ = (changeset, tree, parents);
-    Err(GitCommitError::Key(RAW))
+    if let Some(raw) = key_bytes(changeset, RAW)? {
+        return Ok(raw);
+    }
+    let author = match key_bytes(changeset, AUTHOR)? {
+        Some(line) => line,
+        None => written(&changeset.author, changeset.author_time)
+            .ok_or(GitCommitError::Person(Role::Author))?,
+    };
+    let committer = match key_bytes(changeset, COMMITTER)? {
+        Some(line) => line,
+        None if changeset.committer.is_none() && changeset.commit_time.is_none() => author.clone(),
+        None => written(
+            changeset.committer.as_ref().unwrap_or(&changeset.author),
+            changeset.commit_time.unwrap_or(changeset.author_time),
+        )
+        .ok_or(GitCommitError::Person(Role::Committer))?,
+    };
+    let headers = key_bytes(changeset, HEADERS)?.unwrap_or_default();
+    let message = match key_bytes(changeset, MESSAGE)? {
+        Some(message) => message,
+        None => changeset.message.as_bytes().to_vec(),
+    };
+    let mut out = Vec::with_capacity(
+        (1 + parents.len()) * 48 + author.len() + committer.len() + headers.len() + message.len(),
+    );
+    out.extend_from_slice(format!("tree {tree}\n").as_bytes());
+    for parent in parents {
+        out.extend_from_slice(format!("parent {parent}\n").as_bytes());
+    }
+    out.extend_from_slice(b"author ");
+    out.extend_from_slice(&author);
+    out.extend_from_slice(b"\ncommitter ");
+    out.extend_from_slice(&committer);
+    out.push(b'\n');
+    out.extend_from_slice(&headers);
+    out.push(b'\n');
+    out.extend_from_slice(&message);
+    Ok(out)
 }
 
 /// The id of the git commit that `changeset` was imported from: [`SHA1`]; `None` if it was
@@ -360,6 +821,11 @@ pub fn git_commit(
 ///
 /// [`GitCommitError::Key`] if the key does not hold 20 bytes.
 pub fn git_id(changeset: &Changeset) -> Result<Option<Oid>, GitCommitError> {
-    let _ = changeset;
-    Ok(None)
+    key_bytes(changeset, SHA1)?
+        .map(|bytes| {
+            <[u8; 20]>::try_from(bytes)
+                .map(Oid::from_sha1)
+                .map_err(|_| GitCommitError::Key(SHA1))
+        })
+        .transpose()
 }
