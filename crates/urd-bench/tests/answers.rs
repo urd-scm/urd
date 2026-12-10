@@ -156,6 +156,49 @@ fn the_scenarios_of_larger_stores_run_at_a_tiny_size() {
 }
 
 #[test]
+fn a_commit_among_statuses_runs_at_a_tiny_size() {
+    let urd = match urd() {
+        Ok(urd) => urd,
+        Err(why) if std::env::var_os("CI").is_some() => panic!("{why}"),
+        Err(why) => {
+            println!("not run: {why}");
+            return;
+        }
+    };
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bench-among");
+    let output = Command::new(env!("CARGO_BIN_EXE_urd-bench"))
+        .arg("parallel-commit")
+        .args([
+            "--files",
+            "50",
+            "--history",
+            "20",
+            "--runs",
+            "2",
+            "--warmup",
+            "1",
+        ])
+        .arg("--json")
+        .arg("--dir")
+        .arg(&dir)
+        .arg("--urd")
+        .arg(&urd)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row["scenario"], "parallel-commit", "{row}");
+    assert_eq!(row["urd"]["runs"], 2, "{row}");
+    assert!(row["git"].is_null(), "{row}");
+    let notes = row["notes"].to_string();
+    assert!(notes.contains("the same commit alone"), "{row}");
+}
+
+#[test]
 fn a_scenario_that_does_not_exist_is_refused() {
     let output = Command::new(env!("CARGO_BIN_EXE_urd-bench"))
         .arg("no-such-scenario")
