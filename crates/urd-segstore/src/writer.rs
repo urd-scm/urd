@@ -557,12 +557,21 @@ impl<E: Env> Writer<E> {
             }
         }
         let sealed = self.sealed.take().filter(|_| self.indexer.is_some());
+        let defers = self.shared.options.defer;
         {
             let mut state = self.shared.state();
             state.segments.insert(number, file.clone());
             state.bytes += HEADER_LEN as u64;
             if let Some((segment, len)) = sealed {
-                state.pending.push_back(Item::End { segment, len });
+                let end = Item::End { segment, len };
+                if defers {
+                    // The record of the sealed segment's end waits for the new segment to
+                    // be durable: until then, a power cut may lose the new one, and the
+                    // sealed one would take appends again as the last.
+                    self.unsynced.push(end);
+                } else {
+                    state.pending.push_back(end);
+                }
             }
         }
         if sealed.is_some() {
