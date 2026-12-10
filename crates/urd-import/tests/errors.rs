@@ -14,7 +14,6 @@
 mod support;
 
 use std::fs;
-use std::path::Path;
 
 use support::{RefFormat, Rng, Scratch, history};
 use urd_git::oid::{Kind, Oid, oid};
@@ -312,7 +311,7 @@ fn git_killed_while_it_answers_is_an_error_and_a_new_reader_works() {
 /// A program that stands for git: it answers `rev-parse` as git does for `dir`, and the
 /// other commands with `script`.
 #[cfg(unix)]
-fn fake_git(scratch: &Scratch, dir: &Path, script: &str) -> std::path::PathBuf {
+fn fake_git(scratch: &Scratch, dir: &std::path::Path, script: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
 
     let program = scratch.path("fake-git");

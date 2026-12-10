@@ -448,7 +448,7 @@ fn person(role: &str, time: u64) -> String {
 )]
 pub fn history(seed: u64, unusual_names: bool) -> History {
     let mut rng = Rng::new(seed);
-    let skewed = seed % 3 == 0;
+    let skewed = seed.is_multiple_of(3);
     let mut objects: Vec<(Kind, Vec<u8>)> = Vec::new();
     let put = |objects: &mut Vec<(Kind, Vec<u8>)>, kind: Kind, bytes: Vec<u8>| {
         let id = oid(kind, &bytes).unwrap();

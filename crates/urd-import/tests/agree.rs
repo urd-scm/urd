@@ -9,6 +9,10 @@
     clippy::panic,
     reason = "test helpers may panic on bad fixtures"
 )]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the tests make repositories with git, on a real disk"
+)]
 
 mod support;
 
@@ -90,7 +94,7 @@ fn both_readers_answer_the_same() {
     for seed in 0..CASES {
         let scratch = Scratch::new().unwrap();
         let mut rng = Rng::new(1000 + seed);
-        let format = if seed % 2 == 0 {
+        let format = if seed.is_multiple_of(2) {
             RefFormat::Files
         } else {
             RefFormat::Reftable

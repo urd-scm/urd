@@ -17,13 +17,11 @@
 
 mod support;
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use support::{RefFormat, Scratch, history};
 use urd_git::oid::{Kind, oid};
-use urd_import::error::Error;
 use urd_import::git::GitRepository;
 use urd_import::source::{CommitParents, ObjectReader, Repository};
 
@@ -124,7 +122,10 @@ fn the_callers_git_variables_do_not_reach_git() {
 #[cfg(unix)]
 #[test]
 fn the_users_configuration_does_not_reach_git() {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
+
+    use urd_import::error::Error;
 
     if let Some(dir) = std::env::var_os(CHILD) {
         // Git sees the repository as another user's: had it read the user's
