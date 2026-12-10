@@ -291,3 +291,62 @@ fn bytes_that_do_not_hash_to_their_id_are_an_error_that_names_it() {
     let object = reader.read(wrong_id, 0).unwrap().unwrap();
     assert_eq!(object.bytes, None);
 }
+
+/// The URL of the repository at `path`, read through the protocol `file://`.
+fn file_url(path: &Path) -> String {
+    let text = path.to_str().unwrap().replace('\\', "/");
+    if text.starts_with('/') {
+        format!("file://{text}")
+    } else {
+        // A path with a drive, on Windows.
+        format!("file:///{text}")
+    }
+}
+
+#[test]
+fn a_partial_clone_does_not_fetch_what_it_lacks() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let history = history(51, false);
+    let source = scratch.init_bare("source.git", RefFormat::Files);
+    scratch.write_objects(&source, &history.objects);
+    scratch.set_references(&source, &history);
+    // The source serves a clone without its blobs, and any object a clone asks for later:
+    // a fetch of what the clone lacks would succeed.
+    for (key, value) in [
+        ("uploadpack.allowFilter", "true"),
+        ("uploadpack.allowAnySHA1InWant", "true"),
+    ] {
+        scratch.ok_in(&source, &["config", key, value], b"");
+    }
+    let clone = scratch.path("clone.git");
+    let output = scratch
+        .git()
+        .args(["clone", "-q", "--bare", "--filter=blob:none"])
+        .arg(file_url(&source))
+        .arg(&clone)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let before = scratch.all_objects(&clone);
+    let present: BTreeSet<Oid> = before.iter().map(|(id, _, _)| *id).collect();
+    let lacking: Vec<Oid> = scratch
+        .all_objects(&source)
+        .into_iter()
+        .filter(|(id, kind, _)| *kind == Kind::Blob && !present.contains(id))
+        .map(|(id, _, _)| id)
+        .collect();
+    assert!(!lacking.is_empty(), "the clone has every blob");
+
+    let git = GitRepository::open(&clone).unwrap();
+    let mut reader = git.reader().unwrap();
+    for &id in &lacking {
+        assert_eq!(reader.read(id, u64::MAX).unwrap(), None, "{id}");
+    }
+    // What the clone has is read, and nothing was fetched.
+    let id = before[0].0;
+    assert!(reader.read(id, u64::MAX).unwrap().is_some());
+    drop(reader);
+    assert_eq!(scratch.all_objects(&clone), before);
+}
