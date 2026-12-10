@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use urd_derive::ContentInfo;
+use urd_derive::{ContentInfo, NoGitTree};
 use urd_git::oid::Oid;
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, Person, Timestamp};
@@ -655,6 +655,29 @@ pub trait RepoApi: Send + Sync {
     /// [`Error::Unknown`] if `at` is not known; [`Error::Failed`] if a store fails;
     /// [`Error::Damaged`] if a known changeset has no tree.
     fn root_tree(&self, at: ChangesetId) -> impl Future<Output = Result<TreeId, Error>> + Send;
+
+    /// Git's id of the tree of changeset `at`, or why it has none: the tree git writes for
+    /// its files, with what it keeps outside Urd's tree (see
+    /// [`GitTree`](urd_derive::GitTree)). For a changeset imported from git, it is the
+    /// tree its commit names, which proves the import.
+    ///
+    /// It is a derived value: derived on the way if it is not, with that of every
+    /// ancestor that lacks it, and stored. A changeset whose first parent's is derived
+    /// reads the directories where its tree differs, and those on the way to what is kept
+    /// outside Urd's tree, not the whole tree.
+    ///
+    /// Why a tree has no git id is an answer, not an error ([`NoGitTree`]): a file whose
+    /// contents have no git blob id, an entry kept outside where Urd's tree has a file, or
+    /// what is kept outside damaged in the changeset or an ancestor.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unknown`] if `at` is not known; [`Error::Failed`] if a store fails;
+    /// [`Error::Damaged`] if something stored is wrong.
+    fn git_tree(
+        &self,
+        at: ChangesetId,
+    ) -> impl Future<Output = Result<Result<Oid, NoGitTree>, Error>> + Send;
 
     /// The entries of the stored directory `tree`, as [`list_dir`](Self::list_dir) gives
     /// those of a directory of a changeset: in the order of names, starting after the name

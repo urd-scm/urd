@@ -293,6 +293,16 @@ impl<B: ObjectBackend> History<B> {
     /// Makes and stores the changeset with `parents` and `changes`: inline if they fit,
     /// else as a sharded list whose nodes go to the store too.
     pub async fn commit(&mut self, parents: &[ChangesetId], changes: &Changes) -> ChangesetId {
+        self.commit_with(parents, changes, BTreeMap::new()).await
+    }
+
+    /// As [`commit`](Self::commit), with `extra`.
+    pub async fn commit_with(
+        &mut self,
+        parents: &[ChangesetId],
+        changes: &Changes,
+        extra: BTreeMap<String, Vec<u8>>,
+    ) -> ChangesetId {
         let mut nodes = Vec::new();
         let built = FileChanges::build(parents, changes, |node| nodes.push(node)).unwrap();
         put_all(&self.store, nodes).await;
@@ -310,8 +320,90 @@ impl<B: ObjectBackend> History<B> {
         );
         changeset.parents = parents.to_vec();
         changeset.file_changes = built.file_changes;
+        changeset.extra = extra;
         self.store.put_object(&changeset).await.unwrap()
     }
+}
+
+/// A change of an entry kept outside Urd's tree: its path's bytes, and its mode and id, or
+/// none for a removal.
+pub type OutsideChange<'a> = (&'a [u8], Option<(&'a str, urd_git::oid::Oid)>);
+
+/// A change of a mode: its path, and the mode, or none for a removal.
+pub type ModeChange<'a> = (&'a str, Option<&'a str>);
+
+/// The `extra` of a changeset that changes what is kept outside Urd's tree by `outside`
+/// then `modes`, each written as given (in the order given), the key left out when it has
+/// no change: canonical CBOR arrays of `{0: path, 1: mode, 2: id}`, `{0: path}`, and `{0:
+/// path, 1: mode}`, `{0: path}`.
+pub fn kept_extra(
+    outside: &[OutsideChange<'_>],
+    modes: &[ModeChange<'_>],
+) -> BTreeMap<String, Vec<u8>> {
+    use urd_types::cbor::{self, Value};
+    let mut extra = BTreeMap::new();
+    if !outside.is_empty() {
+        let items = outside
+            .iter()
+            .map(|(path, put)| {
+                let mut fields = vec![(0, Value::Bytes(path.to_vec()))];
+                if let Some((mode, id)) = put {
+                    fields.push((1, Value::Text((*mode).to_owned())));
+                    fields.push((2, Value::Bytes(id.as_bytes().to_vec())));
+                }
+                Value::Map(fields)
+            })
+            .collect();
+        extra.insert(
+            "import.git.outside".to_owned(),
+            cbor::encode(&Value::Array(items)).unwrap(),
+        );
+    }
+    if !modes.is_empty() {
+        let items = modes
+            .iter()
+            .map(|(path, put)| {
+                let mut fields = vec![(0, Value::Text((*path).to_owned()))];
+                if let Some(mode) = put {
+                    fields.push((1, Value::Text((*mode).to_owned())));
+                }
+                Value::Map(fields)
+            })
+            .collect();
+        extra.insert(
+            "import.git.modes".to_owned(),
+            cbor::encode(&Value::Array(items)).unwrap(),
+        );
+    }
+    extra
+}
+
+/// Puts `bytes` with their info and alias, and gives the change that writes them as a file
+/// of `kind`, and their git blob id.
+pub async fn stored<B: ObjectBackend>(
+    store: &B,
+    bytes: &[u8],
+    kind: FileKind,
+) -> (FileChange, urd_git::oid::Oid) {
+    let content = urd_derive::put_content(store, bytes.to_vec())
+        .await
+        .unwrap();
+    let git = urd_derive::ContentInfo::of(bytes).1.git.unwrap();
+    let change = FileChange::Change {
+        content,
+        size: bytes.len() as u64,
+        kind,
+        copy_from: None,
+    };
+    (change, git)
+}
+
+/// The id of git's empty tree.
+pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The git id written in hex.
+pub fn oid(hex: &str) -> urd_git::oid::Oid {
+    urd_git::oid::Oid::from_hex(hex.as_bytes()).unwrap()
 }
 
 /// Makes in `history` changesets with no file changes, whose parents are given by their
@@ -359,6 +451,108 @@ pub struct Log {
     pub records: usize,
     /// The records written.
     pub set_records: usize,
+    /// The keys of the records read, in order.
+    pub record_keys: Vec<Vec<u8>>,
+    /// The keys of the records written, in order.
+    pub set_record_keys: Vec<Vec<u8>>,
+}
+
+impl Log {
+    /// The keys of the records read that start with `prefix`.
+    pub fn read_under(&self, prefix: &[u8]) -> Vec<&[u8]> {
+        under(&self.record_keys, prefix)
+    }
+
+    /// The keys of the records written that start with `prefix`.
+    pub fn written_under(&self, prefix: &[u8]) -> Vec<&[u8]> {
+        under(&self.set_record_keys, prefix)
+    }
+}
+
+fn under<'a>(keys: &'a [Vec<u8>], prefix: &[u8]) -> Vec<&'a [u8]> {
+    keys.iter()
+        .filter(|key| key.starts_with(prefix))
+        .map(Vec::as_slice)
+        .collect()
+}
+
+/// A leaf of git's tree, by the bytes of its path: its mode and its id.
+pub type GitLeaves = BTreeMap<Vec<u8>, (String, urd_git::oid::Oid)>;
+
+/// Git's id of the tree whose leaves are `leaves`, and whose directories at the paths of
+/// `dir_modes` are written with those modes (`40000` for the others): built here with
+/// `urd-git`, each directory sorted in git's order, as the tests' own reading of what git
+/// writes.
+pub fn git_model(leaves: &GitLeaves, dir_modes: &BTreeMap<Vec<u8>, String>) -> urd_git::oid::Oid {
+    use urd_git::oid::{Kind, oid};
+    use urd_git::tree::{self, Entry as GitEntry};
+
+    #[derive(Default)]
+    struct Dir {
+        entries: BTreeMap<Vec<u8>, Node>,
+    }
+    enum Node {
+        Leaf(String, urd_git::oid::Oid),
+        Dir(Dir),
+    }
+    fn put(dir: &mut Dir, path: &[u8], mode: &str, id: urd_git::oid::Oid) {
+        match path.iter().position(|&b| b == b'/') {
+            None => {
+                let old = dir
+                    .entries
+                    .insert(path.to_vec(), Node::Leaf(mode.to_owned(), id));
+                assert!(old.is_none(), "{} twice", path.escape_ascii());
+            }
+            Some(at) => {
+                let node = dir
+                    .entries
+                    .entry(path[..at].to_vec())
+                    .or_insert_with(|| Node::Dir(Dir::default()));
+                let Node::Dir(inner) = node else {
+                    panic!("{} is below a leaf", path.escape_ascii())
+                };
+                put(inner, &path[at + 1..], mode, id);
+            }
+        }
+    }
+    fn write(dir: &Dir, path: &[u8], modes: &BTreeMap<Vec<u8>, String>) -> urd_git::oid::Oid {
+        let mut listed: Vec<(Vec<u8>, Vec<u8>, urd_git::oid::Oid)> = Vec::new();
+        for (name, node) in &dir.entries {
+            let mut full = path.to_vec();
+            if !full.is_empty() {
+                full.push(b'/');
+            }
+            full.extend_from_slice(name);
+            match node {
+                Node::Leaf(mode, id) => listed.push((mode.as_bytes().to_vec(), name.clone(), *id)),
+                Node::Dir(inner) => {
+                    let id = write(inner, &full, modes);
+                    let mode = modes.get(&full).map_or("40000", String::as_str);
+                    listed.push((mode.as_bytes().to_vec(), name.clone(), id));
+                }
+            }
+        }
+        let mut entries: Vec<GitEntry<'_>> = listed
+            .iter()
+            .map(|(mode, name, id)| GitEntry::new(mode, name, *id).unwrap())
+            .collect();
+        entries.sort_by(tree::order);
+        oid(Kind::Tree, &tree::write(&entries)).unwrap()
+    }
+    let mut root = Dir::default();
+    for (path, (mode, id)) in leaves {
+        put(&mut root, path, mode, *id);
+    }
+    write(&root, b"", dir_modes)
+}
+
+/// The mode git writes for a file of `kind`.
+pub fn git_mode(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Regular => "100644",
+        FileKind::Executable => "100755",
+        FileKind::Symlink => "120000",
+    }
 }
 
 /// A store that keeps a log of the calls made to it.
@@ -408,7 +602,11 @@ impl<B: ObjectBackend> ObjectBackend for Counting<B> {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> impl Future<Output = Result<SetOnce, StoreError>> + Send {
-        self.log.lock().unwrap().set_records += 1;
+        {
+            let mut log = self.log.lock().unwrap();
+            log.set_records += 1;
+            log.set_record_keys.push(key.clone());
+        }
         self.inner.set_record(key, value)
     }
 
@@ -416,7 +614,11 @@ impl<B: ObjectBackend> ObjectBackend for Counting<B> {
         &self,
         key: &[u8],
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
-        self.log.lock().unwrap().records += 1;
+        {
+            let mut log = self.log.lock().unwrap();
+            log.records += 1;
+            log.record_keys.push(key.to_vec());
+        }
         self.inner.record(key)
     }
 }

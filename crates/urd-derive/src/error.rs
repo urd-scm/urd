@@ -93,6 +93,10 @@ pub enum What {
     FileChanges,
     /// The mapping of a changeset to a derived value.
     Mapping,
+    /// A content, or the record of its info.
+    Content,
+    /// The record of git's id of a directory, by its tree's id.
+    GitTreeRecord,
 }
 
 /// Why the file changes of a changeset don't apply to the tree of its first parent. Each
@@ -186,6 +190,8 @@ impl fmt::Display for What {
             Self::Tree => "tree node",
             Self::FileChanges => "file change list node",
             Self::Mapping => "the mapping of changeset",
+            Self::Content => "contents",
+            Self::GitTreeRecord => "the record of the git id of tree",
         })
     }
 }

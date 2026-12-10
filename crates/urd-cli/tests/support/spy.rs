@@ -6,9 +6,9 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use urd_engine::{
-    ChangesPage, ContentInfo, Created, Error, Failure, FilesPage, Found, HistoryPage, Listing, Oid,
-    Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceName, Tag, TagsPage, Workspace,
-    WorkspaceName,
+    ChangesPage, ContentInfo, Created, Error, Failure, FilesPage, Found, HistoryPage, Listing,
+    NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceName, Tag, TagsPage,
+    Workspace, WorkspaceName,
 };
 use urd_meta::MetaError;
 use urd_types::Hash;
@@ -252,6 +252,11 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         self.mark("root_tree");
         self.count(|calls| calls.root_tree += 1);
         self.inner.root_tree(at).await
+    }
+
+    async fn git_tree(&self, at: ChangesetId) -> Result<Result<Oid, NoGitTree>, Error> {
+        self.mark("git_tree");
+        self.inner.git_tree(at).await
     }
 
     async fn list_tree(

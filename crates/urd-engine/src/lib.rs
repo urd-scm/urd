@@ -24,8 +24,9 @@
 //! ranges of history in pages, ancestry, merge bases and first parents; what changed: the
 //! file changes of a changeset, and the files that differ between two; and what an import
 //! needs to record a history no workspace is on: changesets made known without moving a
-//! head, refs and tags, and the map from the ids a source gave its commits to the
-//! changesets they became. Not here yet: landing, rebasing, merging, who may move a ref,
+//! head, refs and tags, the map from the ids a source gave its commits to the changesets
+//! they became, and git's tree id of a changeset, which proves an import by ids. Not here
+//! yet: landing, rebasing, merging, who may move a ref,
 //! removing one, undo (the logs of workspaces and refs are written, nothing reads them back
 //! yet), snapshots, policies on paths, signatures (stored as given, never verified), access
 //! control.
@@ -380,6 +381,9 @@ pub use name::{
 /// The info of a content, as [`RepoApi::content_infos`] gives it: re-exported from
 /// `urd-derive`, so that a caller names it through this crate.
 pub use urd_derive::ContentInfo;
+/// Why a changeset's tree has no git id, as [`RepoApi::git_tree`] says it: re-exported from
+/// `urd-derive`, so that a caller names it through this crate.
+pub use urd_derive::NoGitTree;
 /// The id of a git object, by which [`RepoApi::contents_of_git_blobs`] finds contents:
 /// re-exported from `urd-git`, so that a caller names it through this crate.
 pub use urd_git::oid::Oid;
