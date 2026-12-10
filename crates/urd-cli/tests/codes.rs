@@ -65,7 +65,6 @@ fn all_holds_every_code() {
             | Code::Io
             | Code::IncompleteRepository
             | Code::AlreadyARepository
-            | Code::InsideRepository
             | Code::InUse
             | Code::UnknownFormat
             | Code::DamagedRepository
@@ -77,7 +76,7 @@ fn all_holds_every_code() {
             | Code::Rejected => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 22);
+    assert_eq!(Code::ALL.len(), 21);
 }
 
 #[test]

@@ -106,3 +106,65 @@ fn json_reaches_standard_output() {
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["code"], "usage");
 }
+
+/// `init`, `status` and `commit` in a git checkout start no process: git's files are read,
+/// never asked of `git`. The path of the program holds only a `git` that leaves a mark when
+/// it runs, and a shell to run it.
+#[cfg(unix)]
+#[test]
+fn in_a_git_checkout_no_command_starts_a_process() {
+    use urd_env::{Env as _, Fs as _};
+
+    support::on_real(|env, dir| async move {
+        let bin = dir.join("bin");
+        let mark = dir.join("git-ran");
+        let fake = format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", mark.display());
+        support::write(&env, &bin.join("git"), fake.as_bytes()).await;
+        support::executable(&env, &bin.join("git"), true).await;
+        let w = dir.join("w");
+        support::write(
+            &env,
+            &w.join(".git").join("HEAD"),
+            b"ref: refs/heads/main\n",
+        )
+        .await;
+        support::write(&env, &w.join(".gitignore"), b"*.log\n").await;
+        support::write(&env, &w.join("a"), b"a").await;
+        support::write(&env, &w.join("b.log"), b"b").await;
+        let home = dir.join("home");
+        for args in [
+            &["init"][..],
+            &["status", "--json"],
+            &["commit", "-m", "first"],
+            &["status"],
+        ] {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "this test runs the program as a process, which is what it tests"
+            )]
+            let output = Command::new(env!("CARGO_BIN_EXE_urd"))
+                .args(args)
+                .current_dir(&w)
+                .env_clear()
+                .env("PATH", &bin)
+                .env("HOME", &home)
+                .env("URD_USER_NAME", "Ada Lovelace")
+                .env("URD_USER_EMAIL", "ada@example.com")
+                .env("URD_CONFIG", home.join("urd.toml"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+            if args == ["status", "--json"] {
+                let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(
+                    document["changes"].as_array().unwrap().len(),
+                    2,
+                    "{document}"
+                );
+            }
+        }
+        let fs = *env.fs();
+        let ran = env.blocking(move || fs.metadata(&mark)).await;
+        assert!(ran.is_err(), "git was run");
+    });
+}
