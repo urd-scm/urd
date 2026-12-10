@@ -28,9 +28,11 @@ use common::{build_changes, changeset, encoded, path};
 use urd_engine::{Engine, RepoApi, SourceId, SourceName};
 use urd_env::RealEnv;
 use urd_local::{Local, Options};
+use urd_meta::MemMeta;
+use urd_store::MemObjects;
 use urd_types::Hash;
 use urd_types::changeset::{FileChange, FileKind};
-use urd_types::id::ContentId;
+use urd_types::id::{ChangesetId, ContentId};
 
 /// The files of the tree, in 100 directories.
 const FILES: u64 = 10_000;
@@ -80,7 +82,29 @@ async fn one_run(dir: &std::path::Path) -> Run {
     let (engine, _) = Engine::init(env, local.clone(), local.meta().clone())
         .await
         .unwrap();
-    // The tree of 10,000 files, made known and durable first: not timed.
+    let (root, source) = setup(&engine).await;
+    // Made durable first: not timed.
+    local.barrier().await.unwrap();
+    let mut run = import(&engine, root, &source).await;
+    let start = Instant::now();
+    local.barrier().await.unwrap();
+    run.barrier = start.elapsed();
+    local.close().await.unwrap();
+    run
+}
+
+/// The same over the stores in memory: what the engine computes, without a disk.
+async fn one_run_in_memory() -> Run {
+    let (engine, _) = Engine::init(RealEnv::new(), MemObjects::new(), MemMeta::new())
+        .await
+        .unwrap();
+    let (root, source) = setup(&engine).await;
+    import(&engine, root, &source).await
+}
+
+/// The tree of 10,000 files, made known, and the source declared: its root changeset, and
+/// the source.
+async fn setup<A: RepoApi>(engine: &A) -> (ChangesetId, SourceName) {
     let contents: Vec<_> = (0..FILES).map(content).collect();
     for chunk in contents.chunks(1_000) {
         engine.put_contents(chunk.to_vec()).await.unwrap();
@@ -100,10 +124,13 @@ async fn one_run(dir: &std::path::Path) -> Run {
         .declare_source(&source, Hash::from_bytes([1; 32]))
         .await
         .unwrap();
-    local.barrier().await.unwrap();
+    (root_id, source)
+}
 
-    // 1,000 changesets on a line, each writing one file anew.
-    let mut tip = root_id;
+/// 1,000 changesets on a line from `root`, each writing one file anew, made known in
+/// batches and mapped from `source`: timed.
+async fn import<A: RepoApi>(engine: &A, root: ChangesetId, source: &SourceName) -> Run {
+    let mut tip = root;
     let mut run = Run::default();
     for b in 0..CHANGESETS / BATCH {
         let numbers: Vec<u64> = (b * BATCH..(b + 1) * BATCH).collect();
@@ -134,14 +161,42 @@ async fn one_run(dir: &std::path::Path) -> Run {
         run.changesets += start.elapsed();
         assert_eq!(made, ids);
         let start = Instant::now();
-        engine.map_ids(&source, entries).await.unwrap();
+        engine.map_ids(source, entries).await.unwrap();
         run.map += start.elapsed();
     }
-    let start = Instant::now();
-    local.barrier().await.unwrap();
-    run.barrier = start.elapsed();
-    local.close().await.unwrap();
     run
+}
+
+/// Prints `run` and its time per changeset; gives its total.
+fn report(run: &Run) -> Duration {
+    let total = run.total();
+    println!(
+        "{CHANGESETS} changesets: {total:?}, {:.3} ms each ({run:?})",
+        total.as_secs_f64() * 1_000.0 / f64::from(u32::try_from(CHANGESETS).unwrap())
+    );
+    total
+}
+
+/// The number of runs to make: `URD_IMPORT_RUNS`, 3 by default.
+fn runs() -> u32 {
+    std::env::var("URD_IMPORT_RUNS")
+        .ok()
+        .and_then(|runs| runs.parse().ok())
+        .unwrap_or(3)
+}
+
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn a_thousand_changesets_made_known_and_mapped_in_memory() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut totals: Vec<Duration> = (0..runs())
+        .map(|_| report(&runtime.block_on(one_run_in_memory())))
+        .collect();
+    totals.sort();
+    println!("median in memory: {:?}", totals[totals.len() / 2]);
 }
 
 #[test]
@@ -151,28 +206,19 @@ async fn one_run(dir: &std::path::Path) -> Run {
     reason = "removes the repository it measured, outside any repository's own files"
 )]
 fn a_thousand_changesets_made_known_and_mapped_on_a_real_disk() {
-    let runs: u32 = std::env::var("URD_IMPORT_RUNS")
-        .ok()
-        .and_then(|runs| runs.parse().ok())
-        .unwrap_or(3);
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("import-speed");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let mut totals = Vec::new();
-    for _ in 0..runs {
+    for _ in 0..runs() {
         if dir.exists() {
             std::fs::remove_dir_all(&dir).unwrap();
         }
         let run = runtime.block_on(one_run(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
-        let total = run.total();
-        println!(
-            "{CHANGESETS} changesets: {total:?}, {:.3} ms each ({run:?})",
-            total.as_secs_f64() * 1_000.0 / f64::from(u32::try_from(CHANGESETS).unwrap())
-        );
-        totals.push(total);
+        totals.push(report(&run));
     }
     totals.sort();
     println!("median: {:?}", totals[totals.len() / 2]);
