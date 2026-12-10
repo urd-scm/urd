@@ -73,11 +73,13 @@ fn mark<E: Env>(env: &E, path: &str) -> io::Result<()> {
 
 /// The position of the first event at or after `from` that `is_it`.
 fn find(trace: &Trace, from: usize, is_it: impl Fn(&str) -> bool) -> usize {
-    trace.events()[from..]
+    let Some(at) = trace.events()[from..]
         .iter()
         .position(|event| is_it(&event.detail))
-        .map(|at| from + at)
-        .unwrap_or_else(|| panic!("no such event after {from}"))
+    else {
+        panic!("no such event after {from}");
+    };
+    from + at
 }
 
 /// The position of the mark `path`.
@@ -233,11 +235,14 @@ fn a_transaction_held_back_is_seen_by_the_reads_and_the_conditions_after_it() {
     sim.run().unwrap();
 }
 
+/// What each boot found in the store: its keys as numbers, or why it did not open.
+type Boots = Rc<RefCell<Vec<Result<Vec<u64>, String>>>>;
+
 /// A host that opens the store at each boot, records what it holds, and runs the script
 /// `work` with it, once the test says go.
 struct Host {
     sim: Sim<'static>,
-    boots: Rc<RefCell<Vec<Result<Vec<u64>, String>>>>,
+    boots: Boots,
     /// What the first boot's script reached: each step it finished.
     reached: Rc<Cell<u64>>,
 }
@@ -254,7 +259,7 @@ impl Host {
             .dir_sync(dir_sync)
             .duration(Duration::from_secs(600))
             .build();
-        let boots: Rc<RefCell<Vec<Result<Vec<u64>, String>>>> = Rc::default();
+        let boots = Boots::default();
         let reached = Rc::new(Cell::new(0));
         let work = Rc::new(work);
         let (booted, step) = (boots.clone(), reached.clone());
@@ -568,11 +573,13 @@ fn a_store_abandoned_drops_what_it_held_back_and_writes_no_more() {
     assert_eq!(host.restart(), (0..5).collect::<Vec<_>>());
 }
 
-/// The length of the store's file after `count` transactions that each put a value of 2,000
-/// bytes at one key, held back if `defer`; and after a barrier, then `count` more.
-fn file_lengths(defer: bool, count: u64) -> (u64, u64) {
-    let lengths = Rc::new(Cell::new((0, 0)));
-    let out = lengths.clone();
+/// The lengths of the store's file over `keys` values of 2,000 bytes, in a store that
+/// defers if `defer`: for each cycle, the length before its barrier and after it. The first
+/// cycle puts the values; each later one replaces each value once, one transaction at a
+/// time.
+fn cycles(defer: bool, keys: u64, cycles: u64) -> Vec<(u64, u64)> {
+    let found: Rc<RefCell<Vec<(u64, u64)>>> = Rc::default();
+    let out = found.clone();
     let mut sim = Sim::new(9);
     sim.client("test", move |env| async move {
         let options = LocalOptions {
@@ -583,57 +590,95 @@ fn file_lengths(defer: bool, count: u64) -> (u64, u64) {
             .await
             .map_err(io_error)?;
         let len = |env: &SimEnv| env.fs().metadata(&file()).map(|found| found.len);
-        for n in 0..count {
-            meta.txn(put(b"k", &n.to_be_bytes().repeat(250)))
-                .await
-                .map_err(io_error)?;
+        for cycle in 0..cycles {
+            for key in 0..keys {
+                let value = (cycle * keys + key).to_be_bytes().repeat(250);
+                meta.txn(put(&key.to_be_bytes(), &value))
+                    .await
+                    .map_err(io_error)?;
+            }
+            let before = len(&env)?;
+            meta.barrier().await.map_err(io_error)?;
+            out.borrow_mut().push((before, len(&env)?));
         }
-        let first = len(&env)?;
-        meta.barrier().await.map_err(io_error)?;
-        for n in 0..count {
-            meta.txn(put(b"k", &n.to_be_bytes().repeat(250)))
-                .await
-                .map_err(io_error)?;
-        }
-        meta.barrier().await.map_err(io_error)?;
-        out.set((first, len(&env)?));
         meta.close().await.map_err(io_error)
     })
     .unwrap();
     sim.run().unwrap();
-    lengths.get()
+    found.take()
 }
 
 #[test]
-fn the_pages_a_commit_held_back_frees_are_kept_until_a_durable_commit() {
-    // Each transaction replaces the value of one key: a durable commit frees the pages of
-    // the one before, and the next reuses them; a commit held back can't, as a power cut
-    // goes back to the pages it replaced.
-    let (durable, _) = file_lengths(false, 400);
-    let (held, after) = file_lengths(true, 400);
-    println!("400 replacements: {durable} bytes durable, {held} held back, {after} after more");
+fn the_pages_of_the_durable_state_replaced_while_held_back_are_kept_until_a_barrier() {
+    // Two hundred values, each replaced once per cycle. A durable commit frees the pages it
+    // replaces and the next commit reuses them: the file does not grow. A commit held back
+    // can't free the pages of the durable state it replaces, as a power cut goes back to
+    // them: the file takes the values again before the barrier.
+    let durable = cycles(false, 200, 8);
+    let held = cycles(true, 200, 8);
+    println!("200 values replaced each cycle: durable {durable:?}, held back {held:?}");
+    let made = held[0].1;
     assert!(
-        held > 4 * durable,
-        "{held} bytes held back, {durable} durable"
+        durable
+            .iter()
+            .all(|&(before, after)| before == made && after == made),
+        "durable {durable:?}"
     );
-    // After the barrier, the pages are free again: the next 400 fit in what the first took.
+    assert!(held[1].0 > made * 3 / 2, "held back {held:?}");
+    // What a barrier frees is reused: after a step of growth, the file stays as it is,
+    // however many cycles follow.
+    let settled = held[2].1;
     assert!(
-        after < 2 * held,
-        "{after} bytes after the barrier, {held} before"
+        held[2..]
+            .iter()
+            .all(|&(before, after)| before == settled && after == settled),
+        "held back {held:?}"
     );
 }
 
-/// The growth of the file over 10,000 transactions held back, then a barrier. A
-/// measurement, run by hand: `cargo test -p urd-meta --test deferred -- --ignored
-/// --nocapture`.
+#[test]
+fn the_pages_written_and_replaced_while_held_back_are_reused_at_once() {
+    // One value replaced four hundred times, held back: only the first replacement frees a
+    // page of the durable state; each later one frees a page that only commits held back
+    // wrote, which `redb` reuses at once. Before its barrier, the file is as long as in a
+    // store that does not defer.
+    let replace = |defer| {
+        let found: Rc<Cell<u64>> = Rc::default();
+        let out = found.clone();
+        let mut sim = Sim::new(9);
+        sim.client("test", move |env| async move {
+            let options = LocalOptions {
+                defer,
+                ..LocalOptions::default()
+            };
+            let meta = LocalMeta::open(env.clone(), &dir(), options)
+                .await
+                .map_err(io_error)?;
+            for n in 0..400_u64 {
+                meta.txn(put(b"k", &n.to_be_bytes().repeat(250)))
+                    .await
+                    .map_err(io_error)?;
+            }
+            out.set(env.fs().metadata(&file())?.len);
+            meta.close().await.map_err(io_error)
+        })
+        .unwrap();
+        sim.run().unwrap();
+        found.get()
+    };
+    let (durable, held) = (replace(false), replace(true));
+    assert_eq!(held, durable);
+}
+
+/// The growth of the file over 10,000 transactions held back, then a barrier: 10,000 values
+/// of 2,000 bytes put, then replaced once each, twice, one transaction each, held back or
+/// not. A measurement, run by hand: `cargo test --release -p urd-meta --test deferred --
+/// --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement, run by hand"]
 fn the_growth_of_the_file_over_ten_thousand_transactions_held_back() {
     for defer in [false, true] {
-        let (first, second) = file_lengths(defer, 10_000);
-        println!(
-            "defer {defer}: 10,000 replacements of 2,000 bytes: {first} bytes; after a \
-             barrier and 10,000 more: {second} bytes"
-        );
+        let lengths = cycles(defer, 10_000, 3);
+        println!("defer {defer}: 10,000 values of 2,000 bytes, three cycles: {lengths:?}");
     }
 }

@@ -95,7 +95,9 @@
 //!
 //! - **A transaction is answered only once its outcome is durable.** A [`Outcome::Committed`]
 //!   that was answered survives any crash. After an error other than [`MetaError::Invalid`],
-//!   the transaction may or may not have been applied, but never in part.
+//!   the transaction may or may not have been applied, but never in part. A store opened to
+//!   defer durability answers once the transaction is applied, and its barrier makes it
+//!   durable ([`LocalOptions::defer`]).
 //! - **Reads are consistent.** A read sees every transaction answered before the read began,
 //!   and each transaction entirely or not at all; a [scan](MetaBackend::scan) is one picture,
 //!   in key order, of one revision, which [`Read::revision`] gives.
@@ -112,7 +114,9 @@
 //!   that it runs alike on a real disk and in the simulation. Transactions that wait together
 //!   are grouped into one durable commit. After any error of the disk it is **poisoned**:
 //!   every later call fails with [`MetaError::Poisoned`] until it is opened again, which finds
-//!   every transaction that was answered.
+//!   every transaction that was answered. It may instead defer durability to a barrier
+//!   ([`LocalOptions::defer`]): it answers once applied, and a barrier makes everything
+//!   before it durable in one commit.
 //!
 //! Both run the same code for the rules, and give the same answers to the same calls.
 
@@ -142,7 +146,8 @@ pub use txn::{
 ///
 /// See the crate documentation for the rules of a transaction and the promises of a store.
 pub trait MetaBackend: Clone + Send + Sync + 'static {
-    /// Applies `txn`, and answers once its outcome is durable.
+    /// Applies `txn`, and answers once its outcome is durable; a store opened to defer
+    /// durability answers once it is applied, and its barrier makes it durable.
     ///
     /// The transaction is submitted when this is called, before the future is polled: the
     /// transactions one task submits apply in the order of its calls, and dropping the future
