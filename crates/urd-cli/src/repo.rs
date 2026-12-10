@@ -7,7 +7,7 @@
 //! |---|---|
 //! | `config.toml` | the repository's configuration (see [`config`](crate::config)) |
 //! | `store/` | the stores of objects and metadata, the directory `urd-local` owns |
-//! | `wc/` | the files of the working copy: `wc/stat-cache`, what each file looked like when last read |
+//! | `wc/` | the files of the working copy: `wc/stat-cache`, what each file looked like when last read, and `wc/clock`, which a status writes to read the file system's clock |
 //!
 //! **A repository is whole once the engine's state is made**: `urd init` makes it last,
 //! after the directories and the stores. A `.urd` without it is `incomplete-repository` for
@@ -55,6 +55,11 @@ pub const WC_DIR: &str = "wc";
 
 /// The stat cache, in [`WC_DIR`].
 pub const STAT_CACHE_FILE: &str = "stat-cache";
+
+/// The clock file, in [`WC_DIR`]: a status that reads files written just before writes it,
+/// and reads back its time, the file system's clock (see `urd-wc`). It is the only file of
+/// `.urd` a status writes besides the stat cache.
+pub const CLOCK_FILE: &str = "clock";
 
 /// How long a command waits for the lock of the store, when another command holds it.
 pub const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -180,7 +185,8 @@ pub struct Scanned {
 /// `location` with the tree of its head: what `urd status` does, and the first step of
 /// `urd commit`. The stat cache is loaded first, and saved after if the status gained
 /// something by it ([`StatCache::gains_over`]: not for files that have not settled, which
-/// the next status reads again anyway):
+/// the next status reads again anyway, unless the file system's clock, taken from
+/// [`CLOCK_FILE`], vouches for them):
 /// a save that fails is a warning, pushed to `warnings`, as the next status only reads more
 /// files for it.
 ///
@@ -226,7 +232,7 @@ pub async fn scan_against<E: Env, A: RepoApi>(
         .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
     let loaded = cache.clone();
     let base = ApiBase::new(api, base);
-    let options = WcOptions::default();
+    let options = WcOptions::default().with_clock_file(&wc_dir(location).join(CLOCK_FILE));
     let status = urd_wc::status(
         env,
         &location.top,
