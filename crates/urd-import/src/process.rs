@@ -28,6 +28,13 @@
 //!   that what it says is the same everywhere;
 //! - with `GIT_DIR` set to the repository once it is found, and in that directory.
 //!
+//! Git reads `GIT_NO_LAZY_FETCH` since 2.45.0, and in the security releases of May 2024
+//! for older lines (2.39.4, 2.40.2, 2.41.1, 2.42.2, 2.43.4, 2.44.1). An older git of those
+//! lines (2.39.0 to 2.39.3, 2.40.0 and 2.40.1, 2.41.0, 2.42.0 and 2.42.1, 2.43.0 to 2.43.3,
+//! 2.44.0) fetches what a partial clone lacks when the reader asks for it, from the clone's
+//! remote. The reader does not refuse those versions: distributions apply the fix to them
+//! without changing the version, so the number does not tell.
+//!
 //! # How a process ends
 //!
 //! A process is never left behind. When its owner drops it, its input and output are
