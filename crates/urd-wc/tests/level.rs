@@ -387,7 +387,7 @@ fn a_status_that_gains_only_tokens_is_worth_one_save_and_the_next_none() {
 
 /// After a status that found the working copy level with the base, and recorded it, `edit`
 /// changes it: what the next status says, against what a status with no cache says.
-fn after_level<F>(builder: SimBuilder, edit: F) -> (Status, Status)
+fn after_level<F>(builder: SimBuilder, edit: F) -> [Status; 3]
 where
     F: FnOnce(&Wc<urd_env::sim::SimEnv>) + 'static,
 {
@@ -401,9 +401,11 @@ where
         let level = status(&wc, &base, &mut cache, true).await;
         assert_eq!(level.stats.level, DIRS as u64 + 1);
         edit(&wc);
+        // The next status, and the one after it, which takes what the next recorded.
         let found = status(&wc, &base, &mut cache, true).await;
+        let again = status(&wc, &base, &mut cache, true).await;
         let fresh = status_without_cache(&wc, &first_base()).await;
-        (found, fresh)
+        [found, again, fresh]
     })
 }
 
@@ -472,12 +474,49 @@ fn a_directory_level_before_is_judged_again_after_any_change_of_its_own() {
     ];
     for (what, edit, expected) in cases {
         let builder = SimBuilder::new(6).mtime_granularity(Duration::from_secs(1));
-        let (found, fresh) = after_level(builder, edit);
+        let [found, again, fresh] = after_level(builder, edit);
         let mut expected = expected;
         expected.sort_by(|a, b| a.path().cmp(b.path()));
         assert_eq!(found.changes, expected, "{what}");
+        assert_eq!(again.changes, expected, "{what}: the status after");
         assert_eq!(fresh.changes, expected, "{what}: with no cache");
     }
+}
+
+/// A directory of the base that the ignore files leave out leaves out every name below it
+/// that the base lacks, when its parent is level again as when its parent is judged.
+#[test]
+fn below_a_level_directory_a_directory_of_the_base_left_out_keeps_new_names_out() {
+    let mut machine = Machine::new(SimBuilder::new(9));
+    let (found, fresh, level) = machine.run(|env| async move {
+        let wc = sim_wc(env);
+        let files: [(&str, &[u8]); 3] = [
+            (".urdignore", b"logs/\n"),
+            ("logs/kept", b"kept"),
+            ("src/a", b"a"),
+        ];
+        for (path, bytes) in files {
+            wc.write(path, bytes);
+        }
+        wc.settle().await;
+        let base = Counted::new(support::base(
+            &files.map(|(path, bytes)| (path, file(bytes))),
+        ));
+        let mut cache = StatCache::new();
+        status(&wc, &base, &mut cache, true).await;
+        let level = status(&wc, &base, &mut cache, true).await.stats.level;
+        wc.write("logs/new", b"new");
+        wc.write("src/new", b"new");
+        let found = status(&wc, &base, &mut cache, true).await;
+        let fresh = status_without_cache(&wc, &base.base).await;
+        (found, fresh, level)
+    });
+    // The root, `logs` and `src`, all level.
+    assert_eq!(level, 3);
+    let expected = [added("src/new", file(b"new"))];
+    assert_eq!(fresh.changes, expected, "with no cache");
+    assert_eq!(found.changes, expected);
+    assert_eq!(found.stats.excluded, 1, "{:?}", found.stats);
 }
 
 #[test]
