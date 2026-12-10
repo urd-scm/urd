@@ -1,7 +1,8 @@
 //! Specification of what the simulation says of a host's boot (a power loss changes it,
-//! and nothing else does) and of its files' ids (a file keeps its id across a crash, and no
-//! two files ever share one). The behaviour every implementation shares is in the contract;
-//! this is the simulation's own.
+//! and nothing else does), of its files' ids (a file keeps its id across a crash, and no
+//! two files ever share one) and of their file systems (one per disk, and one more below
+//! each directory a test makes a file system of its own). The behaviour every
+//! implementation shares is in the contract; this is the simulation's own.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
@@ -13,7 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use urd_env::sim::{Sim, SimBuilder, SimEnv, Trace};
-use urd_env::{Boot, Env, File, FileId, Fs, OpenOptions};
+use urd_env::{Boot, Env, File, FileId, FileSystemId, Fs, OpenOptions};
 
 /// A tick of the simulation, for a host to run its software.
 const A_MOMENT: Duration = Duration::from_millis(5);
@@ -315,4 +316,111 @@ fn ids_are_never_given_again_and_never_shared_by_two_hosts() {
     let ids = ids.take();
     let all: BTreeSet<FileId> = ids.values().flatten().copied().collect();
     assert_eq!(all.len(), 8, "{ids:?}");
+}
+
+// ----- file systems -----
+
+/// The file system of the entry at `path`.
+fn on(env: &SimEnv, path: &str) -> io::Result<Option<FileSystemId>> {
+    Ok(env.fs().metadata(Path::new(path))?.file_system)
+}
+
+#[test]
+fn a_directory_made_a_file_system_of_its_own_tells_another_one_for_what_is_below() {
+    let mut sim = Sim::new(12);
+    sim.client("h", |env| async move {
+        let fs = env.fs();
+        fs.create_dir_all(Path::new("/wc/m"))?;
+        write_synced(&env, "/wc/a", b"a")?;
+        let disk = on(&env, "/wc/a")?;
+        assert!(disk.is_some(), "told");
+        for path in ["/", "/wc", "/wc/m"] {
+            assert_eq!(on(&env, path)?, disk, "{path}: one disk, one file system");
+        }
+
+        fs.mount(Path::new("/wc/m"))?;
+        let other = on(&env, "/wc/m")?;
+        assert!(other.is_some() && other != disk, "{other:?}");
+        fs.create_dir_all(Path::new("/wc/m/d"))?;
+        write_synced(&env, "/wc/m/d/f", b"f")?;
+        assert_eq!(on(&env, "/wc/m/d")?, other);
+        assert_eq!(on(&env, "/wc/m/d/f")?, other);
+        let open = fs.open(Path::new("/wc/m/d/f"), &OpenOptions::read_only())?;
+        assert_eq!(open.metadata()?.file_system, other, "an open file");
+        // Beside it, the disk's own.
+        write_synced(&env, "/wc/b", b"b")?;
+        assert_eq!(on(&env, "/wc/b")?, disk);
+        // A link is on the file system of its directory; what it leads to, on its own.
+        fs.symlink(Path::new("m/d/f"), Path::new("/wc/l"))?;
+        assert_eq!(on(&env, "/wc/l")?, disk);
+        let through = fs.open(Path::new("/wc/l"), &OpenOptions::read_only())?;
+        assert_eq!(through.metadata()?.file_system, other, "opened through a link");
+
+        // Renamed within one file system, a file stays on it; across two, it can't move.
+        fs.rename(Path::new("/wc/m/d/f"), Path::new("/wc/m/g"))?;
+        assert_eq!(on(&env, "/wc/m/g")?, other);
+        for (from, to) in [("/wc/a", "/wc/m/a"), ("/wc/m/g", "/wc/g"), ("/wc/m", "/m")] {
+            let err = fs.rename(Path::new(from), Path::new(to)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::CrossesDevices, "{from} to {to}");
+        }
+
+        // Only an empty directory becomes one; each is another.
+        let refused = [
+            ("/wc", io::ErrorKind::DirectoryNotEmpty),
+            ("/wc/b", io::ErrorKind::NotADirectory),
+            ("/wc/missing", io::ErrorKind::NotFound),
+        ];
+        for (path, kind) in refused {
+            let err = fs.mount(Path::new(path)).unwrap_err();
+            assert_eq!(err.kind(), kind, "{path}");
+        }
+        fs.create_dir_all(Path::new("/wc/n"))?;
+        fs.mount(Path::new("/wc/n"))?;
+        let third = on(&env, "/wc/n")?;
+        assert!(third.is_some() && third != disk && third != other, "{third:?}");
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+    let traced: Vec<String> = sim
+        .trace()
+        .events()
+        .iter()
+        .filter(|event| event.detail.starts_with("mount "))
+        .map(|event| event.detail.clone())
+        .collect();
+    assert_eq!(traced[0], "mount /wc/m -> ok", "{traced:?}");
+}
+
+#[test]
+fn two_disks_are_two_file_systems_and_a_file_keeps_its_own_across_a_crash() {
+    let disks: Rc<RefCell<Vec<Option<FileSystemId>>>> = Rc::default();
+    let mut sim = Sim::new(13);
+    for name in ["a", "b"] {
+        let disks = disks.clone();
+        sim.client(name, move |env| async move {
+            disks.borrow_mut().push(on(&env, "/")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+    sim.run().unwrap();
+    let disks = disks.take();
+    assert!(disks[0].is_some() && disks[0] != disks[1], "{disks:?}");
+
+    for seed in 0..10 {
+        let (disk, below) = across_a_crash(
+            seed,
+            |env| {
+                env.fs().create_dir_all(Path::new("/m"))?;
+                env.fs().mount(Path::new("/m"))?;
+                write_synced(env, "/m/f", b"f")?;
+                env.fs().sync_dir(Path::new("/m"))?;
+                env.fs().sync_dir(Path::new("/"))
+            },
+            |env| Ok((on(env, "/")?, [on(env, "/m")?, on(env, "/m/f")?])),
+        );
+        assert!(below[0].is_some() && below[0] != disk, "seed {seed}");
+        assert_eq!(below[1], below[0], "seed {seed}");
+    }
 }

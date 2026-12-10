@@ -85,6 +85,37 @@ fn file_ids_meet_the_contract() {
 }
 
 #[test]
+fn file_systems_meet_the_contract() {
+    let env = RealEnv::new();
+    let dir = scratch_dir(&env);
+    let told = runtime().block_on(contract::file_systems(&env, &dir));
+    remove_tree(&env, &dir);
+    assert_eq!(
+        told,
+        cfg!(any(unix, windows)),
+        "the file system where the system tells it"
+    );
+}
+
+#[test]
+fn a_sync_of_a_file_system_works_on_linux_alone() {
+    let env = RealEnv::new();
+    let dir = scratch_dir(&env);
+    let supported = runtime().block_on(contract::sync_fs(&env, &dir));
+    remove_tree(&env, &dir);
+    // Straight to the output, past the test harness's capture: the log of each system shows
+    // what it found.
+    let found = if supported { "supported" } else { "unsupported" };
+    writeln!(
+        std::io::stdout(),
+        "urd-env on {}: sync_fs {found}",
+        std::env::consts::OS
+    )
+    .unwrap();
+    assert_eq!(supported, cfg!(target_os = "linux"));
+}
+
+#[test]
 fn file_locks_meet_the_contract() {
     let env = RealEnv::new();
     let dir = scratch_dir(&env);

@@ -127,6 +127,109 @@ fn a_sync_in_blocking_work_is_durable_only_once_it_has_returned() {
     assert!(lost > 0, "a crash during a sync never lost anything");
 }
 
+#[test]
+fn a_sync_of_the_file_system_in_blocking_work_is_durable_only_once_it_has_returned() {
+    // As a sync of one file: what it covers may be lost while it runs, never once it has
+    // returned. It covers a new file whose directory was never synced, too.
+    let faults = DiskFaults {
+        min_sync_latency: Duration::from_millis(50),
+        max_sync_latency: Duration::from_millis(50),
+        ..DiskFaults::default()
+    };
+    let mut lost = 0;
+    for seed in 0..40 {
+        for crash_at in [Duration::from_millis(20), Duration::from_millis(80)] {
+            let mut sim = Sim::new(seed);
+            sim.host("h", |env| async move {
+                let file = durable_empty_log(&env)?;
+                let fs = env.fs().clone();
+                env.blocking(move || {
+                    file.write_all_at(b"data", 0)?;
+                    let new = fs.open(Path::new("/d/new"), &OpenOptions::create_new())?;
+                    new.write_all_at(b"new", 0)?;
+                    fs.sync_fs(Path::new("/d"))
+                })
+                .await?;
+                std::future::pending().await
+            })
+            .unwrap();
+            sim.set_disk_faults("h", faults.clone()).unwrap();
+            sim.run_for(crash_at).unwrap();
+            sim.crash("h").unwrap();
+            let (log, new) = (read(&sim, "/d/log").unwrap(), read(&sim, "/d/new"));
+            if crash_at < Duration::from_millis(50) {
+                lost += usize::from(log != b"data" || new.as_deref() != Some(b"new"));
+            } else {
+                assert_eq!(log, b"data", "seed {seed}");
+                assert_eq!(new.as_deref(), Some(&b"new"[..]), "seed {seed}");
+            }
+        }
+    }
+    assert!(lost > 0, "a crash during a sync never lost anything");
+}
+
+/// The disk events of the host `h` that name `what`.
+fn events_of(sim: &Sim<'_>, what: &str) -> Vec<String> {
+    sim.trace()
+        .events()
+        .iter()
+        .filter(|event| event.host == "h" && event.detail.starts_with(what))
+        .map(|event| event.detail.clone())
+        .collect()
+}
+
+#[test]
+fn a_sync_of_the_file_system_is_traced_and_fails_as_a_sync_does() {
+    let script = |env: SimEnv| async move {
+        durable_empty_log(&env)?;
+        let found = env.fs().sync_fs(Path::new("/d/log"));
+        assert!(found.is_ok(), "{found:?}");
+        Ok(())
+    };
+    let sim = run_on_host(1, DiskFaults::default(), script);
+    assert_eq!(events_of(&sim, "sync_fs"), ["sync_fs /d/log -> ok"]);
+
+    // A failed sync makes nothing durable: the write before it may be lost.
+    let failing = DiskFaults {
+        sync_error: 1.0,
+        ..DiskFaults::default()
+    };
+    let mut lost = 0;
+    for seed in 0..40 {
+        let sim = crash_after(seed, failing.clone(), |env| async move {
+            let file = env.fs().open(Path::new("/log"), &OpenOptions::create())?;
+            file.write_all_at(b"data", 0)?;
+            let err = env.fs().sync_fs(Path::new("/log")).unwrap_err();
+            assert_eq!(err.to_string(), "injected sync fault");
+            Ok(())
+        });
+        lost += usize::from(read(&sim, "/log").as_deref() != Some(b"data"));
+    }
+    assert!(lost > 0, "a failed sync of the file system kept everything");
+}
+
+#[test]
+fn a_sync_of_the_file_system_is_unsupported_where_the_option_says() {
+    let mut sim = urd_env::sim::SimBuilder::new(1).sync_fs(false).build();
+    sim.client("h", |env| async move {
+        let fs = env.fs();
+        fs.create_dir_all(Path::new("/d"))?;
+        for path in ["/d", "/missing"] {
+            let err = fs.sync_fs(Path::new(path)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{path}");
+        }
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
+    let traced = events_of(&sim, "sync_fs");
+    assert_eq!(traced.len(), 2, "{traced:?}");
+    assert!(
+        traced[0].starts_with("sync_fs /d -> Unsupported"),
+        "{traced:?}"
+    );
+}
+
 const WRITE_LEN: usize = 700;
 const WRITES: usize = 4;
 
