@@ -1124,6 +1124,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-import"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rustix",
+ "urd-git",
+]
+
+[[package]]
 name = "urd-local"
 version = "0.0.0"
 dependencies = [

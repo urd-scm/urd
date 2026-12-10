@@ -1,0 +1,23 @@
+[package]
+name = "urd-import"
+description = "The import of histories from other version control systems: a git repository read through git itself, and its twin in memory."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Git's ids, kinds and tags: each object read is hashed with it, and tags are peeled.
+urd-git = { path = "../urd-git" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# To see, from the tests, that a process of git is gone once its reader is dropped.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true
