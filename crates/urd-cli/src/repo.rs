@@ -126,8 +126,8 @@ pub async fn open<E: Env>(
 
 /// Opens the repository at `location` as [`open`] does, deferring durability to a barrier:
 /// what the command writes answers once applied, and is durable only after
-/// [`Local::barrier`] or the close (see `urd-local`). For `commit`, which makes one barrier
-/// before it answers.
+/// [`Local::barrier`] or the close (see `urd-local`). For `commit`, whose close is its
+/// barrier, made before it answers.
 ///
 /// # Errors
 ///
