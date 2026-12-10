@@ -161,6 +161,24 @@ impl<E: Env> State<E> {
         pending: bool,
         prior: Prior,
     ) -> bool {
+        let item = self.take_in(id, at, foreign, prior);
+        if pending {
+            self.wait_for_index(item);
+        }
+        matches!(
+            item,
+            Item::Frame {
+                entry: true,
+                foreign: false,
+                ..
+            }
+        )
+    }
+
+    /// Takes in the frame of `id` at `at`, foreign if `foreign`, in memory: the first copy
+    /// wins, and a get finds it from now on. Returns what waits for the index once the frame
+    /// is durable, as `prior` says of the index.
+    pub(crate) fn take_in(&mut self, id: Hash, at: Location, foreign: bool, prior: Prior) -> Item {
         let checked = prior != Prior::Unknown;
         let counted = prior == Prior::Replaced;
         let entry = if foreign {
@@ -177,18 +195,22 @@ impl<E: Env> State<E> {
         if entry && !foreign && counted {
             self.overlap += 1;
         }
-        if pending {
-            self.pending_bytes += at.len;
-            self.pending.push_back(Item::Frame {
-                id,
-                at,
-                foreign,
-                entry,
-                checked,
-                counted,
-            });
+        Item::Frame {
+            id,
+            at,
+            foreign,
+            entry,
+            checked,
+            counted,
         }
-        entry && !foreign
+    }
+
+    /// Queues `item`, of a durable frame or the end of a segment, for the index.
+    pub(crate) fn wait_for_index(&mut self, item: Item) {
+        if let Item::Frame { at, .. } = item {
+            self.pending_bytes += at.len;
+        }
+        self.pending.push_back(item);
     }
 
     /// The objects the store holds: those the index held before `trusted`, and those found

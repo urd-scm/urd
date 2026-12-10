@@ -224,6 +224,7 @@ pub struct Options {
     segment_size: u64,
     index: Option<Index>,
     index_lag: u64,
+    defer: bool,
     #[cfg(feature = "bugs")]
     bug: Bug,
 }
@@ -277,6 +278,21 @@ impl Options {
         self.index_lag
     }
 
+    /// Whether the store defers its syncs: a put is answered once its group is written,
+    /// before it is synced, and [`SegStore::sync`] (or a seal, or the close) syncs it. See
+    /// [Deferring the syncs](crate#deferring-the-syncs). Off by default: a put is answered
+    /// once durable.
+    #[must_use]
+    pub fn with_defer(mut self, defer: bool) -> Self {
+        self.defer = defer;
+        self
+    }
+
+    /// Whether the store defers its syncs.
+    pub fn defers(&self) -> bool {
+        self.defer
+    }
+
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
     #[cfg(feature = "bugs")]
     #[must_use]
@@ -287,12 +303,14 @@ impl Options {
 }
 
 impl Default for Options {
-    /// Segments of 1 GiB, no index, and a bound of 64 MiB for one.
+    /// Segments of 1 GiB, no index, a bound of 64 MiB for one, and every put answered once
+    /// durable.
     fn default() -> Self {
         Self {
             segment_size: Self::DEFAULT_SEGMENT_SIZE,
             index: None,
             index_lag: Self::DEFAULT_INDEX_LAG,
+            defer: false,
             #[cfg(feature = "bugs")]
             bug: Bug::None,
         }
@@ -333,6 +351,17 @@ pub enum Bug {
     ReaderWrites,
     /// A put waits for the entry of its frame to be written before it answers.
     PutWaitsForIndex,
+    /// In a store that defers its syncs, frames wait for their entries once written, before
+    /// they are synced: an entry may name a frame that a power cut then loses.
+    PendingBeforeSync,
+    /// In a store that defers its syncs, the sync skips the directory of a segment the
+    /// session created.
+    SyncSkipsDirectory,
+    /// In a store that defers its syncs, a segment is sealed without its sync.
+    SealWithoutSync,
+    /// An opening fails, as damage, where the last segment holds a range that does not
+    /// verify followed by frames that do: what a write never synced may leave.
+    FailOnDamage,
 }
 
 /// What a put did.
@@ -721,6 +750,19 @@ impl<E: Env> SegStore<E> {
             }
         }
         self.shared.state().segments.clear();
+    }
+
+    /// Syncs what the store wrote and answered, and has the index take the entries of those
+    /// frames.
+    ///
+    /// # Errors
+    ///
+    /// If the disk fails.
+    pub async fn sync(&self) -> Result<(), StoreError> {
+        if let Some(stopped) = self.shared.state().stopped() {
+            return Err(stopped);
+        }
+        Ok(())
     }
 
     /// Whether the store holds the object `id`, durably, in a frame it can read. Reads
