@@ -806,6 +806,8 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                         return None;
                     }
                 }
+                // A time this system can't hold: the file must be read.
+                Some((_, Record::Unreadable)) => return None,
                 Some((_, Record::File { entry, base })) => {
                     let base = base?;
                     if let Some(read) = ignore.filter(|read| read.index == index) {
@@ -1301,7 +1303,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         }
         let old = match record {
             Some(Record::File { entry, .. }) => Some(entry),
-            Some(Record::Dir(_)) | None => None,
+            Some(Record::Dir(_) | Record::Unreadable) | None => None,
         };
         match kind {
             EntryKind::Dir => self.disk_dir(at, was, ignoring, next),
@@ -1628,7 +1630,7 @@ fn same_entries(
         .entries(block)
         .filter_map(|(name, record)| match record {
             Record::File { entry, .. } => Some((name, entry)),
-            Record::Dir(_) => None,
+            Record::Dir(_) | Record::Unreadable => None,
         });
     entries.iter().all(|(name, entry, _)| {
         files
