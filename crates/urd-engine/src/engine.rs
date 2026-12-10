@@ -5,8 +5,8 @@ use std::fmt;
 use std::time::UNIX_EPOCH;
 
 use urd_derive::{
-    ContentError, ContentInfo, ContentPut, DeriveError, GraphRecord, RootTree, What, blob_content,
-    content_info, derived, heal_info,
+    ContentError, ContentInfo, ContentPut, DeriveError, GitTree, GraphRecord, NoGitTree, RootTree,
+    What, blob_content, content_info, derive, derived, heal_info,
 };
 use urd_env::Env;
 use urd_git::oid::Oid;
@@ -606,6 +606,18 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
 
     async fn root_tree(&self, at: ChangesetId) -> Result<TreeId, Error> {
         self.tree_at(at).await
+    }
+
+    async fn git_tree(&self, at: ChangesetId) -> Result<Result<Oid, NoGitTree>, Error> {
+        if self.known(at).await? == Known::No {
+            return Err(Error::Unknown(at));
+        }
+        // A known changeset has its tree and its ancestors': its git tree derives without a
+        // refusal, which would be damage.
+        derive::<GitTree, O>(&self.objects, at)
+            .await
+            .map(|value| value.id)
+            .map_err(Error::derive)
     }
 
     async fn list_tree(

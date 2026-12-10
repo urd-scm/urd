@@ -1,6 +1,6 @@
 [package]
 name = "urd-derive"
-description = "Values derived from changesets and contents, and stored once: the framework, the directory tree and the graph record of each changeset, and the size and git blob id of each content."
+description = "Values derived from changesets and contents, and stored once: the framework, the directory tree, the graph record and git's tree id of each changeset, and the size and git blob id of each content."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,6 +19,9 @@ urd-types.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+# Git commits converted to changesets, with what they keep outside Urd's tree: a second form
+# of the law against git.
+urd-import = { path = "../urd-import" }
 
 [lints]
 workspace = true

@@ -10,9 +10,10 @@
 //! lines meet, what does one have that the other has not) needs the graph record of each
 //! changeset, computed from its parents' records.
 //!
-//! This crate holds what every derived value shares, and two of them: the tree of a
-//! changeset ([`RootTree`]) and its graph record ([`GraphRecord`]), with the store as a
-//! source of records for the queries of [`urd_graph::stored`] ([`StoredRecords`]). Beside
+//! This crate holds what every derived value shares, and three of them: the tree of a
+//! changeset ([`RootTree`]), its graph record ([`GraphRecord`]), with the store as a source
+//! of records for the queries of [`urd_graph::stored`] ([`StoredRecords`]), and git's tree of
+//! it ([`GitTree`]), which proves an import from git and gives an export the same ids. Beside
 //! them, what is derived from the bytes of each content: its size and its git blob id
 //! ([`ContentInfo`]), and the alias from that git id to the content, so that neither has to
 //! be read again. It reads and writes only through a store
@@ -306,6 +307,121 @@
 //! answer from wrong records may be wrong; it only ends (see "Why any source ends" in
 //! [`urd_graph`]).
 //!
+//! # Git's tree of a changeset
+//!
+//! An import from git is proved by ids: for every changeset imported, the id git gives the
+//! tree computed from Urd's tree must be the id of the tree its commit names. Equal ids prove
+//! that the files, their modes and what Urd keeps outside its tree are git's, byte for byte,
+//! for every commit. An export needs the same id to write the commit back with its id.
+//! [`GitTree`] is that id, as a derived value: its mapping is named `git-tree`, version 1.
+//!
+//! **Git's tree of a changeset** is the tree git writes for:
+//!
+//! - every file of the changeset's tree, at its path: mode `100644` for a regular file,
+//!   `100755` for an executable one, `120000` for a link; its id the git blob id of its
+//!   contents ([`ContentInfo::git`]);
+//! - every directory: mode `40000`, its id git's id of what it holds;
+//! - the entries the changeset keeps outside Urd's tree (see below), each at its path with
+//!   its mode as git wrote it and its id. A directory that holds only such entries (a folder
+//!   with only a submodule) is a directory of git's tree all the same;
+//! - then the modes the changeset keeps: an entry of the tree above, file or directory, at
+//!   the path of a mode takes the mode's text (`100664`, `040000`), if the mode means what
+//!   the entry is (a file, an executable file, a link, a directory: as git reads the mode).
+//!   A mode at a path where there is no such entry changes nothing.
+//!
+//! Each directory's entries are in git's order of a tree ([`urd_git::tree::compare`]: a
+//! directory's name compares as if it ended with `/`), each name the last component of the
+//! path, as bytes. A changeset with no file and nothing kept has git's empty tree,
+//! `4b825dc642cb6eb9a060e54bf8d69288fbee4904`.
+//!
+//! What can't be computed is said as a value, never guessed ([`NoGitTree`]): a file whose
+//! contents have no git blob id (SHA-1's detection of collision attacks refuses them, as git
+//! does), or a tree that detection refuses; an entry kept outside at a path where Urd's tree
+//! has an entry, at it or below it, or below a file of Urd's tree (a changeset made in Urd
+//! that wrote a file where a submodule is): a clash; and what is kept outside not known,
+//! because a key of the changeset or of an ancestor on its line of first parents does not
+//! decode or does not apply. The first found is said: the tree is walked depth first in the
+//! order of names, and the clashes of a directory are found before what is below it.
+//!
+//! ## What is kept outside Urd's tree
+//!
+//! A changeset imported from git says, in two keys of its `extra`, how what it keeps outside
+//! Urd's tree changes from its first parent's. Each is a canonical CBOR array of changes,
+//! sorted by path in Urd's order of paths applied to the bytes (the byte `/` read as 0),
+//! each path at most once; a key whose array would be empty is absent.
+//!
+//! - **`import.git.outside`** ([`OUTSIDE_KEY`]): `{0: path, 1: mode, 2: id}` for an entry put,
+//!   `{0: path}` for one removed. The path is a byte string, its components separated by
+//!   `/`, none empty, no byte 0 (it need not be UTF-8); the mode a text string of octal
+//!   digits, as git wrote it (`160000` for a gitlink, `40000` for a whole directory Urd can't
+//!   hold); the id the 20 bytes of git's id. An entry is a leaf of git's tree: no entry kept
+//!   is at or below the path of another.
+//! - **`import.git.modes`** ([`MODES_KEY`]): `{0: path, 1: mode}` for a mode put, `{0:
+//!   path}` for one removed. The path is a text string, a path of Urd's; the mode a text
+//!   string, a mode git reads as a file, an executable file, a link or a directory, and not
+//!   the one git writes for it (`100664`, `040000`).
+//!
+//! **What a changeset keeps** ([`Kept`]) is what its first parent keeps (nothing for a
+//! changeset without parents), with the changes of `import.git.outside`, then those of
+//! `import.git.modes`, applied in order ([`Kept::after`]). Every removal is said: nothing is
+//! dropped because Urd's tree changed, and a changeset made in Urd, which has neither key,
+//! keeps what its first parent keeps. A key that is not laid out as above, a removal of a
+//! path that is not kept, or an entry put at or below another entry kept, or above one, is
+//! damage of the changeset ([`KeptDamage`]): what it keeps is not known, and nor is what its
+//! descendants keep.
+//!
+//! ## The value
+//!
+//! The value of a mapping is canonical CBOR, a map:
+//!
+//! | Key | Value | Present |
+//! |----:|-------|---------|
+//! | 0 | the 20 bytes of git's id of the tree | when it has one |
+//! | 1 | why it has none: a map, below | when it has none |
+//! | 2 | what is kept: the map `{0: entries, 1: modes}`, each an array of the items that put them, as in the keys above, left out when empty ([`Kept::to_bytes`]) | when something is kept, in at most [`MAX_HELD`] bytes |
+//! | 3 | the 32 bytes of the id of a content whose bytes are what is kept, as for key 2 | when something is kept, in more than [`MAX_HELD`] bytes |
+//!
+//! Neither 2 nor 3 is present when nothing is kept, or when it is not known. Why a tree has
+//! no git id is a map whose key 0 says which case it is:
+//!
+//! | Case | Map |
+//! |------|-----|
+//! | [`NoGitTree::NoBlobId`] | `{0: 0, 1: path (text), 2: the 32 bytes of the contents' id}` |
+//! | [`NoGitTree::Clash`] | `{0: 1, 1: the path kept outside (bytes), 2: the path in Urd's tree (text)}` |
+//! | [`NoGitTree::Damaged`] | `{0: 2, 1: the 32 bytes of the changeset's id, 2: the key (0 outside, 1 modes), 3: the problem, 4: the index of the item}`, the problem 0 for a value not laid out as an array of changes (with no index), 1 an item not laid out as it must be, 2 an item out of order, 3 a removal of a path not kept, 4 an entry nested in another |
+//! | [`NoGitTree::Collision`] | `{0: 3, 1: the directory's path (bytes, empty for the root)}` |
+//!
+//! Decoding is strict: what [`Derived::to_bytes`] does not write is refused.
+//!
+//! ## Kept per directory
+//!
+//! Git's id of a directory of Urd's tree depends on its [`TreeId`](urd_types::id::TreeId)
+//! alone when no entry kept outside and no mode is below it: such a directory is **plain**.
+//! Git's id of a plain directory is a set-once record of the store, beside the mappings:
+//!
+//! | Key | Value |
+//! |---|---|
+//! | `tree/git/1/`, then the 32 bytes of the directory's tree id ([`git_tree_key`]) | the 20 bytes of git's id of the directory |
+//!
+//! It is written once the directory's id is computed, and read before a plain directory is
+//! read: so the git id of a changeset is computed from the records of the directories its
+//! first parent's computation recorded, reading only the directories that differ. A
+//! directory on the way to something kept is not plain, and is computed again for each
+//! changeset that needs it: they are few, the paths to submodules.
+//!
+//! What is kept is held in the value when it is small. Past [`MAX_HELD`] bytes it is stored
+//! as a content, once for every changeset that keeps the same: a history that keeps nothing
+//! writes nothing for it.
+//!
+//! ## Cost
+//!
+//! Computing git's tree of a changeset whose first parent's is derived reads the changeset,
+//! the mappings of its parents and of its tree, what its first parent keeps (when it is
+//! stored apart), and, for each directory that is not recorded (one that differs from the
+//! first parent's, or one on the way to something kept): every node of the directory, the
+//! info of each file in it and the record of each directory in it. It writes the record of
+//! each plain directory it computes, and its mapping.
+//!
 //! # What a store knows of a content
 //!
 //! A changeset names the contents of each file it writes, and states their size, which must
@@ -375,7 +491,9 @@
 mod content;
 mod derived;
 mod error;
+mod git_tree;
 mod graph;
+mod kept;
 mod tree;
 
 pub use content::{
@@ -385,5 +503,7 @@ pub use content::{
 };
 pub use derived::{Derived, derive, derived, mapping_key};
 pub use error::{DeriveError, Refusal, What};
+pub use git_tree::{GIT_TREE_PREFIX, GitTree, KeptValue, MAX_HELD, NoGitTree, git_tree_key};
 pub use graph::{GraphRecord, StoredRecords};
+pub use kept::{Kept, KeptDamage, KeptKey, KeptProblem, MODES_KEY, OUTSIDE_KEY};
 pub use tree::{RootTree, apply};
