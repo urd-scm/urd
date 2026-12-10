@@ -14,6 +14,8 @@
 //! - [`commit`] and [`tag`]: commits and annotated tags.
 //! - [`tree`]: trees, what their modes mean, git's order of their entries, what git refuses
 //!   or warns of in them, and trees built as git builds them.
+//! - [`stream`]: the stream that `git fast-export` writes and `git fast-import` reads, as
+//!   commands, read and written in bounded memory.
 //!
 //! # The law
 //!
@@ -37,5 +39,6 @@ pub mod commit;
 pub mod headed;
 pub mod oid;
 pub mod person;
+pub mod stream;
 pub mod tag;
 pub mod tree;
