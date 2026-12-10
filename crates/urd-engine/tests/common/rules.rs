@@ -343,7 +343,10 @@ pub async fn check_refs<O: ObjectBackend>(
                     moved.after,
                 )
                 .await
-                .map_err(|e| broken(format!("the ancestry of {before}: {e}")))?;
+                .map_err(|e| match e {
+                    urd_graph::stored::QueryError::Source(e) => Problem::from(e),
+                    e => broken(format!("the ancestry of {before}: {e}")),
+                })?;
                 if !forward {
                     return Err(broken(format!(
                         "the ref {name} moves only forward, and moved from {before} to {} at \

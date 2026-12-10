@@ -23,7 +23,21 @@
 //!   give, and every alias of a git blob id names a content whose info holds that id;
 //! - the history of each head, read in pages chained through their rests, is the history
 //!   the trial built, in the order of a range; and the files that differ between each head
-//!   and its first parent are those that differ between the files they were made with.
+//!   and its first parent are those that differ between the files they were made with;
+//! - every log of a ref is a chain from where it was made to its head, its last entry of the
+//!   ref's version, and a ref that moves only forward moved only to descendants; every
+//!   answered making or move of a ref is in its log, at the version answered; no name of a
+//!   ref or a tag is the directory of another;
+//! - every head of a ref, tag and entry of a map names a known changeset, with its index
+//!   entry; every tag and entry is the one first sent for its name or id (none ever
+//!   changes), and every one answered is there.
+//!
+//! Besides creations, clients race moves of three refs from the versions they read (two of
+//! them only forward, with names that start each other), make tags and make some again, and
+//! make batches known without a head and map them from a declared source; some of these
+//! broken on purpose (a move backward, a tag made again otherwise, an entry given another
+//! changeset or one no one made, the source declared with another configuration), each to
+//! be refused as it should.
 //!
 //! And while the clients run, every answer and every read is checked against what the trial
 //! keeps: a workspace never goes back to before an answered creation, a listing or an entry
@@ -43,6 +57,8 @@
 //! closure, whole.
 
 #![allow(dead_code, reason = "each test crate uses a part of the harness")]
+
+mod refs;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -69,7 +85,8 @@ use urd_types::tree::Entry;
 use crate::common::files::{File, Files, apply, children, differ};
 use crate::common::history::History;
 use crate::common::rules::{
-    Problem, State, check_contents, check_known, check_logs, content_records_in, read_state,
+    Problem, State, check_contents, check_known, check_logs, check_refs, content_records_in,
+    read_state,
 };
 
 /// The host that runs the repository.
@@ -157,10 +174,30 @@ pub(crate) struct Stats {
     pub(crate) disk_faults: usize,
     /// In the deferred setup, the barriers that answered.
     pub(crate) barriers: usize,
+    /// Refs made or moved, moves refused as not forward, and races of refs lost.
+    pub(crate) ref_moves: usize,
+    pub(crate) ref_refusals: usize,
+    pub(crate) ref_races: usize,
+    /// Tags made, and makings refused as another value is there.
+    pub(crate) tags: usize,
+    pub(crate) tag_refusals: usize,
+    /// Changesets put without a head, entries of the map written, and writes of the map or
+    /// declarations refused.
+    pub(crate) puts: usize,
+    pub(crate) entries: usize,
+    pub(crate) entry_refusals: usize,
 }
 
 impl std::ops::AddAssign<&Stats> for Stats {
     fn add_assign(&mut self, other: &Stats) {
+        self.ref_moves += other.ref_moves;
+        self.ref_refusals += other.ref_refusals;
+        self.ref_races += other.ref_races;
+        self.tags += other.tags;
+        self.tag_refusals += other.tag_refusals;
+        self.puts += other.puts;
+        self.entries += other.entries;
+        self.entry_refusals += other.entry_refusals;
         self.barriers += other.barriers;
         self.created += other.created;
         self.changesets += other.changesets;
@@ -235,6 +272,19 @@ struct Record {
     /// In the deferred setup, what of the answers a barrier or a close made durable; the
     /// answers after it are held back.
     durable: Held,
+    /// The answered makings and moves of refs: the ref, the version answered, the head.
+    ref_answered: Vec<(String, u64, ChangesetId)>,
+    /// The last answered making or move of each ref: its version and head.
+    ref_last: BTreeMap<String, (u64, ChangesetId)>,
+    /// The value first sent for each tag, and the tags whose making was answered.
+    tags_sent: BTreeMap<String, urd_engine::Tag>,
+    tags_answered: BTreeSet<String>,
+    next_tag: u64,
+    /// The changeset first sent for each id of the map, and the ids whose entry was
+    /// answered.
+    entries_sent: BTreeMap<Vec<u8>, ChangesetId>,
+    entries_answered: BTreeSet<Vec<u8>>,
+    next_id: u64,
 }
 
 /// How far the answers of a session went, at a moment: what a barrier called then makes
@@ -245,6 +295,10 @@ struct Held {
     known: usize,
     put: BTreeSet<ContentId>,
     last: BTreeMap<String, (u64, ChangesetId)>,
+    ref_answered: usize,
+    ref_last: BTreeMap<String, (u64, ChangesetId)>,
+    tags_answered: BTreeSet<String>,
+    entries_answered: BTreeSet<Vec<u8>>,
 }
 
 type Shared = Arc<Mutex<Record>>;
@@ -269,6 +323,10 @@ impl Record {
             known: self.known.len(),
             put: self.put.clone(),
             last: self.last.clone(),
+            ref_answered: self.ref_answered.len(),
+            ref_last: self.ref_last.clone(),
+            tags_answered: self.tags_answered.clone(),
+            entries_answered: self.entries_answered.clone(),
         }
     }
 
@@ -297,6 +355,12 @@ impl Record {
         self.known.truncate(durable.known);
         self.put = durable.put;
         self.last = durable.last;
+        // A making or a move of a ref, a tag or an entry held back may be lost: none is
+        // made again with another value, as names and ids are new each time.
+        self.ref_answered.truncate(durable.ref_answered);
+        self.ref_last = durable.ref_last;
+        self.tags_answered = durable.tags_answered;
+        self.entries_answered = durable.entries_answered;
     }
 
     /// Notes an answered creation on `workspace`.
@@ -667,16 +731,25 @@ async fn check<M: MetaBackend>(
             return false;
         }
     };
-    let named = match check_logs(&state) {
+    let mut named = match check_logs(&state) {
         Ok(named) => named,
         Err(why) => {
             lock(record).violation(format!("after opening: {why}"));
             return false;
         }
     };
+    match check_refs(local, &state).await {
+        Ok(more) => named.extend(more),
+        Err(problem) if problem_by_the_disk(&problem) => return false,
+        Err(problem) => {
+            lock(record).violation(format!("after opening: {problem}"));
+            return false;
+        }
+    }
     let (files, known, mut verified, mut verified_contents, last) = {
         let mut record = lock(record);
         check_answers(&mut record, &state);
+        refs::check_named(&mut record, &state);
         let last = record.phase == Phase::Finishing;
         // The last check reads everything again.
         let (verified, verified_contents) = if last {
@@ -884,10 +957,14 @@ async fn run_client<M: MetaBackend>(
         };
         let workspace = WORKSPACES[usize::try_from(draw % 3).unwrap_or(0)];
         let go = match roll {
-            0..=64 => create(&engine, &record, &rng, workspace).await,
-            65..=81 => read(&engine, &record, workspace, draw >> 8).await,
-            82..=91 => changesets(&engine, &record, draw >> 8).await,
-            _ => contents(&engine, &record, draw >> 8).await,
+            0..=47 => create(&engine, &record, &rng, workspace).await,
+            48..=59 => read(&engine, &record, workspace, draw >> 8).await,
+            60..=64 => changesets(&engine, &record, draw >> 8).await,
+            65..=68 => contents(&engine, &record, draw >> 8).await,
+            69..=79 => refs::move_ref(&engine, &record, &rng).await,
+            80..=91 => refs::put_and_map(&engine, &record, &rng).await,
+            92..=95 => refs::make_tag(&engine, &record, &rng).await,
+            _ => refs::read_named(&engine, &record, draw >> 8).await,
         };
         if !go {
             return;

@@ -68,6 +68,18 @@ fn the_engine_keeps_its_rules_under_the_nemesis() {
             && per_seed(total.power_cuts, 5),
         "{seeds} seeds did too little: {total:?}"
     );
+    // Refs, tags and the map: each kind of answer, refusals included, over the run.
+    assert!(
+        per_seed(total.ref_moves, 3)
+            && per_seed(total.puts, 3)
+            && per_seed(total.entries, 3)
+            && per_seed(total.tags, 1)
+            && total.ref_races > 0
+            && total.ref_refusals > 0
+            && total.tag_refusals > 0
+            && total.entry_refusals > 0,
+        "{seeds} seeds did too little with refs, tags and the map: {total:?}"
+    );
 }
 
 #[test]
@@ -99,7 +111,10 @@ fn the_engine_keeps_its_rules_over_a_repository_that_defers_durability() {
             && per_seed(total.checks, 3)
             && per_seed(total.questions, 5)
             && per_seed(total.power_cuts, 5)
-            && total.lost_whole + total.lost_absent > 0,
+            && total.lost_whole + total.lost_absent > 0
+            && per_seed(total.ref_moves, 3)
+            && per_seed(total.entries, 3)
+            && per_seed(total.tags, 1),
         "{seeds} seeds did too little: {total:?}"
     );
 }
@@ -162,6 +177,34 @@ fn the_trial_catches_an_info_written_before_its_content() {
     caught(Bug::InfoBeforeObject);
 }
 
+/// Caught at 4 of the 8 default seeds with `journal` directory syncs, at 6 with `own`: two
+/// moves of a ref from the version both read both move it, and its log breaks.
+#[test]
+fn the_trial_catches_a_ref_moved_without_its_condition() {
+    caught(Bug::RefMoveWithoutCondition);
+}
+
+/// Caught at each of the 8 default seeds, in both modes of directory syncs: the last entry
+/// of a ref's log is not of the version of the ref.
+#[test]
+fn the_trial_catches_a_ref_log_entry_apart_from_its_move() {
+    caught(Bug::RefLogApart);
+}
+
+/// Caught at 3 of the 8 default seeds with `journal` directory syncs, at 4 with `own`: a
+/// tag made again with another value is answered, not refused.
+#[test]
+fn the_trial_catches_a_tag_written_over() {
+    caught(Bug::TagOverwritten);
+}
+
+/// Caught at 7 of the 8 default seeds with `journal` directory syncs, at 6 with `own`: an
+/// entry that names a changeset no one made is answered, not refused.
+#[test]
+fn the_trial_catches_an_entry_written_before_its_changeset_is_known() {
+    caught(Bug::EntryBeforeChangeset);
+}
+
 /// How many of the seeds catch each deliberate bug, and which; the engine itself first. A
 /// measurement, run by hand: `URD_ENGINE_SEEDS=200 cargo test -p urd-engine --test trial
 /// -- --ignored --nocapture`.
@@ -176,6 +219,10 @@ fn detection_rates() {
         (Setup::Durable, Some(Bug::IndexAfterHead)),
         (Setup::Durable, Some(Bug::LogApart)),
         (Setup::Durable, Some(Bug::InfoBeforeObject)),
+        (Setup::Durable, Some(Bug::RefMoveWithoutCondition)),
+        (Setup::Durable, Some(Bug::RefLogApart)),
+        (Setup::Durable, Some(Bug::TagOverwritten)),
+        (Setup::Durable, Some(Bug::EntryBeforeChangeset)),
         (Setup::Deferred, None),
     ] {
         let mut total = Stats::default();
