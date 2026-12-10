@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use urd_env::{EntryKind, Env, File, FileOf, Fs, Metadata, OpenOptions};
+use urd_env::{EntryKind, Env, File, FileOf, FileSystemId, Fs, Metadata, OpenOptions};
 use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::path::RepoPath;
 
@@ -55,6 +55,8 @@ pub(crate) struct Reading {
     pub(crate) stat: Stat,
     /// Its executable bit, where the system keeps one.
     pub(crate) executable: Option<bool>,
+    /// The file system it is on, where the system tells it.
+    pub(crate) file_system: Option<FileSystemId>,
     /// The reading of the wall clock taken before its metadata was read.
     pub(crate) checked: SystemTime,
     /// How many times it was read again because it moved meanwhile.
@@ -67,6 +69,7 @@ enum Once {
         bytes: Vec<u8>,
         stat: Stat,
         executable: Option<bool>,
+        file_system: Option<FileSystemId>,
     },
     /// It changed while it was read.
     Moved,
@@ -91,12 +94,14 @@ pub(crate) async fn read<E: Env>(env: &E, path: &Path, mut kind: EntryKind) -> i
                 bytes,
                 stat,
                 executable,
+                file_system,
             } => {
                 return Ok(Found::Read(Reading {
                     bytes,
                     link: kind == EntryKind::Symlink,
                     stat,
                     executable,
+                    file_system,
                     checked,
                     retries,
                 }));
@@ -202,6 +207,7 @@ async fn read_file_once<E: Env>(env: &E, path: &Path) -> io::Result<Once> {
                 bytes,
                 stat,
                 executable: here.executable,
+                file_system: before.file_system,
             }
         } else {
             Once::Moved
@@ -264,6 +270,7 @@ async fn read_link_once<E: Env>(env: &E, path: &Path) -> io::Result<Once> {
                 bytes: text.into_bytes(),
                 stat,
                 executable: None,
+                file_system: before.file_system,
             },
             None => Once::Problem(ProblemKind::LinkTargetNotUtf8),
         })

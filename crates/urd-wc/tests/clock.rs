@@ -111,7 +111,7 @@ fn a_file_changed_again_in_the_tick_of_the_clock_is_seen() {
 /// moment after it, both long before the files settle, with `options`; on a disk whose
 /// times are in steps of `grain` and whose syncs of a whole file system are `sync_fs`,
 /// and that fails every sync during the first status if `failing`.
-fn two_statuses(grain: Duration, options: Options, sync_fs: bool, failing: bool) -> [Status; 2] {
+fn two_statuses(grain: Duration, options: &Options, sync_fs: bool, failing: bool) -> [Status; 2] {
     let builder = SimBuilder::new(1).mtime_granularity(grain).sync_fs(sync_fs);
     let mut machine = Machine::new(builder);
     let prepared = options.clone();
@@ -157,7 +157,7 @@ const N: u64 = FILES.len() as u64;
 #[test]
 fn a_file_read_once_the_clock_passed_it_is_trusted_at_the_next_status() {
     for grain in GRAINS {
-        let found = two_statuses(grain, clocked(Bug::None), true, false);
+        let found = two_statuses(grain, &clocked(Bug::None), true, false);
         assert_eq!(counts(&found), [(N, 0), (0, N)], "{grain:?}");
     }
 }
@@ -165,7 +165,7 @@ fn a_file_read_once_the_clock_passed_it_is_trusted_at_the_next_status() {
 #[test]
 fn without_a_clock_file_a_file_waits_to_settle_as_before() {
     for grain in GRAINS {
-        let found = two_statuses(grain, Options::default(), true, false);
+        let found = two_statuses(grain, &Options::default(), true, false);
         assert_eq!(counts(&found), [(N, 0), (N, 0)], "{grain:?}");
     }
 }
@@ -173,10 +173,10 @@ fn without_a_clock_file_a_file_waits_to_settle_as_before() {
 #[test]
 fn where_a_file_system_cannot_be_synced_a_file_waits_to_settle() {
     for grain in GRAINS {
-        let found = two_statuses(grain, clocked(Bug::None), false, false);
+        let found = two_statuses(grain, &clocked(Bug::None), false, false);
         assert_eq!(counts(&found), [(N, 0), (N, 0)], "{grain:?}");
         // Marked as synced all the same, they would be trusted.
-        let broken = two_statuses(grain, clocked(Bug::TrustUnsynced), false, false);
+        let broken = two_statuses(grain, &clocked(Bug::TrustUnsynced), false, false);
         assert_eq!(counts(&broken), [(N, 0), (0, N)], "{grain:?}");
     }
 }
@@ -184,9 +184,9 @@ fn where_a_file_system_cannot_be_synced_a_file_waits_to_settle() {
 #[test]
 fn where_the_sync_fails_a_file_waits_to_settle_and_the_status_answers_all_the_same() {
     for grain in GRAINS {
-        let found = two_statuses(grain, clocked(Bug::None), true, true);
+        let found = two_statuses(grain, &clocked(Bug::None), true, true);
         assert_eq!(counts(&found), [(N, 0), (N, 0)], "{grain:?}");
-        let broken = two_statuses(grain, clocked(Bug::TrustUnsynced), true, true);
+        let broken = two_statuses(grain, &clocked(Bug::TrustUnsynced), true, true);
         assert_eq!(counts(&broken), [(N, 0), (0, N)], "{grain:?}");
     }
 }
@@ -198,7 +198,7 @@ fn where_the_clock_file_cannot_be_written_a_file_waits_to_settle() {
     for grain in GRAINS {
         for clock in [nowhere, a_directory] {
             let options = Options::default().with_clock_file(clock);
-            let found = two_statuses(grain, options, true, false);
+            let found = two_statuses(grain, &options, true, false);
             assert_eq!(counts(&found), [(N, 0), (N, 0)], "{grain:?} {clock:?}");
         }
     }
