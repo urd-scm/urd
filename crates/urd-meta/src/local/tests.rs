@@ -63,9 +63,13 @@ fn making_a_store_commits_its_first_state_in_two_phases() {
             .count()
     };
     let (made, bare) = (syncs("made"), syncs("bare"));
+    // The store's first commit syncs twice, in two phases. At its close, the bare database
+    // shrinks its file after its last commit, and syncs the new length before it marks its
+    // header clean; the store has written nothing since its last commit synced, and skips
+    // that sync.
     assert_eq!(
         made,
-        bare + 2,
+        bare + 2 - 1,
         "{made} syncs to make a store, {bare} to make and close a database"
     );
 }
