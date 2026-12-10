@@ -182,7 +182,7 @@ fn the_length_is_checked_first_then_each_component_in_order() {
 fn a_name_says_its_directories_shortest_first() {
     let dirs =
         |text: &str| -> Vec<String> { name(text).unwrap().dirs().map(str::to_owned).collect() };
-    assert!(dirs("main").is_empty());
+    assert_eq!(dirs("main"), Vec::<String>::new());
     assert_eq!(dirs("a/b"), ["a"]);
     assert_eq!(dirs("a./b/c"), ["a.", "a./b"]);
 }
@@ -202,6 +202,10 @@ fn a_name_as_text() {
 }
 
 /// Whether git takes `refs/tags/<text>` as the name of a reference.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runs git itself, the judge of its names; no other test of the crate starts a process"
+)]
 fn git_takes(text: &str) -> bool {
     let status = Command::new("git")
         .args(["check-ref-format", &format!("refs/tags/{text}")])

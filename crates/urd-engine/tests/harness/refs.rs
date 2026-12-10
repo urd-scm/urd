@@ -86,7 +86,7 @@ impl Record {
                 .copied()
                 .filter(|&k| k != from && self.history.is_ancestor(from, k))
                 .collect();
-            if !descends.is_empty() && draw % 4 != 0 {
+            if !descends.is_empty() && !draw.is_multiple_of(4) {
                 return Some(descends[usize::try_from(draw % 97).unwrap_or(0) % descends.len()]);
             }
         }
@@ -155,7 +155,7 @@ pub(super) async fn move_ref<M: MetaBackend>(
         .filter(|other| twice && *other != to);
     let Some(other) = other else {
         let answer = engine.move_ref(&name, to, expected).await;
-        return moved(&mut lock(record), &name, rules, to, expected, floor, answer);
+        return check_move(&mut lock(record), &name, rules, to, expected, floor, answer);
     };
     let (first, second) = tokio::join!(
         engine.move_ref(&name, to, expected),
@@ -163,14 +163,14 @@ pub(super) async fn move_ref<M: MetaBackend>(
     );
     // Both moving it breaks its log: the check after the next opening finds it.
     let mut record = lock(record);
-    moved(&mut record, &name, rules, to, expected, floor, first)
-        && moved(&mut record, &name, rules, other, expected, floor, second)
+    check_move(&mut record, &name, rules, to, expected, floor, first)
+        && check_move(&mut record, &name, rules, other, expected, floor, second)
 }
 
 /// Checks the answer to a move of the ref `name`, of `rules`, to `to` from version
 /// `expected`, when its last answered move was `floor`: notes it, and says whether the
 /// client goes on.
-fn moved(
+fn check_move(
     record: &mut Record,
     name: &RefName,
     rules: RefRules,
@@ -180,11 +180,10 @@ fn moved(
     answer: Result<Ref, Error>,
 ) -> bool {
     let text = name.as_str();
-    let moves = rules.moves;
     match answer {
-        Ok(moved) if moved.head == to && moved.rules == rules => {
+        Ok(there) if there.head == to && there.rules == rules => {
             record.stats.ref_moves += 1;
-            record.answer_ref(text, moved.version, to);
+            record.answer_ref(text, there.version, to);
             true
         }
         Err(Error::RefMoved { now: found }) => {
@@ -204,7 +203,7 @@ fn moved(
             to: target,
         })) if refused == *name && target == to => {
             record.stats.ref_refusals += 1;
-            if moves != Moves::Forward || record.history.is_ancestor(head, to) {
+            if rules.moves != Moves::Forward || record.history.is_ancestor(head, to) {
                 record.violation(format!(
                     "the ref {text} was refused a move from {head} to {to}, forward"
                 ));
@@ -272,12 +271,12 @@ pub(super) async fn make_tag<M: MetaBackend>(
         } else {
             let n = record.next_tag;
             record.next_tag += 1;
-            let text = if n % 2 == 0 {
+            let text = if n.is_multiple_of(2) {
                 format!("v{n}")
             } else {
                 format!("rel/{n}")
             };
-            let tag = tag_of(at, (draw % 3 == 0).then_some(n));
+            let tag = tag_of(at, draw.is_multiple_of(3).then_some(n));
             record.tags_sent.insert(text.clone(), tag.clone());
             (text, tag, None)
         }
@@ -402,6 +401,16 @@ pub(super) async fn put_and_map<M: MetaBackend>(
             }
         }
     };
+    map_new(engine, record, &source, &known).await
+}
+
+/// Maps each of `known`, changesets put, from a new id of `source`.
+async fn map_new<M: MetaBackend>(
+    engine: &TrialEngine<M>,
+    record: &Shared,
+    source: &SourceName,
+    known: &[ChangesetId],
+) -> bool {
     if known.is_empty() {
         return true;
     }
@@ -418,7 +427,7 @@ pub(super) async fn put_and_map<M: MetaBackend>(
             })
             .collect()
     };
-    let answer = engine.map_ids(&source, entries.clone()).await;
+    let answer = engine.map_ids(source, entries.clone()).await;
     let mut record = lock(record);
     match answer {
         Ok(()) => {
@@ -450,38 +459,37 @@ async fn map_broken<M: MetaBackend>(
     let (entry, expected) = {
         let mut record = lock(record);
         let answered: Vec<Vec<u8>> = record.entries_answered.iter().cloned().collect();
-        let other = record.target(draw >> 8, None);
-        match (draw % 3, answered.is_empty(), other) {
-            (0 | 1, false, Some(other)) => {
-                let id = answered[usize::try_from((draw >> 2) % 83).unwrap_or(0) % answered.len()]
-                    .clone();
-                let mapped = record.entries_sent[&id];
-                let sid = SourceId::new(id).unwrap();
-                if draw % 3 == 0 || other == mapped {
-                    ((sid, mapped), Ok(()))
-                } else {
-                    let refusal = Refusal::MapConflict {
-                        index: 0,
-                        id: sid.clone(),
-                        mapped,
-                        given: other,
-                    };
-                    ((sid, other), Err(refusal))
-                }
-            }
-            _ => {
-                let n = record.next_id;
-                record.next_id += 1;
-                let id = n.to_be_bytes().to_vec();
-                record.entries_sent.insert(id.clone(), stranger());
-                let sid = SourceId::new(id).unwrap();
-                let refusal = Refusal::MapUnknown {
+        let other = record
+            .target(draw >> 8, None)
+            .filter(|_| draw % 3 != 2 && !answered.is_empty());
+        if let Some(other) = other {
+            let at = usize::try_from((draw >> 2) % 83).unwrap_or(0) % answered.len();
+            let id = answered[at].clone();
+            let mapped = record.entries_sent[&id];
+            let sid = SourceId::new(id).unwrap();
+            if draw.is_multiple_of(3) || other == mapped {
+                ((sid, mapped), Ok(()))
+            } else {
+                let refusal = Refusal::MapConflict {
                     index: 0,
                     id: sid.clone(),
-                    changeset: stranger(),
+                    mapped,
+                    given: other,
                 };
-                ((sid, stranger()), Err(refusal))
+                ((sid, other), Err(refusal))
             }
+        } else {
+            let n = record.next_id;
+            record.next_id += 1;
+            let id = n.to_be_bytes().to_vec();
+            record.entries_sent.insert(id.clone(), stranger());
+            let sid = SourceId::new(id).unwrap();
+            let refusal = Refusal::MapUnknown {
+                index: 0,
+                id: sid.clone(),
+                changeset: stranger(),
+            };
+            ((sid, stranger()), Err(refusal))
         }
     };
     let answer = engine.map_ids(source, vec![entry.clone()]).await;
