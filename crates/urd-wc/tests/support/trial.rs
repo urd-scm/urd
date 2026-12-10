@@ -1,7 +1,9 @@
 //! The trial: a working copy on one simulated machine with one-second times (and, for one
-//! seed in four, no executable bit), whose system tells its boot and its files' ids or not
-//! ([`Setup`]), under a person who edits it, an operating system that writes back what she
-//! wrote, a command that asks for its status, and a seeded nemesis.
+//! seed in four, no executable bit), whose system tells its boot and its files' ids or not,
+//! and whose command takes the file system's clock or not, on a system that syncs a whole
+//! file system or not, with times of two seconds for odd seeds then ([`Setup`]), under a
+//! person who edits it, an operating system that writes back what she wrote, a command that
+//! asks for its status, and a seeded nemesis.
 //!
 //! - The *user* edits files from the seed, in bursts with pauses between: creates,
 //!   overwrites (with the same length), truncates, renames, removes, makes links, flips the
@@ -166,48 +168,95 @@ pub(crate) struct Outcome {
     pub(crate) simulated: Duration,
 }
 
-/// What the machine's system tells.
+/// What the machine's system tells, and whether the command takes the file system's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Setup {
     /// Its boot.
     pub(crate) boots: bool,
     /// The ids of its files.
     pub(crate) ids: bool,
+    /// The clock of the file system, and the sync of a whole one.
+    pub(crate) clock: Clock,
+}
+
+/// Whether the command's statuses take the file system's clock from a clock file, and
+/// whether the system syncs a whole file system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Clock {
+    /// No clock file: files wait to settle.
+    None,
+    /// A clock file, on a system that syncs a whole file system, as Linux.
+    Synced,
+    /// A clock file, on a system that can't sync a whole file system, as macOS and Windows.
+    Unsynced,
 }
 
 impl Setup {
-    /// Both, as Linux, macOS and Windows do.
+    /// Both, as Linux, macOS and Windows do, and no clock file.
     pub(crate) const DEFAULT: Self = Self {
         boots: true,
         ids: true,
+        clock: Clock::None,
     };
 
-    /// Every setup, the default first.
-    pub(crate) const ALL: [Self; 4] = [
+    /// Both, with a clock file, on a system that syncs a whole file system: what the command
+    /// line does on Linux.
+    pub(crate) const CLOCKED: Self = Self {
+        clock: Clock::Synced,
+        ..Self::DEFAULT
+    };
+
+    /// Every setup, the default first. Without a boot nothing is trusted, so the clock is
+    /// tried only with one.
+    pub(crate) const ALL: [Self; 7] = [
         Self::DEFAULT,
         Self {
             boots: false,
-            ids: true,
+            ..Self::DEFAULT
         },
         Self {
-            boots: true,
             ids: false,
+            ..Self::DEFAULT
         },
         Self {
             boots: false,
             ids: false,
+            ..Self::DEFAULT
+        },
+        Self::CLOCKED,
+        Self {
+            ids: false,
+            ..Self::CLOCKED
+        },
+        Self {
+            clock: Clock::Unsynced,
+            ..Self::DEFAULT
         },
     ];
+
+    /// The step of the times of its disk, for `seed`: a second, or, with a clock file, two
+    /// for odd seeds, as FAT keeps.
+    fn grain(self, seed: u64) -> Duration {
+        if self.clock != Clock::None && seed % 2 == 1 {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
 }
+
+/// The clock file of the command, in the administrative directory.
+const CLOCK: &str = "/wc/.urd/clock";
 
 /// Runs the trial for `seed`, on a machine of `setup`, with `bug` switched on.
 pub(crate) fn trial(seed: u64, setup: Setup, bug: Bug) -> Result<Outcome, SimError> {
     let mut sim = SimBuilder::new(seed)
         .epoch(epoch())
-        .mtime_granularity(Duration::from_secs(1))
+        .mtime_granularity(setup.grain(seed))
         .executable_bit(seed % 4 != 3)
         .boot_ids(setup.boots)
         .file_ids(setup.ids)
+        .sync_fs(setup.clock != Clock::Unsynced)
         .tick(ms(1_000))
         .duration(Duration::from_hours(2))
         .build();
@@ -700,7 +749,7 @@ async fn status_checked(
     cache: &mut StatCache,
     quiet: bool,
 ) -> Option<Status> {
-    let (base, bug, edits, mark) = {
+    let (base, bug, edits, mark, clock) = {
         let mut log = lock(log);
         log.statuses += 1;
         (
@@ -708,9 +757,14 @@ async fn status_checked(
             log.bug,
             log.edits,
             (log.breaks, log.heals),
+            log.setup.clock,
         )
     };
     let options = Options::default().with_bug(bug);
+    let options = match clock {
+        Clock::None => options,
+        Clock::Synced | Clock::Unsynced => options.with_clock_file(Path::new(CLOCK)),
+    };
     let found = urd_wc::status(env, Path::new(ROOT), &base, &filter, cache, &options).await;
     let status = match found {
         Ok(status) => status,

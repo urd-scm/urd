@@ -528,6 +528,7 @@ mod tests {
             content: ContentId::of(&[n]),
             size: u64::from(n) * 1000 + 1,
             checked: at(1_700_000_200, u32::from(n)),
+            clock: (n % 2 == 1).then(|| at(1_700_000_100, u32::from(n) * 100)),
         }
     }
 
@@ -575,7 +576,7 @@ mod tests {
     /// Its times are in steps of 100 ns, the finest that Windows keeps.
     fn frozen() -> Vec<u8> {
         let mut expected = b"urd-stat".to_vec();
-        expected.extend_from_slice(&[2, 0, 0, 0]);
+        expected.extend_from_slice(&[3, 0, 0, 0]);
         // The boot.
         expected.push(1);
         expected.extend_from_slice(&[6; 16]);
@@ -592,6 +593,10 @@ mod tests {
         // One second and 100 ns before 1970: -2 s, then 999 999 900 ns.
         expected.extend_from_slice(&(-2_i64).to_le_bytes());
         expected.extend_from_slice(&999_999_900_u32.to_le_bytes());
+        // The file system's clock at 4 s 500 ns.
+        expected.push(1);
+        expected.extend_from_slice(&4_i64.to_le_bytes());
+        expected.extend_from_slice(&500_u32.to_le_bytes());
         // `g`: a file of 256 bytes, modified at 1970, with no id.
         expected.extend_from_slice(&[1, 0, b'g', 0]);
         expected.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
@@ -600,13 +605,15 @@ mod tests {
         expected.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
         expected.extend_from_slice(&[8; 32]);
         expected.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // No clock.
+        expected.extend_from_slice(&[0; 13]);
         let checksum = Hash::of(Domain::Content, &expected);
         expected.extend_from_slice(checksum.as_bytes());
         expected
     }
 
-    #[test]
-    fn the_layout_is_the_documented_one() {
+    /// The entries that [`frozen`] keeps.
+    fn frozen_entries() -> BTreeMap<RepoPath, Entry> {
         let mut entries = BTreeMap::new();
         entries.insert(
             RepoPath::new("f").unwrap(),
@@ -618,6 +625,7 @@ mod tests {
                 content: ContentId::from_hash(Hash::from_bytes([7; 32])),
                 size: 5,
                 checked: UNIX_EPOCH - Duration::new(1, 100),
+                clock: Some(at(4, 500)),
             },
         );
         entries.insert(
@@ -630,10 +638,33 @@ mod tests {
                 content: ContentId::from_hash(Hash::from_bytes([8; 32])),
                 size: 256,
                 checked: at(10, 0),
+                clock: None,
             },
         );
+        entries
+    }
+
+    #[test]
+    fn the_layout_is_the_documented_one() {
+        let entries = frozen_entries();
         assert_eq!(encode(Some(boot(6)), &entries), frozen());
         assert_eq!(decode(&frozen(), NO_BUG), Some((Some(boot(6)), entries)));
+    }
+
+    #[test]
+    fn a_file_of_version_2_is_no_cache() {
+        // The bytes of version 2, which kept no clock, for the same entries: version 3 less
+        // the clocks, with the checksum of what is left.
+        let mut old = frozen();
+        old.truncate(old.len() - Hash::LEN);
+        old[8] = 2;
+        let f_clock = MAGIC.len() + 4 + 17 + 8 + 2 + 1 + 1 + 8 + 12 + 17 + 8 + 32 + 12;
+        assert_eq!(old[f_clock], 1, "the clock of `f`");
+        old.drain(f_clock..f_clock + 13);
+        old.truncate(old.len() - 13);
+        let checksum = Hash::of(Domain::Content, &old);
+        old.extend_from_slice(checksum.as_bytes());
+        assert_eq!(decode(&old, NO_BUG), None);
     }
 
     #[test]
@@ -698,10 +729,16 @@ mod tests {
     #[test]
     fn a_file_of_another_version_or_kind_is_no_cache() {
         let none = NO_BUG;
-        for version in [0, 1, 3] {
+        for version in [0, 1, 2, 4] {
             let other = changed(frozen(), 8, version);
             assert_eq!(decode(&other, none), None, "version {version}");
         }
+        // The clock is there or not, and none is all zeros.
+        let clock = MAGIC.len() + 4 + 17 + 8 + 2 + 1 + 1 + 8 + 12 + 17 + 8 + 32 + 12;
+        assert_eq!(frozen()[clock], 1, "the clock of `f`");
+        assert_eq!(decode(&changed(frozen(), clock, 2), none), None);
+        let no_clock_but_a_time = changed(frozen(), clock, 0);
+        assert_eq!(decode(&no_clock_but_a_time, none), None);
         // The boot is there or not, and none is all zeros.
         let odd_boot = changed(frozen(), 12, 2);
         assert_eq!(decode(&odd_boot, none), None);
@@ -850,6 +887,98 @@ mod tests {
         let empty = cache(1, &[]);
         assert!(!cache(1, &[("a", unsettled)]).gains_over(&empty, SETTLE));
         assert!(cache(1, &[("a", settled)]).gains_over(&empty, SETTLE));
+    }
+
+    /// An entry of a file without an id, modified at second 1000, checked at second 1001,
+    /// long before it settles, that recorded the file system's clock at second `clock`.
+    fn clocked_at(clock: u64) -> Entry {
+        Entry {
+            clock: Some(at(clock, 0)),
+            ..checked_at(1001)
+        }
+    }
+
+    #[test]
+    fn an_entry_vouches_before_it_settles_once_the_clock_had_passed_its_time() {
+        let none = NO_BUG;
+        let dir = Some(at(900, 0));
+        let now = seen(&checked_at(1001), Duration::ZERO);
+        assert!(
+            !checked_at(1001).vouches_for(&now, dir, SETTLE, none),
+            "no clock"
+        );
+        // The clock strictly after the file's time.
+        assert!(clocked_at(1001).vouches_for(&now, dir, SETTLE, none));
+        // At the same time: the tick of a change after the reading.
+        let tie = clocked_at(1000);
+        assert!(!tie.vouches_for(&now, dir, SETTLE, none));
+        #[cfg(feature = "bugs")]
+        assert!(tie.vouches_for(&now, dir, SETTLE, crate::Bug::TrustClockTie));
+        // Before it, a clock that lags: nothing.
+        assert!(!clocked_at(999).vouches_for(&now, dir, SETTLE, none));
+        // The rest of the rule holds as before: a later time, another length.
+        let later = seen(&clocked_at(1001), Duration::from_secs(1));
+        assert!(!clocked_at(2000).vouches_for(&later, dir, SETTLE, none));
+        let longer = Stat {
+            len: now.len + 1,
+            ..now
+        };
+        assert!(!clocked_at(2000).vouches_for(&longer, dir, SETTLE, none));
+    }
+
+    #[test]
+    fn without_ids_the_directory_must_be_older_than_the_clock_or_settled() {
+        let none = NO_BUG;
+        let now = seen(&checked_at(1001), Duration::ZERO);
+        let entry = clocked_at(1005);
+        // The directory's entries changed before the clock was read: none since.
+        assert!(entry.vouches_for(&now, Some(at(1004, 0)), SETTLE, none));
+        // In the clock's tick or after: maybe after the reading.
+        for dir in [at(1005, 0), at(1006, 0)] {
+            assert!(!entry.vouches_for(&now, Some(dir), SETTLE, none), "{dir:?}");
+        }
+        #[cfg(feature = "bugs")]
+        {
+            use crate::Bug::{IgnoreDirectoryClock, TrustClockTie};
+            assert!(entry.vouches_for(&now, Some(at(1005, 0)), SETTLE, TrustClockTie));
+            assert!(entry.vouches_for(&now, Some(at(1006, 0)), SETTLE, IgnoreDirectoryClock));
+        }
+        // A directory whose time is unknown vouches for nothing.
+        assert!(!entry.vouches_for(&now, None, SETTLE, none));
+        // A file that settled in a directory that did not, as before: the directory's time
+        // against the clock.
+        let settled = Entry {
+            clock: Some(at(5000, 0)),
+            ..checked_at(2000)
+        };
+        let now = seen(&settled, Duration::ZERO);
+        assert!(settled.vouches_for(&now, Some(at(4999, 0)), SETTLE, none));
+        assert!(!settled.vouches_for(&now, Some(at(5000, 0)), SETTLE, none));
+        // With ids, the directory is not looked at.
+        let id = Some(FileId::from_bytes([1; 16]));
+        let with_id = Entry { id, ..entry };
+        let now = Stat { id, ..now };
+        let now = Stat {
+            modified: with_id.modified,
+            ..now
+        };
+        assert!(with_id.vouches_for(&now, Some(at(9000, 0)), SETTLE, none));
+    }
+
+    #[test]
+    fn a_cache_gains_by_an_entry_that_the_clock_vouches_for() {
+        let old = checked_at(2000);
+        let before = cache(1, &[("a", old)]);
+        // Read again before it settled: the clock vouches for it, or not.
+        assert!(cache(1, &[("a", clocked_at(1001))]).gains_over(&before, SETTLE));
+        assert!(!cache(1, &[("a", clocked_at(1000))]).gains_over(&before, SETTLE));
+        assert!(!cache(1, &[("a", checked_at(1001))]).gains_over(&before, SETTLE));
+        // New.
+        let added = cache(1, &[("a", old), ("b", clocked_at(1001))]);
+        assert!(added.gains_over(&before, SETTLE));
+        // The same entry, the clock and all: nothing gained.
+        let kept = cache(1, &[("a", clocked_at(1001))]);
+        assert!(!kept.gains_over(&kept, SETTLE));
     }
 
     #[test]
