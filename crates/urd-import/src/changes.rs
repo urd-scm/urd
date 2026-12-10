@@ -60,13 +60,14 @@
 //! ([`ChangesError::Name`]); with the configuration that keeps going, the entry is kept
 //! outside Urd's tree, a directory whole.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fmt;
 
 use urd_git::oid::{Kind, Oid};
-use urd_git::tree::{Irregularity, TreeError};
+use urd_git::tree::{self, Entry, EntryKind, Irregularity, TreeError};
 use urd_types::changeset::FileKind;
-use urd_types::path::{PathError, RepoPath};
+use urd_types::path::{Name, PathError, RepoPath};
 
 use crate::config::Config;
 use crate::error::Error;
@@ -308,7 +309,8 @@ impl std::error::Error for ChangesError {
 /// The changes of a tree, read one directory at a time: see [`changes`].
 ///
 /// It holds the two trees of each directory on the way from the root to the current one,
-/// and nothing else: what it holds does not grow with the number of files.
+/// and the changes of one entry, and nothing else: what it holds does not grow with the
+/// number of files.
 pub struct Changes<'r, R> {
     reader: &'r mut R,
     keep_going: bool,
@@ -322,22 +324,521 @@ pub struct Changes<'r, R> {
     done: bool,
 }
 
-/// A directory being walked.
-struct Frame;
+/// The id of the empty tree, which git's tree holds and Urd's can't.
+const EMPTY_TREE: Oid = Oid::from_sha1([
+    0x4b, 0x82, 0x5d, 0xc6, 0x42, 0xcb, 0x6e, 0xb9, 0xa0, 0x60, 0xe5, 0x4b, 0xf8, 0xd6, 0x92, 0x88,
+    0xfb, 0xee, 0x49, 0x04,
+]);
+
+/// A directory being walked: its two trees, each sorted by name, merged as they are taken.
+struct Frame {
+    /// Its path; `None` for the root.
+    path: Option<RepoPath>,
+    /// Whether Urd's files below it change: not below a path that becomes a file.
+    files: bool,
+    /// The first parent's tree.
+    old: Listing,
+    /// The commit's tree.
+    new: Listing,
+}
+
+/// The entries of one tree, sorted by name, and how many were taken.
+#[derive(Default)]
+struct Listing {
+    bytes: Vec<u8>,
+    entries: Vec<Raw>,
+    next: usize,
+}
+
+/// An entry of a tree, as offsets in its bytes.
+#[derive(Clone, Copy)]
+struct Raw {
+    /// Where its mode starts.
+    start: usize,
+    /// Where its mode ends, at the space before its name.
+    mode_end: usize,
+    /// Where its name ends, at the NUL before its id.
+    name_end: usize,
+    oid: Oid,
+}
+
+impl Raw {
+    fn mode<'b>(&self, bytes: &'b [u8]) -> &'b [u8] {
+        bytes.get(self.start..self.mode_end).unwrap_or_default()
+    }
+
+    fn name<'b>(&self, bytes: &'b [u8]) -> &'b [u8] {
+        bytes
+            .get(self.mode_end + 1..self.name_end)
+            .unwrap_or_default()
+    }
+}
+
+/// What an entry is, for Urd.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Class {
+    /// A directory of Urd's tree, and the text of its mode if git wrote it otherwise.
+    Dir { id: Oid, odd: Option<String> },
+    /// A file of Urd's tree, and the text of its mode if git wrote it otherwise.
+    File { blob: Blob, odd: Option<String> },
+    /// An entry kept outside Urd's tree.
+    Outside(Outside),
+}
+
+impl Class {
+    fn file(&self) -> Option<Blob> {
+        match self {
+            Self::File { blob, .. } => Some(*blob),
+            _ => None,
+        }
+    }
+
+    fn dir(&self) -> Option<Oid> {
+        match self {
+            Self::Dir { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn outside(&self) -> Option<&Outside> {
+        match self {
+            Self::Outside(outside) => Some(outside),
+            _ => None,
+        }
+    }
+
+    fn odd(&self) -> Option<&String> {
+        match self {
+            Self::Dir { odd, .. } | Self::File { odd, .. } => odd.as_ref(),
+            Self::Outside(_) => None,
+        }
+    }
+}
+
+/// The text of a mode: octal digits.
+fn text(mode: &[u8]) -> String {
+    mode.iter().copied().map(char::from).collect()
+}
+
+/// What the entry of mode `mode` and id `id` at `path` is, for Urd. `Err` if it would be
+/// in Urd's tree, and Urd can't hold its path.
+fn classify(
+    mode: &[u8],
+    id: Oid,
+    path: &Result<RepoPath, Unholdable>,
+) -> Result<Class, Unholdable> {
+    let entry = Entry::new(mode, b"", id).ok();
+    let kind = entry.and_then(|entry| entry.mode().kind());
+    let odd = || {
+        entry
+            .filter(|entry| !entry.mode().is_canonical())
+            .map(|_| text(mode))
+    };
+    let kind = match kind {
+        Some(EntryKind::Directory) if id != EMPTY_TREE => None,
+        Some(EntryKind::File) => Some(FileKind::Regular),
+        Some(EntryKind::Executable) => Some(FileKind::Executable),
+        Some(EntryKind::Symlink) => Some(FileKind::Symlink),
+        // A gitlink; a mode git does not know, which it reads as one; an empty directory.
+        _ => {
+            return Ok(Class::Outside(Outside {
+                mode: text(mode),
+                id,
+            }));
+        }
+    };
+    if let Err(why) = path {
+        return Err(*why);
+    }
+    Ok(match kind {
+        None => Class::Dir { id, odd: odd() },
+        Some(kind) => Class::File {
+            blob: Blob { id, kind },
+            odd: odd(),
+        },
+    })
+}
+
+/// The path of the entry `name` in the directory `parent`, if Urd can hold it.
+fn child(parent: Option<&RepoPath>, name: &[u8]) -> Result<RepoPath, Unholdable> {
+    let name = std::str::from_utf8(name).map_err(|_| Unholdable::NotUtf8)?;
+    let name = Name::new(name).map_err(Unholdable::Path)?;
+    match parent {
+        None => Ok(RepoPath::from(name)),
+        Some(parent) => parent.join(&name).map_err(Unholdable::Path),
+    }
+}
+
+/// The bytes of the path of the entry `name` in the directory `parent`.
+fn child_bytes(parent: Option<&RepoPath>, name: &[u8]) -> Vec<u8> {
+    match parent {
+        None => name.to_vec(),
+        Some(parent) => {
+            let parent = parent.as_str().as_bytes();
+            let mut path = Vec::with_capacity(parent.len() + 1 + name.len());
+            path.extend_from_slice(parent);
+            path.push(b'/');
+            path.extend_from_slice(name);
+            path
+        }
+    }
+}
+
+/// The bytes of the path `path`; empty for the root.
+fn path_bytes(path: Option<&RepoPath>) -> Vec<u8> {
+    path.map(|path| path.as_str().as_bytes().to_vec())
+        .unwrap_or_default()
+}
+
+/// Whether the mode `mode` is a directory's, as git's order sees it.
+fn is_dir(mode: &[u8]) -> bool {
+    Entry::new(mode, b"", EMPTY_TREE).is_ok_and(|entry| entry.is_dir())
+}
+
+/// The entries of the tree `tree`, whose bytes are `bytes` and whose path is `path`, sorted
+/// by name, with what git calls broken in it left out. If `check`, what is broken is said
+/// in `said`, or fails the walk unless `keep_going`.
+fn list(
+    tree: Oid,
+    bytes: Vec<u8>,
+    path: Option<&RepoPath>,
+    check: bool,
+    keep_going: bool,
+    said: &mut VecDeque<Change>,
+) -> Result<Listing, ChangesError> {
+    let mut entries = Vec::new();
+    let mut unreadable = None;
+    let mut start = 0;
+    for entry in tree::entries(&bytes) {
+        match entry {
+            Ok(entry) => {
+                let mode_end = start + entry.mode().as_bytes().len();
+                let name_end = mode_end + 1 + entry.name().len();
+                entries.push(Raw {
+                    start,
+                    mode_end,
+                    name_end,
+                    oid: entry.oid(),
+                });
+                start = name_end + 1 + entry.oid().as_bytes().len();
+            }
+            Err(error) => unreadable = Some(error),
+        }
+    }
+    // What git refuses: out of order, a name twice, an empty name, a name with a `/`. The
+    // first is seen in the order of the bytes, the second once sorted by name.
+    let mut broken = unreadable.is_some();
+    for (at, raw) in entries.iter().enumerate() {
+        let name = raw.name(&bytes);
+        if name.is_empty() || name.contains(&b'/') {
+            broken = true;
+        }
+        if let Some(before) = at.checked_sub(1).and_then(|at| entries.get(at)) {
+            let before_name = before.name(&bytes);
+            // Git's order is the order of the bytes, but where one name starts the other.
+            // Two equal names are a name twice, seen below.
+            let ordered = if name.starts_with(before_name) || before_name.starts_with(name) {
+                before_name == name
+                    || tree::compare(
+                        before_name,
+                        is_dir(before.mode(&bytes)),
+                        name,
+                        is_dir(raw.mode(&bytes)),
+                    ) == Ordering::Less
+            } else {
+                before_name < name
+            };
+            broken |= !ordered;
+        }
+    }
+    // Sorted by name, the first of a name first.
+    entries.sort_by(|a, b| a.name(&bytes).cmp(b.name(&bytes)));
+    if entries
+        .windows(2)
+        .any(|pair| pair[0].name(&bytes) == pair[1].name(&bytes))
+    {
+        broken = true;
+    }
+    if broken {
+        if check {
+            let mut found = breakages(tree, &bytes, path, unreadable);
+            if !keep_going && !found.is_empty() {
+                return Err(ChangesError::Broken(found.swap_remove(0)));
+            }
+            said.extend(found.into_iter().map(Change::Broken));
+        }
+        let mut previous: Option<Vec<u8>> = None;
+        entries.retain(|raw| {
+            let name = raw.name(&bytes);
+            let keep =
+                !name.is_empty() && !name.contains(&b'/') && previous.as_deref() != Some(name);
+            previous = Some(name.to_vec());
+            keep
+        });
+    }
+    Ok(Listing {
+        bytes,
+        entries,
+        next: 0,
+    })
+}
+
+/// What git calls broken in the tree `tree`, whose bytes are `bytes`: what `urd-git` says
+/// of its entries that git refuses, in their order, then the bytes that do not read.
+fn breakages(
+    tree: Oid,
+    bytes: &[u8],
+    path: Option<&RepoPath>,
+    unreadable: Option<TreeError>,
+) -> Vec<Broken> {
+    let entries: Vec<Entry<'_>> = tree::entries(bytes).map_while(Result::ok).collect();
+    let mut found: Vec<Broken> = tree::check(&entries)
+        .into_iter()
+        .filter(|irregularity| {
+            matches!(
+                irregularity,
+                Irregularity::Unordered { .. }
+                    | Irregularity::Duplicate { .. }
+                    | Irregularity::EmptyName { .. }
+                    | Irregularity::Slash { .. }
+            )
+        })
+        .map(|irregularity| Broken {
+            path: path_bytes(path),
+            tree,
+            what: Breakage::Entry {
+                name: entries
+                    .get(irregularity.index())
+                    .map(|entry| entry.name().to_vec())
+                    .unwrap_or_default(),
+                irregularity,
+            },
+        })
+        .collect();
+    found.extend(unreadable.map(|error| Broken {
+        path: path_bytes(path),
+        tree,
+        what: Breakage::Unreadable(error),
+    }));
+    found
+}
+
+impl Frame {
+    /// The next entry of either tree, or of both when they have it, in the order of names.
+    fn next_pair(&mut self) -> Option<(Option<Raw>, Option<Raw>)> {
+        let old = self.old.entries.get(self.old.next).copied();
+        let new = self.new.entries.get(self.new.next).copied();
+        let order = match (old, new) {
+            (None, None) => return None,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(old), Some(new)) => old.name(&self.old.bytes).cmp(new.name(&self.new.bytes)),
+        };
+        Some(match order {
+            Ordering::Less => {
+                self.old.next += 1;
+                (old, None)
+            }
+            Ordering::Greater => {
+                self.new.next += 1;
+                (None, new)
+            }
+            Ordering::Equal => {
+                self.old.next += 1;
+                self.new.next += 1;
+                (old, new)
+            }
+        })
+    }
+}
+
+impl<R: ObjectReader> Changes<'_, R> {
+    /// Reads the trees `old` and `new` of the directory at `path`, and makes them a frame.
+    fn enter(
+        &mut self,
+        path: Option<RepoPath>,
+        files: bool,
+        old: Option<Oid>,
+        new: Option<Oid>,
+    ) -> Result<(), ChangesError> {
+        let ids: Vec<Oid> = old.into_iter().chain(new).collect();
+        let mut read: Vec<Vec<u8>> = Vec::with_capacity(ids.len());
+        for answer in self.reader.read_many(ids.iter().copied(), TREE_LIMIT) {
+            let (id, object) = answer.map_err(ChangesError::Read)?;
+            let path = || path_bytes(path.as_ref());
+            let object = object.ok_or_else(|| ChangesError::Missing { path: path(), id })?;
+            if object.kind != Kind::Tree {
+                return Err(ChangesError::NotATree {
+                    path: path(),
+                    id,
+                    kind: object.kind,
+                });
+            }
+            let bytes = object.bytes.ok_or_else(|| ChangesError::TooLarge {
+                path: path(),
+                id,
+                size: object.size,
+            })?;
+            read.push(bytes);
+        }
+        if read.len() != ids.len() {
+            return Err(ChangesError::Read(Error::Stopped));
+        }
+        let mut read = read.into_iter();
+        let keep_going = self.keep_going;
+        // The first parent's tree is read as the configuration that keeps going reads it,
+        // and says nothing: its own conversion said what it held.
+        let old = match old {
+            Some(id) => list(
+                id,
+                read.next().unwrap_or_default(),
+                path.as_ref(),
+                false,
+                true,
+                &mut self.queue,
+            )?,
+            None => Listing::default(),
+        };
+        let new = match new {
+            Some(id) => list(
+                id,
+                read.next().unwrap_or_default(),
+                path.as_ref(),
+                true,
+                keep_going,
+                &mut self.queue,
+            )?,
+            None => Listing::default(),
+        };
+        self.stack.push(Frame {
+            path,
+            files,
+            old,
+            new,
+        });
+        Ok(())
+    }
+
+    /// Takes the next entry of the directory being walked, if there is one: its changes go
+    /// to the queue, and its directory, if it must be walked, to the stack.
+    fn step(&mut self) -> Result<(), ChangesError> {
+        let Some(frame) = self.stack.last_mut() else {
+            self.done = true;
+            return Ok(());
+        };
+        let Some((old, new)) = frame.next_pair() else {
+            self.stack.pop();
+            return Ok(());
+        };
+        let (old_bytes, new_bytes) = (&frame.old.bytes, &frame.new.bytes);
+        let name = match (old, new) {
+            // Equal ids hold equal trees: nothing below changed.
+            (Some(o), Some(n)) if o.oid == n.oid && o.mode(old_bytes) == n.mode(new_bytes) => {
+                return Ok(());
+            }
+            (_, Some(n)) => n.name(new_bytes),
+            (Some(o), None) => o.name(old_bytes),
+            (None, None) => return Ok(()),
+        };
+        let parent = frame.path.as_ref();
+        let path = child(parent, name);
+        let outside = |mode: &[u8], id| {
+            Class::Outside(Outside {
+                mode: text(mode),
+                id,
+            })
+        };
+        // The first parent's tree as the configuration that keeps going reads it.
+        let old_class = old.map(|o| {
+            classify(o.mode(old_bytes), o.oid, &path)
+                .unwrap_or_else(|_| outside(o.mode(old_bytes), o.oid))
+        });
+        let new_class = match new {
+            Some(n) => Some(match classify(n.mode(new_bytes), n.oid, &path) {
+                Ok(class) => class,
+                Err(why) if !self.keep_going => {
+                    return Err(ChangesError::Name {
+                        path: child_bytes(parent, name),
+                        why,
+                    });
+                }
+                Err(_) => outside(n.mode(new_bytes), n.oid),
+            }),
+            None => None,
+        };
+        let raw_path = child_bytes(parent, name);
+        let files = frame.files;
+
+        let old_file = old_class.as_ref().and_then(Class::file);
+        let new_file = new_class.as_ref().and_then(Class::file);
+        if let Ok(path) = &path
+            && files
+            && old_file != new_file
+        {
+            self.queue.push_back(Change::File {
+                path: path.clone(),
+                old: old_file,
+                new: new_file,
+            });
+        }
+        let old_outside = old_class.as_ref().and_then(Class::outside);
+        let new_outside = new_class.as_ref().and_then(Class::outside);
+        if old_outside != new_outside {
+            self.queue.push_back(Change::Outside {
+                path: raw_path,
+                now: new_outside.cloned(),
+            });
+        }
+        let old_odd = old_class.as_ref().and_then(Class::odd);
+        let new_odd = new_class.as_ref().and_then(Class::odd);
+        if let Ok(path) = &path
+            && old_odd != new_odd
+        {
+            self.queue.push_back(Change::Mode {
+                path: path.clone(),
+                now: new_odd.cloned(),
+            });
+        }
+        let old_dir = old_class.as_ref().and_then(Class::dir);
+        let new_dir = new_class.as_ref().and_then(Class::dir);
+        if old_dir != new_dir
+            && let Ok(path) = path
+        {
+            // Below a path that becomes a file, Urd's files go with the directory.
+            let files = files && new_file.is_none();
+            self.enter(Some(path), files, old_dir, new_dir)?;
+        }
+        Ok(())
+    }
+}
 
 impl<R: ObjectReader> Iterator for Changes<'_, R> {
     type Item = Result<Change, ChangesError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let _ = (
-            &mut self.reader,
-            self.keep_going,
-            &mut self.start,
-            &mut self.stack,
-        );
-        if self.done {
-            return None;
+        loop {
+            if let Some(change) = self.queue.pop_front() {
+                return Some(Ok(change));
+            }
+            if self.done {
+                return None;
+            }
+            let stepped = match self.start.take() {
+                // The same tree: nothing changed, and nothing is read.
+                Some((old, new)) if old == Some(new) => {
+                    self.done = true;
+                    Ok(())
+                }
+                Some((old, new)) => self.enter(None, true, old, Some(new)),
+                None => self.step(),
+            };
+            if let Err(error) = stepped {
+                self.done = true;
+                self.queue.clear();
+                return Some(Err(error));
+            }
         }
-        self.queue.pop_front().map(Ok)
     }
 }
+
+impl<R: ObjectReader> std::iter::FusedIterator for Changes<'_, R> {}
