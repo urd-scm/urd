@@ -31,7 +31,7 @@ fn seeds() -> u64 {
 /// `part` modulo `parts`, and checks every invariant held.
 fn sweep(part: u64, parts: u64) {
     for setup in Setup::ALL {
-        let (mut checked, mut trusted, mut read, mut level) = (0, 0, 0, 0);
+        let (mut checked, mut trusted, mut read, mut level, mut nested) = (0, 0, 0, 0, 0);
         for seed in (0..seeds()).filter(|seed| seed % parts == part) {
             let outcome = trial(seed, setup, Bug::None).unwrap();
             if let Some(violation) = outcome.violations.first() {
@@ -45,10 +45,11 @@ fn sweep(part: u64, parts: u64) {
             trusted += outcome.trusted;
             read += outcome.read;
             level += outcome.level;
+            nested += outcome.nested;
         }
         println!(
-            "{setup:?}: {checked} statuses checked; {trusted} files trusted, {read} read; \
-             {level} directories level again"
+            "{setup:?}: {checked} statuses checked, {nested} beside a repository; {trusted} \
+             files trusted, {read} read; {level} directories level again"
         );
     }
 }
@@ -116,6 +117,13 @@ caught!(
     entering_a_link_to_a_directory_is_caught: FollowDirLinks on Setup::DEFAULT,
     trusting_a_time_equal_to_the_clock_is_caught: TrustClockTie on Setup::CLOCKED,
     ignoring_the_directory_against_the_clock_is_caught: IgnoreDirectoryClock on CLOCKED_NO_IDS,
+    a_gitignore_deciding_before_its_directory_s_own_file_is_caught: GitIgnoreFirst on Setup::GIT,
+    patterns_from_outside_deciding_before_the_tree_s_is_caught: OutsideFirst on Setup::GIT,
+    patterns_from_outside_in_every_directory_is_caught: OutsideInEveryDirectory on Setup::GIT,
+    entering_a_nested_repository_is_caught: EnterNestedRepositories on Setup::DEFAULT,
+    leaving_a_nested_repository_out_silently_is_caught: SkipNestedRepositories on Setup::DEFAULT,
+    a_git_file_not_making_a_repository_is_caught: GitFileNotABoundary on Setup::GIT,
+    git_s_directory_not_left_out_at_the_root_is_caught: GitDirNotLeftOut on Setup::GIT,
 );
 
 /// The setup that `URD_WC_SETUP` names, if any.
@@ -168,6 +176,13 @@ fn detection_rates_and_speed() {
             Bug::SyncBeforeReads,
             Bug::TrustUnsynced,
             Bug::IgnoreFileSystem,
+            Bug::GitIgnoreFirst,
+            Bug::OutsideFirst,
+            Bug::OutsideInEveryDirectory,
+            Bug::EnterNestedRepositories,
+            Bug::SkipNestedRepositories,
+            Bug::GitFileNotABoundary,
+            Bug::GitDirNotLeftOut,
         ] {
             let mut caught = Vec::new();
             let (mut statuses, mut checked, mut crashes, mut others) = (0, 0, 0, 0);

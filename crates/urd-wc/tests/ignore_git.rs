@@ -28,7 +28,7 @@ mod ignore_trees;
 mod support;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -36,10 +36,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
+use proptest::sample::Index;
 use proptest::test_runner::{Config, TestRunner};
-use urd_env::{Env, Fs, RealEnv};
+use urd_env::{EntryKind, Env, Fs, RealEnv};
 use urd_types::path::Name;
-use urd_wc::{Change, ExcludeNothing, MemBase, Options, StatCache};
+use urd_wc::ignore::Patterns;
+use urd_wc::{Change, ExcludeNothing, GitRules, MemBase, Options, StatCache};
 
 use ignore_cases::{CASES, Case};
 use ignore_trees::Tree;
@@ -408,6 +410,348 @@ fn a_status_leaves_out_what_git_leaves_out() {
     // leaves out about a quarter of the files, in about half of the trees.)
     assert!(
         trees * 4 >= TREES as usize,
+        "{trees} trees left anything out"
+    );
+    assert!(
+        left_out * 8 >= new && left_out * 8 <= new * 7,
+        "{left_out} files left out of {new}"
+    );
+}
+
+/// A tree for git's rules: `.gitignore` files at several depths, `.urdignore` files on top,
+/// git's own exclusions and the user's global file.
+#[derive(Clone, Debug)]
+struct GitCase {
+    tree: Tree,
+    /// The `.urdignore` files, each by its directory (`""`: the root), with its bytes.
+    own: BTreeMap<String, Vec<u8>>,
+    /// What `.git/info/exclude` holds.
+    exclude: Vec<u8>,
+    /// What the user's global file holds.
+    global: Vec<u8>,
+    /// Whether git's configuration names the global file (`core.excludesFile`), or git finds
+    /// it where it looks without one.
+    named: bool,
+}
+
+/// The directories of `tree`: the root (`""`) and each one above a file.
+fn dirs_of(tree: &Tree) -> Vec<String> {
+    let mut dirs = vec![String::new()];
+    for (path, _) in &tree.files {
+        let mut at = path.as_str();
+        while let Some((dir, _)) = at.rsplit_once('/') {
+            if !dirs.iter().any(|known| known == dir) {
+                dirs.push(dir.to_owned());
+            }
+            at = dir;
+        }
+    }
+    dirs
+}
+
+fn git_case() -> impl Strategy<Value = GitCase> {
+    (
+        ignore_trees::tree(".gitignore", 24),
+        prop::collection::vec((any::<Index>(), ignore_trees::ignore_text()), 0..4),
+        ignore_trees::ignore_text(),
+        ignore_trees::ignore_text(),
+        any::<bool>(),
+    )
+        .prop_map(|(tree, own, exclude, global, named)| {
+            let dirs = dirs_of(&tree);
+            let own = own
+                .into_iter()
+                .map(|(at, text)| (at.get(&dirs).clone(), text))
+                .collect();
+            GitCase {
+                tree,
+                own,
+                exclude,
+                global,
+                named,
+            }
+        })
+}
+
+/// The path of the file `name` in the directory `dir` (`""`: the root).
+fn in_dir(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// `text` without the byte order mark at its start, if it has one.
+fn without_bom(text: &[u8]) -> &[u8] {
+    text.strip_prefix("\u{feff}".as_bytes()).unwrap_or(text)
+}
+
+/// The files under `root`, each by its path with `/`, but git's directory at the root.
+fn files_under(env: &RealEnv, root: &Path) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut todo = vec![String::new()];
+    while let Some(dir) = todo.pop() {
+        let at = dir
+            .split('/')
+            .filter(|name| !name.is_empty())
+            .fold(root.to_path_buf(), |at, name| at.join(name));
+        for entry in env.fs().read_dir(&at).unwrap() {
+            let name = entry.name.to_str().unwrap();
+            if dir.is_empty() && name == ".git" {
+                continue;
+            }
+            let path = in_dir(&dir, name);
+            if entry.kind == EntryKind::Dir {
+                todo.push(path);
+            } else {
+                found.insert(path);
+            }
+        }
+    }
+    found
+}
+
+/// Writes the case twice: as a status of Urd sees it, and as git sees the same rules. In
+/// one directory, Urd's own file decides before `.gitignore`, and in one file the last line
+/// that matches decides: so git's `.gitignore` there is the tree's followed by the lines of
+/// `.urdignore`. Then asks git and a status with git's rules which files the base lacks
+/// that each leaves in, and which it leaves out. How many files the base lacks, and how
+/// many of them git leaves out; or what disagreed.
+fn compare_with_git_status(
+    scratch: &mut Scratch,
+    runtime: &tokio::runtime::Runtime,
+    case: &GitCase,
+) -> Result<(usize, usize), String> {
+    let (mine, theirs) = (scratch.tree(), scratch.tree());
+    let mut gitignores: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (path, bytes) in &case.tree.files {
+        scratch.write(&mine, path, bytes);
+        match path.strip_suffix(".gitignore") {
+            Some(dir) if dir.is_empty() || dir.ends_with('/') => {
+                gitignores.insert(dir.trim_end_matches('/').to_owned(), bytes.clone());
+            }
+            _ => scratch.write(&theirs, path, bytes),
+        }
+    }
+    for (dir, own) in &case.own {
+        scratch.write(&mine, &in_dir(dir, ".urdignore"), own);
+        scratch.write(&theirs, &in_dir(dir, ".urdignore"), own);
+        // Where the tree has no `.gitignore`, an empty one: the same paths on both sides.
+        if !gitignores.contains_key(dir) {
+            scratch.write(&mine, &in_dir(dir, ".gitignore"), b"");
+            gitignores.insert(dir.clone(), Vec::new());
+        }
+    }
+    for (dir, text) in &gitignores {
+        let mut text = text.clone();
+        if let Some(own) = case.own.get(dir) {
+            text.push(b'\n');
+            text.extend_from_slice(without_bom(own));
+        }
+        scratch.write(&theirs, &in_dir(dir, ".gitignore"), &text);
+    }
+    scratch
+        .git(&theirs, &["init", "-q", "--template="], b"")
+        .unwrap();
+    for root in [&mine, &theirs] {
+        scratch.write(root, ".git/info/exclude", &case.exclude);
+    }
+    let global = scratch.dir.join("global");
+    let xdg = scratch.dir.join("git").join("ignore");
+    let (config, written, other) = if case.named {
+        // Quoted, with each `\` of a path of Windows escaped.
+        let value = global.display().to_string().replace('\\', "\\\\");
+        let config = format!("[core]\n\texcludesFile = \"{value}\"\n");
+        (config, &global, &xdg)
+    } else {
+        (String::new(), &xdg, &global)
+    };
+    scratch.env.fs().create_dir_all(xdg.parent().unwrap()).unwrap();
+    write_file(scratch.env.fs(), &scratch.dir.join("config"), config.as_bytes()).unwrap();
+    write_file(scratch.env.fs(), written, &case.global).unwrap();
+    // The file git does not read here leaves out everything: it must not count.
+    write_file(scratch.env.fs(), other, b"*\n").unwrap();
+    let base: Vec<String> = case.tree.base.clone();
+    if !base.is_empty() {
+        let mut input = Vec::new();
+        for path in &base {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        scratch
+            .git(&theirs, &["update-index", "--add", "-z", "--stdin"], &input)
+            .unwrap();
+    }
+    let listed = scratch
+        .git(
+            &theirs,
+            &[
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--ignored",
+                "--untracked-files=all",
+            ],
+            b"",
+        )
+        .unwrap();
+    let (mut untracked, mut ignored, mut other_lines) =
+        (BTreeSet::new(), BTreeSet::new(), Vec::new());
+    for entry in listed.split(|&byte| byte == 0).filter(|entry| !entry.is_empty()) {
+        let entry = String::from_utf8(entry.to_vec()).unwrap();
+        if let Some(path) = entry.strip_prefix("? ") {
+            untracked.insert(path.to_owned());
+        } else if let Some(path) = entry.strip_prefix("! ") {
+            ignored.insert(path.to_owned());
+        } else {
+            other_lines.push(entry);
+        }
+    }
+    // An ignored directory stands for every file in it.
+    let on_disk = files_under(&scratch.env, &theirs);
+    let ignored: BTreeSet<String> = on_disk
+        .iter()
+        .filter(|path| {
+            ignored.iter().any(|entry| match entry.strip_suffix('/') {
+                Some(dir) => path.starts_with(&format!("{dir}/")),
+                None => *path == entry,
+            })
+        })
+        .cloned()
+        .collect();
+
+    let held = MemBase::from_files(
+        case.tree
+            .files
+            .iter()
+            .filter(|(path, _)| base.contains(path))
+            .map(|(path, bytes)| (support::p(path), support::file(bytes))),
+    )
+    .unwrap();
+    let rules = GitRules::new()
+        .with_patterns(Patterns::parse(std::str::from_utf8(&case.exclude).unwrap()))
+        .with_patterns(Patterns::parse(std::str::from_utf8(&case.global).unwrap()));
+    let options = Options::default()
+        .with_settle(Duration::ZERO)
+        .with_git_rules(rules);
+    let status = runtime
+        .block_on(urd_wc::status(
+            &scratch.env,
+            &mine,
+            &held,
+            &ExcludeNothing,
+            &mut StatCache::new(),
+            &options,
+        ))
+        .unwrap();
+    let mut added = BTreeSet::new();
+    let mut changed = Vec::new();
+    for change in &status.changes {
+        match change {
+            Change::Added { path, .. } => {
+                added.insert(path.to_string());
+            }
+            change => changed.push(change),
+        }
+    }
+    let new: BTreeSet<String> = files_under(&scratch.env, &mine)
+        .into_iter()
+        .filter(|path| !base.contains(path))
+        .collect();
+    let left_out: BTreeSet<String> = new.difference(&added).cloned().collect();
+    if added == untracked
+        && left_out == ignored
+        && changed.is_empty()
+        && other_lines.is_empty()
+        && status.problems.is_empty()
+    {
+        return Ok((new.len(), left_out.len()));
+    }
+    let mut report = String::new();
+    for (path, bytes) in &case.tree.files {
+        let tracked = if base.contains(path) { " (base)" } else { "" };
+        write!(report, "{path}{tracked}").unwrap();
+        if path.ends_with(".gitignore") {
+            write!(report, ": {:?}", String::from_utf8_lossy(bytes)).unwrap();
+        }
+        report.push('\n');
+    }
+    for (dir, own) in &case.own {
+        writeln!(
+            report,
+            "{}: {:?}",
+            in_dir(dir, ".urdignore"),
+            String::from_utf8_lossy(own)
+        )
+        .unwrap();
+    }
+    writeln!(
+        report,
+        "exclude: {:?}\nglobal ({}): {:?}",
+        String::from_utf8_lossy(&case.exclude),
+        if case.named { "named" } else { "where git looks" },
+        String::from_utf8_lossy(&case.global)
+    )
+    .unwrap();
+    let only = |one: &BTreeSet<String>, other: &BTreeSet<String>| {
+        one.difference(other).cloned().collect::<Vec<_>>()
+    };
+    writeln!(report, "added by the status alone: {:?}", only(&added, &untracked)).unwrap();
+    writeln!(report, "untracked for git alone: {:?}", only(&untracked, &added)).unwrap();
+    writeln!(report, "left out by the status alone: {:?}", only(&left_out, &ignored)).unwrap();
+    writeln!(report, "ignored by git alone: {:?}", only(&ignored, &left_out)).unwrap();
+    write!(
+        report,
+        "other changes: {changed:?}; git's other lines: {other_lines:?}; problems: {:?}",
+        status.problems
+    )
+    .unwrap();
+    Err(report)
+}
+
+#[test]
+fn with_git_s_rules_a_status_leaves_out_what_git_status_leaves_out() {
+    let mut scratch = Scratch::new();
+    let probe = scratch.tree();
+    if scratch.git(&probe, &["--version"], b"").is_none() {
+        scratch.remove();
+        without_git("the generated trees with git's rules");
+        return;
+    }
+    let scratch = RefCell::new(scratch);
+    let runtime = support::runtime();
+    let reach = RefCell::new((0, 0, 0));
+    let started = Instant::now();
+    let config = Config {
+        cases: TREES,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let result = TestRunner::new(config).run(&git_case(), |case| {
+        match compare_with_git_status(&mut scratch.borrow_mut(), &runtime, &case) {
+            Ok((new, left_out)) => {
+                let mut reach = reach.borrow_mut();
+                reach.0 += new;
+                reach.1 += left_out;
+                reach.2 += usize::from(left_out > 0);
+                Ok(())
+            }
+            Err(disagreement) => Err(TestCaseError::fail(disagreement)),
+        }
+    });
+    scratch.into_inner().remove();
+    let (new, left_out, trees) = reach.into_inner();
+    eprintln!(
+        "git status was asked about {TREES} generated trees with git's rules, in {:.1?}: it \
+         left out {left_out} of their {new} files that the base lacks, in {trees} of the trees",
+        started.elapsed()
+    );
+    if let Err(failure) = result {
+        panic!("{failure}");
+    }
+    assert!(
+        trees * 2 >= TREES as usize,
         "{trees} trees left anything out"
     );
     assert!(
