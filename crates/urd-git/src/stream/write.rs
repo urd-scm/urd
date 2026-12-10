@@ -93,18 +93,20 @@ impl<W: Write> Writer<W> {
     /// A [`WriteError`] if the command can't come here (it is not written then), or the
     /// output fails.
     pub fn command(&mut self, command: &Command) -> Result<(), WriteError> {
-        match self.state {
+        // A command refused leaves the writer as it was.
+        let in_commit = match self.state {
             State::Due { .. } => return Err(WriteError::DataDue),
             State::Ended => return Err(WriteError::AfterDone),
-            State::DataEnded { in_commit } => self.state = State::after_data(in_commit),
-            State::Top | State::InCommit => {}
-        }
+            State::DataEnded { in_commit } => in_commit,
+            State::Top => false,
+            State::InCommit => true,
+        };
         let preamble = matches!(command, Command::Feature(_) | Command::Option(_));
         if preamble && self.started {
             return Err(WriteError::LateFeature);
         }
         self.buffer.clear();
-        let next = self.encode(command)?;
+        let next = self.encode(command, in_commit)?;
         self.output.write_all(&self.buffer)?;
         self.started |= !preamble;
         self.state = next;
@@ -201,8 +203,9 @@ impl<W: Write> Writer<W> {
         Ok(self.output)
     }
 
-    /// Puts the bytes of `command` in the buffer, and gives the state after it.
-    fn encode(&mut self, command: &Command) -> Result<State, WriteError> {
+    /// Puts the bytes of `command` in the buffer, and gives the state after it. The writer is
+    /// in a commit or not.
+    fn encode(&mut self, command: &Command, in_commit: bool) -> Result<State, WriteError> {
         let format = self.date_format;
         let out = &mut self.buffer;
         match command {
@@ -217,7 +220,7 @@ impl<W: Write> Writer<W> {
                 Ok(State::InCommit)
             }
             Command::Change(change) => {
-                if self.state != State::InCommit {
+                if !in_commit {
                     return Err(WriteError::NoCommit);
                 }
                 Ok(if file_command(out, change)? {

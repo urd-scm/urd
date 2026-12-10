@@ -1394,6 +1394,16 @@ fn the_writer_refuses_what_git_would_refuse_in_context() {
     assert!(matches!(writer.line_feed(), Err(WriteError::NoLineFeed)));
     writer.command(&main_command()).unwrap();
     assert!(matches!(writer.line_feed(), Err(WriteError::NoLineFeed)));
+    // A command refused leaves the writer as it was: the line feed may still come.
+    let mut other = Writer::new(Vec::new());
+    other.command(&Command::Blob(Blob::default())).unwrap();
+    other.data(1, &mut &b"x"[..]).unwrap();
+    assert!(matches!(
+        other.command(&Command::Change(Change::DeleteAll)),
+        Err(WriteError::NoCommit)
+    ));
+    other.line_feed().unwrap();
+    assert_eq!(other.finish().unwrap(), b"blob\ndata 1\nx\n");
     assert_eq!(
         writer.finish().unwrap(),
         format!("blob\ndata 0\n\ncommit refs/heads/main\n{C}data 0\n\n").as_bytes()
