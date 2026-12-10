@@ -10,7 +10,8 @@
 //! made in a directory and unmade. The machine gives files ids or not, has the executable bit
 //! or not, keeps times of one or two seconds, and the status takes the file system's clock or
 //! not, on a system that can sync a whole file system or not, and follows git's rules or not,
-//! with patterns from outside the tree that change from one status to the next.
+//! switched on and off between statuses, with patterns from outside the tree that change from
+//! one status to the next.
 
 #![allow(
     clippy::unwrap_used,
@@ -165,7 +166,8 @@ struct Setup {
     two_seconds: bool,
     /// Whether statuses take the file system's clock, and whether it can be synced.
     clock: Option<bool>,
-    /// Whether statuses follow git's rules.
+    /// Whether statuses may follow git's rules: those of a round that gives patterns from
+    /// outside the tree do, the others don't, as where the key is set and removed by hand.
     git: bool,
 }
 
@@ -186,11 +188,12 @@ fn setup() -> impl Strategy<Value = Setup> {
         })
 }
 
-/// The patterns from outside the tree of a status, by their indices in [`OUTSIDE_TEXTS`].
-type Outside = (usize, usize);
+/// The patterns from outside the tree of a status, by their indices in [`OUTSIDE_TEXTS`]:
+/// with git's rules, or none, without them.
+type Outside = Option<(usize, usize)>;
 
 fn outside() -> impl Strategy<Value = Outside> {
-    (0..OUTSIDE_TEXTS.len(), 0..OUTSIDE_TEXTS.len())
+    proptest::option::weighted(0.8, (0..OUTSIDE_TEXTS.len(), 0..OUTSIDE_TEXTS.len()))
 }
 
 /// Applies `edit`, as a person would: what the system refuses is not done.
@@ -290,12 +293,12 @@ type Round = (Vec<Edit>, Then, usize, Outside);
 /// The options of a status of a round, from `options`: git's rules with the patterns
 /// `outside` from outside the tree, if `git`.
 fn round_options(options: &Options, git: bool, outside: Outside) -> Options {
-    if !git {
+    let Some((exclude, global)) = outside.filter(|_| git) else {
         return options.clone();
-    }
+    };
     let rules = GitRules::new()
-        .with_patterns(Patterns::parse(OUTSIDE_TEXTS[outside.0]))
-        .with_patterns(Patterns::parse(OUTSIDE_TEXTS[outside.1]));
+        .with_patterns(Patterns::parse(OUTSIDE_TEXTS[exclude]))
+        .with_patterns(Patterns::parse(OUTSIDE_TEXTS[global]));
     options.clone().with_git_rules(rules)
 }
 
@@ -443,27 +446,35 @@ fn the_edits_reach_the_cases_of_git_s_rules_and_nested_repositories() {
         Edit::Wait(3),
     ];
     let rounds = vec![
-        (vec![], Then::Commit, 0, (0, 1)),
-        (vec![Edit::Wait(3)], Then::Head, 1, (0, 1)),
-        (vec![], Then::Head, 2, (0, 1)),
-        (vec![], Then::Head, 3, (0, 0)),
-        (vec![Edit::Nest(0, 0), Edit::Wait(3)], Then::Head, 4, (0, 1)),
-        (vec![Edit::Nest(3, 2)], Then::Head, 5, (4, 0)),
-        (vec![], Then::Head, 6, (0, 0)),
+        (vec![], Then::Commit, 0, Some((0, 1))),
+        (vec![Edit::Wait(3)], Then::Head, 1, Some((0, 1))),
+        (vec![], Then::Head, 2, Some((0, 1))),
+        (vec![], Then::Head, 3, Some((0, 0))),
+        (
+            vec![Edit::Nest(0, 0), Edit::Wait(3)],
+            Then::Head,
+            4,
+            Some((0, 1)),
+        ),
+        (vec![Edit::Nest(3, 2)], Then::Head, 5, Some((4, 0))),
+        // The key taken out, then set again: no git's rules for a status.
+        (vec![], Then::Head, 6, None),
+        (vec![], Then::Head, 7, Some((0, 0))),
         (
             vec![Edit::Unnest(0), Edit::Wait(3)],
             Then::Older(0),
             7,
-            (0, 1),
+            Some((0, 1)),
         ),
         (
             vec![Edit::Nest(1, 1), Edit::Ignore(1, 0, Some(3))],
             Then::Head,
             8,
-            (3, 0),
+            Some((3, 0)),
         ),
-        (vec![Edit::Wait(3)], Then::Commit, 9, (0, 0)),
-        (vec![], Then::Head, 3, (2, 5)),
+        (vec![Edit::Wait(3)], Then::Commit, 9, Some((0, 0))),
+        (vec![], Then::Head, 3, None),
+        (vec![], Then::Head, 3, Some((2, 5))),
     ];
     for git in [true, false] {
         for ids in [true, false] {
@@ -493,27 +504,22 @@ fn the_edits_reach_the_cases_that_matter() {
         Edit::Wait(3),
     ];
     let rounds = vec![
-        (vec![], Then::Commit, 0, (0, 0)),
-        (vec![Edit::Wait(3)], Then::Head, 1, (0, 0)),
-        (vec![], Then::Head, 2, (0, 0)),
-        (vec![Edit::Executable(2, true)], Then::Head, 3, (0, 0)),
-        (
-            vec![Edit::Write(1, 1), Edit::Wait(3)],
-            Then::Head,
-            4,
-            (0, 0),
-        ),
+        (vec![], Then::Commit, 0, None),
+        (vec![Edit::Wait(3)], Then::Head, 1, None),
+        (vec![], Then::Head, 2, None),
+        (vec![Edit::Executable(2, true)], Then::Head, 3, None),
+        (vec![Edit::Write(1, 1), Edit::Wait(3)], Then::Head, 4, None),
         (
             vec![Edit::Remove(4), Edit::Write(8, 5)],
             Then::Older(0),
             5,
-            (0, 0),
+            None,
         ),
-        (vec![Edit::Wait(3)], Then::Commit, 6, (0, 0)),
-        (vec![Edit::Empty(1), Edit::Wait(3)], Then::Head, 7, (0, 0)),
-        (vec![Edit::Ignore(0, 0, Some(2))], Then::Older(1), 8, (0, 0)),
-        (vec![Edit::Wait(3)], Then::Head, 3, (0, 0)),
-        (vec![], Then::Head, 2, (0, 0)),
+        (vec![Edit::Wait(3)], Then::Commit, 6, None),
+        (vec![Edit::Empty(1), Edit::Wait(3)], Then::Head, 7, None),
+        (vec![Edit::Ignore(0, 0, Some(2))], Then::Older(1), 8, None),
+        (vec![Edit::Wait(3)], Then::Head, 3, None),
+        (vec![], Then::Head, 2, None),
     ];
     for ids in [true, false] {
         for clock in [None, Some(true), Some(false)] {
