@@ -73,14 +73,15 @@ fn git(repo: &PathBuf) -> Command {
 
 /// The load of the machine, as the system gives it.
 fn load() -> String {
-    std::fs::read_to_string("/proc/loadavg")
-        .map(|load| {
+    std::fs::read_to_string("/proc/loadavg").map_or_else(
+        |_| "unknown".to_owned(),
+        |load| {
             load.split_whitespace()
                 .take(3)
                 .collect::<Vec<_>>()
                 .join(" ")
-        })
-        .unwrap_or_else(|_| "unknown".to_owned())
+        },
+    )
 }
 
 /// The processor time (user and system) of this process so far, and of its children that
@@ -110,8 +111,18 @@ fn cpu_since(before: Option<(Duration, Duration)>) -> (Option<Duration>, Option<
 
 /// The peak memory of the process `pid`, in MiB, if the system tells.
 fn peak(pid: &str) -> Option<f64> {
+    memory(pid, "VmHWM:")
+}
+
+/// The memory the process `pid` holds now, in MiB, if the system tells.
+fn resident(pid: &str) -> Option<f64> {
+    memory(pid, "VmRSS:")
+}
+
+/// The field `name` of the status of the process `pid`, in MiB.
+fn memory(pid: &str, name: &str) -> Option<f64> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let line = status.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let line = status.lines().find(|line| line.starts_with(name))?;
     let kib: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib / 1024.0)
 }
@@ -337,7 +348,7 @@ fn commits_parents_first() {
     let mut best_reader = Duration::MAX;
     for round in 0..ROUNDS {
         let start = Instant::now();
-        let out = git(&repo)
+        let mut child = git(&repo)
             .args([
                 "rev-list",
                 "--topo-order",
@@ -349,10 +360,11 @@ fn commits_parents_first() {
             .spawn()
             .unwrap();
         let mut lines = 0;
-        for line in BufReader::new(out.stdout.unwrap()).split(b'\n') {
+        for line in BufReader::new(child.stdout.take().unwrap()).split(b'\n') {
             line.unwrap();
             lines += 1;
         }
+        assert!(child.wait().unwrap().success());
         let git_time = start.elapsed();
         best_git = best_git.min(git_time);
         let start = Instant::now();
@@ -427,7 +439,7 @@ fn memory_stays_flat() {
     let source = GitRepository::open(&repo).unwrap();
     let mut reader = source.reader().unwrap();
     let pid = reader.process_id().to_string();
-    let before = peak("self");
+    let before = resident("self");
     let marks = [ids.len() / 100, ids.len() / 10, ids.len() / 2, ids.len()];
     let mut read = 0;
     let mut largest = 0;
@@ -439,10 +451,11 @@ fn memory_stays_flat() {
             read += 1;
         }
         println!(
-            "after {read} objects: peak memory {:.1} MiB (before reading {:.1} MiB), git's {:.1} MiB; the largest object so far {:.2} MiB",
-            peak("self").unwrap_or(f64::NAN),
+            "after {read} objects: memory held {:.1} MiB (before reading {:.1} MiB), peak {:.1} MiB; git's held {:.1} MiB; the largest object so far {:.2} MiB",
+            resident("self").unwrap_or(f64::NAN),
             before.unwrap_or(f64::NAN),
-            peak(&pid).unwrap_or(f64::NAN),
+            peak("self").unwrap_or(f64::NAN),
+            resident(&pid).unwrap_or(f64::NAN),
             largest as f64 / f64::from(1 << 20)
         );
     }
