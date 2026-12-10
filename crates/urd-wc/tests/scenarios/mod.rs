@@ -844,10 +844,7 @@ pub(crate) async fn a_nested_repository_is_not_entered<E: Env>(wc: &Wc<E>) {
     wc.write("plain/a", b"a");
     wc.write("file/.urd", b"not a directory");
     let status = status_with(wc, &old, &wc.options).await;
-    assert_eq!(
-        added_paths(&status),
-        [".urdignore", "file/.urd", "plain/a"]
-    );
+    assert_eq!(added_paths(&status), [".urdignore", "file/.urd", "plain/a"]);
     assert_eq!(
         problems(&status),
         [
@@ -867,9 +864,7 @@ pub(crate) async fn a_nested_repository_is_not_entered<E: Env>(wc: &Wc<E>) {
 /// With git's rules, a directory below the root that holds `.git`, as a directory, as a
 /// file (a worktree's, a submodule's) or as a link, is a repository of its own too; without
 /// them it is not.
-pub(crate) async fn with_git_s_rules_a_git_checkout_inside_is_a_repository<E: Env>(
-    wc: &Wc<E>,
-) {
+pub(crate) async fn with_git_s_rules_a_git_checkout_inside_is_a_repository<E: Env>(wc: &Wc<E>) {
     wc.write("clone/.git/HEAD", b"ref: refs/heads/main\n");
     wc.write("clone/a", b"a");
     wc.write("worktree/.git", b"gitdir: ../clone/.git/worktrees/w\n");

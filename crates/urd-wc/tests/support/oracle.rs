@@ -421,11 +421,23 @@ impl RulesWalk<'_> {
             }
             match found.kind {
                 EntryKind::Dir => {
+                    // Below a directory the base holds anything at (a directory, or a file
+                    // it replaced) that the ignore files leave out, everything the base lacks
+                    // is left out; and such a directory where the base has no directory is
+                    // not entered at all.
+                    let below = everything || held && self.decide(&path, true) == Some(true);
+                    let held_dir = self.files.keys().any(|file| {
+                        file.as_str()
+                            .strip_prefix(path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    });
+                    if below && !held_dir {
+                        continue;
+                    }
                     if self.holds_repository(fs, &sys)? {
                         self.nested.insert(path);
                         continue;
                     }
-                    let below = everything || held && self.decide(&path, true) == Some(true);
                     self.dir(fs, &sys, Some(&path), below)?;
                 }
                 EntryKind::Symlink => {

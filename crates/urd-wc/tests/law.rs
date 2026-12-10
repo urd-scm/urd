@@ -155,6 +155,10 @@ fn then() -> impl Strategy<Value = Then> {
 
 /// The machine of a case.
 #[derive(Clone, Copy, Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of the machine, each a flag"
+)]
 struct Setup {
     ids: bool,
     executable_bit: bool,
@@ -446,8 +450,18 @@ fn the_edits_reach_the_cases_of_git_s_rules_and_nested_repositories() {
         (vec![Edit::Nest(0, 0), Edit::Wait(3)], Then::Head, 4, (0, 1)),
         (vec![Edit::Nest(3, 2)], Then::Head, 5, (4, 0)),
         (vec![], Then::Head, 6, (0, 0)),
-        (vec![Edit::Unnest(0), Edit::Wait(3)], Then::Older(0), 7, (0, 1)),
-        (vec![Edit::Nest(1, 1), Edit::Ignore(1, 0, Some(3))], Then::Head, 8, (3, 0)),
+        (
+            vec![Edit::Unnest(0), Edit::Wait(3)],
+            Then::Older(0),
+            7,
+            (0, 1),
+        ),
+        (
+            vec![Edit::Nest(1, 1), Edit::Ignore(1, 0, Some(3))],
+            Then::Head,
+            8,
+            (3, 0),
+        ),
         (vec![Edit::Wait(3)], Then::Commit, 9, (0, 0)),
         (vec![], Then::Head, 3, (2, 5)),
     ];
@@ -483,7 +497,12 @@ fn the_edits_reach_the_cases_that_matter() {
         (vec![Edit::Wait(3)], Then::Head, 1, (0, 0)),
         (vec![], Then::Head, 2, (0, 0)),
         (vec![Edit::Executable(2, true)], Then::Head, 3, (0, 0)),
-        (vec![Edit::Write(1, 1), Edit::Wait(3)], Then::Head, 4, (0, 0)),
+        (
+            vec![Edit::Write(1, 1), Edit::Wait(3)],
+            Then::Head,
+            4,
+            (0, 0),
+        ),
         (
             vec![Edit::Remove(4), Edit::Write(8, 5)],
             Then::Older(0),
