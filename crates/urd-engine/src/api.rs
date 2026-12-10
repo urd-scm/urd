@@ -383,6 +383,29 @@ pub trait RepoApi: Send + Sync {
         expected: u64,
     ) -> impl Future<Output = Result<Created, Error>> + Send;
 
+    /// Makes `changesets`, the encoded objects, parents before children, known, and moves
+    /// nothing: what an import does with a history that no workspace is on. Gives their
+    /// ids, in their order.
+    ///
+    /// Each changeset is checked as [`create_changesets`](Self::create_changesets) checks
+    /// it, by the same code, in the same order, and made known alike; it costs what a
+    /// creation costs, less the transaction that moves the head. A changeset known already
+    /// is taken as it is: sent again, the call gives the same ids.
+    ///
+    /// **Not all or nothing**: after a refusal or an error, the changesets made known before
+    /// it stay known, and nothing names them, as after a creation refused.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::EmptyBatch`](crate::Refusal::EmptyBatch),
+    /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_BATCH`], and
+    /// [`Refusal::Changeset`](crate::Refusal::Changeset) for the first changeset refused;
+    /// [`Error::Failed`] if a store fails; [`Error::Damaged`] if something stored is wrong.
+    fn put_changesets(
+        &self,
+        changesets: Vec<Vec<u8>>,
+    ) -> impl Future<Output = Result<Vec<ChangesetId>, Error>> + Send;
+
     /// The changesets `ids`, decoded, in their order: `None` for one the repository does
     /// not know.
     ///
