@@ -427,6 +427,46 @@ impl<M: MetaBackend> MetaBackend for CountingMeta<M> {
     }
 }
 
+/// A metadata store whose reads of single keys wait once before they reach the store below,
+/// and that counts those in flight at once: reads made at the same time all wait together.
+#[derive(Clone)]
+pub struct InFlightMeta<M> {
+    pub inner: M,
+    gets: Arc<Mutex<(usize, usize)>>,
+}
+
+impl<M> InFlightMeta<M> {
+    pub fn new(inner: M) -> Self {
+        Self {
+            inner,
+            gets: Arc::default(),
+        }
+    }
+
+    /// The most reads in flight at once so far; and starts counting again.
+    pub fn take_most(&self) -> usize {
+        std::mem::take(&mut self.gets.lock().unwrap().1)
+    }
+}
+
+impl<M: MetaBackend> MetaBackend for InFlightMeta<M> {
+    fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
+        self.inner.txn(txn)
+    }
+
+    async fn get(&self, key: &[u8]) -> Result<Read<Option<Entry>>, MetaError> {
+        in_flight(&self.gets, async { self.inner.get(key).await }).await
+    }
+
+    fn scan(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Read<Vec<(Key, Entry)>>, MetaError>> + Send {
+        self.inner.scan(range, limit)
+    }
+}
+
 /// A store that gives other bytes for one object: what a disk that went bad would give.
 #[derive(Clone)]
 pub struct Swapped<B> {
