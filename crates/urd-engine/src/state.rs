@@ -57,7 +57,9 @@ use urd_types::cbor::{self, DecodeError, Value};
 use urd_types::changeset::{Person, Timestamp};
 use urd_types::id::ChangesetId;
 
-use crate::{Annotation, Moves, RefName, RefRules, SourceId, SourceName, Tag, WorkspaceName};
+use crate::{
+    Annotation, Moves, RefName, RefRules, SourceId, SourceName, Tag, Tagger, WorkspaceName,
+};
 
 /// The key of the format of the engine's state.
 pub const FORMAT_KEY: &[u8] = b"engine/format";
@@ -302,8 +304,9 @@ impl RefMove {
 /// The bytes of a tag: the map `{0: id, 1: annotation}`, the annotation left out when there
 /// is none. An annotation is the map `{0: tagger, 1: time, 2: message, 3: extra}`, as a
 /// changeset keeps them: a person `{0: name, 1: email}`, a time `[milliseconds, offset in
-/// minutes]`, a text, a list of `[text key, bytes]` sorted by key. A text, a list and a
-/// person's name or email are left out when empty.
+/// minutes]`, a text, a list of `[text key, bytes]` sorted by key. The tagger's person and
+/// time are both there or both left out, with no tagger; a text, a list and a person's name
+/// or email are left out when empty.
 pub fn encode_tag(tag: &Tag) -> Vec<u8> {
     let mut fields = vec![(0, id_value(tag.changeset))];
     if let Some(annotation) = &tag.annotation {
@@ -313,16 +316,17 @@ pub fn encode_tag(tag: &Tag) -> Vec<u8> {
 }
 
 fn annotation_value(annotation: &Annotation) -> Value {
-    let mut fields = vec![
-        (0, person_value(&annotation.tagger)),
-        (
+    let mut fields = Vec::new();
+    if let Some(tagger) = &annotation.tagger {
+        fields.push((0, person_value(&tagger.person)));
+        fields.push((
             1,
             Value::Array(vec![
-                Value::int(annotation.time.millis),
-                Value::int(annotation.time.offset_minutes.into()),
+                Value::int(tagger.time.millis),
+                Value::int(tagger.time.offset_minutes.into()),
             ]),
-        ),
-    ];
+        ));
+    }
     if !annotation.message.is_empty() {
         fields.push((2, Value::Text(annotation.message.clone())));
     }
@@ -383,11 +387,11 @@ fn decode_annotation(value: Value) -> Option<Annotation> {
     let Value::Map(fields) = value else {
         return None;
     };
-    let (mut tagger, mut time) = (None, None);
+    let (mut person, mut time) = (None, None);
     let (mut message, mut extra) = (String::new(), BTreeMap::new());
     for (key, value) in fields {
         match (key, value) {
-            (0, Value::Map(person)) => tagger = Some(decode_person(person)?),
+            (0, Value::Map(fields)) => person = Some(decode_person(fields)?),
             (1, Value::Array(time_fields)) => {
                 let [millis, offset] = <[Value; 2]>::try_from(time_fields).ok()?;
                 time = Some(Timestamp {
@@ -412,9 +416,14 @@ fn decode_annotation(value: Value) -> Option<Annotation> {
             _ => return None,
         }
     }
+    // The tagger's person and time come together, or not at all.
+    let tagger = match (person, time) {
+        (Some(person), Some(time)) => Some(Tagger { person, time }),
+        (None, None) => None,
+        _ => return None,
+    };
     Some(Annotation {
-        tagger: tagger?,
-        time: time?,
+        tagger,
         message,
         extra,
     })
