@@ -105,7 +105,11 @@ fn a_sync_of_a_file_system_works_on_linux_alone() {
     remove_tree(&env, &dir);
     // Straight to the output, past the test harness's capture: the log of each system shows
     // what it found.
-    let found = if supported { "supported" } else { "unsupported" };
+    let found = if supported {
+        "supported"
+    } else {
+        "unsupported"
+    };
     writeln!(
         std::io::stdout(),
         "urd-env on {}: sync_fs {found}",

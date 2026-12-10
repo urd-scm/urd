@@ -19,6 +19,11 @@ getrandom = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["net", "rt"] }
 turmoil = { workspace = true, optional = true }
 
+# The sync of a whole file system (`Fs::sync_fs`): `std` has no `syncfs`, and the workspace
+# allows no unsafe code to call it directly.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 # The boot of the machine (`Env::boot`): `std` reads no sysctl, and the workspace allows no
 # unsafe code to call `sysctlbyname` directly.
 [target.'cfg(target_os = "macos")'.dependencies]

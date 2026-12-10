@@ -93,7 +93,10 @@ fn a_sync_of_a_file_system_meets_the_contract_both_ways() {
         sim.client("me", move |env| async move {
             env.fs().create_dir_all(Path::new("/scratch"))?;
             let supported = contract::sync_fs(&env, Path::new("/scratch")).await;
-            assert_eq!(supported, on, "supported by default, and not with the option");
+            assert_eq!(
+                supported, on,
+                "supported by default, and not with the option"
+            );
             Ok(())
         })
         .unwrap();

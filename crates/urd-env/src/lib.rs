@@ -42,13 +42,14 @@
 //! # What a working copy needs
 //!
 //! Besides reading and writing, [`Fs`] tells what an entry is without reading it
-//! ([`Fs::metadata`]: its kind, length, modification time, executable bit, and the id that
-//! tells it from every other file), makes and
+//! ([`Fs::metadata`]: its kind, length, modification time, executable bit, the id that
+//! tells it from every other file, and the file system it is on), makes and
 //! reads symbolic links, and sets the executable bit. The three systems differ there, and
 //! each operation says how: Windows keeps no executable bit, and may refuse to make links;
 //! times are as coarse as the file system keeps them. After a crash, metadata promises
 //! little: see [`Metadata::modified`] and [`Fs::set_executable`]. [`Env::boot`] tells
-//! whether such a crash may have happened since an earlier reading.
+//! whether such a crash may have happened since an earlier reading, and [`Fs::sync_fs`],
+//! where the system has it, makes every change to a file system so far durable at once.
 //!
 //! # One holder at a time
 //!
@@ -237,6 +238,24 @@ impl FileId {
     }
 }
 
+/// Which file system an entry is on: see [`Metadata::file_system`].
+///
+/// It is ordered only so that it can be the key of a `BTreeMap`: the order means nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileSystemId(u64);
+
+impl FileSystemId {
+    /// The file system numbered `number` on its machine: the device on Unix, the serial
+    /// number of the volume on Windows.
+    #[cfg_attr(
+        not(any(unix, windows, feature = "sim")),
+        expect(dead_code, reason = "no other system tells it")
+    )]
+    pub(crate) const fn new(number: u64) -> Self {
+        Self(number)
+    }
+}
+
 /// The open file of the environment `E`: short for `<E::Fs as Fs>::File`.
 ///
 /// ```
@@ -297,8 +316,9 @@ pub type StreamOf<E> = <<E as Env>::Net as Net>::Stream;
 /// A change is only sure to survive a crash once it is synced: a file's content and length
 /// by [`File::sync_data`], and a directory's entries (files and links created, renamed or
 /// removed in it) by [`Fs::sync_dir`]. A new file needs both: the data, and the entry in its
-/// directory. A sync holds as soon as it has returned, even inside [`Env::blocking`] work
-/// that a crash stops before it ends. Metadata promises less: see [`Metadata::modified`] and
+/// directory. Where the system can, [`Fs::sync_fs`] does all of it at once for a whole file
+/// system. A sync holds as soon as it has returned, even inside [`Env::blocking`] work that
+/// a crash stops before it ends. Metadata promises less: see [`Metadata::modified`] and
 /// [`Fs::set_executable`].
 ///
 /// # Symbolic links
@@ -377,6 +397,34 @@ pub trait Fs: Clone + Send + Sync + 'static {
     ///
     /// If `path` is not a directory, or the system fails.
     fn sync_dir(&self, path: &Path) -> io::Result<()>;
+
+    /// Makes durable every change made before it to the file system that holds `path` (see
+    /// [`Metadata::file_system`]), and only to that one: the content and length of its
+    /// files, and the entries of its directories, as [`File::sync_data`] and
+    /// [`Fs::sync_dir`] would for each of them. `path` may name a file or a directory; a
+    /// symbolic link there is followed.
+    ///
+    /// One call costs what the system has to write back, whoever changed it: little when
+    /// little is waiting, more after a large write anywhere on that file system.
+    ///
+    /// Like every sync, it holds once it has returned, even inside [`Env::blocking`] work
+    /// that a crash stops before it ends; until then, a crash promises nothing of it. After
+    /// an error, assume nothing about what is durable.
+    ///
+    /// # On each system
+    ///
+    /// - **Linux**: `syncfs(2)` on `path` opened for reading. Since Linux 5.8 it reports the
+    ///   errors of writing back.
+    /// - **macOS, Windows** and every other system: [`io::ErrorKind::Unsupported`], whatever
+    ///   `path` names. None has a call that syncs one whole file system and that any
+    ///   program may make: macOS syncs a file at a time (`F_FULLFSYNC`), and Windows flushes
+    ///   a volume only for a program with rights to the volume itself.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::Unsupported`] where the system can't; otherwise
+    /// [`io::ErrorKind::NotFound`] if nothing is at `path`, or an error if the system fails.
+    fn sync_fs(&self, path: &Path) -> io::Result<()>;
 
     /// What is at `path`: its kind, length, modification time, executable bit and id (see
     /// [`Metadata`]).
@@ -668,6 +716,21 @@ pub struct Metadata {
     /// A later file may then take the id that one left behind, which the third promise
     /// already allows.
     pub id: Option<FileId>,
+    /// The file system the entry is on; `None` where the system does not tell it.
+    ///
+    /// Entries that exist at the same time and tell the same one are on one file system:
+    /// one clock gives their modification times, and [`Fs::sync_fs`] of any of them syncs
+    /// all of them. Entries that tell different ones may still share a file system (two
+    /// subvolumes of one btrfs tell two), which only costs a caller a shortcut. Across boots
+    /// nothing is promised.
+    ///
+    /// A symbolic link is on the file system of its directory, whatever it points at. A file
+    /// stays on its file system while it exists: a rename can't move it to another.
+    ///
+    /// On Unix, it is the device of the entry. On Windows, the serial number of its volume,
+    /// read with its id, or `None` where the id can't be read (see [`Metadata::id`]). Other
+    /// systems tell none.
+    pub file_system: Option<FileSystemId>,
 }
 
 /// How to open a file.

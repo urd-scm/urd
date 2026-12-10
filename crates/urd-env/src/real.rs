@@ -13,6 +13,9 @@
 //! - **Directories** are synced by opening them and syncing the handle on Unix. Windows has
 //!   no such call, and its file system journals directory changes itself, so there
 //!   [`Fs::sync_dir`] only checks that the directory exists.
+//! - **A whole file system** is synced with `syncfs` on Linux, through the `rustix` crate,
+//!   as `std` has no such call and the workspace allows no unsafe code to make it. Other
+//!   systems have none that any program may make: [`Fs::sync_fs`] is unsupported there.
 //! - **Open files**: `std` opens files on Windows with every sharing mode, so a file that is
 //!   open can still be removed or replaced, as on Unix.
 //! - **The executable bit** is the owner's execute permission on Unix. Windows has none:
@@ -32,7 +35,8 @@
 //! - **File ids** are the device and the inode number on Unix, from `std`. On Windows, the
 //!   serial number of the volume and the index of the file, from `GetFileInformationByHandle`
 //!   through the `winapi-util` crate, as `std` keeps them unstable: [`Fs::metadata`] opens
-//!   the entry itself to read them, as `std` does to read the rest.
+//!   the entry itself to read them, as `std` does to read the rest. **File systems** come
+//!   from the same places: the device on Unix, the volume's serial number on Windows.
 //! - **Errors** are the system's own, except where the systems disagree on an error that
 //!   the contract names: [`Fs::read_link`] and [`Fs::set_executable`] look at what is at
 //!   the path first, so that they fail the same way everywhere.
@@ -44,7 +48,8 @@ use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use crate::{
-    Boot, DirEntry, EntryKind, Env, FileId, Fs, Listener, LockKind, Metadata, Net, OpenOptions,
+    Boot, DirEntry, EntryKind, Env, FileId, FileSystemId, Fs, Listener, LockKind, Metadata, Net,
+    OpenOptions,
 };
 
 /// The real world.
@@ -442,6 +447,24 @@ impl Fs for RealFs {
         Ok(())
     }
 
+    fn sync_fs(&self, path: &Path) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            // A directory opens for reading too.
+            let opened = std::fs::File::open(path)?;
+            rustix::fs::syncfs(&opened)?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this system has no call that syncs a whole file system",
+            ))
+        }
+    }
+
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
         #[cfg(windows)]
         {
@@ -450,7 +473,7 @@ impl Fs for RealFs {
         #[cfg(not(windows))]
         {
             let found = std::fs::symlink_metadata(path)?;
-            describe(&found, id_of(&found))
+            describe(&found, id_of(&found), file_system_of(&found))
         }
     }
 
@@ -574,8 +597,12 @@ fn with_execute(mode: u32, executable: bool) -> u32 {
     }
 }
 
-/// What `std` found, as a [`Metadata`], with the id `id`.
-fn describe(found: &std::fs::Metadata, id: Option<FileId>) -> io::Result<Metadata> {
+/// What `std` found, as a [`Metadata`], with the id `id`, on the file system `file_system`.
+fn describe(
+    found: &std::fs::Metadata,
+    id: Option<FileId>,
+    file_system: Option<FileSystemId>,
+) -> io::Result<Metadata> {
     let kind = entry_kind(found.file_type());
     Ok(Metadata {
         kind,
@@ -583,6 +610,7 @@ fn describe(found: &std::fs::Metadata, id: Option<FileId>) -> io::Result<Metadat
         modified: found.modified()?,
         executable: executable(found, kind),
         id,
+        file_system,
     })
 }
 
@@ -597,9 +625,26 @@ fn id_of(found: &std::fs::Metadata) -> Option<FileId> {
     Some(FileId::new(found.dev(), found.ino()))
 }
 
+/// The file system of what `std` found, on Unix: its device.
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same as on the systems that tell none"
+)]
+fn file_system_of(found: &std::fs::Metadata) -> Option<FileSystemId> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some(FileSystemId::new(found.dev()))
+}
+
 /// None on systems that are neither Unix nor Windows.
 #[cfg(not(any(unix, windows)))]
 fn id_of(_found: &std::fs::Metadata) -> Option<FileId> {
+    None
+}
+
+/// None on systems that are neither Unix nor Windows.
+#[cfg(not(any(unix, windows)))]
+fn file_system_of(_found: &std::fs::Metadata) -> Option<FileSystemId> {
     None
 }
 
@@ -624,28 +669,34 @@ fn windows_metadata(path: &Path) -> io::Result<Metadata> {
         .custom_flags(FLAGS)
         .open(path);
     match opened {
-        Ok(file) => describe(&file.metadata()?, windows_id(&file)?),
+        Ok(file) => {
+            let (id, file_system) = windows_id(&file)?;
+            describe(&file.metadata()?, id, file_system)
+        }
         // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
         Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) => {
-            describe(&std::fs::symlink_metadata(path)?, None)
+            describe(&std::fs::symlink_metadata(path)?, None, None)
         }
         Err(err) => Err(err),
     }
 }
 
-/// The id of the open `file` on Windows: the serial number of its volume and its index.
+/// The id of the open `file` on Windows, the serial number of its volume and its index, and
+/// its file system, the volume.
 #[cfg(windows)]
 #[allow(
     clippy::disallowed_types,
     reason = "the real file system is where std::fs is called"
 )]
-fn windows_id(file: &std::fs::File) -> io::Result<Option<FileId>> {
+fn windows_id(file: &std::fs::File) -> io::Result<(Option<FileId>, Option<FileSystemId>)> {
     let found = winapi_util::file::information(file)?;
-    Ok(match found.file_index() {
+    let volume = found.volume_serial_number();
+    let id = match found.file_index() {
         // No index; or, from ReFS, one that does not fit in 64 bits.
         0 | u64::MAX => None,
-        index => Some(FileId::new(found.volume_serial_number(), index)),
-    })
+        index => Some(FileId::new(volume, index)),
+    };
+    Ok((id, Some(FileSystemId::new(volume))))
 }
 
 fn entry_kind(kind: std::fs::FileType) -> EntryKind {
@@ -733,10 +784,10 @@ impl crate::File for RealFile {
     fn metadata(&self) -> io::Result<Metadata> {
         let found = self.file.metadata()?;
         #[cfg(windows)]
-        let id = windows_id(&self.file)?;
+        let (id, file_system) = windows_id(&self.file)?;
         #[cfg(not(windows))]
-        let id = id_of(&found);
-        describe(&found, id)
+        let (id, file_system) = (id_of(&found), file_system_of(&found));
+        describe(&found, id, file_system)
     }
 }
 
