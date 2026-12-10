@@ -150,8 +150,9 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
     // opens; one each time its file grows, as `redb` syncs a file that grows, four times
     // here for the records of the thousand contents and the index's entries; at the
     // barrier, the segment, which the commit made, and its directory, then the metadata's
-    // commit, of two syncs; four at the metadata store's own close. Measured: 13, and the
-    // stat cache's two. (Before the barrier: 94, one per directory and more.)
+    // commit, of two syncs; four at the metadata store's own close, which shrinks the file
+    // here and syncs its new length. Measured: 13, and the stat cache's two. (Before the
+    // barrier: 94, one per directory and more.)
     let events = between(&trace, "commit", "status");
     let syncs: Vec<&String> = events
         .iter()
@@ -287,8 +288,8 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
         ("barrier", meta),
     ];
     // The close has nothing to make durable: the metadata store's own close, a commit of
-    // the state of its allocator, and its header marked clean, flushed twice.
-    expected.extend([("close", meta); 4]);
+    // the state of its allocator, of two syncs, and its header marked clean, one more.
+    expected.extend([("close", meta); 3]);
     assert_eq!(shown, expected, "{shown:#?}");
 }
 
@@ -318,14 +319,14 @@ fn a_commit_of_ten_files_makes_few_syncs() {
         println!("  {sync}");
     }
     // Of the store: one at the opening, one as the metadata store's file grows, three at the
-    // barrier (the segment, then the two phases of the metadata's commit), four at the
-    // metadata store's own close. Measured: 9. The stat cache's save syncs nothing.
+    // barrier (the segment, then the two phases of the metadata's commit), three at the
+    // metadata store's own close. Measured: 8. The stat cache's save syncs nothing.
     let store: Vec<&String> = syncs
         .iter()
         .filter(|sync| sync.contains("/w/.urd/store"))
         .collect();
     assert!(
-        store.len() <= 9,
+        store.len() <= 8,
         "{} syncs of the store: {store:#?}",
         store.len()
     );

@@ -12,14 +12,26 @@ use urd_env::File;
 ///
 /// `redb` calls it only inside blocking work. Once the gate is shut every call fails, without
 /// touching the file: dropping the database then does nothing to the disk.
+///
+/// A sync with nothing written since the last one that returned is skipped: it would make
+/// nothing more durable. `redb` asks one at its clean close, which flushes its file before
+/// it writes the header that marks it clean, right after the commit that synced it.
 pub(crate) struct FileStorage<F> {
     file: F,
     gate: Gate,
+    /// Whether the file may hold a change not synced: a write or a change of length since
+    /// the last sync that returned. True at first, as the process before may have left
+    /// writes not synced.
+    changed: AtomicBool,
 }
 
 impl<F: File> FileStorage<F> {
     pub(crate) fn new(file: F, gate: Gate) -> Self {
-        Self { file, gate }
+        Self {
+            file,
+            gate,
+            changed: AtomicBool::new(true),
+        }
     }
 
     fn check(&self) -> Result<(), BackendError> {
@@ -58,16 +70,25 @@ impl<F: File> StorageBackend for FileStorage<F> {
 
     fn set_len(&self, len: u64) -> Result<(), BackendError> {
         self.check()?;
+        self.changed.store(true, Ordering::SeqCst);
         self.file.set_len(len).map_err(BackendError::Io)
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
         self.check()?;
-        self.file.sync_data().map_err(BackendError::Io)
+        // Cleared before the sync: a change made while it runs is synced by the next one.
+        if !self.changed.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.file.sync_data().map_err(|error| {
+            self.changed.store(true, Ordering::SeqCst);
+            BackendError::Io(error)
+        })
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
         self.check()?;
+        self.changed.store(true, Ordering::SeqCst);
         self.file
             .write_all_at(data, offset)
             .map_err(BackendError::Io)
