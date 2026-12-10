@@ -6,16 +6,19 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::rules::check_rules;
-use common::{EPOCH_MILLIS, Repo, changeset, encoded, refusal, run};
+use common::{Clock, EPOCH_MILLIS, Repo, changeset, encoded, refusal, run};
 use urd_derive::{GraphRecord, RootTree, derive};
 use urd_engine::state::{RefCause, RefMove, index_key, ref_log_prefix};
 use urd_engine::{
-    Annotation, Error, MAX_ENTRIES, MAX_ITEMS, MAX_PAGE, Moves, Ref, RefName, RefRules, Refusal,
-    RepoApi, SourceId, SourceName, Tag,
+    Annotation, Engine, Error, MAX_ENTRIES, MAX_ITEMS, MAX_PAGE, Moves, Ref, RefName, RefRules,
+    Refusal, RepoApi, SourceId, SourceName, Tag,
 };
-use urd_meta::{KeyRange, MetaBackend};
+use urd_meta::{Entry, Key, KeyRange, MemMeta, MetaBackend, MetaError, Outcome, Read, Txn};
 use urd_store::ObjectBackend;
 use urd_types::Hash;
 use urd_types::changeset::{Person, Timestamp};
@@ -624,6 +627,79 @@ fn a_write_of_the_map_holds_at_most_its_bound_and_a_read_the_bound_of_a_call() {
                 max: MAX_ITEMS
             }
         );
+    });
+}
+
+/// A metadata store whose transactions all answer that their first condition failed, and
+/// apply nothing; and that counts them. Its reads are of the store below.
+#[derive(Clone)]
+struct Contrary {
+    inner: MemMeta,
+    txns: Arc<AtomicUsize>,
+}
+
+impl MetaBackend for Contrary {
+    async fn txn(&self, _: Txn) -> Result<Outcome, MetaError> {
+        self.txns.fetch_add(1, Ordering::SeqCst);
+        Ok(Outcome::Conflict { failed: vec![0] })
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Read<Vec<(Key, Entry)>>, MetaError>> + Send {
+        self.inner.scan(range, limit)
+    }
+}
+
+#[test]
+fn a_store_that_contradicts_itself_or_a_map_always_written_first_is_a_failure_to_retry() {
+    run(async {
+        let repo = Repo::new().await;
+        let c = line(&repo, None, 0, 1).await[0];
+        let git = source("git");
+        repo.engine.declare_source(&git, config(1)).await.unwrap();
+        let txns = Arc::new(AtomicUsize::new(0));
+        let contrary = Contrary {
+            inner: repo.meta.clone(),
+            txns: txns.clone(),
+        };
+        let engine = Engine::open(Clock::new(), repo.objects.clone(), contrary)
+            .await
+            .unwrap();
+        // A tag or a declaration said there to a condition, and absent to a read.
+        let tag = Tag {
+            changeset: c,
+            annotation: None,
+        };
+        let found = engine.make_tag(&name("v1"), tag).await.unwrap_err();
+        assert!(found.is_retry(), "{found:?}");
+        let found = engine
+            .declare_source(&source("svn"), config(2))
+            .await
+            .unwrap_err();
+        assert!(found.is_retry(), "{found:?}");
+        // A ref said there, and absent: no such ref.
+        assert_eq!(
+            ref_moved(engine.make_ref(&name("main"), c, FORWARD).await),
+            None
+        );
+        // A write of a map that another write always passes: given up after some rounds.
+        txns.store(0, Ordering::SeqCst);
+        let found = engine
+            .map_ids(&git, vec![(sid(b"a"), c)])
+            .await
+            .unwrap_err();
+        assert!(found.is_retry(), "{found:?}");
+        assert_eq!(txns.load(Ordering::SeqCst), 16);
     });
 }
 
