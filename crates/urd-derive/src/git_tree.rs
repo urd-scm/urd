@@ -18,6 +18,7 @@ use urd_types::object::ObjectType;
 use urd_types::path::{Name, RepoPath};
 use urd_types::tree::{self, Entry};
 
+use crate::join::join_all;
 use crate::kept::{
     Kept, KeptDamage, KeptKey, KeptProblem, MODES_KEY, OUTSIDE_KEY, Outside, PathKey, encode,
     is_outside_path, mode_kind,
@@ -376,17 +377,21 @@ struct GitEntry<'k> {
 
 /// What a directory of git's tree holds, as it is taken in the order of names.
 enum Item {
-    /// A file of Urd's tree.
+    /// A file of Urd's tree, and the git blob id its contents' info gives, once read (none
+    /// when the info has none).
     File {
         name: Name,
         content: ContentId,
         kind: FileKind,
+        git: Option<Oid>,
     },
-    /// A directory of Urd's tree; `plain` when nothing kept is below it.
+    /// A directory of Urd's tree: `plain` when nothing kept is below it, and then the git
+    /// id its record holds, once read, if it has one.
     Dir {
         name: Name,
         tree: TreeId,
         plain: bool,
+        recorded: Option<Oid>,
     },
     /// An entry kept outside Urd's tree.
     Leaf { name: Vec<u8>, outside: Outside },
@@ -416,15 +421,38 @@ struct Frame<'k> {
     entries: Vec<GitEntry<'k>>,
 }
 
-/// Git's id of the tree `root` of Urd with what `kept` keeps outside it, or why it has none.
-///
-/// A walk of the tree, depth first in the order of names, with a stack of its own: a plain
-/// directory is taken from its record when it has one, and recorded once its id is
-/// computed; any other is read, and computed.
+/// Git's id of the tree `root` of Urd with what `kept` keeps outside it, or why it has none;
+/// with the record of each plain directory computed on the way written, all at the same
+/// time once the walk ends, so that a store that groups its writes makes one group of them.
 async fn git_id<B: ObjectBackend>(
     store: &B,
     root: TreeId,
     kept: &Kept,
+) -> Result<Result<Oid, NoGitTree>, DeriveError> {
+    let mut computed = Vec::new();
+    let found = walk(store, root, kept, &mut computed).await?;
+    for written in join_all(
+        computed
+            .into_iter()
+            .map(|(tree, id)| record(store, tree, id)),
+    )
+    .await
+    {
+        written?;
+    }
+    Ok(found)
+}
+
+/// Git's id of the tree `root` of Urd with what `kept` keeps outside it, or why it has none;
+/// each plain directory computed, with its id, goes to `computed`.
+///
+/// A walk of the tree, depth first in the order of names, with a stack of its own: a plain
+/// directory is taken from its record when it has one; any other is read, and computed.
+async fn walk<B: ObjectBackend>(
+    store: &B,
+    root: TreeId,
+    kept: &Kept,
+    computed: &mut Vec<(TreeId, Oid)>,
 ) -> Result<Result<Oid, NoGitTree>, DeriveError> {
     let plain = kept.is_empty();
     if plain && let Some(id) = recorded(store, root).await? {
@@ -442,16 +470,10 @@ async fn git_id<B: ObjectBackend>(
                 name,
                 content,
                 kind,
+                git,
             }) => {
-                let info = healed_info(store, content)
-                    .await
-                    .map_err(|error| content_error(content, error))?
-                    .ok_or(DeriveError::Missing {
-                        what: What::Content,
-                        id: content.hash(),
-                    })?;
-                let Some(id) = info.git else {
-                    let path = urd_path(top.urd.as_ref(), &name, root)?;
+                let Some(id) = git else {
+                    let path = urd_path(top.urd.as_ref(), &name, top.record.unwrap_or(root))?;
                     return Ok(Err(NoGitTree::NoBlobId { path, content }));
                 };
                 let kind = match kind {
@@ -468,8 +490,13 @@ async fn git_id<B: ObjectBackend>(
                     dir: false,
                 });
             }
-            Some(Item::Dir { name, tree, plain }) => {
-                if plain && let Some(id) = recorded(store, tree).await? {
+            Some(Item::Dir {
+                name,
+                tree,
+                plain,
+                recorded,
+            }) => {
+                if let Some(id) = recorded {
                     let name = name.into_string().into_bytes();
                     let mode = mode(kept, &top.path, &name, EntryKind::Directory);
                     top.entries.push(GitEntry {
@@ -508,7 +535,7 @@ async fn git_id<B: ObjectBackend>(
                     return Ok(Err(NoGitTree::Collision { path: top.path }));
                 };
                 if let Some(tree) = top.record {
-                    record(store, tree, id).await?;
+                    computed.push((tree, id));
                 }
                 let Some(parent) = stack.pop() else {
                     return Ok(Ok(id));
@@ -638,6 +665,7 @@ async fn frame<'k, B: ObjectBackend>(
                 name,
                 content,
                 kind,
+                git: None,
             },
             (Some((name, Entry::Dir { tree: inner, .. })), None) => {
                 let plain = !modes_below(kept, &child(&path, name.as_str().as_bytes()));
@@ -645,6 +673,7 @@ async fn frame<'k, B: ObjectBackend>(
                     name,
                     tree: inner,
                     plain,
+                    recorded: None,
                 }
             }
             (None, Some((name, Below::Leaf(outside)))) => Item::Leaf {
@@ -659,6 +688,7 @@ async fn frame<'k, B: ObjectBackend>(
                 name,
                 tree: inner,
                 plain: false,
+                recorded: None,
             },
             // An entry kept at the path of an entry of Urd's tree, or below a file of it.
             (Some((name, _)), Some((first, outside))) => {
@@ -675,6 +705,7 @@ async fn frame<'k, B: ObjectBackend>(
             (None, None) => break,
         });
     }
+    read_ahead(store, &mut items).await?;
     items.reverse();
     Ok(Ok(Frame {
         path,
@@ -683,6 +714,56 @@ async fn frame<'k, B: ObjectBackend>(
         items,
         entries: Vec::new(),
     }))
+}
+
+/// The most reads of a directory's items made at the same time.
+const READ_AHEAD: usize = 256;
+
+/// What an item of a directory needs read, read.
+enum Ahead {
+    /// The git blob id of a file's contents, as their info gives it.
+    Git(Option<Oid>),
+    /// The git id a plain directory's record holds.
+    Recorded(Option<Oid>),
+    /// Nothing to read.
+    Nothing,
+}
+
+/// Reads what the items of a directory need, at the same time, [`READ_AHEAD`] at a time:
+/// the info of each file's contents (healed if it has none), and the record of each plain
+/// directory. A store that serves reads side by side serves them so, where one after the
+/// other each would wait for the one before. The first error in the order of the items is
+/// given.
+async fn read_ahead<B: ObjectBackend>(store: &B, items: &mut [Item]) -> Result<(), DeriveError> {
+    for group in items.chunks_mut(READ_AHEAD) {
+        let reads = join_all(group.iter().map(|item| async move {
+            match item {
+                Item::File { content, .. } => {
+                    let info = healed_info(store, *content)
+                        .await
+                        .map_err(|error| content_error(*content, error))?
+                        .ok_or(DeriveError::Missing {
+                            what: What::Content,
+                            id: content.hash(),
+                        })?;
+                    Ok(Ahead::Git(info.git))
+                }
+                Item::Dir {
+                    tree, plain: true, ..
+                } => Ok(Ahead::Recorded(recorded(store, *tree).await?)),
+                _ => Ok(Ahead::Nothing),
+            }
+        }))
+        .await;
+        for (item, read) in group.iter_mut().zip(reads) {
+            match (item, read?) {
+                (Item::File { git, .. }, Ahead::Git(found)) => *git = found,
+                (Item::Dir { recorded, .. }, Ahead::Recorded(found)) => *recorded = found,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether a mode is kept below the directory at `dir`.

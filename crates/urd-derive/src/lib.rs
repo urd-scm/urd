@@ -425,6 +425,11 @@
 //! changed in a directory of 100 files reads the infos of those 100, not of the 10,000 of
 //! the tree (the record of a directory holds its git id, not the ids of its entries).
 //!
+//! The infos and the records a directory needs are read at the same time, 256 at a time,
+//! once its nodes are read; the records of the directories computed are written at the same
+//! time, once the walk ends. A store that serves reads side by side, or groups writes, does
+//! so for them, where one after the other each would wait for the one before.
+//!
 //! The tests hold it to that on a tree of 10,000 files in 100 directories of 100, its first
 //! parent's derived. Counted there:
 //!
@@ -505,6 +510,7 @@ mod derived;
 mod error;
 mod git_tree;
 mod graph;
+mod join;
 mod kept;
 mod tree;
 
