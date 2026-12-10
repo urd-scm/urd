@@ -19,6 +19,7 @@
 // crate does.
 #![allow(
     clippy::disallowed_methods,
+    clippy::disallowed_types,
     reason = "writes files and runs git, which nothing else in this crate does"
 )]
 
@@ -292,6 +293,7 @@ const PEOPLE: [&str; 4] = [
 /// A random history as a stream for `git fast-import`, with merges, several roots,
 /// executable files, links, gitlinks, removals, renames, copies, annotated and light tags,
 /// a signed tag and a signed commit, notes, and messages in another encoding.
+#[expect(clippy::too_many_lines, reason = "one history, step by step")]
 fn history(seed: u64) -> Vec<u8> {
     let mut draw = Draw(seed);
     let mut out = Vec::new();
@@ -307,7 +309,7 @@ fn history(seed: u64) -> Vec<u8> {
         let b = draw.below(3);
         // Blobs first, some marked here and named by mark, others given inline.
         let mut changes = String::new();
-        for _ in 0..1 + draw.below(4) {
+        for _ in 0..=draw.below(4) {
             let path = *draw.pick(&PATHS);
             let existing: Vec<&[u8]> = files[b].keys().copied().collect();
             match draw.below(10) {
@@ -401,7 +403,7 @@ fn history(seed: u64) -> Vec<u8> {
             ])
             .to_vec()
         };
-        write!(out, "data {}\n", message.len()).unwrap();
+        writeln!(out, "data {}", message.len()).unwrap();
         out.extend_from_slice(&message);
         if let Some(tip) = tips[b] {
             write!(out, "\nfrom :{tip}").unwrap();
@@ -466,36 +468,122 @@ fn export(git: &Git, repo: &str, options: &[&str]) -> Vec<u8> {
     git.ok(repo, &args, b"")
 }
 
+/// The references of a repository, and the ids they hold.
+type Refs = BTreeMap<String, String>;
+
+/// What a stream holds, among what the round trip must keep.
+fn seen(items: &[Item]) -> Vec<&'static str> {
+    let mut seen = Vec::new();
+    for item in items {
+        let Item::Command(command) = item else {
+            continue;
+        };
+        let what: &[&'static str] = match command {
+            Command::Commit(commit) => {
+                let mut what = vec![];
+                if !commit.merges.is_empty() {
+                    what.push("merge");
+                }
+                if commit.from.is_none() {
+                    what.push("root");
+                }
+                if !commit.signatures.is_empty() {
+                    what.push("signature");
+                }
+                if commit.encoding.is_some() {
+                    what.push("encoding");
+                }
+                if commit
+                    .author
+                    .as_ref()
+                    .is_some_and(|a| a.name() == Some(b""))
+                {
+                    what.push("empty name");
+                }
+                seen.extend(what);
+                &[]
+            }
+            Command::Change(Change::Modify(modify)) => match modify.mode() {
+                EntryKind::Executable => &["executable"],
+                EntryKind::Symlink => &["link"],
+                EntryKind::Gitlink => &["gitlink"],
+                _ => &[],
+            },
+            Command::Change(Change::Delete(_)) => &["delete"],
+            Command::Change(Change::Rename { .. }) => &["rename"],
+            Command::Change(Change::Copy { .. }) => &["copy"],
+            Command::Change(Change::DeleteAll) => &["deleteall"],
+            Command::Tag(tag)
+                if tag
+                    .message
+                    .bytes
+                    .ends_with(b"-----END PGP SIGNATURE-----\n") =>
+            {
+                &["signed tag"]
+            }
+            Command::Tag(_) => &["tag"],
+            Command::Reset(reset) if reset.branch.as_bytes().starts_with(b"refs/tags/") => {
+                &["light tag"]
+            }
+            _ => &[],
+        };
+        seen.extend(what);
+    }
+    seen
+}
+
 /// The round trip of `repo`: its stream exported with `options`, read and written here,
 /// then imported by git into a new repository, beside git's own stream imported into
-/// another. Gives the references of both.
-type Refs = BTreeMap<String, String>;
-fn round_trip(git: &Git, repo: &str, options: &[&str]) -> (Refs, Refs) {
+/// another. Gives the references of both, and what the stream held.
+fn round_trip(git: &Git, repo: &str, options: &[&str]) -> (Refs, Refs, Vec<&'static str>) {
     let stream = export(git, repo, options);
     let items = read(&stream);
+    let seen = seen(&items);
     let written = write(&items);
     assert_eq!(read(&written), items, "the writer's stream read back");
     let ours = format!("{repo}-ours");
     let theirs = format!("{repo}-theirs");
     git.import(&ours, &written);
     git.import(&theirs, &stream);
-    (git.refs(&ours), git.refs(&theirs))
+    (git.refs(&ours), git.refs(&theirs), seen)
 }
 
 #[test]
 fn a_round_trip_through_the_reader_and_the_writer_keeps_every_id() {
     let Some(git) = Git::new() else { return };
+    let mut all_seen = std::collections::BTreeSet::new();
     for seed in 0..6 {
         let repo = format!("h{seed}.git");
         git.import(&repo, &history(seed));
         let original = git.refs(&repo);
         assert!(original.len() > 3, "{original:?}");
         for options in [&[][..], &["-M", "-C"], &["--full-tree"]] {
-            let (ours, theirs) = round_trip(&git, &repo, options);
+            let (ours, theirs, seen) = round_trip(&git, &repo, options);
             assert_eq!(ours, theirs, "seed {seed}, {options:?}");
             assert_eq!(ours, original, "seed {seed}, {options:?}");
+            all_seen.extend(seen);
         }
     }
+    // The histories hold all that the round trip must keep.
+    let expected = [
+        "merge",
+        "root",
+        "signature",
+        "encoding",
+        "empty name",
+        "executable",
+        "link",
+        "gitlink",
+        "delete",
+        "rename",
+        "copy",
+        "deleteall",
+        "signed tag",
+        "tag",
+        "light tag",
+    ];
+    let missing: Vec<&&str> = expected.iter().filter(|w| !all_seen.contains(*w)).collect();
+    assert!(missing.is_empty(), "never in the streams: {missing:?}");
 }
 
 #[test]
@@ -556,7 +644,7 @@ fn the_round_trip_changes_only_what_git_s_own_changes() {
     );
     let original = git.refs(repo);
     for options in [&[][..], &["-M", "-C"], &["--full-tree"]] {
-        let (ours, theirs) = round_trip(&git, repo, options);
+        let (ours, theirs, _) = round_trip(&git, repo, options);
         assert_eq!(ours, theirs, "{options:?}");
         // Only the odd branch differs from the original.
         let changed: Vec<&String> = original
@@ -571,6 +659,10 @@ fn the_round_trip_changes_only_what_git_s_own_changes() {
 /// A stream with every command and part the writer writes, and git must read as meant: the
 /// paths it holds, the people, the notes, an alias used later.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one stream, then what git made of it"
+)]
 fn git_reads_what_the_writer_writes_as_it_was_meant() {
     let Some(git) = Git::new() else { return };
     let mark = |n| Mark::new(n).unwrap();

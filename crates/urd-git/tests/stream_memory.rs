@@ -126,7 +126,7 @@ fn a_delimited_blob_with_long_lines_is_read_in_bounded_memory() {
 #[test]
 fn a_data_left_unread_is_skipped_in_bounded_memory() {
     let head = format!("blob\ndata {LEN}\n");
-    let stream = Generated::new(head.as_bytes(), LEN, &[b'z'; 64 << 10], b"progress p\n");
+    let stream = Generated::new(head.as_bytes(), LEN, &vec![b'z'; 64 << 10], b"progress p\n");
     let mut reader = Reader::new(BufReader::new(stream));
     assert!(matches!(
         reader.next_command().unwrap(),
