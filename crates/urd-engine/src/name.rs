@@ -1,4 +1,5 @@
-//! The name of a workspace.
+//! The names of workspaces, of refs and tags, and of the sources of an import, and the ids
+//! a source gives its commits.
 
 use std::fmt;
 use std::str::FromStr;
@@ -121,3 +122,381 @@ impl fmt::Display for InvalidWorkspaceName {
 }
 
 impl std::error::Error for InvalidWorkspaceName {}
+
+/// The name of a ref or of a tag: 1 to [`MAX_LEN`](Self::MAX_LEN) bytes, components
+/// separated by `/`, none empty, each with the rule of a [`WorkspaceName`] (lowercase ASCII
+/// letters, digits, `.`, `_` and `-`, starting with a letter or a digit, at most
+/// [`WorkspaceName::MAX_LEN`] bytes); no component ends with `.lock`, no two dots follow
+/// each other, and the name does not end with a dot.
+///
+/// So every name is also the name of a reference git takes under `refs/` (`git
+/// check-ref-format`): a repository's refs and tags can always be written to git. Upper
+/// case stays out, as for a workspace: two names that differ by case would be one file on
+/// two systems out of three. Refs and tags are separate sets of names, and within each no
+/// name is the directory of another (`a` and `a/b`), as in git.
+///
+/// ```
+/// use urd_engine::{InvalidRefName, RefName};
+///
+/// assert_eq!(RefName::new("release/1.0")?.as_str(), "release/1.0");
+/// assert_eq!(RefName::new("a//b"), Err(InvalidRefName::EmptyComponent { position: 2 }));
+/// # Ok::<(), InvalidRefName>(())
+/// ```
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RefName(String);
+
+/// Why a string is not a [`RefName`]. Positions are in bytes from the start of the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InvalidRefName {
+    /// The name is empty.
+    Empty,
+    /// The name is longer than [`RefName::MAX_LEN`] bytes.
+    TooLong {
+        /// Its length, in bytes.
+        len: usize,
+    },
+    /// The component that starts at `position` is empty: the name starts or ends with `/`,
+    /// or holds `//`.
+    EmptyComponent {
+        /// Where the component starts.
+        position: usize,
+    },
+    /// The component that starts at `position` is longer than [`WorkspaceName::MAX_LEN`]
+    /// bytes.
+    LongComponent {
+        /// Where the component starts.
+        position: usize,
+        /// Its length, in bytes.
+        len: usize,
+    },
+    /// The component that starts at `position` starts with `.`, `_` or `-`: so no
+    /// component is `.` or `..`.
+    Start {
+        /// Where the component starts.
+        position: usize,
+    },
+    /// The byte at `position` is not a lowercase ASCII letter, a digit, `.`, `_`, `-` or
+    /// `/`.
+    Byte {
+        /// Where it is.
+        position: usize,
+    },
+    /// Two dots follow each other, the first at `position`.
+    DoubleDot {
+        /// Where the first dot is.
+        position: usize,
+    },
+    /// The component that starts at `position` ends with `.lock`, which git keeps for its
+    /// own files.
+    Lock {
+        /// Where the component starts.
+        position: usize,
+    },
+    /// The name ends with a dot.
+    TrailingDot,
+}
+
+impl RefName {
+    /// The longest name, in bytes.
+    pub const MAX_LEN: usize = 255;
+
+    /// Checks `name` against the rule.
+    ///
+    /// # Errors
+    ///
+    /// The first rule broken: emptiness, then the length, then each component in order:
+    /// its emptiness, its length, each of its bytes in order (the first one against the
+    /// rule of the start, a dot after a dot), its end in `.lock`; then a dot at the end.
+    pub fn new(name: impl Into<String>) -> Result<Self, InvalidRefName> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(InvalidRefName::Empty);
+        }
+        if name.len() > Self::MAX_LEN {
+            return Err(InvalidRefName::TooLong { len: name.len() });
+        }
+        let mut start = 0;
+        for component in name.split('/') {
+            check_component(component, start)?;
+            start += component.len() + 1;
+        }
+        if name.ends_with('.') {
+            return Err(InvalidRefName::TrailingDot);
+        }
+        Ok(Self(name))
+    }
+
+    /// The name as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The directories the name is in, shortest first: `a` and `a/b` for `a/b/c`, none for
+    /// a name of one component. A directory need not be a name itself (`a.` for `a./b`).
+    pub fn dirs(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .match_indices('/')
+            .map(|(position, _)| &self.0[..position])
+    }
+}
+
+/// Checks the component `component` of a ref's name, which starts at byte `start`.
+fn check_component(component: &str, start: usize) -> Result<(), InvalidRefName> {
+    if component.is_empty() {
+        return Err(InvalidRefName::EmptyComponent { position: start });
+    }
+    if component.len() > WorkspaceName::MAX_LEN {
+        return Err(InvalidRefName::LongComponent {
+            position: start,
+            len: component.len(),
+        });
+    }
+    let mut previous = None;
+    for (offset, byte) in component.bytes().enumerate() {
+        let position = start + offset;
+        match byte {
+            b'.' | b'_' | b'-' if offset == 0 => {
+                return Err(InvalidRefName::Start { position: start });
+            }
+            b'.' if previous == Some(b'.') => {
+                return Err(InvalidRefName::DoubleDot {
+                    position: position - 1,
+                });
+            }
+            b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => {}
+            _ => return Err(InvalidRefName::Byte { position }),
+        }
+        previous = Some(byte);
+    }
+    if component.ends_with(".lock") {
+        return Err(InvalidRefName::Lock { position: start });
+    }
+    Ok(())
+}
+
+impl FromStr for RefName {
+    type Err = InvalidRefName;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::new(name)
+    }
+}
+
+impl fmt::Display for RefName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for RefName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RefName({:?})", self.0)
+    }
+}
+
+impl fmt::Display for InvalidRefName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("a ref's name can't be empty"),
+            Self::TooLong { len } => write!(
+                f,
+                "a ref's name of {len} bytes, more than {}",
+                RefName::MAX_LEN
+            ),
+            Self::EmptyComponent { position } => {
+                write!(
+                    f,
+                    "the component of a ref's name at byte {position} is empty"
+                )
+            }
+            Self::LongComponent { position, len } => write!(
+                f,
+                "the component of a ref's name at byte {position} is {len} bytes long, more \
+                 than {}",
+                WorkspaceName::MAX_LEN
+            ),
+            Self::Start { position } => write!(
+                f,
+                "the component of a ref's name at byte {position} does not start with a \
+                 letter or a digit"
+            ),
+            Self::Byte { position } => write!(
+                f,
+                "byte {position} of a ref's name is not a lowercase ASCII letter, a digit, \
+                 `.`, `_`, `-` or `/`"
+            ),
+            Self::DoubleDot { position } => {
+                write!(f, "a ref's name holds two dots at byte {position}")
+            }
+            Self::Lock { position } => write!(
+                f,
+                "the component of a ref's name at byte {position} ends with `.lock`"
+            ),
+            Self::TrailingDot => f.write_str("a ref's name ends with a dot"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidRefName {}
+
+/// The name of a source of an import (`git-main`, `svn`): the rule of a [`WorkspaceName`].
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceName(String);
+
+/// Why a string is not a [`SourceName`]: the rule of a workspace's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InvalidSourceName {
+    /// The name is empty.
+    Empty,
+    /// The name is longer than [`SourceName::MAX_LEN`] bytes.
+    TooLong {
+        /// Its length, in bytes.
+        len: usize,
+    },
+    /// The name starts with `.`, `_` or `-`.
+    Start,
+    /// The byte at `position` is not a lowercase ASCII letter, a digit, `.`, `_` or `-`.
+    Byte {
+        /// Where it is, in bytes from the start.
+        position: usize,
+    },
+}
+
+impl SourceName {
+    /// The longest name, in bytes: a workspace's.
+    pub const MAX_LEN: usize = WorkspaceName::MAX_LEN;
+
+    /// Checks `name` against the rule.
+    ///
+    /// # Errors
+    ///
+    /// The first rule broken, in the order of [`WorkspaceName::new`].
+    pub fn new(name: impl Into<String>) -> Result<Self, InvalidSourceName> {
+        match WorkspaceName::new(name) {
+            Ok(name) => Ok(Self(name.0)),
+            Err(InvalidWorkspaceName::Empty) => Err(InvalidSourceName::Empty),
+            Err(InvalidWorkspaceName::TooLong { len }) => Err(InvalidSourceName::TooLong { len }),
+            Err(InvalidWorkspaceName::Start) => Err(InvalidSourceName::Start),
+            Err(InvalidWorkspaceName::Byte { position }) => {
+                Err(InvalidSourceName::Byte { position })
+            }
+        }
+    }
+
+    /// The name as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for SourceName {
+    type Err = InvalidSourceName;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::new(name)
+    }
+}
+
+impl fmt::Display for SourceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl fmt::Debug for SourceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SourceName({:?})", self.0)
+    }
+}
+
+impl fmt::Display for InvalidSourceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("a source's name can't be empty"),
+            Self::TooLong { len } => write!(
+                f,
+                "a source's name of {len} bytes, more than {}",
+                SourceName::MAX_LEN
+            ),
+            Self::Start => f.write_str("a source's name starts with a letter or a digit"),
+            Self::Byte { position } => write!(
+                f,
+                "byte {position} of a source's name is not a lowercase ASCII letter, a digit, \
+                 `.`, `_` or `-`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InvalidSourceName {}
+
+/// The id a source gives one of its commits, which the map of the source keeps: 1 to
+/// [`MAX_LEN`](Self::MAX_LEN) bytes, any bytes (a git commit id is 20). Shown in
+/// hexadecimal.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceId(Vec<u8>);
+
+/// Why bytes are not a [`SourceId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InvalidSourceId {
+    /// No bytes.
+    Empty,
+    /// More than [`SourceId::MAX_LEN`] bytes.
+    TooLong {
+        /// How many.
+        len: usize,
+    },
+}
+
+impl SourceId {
+    /// The longest id, in bytes.
+    pub const MAX_LEN: usize = 64;
+
+    /// Checks the length of `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// If there are none, or more than [`MAX_LEN`](Self::MAX_LEN).
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Result<Self, InvalidSourceId> {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return Err(InvalidSourceId::Empty);
+        }
+        if bytes.len() > Self::MAX_LEN {
+            return Err(InvalidSourceId::TooLong { len: bytes.len() });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// The bytes of the id.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Display for SourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for SourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SourceId({self})")
+    }
+}
+
+impl fmt::Display for InvalidSourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("an id of a source can't be empty"),
+            Self::TooLong { len } => write!(
+                f,
+                "an id of a source of {len} bytes, more than {}",
+                SourceId::MAX_LEN
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InvalidSourceId {}

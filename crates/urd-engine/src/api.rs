@@ -1,17 +1,19 @@
 //! The interface every caller reaches a repository through, and the plain values it takes
 //! and gives.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use urd_derive::ContentInfo;
 use urd_git::oid::Oid;
-use urd_types::changeset::{Changeset, FileChange};
+use urd_types::Hash;
+use urd_types::changeset::{Changeset, FileChange, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Change;
 use urd_types::tree::{Entry, File};
 
-use crate::{Error, WorkspaceName};
+use crate::{Error, RefName, SourceId, SourceName, WorkspaceName};
 
 /// The most items one call of [`put_contents`](RepoApi::put_contents),
 /// [`put_change_lists`](RepoApi::put_change_lists), [`has_contents`](RepoApi::has_contents),
@@ -42,6 +44,83 @@ pub const MAX_PAGE: usize = 1000;
 /// The most changesets each side of a range of history may name, in a question and in the
 /// rest of a page: [`RepoApi::history`] refuses more.
 pub const MAX_RANGE: usize = 16_384;
+
+/// The most entries one call of [`map_ids`](RepoApi::map_ids) may hold: with the two
+/// operations on the source's declaration that keep two writes of one map one after the
+/// other, a transaction stays within the 1,024 operations of the metadata store's.
+pub const MAX_ENTRIES: usize = 1000;
+
+/// A ref: its head, its rules, and its version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ref {
+    /// The changeset it is at: a known one, never none.
+    pub head: ChangesetId,
+    /// How it may move.
+    pub rules: RefRules,
+    /// The version of its key in the metadata store: the revision of the transaction that
+    /// last made or moved it. A move names the version it expects; no ref has version 0.
+    pub version: u64,
+}
+
+/// The rules of a ref, set when it is made. Kept as a map in the ref's value, so that a
+/// later rule is a new key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RefRules {
+    /// How it moves.
+    pub moves: Moves,
+}
+
+/// How a ref moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Moves {
+    /// Only forward: the new head descends from the current one, so that nothing it was at
+    /// is left behind. The default.
+    #[default]
+    Forward,
+    /// To any known changeset.
+    Anywhere,
+}
+
+/// A page of refs, by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefsPage {
+    /// The refs, in the order of names.
+    pub refs: Vec<(RefName, Ref)>,
+    /// Whether more refs follow the last one: the next page starts after its name.
+    pub more: bool,
+}
+
+/// A tag: a known changeset, and perhaps an annotation. Made once, never moved.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Tag {
+    /// The changeset it names.
+    pub changeset: ChangesetId,
+    /// What an annotated tag says besides.
+    pub annotation: Option<Annotation>,
+}
+
+/// The annotation of a tag: who made it, when, why, and what an import keeps besides.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Annotation {
+    /// Who made the tag.
+    pub tagger: Person,
+    /// When, as a changeset's times are kept.
+    pub time: Timestamp,
+    /// The message.
+    pub message: String,
+    /// Namespaced extra data, with the rules of a changeset's: text keys, bytes. An import
+    /// keeps here what a tag needs to be written back as it was.
+    pub extra: BTreeMap<String, Vec<u8>>,
+}
+
+/// A page of tags, by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TagsPage {
+    /// The tags, in the order of names.
+    pub tags: Vec<(RefName, Tag)>,
+    /// Whether more tags follow the last one: the next page starts after its name.
+    pub more: bool,
+}
 
 /// A workspace: its head, and its version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

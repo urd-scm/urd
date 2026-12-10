@@ -39,10 +39,22 @@ fn a_name_is_components_of_a_workspace_name_separated_by_slashes() {
 
 #[test]
 fn no_component_is_empty() {
-    assert_eq!(name("/a"), Err(InvalidRefName::EmptyComponent { position: 0 }));
-    assert_eq!(name("a/"), Err(InvalidRefName::EmptyComponent { position: 2 }));
-    assert_eq!(name("a//b"), Err(InvalidRefName::EmptyComponent { position: 2 }));
-    assert_eq!(name("/"), Err(InvalidRefName::EmptyComponent { position: 0 }));
+    assert_eq!(
+        name("/a"),
+        Err(InvalidRefName::EmptyComponent { position: 0 })
+    );
+    assert_eq!(
+        name("a/"),
+        Err(InvalidRefName::EmptyComponent { position: 2 })
+    );
+    assert_eq!(
+        name("a//b"),
+        Err(InvalidRefName::EmptyComponent { position: 2 })
+    );
+    assert_eq!(
+        name("/"),
+        Err(InvalidRefName::EmptyComponent { position: 0 })
+    );
     assert_eq!(
         name("a/b/"),
         Err(InvalidRefName::EmptyComponent { position: 4 })
@@ -101,11 +113,11 @@ fn only_lowercase_letters_digits_three_signs_and_slashes() {
 fn no_component_ends_with_lock() {
     assert_eq!(name("a.lock"), Err(InvalidRefName::Lock { position: 0 }));
     assert_eq!(name("a/b.lock"), Err(InvalidRefName::Lock { position: 2 }));
+    assert_eq!(name("a.lock/b"), Err(InvalidRefName::Lock { position: 0 }));
     assert_eq!(
-        name("a.lock/b"),
-        Err(InvalidRefName::Lock { position: 0 })
+        name("x/0.lock/y"),
+        Err(InvalidRefName::Lock { position: 2 })
     );
-    assert_eq!(name("x/0.lock/y"), Err(InvalidRefName::Lock { position: 2 }));
 }
 
 #[test]
@@ -168,13 +180,8 @@ fn the_length_is_checked_first_then_each_component_in_order() {
 
 #[test]
 fn a_name_says_its_directories_shortest_first() {
-    let dirs = |text: &str| -> Vec<String> {
-        name(text)
-            .unwrap()
-            .dirs()
-            .map(str::to_owned)
-            .collect()
-    };
+    let dirs =
+        |text: &str| -> Vec<String> { name(text).unwrap().dirs().map(str::to_owned).collect() };
     assert!(dirs("main").is_empty());
     assert_eq!(dirs("a/b"), ["a"]);
     assert_eq!(dirs("a./b/c"), ["a.", "a./b"]);
@@ -221,16 +228,21 @@ fn every_name_of_a_ref_is_a_name_of_a_git_reference() {
         ..ProptestConfig::default()
     };
     let mut runner = TestRunner::new(config);
-    let mut taken = 0;
+    let taken = std::cell::Cell::new(0);
     // Components mostly right, sometimes starting with a sign or ending with `.lock`.
-    let component = "[a-c0][a-c0._-]{0,5}|[a-c0][a-c.]{0,3}|[._-][a-c]{0,2}|[a-c]{1,2}\\.lock";
+    let component = prop_oneof![
+        12 => "[a-c0][a-c0_-]{0,3}(\\.[a-c0_-]{1,2}){0,2}\\.?",
+        1 => "[._-][a-c]{0,2}",
+        1 => "[a-c]{1,2}\\.lock",
+        1 => "[a-c]\\.\\.[a-c]",
+    ];
     let names = prop_oneof![
         8 => prop::collection::vec(component, 1..4).prop_map(|parts| parts.join("/")),
         1 => "[a-c0._/-]{1,8}",
     ];
     let result = runner.run(&names, |text| {
         if name(&text).is_ok() {
-            taken += 1;
+            taken.set(taken.get() + 1);
             prop_assert!(git_takes(&text), "{text} is taken here, not by git");
         }
         Ok(())
@@ -238,6 +250,7 @@ fn every_name_of_a_ref_is_a_name_of_a_git_reference() {
     if let Err(error) = result {
         panic!("{error}");
     }
+    let taken = taken.get();
     assert!(taken >= 50, "only {taken} names were taken");
 }
 

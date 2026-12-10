@@ -10,8 +10,8 @@ use urd_engine::state::{
     NAME_END, REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause, RefMove, SOURCE_PREFIX,
     StateError, StateProblem, TAG_DIR_PREFIX, TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration,
     decode_head, decode_mapped, decode_ref, decode_tag, encode_declaration, encode_head,
-    encode_mapped, encode_ref, encode_tag, index_key, log_prefix, map_key, map_prefix,
-    ref_dir_key, ref_key, ref_log_prefix, source_key, tag_dir_key, tag_key, workspace_key,
+    encode_mapped, encode_ref, encode_tag, index_key, log_prefix, map_key, map_prefix, ref_dir_key,
+    ref_key, ref_log_prefix, source_key, tag_dir_key, tag_key, workspace_key,
 };
 use urd_engine::{
     Annotation, InvalidWorkspaceName, Moves, RefName, RefRules, SourceId, SourceName, Tag,
@@ -332,7 +332,10 @@ fn the_log_of_one_ref_never_holds_the_entries_of_another() {
     let svn = SourceName::new("svn").unwrap();
     for other in ["svn2", "svn-a", "svn.b"] {
         let other = SourceName::new(other).unwrap();
-        assert!(!map_prefix(&other).starts_with(&map_prefix(&svn)), "{other}");
+        assert!(
+            !map_prefix(&other).starts_with(&map_prefix(&svn)),
+            "{other}"
+        );
     }
 }
 
