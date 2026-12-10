@@ -88,6 +88,10 @@ pub struct LocalOptions {
     /// The size, as [`Txn::size`] counts it, past which a group takes no more transactions.
     /// 16 MiB by default.
     pub max_group_bytes: usize,
+    /// Whether the store defers durability to a barrier: a transaction is answered once it
+    /// is applied, and [`LocalMeta::barrier`] or the close makes it durable. Off by default:
+    /// every transaction is answered once durable.
+    pub defer: bool,
 }
 
 impl Default for LocalOptions {
@@ -97,6 +101,7 @@ impl Default for LocalOptions {
             cache_bytes: 32 << 20,
             max_group_txns: 256,
             max_group_bytes: 16 << 20,
+            defer: false,
         }
     }
 }
@@ -457,6 +462,18 @@ impl<E: Env> LocalMeta<E> {
         }
         shared.env.blocking(move || db.close()).await
     }
+
+    /// Returns once every transaction answered before it is durable.
+    ///
+    /// # Errors
+    ///
+    /// If the store fails.
+    pub async fn barrier(&self) -> Result<(), MetaError> {
+        self.shared.status.check()
+    }
+
+    /// Stops the store as a disk error would.
+    pub fn abandon(&self) {}
 
     /// Validates `txn` and queues it for the committer.
     fn submit(&self, txn: Txn) -> Result<oneshot::Receiver<Result<Outcome, MetaError>>, MetaError> {

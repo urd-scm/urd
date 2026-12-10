@@ -71,6 +71,72 @@ proptest! {
     }
 }
 
+/// A step of a run of a store that defers durability: an operation, or a barrier.
+#[derive(Clone, Debug)]
+enum Step {
+    Op(Op),
+    Barrier,
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        5 => op().prop_map(Step::Op),
+        1 => Just(Step::Barrier),
+    ]
+}
+
+/// Runs `steps` on both stores, the disk one in `dir` deferring durability to its barriers,
+/// and says where they first differ: what a store holds back answers and reads as if it
+/// were durable.
+async fn agree_deferred<E: Env>(env: E, dir: PathBuf, steps: Vec<Step>) -> Result<(), String> {
+    let options = LocalOptions {
+        defer: true,
+        ..LocalOptions::default()
+    };
+    let open = |env: &E| LocalMeta::open(env.clone(), &dir, options.clone());
+    let memory = MemMeta::new();
+    let mut disk = open(&env).await.map_err(|e| format!("open: {e}"))?;
+    for (i, step) in steps.iter().enumerate() {
+        match step {
+            Step::Barrier => disk.barrier().await.map_err(|e| format!("barrier: {e}"))?,
+            Step::Op(Op::Reopen) => {
+                disk.close().await.map_err(|e| format!("close: {e}"))?;
+                disk = open(&env).await.map_err(|e| format!("open: {e}"))?;
+            }
+            Step::Op(op) => {
+                let expected = run_op(&memory, op).await?;
+                let found = run_op(&disk, op).await?;
+                if found != expected {
+                    return Err(format!(
+                        "step {i}, {op:?}:\n memory: {expected:?}\n   disk: {found:?}"
+                    ));
+                }
+            }
+        }
+    }
+    let expected = everything(&memory).await.map_err(|e| e.to_string())?;
+    let found = everything(&disk).await.map_err(|e| e.to_string())?;
+    if found != expected {
+        return Err(format!(
+            "at the end:\n memory: {expected:?}\n   disk: {found:?}"
+        ));
+    }
+    disk.close().await.map_err(|e| format!("close: {e}"))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn a_store_that_defers_agrees_with_the_memory_store_in_the_simulation(
+        seed in any::<u64>(),
+        steps in vec(step(), 1..30),
+    ) {
+        let result = in_sim(seed, move |env| agree_deferred(env, PathBuf::from("/data"), steps));
+        prop_assert_eq!(result, Ok(()));
+    }
+}
+
 /// Runs `ops` on a new disk store in `dir`, and returns every answer, then everything the
 /// store holds.
 async fn answers<E: Env>(env: E, dir: PathBuf, ops: Vec<Op>) -> Result<Vec<String>, String> {
