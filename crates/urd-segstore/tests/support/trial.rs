@@ -252,9 +252,11 @@ impl Log {
         (self.acknowledged.contains_key(&id) || answered) && !self.flipped.contains(&id)
     }
 
-    /// Notes that the machine lost the index.
+    /// Notes that the machine lost the index: what a clean close before promised of it holds
+    /// no more.
     fn lose_index(&mut self) {
         self.index_lost = true;
+        self.closed_cleanly = false;
         self.index.lost += 1;
     }
 
