@@ -147,9 +147,10 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
 
     // The commit: a fixed number of syncs, whatever the number of files and directories, as
     // everything is held back until one barrier. Of the store: one as the metadata store
-    // opens; at the barrier, the segment, which the commit made, and its directory, then the
-    // metadata's commit, of two syncs, which holds the records of the thousand contents and
-    // the index's entries of every object; four at the metadata store's own close. And the
+    // opens; one each time its file grows, as `redb` syncs a file that grows, four times
+    // here for the records of the thousand contents and the index's entries; at the
+    // barrier, the segment, which the commit made, and its directory, then the metadata's
+    // commit, of two syncs; four at the metadata store's own close. Measured: 13, and the
     // stat cache's two. (Before the barrier: 94, one per directory and more.)
     let events = between(&trace, "commit", "status");
     let syncs: Vec<&String> = events
@@ -165,15 +166,18 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
         .iter()
         .filter(|sync| sync.contains("/w/.urd/store"))
         .count();
-    assert!(store <= 9, "{store} syncs of the store");
-    // A commit puts all its contents in one call, and its change lists in another.
-    let puts = events
+    assert!(store <= 13, "{store} syncs of the store");
+    // A commit puts all its contents in one call, and its change lists in another. With no
+    // sync to wait for, the store of objects may write the first content of a call before
+    // the others are queued: a call is one or two groups, each one write.
+    let writes: Vec<&String> = events
         .iter()
         .filter(|detail| detail.starts_with("write /w/.urd/store/objects/"))
-        .count();
+        .collect();
+    let puts = writes.len();
     assert!(
-        (1..=3 + DIRS + 1).contains(&puts),
-        "{puts} writes of objects"
+        (1..=3 + DIRS + 2).contains(&puts),
+        "{puts} writes of objects: {writes:#?}"
     );
 }
 
@@ -313,15 +317,15 @@ fn a_commit_of_ten_files_makes_few_syncs() {
     for sync in &syncs {
         println!("  {sync}");
     }
-    // Of the store: one at the opening, three at the barrier (the segment, then the two
-    // phases of the metadata's commit), four at the metadata store's own close. Measured:
-    // 8. The stat cache's save syncs nothing.
+    // Of the store: one at the opening, one as the metadata store's file grows, three at the
+    // barrier (the segment, then the two phases of the metadata's commit), four at the
+    // metadata store's own close. Measured: 9. The stat cache's save syncs nothing.
     let store: Vec<&String> = syncs
         .iter()
         .filter(|sync| sync.contains("/w/.urd/store"))
         .collect();
     assert!(
-        store.len() <= 8,
+        store.len() <= 9,
         "{} syncs of the store: {store:#?}",
         store.len()
     );

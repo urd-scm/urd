@@ -342,89 +342,113 @@ fn a_power_cut_right_after_committed_keeps_the_new_head() {
     }
 }
 
-/// A commit whose barrier fails: the disk refuses every sync from the first write of an
-/// object on. It fails with `io` and its hint, exit code 1, and never says "committed";
-/// once the disk is healed, `urd status` and `urd log` work, and the head is the old one
-/// or the new one.
+/// The answers of a commit on a disk that refuses every sync from the `writes`-th write of an
+/// object of the commit on (`None` if the commit wrote fewer), then of `urd status` and `urd
+/// log` once the disk is healed.
+fn commit_on_a_failing_disk(seed: u64, writes: usize) -> Option<Vec<support::Ran>> {
+    let w = PathBuf::from("/w");
+    let mut sim = SimBuilder::new(seed)
+        .duration(Duration::from_secs(600))
+        .build();
+    let step = Rc::new(Cell::new(0));
+    let ran: Rc<RefCell<Vec<support::Ran>>> = Rc::default();
+    {
+        let (step, ran) = (step.clone(), ran.clone());
+        sim.host(HOST, move |env: SimEnv| {
+            let (w, step, ran) = (w.clone(), step.clone(), ran.clone());
+            async move {
+                support::mkdir(&env, &w).await;
+                let made = urd(&env, &w, &no_vars(), &["init"]).await;
+                assert_eq!(made.exit, Exit::Ok, "{made:?}");
+                write_synced(&env, &w.join("a"), b"a").await;
+                let first = urd(&env, &w, &identity(), &["commit", "-m", "old"]).await;
+                assert_eq!(first.exit, Exit::Ok, "{first:?}");
+                write_synced(&env, &w.join("b"), b"b").await;
+                step.set(1);
+                let vars = identity();
+                let cut = urd(&env, &w, &vars, &["commit", "-m", "new", "--json"]).await;
+                ran.borrow_mut().push(cut);
+                step.set(2);
+                // The test heals the disk.
+                while step.get() < 3 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let status = urd(&env, &w, &no_vars(), &["status"]).await;
+                ran.borrow_mut().push(status);
+                let log = urd(&env, &w, &no_vars(), &["log", "--json"]).await;
+                ran.borrow_mut().push(log);
+                step.set(4);
+                std::future::pending().await
+            }
+        })
+        .unwrap();
+    }
+    while step.get() < 1 {
+        sim.step().unwrap();
+    }
+    let from = sim.trace().len();
+    let objects = "write /w/.urd/store/objects/";
+    let written = |sim: &urd_env::sim::Sim<'_>| {
+        sim.trace().events()[from..]
+            .iter()
+            .filter(|event| event.detail.replace('\\', "/").starts_with(objects))
+            .count()
+    };
+    while written(&sim) < writes {
+        if step.get() >= 2 {
+            return None;
+        }
+        sim.step().unwrap();
+    }
+    let failing = DiskFaults {
+        sync_error: 1.0,
+        ..DiskFaults::default()
+    };
+    sim.set_disk_faults(HOST, failing).unwrap();
+    while step.get() < 2 {
+        sim.step().unwrap();
+    }
+    sim.set_disk_faults(HOST, DiskFaults::default()).unwrap();
+    step.set(3);
+    while step.get() < 4 {
+        sim.step().unwrap();
+    }
+    let ran = ran.borrow().clone();
+    Some(ran)
+}
+
+/// A commit on a disk that refuses every sync from some write of an object of the commit on,
+/// each in turn. The commit holds its writes back, so the first sync it asks may be its
+/// barrier's, or, when the metadata store's file grows before, that growth's. Either way it
+/// fails with `io`, exit code 1, and never says "committed"; once the disk is healed, `urd
+/// status` and `urd log` work. When its barrier fails, its hint says that the commit may or
+/// may not be recorded, and to look at `urd log`.
 #[test]
 fn a_commit_whose_barrier_fails_says_io_and_never_committed() {
-    let w = PathBuf::from("/w");
-    for seed in 0..4 {
-        let mut sim = SimBuilder::new(seed)
-            .duration(Duration::from_secs(600))
-            .build();
-        let step = Rc::new(Cell::new(0));
-        let ran: Rc<RefCell<Vec<support::Ran>>> = Rc::default();
-        {
-            let (w, step, ran) = (w.clone(), step.clone(), ran.clone());
-            sim.host(HOST, move |env: SimEnv| {
-                let (w, step, ran) = (w.clone(), step.clone(), ran.clone());
-                async move {
-                    support::mkdir(&env, &w).await;
-                    let made = urd(&env, &w, &no_vars(), &["init"]).await;
-                    assert_eq!(made.exit, Exit::Ok, "{made:?}");
-                    write_synced(&env, &w.join("a"), b"a").await;
-                    let first = urd(&env, &w, &identity(), &["commit", "-m", "old"]).await;
-                    assert_eq!(first.exit, Exit::Ok, "{first:?}");
-                    write_synced(&env, &w.join("b"), b"b").await;
-                    step.set(1);
-                    let vars = identity();
-                    let cut = urd(&env, &w, &vars, &["commit", "-m", "new", "--json"]).await;
-                    ran.borrow_mut().push(cut);
-                    step.set(2);
-                    // The test heals the disk.
-                    while step.get() < 3 {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                    ran.borrow_mut()
-                        .push(urd(&env, &w, &no_vars(), &["status"]).await);
-                    ran.borrow_mut()
-                        .push(urd(&env, &w, &no_vars(), &["log", "--json"]).await);
-                    step.set(4);
-                    std::future::pending().await
-                }
-            })
-            .unwrap();
+    let mut at_the_barrier = 0;
+    for seed in 0..2 {
+        for writes in 1.. {
+            let Some(ran) = commit_on_a_failing_disk(seed, writes) else {
+                break;
+            };
+            let (commit, status, log) = (&ran[0], &ran[1], &ran[2]);
+            let case = format!("seed {seed}, failing from write {writes}");
+            assert_eq!(commit.exit, Exit::Error, "{case}: {commit:?}");
+            assert!(
+                commit.out.contains("\"code\":\"io\"")
+                    && !commit.out.contains("committed")
+                    && !commit.err.contains("committed"),
+                "{case}: {commit:?}"
+            );
+            if commit.out.contains("can't make the commit durable") {
+                assert!(commit.out.contains("urd log"), "{case}: {commit:?}");
+                at_the_barrier += 1;
+            }
+            assert_eq!(status.exit, Exit::Ok, "{case}: {status:?}");
+            assert_eq!(log.exit, Exit::Ok, "{case}: {log:?}");
         }
-        while step.get() < 1 {
-            sim.step().unwrap();
-        }
-        // The first write of an object of the commit, held back: from there, every sync
-        // fails, the barrier's first.
-        let from = sim.trace().len();
-        let objects = "write /w/.urd/store/objects/";
-        while !sim.trace().events()[from..]
-            .iter()
-            .any(|event| event.detail.replace('\\', "/").starts_with(objects))
-        {
-            sim.step().unwrap();
-        }
-        let failing = DiskFaults {
-            sync_error: 1.0,
-            ..DiskFaults::default()
-        };
-        sim.set_disk_faults(HOST, failing).unwrap();
-        while step.get() < 2 {
-            sim.step().unwrap();
-        }
-        sim.set_disk_faults(HOST, DiskFaults::default()).unwrap();
-        step.set(3);
-        while step.get() < 4 {
-            sim.step().unwrap();
-        }
-        let ran = ran.borrow();
-        let (commit, status, log) = (&ran[0], &ran[1], &ran[2]);
-        assert_eq!(commit.exit, Exit::Error, "seed {seed}: {commit:?}");
-        assert!(
-            commit.out.contains("\"code\":\"io\"")
-                && commit.out.contains("urd log")
-                && !commit.out.contains("committed")
-                && !commit.err.contains("committed"),
-            "seed {seed}: {commit:?}"
-        );
-        assert_eq!(status.exit, Exit::Ok, "seed {seed}: {status:?}");
-        assert_eq!(log.exit, Exit::Ok, "seed {seed}: {log:?}");
     }
+    assert!(at_the_barrier > 0, "no commit failed at its barrier");
 }
 
 #[test]

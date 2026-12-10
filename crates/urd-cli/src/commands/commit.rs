@@ -26,6 +26,12 @@
 //! 7. **The creation**, on the condition that the workspace is still at the version read
 //!    at step 3: `workspace-moved` if it is not, `rejected` if the engine refuses the
 //!    changeset.
+//! 8. **The barrier.** The repository is opened to defer durability: every write above
+//!    answers once applied, with no sync. One barrier then makes them durable, the objects
+//!    first, then the metadata, the new head with it, in one commit (see `urd-local`). Only
+//!    then does the command answer: "committed" means durable. A barrier that fails is
+//!    `io`: the commit may or may not be recorded, as `urd log` tells. The close after it
+//!    has nothing to make durable, and a failure there is a warning.
 //!
 //! A crash at any point leaves the repository whole: the head is the old one or the new
 //! one, and the next status says which. The stat cache was saved at step 3, so a status
@@ -122,7 +128,7 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
         author,
         offset: context.utc_offset(),
     };
-    let repo = repo::open(&env, &location).await?;
+    let repo = repo::open_deferred(&env, &location).await?;
     let mut warnings = Vec::new();
     let made = commit(
         &env,
@@ -133,11 +139,34 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
         &mut warnings,
     )
     .await;
+    // Durable before it answers: step 8.
+    let made = match made {
+        Ok(made) => match repo.local.barrier().await {
+            Ok(()) => Ok(made),
+            Err(error) => Err(barrier_failure(&error, &location)),
+        },
+        Err(failure) => Err(failure),
+    };
     repo.close(context).await;
     for warning in warnings {
         context.warn(warning);
     }
     made
+}
+
+/// The failure of a commit whose barrier failed: `io`. Its changeset may or may not be
+/// recorded.
+fn barrier_failure(error: &(dyn std::error::Error + 'static), location: &Location) -> Failure {
+    let mut failure = Failure::system(
+        format!("can't make the commit durable: {error}"),
+        &repo::store_dir(location),
+        error,
+    );
+    failure.hint = Some(
+        "the commit may or may not be recorded: see `urd log`, and commit again if it is not"
+            .to_owned(),
+    );
+    failure
 }
 
 /// The message of the paragraphs `messages`: each without the white space at its end, the
