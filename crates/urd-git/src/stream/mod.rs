@@ -62,9 +62,10 @@
 //!
 //! # Memory
 //!
-//! The reader holds one line at a time, of at most [`MAX_LINE`] bytes, and the buffer of the
-//! input it is given ([`Reader::held`]). Whatever the size of the stream or of its blobs, it
-//! holds no more.
+//! Besides the buffer of the input, which is the caller's, the reader holds one line at a
+//! time, of at most [`MAX_LINE`] bytes, in a buffer that may grow to twice that
+//! ([`Reader::held`] says how much it holds). Whatever the size of the stream or of its
+//! blobs, it holds no more. A message it gives away is the caller's.
 //!
 //! # The law
 //!
@@ -72,7 +73,10 @@
 //! included. Every stream the writer writes is one `git fast-import` reads: the writer writes
 //! only the forms git writes itself (`data <count>`, paths quoted where git quotes them), and
 //! refuses what git would refuse in context (a file command outside a commit, a `feature`
-//! after other commands, a date that is not of the stream's date format).
+//! after other commands, a date that is not of the stream's date format). What the format
+//! says but git may still refuse is written as it is given: a feature or an option git does
+//! not know, a name git refuses in a tree (`.git`, and on Windows the names its file system
+//! can't hold), and the first form of `gpgsig`, which git reads only before 2.51.
 //!
 //! The reader and the writer do not promise the same bytes: a stream read and written again
 //! may differ in its form (a delimited data written with a count, a path quoted where git
@@ -92,9 +96,10 @@
 //!   it reads a command line. So does the reader: they are not commands. (A comment counts as
 //!   a command for the rule that `feature` and `option` come first, as in git.)
 //! - **Stricter**, where git reads what no exporter writes: a mark, a count or a mode with
-//!   something after its digits, a mode of more than its digits' worth, a raw date with spaces
-//!   or a sign where git's `strtoul` would skip them, a NUL in a line, an empty path (which
-//!   git reads as the root of the tree), a path not in the canonical form git's
+//!   something after its digits, a mode whose number git would cut to its last 16 bits, a
+//!   raw date with spaces or a sign where git's `strtoul` would skip them, a NUL in a line, a
+//!   last line with no line feed (git takes it; here it is a stream cut short), an empty path
+//!   (which git reads as the root of the tree), a path not in the canonical form git's
 //!   documentation asks for (no empty, `.` or `..` component). Names that git refuses in a
 //!   tree (`.git`) are not checked here: that is the tree's (see
 //!   [`tree::check`](crate::tree::check)).
