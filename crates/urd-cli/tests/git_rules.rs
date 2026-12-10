@@ -270,9 +270,10 @@ fn a_line_of_git_s_configuration_that_does_not_parse_is_a_warning() {
     );
     assert_eq!(found.global, Some(path("/before")));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
+    // Its name as the code makes it: joined to the home as the variable gives it.
+    let file = Path::new("/home/u").join(".gitconfig");
     assert!(
-        warnings[0].contains(&path("/home/u/.gitconfig").display().to_string())
-            && warnings[0].contains("line 3"),
+        warnings[0].contains(&file.display().to_string()) && warnings[0].contains("line 3"),
         "{warnings:?}"
     );
 }
@@ -403,7 +404,8 @@ fn a_file_of_git_s_that_cannot_be_applied_fails_the_status() {
     assert_eq!(ran.exit, Exit::Error, "{ran:?}");
     let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
     assert_eq!(document["code"], "invalid-config", "{ran:?}");
-    let file = path("/w/.git/info/exclude");
+    // Its name as the code makes it: joined to the top as the working directory gives it.
+    let file = Path::new("/w").join(".git").join("info").join("exclude");
     assert_eq!(document["details"]["file"], file.display().to_string());
     assert_eq!(document["details"]["line"], 2);
 }
