@@ -408,7 +408,7 @@ fn references_peeled() {
         let out = git(&repo)
             .args([
                 "for-each-ref",
-                "--format=%(objectname)%00%(*objectname)%00%(symref)%00%(refname)",
+                "--format=%(objectname)%00%(*objectname)%00%(*objecttype)%00%(symref)%00%(refname)",
             ])
             .stdin(Stdio::null())
             .output()
