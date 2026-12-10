@@ -136,7 +136,7 @@ impl Names {
 }
 
 /// The ref of `key`, from its entry.
-fn decode(key: &[u8], entry: urd_meta::Entry) -> Result<Ref, Error> {
+fn decode(key: &[u8], entry: &urd_meta::Entry) -> Result<Ref, Error> {
     let (head, rules) = decode_ref(key, &entry.value)?;
     Ok(Ref {
         head,
@@ -152,7 +152,7 @@ pub(crate) async fn reference<E: Env, O: ObjectBackend, M: MetaBackend>(
 ) -> Result<Option<Ref>, Error> {
     let key = ref_key(name);
     let read = engine.meta.get(&key).await.map_err(Error::meta)?;
-    read.value.map(|entry| decode(&key, entry)).transpose()
+    read.value.map(|entry| decode(&key, &entry)).transpose()
 }
 
 /// A page of the refs after `after`, of at most `limit`.
@@ -164,7 +164,7 @@ pub(crate) async fn refs<E: Env, O: ObjectBackend, M: MetaBackend>(
     let (page, more) = REFS.page(engine, after, limit).await?;
     let refs = page
         .into_iter()
-        .map(|(name, key, entry)| Ok((name, decode(&key, entry)?)))
+        .map(|(name, key, entry)| Ok((name, decode(&key, &entry)?)))
         .collect::<Result<_, Error>>()?;
     Ok(RefsPage { refs, more })
 }

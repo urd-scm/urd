@@ -268,7 +268,8 @@ fn check_component(component: &str, start: usize) -> Result<(), InvalidRefName> 
         }
         previous = Some(byte);
     }
-    if component.ends_with(".lock") {
+    // A component holds no upper case: its bytes are compared.
+    if component.as_bytes().ends_with(b".lock") {
         return Err(InvalidRefName::Lock { position: start });
     }
     Ok(())
