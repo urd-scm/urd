@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use support::{DIR, Machine, Object, segment_path};
-use urd_env::sim::{CrashMode, DiskFaults, SimEnv};
+use urd_env::sim::{CrashMode, DirSync, DiskFaults, SimEnv};
 use urd_env::{Env, File, Fs, OpenOptions};
 use urd_meta::{LocalMeta, LocalOptions};
 use urd_segstore::{Index, Options, Put, Recovery, SegStore, StoreError, segment};
@@ -346,6 +346,50 @@ fn a_seal_syncs_first_and_a_new_segment_waits_for_the_sync_call() {
     assert_eq!(
         objects_syncs(&between(&machine, "/sync", "/synced")),
         [segment_sync(2), dir_sync()]
+    );
+}
+
+#[test]
+fn the_end_of_a_sealed_segment_is_recorded_only_once_the_next_one_is_durable() {
+    // Segments of two frames of 500 bytes and room for a small one, an index whose store
+    // makes each entry durable at once, and a disk where each directory syncs on its own:
+    // the index's syncs do not make the entry of a new segment durable. The third put seals
+    // the first segment and starts a second, which is not durable yet; the power goes. The
+    // first segment is the last again, and takes a small put: the index must not hold a
+    // record of its end from before.
+    let mut objects: Vec<Object> = (0..3).map(|n| Object::numbered(n, 500)).collect();
+    objects.push(Object::numbered(3, 20));
+    let size =
+        (segment::HEADER_LEN + 2 * objects[0].frame().len() + 2 * objects[3].frame().len()) as u64;
+    let mut machine = Machine::with_dir_sync(8, DiskFaults::default(), DirSync::Own);
+    let first = objects[..3].to_vec();
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta).with_segment_size(size)).await;
+        for object in &first {
+            object.put(&store).await.unwrap();
+        }
+        // Held open until the power goes.
+        std::mem::forget((store, meta));
+    });
+    machine.crash();
+    let fourth = objects[3].clone();
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, report) = open(&env, deferred(&meta).with_segment_size(size)).await;
+        assert_eq!(report.active, Some(1), "{report:?}");
+        fourth.put(&store).await.unwrap();
+        store.sync().await.unwrap();
+        std::mem::forget((store, meta));
+    });
+    machine.crash();
+    let report = machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        open(&env, deferred(&meta).with_segment_size(size)).await.1
+    });
+    assert!(
+        matches!(report.index, urd_segstore::IndexOpen::FromMark { .. }),
+        "{report:?}"
     );
 }
 

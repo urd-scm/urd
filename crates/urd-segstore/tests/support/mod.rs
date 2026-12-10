@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 
-use urd_env::sim::{DiskFaults, Sim, SimBuilder, SimEnv};
+use urd_env::sim::{DirSync, DiskFaults, Sim, SimBuilder, SimEnv};
 use urd_env::{Env, File, Fs, OpenOptions};
 use urd_segstore::{Put, SegStore, StoreError, Stored, segment};
 use urd_types::Hash;
@@ -142,8 +142,14 @@ pub(crate) struct Machine {
 
 impl Machine {
     pub(crate) fn new(seed: u64, faults: DiskFaults) -> Self {
+        Self::with_dir_sync(seed, faults, DirSync::Journal)
+    }
+
+    /// A machine whose disk has `faults`, and whose directory syncs work as `dir_sync` says.
+    pub(crate) fn with_dir_sync(seed: u64, faults: DiskFaults, dir_sync: DirSync) -> Self {
         let mut sim = SimBuilder::new(seed)
             .duration(Duration::from_hours(24))
+            .dir_sync(dir_sync)
             .build();
         let next: Rc<RefCell<Option<Script>>> = Rc::default();
         let done = Rc::new(Cell::new(false));
