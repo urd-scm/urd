@@ -7,20 +7,31 @@
 //! |---|---|
 //! | `config.toml` | the repository's configuration (see [`config`](crate::config)) |
 //! | `store/` | the stores of objects and metadata, the directory `urd-local` owns |
-//! | `wc/` | the files of the working copy: `wc/stat-cache`, what each file looked like when last read, and `wc/clock`, which a status writes to read the file system's clock |
+//! | `wc/` | the files of the working copy: `wc/stat-cache`, what each file looked like when last read; `wc/clock`, which a status writes to read the file system's clock; and `wc/lock`, the lock of the stat cache's save |
 //!
 //! **A repository is whole once the engine's state is made**: `urd init` makes it last,
 //! after the directories and the stores. A `.urd` without it is `incomplete-repository` for
 //! every command but `init`, which finishes it.
 //!
-//! **One command at a time.** Opening the store takes its lock for the whole command; a
-//! command waits up to [`LOCK_WAIT`] for it, then fails with `in-use`. A command closes the
-//! repository before it answers, so that the lock is free when it does.
+//! **A command that writes runs alone; commands that only read run together.** Opening the
+//! store takes its lock for the whole command: alone for `init` and `commit`, shared for the
+//! others, so that any number of commands that only read run at once, and none while one
+//! writes. A command waits up to [`LOCK_WAIT`] for the lock, then fails with `in-use`; one
+//! that only reads and finds the store left by a crash waits up to as long again, to repair
+//! it alone (see `urd-local`). A command closes the repository before it answers, so that
+//! the lock is free when it does. The lock keeps no queue: commands that only read, if they
+//! keep coming, can make a commit wait.
 //!
 //! **A command that only reads opens the store for reading** ([`open_reading`]): `status`,
 //! `diff`, `log`, `show`, `cat` and `ls`. Once the store was closed cleanly, such a command
 //! writes no byte to it and syncs nothing; after a crash, it repairs the store first, as
 //! [`open`] would. Only `init` and `commit` open it for writing.
+//!
+//! **The stat cache is saved under its own lock**, `wc/lock`, taken alone and tried once,
+//! never waited for ([`save_stat_cache`]): several statuses at once may each want to save
+//! it, and its save goes through one file beside it. A status that finds the lock held
+//! saves nothing and says nothing: the other is saving a cache just as good, and at worst
+//! the next status reads a few files more. A commit saves it the same way.
 
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
@@ -33,7 +44,7 @@ use urd_engine::{
     ChangesetRefusal, Engine, Error as EngineError, MAX_LISTING, OpenError as EngineOpenError,
     Refusal, RepoApi, Workspace, WorkspaceName,
 };
-use urd_env::Env;
+use urd_env::{Env, Fs, LockKind};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
 use urd_meta::MetaBackend;
 use urd_types::id::{ChangesetId, TreeId};
@@ -57,9 +68,12 @@ pub const WC_DIR: &str = "wc";
 pub const STAT_CACHE_FILE: &str = "stat-cache";
 
 /// The clock file, in [`WC_DIR`]: a status that reads files written just before writes it,
-/// and reads back its time, the file system's clock (see `urd-wc`). It is the only file of
-/// `.urd` a status writes besides the stat cache.
+/// and reads back its time, the file system's clock (see `urd-wc`). With the stat cache and
+/// the lock of its save, it is all of `.urd` that a status may write.
 pub const CLOCK_FILE: &str = "clock";
+
+/// The lock of the save of the stat cache, in [`WC_DIR`].
+pub const STAT_CACHE_LOCK: &str = "lock";
 
 /// How long a command waits for the lock of the store, when another command holds it.
 pub const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -111,7 +125,8 @@ pub async fn open<E: Env>(
 
 /// Opens the repository at `location` for reading only, for a command that writes nothing
 /// to the store: after a clean close it writes no byte and syncs nothing, and after a crash
-/// it repairs the store first (see `urd-local`). The lock is taken all the same.
+/// it repairs the store first (see `urd-local`). The lock is taken shared, with the other
+/// commands that only read; to repair, alone.
 ///
 /// # Errors
 ///
@@ -186,7 +201,7 @@ pub struct Scanned {
 /// `urd commit`. The stat cache is loaded first, and saved after if the status gained
 /// something by it ([`StatCache::gains_over`]: not for files that have not settled, which
 /// the next status reads again anyway, unless the file system's clock, taken from
-/// [`CLOCK_FILE`], vouches for them):
+/// [`CLOCK_FILE`], vouches for them), under its lock, tried once ([`save_stat_cache`]):
 /// a save that fails is a warning, pushed to `warnings`, as the next status only reads more
 /// files for it.
 ///
@@ -246,13 +261,8 @@ pub async fn scan_against<E: Env, A: RepoApi>(
         StatusError::Io { path, error } => Failure::io("can't read", Some(&path), &error),
         StatusError::Base(error) => engine_failure(&error, location),
     })?;
-    if cache.gains_over(&loaded, options.settle())
-        && let Err(error) = cache.save(env, &path).await
-    {
-        warnings.push(format!(
-            "can't save the stat cache {}: {error}: the next status reads the files again",
-            path.display()
-        ));
+    if cache.gains_over(&loaded, options.settle()) {
+        save_stat_cache(env, location, &cache, warnings).await;
     }
     Ok(status)
 }
@@ -260,6 +270,45 @@ pub async fn scan_against<E: Env, A: RepoApi>(
 /// The file of the stat cache of the working copy at `location`.
 pub fn stat_cache(location: &Location) -> PathBuf {
     wc_dir(location).join(STAT_CACHE_FILE)
+}
+
+/// The lock of the save of the stat cache of the working copy at `location`.
+pub fn stat_cache_lock(location: &Location) -> PathBuf {
+    wc_dir(location).join(STAT_CACHE_LOCK)
+}
+
+/// Saves `cache` as the stat cache of the working copy at `location`, under the cache's
+/// lock, taken alone and tried once. If another command holds it, it saves nothing and says
+/// nothing: the other saves a cache just as good. A save that fails is a warning, pushed to
+/// `warnings`, as the next status only reads more files for it.
+pub async fn save_stat_cache<E: Env>(
+    env: &E,
+    location: &Location,
+    cache: &StatCache,
+    warnings: &mut Vec<String>,
+) {
+    let path = stat_cache(location);
+    let lock = stat_cache_lock(location);
+    let (fs, at) = (env.fs().clone(), lock.clone());
+    let failed = match env
+        .blocking(move || fs.try_lock(&at, LockKind::Exclusive))
+        .await
+    {
+        Ok(Some(held)) => {
+            let saved = cache.save(env, &path).await;
+            drop(held);
+            saved.err().map(|error| error.to_string())
+        }
+        // Another command is saving it.
+        Ok(None) => None,
+        Err(error) => Some(format!("can't take its lock {}: {error}", lock.display())),
+    };
+    if let Some(error) = failed {
+        warnings.push(format!(
+            "can't save the stat cache {}: {error}: the next status reads the files again",
+            path.display()
+        ));
+    }
 }
 
 /// The tree of a changeset, read through the engine's interface one directory at a time:

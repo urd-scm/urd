@@ -134,7 +134,8 @@
 //!
 //! Only a command that needs the repository looks for it, with
 //! [`Context::repository`]. Finding it opens nothing. What `.urd` holds, and how a command
-//! opens it, is in [`repo`]: one command at a time holds a repository open.
+//! opens it, is in [`repo`]: a command that writes holds a repository open alone, and
+//! commands that only read hold it together.
 //!
 //! # The commands
 //!
