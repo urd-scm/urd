@@ -1,5 +1,6 @@
 //! The cache file: a shortcut, never a source of truth. Missing, cut short, damaged or
-//! foreign, it is an empty cache; a crash while it is saved leaves the old one or the new.
+//! foreign, it is an empty cache; a save syncs nothing, and a crash while it is saved leaves
+//! the old one or the new, or after a power cut, also none, of another boot all the same.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,10 +12,11 @@ mod support;
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use urd_env::sim::{DiskFaults, SimBuilder, SimEnv};
 use urd_env::{Env, File, Fs, OpenOptions};
-use urd_wc::{Bug, ExcludeNothing, StatCache};
+use urd_wc::{Bug, ExcludeNothing, Options, StatCache};
 
 use support::{Machine, Wc, base, file, in_sim, sim_wc, with_real_wc};
 
@@ -92,12 +94,13 @@ async fn damage_is_an_empty_cache<E: Env>(wc: &Wc<E>) {
         assert!(loaded.is_empty(), "{what}: {} entries", loaded.len());
     }
 
-    // With the deliberate bug, a file cut short keeps what came before the cut.
+    // With the deliberate bug, a file cut short keeps the blocks before the cut: the root's,
+    // of `a`, not that of `d`.
     put(&wc.env, &path, &good[..good.len() - 40]);
     let partial = StatCache::load_with_bug(&wc.env, &path, Bug::TrustDamagedCache)
         .await
         .unwrap();
-    assert_eq!(partial.len(), 2);
+    assert_eq!(partial.len(), 1);
 }
 
 #[test]
@@ -134,62 +137,169 @@ fn only_a_disk_error_is_an_error() {
     });
 }
 
-/// What `load` finds after the power is cut `steps` steps into a save of a new cache over
-/// an old one, with `bug`; and the two caches.
-fn crash_during_save(steps: u64, bug: Bug) -> (StatCache, StatCache, StatCache) {
+/// What happened to a save of a new cache over an old one that the system had written back,
+/// cut `steps` steps into it by a power cut (`power`) or by a restart of the process alone:
+/// the two caches, what `load` found after, and what a status with it then read and
+/// trusted of the files of the working copy, all unchanged since the old one.
+struct Cut {
+    old: StatCache,
+    new: StatCache,
+    found: StatCache,
+    /// Whether the cache found was read in the machine's boot of the status after.
+    same_boot: bool,
+    read: u64,
+    trusted: u64,
+}
+
+/// A working copy at `/wc` whose files settle in a second.
+fn quick_wc(env: SimEnv) -> Wc<SimEnv> {
+    let mut wc = sim_wc(env);
+    wc.options = Options::default().with_settle(Duration::from_secs(1));
+    wc
+}
+
+fn cut_during_save(steps: u64, power: bool) -> Cut {
     let mut machine = Machine::new(SimBuilder::new(steps));
     let path = PathBuf::from("/wc/.urd/cache");
     let at = path.clone();
     let (old, new) = machine.run(move |env: SimEnv| async move {
-        let wc = sim_wc(env);
+        let wc = quick_wc(env);
         wc.mkdir(".urd");
-        let old = some_cache(&wc).await;
+        // Long ago, and written back by the system: the files settle, and the cache of them.
+        let settle = || async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            support::sync_tree(wc.env.fs(), Path::new("/")).unwrap();
+        };
+        for path in ["a", "d/b", "d/c"] {
+            wc.write(path, path.as_bytes());
+        }
+        settle().await;
+        let mut old = StatCache::new();
+        wc.status(&base(&[]), &ExcludeNothing, &mut old).await;
         old.save(&wc.env, &at).await.unwrap();
         wc.write("e", b"e");
+        settle().await;
         let mut new = old.clone();
         wc.status(&base(&[]), &ExcludeNothing, &mut new).await;
-        assert_ne!(new, old);
+        assert_eq!((old.len(), new.len()), (3, 4));
         (old, new)
     });
-    // Slow syncs, so that the save spans several steps of the simulation.
+    // Slow operations, so that the save spans several steps of the simulation.
     machine.set_faults(DiskFaults {
-        min_sync_latency: std::time::Duration::from_millis(25),
-        max_sync_latency: std::time::Duration::from_millis(25),
+        min_latency: Duration::from_millis(5),
+        max_latency: Duration::from_millis(5),
         ..DiskFaults::default()
     });
     let (saving, at) = (new.clone(), path.clone());
     machine.start(move |env: SimEnv| async move {
-        saving.save_with_bug(&env, &at, bug).await.unwrap();
+        saving.save(&env, &at).await.unwrap();
     });
     for _ in 0..steps {
         machine.sim.step().unwrap();
     }
-    machine.crash();
-    let found =
-        machine.run(move |env: SimEnv| async move { StatCache::load(&env, &path).await.unwrap() });
-    (old, new, found)
+    if power {
+        machine.crash();
+    } else {
+        machine.sim.restart(support::HOST).unwrap();
+    }
+    machine.set_faults(DiskFaults::default());
+    let (found, same_boot, stats) = machine.run(move |env: SimEnv| async move {
+        let found = StatCache::load(&env, &path).await.unwrap();
+        let wc = quick_wc(env);
+        let mut cache = found.clone();
+        let status = wc.status(&base(&[]), &ExcludeNothing, &mut cache).await;
+        (
+            found.clone(),
+            found.boot() == wc.env.boot().ok(),
+            status.stats,
+        )
+    });
+    Cut {
+        old,
+        new,
+        found,
+        same_boot,
+        read: stats.read,
+        trusted: stats.trusted,
+    }
 }
 
 #[test]
-fn a_crash_during_a_save_leaves_the_old_cache_or_the_new() {
+fn a_power_cut_during_a_save_leaves_the_old_cache_the_new_or_none_and_none_vouches() {
+    let (mut old, mut new, mut none) = (false, false, false);
+    for steps in 0..16 {
+        let cut = cut_during_save(steps, true);
+        let found = &cut.found;
+        assert!(
+            *found == cut.old || *found == cut.new || found.is_empty(),
+            "after {steps} steps"
+        );
+        // Whatever the file holds, it is of another boot, and vouches for nothing.
+        assert!(!cut.same_boot, "after {steps} steps");
+        assert_eq!((cut.read, cut.trusted), (4, 0), "after {steps} steps");
+        old |= *found == cut.old;
+        new |= *found == cut.new;
+        none |= found.is_empty();
+    }
+    assert!(old && new, "the cuts fell on both sides of the rename");
+    println!("seen: the old cache {old}, the new {new}, none {none}");
+}
+
+#[test]
+fn a_crash_of_the_process_during_a_save_leaves_the_old_cache_or_the_new() {
     let mut seen = (false, false);
-    for steps in 0..12 {
-        let (old, new, found) = crash_during_save(steps, Bug::None);
-        assert!(found == old || found == new, "after {steps} steps");
-        seen.0 |= found == old;
-        seen.1 |= found == new;
+    for steps in 0..16 {
+        let cut = cut_during_save(steps, false);
+        assert!(
+            cut.found == cut.old || cut.found == cut.new,
+            "after {steps} steps"
+        );
+        // The same boot: it vouches for the files it describes, all unchanged.
+        assert!(cut.same_boot);
+        assert_eq!(cut.read + cut.trusted, 4, "after {steps} steps");
+        assert!(cut.trusted >= 3, "after {steps} steps: {}", cut.trusted);
+        seen.0 |= cut.found == cut.old;
+        seen.1 |= cut.found == cut.new;
     }
     assert_eq!(
         seen,
         (true, true),
-        "the crashes fell on both sides of the rename"
+        "the cuts fell on both sides of the save"
     );
-    let lost = (0..12).any(|steps| {
-        let (old, new, found) = crash_during_save(steps, Bug::SaveWithoutSync);
-        found != old && found != new
+}
+
+/// A save makes no sync: neither of its file nor of its directory.
+#[test]
+fn a_save_syncs_nothing() {
+    let mut machine = Machine::new(SimBuilder::new(1));
+    let cache = machine.run(|env: SimEnv| async move {
+        let wc = sim_wc(env);
+        wc.mkdir(".urd");
+        some_cache(&wc).await
     });
+    let start = machine.sim.trace().events().len();
+    let saved = cache.clone();
+    machine.run(move |env: SimEnv| async move {
+        saved.save(&env, Path::new("/wc/.urd/cache")).await.unwrap();
+    });
+    let events: Vec<String> = machine.sim.trace().events()[start..]
+        .iter()
+        .map(|event| event.detail.replace('\\', "/"))
+        .collect();
     assert!(
-        lost,
-        "a save that doesn't sync before its rename went unseen"
+        events.iter().all(|event| !event.starts_with("sync")),
+        "{events:#?}"
     );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.starts_with("rename /wc/.urd/cache.tmp /wc/.urd/cache ")),
+        "{events:#?}"
+    );
+    let loaded = machine.run(|env: SimEnv| async move {
+        StatCache::load(&env, Path::new("/wc/.urd/cache"))
+            .await
+            .unwrap()
+    });
+    assert_eq!(loaded, cache);
 }
