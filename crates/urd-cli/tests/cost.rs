@@ -18,6 +18,7 @@ use std::time::Duration;
 use support::spy::{Spy, Trick};
 use support::{identity, init, mkdir, urd};
 use urd_cli::commands::commit::{self, What};
+use urd_cli::git::IgnoreRules;
 use urd_cli::repository::Location;
 use urd_cli::{Exit, repo};
 use urd_engine::{MAX_CALL_BYTES, MAX_ITEMS};
@@ -124,7 +125,7 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
             let opened = repo::open(&env, &location).await.unwrap();
             let spy = Spy::new(&opened.engine, Trick::None);
             let mut warnings = Vec::new();
-            let scanned = repo::scan(&env, &spy, &location, &mut warnings)
+            let scanned = repo::scan(&env, &spy, &location, &IgnoreRules::urd(), &mut warnings)
                 .await
                 .unwrap();
             opened.local.close().await.unwrap();
@@ -252,7 +253,8 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
                 offset: Some(0),
             };
             let mut warnings = Vec::new();
-            let made = commit::commit(&env, &spy, &location, &w, what, &mut warnings).await;
+            let rules = IgnoreRules::urd();
+            let made = commit::commit(&env, &spy, &location, &w, what, &rules, &mut warnings).await;
             made.unwrap();
             mark(&env, "close").await;
             opened.local.close().await.unwrap();
@@ -428,9 +430,12 @@ async fn status_listings<E: Env>(
     let opened = repo::open_reading(env, location).await.unwrap();
     let spy = Spy::new(&opened.engine, Trick::None);
     let mut warnings = Vec::new();
+    let rules = IgnoreRules::urd();
     let status = match base {
-        Some(base) => repo::scan_against(env, &spy, location, Some(base), &mut warnings).await,
-        None => repo::scan(env, &spy, location, &mut warnings)
+        Some(base) => {
+            repo::scan_against(env, &spy, location, Some(base), &rules, &mut warnings).await
+        }
+        None => repo::scan(env, &spy, location, &rules, &mut warnings)
             .await
             .map(|scanned| scanned.status),
     };
@@ -563,7 +568,17 @@ async fn commit_with_spy<E: Env>(
         },
         offset: Some(0),
     };
-    let made = commit::commit(env, &spy, location, &location.top, what, &mut warnings).await;
+    let rules = IgnoreRules::urd();
+    let made = commit::commit(
+        env,
+        &spy,
+        location,
+        &location.top,
+        what,
+        &rules,
+        &mut warnings,
+    )
+    .await;
     opened.local.close().await.unwrap();
     made.unwrap();
     spy.calls()

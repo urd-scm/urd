@@ -109,7 +109,6 @@
 //! | `io` | 1 | the system failed to read or write something |
 //! | `incomplete-repository` | 1 | the repository's making did not finish: `urd init` run again finishes it |
 //! | `already-a-repository` | 1 | `init` where a whole repository is |
-//! | `inside-repository` | 1 | `init` inside the working copy of another repository |
 //! | `in-use` | 4 | another command held the repository's lock for the whole wait, 5 seconds (up to twice that for a command that only reads and finds the repository left by a crash) |
 //! | `unknown-format` | 1 | a later version made the repository |
 //! | `damaged-repository` | 1 | the repository holds something wrong, or lacks a part it must have |
@@ -140,7 +139,9 @@
 //! # The commands
 //!
 //! - `urd init [DIR]` makes a repository whose working copy is `DIR`, or the working
-//!   directory; run again after a crash, it finishes it (see [`commands::init`]).
+//!   directory, anywhere, inside another working copy too; run again after a crash, it
+//!   finishes it. In a git checkout the repository follows git's ignore rules, and git
+//!   leaves `.urd` out (see [`commands::init`]).
 //! - `urd status` lists the files that differ from the head of the workspace, and what
 //!   can't be tracked; it is computed whole, never paged (see [`commands::status`]).
 //! - `urd commit -m <MESSAGE>...` records every change of the working copy as a changeset,
@@ -174,10 +175,13 @@
 //! Windows, `%APPDATA%\urd\config.toml`. A file larger than 1 MiB is not valid.
 //!
 //! The keys are `user.name` and `user.email`, and the variables `URD_USER_NAME` and
-//! `URD_USER_EMAIL` win over both files. A key that this version does not know is a
-//! warning, with the file, the line and the key. The configuration is read only by a
-//! command that needs it ([`Context::config`], [`Context::identity`]), and nothing is
-//! guessed from the system: no login name, no host name.
+//! `URD_USER_EMAIL` win over both files; and `ignore.git`, `true` for a status that follows
+//! git's ignore rules too (`.gitignore` files, git's own exclusions and the user's global
+//! file: see [`git`]), which `urd init` sets in a git checkout. A key that this version does
+//! not know is a warning, with the file, the line and the key. The configuration is read
+//! only by a command that needs it ([`Context::config`], [`Context::identity`],
+//! [`Context::ignore_rules`]), and nothing is guessed from the system: no login name, no
+//! host name.
 //!
 //! # Revisions
 //!
@@ -213,6 +217,7 @@ pub mod commands;
 pub mod config;
 pub mod context;
 pub mod failure;
+pub mod git;
 pub mod output;
 pub mod patch;
 pub mod repo;

@@ -58,6 +58,7 @@ use urd_wc::{Change, FileState, VerifyError, read_verified};
 use crate::commands::status::{problem_entry, problem_line, system_path};
 use crate::context::Context;
 use crate::failure::{Details, Failure, WorkspaceEntry};
+use crate::git::IgnoreRules;
 use crate::output::{Answer, Document};
 use crate::repo::{self, FAULT_HINT, engine_failure, for_person};
 use crate::repository::Location;
@@ -123,6 +124,7 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
     let message = message_of(messages)?;
     let author = context.identity().await?;
     let location = context.repository().await?;
+    let rules = context.ignore_rules().await?;
     let env = context.env().clone();
     let what = What {
         message,
@@ -137,6 +139,7 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
         &location,
         context.cwd(),
         what,
+        &rules,
         &mut warnings,
     )
     .await;
@@ -211,8 +214,8 @@ pub struct What {
 }
 
 /// Records every change of the working copy at `location` through `api`, as the steps 3 to
-/// 8 of the [module documentation](self) say; for a call in `cwd`. Warnings go to
-/// `warnings`.
+/// 8 of the [module documentation](self) say, its status following `rules`; for a call in
+/// `cwd`. Warnings go to `warnings`.
 ///
 /// # Errors
 ///
@@ -223,9 +226,10 @@ pub async fn commit<E: Env, A: RepoApi>(
     location: &Location,
     cwd: &Path,
     what: What,
+    rules: &IgnoreRules,
     warnings: &mut Vec<String>,
 ) -> Result<Commit, Failure> {
-    let scanned = repo::scan(env, api, location, warnings).await?;
+    let scanned = repo::scan(env, api, location, rules, warnings).await?;
     let Workspace { head, version } = scanned.workspace;
     let status = scanned.status;
     if !status.problems.is_empty() {

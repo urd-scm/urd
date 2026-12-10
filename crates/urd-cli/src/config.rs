@@ -1,10 +1,17 @@
 //! Configuration: two files in TOML, the user's and the repository's, and variables that
 //! win over both.
 //!
-//! Only the identity is configured for now: `user.name` and `user.email`. A key that this
-//! version does not know is a warning, not a failure, as a newer version may have written
-//! it. Nothing is ever guessed from the system: no login, no host name. A wrong name in
-//! history is worse than a step of setup.
+//! The keys:
+//!
+//! | Key | Type | What |
+//! |---|---|---|
+//! | `user.name` | string | who records changes: the name |
+//! | `user.email` | string | who records changes: the email |
+//! | `ignore.git` | boolean | whether a status follows git's ignore rules too (see [`crate::git`]): `.gitignore` files after `.urdignore` in each directory, git's own exclusions, then the user's global file. `urd init` sets it in the repository's file when the working copy is a git checkout; set or remove it by hand to change that |
+//!
+//! A key that this version does not know is a warning, not a failure, as a newer version may
+//! have written it. Nothing is ever guessed from the system: no login, no host name. A wrong
+//! name in history is worse than a step of setup.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,6 +41,9 @@ pub const USER_EMAIL_VAR: &str = "URD_USER_EMAIL";
 pub const USER_NAME: &str = "user.name";
 /// The key of the user's email.
 pub const USER_EMAIL: &str = "user.email";
+
+/// The key that says whether a status follows git's ignore rules.
+pub const IGNORE_GIT: &str = "ignore.git";
 
 /// The user's file of configuration, or `None` if the variables name none.
 ///
@@ -68,6 +78,8 @@ pub struct Settings {
     pub user_name: Option<String>,
     /// `user.email`.
     pub user_email: Option<String>,
+    /// `ignore.git`.
+    pub ignore_git: Option<bool>,
 }
 
 /// Where the value of a setting came from.
@@ -90,9 +102,9 @@ impl std::fmt::Display for Source {
 
 /// The value of a setting, and where it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Setting {
+pub struct Setting<T = String> {
     /// The value.
-    pub value: String,
+    pub value: T,
     /// Where it came from.
     pub source: Source,
 }
@@ -105,6 +117,8 @@ pub struct Config {
     pub user_name: Option<Setting>,
     /// `user.email`.
     pub user_email: Option<Setting>,
+    /// `ignore.git`.
+    pub ignore_git: Option<Setting<bool>>,
     /// The user's file, read or not: where an identity belongs.
     pub user_file: Option<PathBuf>,
 }
@@ -125,6 +139,7 @@ pub async fn load<E: Env>(
     let mut config = Config {
         user_name: None,
         user_email: None,
+        ignore_git: None,
         user_file: user.map(Path::to_path_buf),
     };
     let mut warnings = Vec::new();
@@ -149,6 +164,12 @@ pub async fn load<E: Env>(
         if let Some(value) = settings.user_email {
             config.user_email = Some(from(value));
         }
+        if let Some(value) = settings.ignore_git {
+            config.ignore_git = Some(Setting {
+                value,
+                source: Source::File(file.to_path_buf()),
+            });
+        }
     }
     for (name, setting) in [
         (USER_NAME_VAR, &mut config.user_name),
@@ -165,6 +186,13 @@ pub async fn load<E: Env>(
 }
 
 impl Config {
+    /// Whether a status follows git's ignore rules: `ignore.git` is set, to `true`.
+    pub fn follows_git_rules(&self) -> bool {
+        self.ignore_git
+            .as_ref()
+            .is_some_and(|setting| setting.value)
+    }
+
     /// Who the user is: the name and the email, each one line of text, not blank.
     ///
     /// # Errors
@@ -254,7 +282,7 @@ pub async fn read<E: Env>(env: &E, file: &Path) -> Result<Option<Vec<u8>>, Failu
 }
 
 /// What reading a file of configuration found.
-enum Read {
+pub(crate) enum Read {
     Missing,
     TooLarge,
     Bytes(Vec<u8>),
@@ -262,7 +290,7 @@ enum Read {
 
 /// Reads `path` up to one byte past [`MAX_FILE_LEN`], so that a file that grows while it
 /// is read is still caught.
-fn read_capped<F: Fs>(fs: &F, path: &Path) -> io::Result<Read> {
+pub(crate) fn read_capped<F: Fs>(fs: &F, path: &Path) -> io::Result<Read> {
     let file = match fs.open(path, &OpenOptions::read_only()) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Read::Missing),
@@ -308,6 +336,34 @@ pub fn parse(file: &Path, bytes: &[u8]) -> Result<(Settings, Vec<String>), Failu
     let mut unknown: Vec<(usize, String)> = Vec::new();
     for (key, value) in table.get_ref() {
         let name: &str = key.get_ref();
+        if name == "ignore" {
+            let DeValue::Table(ignore) = value.get_ref() else {
+                return Err(wrong_type(
+                    file,
+                    text,
+                    "ignore",
+                    "a table",
+                    value.span().start,
+                ));
+            };
+            for (key, value) in ignore {
+                if key.get_ref() != "git" {
+                    unknown.push((key.span().start, format!("ignore.{}", key.get_ref())));
+                    continue;
+                }
+                let DeValue::Boolean(follows) = value.get_ref() else {
+                    return Err(wrong_type(
+                        file,
+                        text,
+                        IGNORE_GIT,
+                        "true or false",
+                        value.span().start,
+                    ));
+                };
+                settings.ignore_git = Some(*follows);
+            }
+            continue;
+        }
         if name != "user" {
             unknown.push((key.span().start, name.to_owned()));
             continue;
@@ -350,6 +406,12 @@ pub fn parse(file: &Path, bytes: &[u8]) -> Result<(Settings, Vec<String>), Failu
     Ok((settings, warnings))
 }
 
+/// Whether the TOML `text` sets the key `name` at its top: a table or a value.
+pub(crate) fn sets(text: &str, name: &str) -> bool {
+    DeTable::parse(text)
+        .is_ok_and(|table| table.get_ref().iter().any(|(key, _)| key.get_ref() == name))
+}
+
 fn wrong_type(file: &Path, text: &str, key: &str, kind: &str, at: usize) -> Failure {
     invalid_config(
         file,
@@ -359,7 +421,9 @@ fn wrong_type(file: &Path, text: &str, key: &str, kind: &str, at: usize) -> Fail
     )
 }
 
-fn invalid_config(
+/// The failure of the file of configuration `file`, at the line and column `at` if one place
+/// is at fault, of the value of `key` if one is: `why`.
+pub(crate) fn invalid_config(
     file: &Path,
     at: Option<(usize, usize)>,
     key: Option<String>,
@@ -383,7 +447,7 @@ fn invalid_config(
 
 /// The line and the column, both from 1, of the byte `offset` of `text`; the column counts
 /// characters.
-fn line_column(text: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn line_column(text: &str, offset: usize) -> (usize, usize) {
     let mut offset = offset.min(text.len());
     while !text.is_char_boundary(offset) {
         offset -= 1;

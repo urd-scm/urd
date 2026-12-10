@@ -826,7 +826,10 @@ fn a_status_with_git_s_rules_leaves_out_what_git_status_leaves_out() {
              {files} files, in {cases_left_out} of the cases"
         );
         // The cases reach the rules: files are left out in many, and kept in many.
-        assert!(cases_left_out * 2 >= CASES as usize, "{cases_left_out} cases");
+        assert!(
+            cases_left_out * 2 >= CASES as usize,
+            "{cases_left_out} cases"
+        );
         assert!(
             left_out * 8 >= files && left_out * 8 <= files * 7,
             "{left_out} of {files}"

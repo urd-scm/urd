@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use support::{Ran, answered, identity, in_sim, init, line, no_vars, on_real, urd, write};
 use urd_cli::Exit;
+use urd_cli::git::IgnoreRules;
 use urd_cli::repo::{self, LOCK_WAIT};
 use urd_cli::repository::Location;
 use urd_env::sim::{DiskFaults, SimBuilder, SimEnv};
@@ -181,9 +182,15 @@ fn several_statuses_at_once_answer_the_same_and_leave_a_whole_cache() {
         assert_eq!(cache.len(), 20);
         let opened = repo::open_reading(&env, &location).await.unwrap();
         let mut warnings = Vec::new();
-        let scanned = repo::scan(&env, &opened.engine, &location, &mut warnings)
-            .await
-            .unwrap();
+        let scanned = repo::scan(
+            &env,
+            &opened.engine,
+            &location,
+            &IgnoreRules::urd(),
+            &mut warnings,
+        )
+        .await
+        .unwrap();
         opened.local.close().await.unwrap();
         assert_eq!(warnings, Vec::<String>::new());
         (ran, scanned.status.stats)

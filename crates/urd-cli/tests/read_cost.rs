@@ -26,6 +26,7 @@ use support::{identity, in_sim, init, no_vars, urd};
 use urd_cli::cli::{LogArgs, LsArgs};
 use urd_cli::commands::diff::{self, Asked};
 use urd_cli::commands::{PERSON_PAGE, log, ls};
+use urd_cli::git::IgnoreRules;
 use urd_cli::repository::Location;
 use urd_cli::{Exit, Parts, repo};
 use urd_engine::Engine;
@@ -250,6 +251,7 @@ fn diff_and_ls_read_what_differs_and_what_they_give() {
                 Path::new("/w"),
                 sides,
                 &asked,
+                &IgnoreRules::urd(),
                 &mut Parts::new(&mut out),
                 &mut warnings,
             )
@@ -273,6 +275,7 @@ fn diff_and_ls_read_what_differs_and_what_they_give() {
                 Path::new("/w"),
                 sides,
                 &asked,
+                &IgnoreRules::urd(),
                 &mut warnings,
             )
             .await
@@ -344,9 +347,16 @@ fn a_status_reads_each_node_of_its_base_once() {
         counted!(&env, |engine, location| {
             let spy = Spy::new(&engine, Trick::None);
             let mut warnings = Vec::new();
-            let status = repo::scan_against(&env, &spy, &location, Some(head), &mut warnings)
-                .await
-                .unwrap();
+            let status = repo::scan_against(
+                &env,
+                &spy,
+                &location,
+                Some(head),
+                &IgnoreRules::urd(),
+                &mut warnings,
+            )
+            .await
+            .unwrap();
             (spy.calls(), status.changes.len())
         })
     });

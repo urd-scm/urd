@@ -6,15 +6,18 @@
 //! engine (see [`repo::scan`]). The stat cache spares reading the files that it can vouch
 //! for, and listing the directories of the head's tree that it found level with the
 //! working copy; it is saved again if the status gained something by it. A file that is
-//! ignored (see `urd-wc`) is left out, unless the head holds it.
+//! ignored (see `urd-wc`) is left out, unless the head holds it: by `.urdignore` files, and
+//! where the configuration says so (`ignore.git`), by git's rules too (see
+//! [`git`](crate::git)), whose files outside the tree are read at each status.
 //!
 //! **Not paged.** A status is computed whole, and can't be taken up again where it stopped:
 //! the files may move between two calls. A working copy with many changes gives a long
 //! answer.
 //!
 //! The answer lists the changes in the order of paths, then the problems: entries that
-//! can't be tracked (a socket, a name that is not UTF-8, a file too large) and ignore files
-//! that can't be applied. It exits with 0 whatever it finds.
+//! can't be tracked (a socket, a name that is not UTF-8, a file too large), ignore files
+//! that can't be applied, and directories that hold a repository of their own, which
+//! nothing leaves out. It exits with 0 whatever it finds.
 
 use std::ffi::OsStr;
 use std::io;
@@ -82,7 +85,9 @@ pub struct ProblemEntry {
     /// Whether `path` is its name exactly: `false` if the name is not UTF-8.
     pub exact: bool,
     /// What is wrong, as a word: `not-utf8`, `invalid-name`, `special`,
-    /// `link-target-not-utf8`, `too-large`, `busy`, `ignore-not-utf8`, `ignore-too-large`.
+    /// `link-target-not-utf8`, `too-large`, `busy`, `ignore-not-utf8`, `ignore-too-large`,
+    /// `nested-repository` (a directory that holds a repository of its own, which nothing
+    /// leaves out: not looked into).
     pub problem: &'static str,
     /// Of `too-large` and `ignore-too-large`: the size of the file, in bytes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,10 +127,11 @@ impl Answer for Status {
 /// ([`repo::open_reading`]); `io` if a file or a directory of the working copy can't be read.
 pub async fn run<E: Env>(context: &mut Context<E>) -> Result<Status, Failure> {
     let location = context.repository().await?;
+    let rules = context.ignore_rules().await?;
     let env = context.env().clone();
     let repo = repo::open_reading(&env, &location).await?;
     let mut warnings = Vec::new();
-    let scanned = repo::scan(&env, &repo.engine, &location, &mut warnings).await;
+    let scanned = repo::scan(&env, &repo.engine, &location, &rules, &mut warnings).await;
     repo.close(context).await;
     for warning in warnings {
         context.warn(warning);
@@ -253,6 +259,7 @@ pub fn problem_entry(problem: &Problem) -> ProblemEntry {
         ProblemKind::Busy => ("busy", None, None),
         ProblemKind::IgnoreNotUtf8 => ("ignore-not-utf8", None, None),
         ProblemKind::IgnoreTooLarge { size } => ("ignore-too-large", Some(size), None),
+        ProblemKind::NestedRepository => ("nested-repository", None, None),
         // A kind of a later `urd-wc`: its words come with it.
         _ => ("other", None, None),
     };

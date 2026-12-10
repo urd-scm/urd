@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use support::{identity, init, mkdir, no_vars, urd, write};
+use urd_cli::git::IgnoreRules;
 use urd_cli::repository::Location;
 use urd_cli::{Exit, repo};
 use urd_env::sim::{EventKind, SimBuilder, SimEnv, Trace};
@@ -145,9 +146,15 @@ fn a_status_saves_the_stat_cache_only_when_it_gains_something() {
             let location = Location::of_top(w);
             let opened = repo::open_reading(&env, &location).await.unwrap();
             let mut warnings = Vec::new();
-            let scanned = repo::scan(&env, &opened.engine, &location, &mut warnings)
-                .await
-                .unwrap();
+            let scanned = repo::scan(
+                &env,
+                &opened.engine,
+                &location,
+                &IgnoreRules::urd(),
+                &mut warnings,
+            )
+            .await
+            .unwrap();
             opened.local.close().await.unwrap();
             (answers, scanned.status.stats)
         })

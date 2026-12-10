@@ -57,6 +57,7 @@ use urd_wc::{
 
 use crate::context::Context;
 use crate::failure::{Details, Failure, io_kind};
+use crate::git::IgnoreRules;
 use crate::repository::Location;
 
 /// The directory of the stores, in `.urd`.
@@ -224,16 +225,19 @@ pub struct Scanned {
 /// [`CLOCK_FILE`], vouches for them), under its lock, tried once ([`save_stat_cache`]):
 /// a save that fails is a warning, pushed to `warnings`, as the next status only reads more
 /// files for it. The cache records which directories are level with the head, so that the
-/// next status lists nothing of the head's tree there.
+/// next status lists nothing of the head's tree there. The status follows `rules`: with
+/// git's, it reads git's files outside the tree first ([`IgnoreRules::options`]).
 ///
 /// # Errors
 ///
 /// `io` if the cache or the working copy can't be read, or if a store fails;
-/// `damaged-repository` if the engine finds the repository damaged.
+/// `damaged-repository` if the engine finds the repository damaged; `invalid-config` if
+/// one of git's files can't be applied.
 pub async fn scan<E: Env, A: RepoApi>(
     env: &E,
     api: &A,
     location: &Location,
+    rules: &IgnoreRules,
     warnings: &mut Vec<String>,
 ) -> Result<Scanned, Failure> {
     let workspace = api
@@ -244,7 +248,7 @@ pub async fn scan<E: Env, A: RepoApi>(
             head: None,
             version: 0,
         });
-    let status = scan_base(env, api, location, workspace.head, true, warnings).await?;
+    let status = scan_base(env, api, location, workspace.head, true, rules, warnings).await?;
     Ok(Scanned { workspace, status })
 }
 
@@ -262,6 +266,7 @@ pub async fn scan_against<E: Env, A: RepoApi>(
     api: &A,
     location: &Location,
     base: Option<ChangesetId>,
+    rules: &IgnoreRules,
     warnings: &mut Vec<String>,
 ) -> Result<urd_wc::Status, Failure> {
     let head = api
@@ -269,7 +274,7 @@ pub async fn scan_against<E: Env, A: RepoApi>(
         .await
         .map_err(|error| engine_failure(&error, location))?
         .and_then(|workspace| workspace.head);
-    scan_base(env, api, location, base, base == head, warnings).await
+    scan_base(env, api, location, base, base == head, rules, warnings).await
 }
 
 /// The status of [`scan_against`], whose `base` is the head if `head`.
@@ -279,6 +284,7 @@ async fn scan_base<E: Env, A: RepoApi>(
     location: &Location,
     base: Option<ChangesetId>,
     head: bool,
+    rules: &IgnoreRules,
     warnings: &mut Vec<String>,
 ) -> Result<urd_wc::Status, Failure> {
     let path = stat_cache(location);
@@ -287,6 +293,7 @@ async fn scan_base<E: Env, A: RepoApi>(
         .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
     let base = ApiBase::new(api, base);
     let options = WcOptions::default().with_clock_file(&wc_dir(location).join(CLOCK_FILE));
+    let options = rules.options(env, &location.top, options, warnings).await?;
     let options = if head {
         options.against_head()
     } else {

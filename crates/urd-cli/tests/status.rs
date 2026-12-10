@@ -17,6 +17,7 @@ use support::{
     answered, executable, failed_json, identity, in_sim, init, json, line, mkdir, no_vars, on_real,
     symlink, under, urd, write,
 };
+use urd_cli::git::IgnoreRules;
 use urd_cli::repository::Location;
 use urd_cli::{Exit, repo};
 use urd_env::{Env, Fs};
@@ -313,7 +314,14 @@ fn a_cache_that_can_not_be_saved_is_a_warning() {
 async fn scan<E: Env>(env: &E, location: &Location) -> urd_wc::Stats {
     let opened = repo::open(env, location).await.unwrap();
     let mut warnings = Vec::new();
-    let scanned = repo::scan(env, &opened.engine, location, &mut warnings).await;
+    let scanned = repo::scan(
+        env,
+        &opened.engine,
+        location,
+        &IgnoreRules::urd(),
+        &mut warnings,
+    )
+    .await;
     opened.local.close().await.unwrap();
     assert_eq!(warnings, Vec::<String>::new());
     scanned.unwrap().status.stats

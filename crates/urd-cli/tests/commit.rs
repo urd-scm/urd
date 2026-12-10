@@ -19,6 +19,7 @@ use support::{
     answered, executable, head, identity, init, line, no_vars, remove, symlink, under, urd, write,
 };
 use urd_cli::commands::commit;
+use urd_cli::git::IgnoreRules;
 use urd_cli::repository::Location;
 use urd_cli::{Exit, repo};
 use urd_engine::{RepoApi, Workspace, WorkspaceName};
@@ -508,7 +509,17 @@ fn commit_through(
         let before = opened.engine.workspace(&name).await.unwrap().unwrap();
         let spy = Spy::new(&opened.engine, trick);
         let mut warnings = Vec::new();
-        let made = commit::commit(&env, &spy, &location, &w, what("second"), &mut warnings).await;
+        let rules = IgnoreRules::urd();
+        let made = commit::commit(
+            &env,
+            &spy,
+            &location,
+            &w,
+            what("second"),
+            &rules,
+            &mut warnings,
+        )
+        .await;
         let after = opened.engine.workspace(&name).await.unwrap().unwrap();
         opened.local.close().await.unwrap();
         (made, before, after)
@@ -609,7 +620,7 @@ fn a_directory_of_the_head_is_listed_page_after_page() {
         let opened = repo::open(&env, &location).await.unwrap();
         let spy = Spy::new(&opened.engine, Trick::SmallPages);
         let mut warnings = Vec::new();
-        let scanned = repo::scan(&env, &spy, &location, &mut warnings)
+        let scanned = repo::scan(&env, &spy, &location, &IgnoreRules::urd(), &mut warnings)
             .await
             .unwrap();
         opened.local.close().await.unwrap();

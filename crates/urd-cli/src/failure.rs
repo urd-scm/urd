@@ -68,8 +68,6 @@ pub enum Code {
     IncompleteRepository,
     /// `init` was asked to make a repository where a whole one is already.
     AlreadyARepository,
-    /// `init` was asked to make a repository inside the working copy of another.
-    InsideRepository,
     /// Another command holds the repository's lock, for longer than a command waits.
     InUse,
     /// The repository was made by a later version: its format is not one this version
@@ -93,7 +91,7 @@ pub enum Code {
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 21] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -106,7 +104,6 @@ impl Code {
         Self::Io,
         Self::IncompleteRepository,
         Self::AlreadyARepository,
-        Self::InsideRepository,
         Self::InUse,
         Self::UnknownFormat,
         Self::DamagedRepository,
@@ -133,7 +130,6 @@ impl Code {
             Self::Io => "io",
             Self::IncompleteRepository => "incomplete-repository",
             Self::AlreadyARepository => "already-a-repository",
-            Self::InsideRepository => "inside-repository",
             Self::InUse => "in-use",
             Self::UnknownFormat => "unknown-format",
             Self::DamagedRepository => "damaged-repository",
@@ -161,7 +157,6 @@ impl Code {
             | Self::Io
             | Self::IncompleteRepository
             | Self::AlreadyARepository
-            | Self::InsideRepository
             | Self::UnknownFormat
             | Self::DamagedRepository
             | Self::EmptyMessage
@@ -319,15 +314,6 @@ pub enum Details {
         #[serde(serialize_with = "path_text")]
         top: PathBuf,
     },
-    /// Of `inside-repository`.
-    InsideRepository {
-        /// The directory where a repository was to be made.
-        #[serde(serialize_with = "path_text")]
-        top: PathBuf,
-        /// The top of the working copy that holds it.
-        #[serde(serialize_with = "path_text")]
-        outer: PathBuf,
-    },
     /// Of `in-use`.
     InUse {
         /// The lock file that another holds.
@@ -432,7 +418,6 @@ impl Details {
             Self::Io { .. } => Code::Io,
             Self::IncompleteRepository { .. } => Code::IncompleteRepository,
             Self::AlreadyARepository { .. } => Code::AlreadyARepository,
-            Self::InsideRepository { .. } => Code::InsideRepository,
             Self::InUse { .. } => Code::InUse,
             Self::UnknownFormat { .. } => Code::UnknownFormat,
             Self::DamagedRepository { .. } => Code::DamagedRepository,

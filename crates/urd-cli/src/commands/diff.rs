@@ -47,6 +47,7 @@ use crate::commands::status::{
 use crate::commands::{document_limit, person_page};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
+use crate::git::IgnoreRules;
 use crate::output::{Document, Parts, Stop};
 use crate::patch::{self, Side};
 use crate::repo::{self, engine_failure, store_dir};
@@ -109,6 +110,7 @@ pub struct Asked<'a> {
 /// engine; against the disk, `io` if the working copy can't be read.
 pub async fn document<E: Env>(args: &DiffArgs, context: &mut Context<E>) -> Result<Diff, Failure> {
     let location = context.repository().await?;
+    let rules = rules(args, context).await?;
     let env = context.env().clone();
     let cwd = context.cwd().to_path_buf();
     let repo = repo::open_reading(&env, &location).await?;
@@ -127,6 +129,7 @@ pub async fn document<E: Env>(args: &DiffArgs, context: &mut Context<E>) -> Resu
             &cwd,
             sides,
             &asked,
+            &rules,
             &mut warnings,
         )
         .await
@@ -151,6 +154,7 @@ pub async fn text<E: Env>(
     parts: &mut Parts<'_>,
 ) -> Result<(), Stop> {
     let location = context.repository().await?;
+    let rules = rules(args, context).await?;
     let env = context.env().clone();
     let cwd = context.cwd().to_path_buf();
     let repo = repo::open_reading(&env, &location).await?;
@@ -169,6 +173,7 @@ pub async fn text<E: Env>(
             &cwd,
             sides,
             &asked,
+            &rules,
             parts,
             &mut warnings,
         )
@@ -180,6 +185,19 @@ pub async fn text<E: Env>(
         context.warn(warning);
     }
     written
+}
+
+/// The ignore rules of a diff of `args`, as the configuration says: read only for a diff
+/// against the disk, whose status follows them.
+///
+/// # Errors
+///
+/// The failures of reading the configuration.
+async fn rules<E: Env>(args: &DiffArgs, context: &mut Context<E>) -> Result<IgnoreRules, Failure> {
+    if args.to.is_some() {
+        return Ok(IgnoreRules::urd());
+    }
+    context.ignore_rules().await
 }
 
 /// The sides that `args` names, read through `api`.
@@ -213,11 +231,16 @@ pub async fn sides<A: RepoApi>(
 }
 
 /// The page of the diff of `sides` that `asked` says, through `api`, in the working copy
-/// at `location`, for a call in `cwd`; warnings go to `warnings`.
+/// at `location`, whose status follows `rules`, for a call in `cwd`; warnings go to
+/// `warnings`.
 ///
 /// # Errors
 ///
 /// As [`document`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the place of the call, its sides, what it asks, and the rules of the disk"
+)]
 pub async fn page<E: Env, A: RepoApi>(
     env: &E,
     api: &A,
@@ -225,6 +248,7 @@ pub async fn page<E: Env, A: RepoApi>(
     cwd: &Path,
     sides: Sides,
     asked: &Asked<'_>,
+    rules: &IgnoreRules,
     warnings: &mut Vec<String>,
 ) -> Result<Diff, Failure> {
     let limit = asked.limit.unwrap_or_else(|| document_limit(None));
@@ -240,7 +264,7 @@ pub async fn page<E: Env, A: RepoApi>(
             })
         }
         Sides::Disk { from } => {
-            let status = repo::scan_against(env, api, location, from, warnings).await?;
+            let status = repo::scan_against(env, api, location, from, rules, warnings).await?;
             warn_problems(&status, location, cwd, warnings);
             let (changes, more) = cut(&status.changes, asked.after, Some(limit));
             Ok(Diff {
@@ -254,15 +278,16 @@ pub async fn page<E: Env, A: RepoApi>(
     }
 }
 
-/// Writes the patch of the diff of `sides` that `asked` says, through `api`, to `parts`;
-/// warnings go to `warnings`.
+/// Writes the patch of the diff of `sides` that `asked` says, through `api`, to `parts`; the
+/// status of the disk follows `rules`; warnings go to `warnings`.
 ///
 /// # Errors
 ///
 /// As [`text`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "the place of the call, its sides, what it asks, and where it writes"
+    reason = "the place of the call, its sides, what it asks, the rules of the disk, and \
+              where it writes"
 )]
 pub async fn write<E: Env, A: RepoApi>(
     env: &E,
@@ -271,6 +296,7 @@ pub async fn write<E: Env, A: RepoApi>(
     cwd: &Path,
     sides: Sides,
     asked: &Asked<'_>,
+    rules: &IgnoreRules,
     parts: &mut Parts<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<(), Stop> {
@@ -279,7 +305,7 @@ pub async fn write<E: Env, A: RepoApi>(
             write_trees(api, location, from, to, asked, parts, warnings).await
         }
         Sides::Disk { from } => {
-            let status = repo::scan_against(env, api, location, from, warnings).await?;
+            let status = repo::scan_against(env, api, location, from, rules, warnings).await?;
             warn_problems(&status, location, cwd, warnings);
             let (changes, more) = cut(&status.changes, asked.after, asked.limit);
             for change in changes {
