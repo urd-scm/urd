@@ -548,8 +548,9 @@ pub trait RepoApi: Send + Sync {
     /// Writes `entries` into the map of `source`: each id the source gave a commit, and the
     /// known changeset it became. An entry is set once.
     ///
-    /// The entries are read, and the changesets they name looked up, each once, at the same
-    /// time. Then, in the order of the call: an id mapped already (or earlier in the call)
+    /// The declaration is read, then the entries at the same time, then the changesets of
+    /// those not mapped are looked up, each once, at the same time. Then, in the order of
+    /// the call: an id mapped already (or earlier in the call)
     /// to the same changeset is success, to another is refused; a new one must name a known
     /// changeset. The new entries are then written in **one transaction**, all or none,
     /// with the declaration of the source put again unchanged on the condition of its

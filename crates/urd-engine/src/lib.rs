@@ -251,9 +251,9 @@
 //! transaction, after the look that its changeset is known; a move forward reads the graph
 //! records [`RepoApi::is_ancestor`] reads, and nothing else. Reading a ref, a tag or a
 //! declaration is one read; a page of refs or tags, one scan of the page and one more key. A
-//! write of `n` new entries of a map reads the declaration, then the `n` entries and the
-//! index entries of their changesets at the same time, and is one transaction; reading `n`
-//! is `n` reads at the same time, and no transaction.
+//! write of `n` new entries of a map reads the declaration, then the `n` entries at the same
+//! time, then the index entries of their changesets at the same time, and is one
+//! transaction; reading `n` is `n` reads at the same time, and no transaction.
 //!
 //! # Changesets by the first digits of their ids
 //!
