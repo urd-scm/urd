@@ -271,6 +271,53 @@ fn a_tree_listed_by_its_id_gives_what_its_directory_gives() {
 }
 
 #[test]
+fn the_tree_of_a_changeset_is_its_top_directory_listed_by_its_id() {
+    run(async {
+        let (repo, head) = at(&["a/b/c", "a/d", "e", "f"]).await;
+        let root = repo.engine.root_tree(head).await.unwrap();
+        for (after, limit) in [(None, 100), (Some("a"), 1), (Some("f"), 10)] {
+            let by_path = list(&repo.engine, head, None, after, limit).await;
+            let by_id = repo
+                .engine
+                .list_tree(root, after.map(name).as_ref(), limit)
+                .await
+                .unwrap();
+            assert_eq!(by_id, by_path, "after {after:?}, {limit}");
+        }
+        // The same tree, the same id: a changeset that changes nothing below `a` keeps its
+        // directory, and the top that holds it changes.
+        let a = tree_of(&repo.engine, head, "a").await;
+        put_all(&repo.engine, &[b"g".to_vec()]).await;
+        let next = changeset(&[head], changes([("g", write(b"g"))]), 2);
+        let version = repo
+            .engine
+            .workspace(&default_ws())
+            .await
+            .unwrap()
+            .unwrap()
+            .version;
+        let created = repo
+            .engine
+            .create_changesets(&default_ws(), vec![next.to_bytes()], version)
+            .await
+            .unwrap();
+        assert_eq!(tree_of(&repo.engine, created.head, "a").await, a);
+        assert_ne!(repo.engine.root_tree(created.head).await.unwrap(), root);
+        assert_eq!(repo.engine.root_tree(head).await.unwrap(), root);
+    });
+}
+
+#[test]
+fn the_tree_of_an_unknown_changeset_is_an_error() {
+    run(async {
+        let (repo, _) = at(&["f"]).await;
+        let stranger = ChangesetId::from_hash(Hash::from_bytes([9; 32]));
+        let found = repo.engine.root_tree(stranger).await;
+        assert!(matches!(found, Err(Error::Unknown(id)) if id == stranger));
+    });
+}
+
+#[test]
 fn a_tree_the_repository_lacks_is_refused() {
     run(async {
         let (repo, _) = at(&["a/b"]).await;
