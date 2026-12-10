@@ -16,6 +16,30 @@
 //! Any error of the disk or of `redb` poisons the store: every later call fails, and nothing
 //! more is written, until it is opened again.
 //!
+//! # Deferring durability to a barrier
+//!
+//! A store opened with [`LocalOptions::defer`] answers a transaction once it is **applied**:
+//! the committer commits each group with `redb`'s `Durability::None`, which writes no header
+//! and syncs nothing, and answers. Every later read and condition sees it, as if it were
+//! durable; none of it is promised to the disk yet. [`LocalMeta::barrier`] makes every
+//! transaction answered before it durable: one commit with immediate durability, in two
+//! phases as above, which holds every commit held back since the last one, together with
+//! the transactions that wait with the barrier. A barrier with nothing held back commits
+//! nothing. [`LocalMeta::close`] makes what is held back durable too, in the close's own
+//! commit, or fails.
+//!
+//! So after a power cut the store is as its last durable commit left it, or as the one in
+//! flight would have: never a part of what was held back. `redb` allows `Durability::None`
+//! only to a database that one process writes, which a store's file is: its user holds it
+//! alone, as a repository's lock does.
+//!
+//! `redb` frees no page of the durable state that a commit held back replaces until the next
+//! durable commit: a power cut goes back to those pages. (A page that only commits held back
+//! wrote, it reuses at once.) So the file grows by as much of the durable state as the
+//! session rewrites, up to all of it, and a long session makes a barrier now and then, which
+//! frees those pages again. An error of the disk poisons the store as before; what it held
+//! back is then lost, and its close says so.
+//!
 //! # Reading only
 //!
 //! Opening a store for writing writes to its file and syncs it: `redb` marks the file as in
@@ -45,7 +69,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use redb::{
-    Builder, Database, DatabaseError, ReadOnlyDatabase, ReadOnlyTable, ReadTransaction,
+    Builder, Database, DatabaseError, Durability, ReadOnlyDatabase, ReadOnlyTable, ReadTransaction,
     ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
 use tokio::sync::{Notify, RwLock, mpsc, oneshot};
@@ -89,8 +113,12 @@ pub struct LocalOptions {
     /// 16 MiB by default.
     pub max_group_bytes: usize,
     /// Whether the store defers durability to a barrier: a transaction is answered once it
-    /// is applied, and [`LocalMeta::barrier`] or the close makes it durable. Off by default:
-    /// every transaction is answered once durable.
+    /// is applied, seen by every later read, and made durable by [`LocalMeta::barrier`] or
+    /// the close (see [`LocalMeta`]). Off by default: every transaction is answered once
+    /// durable.
+    ///
+    /// Safe only for a store that one process uses alone, as `redb` requires and as the lock
+    /// of a repository ensures: another process would see what no power cut spares.
     pub defer: bool,
 }
 
@@ -114,11 +142,22 @@ impl Default for LocalOptions {
 /// call fails with [`MetaError::Poisoned`], and nothing more is written, until it is opened
 /// again.
 ///
+/// **A store that defers durability** ([`LocalOptions::defer`]) answers each transaction
+/// once its group is applied, with no sync: every later read and condition sees it, as if it
+/// were durable, but a power cut loses it. [`LocalMeta::barrier`] makes every transaction
+/// answered before it durable, in one commit of two phases (two syncs, none if nothing is
+/// held back), and the close does the same in its own commit. After a power cut the store is
+/// as the last barrier left it, or as the one in flight would have: all that a barrier holds
+/// or none of it. `redb` keeps every page of the durable state that a commit held back
+/// replaces until the next durable commit, so the file grows by as much of the store as a
+/// session rewrites: a long session makes a barrier now and then.
+///
 /// Clones share one store. One store at a time may use a directory: open it again only after
 /// [`LocalMeta::close`], or once every clone is dropped.
 ///
 /// Dropping the last clone without closing touches no file, as a crash would: the next open
-/// finds every answered transaction, and repairs the rest.
+/// finds every answered transaction, and repairs the rest; in a store that defers, it finds
+/// the last barrier.
 #[derive(Clone)]
 pub struct LocalMeta<E: Env> {
     shared: Arc<Shared<E>>,
@@ -133,25 +172,25 @@ struct Shared<E> {
     queue: mpsc::UnboundedSender<Msg>,
     db: Arc<RwLock<Option<Db>>>,
     status: Arc<Status>,
-    durable: Arc<Durable>,
+    settled: Arc<Settled>,
     breaks: Breaks,
 }
 
-/// The largest revision whose commit is known durable: the committer's blocking work for it
-/// has returned.
+/// The largest revision whose commit has returned: durable, or in a store that defers,
+/// applied. The committer's blocking work for it has returned.
 ///
 /// Not a `tokio::sync::watch`: that channel spreads its waiters over several queues chosen at
 /// random, from a generator tokio seeds differently in every runtime, so the order in which
 /// they wake would differ between two runs of one simulation.
 #[derive(Debug)]
-struct Durable {
+struct Settled {
     revision: AtomicU64,
     /// Set when the committer stops: no later revision will be known durable.
     stopped: AtomicBool,
     changed: Notify,
 }
 
-impl Durable {
+impl Settled {
     fn new(revision: u64) -> Self {
         Self {
             revision: AtomicU64::new(revision),
@@ -170,7 +209,7 @@ impl Durable {
         self.changed.notify_waiters();
     }
 
-    /// Waits until `revision` is known durable. False if the committer stopped first.
+    /// Waits until `revision` is settled. False if the committer stopped first.
     async fn reach(&self, revision: u64) -> bool {
         loop {
             let mut changed = pin!(self.changed.notified());
@@ -190,17 +229,25 @@ impl Durable {
 /// A request to the committer.
 enum Msg {
     Txn(Txn, Answer),
+    /// Make durable every transaction answered before, and say so.
+    Barrier(Done),
     /// Answer what was queued before, refuse the rest, and stop.
     Close(oneshot::Sender<()>),
 }
 
 type Answer = oneshot::Sender<Result<Outcome, MetaError>>;
 
-/// Whether the store was closed or poisoned.
+/// The answer to a barrier.
+type Done = oneshot::Sender<Result<(), MetaError>>;
+
+/// Whether the store was closed or poisoned, and whether it holds back transactions.
 #[derive(Debug, Default)]
 struct Status {
     closed: AtomicBool,
     poisoned: AtomicBool,
+    /// Whether a commit held back was made since the last durable one: in a store that
+    /// defers, transactions are answered that no durable commit holds yet.
+    held: AtomicBool,
 }
 
 impl Status {
@@ -409,16 +456,17 @@ impl<E: Env> LocalMeta<E> {
         let db = Arc::new(RwLock::new(Some(db)));
         let status = Arc::new(Status::default());
         let (queue, inbox) = mpsc::unbounded_channel();
-        let durable = Arc::new(Durable::new(revision));
+        let settled = Arc::new(Settled::new(revision));
         if writable {
             let committer = Committer {
                 env: env.clone(),
                 db: db.clone(),
                 status: status.clone(),
-                durable: durable.clone(),
+                settled: settled.clone(),
                 inbox,
                 max_txns: options.max_group_txns.max(1),
                 max_bytes: options.max_group_bytes,
+                defer: options.defer,
                 breaks,
             };
             tokio::spawn(committer.run());
@@ -431,7 +479,7 @@ impl<E: Env> LocalMeta<E> {
                 queue,
                 db,
                 status,
-                durable,
+                settled,
                 breaks,
             }),
         }
@@ -440,11 +488,17 @@ impl<E: Env> LocalMeta<E> {
     /// Closes the store: answers the transactions submitted before, refuses every later
     /// call with [`MetaError::Closed`], and closes the file. Closing again does nothing.
     ///
-    /// A poisoned store is closed without touching its file, as a crash would.
+    /// In a store that defers durability, the close makes durable every transaction held
+    /// back, in its own commit, or fails.
+    ///
+    /// A poisoned store is closed without touching its file, as a crash would: it answers
+    /// [`MetaError::Poisoned`] if it held back transactions, which are lost, and `Ok`
+    /// otherwise.
     ///
     /// # Errors
     ///
-    /// If the disk fails while closing the file.
+    /// If the disk fails while closing the file, or the store was poisoned with
+    /// transactions held back.
     pub async fn close(&self) -> Result<(), MetaError> {
         let shared = &self.shared;
         shared.status.closed.store(true, Ordering::SeqCst);
@@ -456,24 +510,66 @@ impl<E: Env> LocalMeta<E> {
         let Some(db) = shared.db.write().await.take() else {
             return Ok(());
         };
+        let held = shared.status.held.load(Ordering::SeqCst);
         if shared.status.poisoned.load(Ordering::SeqCst) {
+            drop(db);
+            return if held {
+                Err(MetaError::Poisoned)
+            } else {
+                Ok(())
+            };
+        }
+        if held && shared.breaks.close_drops_held_back {
+            // The deliberate bug: closed as a crash would, and said to be clean.
             drop(db);
             return Ok(());
         }
-        shared.env.blocking(move || db.close()).await
+        // `redb`'s close commits what is held back, with the state of its allocator, in
+        // two phases, then marks its header clean.
+        let closed = shared.env.blocking(move || db.close()).await;
+        if closed.is_ok() {
+            shared.status.held.store(false, Ordering::SeqCst);
+        }
+        closed
     }
 
-    /// Returns once every transaction answered before it is durable.
+    /// Returns once every transaction answered before it is durable: in a store that defers
+    /// durability, one commit of two phases holds every transaction held back, and those
+    /// submitted with the barrier; with nothing held back, it commits nothing and syncs
+    /// nothing. In a store that does not defer, and in one open for reading only, everything
+    /// answered is durable already: it answers once the transactions submitted before it
+    /// are answered.
     ///
     /// # Errors
     ///
-    /// If the store fails.
+    /// [`MetaError::Closed`] or [`MetaError::Poisoned`] if the store was closed or stopped,
+    /// and any error of the disk, which poisons the store: what it held back may or may not
+    /// be durable then, all of it or none, as the next open finds.
     pub async fn barrier(&self) -> Result<(), MetaError> {
-        self.shared.status.check()
+        let shared = &self.shared;
+        shared.status.check()?;
+        if !shared.writable {
+            return Ok(());
+        }
+        let (done, answered) = oneshot::channel();
+        shared
+            .queue
+            .send(Msg::Barrier(done))
+            .map_err(|_| MetaError::Closed)?;
+        // The committer dropped the answer only if it stopped first.
+        answered.await.unwrap_or(Err(MetaError::Closed))
     }
 
-    /// Stops the store as a disk error would.
-    pub fn abandon(&self) {}
+    /// Stops the store as an error of its disk would, for a caller that must never make
+    /// durable what it holds back: every later call fails with [`MetaError::Poisoned`],
+    /// nothing more is written to the file, and the close touches it no more. What a store
+    /// that defers held back is lost: the next open finds the last barrier. A commit that
+    /// already runs ends first.
+    pub fn abandon(&self) {
+        let shared = &self.shared;
+        shared.status.poisoned.store(true, Ordering::SeqCst);
+        shared.settled.stop();
+    }
 
     /// Validates `txn` and queues it for the committer.
     fn submit(&self, txn: Txn) -> Result<oneshot::Receiver<Result<Outcome, MetaError>>, MetaError> {
@@ -492,14 +588,16 @@ impl<E: Env> LocalMeta<E> {
     }
 
     /// Runs `work` in a read transaction, in blocking work, and answers once the revision
-    /// it read is known durable.
+    /// it read is settled: known durable, or in a store that defers, known applied.
     ///
     /// `redb` makes a commit visible once its syncs have returned. But in the simulation,
     /// other tasks see a blocking work all at once, before the disk time it sleeps has passed:
     /// a read can see a commit that a power cut then undoes. So a read that saw a revision
     /// not yet known durable waits for the committer to know it, and no read ever answers
     /// with a state a power cut could still undo. On a real disk the wait is short: the
-    /// committer knows as soon as its blocking work returns.
+    /// committer knows as soon as its blocking work returns. In a store that defers, a read
+    /// waits only for the commit that it saw to return: what it shows is held back, as the
+    /// answers of the transactions are.
     async fn read<T, F>(&self, work: F) -> Result<Read<T>, MetaError>
     where
         T: Send + 'static,
@@ -522,11 +620,11 @@ impl<E: Env> LocalMeta<E> {
             shared.status.note(error);
         }
         let read = result?;
-        let durable = shared.durable.reach(read.revision).await;
+        let settled = shared.settled.reach(read.revision).await;
         // A read that ends after the store was poisoned is refused: it may have seen a
         // commit that failed.
         shared.status.check()?;
-        if !durable {
+        if !settled {
             return Err(MetaError::Closed);
         }
         Ok(read)
@@ -571,7 +669,8 @@ impl<E: Env> fmt::Debug for LocalMeta<E> {
 }
 
 impl<E: Env> MetaBackend for LocalMeta<E> {
-    /// Queues `txn` when called, and answers once the commit that applies it is durable.
+    /// Queues `txn` when called, and answers once the commit that applies it is durable; in
+    /// a store that defers durability, once it is applied.
     fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
         let submitted = if self.shared.breaks.conditions_outside_commit {
             Err((self.clone(), txn))
@@ -607,11 +706,24 @@ struct Committer<E> {
     env: E,
     db: Arc<RwLock<Option<Db>>>,
     status: Arc<Status>,
-    durable: Arc<Durable>,
+    settled: Arc<Settled>,
     inbox: mpsc::UnboundedReceiver<Msg>,
     max_txns: usize,
     max_bytes: usize,
+    /// Whether the store defers durability to a barrier.
+    defer: bool,
     breaks: Breaks,
+}
+
+/// How a group is committed.
+#[derive(Clone, Copy, Debug)]
+struct Commit {
+    /// With immediate durability; else held back.
+    durable: bool,
+    /// Even if the group changes nothing: to make durable what is held back.
+    always: bool,
+    /// Rolled back once answered: the deliberate bug that answers what it does not apply.
+    roll_back: bool,
 }
 
 impl<E: Env> Committer<E> {
@@ -619,6 +731,7 @@ impl<E: Env> Committer<E> {
         // The queue ends when every clone of the store is dropped.
         while let Some(first) = self.inbox.recv().await {
             let mut group = Vec::new();
+            let mut barriers = Vec::new();
             let mut closing = Vec::new();
             let mut bytes = 0_usize;
             let mut next = Some(first);
@@ -628,13 +741,16 @@ impl<E: Env> Committer<E> {
                         bytes = bytes.saturating_add(txn.size());
                         group.push((txn, answer));
                     }
+                    Msg::Barrier(done) => barriers.push(done),
                     Msg::Close(ack) => closing.push(ack),
                 }
-                if closing.is_empty() && group.len() < self.max_txns && bytes < self.max_bytes {
+                // A barrier ends its group: the transactions after it may wait for the next.
+                let open = closing.is_empty() && barriers.is_empty();
+                if open && group.len() < self.max_txns && bytes < self.max_bytes {
                     next = self.inbox.try_recv().ok();
                 }
             }
-            self.commit(group).await;
+            self.commit(group, barriers).await;
             if !closing.is_empty() {
                 self.inbox.close();
                 while let Ok(msg) = self.inbox.try_recv() {
@@ -642,28 +758,51 @@ impl<E: Env> Committer<E> {
                         Msg::Txn(_, answer) => {
                             let _ = answer.send(Err(MetaError::Closed));
                         }
+                        Msg::Barrier(done) => {
+                            let _ = done.send(Err(MetaError::Closed));
+                        }
                         Msg::Close(ack) => closing.push(ack),
                     }
                 }
-                self.durable.stop();
+                self.settled.stop();
                 for ack in closing {
                     let _ = ack.send(());
                 }
                 return;
             }
         }
-        self.durable.stop();
+        self.settled.stop();
     }
 
-    /// Applies `group` in one commit, and answers each transaction once it is durable.
-    async fn commit(&self, group: Vec<(Txn, Answer)>) {
-        if group.is_empty() {
+    /// Applies `group` in one commit, and answers each transaction once it is durable, or in
+    /// a store that defers, once it is applied; then answers `barriers`. With a barrier, in a
+    /// store that defers, the commit is durable, and made even with no transaction if any is
+    /// held back.
+    async fn commit(&self, group: Vec<(Txn, Answer)>, mut barriers: Vec<Done>) {
+        let held = self.status.held.load(Ordering::SeqCst);
+        let durable = !self.defer || !barriers.is_empty() || self.breaks.durable_mid_session;
+        let how = Commit {
+            durable,
+            always: self.defer && durable && held,
+            roll_back: self.defer && !durable && self.breaks.held_back_rolled_back,
+        };
+        if group.is_empty() && !how.always {
+            // Nothing to commit: what was answered is durable already, or the store stopped.
+            let status = self.status.check();
+            for done in barriers {
+                let _ = done.send(status.clone());
+            }
             return;
         }
         let (txns, mut answers): (Vec<Txn>, Vec<Answer>) = group.into_iter().unzip();
-        // Answered before the commit, with the deliberate bug that does so.
+        // Answered before the commit, with the deliberate bugs that do so.
         let early = if self.breaks.answer_before_durable {
             std::mem::take(&mut answers)
+        } else {
+            Vec::new()
+        };
+        let early_barriers = if self.breaks.barrier_before_durable {
+            std::mem::take(&mut barriers)
         } else {
             Vec::new()
         };
@@ -674,22 +813,28 @@ impl<E: Env> Committer<E> {
             self.env
                 .blocking(move || {
                     let db = db.as_ref().ok_or(MetaError::Closed)?;
-                    apply_group(db.database.writer()?, &txns, |outcomes| {
+                    apply_group(db.database.writer()?, &txns, how, |outcomes| {
                         for (answer, outcome) in early.into_iter().zip(outcomes) {
                             let _ = answer.send(outcome.clone());
+                        }
+                        for done in early_barriers {
+                            let _ = done.send(Ok(()));
                         }
                     })
                 })
                 .await
         };
-        let outcomes = match applied {
-            Ok((outcomes, Ok(()))) => outcomes,
+        let (outcomes, made) = match applied {
+            Ok((outcomes, Ok(made))) => (outcomes, made),
             // The deliberate bug that answers a group whose commit failed as if it were
             // stored.
             Ok((outcomes, Err(error))) if self.breaks.answer_failed_group => {
                 self.fail(&error);
                 for (answer, outcome) in answers.into_iter().zip(outcomes) {
                     let _ = answer.send(outcome);
+                }
+                for done in barriers {
+                    let _ = done.send(Err(error.clone()));
                 }
                 return;
             }
@@ -698,9 +843,17 @@ impl<E: Env> Committer<E> {
                 for answer in answers {
                     let _ = answer.send(Err(error.clone()));
                 }
+                for done in barriers {
+                    let _ = done.send(Err(error.clone()));
+                }
                 return;
             }
         };
+        if made && durable {
+            self.status.held.store(false, Ordering::SeqCst);
+        } else if made {
+            self.status.held.store(true, Ordering::SeqCst);
+        }
         let last = outcomes
             .iter()
             .filter_map(|outcome| match outcome {
@@ -709,19 +862,22 @@ impl<E: Env> Committer<E> {
             })
             .max();
         if let Some(last) = last {
-            self.durable.advance(last);
+            self.settled.advance(last);
         }
         for (answer, outcome) in answers.into_iter().zip(outcomes) {
             let _ = answer.send(outcome);
         }
+        for done in barriers {
+            let _ = done.send(Ok(()));
+        }
     }
 
     /// Notes the error of a commit: one of the disk poisons the store, and stops the reads
-    /// that wait for a later revision to be durable.
+    /// that wait for a later revision to settle.
     fn fail(&self, error: &MetaError) {
         self.status.note(error);
         if self.status.check().is_err() {
-            self.durable.stop();
+            self.settled.stop();
         }
     }
 }
@@ -796,19 +952,26 @@ fn version(
 /// The answer to each transaction of a group.
 type Outcomes = Vec<Result<Outcome, MetaError>>;
 
-/// Applies `txns` in order, in one write transaction committed with immediate durability.
-/// Calls `before_commit` with the answer of each, then commits; returns the answers and how
-/// the commit went. An error before the commit stores nothing of the group; a commit that
-/// failed may have stored all of it, or nothing.
+/// Applies `txns` in order, in one write transaction committed as `how` says: with immediate
+/// durability, or held back. Calls `before_commit` with the answer of each, then commits;
+/// returns the answers and how the commit went: whether it made a commit. An error before
+/// the commit stores nothing of the group; a commit that failed may have stored all of it,
+/// or nothing.
 ///
-/// The commit is in two phases (see [`begin_write`]): two syncs, which the transactions of
-/// a group share.
+/// A durable commit is in two phases (see [`begin_write`]): two syncs, which the
+/// transactions of a group share, and which make durable every commit held back before it.
+/// A commit held back syncs nothing. A group that changes nothing is not committed, unless
+/// `how` says to make durable what is held back.
 fn apply_group(
     db: &Database,
     txns: &[Txn],
+    how: Commit,
     before_commit: impl FnOnce(&[Result<Outcome, MetaError>]),
-) -> Result<(Outcomes, Result<(), MetaError>), MetaError> {
-    let write = begin_write(db)?;
+) -> Result<(Outcomes, Result<bool, MetaError>), MetaError> {
+    let mut write = begin_write(db)?;
+    if !how.durable {
+        write.set_durability(Durability::None).map_err(engine)?;
+    }
     let mut answers = Vec::with_capacity(txns.len());
     let changed = {
         let state = write.open_table(STATE).map_err(engine)?;
@@ -831,10 +994,10 @@ fn apply_group(
         group.revision != start
     };
     before_commit(&answers);
-    let committed = if changed {
-        write.commit().map_err(engine)
+    let committed = if (changed && !how.roll_back) || how.always {
+        write.commit().map(|()| true).map_err(engine)
     } else {
-        write.abort().map_err(engine)
+        write.abort().map(|()| false).map_err(engine)
     };
     Ok((answers, committed))
 }
