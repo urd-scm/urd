@@ -7,12 +7,19 @@
 //! over git converts each to the same changeset.
 
 #![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+#![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "one test writes the objects with git, on a real disk"
 )]
 
 mod support;
+
+use std::fmt::Write as _;
 
 use urd_git::commit::Commit;
 use urd_git::oid::{Kind, Oid, oid};
@@ -64,12 +71,12 @@ impl Repo {
     }
 
     /// A regular commit of `tree` and `parents`, by `LINE` for both, with `message`.
-    fn commit(&self, tree: Oid, parents: &[Oid], message: &str) -> Vec<u8> {
+    fn commit(tree: Oid, parents: &[Oid], message: &str) -> Vec<u8> {
         let mut bytes = format!("tree {tree}\n");
         for parent in parents {
-            bytes.push_str(&format!("parent {parent}\n"));
+            writeln!(bytes, "parent {parent}").unwrap();
         }
-        bytes.push_str(&format!("author {LINE}\ncommitter {LINE}\n\n{message}"));
+        write!(bytes, "author {LINE}\ncommitter {LINE}\n\n{message}").unwrap();
         bytes.into_bytes()
     }
 }
@@ -149,7 +156,7 @@ fn one_file(repo: &mut Repo) -> Oid {
 fn a_regular_commit_keeps_its_id_and_nothing_else() {
     let mut repo = Repo::default();
     let tree = one_file(&mut repo);
-    let bytes = repo.commit(tree, &[], "a message\n");
+    let bytes = Repo::commit(tree, &[], "a message\n");
     let converted = convert_root(&repo, &bytes, Config::default()).unwrap();
     assert_eq!(keys(&converted), [SHA1]);
     assert_eq!(
@@ -175,9 +182,9 @@ fn a_regular_commit_keeps_its_id_and_nothing_else() {
     assert_eq!(changeset.committer, None);
     assert_eq!(changeset.commit_time, None);
     assert_eq!(changeset.message, "a message\n");
-    assert!(changeset.parents.is_empty());
+    assert_eq!(changeset.parents, []);
     assert_eq!(changeset.change_id, None);
-    assert!(converted.broken.is_empty());
+    assert_eq!(converted.broken, []);
     comes_back(&converted, &bytes, &[]);
 }
 
@@ -262,7 +269,7 @@ fn a_line_git_reads_and_urd_git_does_not_keeps_the_line() {
 fn a_message_that_is_not_utf8_keeps_its_bytes() {
     let mut repo = Repo::default();
     let tree = one_file(&mut repo);
-    let mut bytes = repo.commit(tree, &[], "");
+    let mut bytes = Repo::commit(tree, &[], "");
     bytes.extend_from_slice(b"caf\xe9\n");
     let converted = convert_root(&repo, &bytes, Config::default()).unwrap();
     assert_eq!(keys(&converted), [MESSAGE, SHA1]);
@@ -327,22 +334,42 @@ fn headers_out_of_order_keep_the_whole_commit() {
     // The committer before the author.
     let bytes = format!("tree {tree}\ncommitter {LINE}\nauthor {LINE}\n\nm\n").into_bytes();
     kept_whole(&repo, &bytes, &[], &[]);
-    // An author after the committer, as a header of its own.
+    // The author twice before the committer.
+    let other = "B <b@example.com> 1600000000 +0100";
     let bytes =
-        format!("tree {tree}\nauthor {LINE}\ncommitter {LINE}\nauthor {LINE}\n\nm\n").into_bytes();
+        format!("tree {tree}\nauthor {LINE}\nauthor {other}\ncommitter {LINE}\n\nm\n").into_bytes();
+    kept_whole(&repo, &bytes, &[], &[]);
+    // A tree after the parents' place.
+    let bytes =
+        format!("tree {tree}\ntree {tree}\nauthor {LINE}\ncommitter {LINE}\n\nm\n").into_bytes();
     kept_whole(&repo, &bytes, &[], &[]);
 }
 
 #[test]
-fn a_parent_after_the_committer_keeps_the_whole_commit() {
+fn a_header_of_the_first_block_after_the_committer_is_kept_in_the_headers() {
+    // After the committer, a header named as one of the first block is a header like any
+    // other for git, and the headers give it back where it was: the whole commit is not
+    // needed.
     let mut repo = Repo::default();
     let tree = one_file(&mut repo);
-    let parent = repo.put(Kind::Commit, repo.commit(tree, &[], "p\n"));
-    // Git takes only the parents right after the tree: this commit has none.
-    let bytes = format!("tree {tree}\nauthor {LINE}\ncommitter {LINE}\nparent {parent}\n\nm\n")
-        .into_bytes();
-    assert!(Commit::parse(&bytes).unwrap().parents().is_empty());
-    kept_whole(&repo, &bytes, &[], &[]);
+    let parent = repo.put(Kind::Commit, Repo::commit(tree, &[], "p\n"));
+    for header in [
+        format!("parent {parent}\n"),
+        format!("author {LINE}\n"),
+        format!("tree {tree}\ncommitter {LINE}\n"),
+    ] {
+        let bytes =
+            format!("tree {tree}\nauthor {LINE}\ncommitter {LINE}\n{header}\nm\n").into_bytes();
+        let commit = Commit::parse(&bytes).unwrap();
+        assert!(!commit.is_regular());
+        // Git takes only the parents right after the tree: this commit has none.
+        assert_eq!(commit.parents(), []);
+        let converted = convert_root(&repo, &bytes, Config::default()).unwrap();
+        assert_eq!(keys(&converted), [HEADERS, SHA1]);
+        assert_eq!(bytes_of(&converted, HEADERS), header.as_bytes());
+        assert_eq!(converted.changeset.parents, []);
+        comes_back(&converted, &bytes, &[]);
+    }
 }
 
 #[test]
@@ -373,13 +400,13 @@ fn a_commit_with_no_message_keeps_the_whole_commit() {
 fn a_parent_named_twice_is_kept_once() {
     let mut repo = Repo::default();
     let tree = one_file(&mut repo);
-    let parent_bytes = repo.commit(tree, &[], "p\n");
+    let parent_bytes = Repo::commit(tree, &[], "p\n");
     let parent = repo.put(Kind::Commit, parent_bytes.clone());
-    let other_bytes = repo.commit(tree, &[], "o\n");
+    let other_bytes = Repo::commit(tree, &[], "o\n");
     let other = repo.put(Kind::Commit, other_bytes.clone());
     let a = ChangesetId::of(b"a");
     let b = ChangesetId::of(b"b");
-    let bytes = repo.commit(tree, &[parent, other, parent], "m\n");
+    let bytes = Repo::commit(tree, &[parent, other, parent], "m\n");
     let parents = [a, b, a].map(|changeset| Parent { changeset, tree });
     let converted = convert_in(
         &repo.memory,
@@ -399,8 +426,8 @@ fn a_parent_named_twice_is_kept_once() {
 fn one_changeset_is_needed_per_parent() {
     let mut repo = Repo::default();
     let tree = one_file(&mut repo);
-    let parent = repo.put(Kind::Commit, repo.commit(tree, &[], "p\n"));
-    let bytes = repo.commit(tree, &[parent], "m\n");
+    let parent = repo.put(Kind::Commit, Repo::commit(tree, &[], "p\n"));
+    let bytes = Repo::commit(tree, &[parent], "m\n");
     let error = convert_in(
         &repo.memory,
         &Store::default(),
@@ -532,7 +559,7 @@ fn a_mode_git_does_not_write_is_kept_and_its_return_said() {
     let mut repo = Repo::default();
     let blob = repo.blob("hello\n");
     let odd = repo.tree(&[("100664", b"f", blob), ("100744", b"g", blob)]);
-    let bytes = repo.commit(odd, &[], "m\n");
+    let bytes = Repo::commit(odd, &[], "m\n");
     let store = Store::default();
     let first = convert_in(&repo.memory, &store, &bytes, &[], Config::default()).unwrap();
     assert_eq!(
@@ -553,7 +580,7 @@ fn a_mode_git_does_not_write_is_kept_and_its_return_said() {
     // Back to the canonical modes: the files are as they were, the modes go.
     let canonical = repo.tree(&[("100644", b"f", blob), ("100755", b"g", blob)]);
     let parent = oid(Kind::Commit, &bytes).unwrap();
-    let child = repo.commit(canonical, &[parent], "n\n");
+    let child = Repo::commit(canonical, &[parent], "n\n");
     let second = convert_in(
         &repo.memory,
         &store,
@@ -583,7 +610,7 @@ fn a_directory_written_with_a_leading_zero_is_kept_in_the_modes() {
     let blob = repo.blob("hello\n");
     let inner = repo.tree(&[("100644", b"f", blob)]);
     let root = repo.tree(&[("040000", b"d", inner)]);
-    let bytes = repo.commit(root, &[], "m\n");
+    let bytes = Repo::commit(root, &[], "m\n");
     let store = Store::default();
     let converted = convert_in(&repo.memory, &store, &bytes, &[], Config::default()).unwrap();
     assert_eq!(changes_of(&converted, MODES), [mode("d", "040000")]);
@@ -608,7 +635,7 @@ fn a_gitlink_an_empty_directory_and_a_mode_git_does_not_know_are_kept_outside() 
         ("160000", b"m", commit),
         ("170000", b"o", blob),
     ]);
-    let bytes = repo.commit(root, &[], "m\n");
+    let bytes = Repo::commit(root, &[], "m\n");
     let store = Store::default();
     let converted = convert_in(&repo.memory, &store, &bytes, &[], Config::default()).unwrap();
     assert_eq!(
@@ -635,14 +662,14 @@ fn a_tree_out_of_order_fails_by_default_and_is_said_kept_going() {
     let mut repo = Repo::default();
     let blob = repo.blob("hello\n");
     let root = repo.tree(&[("100644", b"b", blob), ("100644", b"a", blob)]);
-    let bytes = repo.commit(root, &[], "m\n");
+    let bytes = Repo::commit(root, &[], "m\n");
     let error = convert_root(&repo, &bytes, Config::default()).unwrap_err();
     assert_eq!(error.commit, oid(Kind::Commit, &bytes).unwrap());
     let ConvertErrorKind::Changes(ChangesError::Broken(broken)) = &error.kind else {
         panic!("{error}")
     };
     assert_eq!(broken.tree, root);
-    assert!(broken.path.is_empty());
+    assert_eq!(broken.path, b"");
     assert_eq!(
         broken.what,
         Breakage::Entry {
@@ -672,7 +699,7 @@ fn a_name_twice_fails_by_default_and_keeps_the_first_kept_going() {
     let second = repo.blob("second\n");
     let inner = repo.tree(&[("100644", b"x", first), ("100644", b"x", second)]);
     let root = repo.tree(&[("40000", b"d", inner)]);
-    let bytes = repo.commit(root, &[], "m\n");
+    let bytes = Repo::commit(root, &[], "m\n");
     let error = convert_root(&repo, &bytes, Config::default()).unwrap_err();
     let ConvertErrorKind::Changes(ChangesError::Broken(broken)) = &error.kind else {
         panic!("{error}")
@@ -689,7 +716,7 @@ fn a_name_twice_fails_by_default_and_keeps_the_first_kept_going() {
 
     let store = Store::default();
     let converted = convert_in(&repo.memory, &store, &bytes, &[], Config::keep_going()).unwrap();
-    assert_eq!(converted.broken, [broken.clone()]);
+    assert_eq!(converted.broken, std::slice::from_ref(broken));
     let files = store.file_changes(&converted.changeset);
     let blobs = store.blobs.borrow();
     let FileChange::Change { content, .. } = &files[&RepoPath::new("d/x").unwrap()] else {
@@ -704,7 +731,7 @@ fn an_empty_name_and_a_name_with_a_slash_fail_by_default_and_are_left_out_kept_g
     let blob = repo.blob("hello\n");
     for name in [&b""[..], b"a/b"] {
         let root = repo.tree(&[("100644", name, blob), ("100644", b"z", blob)]);
-        let bytes = repo.commit(root, &[], "m\n");
+        let bytes = Repo::commit(root, &[], "m\n");
         let error = convert_root(&repo, &bytes, Config::default()).unwrap_err();
         assert!(
             matches!(
@@ -734,7 +761,7 @@ fn a_tree_that_does_not_read_to_its_end_fails_by_default_and_keeps_what_reads_ke
     let mut bytes = tree::write(&[Entry::new(b"100644", b"a", blob).unwrap()]);
     bytes.extend_from_slice(b"100644 b\0short");
     let root = repo.put(Kind::Tree, bytes);
-    let commit = repo.commit(root, &[], "m\n");
+    let commit = Repo::commit(root, &[], "m\n");
     let error = convert_root(&repo, &commit, Config::default()).unwrap_err();
     let ConvertErrorKind::Changes(ChangesError::Broken(broken)) = &error.kind else {
         panic!("{error}")
@@ -742,7 +769,7 @@ fn a_tree_that_does_not_read_to_its_end_fails_by_default_and_keeps_what_reads_ke
     assert!(matches!(broken.what, Breakage::Unreadable(_)));
     let store = Store::default();
     let converted = convert_in(&repo.memory, &store, &commit, &[], Config::keep_going()).unwrap();
-    assert_eq!(converted.broken, [broken.clone()]);
+    assert_eq!(converted.broken, std::slice::from_ref(broken));
     assert_eq!(store.file_changes(&converted.changeset).len(), 1);
 }
 
@@ -753,7 +780,7 @@ fn a_name_that_is_not_utf8_fails_by_default_and_is_kept_outside_kept_going() {
     let inner = repo.tree(&[("100644", b"x", blob)]);
     let dir = repo.tree(&[("100644", b"caf\xe9", blob), ("100755", b"ok", blob)]);
     let root = repo.tree(&[("40000", b"d", dir), ("40000", b"\xff", inner)]);
-    let bytes = repo.commit(root, &[], "m\n");
+    let bytes = Repo::commit(root, &[], "m\n");
     let error = convert_root(&repo, &bytes, Config::default()).unwrap_err();
     assert_eq!(error.commit, oid(Kind::Commit, &bytes).unwrap());
     let ConvertErrorKind::Changes(ChangesError::Name { path, why }) = &error.kind else {
@@ -772,7 +799,7 @@ fn a_name_that_is_not_utf8_fails_by_default_and_is_kept_outside_kept_going() {
             outside(b"\xff", "40000", inner)
         ]
     );
-    assert!(converted.broken.is_empty());
+    assert_eq!(converted.broken, []);
     assert_eq!(
         Model::default()
             .apply(&converted.changeset, &store)
@@ -795,7 +822,7 @@ fn a_name_or_a_path_too_long_fails_by_default_and_is_kept_outside_kept_going() {
         deep = repo.tree(&[("40000", &name, deep)]);
     }
     let root = repo.tree(&[("40000", b"d", deep), ("100644", &long, blob)]);
-    let bytes = repo.commit(root, &[], "m\n");
+    let bytes = Repo::commit(root, &[], "m\n");
     let error = convert_root(&repo, &bytes, Config::default()).unwrap_err();
     let ConvertErrorKind::Changes(ChangesError::Name { why, .. }) = &error.kind else {
         panic!("{error}")
@@ -824,7 +851,7 @@ fn every_object_here_converts_the_same_through_git() {
     let tree = one_file(&mut repo);
     let blob = repo.blob("hello\n");
     let mut commits: Vec<Vec<u8>> = Vec::new();
-    commits.push(repo.commit(tree, &[], "a message\n"));
+    commits.push(Repo::commit(tree, &[], "a message\n"));
     let line = "A U Thor <author@example.com> 1600000000 -0000";
     commits.push(format!("tree {tree}\nauthor {line}\ncommitter {line}\n\nm\n").into_bytes());
     let mut latin = format!(
@@ -838,11 +865,11 @@ fn every_object_here_converts_the_same_through_git() {
     commits.push(format!("tree {upper}\nauthor {LINE}\ncommitter {LINE}\n\nm\n").into_bytes());
     commits.push(format!("tree {tree}\nauthor {LINE}\ncommitter {LINE}\n").into_bytes());
     let odd = repo.tree(&[("100664", b"f", blob), ("160000", b"m", blob)]);
-    commits.push(repo.commit(odd, &[], "m\n"));
+    commits.push(Repo::commit(odd, &[], "m\n"));
     let unordered = repo.tree(&[("100644", b"b", blob), ("100644", b"a", blob)]);
-    commits.push(repo.commit(unordered, &[], "m\n"));
+    commits.push(Repo::commit(unordered, &[], "m\n"));
     let latin_name = repo.tree(&[("100644", b"caf\xe9", blob)]);
-    commits.push(repo.commit(latin_name, &[], "m\n"));
+    commits.push(Repo::commit(latin_name, &[], "m\n"));
     for bytes in &commits {
         repo.put(Kind::Commit, bytes.clone());
     }

@@ -2,6 +2,11 @@
 //! become directories and the reverse, directories removed whole, entries kept outside
 //! Urd's tree, modes git wrote otherwise, and what is read to find them.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 mod support;
 
 use std::collections::BTreeMap;
@@ -54,8 +59,9 @@ impl State {
 /// The changes from `old` to `new`, with what was read.
 fn between(old: Option<State>, new: State) -> (Vec<Change>, Vec<(Oid, Option<Kind>)>) {
     let mut memory = MemoryRepository::new();
-    let old = old.map(|old| put_model(&mut memory, &old.0));
-    let new = put_model(&mut memory, &new.0);
+    let old = old.map(|State(old)| put_model(&mut memory, &old));
+    let State(new) = new;
+    let new = put_model(&mut memory, &new);
     let mut reader = Counting::new(memory.reader().unwrap());
     let found: Vec<Change> = changes(&mut reader, old, new, Config::default())
         .collect::<Result<_, _>>()
@@ -67,22 +73,22 @@ fn path(path: &str) -> RepoPath {
     RepoPath::new(path).unwrap()
 }
 
-fn blob(id: Oid, kind: FileKind) -> Option<Blob> {
-    Some(Blob { id, kind })
+fn blob(id: Oid, kind: FileKind) -> Blob {
+    Blob { id, kind }
 }
 
 fn added(p: &str, id: Oid) -> Change {
     Change::File {
         path: path(p),
         old: None,
-        new: blob(id, FileKind::Regular),
+        new: Some(blob(id, FileKind::Regular)),
     }
 }
 
 fn removed(p: &str, id: Oid) -> Change {
     Change::File {
         path: path(p),
-        old: blob(id, FileKind::Regular),
+        old: Some(blob(id, FileKind::Regular)),
         new: None,
     }
 }
@@ -134,7 +140,7 @@ fn paths_come_in_urds_order_not_gits() {
             Change::File {
                 path: path("a/x/z"),
                 old: None,
-                new: blob(B, FileKind::Regular)
+                new: Some(blob(B, FileKind::Regular))
             },
             added("a/x.y", A),
             added("a b", A),
@@ -153,8 +159,8 @@ fn an_unchanged_tree_reads_nothing() {
     let found: Vec<Change> = changes(&mut reader, Some(id), id, Config::default())
         .collect::<Result<_, _>>()
         .unwrap();
-    assert!(found.is_empty());
-    assert!(reader.reads.is_empty());
+    assert_eq!(found, []);
+    assert_eq!(reader.reads, []);
 }
 
 #[test]
@@ -256,8 +262,8 @@ fn a_kind_changed_is_a_change_of_the_file_and_a_mode_written_otherwise_is_not() 
         [
             Change::File {
                 path: path("f"),
-                old: blob(A, FileKind::Regular),
-                new: blob(A, FileKind::Executable)
+                old: Some(blob(A, FileKind::Regular)),
+                new: Some(blob(A, FileKind::Executable))
             },
             moded("g", Some("100664")),
         ]
@@ -365,18 +371,18 @@ fn every_change_of_a_long_history_is_in_order() {
                 .map(|&b| if b == b'/' { 0 } else { b })
                 .collect()
         };
-        let mut files = Vec::new();
-        let mut outside = Vec::new();
-        let mut modes = Vec::new();
+        let mut file_paths = Vec::new();
+        let mut outside_paths = Vec::new();
+        let mut mode_paths = Vec::new();
         for change in found {
             match change {
-                Change::File { path, .. } => files.push(key(path.as_str().as_bytes())),
-                Change::Outside { path, .. } => outside.push(key(&path)),
-                Change::Mode { path, .. } => modes.push(key(path.as_str().as_bytes())),
+                Change::File { path, .. } => file_paths.push(key(path.as_str().as_bytes())),
+                Change::Outside { path, .. } => outside_paths.push(key(&path)),
+                Change::Mode { path, .. } => mode_paths.push(key(path.as_str().as_bytes())),
                 Change::Broken(broken) => panic!("{broken}"),
             }
         }
-        for list in [files, outside, modes] {
+        for list in [file_paths, outside_paths, mode_paths] {
             assert!(list.windows(2).all(|pair| pair[0] < pair[1]), "{list:?}");
         }
         previous = Some(model);

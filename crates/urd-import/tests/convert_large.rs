@@ -7,6 +7,11 @@
 //! is the only test of its file, so that nothing else runs in the process meanwhile.
 
 #![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+#![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "a measurement of the process, from the system, on the real clock"
@@ -61,7 +66,7 @@ fn build(memory: &mut MemoryRepository, files: usize) -> Oid {
                 break;
             }
             let leaf = (start..files.min(start + 100)).map(|n| {
-                let blob = Oid::from_sha1([u8::try_from(n % 7).unwrap(); 20]);
+                let blob = Oid::from_sha1([u8::try_from(1 + n % 7).unwrap(); 20]);
                 (EntryKind::File, format!("f{:02}", n % 100), blob)
             });
             let id = memory

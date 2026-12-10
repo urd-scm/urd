@@ -129,8 +129,7 @@ pub fn puts(changeset: &Changeset, key: &str) -> Vec<Put> {
     for pair in changes.windows(2) {
         assert!(
             key_of(&pair[0].0) < key_of(&pair[1].0),
-            "{key} out of order: {:?}",
-            changes
+            "{key} out of order: {changes:?}"
         );
     }
     changes
@@ -301,7 +300,7 @@ impl Dir {
         modes: &BTreeMap<String, String>,
         trees: &mut Vec<(Kind, Vec<u8>)>,
     ) -> Oid {
-        let mut made: Vec<(Vec<u8>, Vec<u8>, Oid)> = Vec::new();
+        let mut listed: Vec<(Vec<u8>, Vec<u8>, Oid)> = Vec::new();
         for (name, node) in &self.entries {
             let mut full = path.to_vec();
             if !full.is_empty() {
@@ -309,18 +308,18 @@ impl Dir {
             }
             full.extend_from_slice(name);
             match node {
-                Node::Leaf(mode, id) => made.push((mode.clone().into_bytes(), name.clone(), *id)),
+                Node::Leaf(mode, id) => listed.push((mode.clone().into_bytes(), name.clone(), *id)),
                 Node::Dir(dir) => {
                     let id = dir.write(&full, modes, trees);
                     let mode = std::str::from_utf8(&full)
                         .ok()
                         .and_then(|full| modes.get(full))
                         .map_or_else(|| b"40000".to_vec(), |mode| mode.clone().into_bytes());
-                    made.push((mode, name.clone(), id));
+                    listed.push((mode, name.clone(), id));
                 }
             }
         }
-        let mut entries: Vec<Entry<'_>> = made
+        let mut entries: Vec<Entry<'_>> = listed
             .iter()
             .map(|(mode, name, id)| Entry::new(mode, name, *id).unwrap())
             .collect();

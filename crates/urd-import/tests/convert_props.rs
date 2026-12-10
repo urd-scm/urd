@@ -2,6 +2,11 @@
 //! in another order, gives the same changeset, byte for byte. And the configuration's hash
 //! changes with the configuration, and only with it.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 mod support;
 
 use std::collections::BTreeMap;
@@ -34,7 +39,7 @@ fn history(seed: u64) -> (MemoryRepository, Vec<Drawn>) {
     let mut rng = Rng::new(seed);
     let mut memory = MemoryRepository::new();
     let names = ["a", "a.b", "a-b", "b", "é", "c d"];
-    let modes = ["100644", "100755", "120000", "100664", "160000"];
+    let mode_texts = ["100644", "100755", "120000", "100664", "160000"];
     let blobs: Vec<Oid> = (0..4u8).map(|b| Oid::from_sha1([b + 1; 20])).collect();
     let lines = [
         "A U Thor <a@example.com> 1600000000 +0100",
@@ -59,7 +64,7 @@ fn history(seed: u64) -> (MemoryRepository, Vec<Drawn>) {
             .first()
             .map(|&p| states[p].clone())
             .unwrap_or_default();
-        for _ in 0..1 + rng.below(5) {
+        for _ in 0..=rng.below(5) {
             let depth = 1 + rng.below(3);
             let path: Vec<&str> = (0..depth).map(|_| rng.pick(&names)).collect();
             let path = path.join("/");
@@ -70,7 +75,7 @@ fn history(seed: u64) -> (MemoryRepository, Vec<Drawn>) {
             leaves.retain(|p, _| {
                 !p.starts_with(&format!("{path}/")) && !path.starts_with(&format!("{p}/"))
             });
-            leaves.insert(path, (rng.pick(&modes), rng.pick(&blobs)));
+            leaves.insert(path, (rng.pick(&mode_texts), rng.pick(&blobs)));
         }
         let mut model = Model::default();
         for (path, (mode, id)) in &leaves {
