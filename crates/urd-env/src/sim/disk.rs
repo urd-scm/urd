@@ -1002,6 +1002,18 @@ impl Disk {
             .collect())
     }
 
+    /// The entries of the directory at `path`, its last name followed, each with what it is.
+    pub(crate) fn read_dir_with_metadata(
+        &self,
+        path: &Path,
+    ) -> io::Result<Vec<(OsString, Metadata)>> {
+        let dir = self.dir(self.lookup(path)?)?;
+        dir.live
+            .iter()
+            .map(|(name, &id)| Ok((name.clone(), self.describe(id)?)))
+            .collect()
+    }
+
     pub(crate) fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         let (from_dir, from_name) = self.parent(from)?;
         let node = *self

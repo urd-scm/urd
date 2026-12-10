@@ -43,7 +43,8 @@
 //!
 //! Besides reading and writing, [`Fs`] tells what an entry is without reading it
 //! ([`Fs::metadata`]: its kind, length, modification time, executable bit, the id that
-//! tells it from every other file, and the file system it is on), makes and
+//! tells it from every other file, and the file system it is on), and so for every entry
+//! of a directory in one call ([`Fs::read_dir_with_metadata`]), makes and
 //! reads symbolic links, and sets the executable bit. The three systems differ there, and
 //! each operation says how: Windows keeps no executable bit, and may refuse to make links;
 //! times are as coarse as the file system keeps them. After a crash, metadata promises
@@ -324,8 +325,8 @@ pub type StreamOf<E> = <<E as Env>::Net as Net>::Stream;
 /// # Symbolic links
 ///
 /// Every operation follows the links in the middle of a path, as the system does. The
-/// last component is followed by [`Fs::open`], [`Fs::read_dir`], [`Fs::create_dir_all`] and
-/// [`Fs::sync_dir`]; it is not by [`Fs::metadata`], [`Fs::read_link`], [`Fs::symlink`],
+/// last component is followed by [`Fs::open`], [`Fs::read_dir`],
+/// [`Fs::read_dir_with_metadata`], [`Fs::create_dir_all`] and [`Fs::sync_dir`]; it is not by [`Fs::metadata`], [`Fs::read_link`], [`Fs::symlink`],
 /// [`Fs::rename`] and [`Fs::remove_file`], which act on the link itself, nor by
 /// [`Fs::remove_dir`] and [`Fs::set_executable`], which refuse a link.
 pub trait Fs: Clone + Send + Sync + 'static {
@@ -362,6 +363,28 @@ pub trait Fs: Clone + Send + Sync + 'static {
     ///
     /// If `path` is not a directory, or the system fails.
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>>;
+
+    /// The entries of the directory at `path`, sorted by name as [`Fs::read_dir`] sorts
+    /// them, each with what [`Fs::metadata`] says of it: a symbolic link is described
+    /// itself, whatever it points at. One call for a directory, where a caller would
+    /// otherwise list it and then ask for each entry by its path.
+    ///
+    /// An entry removed between the listing and the reading of its metadata is left out, as
+    /// if it had been removed before.
+    ///
+    /// # On each system
+    ///
+    /// - **Linux** and **macOS**: the metadata of each entry is asked relative to the open
+    ///   directory (`fstatat`, as `std::fs::DirEntry::metadata` does), never by a path that
+    ///   the system resolves from its start again.
+    /// - **Windows**: each entry is opened by its path to read its id, as [`Fs::metadata`]
+    ///   does: the listing alone tells no id.
+    ///
+    /// # Errors
+    ///
+    /// If `path` is not a directory, or the system fails, while listing it or reading the
+    /// metadata of an entry still there.
+    fn read_dir_with_metadata(&self, path: &Path) -> io::Result<Vec<(OsString, Metadata)>>;
 
     /// Renames the file `from` to `to`, replacing `to` if it is a file. The replacement is
     /// atomic: at no point is `to` missing. A symbolic link at `from` is moved itself, not
