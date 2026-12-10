@@ -16,7 +16,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use support::{Ran, answered, identity, in_sim, init, line, no_vars, on_real, urd, write};
-use tokio::time::Instant;
 use urd_cli::Exit;
 use urd_cli::repo::{self, LOCK_WAIT};
 use urd_cli::repository::Location;
@@ -164,7 +163,8 @@ fn several_statuses_at_once_answer_the_same_and_leave_a_whole_cache() {
     let (ran, stats) = in_sim(|env| async move {
         let w = settled(&env, 20).await;
         let vars = no_vars();
-        let status = || urd(&env, &w, &vars, &["status", "--json"]);
+        // Each on the heap: a command's future is large.
+        let status = || Box::pin(urd(&env, &w, &vars, &["status", "--json"]));
         let ran = tokio::join!(status(), status(), status(), status());
         // The cache they left vouches for every file.
         let location = Location::of_top(w.clone());
@@ -204,13 +204,13 @@ fn a_status_that_finds_the_cache_locked_neither_saves_it_nor_waits_for_it() {
             drop(holder);
         };
         let status = async {
-            let start = Instant::now();
+            let start = tokio::time::Instant::now();
             let ran = urd(&env, &w, &vars, &["status"]).await;
             (ran, start.elapsed(), cache_saved(&env, &w).await)
         };
         let (held, ()) = tokio::join!(status, freeing);
         // Once the lock is free, the same status saves the cache.
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let ran = urd(&env, &w, &vars, &["status"]).await;
         let free = (ran, start.elapsed(), cache_saved(&env, &w).await);
         (held, free)
