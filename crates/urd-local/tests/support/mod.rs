@@ -4,6 +4,7 @@
 #![allow(dead_code, reason = "each test crate uses a part of the support")]
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
@@ -13,7 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use urd_env::sim::{DirSync, DiskFaults, EventKind, Sim, SimBuilder, SimEnv, Trace};
-use urd_env::{EntryKind, Env, Fs, RealEnv};
+use urd_env::{EntryKind, Env, Fs, LockKind, LockOf, RealEnv};
 use urd_local::{Local, OpenError, Options};
 use urd_types::Hash;
 use urd_types::object::ObjectType;
@@ -205,6 +206,106 @@ pub(crate) async fn open<E: Env>(env: &E) -> Result<Local<E>, OpenError> {
 /// Makes the repository in [`repo`] with the default options.
 pub(crate) async fn init<E: Env>(env: &E) -> Result<Local<E>, OpenError> {
     Local::init(env.clone(), &repo(), Options::default()).await
+}
+
+/// Opens the repository in [`repo`] for reading, with the default options.
+pub(crate) async fn open_reading<E: Env>(env: &E) -> Result<Local<E>, OpenError> {
+    Local::open_reading(env.clone(), &repo(), Options::default()).await
+}
+
+/// The options that wait `wait` for the lock.
+pub(crate) fn waiting(wait: Duration) -> Options {
+    Options::default().with_lock_wait(wait)
+}
+
+/// The lock of the repository in [`repo`], taken by the test itself as `kind`, as another
+/// process would hold it.
+pub(crate) async fn hold<E: Env>(env: &E, kind: LockKind) -> LockOf<E> {
+    let (fs, at) = (env.fs().clone(), repo().join("lock"));
+    env.blocking(move || fs.try_lock(&at, kind))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The lock events of the repository in `events`, without the numbers of the locks: `lock
+/// shared taken`, `lock exclusive refused`, `unlock shared` and the like, with the position
+/// of each in `events`.
+pub(crate) fn lock_events(events: &[String]) -> Vec<(usize, String)> {
+    let path = repo().join("lock").display().to_string();
+    let (lock, unlock) = (format!("lock {path} "), format!("unlock {path} "));
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| {
+            let said = if let Some(rest) = event.strip_prefix(&lock) {
+                let (kind, outcome) = rest.split_once(" -> ")?;
+                let outcome = outcome.split(' ').next()?;
+                format!("lock {kind} {outcome}")
+            } else {
+                let rest = event.strip_prefix(&unlock)?;
+                format!("unlock {}", rest.split(' ').next()?)
+            };
+            Some((at, said))
+        })
+        .collect()
+}
+
+/// The metadata store's file, as the trace shows it.
+fn meta_file() -> String {
+    repo()
+        .join("meta")
+        .join(urd_meta::LOCAL_FILE)
+        .display()
+        .to_string()
+}
+
+/// The positions in `events` where the metadata store is opened for writing, as an opening
+/// for writing does, or a repair: it makes its directory if it is missing, which an
+/// opening for reading never does.
+pub(crate) fn opened_for_writing(events: &[String]) -> Vec<usize> {
+    let making = format!("create_dir_all {} ", repo().join("meta").display());
+    (0..events.len())
+        .filter(|&at| events[at].starts_with(&making))
+        .collect()
+}
+
+/// Checks the locks held at each opening of a store in `events`, which start with no lock
+/// held: the metadata store is opened for writing only by the one holder of the lock alone,
+/// and for reading only under a lock. As each holder closes its stores before it frees the
+/// lock, no store is then open for reading while one is open for writing.
+pub(crate) fn check_lock_states(events: &[String]) -> Result<(), String> {
+    let path = repo().join("lock").display().to_string();
+    let (lock, unlock) = (format!("lock {path} "), format!("unlock {path} "));
+    let (writing, reading) = (
+        format!("open {} rw", meta_file()),
+        format!("open {} r", meta_file()),
+    );
+    // The locks held, by number, with their kinds.
+    let mut held: BTreeMap<String, String> = BTreeMap::new();
+    for (at, event) in events.iter().enumerate() {
+        if let Some(rest) = event.strip_prefix(&lock) {
+            if let Some((kind, outcome)) = rest.split_once(" -> taken ") {
+                held.insert(outcome.to_owned(), kind.to_owned());
+            }
+        } else if let Some(rest) = event.strip_prefix(&unlock) {
+            if let Some((_, number)) = rest.split_once(' ') {
+                held.remove(number);
+            }
+        } else if event.starts_with(&writing) {
+            let kinds: Vec<&String> = held.values().collect();
+            if kinds != ["exclusive"] {
+                return Err(format!(
+                    "event {at}, {event}: opened for writing under {kinds:?}"
+                ));
+            }
+        } else if event.starts_with(&reading) && held.is_empty() {
+            return Err(format!(
+                "event {at}, {event}: opened for reading without the lock"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Every entry under `dir`, as paths relative to it, each with its kind and, for a file,
