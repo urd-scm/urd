@@ -362,8 +362,7 @@ impl Maker<'_> {
         let mut state = parents
             .first()
             .and_then(|p| self.commits.iter().find(|(id, _)| id == p))
-            .map(|(_, state)| state.clone())
-            .unwrap_or_default();
+            .map_or_else(State::new, |(_, state)| state.clone());
         if self.rng.percent(4) {
             // Many files at once: their changes are sharded.
             for f in 0..1500 {
@@ -551,8 +550,7 @@ fn check(repo: &Path, commits: &[Oid], seen: &mut Seen) {
 
         // The model gives the tree.
         let model = first
-            .map(|first| first.model.clone())
-            .unwrap_or_default()
+            .map_or_else(Model::default, |first| first.model.clone())
             .apply(&changeset, &store);
         let (id, _) = model.git_tree();
         assert_eq!(id, tree, "the tree of {} from the model", step.id);
