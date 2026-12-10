@@ -162,9 +162,13 @@ where
     T: AsyncFn(&SimEnv) -> Result<After, String> + Clone + 'static,
 {
     let mut found = BTreeMap::new();
+    // Seeds whose disks let some cuts land once the effect is durable: where each
+    // directory syncs on its own, seed 2 left one cut of 273 there in `init`, then none
+    // once the lock gained its turnstile and the latencies drawn after it moved; seed 3
+    // left none either way; seed 4 left 26, then 55.
     for (dir_sync, mode, seed) in [
         (DirSync::Journal, CrashMode::Prefix, 1),
-        (DirSync::Own, CrashMode::AnySubset, 2),
+        (DirSync::Own, CrashMode::AnySubset, 4),
     ] {
         let (mut before, mut done) = (0, 0);
         for steps in 1.. {
