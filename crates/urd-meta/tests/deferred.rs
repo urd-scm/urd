@@ -580,7 +580,9 @@ fn a_store_abandoned_drops_what_it_held_back_and_writes_no_more() {
 fn cycles(defer: bool, keys: u64, cycles: u64) -> Vec<(u64, u64)> {
     let found: Rc<RefCell<Vec<(u64, u64)>>> = Rc::default();
     let out = found.clone();
-    let mut sim = Sim::new(9);
+    let mut sim = SimBuilder::new(9)
+        .duration(Duration::from_hours(10))
+        .build();
     sim.client("test", move |env| async move {
         let options = LocalOptions {
             defer,
@@ -671,14 +673,14 @@ fn the_pages_written_and_replaced_while_held_back_are_reused_at_once() {
 }
 
 /// The growth of the file over 10,000 transactions held back, then a barrier: 10,000 values
-/// of 2,000 bytes put, then replaced once each, twice, one transaction each, held back or
-/// not. A measurement, run by hand: `cargo test --release -p urd-meta --test deferred --
-/// --ignored --nocapture`.
+/// of 2,000 bytes put, then replaced once each, four times, one transaction each, held back
+/// or not. A measurement, run by hand: `cargo test --release -p urd-meta --test deferred
+/// -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement, run by hand"]
 fn the_growth_of_the_file_over_ten_thousand_transactions_held_back() {
     for defer in [false, true] {
-        let lengths = cycles(defer, 10_000, 3);
-        println!("defer {defer}: 10,000 values of 2,000 bytes, three cycles: {lengths:?}");
+        let lengths = cycles(defer, 10_000, 5);
+        println!("defer {defer}: 10,000 values of 2,000 bytes, five rounds: {lengths:?}");
     }
 }

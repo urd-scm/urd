@@ -151,9 +151,14 @@ fn a_sync_makes_what_was_written_durable_before_the_index_takes_it() {
     let events = between(&machine, "/sync", "/synced");
     let synced = syncs(&events);
     assert_eq!(synced[..2], [segment_sync(1), dir_sync()], "{synced:#?}");
+    // The file as the metadata store joins it: the separator is the system's.
+    let meta_write = format!(
+        "write {}",
+        Path::new(META).join(urd_meta::LOCAL_FILE).display()
+    );
     let first_entry = events
         .iter()
-        .position(|event| event.starts_with("write /meta/"))
+        .position(|event| event.starts_with(&meta_write))
         .unwrap();
     let last_object_sync = events
         .iter()
