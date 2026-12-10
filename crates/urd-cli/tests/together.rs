@@ -1,5 +1,6 @@
-//! Two commands at once on one repository, in the simulation: the second waits for the lock
-//! of the first, up to its limit.
+//! Commands at once on one repository, in the simulation: a command that writes waits for
+//! the lock of the others, up to its limit, and makes the others wait for it; commands that
+//! only read run together, and the save of the stat cache never waits.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,10 +15,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use support::{Ran, identity, init, no_vars, urd, write};
+use support::{Ran, answered, identity, in_sim, init, line, no_vars, on_real, urd, write};
+use tokio::time::Instant;
 use urd_cli::Exit;
-use urd_cli::repo::LOCK_WAIT;
+use urd_cli::repo::{self, LOCK_WAIT};
+use urd_cli::repository::Location;
 use urd_env::sim::{DiskFaults, SimBuilder, SimEnv};
+use urd_env::{Env, Fs, LockKind, LockOf};
+use urd_wc::StatCache;
 
 /// A commit of `files` new files on a disk whose every operation takes `latency`, and a
 /// status started while it runs: what each gave, and when each ended, from the start of the
@@ -120,4 +125,136 @@ fn the_second_command_gives_up_after_the_wait() {
             &format!("urd: {message}\nhint: {hint}\n")
         )
     );
+}
+
+/// Makes a repository in `/w` whose working copy holds `files` files, settled: a status
+/// then reads them all, and saves a stat cache that vouches for them.
+async fn settled(env: &SimEnv, files: usize) -> PathBuf {
+    let w = PathBuf::from("/w");
+    init(env, &w).await;
+    for n in 0..files {
+        let path = w.join(format!("d{}", n % 4)).join(format!("f{n:02}"));
+        write(env, &path, format!("{n}").as_bytes()).await;
+    }
+    // Long enough for every file to settle.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    w
+}
+
+/// The lock of the stat cache of the working copy `top`, taken by the test itself, as
+/// another command saving the cache would hold it.
+async fn hold_cache_lock<E: Env>(env: &E, top: &Path) -> LockOf<E> {
+    let location = Location::of_top(top.to_path_buf());
+    let (fs, at) = (env.fs().clone(), repo::stat_cache_lock(&location));
+    env.blocking(move || fs.try_lock(&at, LockKind::Exclusive))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Whether the stat cache of the working copy `top` was saved.
+async fn cache_saved<E: Env>(env: &E, top: &Path) -> bool {
+    let location = Location::of_top(top.to_path_buf());
+    let (fs, at) = (env.fs().clone(), repo::stat_cache(&location));
+    env.blocking(move || fs.metadata(&at)).await.is_ok()
+}
+
+#[test]
+fn several_statuses_at_once_answer_the_same_and_leave_a_whole_cache() {
+    let (ran, stats) = in_sim(|env| async move {
+        let w = settled(&env, 20).await;
+        let vars = no_vars();
+        let status = || urd(&env, &w, &vars, &["status", "--json"]);
+        let ran = tokio::join!(status(), status(), status(), status());
+        // The cache they left vouches for every file.
+        let location = Location::of_top(w.clone());
+        let cache = StatCache::load(&env, &repo::stat_cache(&location))
+            .await
+            .unwrap();
+        assert_eq!(cache.len(), 20);
+        let opened = repo::open_reading(&env, &location).await.unwrap();
+        let mut warnings = Vec::new();
+        let scanned = repo::scan(&env, &opened.engine, &location, &mut warnings)
+            .await
+            .unwrap();
+        opened.local.close().await.unwrap();
+        assert_eq!(warnings, Vec::<String>::new());
+        (ran, scanned.status.stats)
+    });
+    let (first, second, third, fourth) = ran;
+    assert_eq!(first.exit, Exit::Ok, "{first:?}");
+    // No warning: a status that found the cache's lock held left the save to the other.
+    assert_eq!(first.err, "", "{first:?}");
+    assert!(first.out.contains("\"changes\":[{"), "{first:?}");
+    for other in [second, third, fourth] {
+        assert_eq!(other, first);
+    }
+    assert_eq!((stats.read, stats.trusted), (0, 20));
+}
+
+#[test]
+fn a_status_that_finds_the_cache_locked_neither_saves_it_nor_waits_for_it() {
+    let (held, free) = in_sim(|env| async move {
+        let w = settled(&env, 3).await;
+        let vars = no_vars();
+        let holder = hold_cache_lock(&env, &w).await;
+        // Freed a minute later: a status that waited for it would take as long.
+        let freeing = async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            drop(holder);
+        };
+        let status = async {
+            let start = Instant::now();
+            let ran = urd(&env, &w, &vars, &["status"]).await;
+            (ran, start.elapsed(), cache_saved(&env, &w).await)
+        };
+        let (held, ()) = tokio::join!(status, freeing);
+        // Once the lock is free, the same status saves the cache.
+        let start = Instant::now();
+        let ran = urd(&env, &w, &vars, &["status"]).await;
+        let free = (ran, start.elapsed(), cache_saved(&env, &w).await);
+        (held, free)
+    });
+    let text = line('A', &["d0", "f00"]) + &line('A', &["d1", "f01"]) + &line('A', &["d2", "f02"]);
+    let ((ran, took, saved), (ran_free, took_free, saved_free)) = (held, free);
+    assert_eq!(ran, answered(&text));
+    assert!(!saved, "a status saved the cache without its lock");
+    assert_eq!(ran_free, answered(&text));
+    assert!(saved_free, "the cache was not saved once its lock was free");
+    // It tried the lock once, and saved nothing: no longer than the status that saved.
+    assert!(took <= took_free, "{took:?} against {took_free:?}");
+}
+
+#[test]
+fn a_commit_that_finds_the_cache_locked_commits_and_leaves_the_cache() {
+    let (ran, saved) = in_sim(|env| async move {
+        let w = settled(&env, 3).await;
+        let _holder = hold_cache_lock(&env, &w).await;
+        let ran = urd(&env, &w, &identity(), &["commit", "-m", "three"]).await;
+        (ran, cache_saved(&env, &w).await)
+    });
+    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+    assert_eq!(ran.err, "", "{ran:?}");
+    assert!(!saved, "a commit saved the cache without its lock");
+}
+
+/// The lock of the stat cache on a real disk: a save that finds it held saves nothing and
+/// says nothing; once it is free, the save writes the cache.
+#[test]
+fn a_save_of_the_cache_tries_its_lock_on_a_real_disk() {
+    let (held, free, warnings) = on_real(|env, root| async move {
+        let w = root.join("w");
+        init(&env, &w).await;
+        let location = Location::of_top(w.clone());
+        let mut warnings = Vec::new();
+        let holder = hold_cache_lock(&env, &w).await;
+        repo::save_stat_cache(&env, &location, &StatCache::new(), &mut warnings).await;
+        let held = cache_saved(&env, &w).await;
+        drop(holder);
+        repo::save_stat_cache(&env, &location, &StatCache::new(), &mut warnings).await;
+        (held, cache_saved(&env, &w).await, warnings)
+    });
+    assert!(!held, "the cache was saved without its lock");
+    assert!(free, "the cache was not saved once its lock was free");
+    assert_eq!(warnings, Vec::<String>::new());
 }
