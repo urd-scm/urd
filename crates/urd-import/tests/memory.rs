@@ -3,9 +3,105 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
-use urd_git::oid::{Kind, oid};
+use std::collections::BTreeSet;
+
+use proptest::collection::vec;
+use proptest::prelude::*;
+use urd_git::oid::{Kind, Oid, oid};
 use urd_import::memory::MemoryRepository;
 use urd_import::source::{CommitParents, Head, Object, ObjectReader, Reference, Repository};
+
+/// A history: for each commit, the indexes of its parents among the commits before it
+/// (any, so merges, octopus merges and several roots come up).
+fn histories() -> impl Strategy<Value = Vec<Vec<usize>>> {
+    vec(vec(any::<prop::sample::Index>(), 0..4), 1..40).prop_map(|commits| {
+        commits
+            .into_iter()
+            .enumerate()
+            .map(|(at, parents)| {
+                let mut parents: Vec<usize> = if at == 0 {
+                    Vec::new()
+                } else {
+                    parents.iter().map(|index| index.index(at)).collect()
+                };
+                parents.sort_unstable();
+                parents.dedup();
+                parents
+            })
+            .collect()
+    })
+}
+
+/// The repository of `history`, and the id of each of its commits.
+fn repository(history: &[Vec<usize>]) -> (MemoryRepository, Vec<Oid>) {
+    let mut memory = MemoryRepository::new();
+    let tree = memory.insert(Kind::Tree, Vec::new()).unwrap();
+    let mut ids: Vec<Oid> = Vec::new();
+    for (at, parents) in history.iter().enumerate() {
+        let mut bytes = format!("tree {tree}\n");
+        for &parent in parents {
+            bytes.push_str("parent ");
+            bytes.push_str(&ids[parent].to_string());
+            bytes.push('\n');
+        }
+        bytes.push_str("author A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\n");
+        bytes.push_str(&at.to_string());
+        ids.push(memory.insert(Kind::Commit, bytes).unwrap());
+    }
+    (memory, ids)
+}
+
+/// The commits reachable from `from`, by their indexes.
+fn reachable(history: &[Vec<usize>], from: &[usize]) -> BTreeSet<usize> {
+    let mut seen = BTreeSet::new();
+    let mut stack = from.to_vec();
+    while let Some(at) = stack.pop() {
+        if seen.insert(at) {
+            stack.extend(&history[at]);
+        }
+    }
+    seen
+}
+
+proptest! {
+    #[test]
+    fn a_walk_gives_parents_first_exactly_what_is_reachable_once(
+        history in histories(),
+        reach in vec(any::<prop::sample::Index>(), 0..4),
+        leave_out in vec(any::<prop::sample::Index>(), 0..3),
+    ) {
+        let (memory, ids) = repository(&history);
+        let reach: Vec<usize> = reach.iter().map(|index| index.index(history.len())).collect();
+        let leave_out: Vec<usize> = leave_out.iter().map(|index| index.index(history.len())).collect();
+        let walk: Vec<CommitParents> = memory
+            .commits(
+                &reach.iter().map(|&at| ids[at]).collect::<Vec<_>>(),
+                &leave_out.iter().map(|&at| ids[at]).collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut given = BTreeSet::new();
+        for commit in &walk {
+            let at = ids.iter().position(|&id| id == commit.id).unwrap();
+            let parents: Vec<Oid> = history[at].iter().map(|&parent| ids[parent]).collect();
+            prop_assert_eq!(&commit.parents, &parents);
+            for parent in &history[at] {
+                // Every parent that the walk gives comes before.
+                prop_assert!(
+                    given.contains(parent) || !walk.iter().any(|c| c.id == ids[*parent]),
+                    "commit {} before its parent {}", at, parent
+                );
+            }
+            prop_assert!(given.insert(at), "commit {} twice", at);
+        }
+        let expected: BTreeSet<usize> = reachable(&history, &reach)
+            .difference(&reachable(&history, &leave_out))
+            .copied()
+            .collect();
+        prop_assert_eq!(given, expected);
+    }
+}
 
 #[test]
 fn an_object_is_put_by_its_bytes_and_read_by_its_id() {

@@ -19,7 +19,7 @@ use support::{History, RefFormat, Rng, Scratch, absent_id, history, parents_firs
 use urd_git::oid::Oid;
 use urd_import::error::Error;
 use urd_import::git::GitRepository;
-use urd_import::source::{CommitParents, ObjectReader, Repository};
+use urd_import::source::{CommitParents, Head, ObjectReader, Repository};
 
 /// How many histories are drawn.
 const CASES: u64 = 40;
@@ -192,6 +192,24 @@ fn a_walk_starts_from_a_commit_or_a_tag_and_ignores_the_rest() {
         check_walk(&scratch, &repo, &git, &memory, &[end], &[]);
         check_walk(&scratch, &repo, &git, &memory, &history.commits, &[end]);
     }
+}
+
+#[test]
+fn head_is_read_whole_whatever_its_name_holds() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let history = history(10, false);
+    let repo = make(&scratch, &history, RefFormat::Files, false);
+    // Git refuses a space in the name of a reference, and lists none that has one; but
+    // `HEAD` written by hand may name one, and git gives that name as it is.
+    std::fs::write(repo.join("HEAD"), "ref: refs/heads/a b\n").unwrap();
+    let git = GitRepository::open(&repo).unwrap();
+    let head = Head::Symbolic(b"refs/heads/a b".to_vec());
+    assert_eq!(git.head().unwrap(), head);
+    let mut memory = history.memory();
+    memory.set_head(head.clone());
+    assert_eq!(memory.head().unwrap(), head);
 }
 
 #[test]

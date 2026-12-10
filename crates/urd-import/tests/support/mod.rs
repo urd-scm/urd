@@ -440,14 +440,15 @@ fn person(role: &str, time: u64) -> String {
 
 /// A history drawn from `seed`: merges, several roots, octopus merges, annotated tags, a tag
 /// of a tag, of a tree and of a blob, references to a tree and to a blob, a symbolic
-/// reference, `HEAD` symbolic, unborn or detached, and, if `unusual_names`, names of
-/// references that are not UTF-8.
+/// reference, `HEAD` symbolic, unborn or detached, commits older than their parents in one
+/// history in three, and, if `unusual_names`, names of references that are not UTF-8.
 #[allow(
     clippy::too_many_lines,
     reason = "one history, drawn step by step in the order of its parts"
 )]
 pub fn history(seed: u64, unusual_names: bool) -> History {
     let mut rng = Rng::new(seed);
+    let skewed = seed % 3 == 0;
     let mut objects: Vec<(Kind, Vec<u8>)> = Vec::new();
     let put = |objects: &mut Vec<(Kind, Vec<u8>)>, kind: Kind, bytes: Vec<u8>| {
         let id = oid(kind, &bytes).unwrap();
@@ -513,8 +514,13 @@ pub fn history(seed: u64, unusual_names: bool) -> History {
                 }
             }
         }
-        // Times grow with the history, as clocks that agree make them.
-        let time = 1_600_000_000 + 60 * i as u64;
+        // Times grow with the history, as clocks that agree make them; in one history in
+        // three, clocks disagree, and a commit may be older than its parents.
+        let time = if skewed && rng.percent(30) {
+            1_600_000_000 + rng.below(60 * count) as u64
+        } else {
+            1_600_000_000 + 60 * i as u64
+        };
         let mut bytes = format!("tree {tree}\n");
         for parent in &parents {
             writeln!(bytes, "parent {parent}").unwrap();
