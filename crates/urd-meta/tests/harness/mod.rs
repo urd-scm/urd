@@ -17,6 +17,20 @@
 //! And every read is checked: it is at least as recent as every commit answered before it
 //! began, and every entry it saw was written by a transaction that the end finds applied at
 //! the entry's version.
+//!
+//! **The setup that defers durability** ([`Setup::Deferred`]) opens the store to defer, and
+//! runs beside the clients a task that makes a barrier at moments the seed chooses; a
+//! session ends after a time the seed chooses too, with a close. A barrier or a close that
+//! answers covers every transaction answered before it in its session. Its model is the
+//! state at the last barrier, or at the one in flight:
+//!
+//! - every transaction answered `Committed` and covered is applied, at its revision;
+//! - at the first reopen after a session, a transaction it answered `Committed` at a
+//!   revision up to the state's is applied at that revision, and one at a later revision is
+//!   not: the state is all of the session up to a point, never a part;
+//! - a read is at least as recent as every commit answered before it began in its session,
+//!   and what it saw at a revision that the next reopen holds was written by the transaction
+//!   the reopen finds there.
 
 #![allow(dead_code, reason = "each test crate uses a part of the harness")]
 
@@ -25,6 +39,7 @@ use std::future::Future;
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -53,6 +68,21 @@ fn dir() -> PathBuf {
     PathBuf::from("/data")
 }
 
+/// How the store is run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Setup {
+    /// Every transaction answered once durable, as the store's default.
+    Durable,
+    /// The store defers durability to barriers, made at moments the seed chooses, and to
+    /// closes after sessions of a drawn time.
+    Deferred,
+}
+
+/// The longest a task of the deferred setup waits before its next barrier.
+const BARRIER_EVERY: Duration = Duration::from_millis(40);
+/// The least and the most time a session of the deferred setup lasts, before its close.
+const SESSION: (Duration, Duration) = (Duration::from_millis(10), Duration::from_millis(200));
+
 /// What a trial found.
 #[derive(Debug)]
 pub(crate) struct TrialOutcome {
@@ -75,6 +105,9 @@ pub(crate) struct Stats {
     pub(crate) power_cuts: usize,
     pub(crate) restarts: usize,
     pub(crate) disk_faults: usize,
+    /// In the deferred setup: the barriers that answered, and the closes.
+    pub(crate) barriers: usize,
+    pub(crate) closes: usize,
 }
 
 /// The answer to one transaction.
@@ -88,6 +121,8 @@ enum Answer {
 /// What one read saw.
 #[derive(Debug)]
 struct Seen {
+    /// The session it was made in: the number of the reopen before it.
+    session: usize,
     /// The largest revision answered `Committed` before the read began.
     at_least: u64,
     revision: u64,
@@ -104,16 +139,60 @@ struct Snapshot {
 }
 
 /// Everything the trial keeps outside the simulated disk, in the order it happened.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Record {
+    setup: Setup,
     next_id: u64,
     txns: BTreeMap<u64, Txn>,
-    answers: Vec<(u64, Answer)>,
+    /// Each answer, with the session it was given in.
+    answers: Vec<(u64, Answer, usize)>,
+    /// In the deferred setup: by session, how many of the first answers a barrier or a
+    /// close of that session made durable. Every answer in the durable setup.
+    covered: BTreeMap<usize, usize>,
     largest_answered: u64,
     reads: Vec<Seen>,
     snapshots: Vec<Snapshot>,
     /// Opens that failed other than by the disk failing.
     broken_opens: Vec<String>,
+    barriers: usize,
+    closes: usize,
+}
+
+impl Record {
+    fn new(setup: Setup) -> Self {
+        Self {
+            setup,
+            next_id: 0,
+            txns: BTreeMap::new(),
+            answers: Vec::new(),
+            covered: BTreeMap::new(),
+            largest_answered: 0,
+            reads: Vec::new(),
+            snapshots: Vec::new(),
+            broken_opens: Vec::new(),
+            barriers: 0,
+            closes: 0,
+        }
+    }
+
+    /// The session under way: the number of the last reopen.
+    fn session(&self) -> usize {
+        self.snapshots.len().saturating_sub(1)
+    }
+
+    /// Whether the answer at `index` is durable: in the durable setup, every one; in the
+    /// deferred setup, one that a barrier or a close of its session covered.
+    fn covered(&self, index: usize) -> bool {
+        let session = self.answers[index].2;
+        self.setup == Setup::Durable || self.covered.get(&session).is_some_and(|&n| index < n)
+    }
+
+    /// Notes that a barrier or a close of the session `session`, called once `answered`
+    /// answers were known, answered.
+    fn cover(&mut self, session: usize, answered: usize) {
+        let covered = self.covered.entry(session).or_default();
+        *covered = (*covered).max(answered);
+    }
 }
 
 type Shared = Arc<Mutex<Record>>;
@@ -145,12 +224,20 @@ pub(crate) fn dir_sync() -> DirSync {
 
 /// Runs the trial of `seed` on the store, or on the store with the deliberate bug `bug`.
 pub(crate) fn trial_of(seed: u64, bug: Option<Bug>) -> TrialOutcome {
+    trial_in(Setup::Durable, seed, bug)
+}
+
+/// Runs the trial of `seed` in `setup`, on the store, or on the store with the deliberate
+/// bug `bug`.
+pub(crate) fn trial_in(setup: Setup, seed: u64, bug: Option<Bug>) -> TrialOutcome {
     let mut sim = SimBuilder::new(seed).dir_sync(dir_sync()).build();
-    let record = Shared::default();
+    let record = Arc::new(Mutex::new(Record::new(setup)));
     let rng = Arc::new(Mutex::new(sim.rng("clients")));
+    let barriers = Arc::new(Mutex::new(sim.rng("barriers")));
     let (host_record, host_rng) = (record.clone(), rng.clone());
     sim.host(HOST, move |env| {
-        run_host(env, bug, host_record.clone(), host_rng.clone())
+        let rngs = (host_rng.clone(), barriers.clone());
+        run_host(env, setup, bug, host_record.clone(), rngs)
     })
     .unwrap();
     let mut stats = Stats::default();
@@ -243,19 +330,27 @@ fn final_reopen(sim: &mut Sim<'_>, record: &Shared) -> Result<(), String> {
     Ok(())
 }
 
+/// The generators of the host: the clients', and the deferred setup's barriers and sessions.
+type Rngs = (Arc<Mutex<SimRng>>, Arc<Mutex<SimRng>>);
+
 /// The software of the host, at each boot: opens the store, takes a snapshot, runs the
-/// clients until the store fails, and opens it again.
+/// clients until the store fails, and opens it again. In the deferred setup, a task makes
+/// barriers beside the clients, and the session ends with a close after a drawn time.
 async fn run_host(
     env: SimEnv,
+    setup: Setup,
     bug: Option<Bug>,
     record: Shared,
-    rng: Arc<Mutex<SimRng>>,
+    (rng, barrier_rng): Rngs,
 ) -> std::io::Result<()> {
     loop {
-        let (env, options) = (env.clone(), LocalOptions::default());
+        let options = LocalOptions {
+            defer: setup == Setup::Deferred,
+            ..LocalOptions::default()
+        };
         let opened = match bug {
-            None => LocalMeta::open(env, &dir(), options).await,
-            Some(bug) => LocalMeta::open_with_bug(env, &dir(), options, bug).await,
+            None => LocalMeta::open(env.clone(), &dir(), options).await,
+            Some(bug) => LocalMeta::open_with_bug(env.clone(), &dir(), options, bug).await,
         };
         let meta = match opened {
             Ok(meta) => meta,
@@ -274,23 +369,90 @@ async fn run_host(
         {
             let mut record = lock(&record);
             let answered = record.answers.len();
+            // A reopen shows what is durable: no read after it is older.
+            record.largest_answered = state.revision;
             record.snapshots.push(Snapshot { answered, state });
         }
+        let stop = Arc::new(AtomicBool::new(false));
         let mut clients = JoinSet::new();
         for _ in 0..CLIENTS {
-            clients.spawn(run_client(meta.clone(), record.clone(), rng.clone()));
+            let client = run_client(meta.clone(), record.clone(), rng.clone(), stop.clone());
+            clients.spawn(client);
         }
+        if setup == Setup::Durable {
+            while clients.join_next().await.is_some() {}
+            // Every client stopped on an error: the store is poisoned, and closing it
+            // touches no file.
+            let _ = meta.close().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            continue;
+        }
+        clients.spawn(make_barriers(
+            meta.clone(),
+            record.clone(),
+            barrier_rng.clone(),
+            stop.clone(),
+        ));
+        let session = lock(&barrier_rng).duration(SESSION.0, SESSION.1);
+        tokio::select! {
+            biased;
+            _ = clients.join_next() => {}
+            () = tokio::time::sleep(session) => {}
+        }
+        stop.store(true, Ordering::SeqCst);
         while clients.join_next().await.is_some() {}
-        // Every client stopped on an error: the store is poisoned, and closing it touches
-        // no file.
-        let _ = meta.close().await;
+        let (session, answered) = {
+            let record = lock(&record);
+            (record.session(), record.answers.len())
+        };
+        if meta.close().await.is_ok() {
+            let mut record = lock(&record);
+            record.cover(session, answered);
+            record.closes += 1;
+        }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
-/// A client: transactions and reads, one at a time, until the store fails.
-async fn run_client(meta: LocalMeta<SimEnv>, record: Shared, rng: Arc<Mutex<SimRng>>) {
-    loop {
+/// Makes a barrier at moments of `rng`, until the store fails or `stop` is set; a barrier
+/// that answers covers every answer known when it was called.
+async fn make_barriers(
+    meta: LocalMeta<SimEnv>,
+    record: Shared,
+    rng: Arc<Mutex<SimRng>>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        let pause = lock(&rng).duration(Duration::from_millis(1), BARRIER_EVERY);
+        tokio::time::sleep(pause).await;
+        let (session, answered) = {
+            let record = lock(&record);
+            (record.session(), record.answers.len())
+        };
+        if meta.barrier().await.is_err() {
+            return;
+        }
+        let mut record = lock(&record);
+        record.cover(session, answered);
+        record.barriers += 1;
+    }
+}
+
+/// A client: transactions and reads, one at a time, until the store fails or `stop` is set.
+async fn run_client(
+    meta: LocalMeta<SimEnv>,
+    record: Shared,
+    rng: Arc<Mutex<SimRng>>,
+    stop: Arc<AtomicBool>,
+) {
+    let deferred = lock(&record).setup == Setup::Deferred;
+    while !stop.load(Ordering::SeqCst) {
+        if deferred {
+            // Held back, a transaction takes no time of the disk: without a pause, the
+            // clients would make hundreds of thousands in a trial.
+            let pause = lock(&rng).duration(Duration::from_micros(200), Duration::from_millis(2));
+            tokio::time::sleep(pause).await;
+        }
         let roll = lock(&rng).below(100);
         let key = KEYS[lock(&rng).index(KEYS.len())];
         let result = match roll {
@@ -395,14 +557,16 @@ async fn submit(
     lock(record).txns.insert(id, txn.clone());
     let result = meta.txn(txn).await;
     let mut record = lock(record);
-    match &result {
+    let session = record.session();
+    let answer = match &result {
         Ok(Outcome::Committed { revision }) => {
             record.largest_answered = record.largest_answered.max(*revision);
-            record.answers.push((id, Answer::Committed(*revision)));
+            Answer::Committed(*revision)
         }
-        Ok(Outcome::Conflict { .. }) => record.answers.push((id, Answer::Conflict)),
-        Err(error) => record.answers.push((id, Answer::Failed(error.to_string()))),
-    }
+        Ok(Outcome::Conflict { .. }) => Answer::Conflict,
+        Err(error) => Answer::Failed(error.to_string()),
+    };
+    record.answers.push((id, answer, session));
     result.map(drop)
 }
 
@@ -467,7 +631,10 @@ fn note_read(record: &Shared, at_least: u64, read: &Read<Vec<(Key, Entry)>>) {
         .iter()
         .map(|(key, entry)| (key.clone(), entry.version, writer(entry).unwrap_or(0)))
         .collect();
-    lock(record).reads.push(Seen {
+    let mut record = lock(record);
+    let session = record.session();
+    record.reads.push(Seen {
+        session,
         at_least,
         revision: read.revision,
         entries,
@@ -488,8 +655,9 @@ fn check(record: &Record, stats: &mut Stats) -> Result<(), String> {
         return Err(format!("an open failed other than by the disk: {why}"));
     }
     let mut earlier: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut found = Vec::new();
     for (i, snapshot) in record.snapshots.iter().enumerate() {
-        let applied = check_snapshot(record, snapshot)
+        let applied = check_snapshot(record, i, snapshot)
             .map_err(|why| format!("reopen {i} at revision {}: {why}", snapshot.state.revision))?;
         for (revision, id) in &earlier {
             if applied.get(revision) != Some(id) {
@@ -499,7 +667,8 @@ fn check(record: &Record, stats: &mut Stats) -> Result<(), String> {
                 ));
             }
         }
-        earlier = applied;
+        earlier.clone_from(&applied);
+        found.push(applied);
     }
     for seen in &record.reads {
         if seen.revision < seen.at_least {
@@ -508,20 +677,33 @@ fn check(record: &Record, stats: &mut Stats) -> Result<(), String> {
                 seen.revision, seen.at_least
             ));
         }
+        // What it saw is checked against the end; in the deferred setup, against the reopen
+        // right after its session, up to the revision that reopen holds: what the session
+        // held back past it was lost.
+        let (against, upto) = match record.setup {
+            Setup::Durable => (&earlier, u64::MAX),
+            Setup::Deferred => match found.get(seen.session + 1) {
+                Some(next) => (next, record.snapshots[seen.session + 1].state.revision),
+                None => continue,
+            },
+        };
         for (key, version, writer) in &seen.entries {
-            if earlier.get(version) != Some(writer) {
+            if *version <= upto && against.get(version) != Some(writer) {
                 return Err(format!(
                     "a read at revision {} saw {key:?} written by transaction {writer} at \
-                     version {version}, which the end finds applied by {:?}",
+                     version {version}, which a later reopen finds applied by {:?}",
                     seen.revision,
-                    earlier.get(version)
+                    against.get(version)
                 ));
             }
         }
     }
     stats.reads = record.reads.len();
     stats.reopens = record.snapshots.len();
-    let answered: BTreeMap<u64, &Answer> = record.answers.iter().map(|(id, a)| (*id, a)).collect();
+    stats.barriers = record.barriers;
+    stats.closes = record.closes;
+    let answered: BTreeMap<u64, &Answer> =
+        record.answers.iter().map(|(id, a, _)| (*id, a)).collect();
     for answer in answered.values() {
         match answer {
             Answer::Committed(_) => stats.committed += 1,
@@ -533,8 +715,12 @@ fn check(record: &Record, stats: &mut Stats) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks one snapshot; returns the transactions it finds applied, by revision.
-fn check_snapshot(record: &Record, snapshot: &Snapshot) -> Result<BTreeMap<u64, u64>, String> {
+/// Checks snapshot `index`; returns the transactions it finds applied, by revision.
+fn check_snapshot(
+    record: &Record,
+    index: usize,
+    snapshot: &Snapshot,
+) -> Result<BTreeMap<u64, u64>, String> {
     let state = &snapshot.state;
     let mut applied = BTreeMap::new();
     for (key, entry) in &state.value {
@@ -557,14 +743,29 @@ fn check_snapshot(record: &Record, snapshot: &Snapshot) -> Result<BTreeMap<u64, 
         ));
     }
     let by_id: BTreeMap<u64, u64> = applied.iter().map(|(rev, id)| (*id, *rev)).collect();
-    for (id, answer) in &record.answers[..snapshot.answered] {
+    for (i, (id, answer, session)) in record.answers[..snapshot.answered].iter().enumerate() {
         match answer {
-            Answer::Committed(revision) if by_id.get(id) != Some(revision) => {
-                return Err(format!(
-                    "transaction {id} was answered committed at revision {revision}, and is \
-                     applied at {:?}",
-                    by_id.get(id)
-                ));
+            Answer::Committed(revision) if record.covered(i) => {
+                if by_id.get(id) != Some(revision) {
+                    return Err(format!(
+                        "transaction {id} was answered committed at revision {revision}, and \
+                         is applied at {:?}",
+                        by_id.get(id)
+                    ));
+                }
+            }
+            // Held back in the session right before this reopen, and covered by no barrier:
+            // applied if the state reaches its revision, never past it.
+            Answer::Committed(revision) if session + 1 == index => {
+                let expected = (*revision <= state.revision).then_some(revision);
+                if by_id.get(id) != expected {
+                    return Err(format!(
+                        "transaction {id}, held back and answered committed at revision \
+                         {revision}, is applied at {:?} in a state at revision {}",
+                        by_id.get(id),
+                        state.revision
+                    ));
+                }
             }
             Answer::Conflict if by_id.contains_key(id) => {
                 return Err(format!(
@@ -621,5 +822,15 @@ fn differences(expected: &[(Key, Entry)], found: &[(Key, Entry)]) -> String {
 /// The first of `seeds` whose trial, of the store or of the store with the deliberate bug
 /// `bug`, finds a broken promise, and the promise.
 pub(crate) fn first_violation(seeds: u64, bug: Option<Bug>) -> Option<(u64, String)> {
-    (0..seeds).find_map(|seed| trial_of(seed, bug).violation.map(|why| (seed, why)))
+    first_violation_in(Setup::Durable, seeds, bug)
+}
+
+/// The first of `seeds` whose trial in `setup`, of the store or of the store with the
+/// deliberate bug `bug`, finds a broken promise, and the promise.
+pub(crate) fn first_violation_in(
+    setup: Setup,
+    seeds: u64,
+    bug: Option<Bug>,
+) -> Option<(u64, String)> {
+    (0..seeds).find_map(|seed| trial_in(setup, seed, bug).violation.map(|why| (seed, why)))
 }

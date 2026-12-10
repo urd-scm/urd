@@ -14,7 +14,7 @@
 
 mod harness;
 
-use harness::{first_violation, trial, trial_of};
+use harness::{Setup, first_violation, first_violation_in, trial, trial_in, trial_of};
 use urd_meta::Bug;
 
 /// The seeds each test tries by default: enough to catch every deliberate bug, few enough
@@ -68,25 +68,76 @@ fn the_trial_catches_a_failed_group_answered_as_committed() {
     caught(Bug::AnswerFailedGroup);
 }
 
-/// How many of the seeds catch each deliberate bug, and which; the store itself first. A
-/// measurement, run by hand: `URD_META_SEEDS=100 cargo test -p urd-meta --test trial --
-/// --ignored --nocapture`.
+#[test]
+fn the_store_that_defers_keeps_its_promises_under_the_nemesis() {
+    for seed in 0..seeds() {
+        let outcome = trial_in(Setup::Deferred, seed, None);
+        if let Some(violation) = outcome.violation {
+            panic!("seed {seed}: {violation}");
+        }
+        let stats = &outcome.stats;
+        assert!(
+            stats.committed > 100
+                && stats.conflicts > 10
+                && stats.reopens > 3
+                && stats.barriers > 3,
+            "seed {seed}: the trial did too little: {stats:?}"
+        );
+        println!("seed {seed}: {stats:?}");
+    }
+}
+
+/// Fails unless the trial of the deferred setup catches the deliberate bug `bug` within the
+/// seeds.
+fn caught_deferred(bug: Bug) {
+    let seeds = seeds();
+    match first_violation_in(Setup::Deferred, seeds, Some(bug)) {
+        Some((seed, why)) => println!("{bug:?}: caught at seed {seed}: {why}"),
+        None => panic!("{bug:?}: not caught within {seeds} seeds"),
+    }
+}
+
+#[test]
+fn the_trial_catches_a_barrier_answered_before_its_commit_is_durable() {
+    caught_deferred(Bug::BarrierBeforeDurable);
+}
+
+#[test]
+fn the_trial_catches_a_transaction_held_back_that_the_reads_do_not_see() {
+    caught_deferred(Bug::HeldBackRolledBack);
+}
+
+#[test]
+fn the_trial_catches_a_close_that_drops_what_it_held_back() {
+    caught_deferred(Bug::CloseDropsHeldBack);
+}
+
+/// How many of the seeds catch each deliberate bug, and which; the store itself first, in
+/// each setup. A measurement, run by hand: `URD_META_SEEDS=100 cargo test -p urd-meta --test
+/// trial -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement, run by hand"]
 fn detection_rates() {
     let seeds = seeds();
     let bugs = [
-        None,
-        Some(Bug::AnswerBeforeDurable),
-        Some(Bug::ConditionsOutsideCommit),
-        Some(Bug::AnswerFailedGroup),
+        (Setup::Durable, None),
+        (Setup::Durable, Some(Bug::AnswerBeforeDurable)),
+        (Setup::Durable, Some(Bug::ConditionsOutsideCommit)),
+        (Setup::Durable, Some(Bug::AnswerFailedGroup)),
+        (Setup::Deferred, None),
+        (Setup::Deferred, Some(Bug::BarrierBeforeDurable)),
+        (Setup::Deferred, Some(Bug::HeldBackRolledBack)),
+        (Setup::Deferred, Some(Bug::CloseDropsHeldBack)),
     ];
-    for bug in bugs {
+    for (setup, bug) in bugs {
         let caught: Vec<u64> = (0..seeds)
-            .filter(|seed| trial_of(*seed, bug).violation.is_some())
+            .filter(|seed| match setup {
+                Setup::Durable => trial_of(*seed, bug).violation.is_some(),
+                Setup::Deferred => trial_in(setup, *seed, bug).violation.is_some(),
+            })
             .collect();
         println!(
-            "{bug:?}: caught at {} of {seeds} seeds: {caught:?}",
+            "{setup:?} {bug:?}: caught at {} of {seeds} seeds: {caught:?}",
             caught.len()
         );
     }
