@@ -350,6 +350,19 @@ pub trait RepoApi: Send + Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Listing, Error>> + Send;
 
+    /// The id of the tree of changeset `at`: its top directory, which
+    /// [`list_tree`](Self::list_tree) lists as [`list_dir`](Self::list_dir) lists the top
+    /// of `at`. Two directories with the same id hold the same entries, to any depth: a
+    /// caller that kept what it found in one may know the other without listing it.
+    ///
+    /// It reads the tree's mapping only, never a node of the tree.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unknown`] if `at` is not known; [`Error::Failed`] if a store fails;
+    /// [`Error::Damaged`] if a known changeset has no tree.
+    fn root_tree(&self, at: ChangesetId) -> impl Future<Output = Result<TreeId, Error>> + Send;
+
     /// The entries of the stored directory `tree`, as [`list_dir`](Self::list_dir) gives
     /// those of a directory of a changeset: in the order of names, starting after the name
     /// `after` if one is given, at most `limit` entries, cut to [`MAX_LISTING`].

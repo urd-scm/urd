@@ -520,6 +520,10 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         self.listing(tree, after, limit).await
     }
 
+    async fn root_tree(&self, at: ChangesetId) -> Result<TreeId, Error> {
+        self.tree_at(at).await
+    }
+
     async fn list_tree(
         &self,
         tree: TreeId,
