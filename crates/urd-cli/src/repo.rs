@@ -19,8 +19,9 @@
 //! writes. A command waits up to [`LOCK_WAIT`] for the lock, then fails with `in-use`; one
 //! that only reads and finds the store left by a crash waits up to as long again, to repair
 //! it alone (see `urd-local`). A command closes the repository before it answers, so that
-//! the lock is free when it does. The lock keeps no queue: commands that only read, if they
-//! keep coming, can make a commit wait.
+//! the lock is free when it does. A command that writes and waits holds the lock's
+//! turnstile, `store/intent`, which every command passes before it takes the lock: commands
+//! that only read and come after it wait behind it, so that they can't keep a commit out.
 //!
 //! **A command that only reads opens the store for reading** ([`open_reading`]): `status`,
 //! `diff`, `log`, `show`, `cat` and `ls`. Once the store was closed cleanly, such a command
