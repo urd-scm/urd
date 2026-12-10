@@ -165,10 +165,11 @@ where
     // Seeds whose disks let some cuts land once the effect is durable: where each
     // directory syncs on its own, seed 2 left one cut of 273 there in `init`, then none
     // once the lock gained its turnstile and the latencies drawn after it moved; seed 3
-    // left none either way; seed 4 left 26, then 55.
+    // left none either way; seed 4 left 26, then 55, then none once `init` looked for
+    // `.git`; seed 5 leaves some 60 in `init` and 70 in `commit`.
     for (dir_sync, mode, seed) in [
         (DirSync::Journal, CrashMode::Prefix, 1),
-        (DirSync::Own, CrashMode::AnySubset, 4),
+        (DirSync::Own, CrashMode::AnySubset, 5),
     ] {
         let (mut before, mut done) = (0, 0);
         for steps in 1.. {
