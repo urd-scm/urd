@@ -186,6 +186,41 @@ pub fn run_together(lines: &[Line]) -> io::Result<(Vec<Ran>, Duration)> {
     Ok((ran, start.elapsed()))
 }
 
+/// Starts every line of `others` at once, then `line`, and gives what `line` did, timed from
+/// its own start to its own end, and what the others did; their own times are not told
+/// apart.
+///
+/// # Errors
+///
+/// If a program can't be started or waited for.
+pub fn run_among(line: &Line, others: &[Line]) -> io::Result<(Ran, Vec<Ran>)> {
+    let children = others.iter().map(spawn).collect::<io::Result<Vec<_>>>()?;
+    let start = Instant::now();
+    let output = spawn(line)?.wait_with_output()?;
+    let wall = start.elapsed();
+    let ran = Ran {
+        ok: output.status.success(),
+        code: output.status.code(),
+        out: output.stdout,
+        err: output.stderr,
+        wall,
+        cpu: None,
+    };
+    let mut rest = Vec::with_capacity(children.len());
+    for child in children {
+        let output = child.wait_with_output()?;
+        rest.push(Ran {
+            ok: output.status.success(),
+            code: output.status.code(),
+            out: output.stdout,
+            err: output.stderr,
+            wall: start.elapsed(),
+            cpu: None,
+        });
+    }
+    Ok((ran, rest))
+}
+
 fn spawn(line: &Line) -> io::Result<Child> {
     line.command()
         .stdin(Stdio::null())

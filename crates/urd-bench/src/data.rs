@@ -43,7 +43,7 @@ pub struct Shape {
 
 impl Shape {
     /// The name of the data of this shape.
-    fn name(self) -> String {
+    pub(crate) fn name(self) -> String {
         format!("f{}-h{}", self.files, self.history)
     }
 

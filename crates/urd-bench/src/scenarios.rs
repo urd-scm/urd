@@ -28,6 +28,7 @@ pub const DEFAULT: &[&str] = &[
     "status-dirty",
     "status-fresh",
     "parallel",
+    "parallel-commit",
     "settle-costs",
     "commit",
 ];
@@ -164,6 +165,7 @@ pub fn run(ctx: &Ctx<'_>, name: &str) -> Result<Vec<Row>, Failure> {
         "status-dirty" => status_dirty(ctx).map(one),
         "status-fresh" => status_fresh(ctx).map(one),
         "parallel" => parallel(ctx).map(one),
+        "parallel-commit" => parallel_commit(ctx).map(one),
         "settle-costs" => settle_costs(ctx),
         "commit" => commit(ctx).map(one),
         "open-size" => open_size(ctx),
@@ -681,6 +683,103 @@ fn parallel(ctx: &Ctx<'_>) -> Result<Row, Failure> {
     row.notes
         .push(format!("{PARALLEL} at once; the time of the whole batch"));
     Ok(row)
+}
+
+/// `urd commit` of [`CHANGED`] files started right after [`PARALLEL`] `urd status` at once,
+/// in a copy of urd's data, against the same commit alone: how long a command that writes
+/// waits for commands that read together. Urd alone, as a git commit among statuses may
+/// fail where they hold its index; no budget, but the wait is told against the lock's.
+fn parallel_commit(ctx: &Ctx<'_>) -> Result<Row, Failure> {
+    let data = urd_copy(ctx, "parallel-commit")?;
+    let status = ctx.tools.urd(&data, &data.urd, &["status"]);
+    let commit = ctx
+        .tools
+        .urd(&data, &data.urd, &["commit", "-m", "ten files"]);
+    data::must(&status)?;
+    let statuses = vec![status.clone(); PARALLEL];
+    let (mut alone, mut among, mut batches) = (Vec::new(), Vec::new(), Vec::new());
+    let runs = ctx.options.warmup + ctx.options.runs;
+    for run in 0..runs {
+        let n = u32::try_from(2 * run + 1).unwrap_or(u32::MAX);
+        write_urd_changed(&data, Version::Edited(n))?;
+        let one = data::must(&commit)?;
+        ten_committed(&one)?;
+        write_urd_changed(&data, Version::Edited(n.saturating_add(1)))?;
+        let (ran, others) = os::run_among(&commit, &statuses).map_err(|error| Failure::Tool {
+            line: commit.shown(),
+            why: error.to_string(),
+        })?;
+        for (line, done) in std::iter::once((&commit, &ran)).chain(statuses.iter().zip(&others)) {
+            if !done.ok {
+                return Err(Failure::Tool {
+                    line: line.shown(),
+                    why: format!("exit {:?}: {}", done.code, done.err_text().trim()),
+                });
+            }
+        }
+        ten_committed(&ran)?;
+        if run >= ctx.options.warmup {
+            alone.push(one.wall);
+            among.push(ran.wall);
+            batches.extend(others.iter().map(|other| other.wall).max());
+        }
+    }
+    if let Some(root) = data.urd.parent() {
+        os::remove_tree(root).map_err(|error| Failure::io("remove", root, error))?;
+    }
+    let line = format!("{} among {PARALLEL} `{}`", commit.shown(), status.shown());
+    let mut row = solo("parallel-commit", &line, &among);
+    let (alone, batches) = (Measure::of(&alone, None), Measure::of(&batches, None));
+    row.notes.push(format!(
+        "the same commit alone: median {:.2} ms; so it waited about {:.2} ms for the \
+         statuses, whose batch took {:.2} ms; a command waits {} s for the lock",
+        alone.median_ms,
+        row.urd.median_ms - alone.median_ms,
+        batches.median_ms,
+        urd_cli::repo::LOCK_WAIT.as_secs()
+    ));
+    Ok(row)
+}
+
+/// A copy of urd's side of the data, under the name `name` in the bench's directory, for a
+/// scenario that changes its history.
+fn urd_copy(ctx: &Ctx<'_>, name: &str) -> Result<Data, Failure> {
+    let root = ctx
+        .options
+        .dir
+        .join(format!("{name}-{}", ctx.data.shape.name()));
+    let copy = Data {
+        shape: ctx.data.shape,
+        git: ctx.data.git.clone(),
+        urd: root.join("urd"),
+        home: root.join("home"),
+    };
+    os::remove_tree(&root).map_err(|error| Failure::io("remove", &root, error))?;
+    os::make_dir(&root).map_err(|error| Failure::io("make", &root, error))?;
+    for (from, to) in [(&ctx.data.urd, &copy.urd), (&ctx.data.home, &copy.home)] {
+        os::copy_tree(from, to).map_err(|error| Failure::io("copy", from, error))?;
+    }
+    Ok(copy)
+}
+
+/// Writes the files a scenario changes, at `version`, in urd's working copy only.
+fn write_urd_changed(data: &Data, version: Version) -> Result<(), Failure> {
+    for index in data.shape.changed() {
+        data::write_file(&data.urd, data.shape, index, version, None)?;
+    }
+    Ok(())
+}
+
+/// Checks that `urd commit` committed the [`CHANGED`] files a scenario changes.
+fn ten_committed(ran: &Ran) -> Result<(), Failure> {
+    let said = ran.out_text();
+    if !said.contains(&format!("0 added, {CHANGED} modified, 0 removed")) {
+        return Err(Failure::Answers {
+            scenario: "parallel-commit".to_owned(),
+            why: format!("urd committed {said:?}"),
+        });
+    }
+    Ok(())
 }
 
 fn together(line: &Line) -> Result<(Vec<Ran>, Duration), Failure> {

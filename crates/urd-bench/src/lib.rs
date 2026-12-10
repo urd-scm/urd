@@ -51,6 +51,7 @@
 //! | `status-dirty` | `git status` | `urd status` | 2x git, writes the clock at most: ten files written just before |
 //! | `status-fresh` | `git status` | `urd status` | none, but writes the clock at most after its first run: every file written just before |
 //! | `parallel` | 8 `git status` at once | 8 `urd status` at once | none |
+//! | `parallel-commit` | | `urd commit` started right after 8 `urd status` at once, in a copy of the data, against the same commit alone | none: how long it waited, against the lock's wait |
 //! | `settle-costs` | | `sync -f`, a mark of the file system's clock | none: what a sooner trust would cost |
 //! | `commit` | `git commit -a` | `urd commit` | 2x git: ten files written just before |
 //! | `open-size` | | `urd log --limit 1` on larger stores (`--sizes`) | none; runs only when named |
@@ -188,7 +189,7 @@ Times the same commands of urd and git on the same repositories.
 
 Scenarios (all but open-size and rebuild when none is named):
   start open log show cat ls status diff status-dirty status-fresh parallel
-  settle-costs commit open-size rebuild
+  parallel-commit settle-costs commit open-size rebuild
 
 Options:
   --files N      files in the working copy (10000)
