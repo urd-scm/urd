@@ -190,7 +190,7 @@ Times the same commands of urd and git on the same repositories.
 
 Scenarios (all but open-size and rebuild when none is named):
   start open log show cat ls status diff status-dirty status-fresh parallel
-  parallel-commit settle-costs commit open-size rebuild
+  parallel-commit settle-costs commit status-after-commit open-size rebuild
 
 Options:
   --files N      files in the working copy (10000)
