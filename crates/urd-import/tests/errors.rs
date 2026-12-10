@@ -376,21 +376,17 @@ fn an_answer_that_does_not_read_is_an_error() {
 #[cfg(unix)]
 #[test]
 fn a_repository_git_refuses_says_what_git_said() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let Some(scratch) = Scratch::new() else {
         return;
     };
     let repo = scratch.init_bare("r.git", RefFormat::Files);
     // Git's own tests make it see a repository as another user's with this variable: the
     // reader removes every variable of git's, so a program in front of git sets it.
-    let program = scratch.path("other-owner-git");
-    fs::write(
-        &program,
+    let program = support::script(
+        &scratch,
+        "other-owner-git",
         "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec git \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     match GitRepository::open_with(&program, &repo) {
         Err(Error::Refused { path, message }) => {
             assert_eq!(path, repo);
@@ -500,27 +496,28 @@ fn a_tag_of_a_missing_object_fails_the_references() {
 #[cfg(unix)]
 #[test]
 fn a_git_older_than_the_reader_needs_is_refused() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let Some(scratch) = Scratch::new() else {
         return;
     };
     let repo = scratch.init_bare("r.git", RefFormat::Files);
-    for (said, refused) in [
+    for (at, (said, refused)) in [
         ("git version 2.38.5", true),
         ("git version 1.9.0", true),
         ("git version 2.39.0", false),
         ("git version 2.43.0.vfs.0.0", false),
         ("git version 2.50.1 (Apple Git-155)", false),
         ("git version 3.0.0", false),
-    ] {
-        let program = scratch.path("versioned-git");
-        fs::write(
-            &program,
-            format!("#!/bin/sh\nif [ \"$*\" = version ]; then echo '{said}'; exit 0; fi\nexec git \"$@\"\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let program = support::script(
+            &scratch,
+            &format!("versioned-git-{at}"),
+            &format!(
+                "#!/bin/sh\nif [ \"$*\" = version ]; then echo '{said}'; exit 0; fi\nexec git \"$@\"\n"
+            ),
+        );
         match GitRepository::open_with(&program, &repo) {
             Err(Error::GitTooOld { found, needed, .. }) if refused => {
                 assert_eq!(found, said.trim_start_matches("git version "));

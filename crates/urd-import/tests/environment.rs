@@ -123,7 +123,6 @@ fn the_callers_git_variables_do_not_reach_git() {
 #[test]
 fn the_users_configuration_does_not_reach_git() {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
 
     use urd_import::error::Error;
 
@@ -144,13 +143,11 @@ fn the_users_configuration_does_not_reach_git() {
     };
     let repo = scratch.init_bare("r.git", RefFormat::Files);
     scratch.write_objects(&repo, &history(SEED, false).objects);
-    let program = scratch.path("other-owner-git");
-    fs::write(
-        &program,
+    let program = support::script(
+        &scratch,
+        "other-owner-git",
         "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec git \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let home = scratch.path("home");
     fs::create_dir_all(home.join("git")).unwrap();
     let trust_all = "[safe]\n\tdirectory = *\n";
