@@ -323,6 +323,21 @@ fn init_run_again_adds_its_line_once_and_on_a_whole_repository_changes_nothing()
 }
 
 #[test]
+fn a_line_of_git_s_exclusions_that_ends_in_cr_is_the_line_init_adds() {
+    // Written with CRLF line ends, as on Windows: `/.urd/` is there already.
+    let (ran, files) = in_sim(|env| async move {
+        let w = Path::new("/w");
+        let exclude = w.join(".git").join("info").join("exclude");
+        write(&env, &exclude, b"*.o\r\n/.urd/\r\n").await;
+        let ran = urd(&env, w, &no_vars(), &["init", "--json"]).await;
+        (ran, git_files(&env, w).await)
+    });
+    let document: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+    assert_eq!(document["git"]["added"], false, "{ran:?}");
+    assert_eq!(files.0.as_deref(), Some("*.o\r\n/.urd/\r\n"));
+}
+
+#[test]
 fn a_configuration_there_before_keeps_its_word() {
     // Made by hand before `init`: what it says of git's rules stands; without a word, the
     // key is added after what it holds.
