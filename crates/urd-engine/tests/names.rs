@@ -228,7 +228,7 @@ fn every_name_of_a_ref_is_a_name_of_a_git_reference() {
         assert!(!git_takes(text), "{text}");
     }
     let config = ProptestConfig {
-        cases: 200,
+        cases: 300,
         ..ProptestConfig::default()
     };
     let mut runner = TestRunner::new(config);
@@ -255,7 +255,8 @@ fn every_name_of_a_ref_is_a_name_of_a_git_reference() {
         panic!("{error}");
     }
     let taken = taken.get();
-    assert!(taken >= 50, "only {taken} names were taken");
+    // About a quarter of the names drawn are names: 75 expected.
+    assert!(taken >= 40, "only {taken} names were taken");
 }
 
 #[test]
