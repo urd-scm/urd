@@ -21,7 +21,8 @@ use urd_env::sim::SimBuilder;
 use urd_types::changeset::FileKind;
 use urd_types::path::{Name, RepoPath};
 use urd_wc::{
-    BaseEntry, BaseTree, Change, ExcludeNothing, FileState, MemBase, StatCache, Status, Token,
+    BaseEntry, BaseTree, Change, ExcludeNothing, FileState, MemBase, ProblemKind, StatCache,
+    Status, Token,
 };
 
 use support::{Machine, Wc, added, file, modified, p, removed, sim_wc};
@@ -574,4 +575,51 @@ fn files_that_settle_are_written_anew_and_trusted_after() {
     });
     let all = names().len() as u64;
     assert_eq!(reads, [all, all, all, 1]);
+}
+
+/// A directory whose own ignore file is a problem is never recorded level, even when the
+/// ignore files above leave that file out and nothing else in it changed: the status after
+/// still reads the file, and still reports the problem, as a status with no cache does.
+#[test]
+fn a_directory_whose_ignore_file_is_a_problem_is_judged_at_every_status() {
+    let mut machine = Machine::new(SimBuilder::new(11));
+    let (statuses, fresh) = machine.run(|env| async move {
+        let wc = sim_wc(env);
+        let files: [(&str, &[u8]); 2] = [(".urdignore", b"sub/.urdignore\n"), ("sub/a", b"a")];
+        for (path, bytes) in files {
+            wc.write(path, bytes);
+        }
+        // Left out by the root's ignore file, and applying nothing, as it is not UTF-8.
+        wc.write("sub/.urdignore", b"\xff\xfe\n");
+        wc.settle().await;
+        let base = Counted::new(support::base(
+            &files.map(|(path, bytes)| (path, file(bytes))),
+        ));
+        let mut cache = StatCache::new();
+        let mut statuses = Vec::new();
+        for _ in 0..3 {
+            statuses.push(status(&wc, &base, &mut cache, true).await);
+        }
+        let fresh = status_without_cache(&wc, &base.base).await;
+        (statuses, fresh)
+    });
+    let problem = |status: &Status| -> Vec<(Option<RepoPath>, ProblemKind)> {
+        status
+            .problems
+            .iter()
+            .map(|problem| (problem.path(), problem.kind.clone()))
+            .collect()
+    };
+    let expected = vec![(Some(p("sub/.urdignore")), ProblemKind::IgnoreNotUtf8)];
+    assert_eq!(problem(&fresh), expected, "with no cache");
+    for (n, status) in statuses.iter().enumerate() {
+        assert_eq!(problem(status), expected, "status {n}");
+        assert!(
+            status.changes.is_empty(),
+            "status {n}: {:?}",
+            status.changes
+        );
+    }
+    // The root is level once recorded; `sub` never is.
+    assert_eq!(statuses[2].stats.level, 1, "{:?}", statuses[2].stats);
 }
