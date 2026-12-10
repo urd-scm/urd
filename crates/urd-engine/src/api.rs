@@ -99,18 +99,26 @@ pub struct Tag {
     pub annotation: Option<Annotation>,
 }
 
-/// The annotation of a tag: who made it, when, why, and what an import keeps besides.
+/// The annotation of a tag: who made it and when, why, and what an import keeps besides.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Annotation {
-    /// Who made the tag.
-    pub tagger: Person,
-    /// When, as a changeset's times are kept.
-    pub time: Timestamp,
+    /// Who made the tag, and when: none for a tag that does not say, as git's oldest
+    /// tags, which have no tagger line.
+    pub tagger: Option<Tagger>,
     /// The message.
     pub message: String,
     /// Namespaced extra data, with the rules of a changeset's: text keys, bytes. An import
     /// keeps here what a tag needs to be written back as it was.
     pub extra: BTreeMap<String, Vec<u8>>,
+}
+
+/// Who made a tag, and when: the two together, as git's tagger line holds them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Tagger {
+    /// The person.
+    pub person: Person,
+    /// When, as a changeset's times are kept.
+    pub time: Timestamp,
 }
 
 /// A page of tags, by name.

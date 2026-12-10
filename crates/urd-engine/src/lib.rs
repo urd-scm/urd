@@ -60,7 +60,7 @@
 //! | `ref/<name>` | the ref: the map `{0: head, 1: rules}`, the rules the map `{0: how it moves}`, `0` only forward, `1` anywhere | by its making, and by each move |
 //! | `reflog/<name>`, the byte 0, then 8 bytes: the revision, big-endian | one move, as a workspace's: `{0: head before, 1: head after, 2: time, 3: cause}`, the head before left out when the ref was made; cause `0` = made, `1` = moved | in the transaction of each making and move |
 //! | `refdir/<directory>` | empty: a ref is named below the directory | in the transaction that makes such a ref |
-//! | `tag/<name>` | the tag: `{0: changeset, 1: annotation}`, the annotation `{0: tagger {0: name, 1: email}, 1: [milliseconds, minutes of the zone], 2: message, 3: [[key, bytes], …]}`, empty fields and no annotation left out | once |
+//! | `tag/<name>` | the tag: `{0: changeset, 1: annotation}`, the annotation `{0: tagger {0: name, 1: email}, 1: [milliseconds, minutes of the zone], 2: message, 3: [[key, bytes], …]}`, the tagger (its person and its time) left out together when there is none, as empty fields and no annotation | once |
 //! | `tagdir/<directory>` | empty: a tag is named below the directory | in the transaction that makes such a tag |
 //! | `src/<source>` | the declaration of a source: `{0: the 32 bytes of the hash of its configuration}` | once, and put again unchanged by each write of its map |
 //! | `map/<source>/`, then the bytes of an id | the entry: `{0: changeset}` | once, by a write of the map |
@@ -145,9 +145,10 @@
 //! other mismatch is the lost race, [`Error::RefMoved`], with the ref as it is now.
 //!
 //! A **tag** ([`Tag`]) is a name and a known changeset, perhaps with an annotation (a
-//! person, a time, a message and an `extra` map as a changeset's), made once and never
-//! moved: made again with the same value it succeeds, with another it is refused, naming
-//! what is there. Its value is at most the largest value of the metadata store.
+//! tagger, its person and time together, or none as git's oldest tags; a message; an
+//! `extra` map as a changeset's), made once and never moved: made again with the same value
+//! it succeeds, with another it is refused, naming what is there. Its value is at most the
+//! largest value of the metadata store.
 //!
 //! Refs and tags are two sets of names. Within each, **no name is the directory of
 //! another** (`a` and `a/b`), as in git, so that the refs and tags of any repository can be
@@ -366,7 +367,7 @@ pub mod state;
 pub use api::{
     Annotation, ChangesPage, Created, FilesPage, Found, HistoryPage, HistoryRange, Listing,
     MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE,
-    MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag, TagsPage, Workspace,
+    MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag, Tagger, TagsPage, Workspace,
 };
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
