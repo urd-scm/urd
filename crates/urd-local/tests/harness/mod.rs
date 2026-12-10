@@ -20,10 +20,12 @@
 //! that fails other than by the disk, breaks the promises too.
 //!
 //! Readers, several at once, open the repository for reading and check it the same way at
-//! every boot, before the clients, and after every close of the repository. After a power
-//! cut they find it to repair, and one of them repairs it while the others wait. After a
-//! clean close, they must write nothing in the repository: the trace is marked around them,
-//! and checked once the trial ends.
+//! a quarter of the boots and at the last, before the clients, and after every close of
+//! the repository that answered. After a power cut they find it to repair, and one of them
+//! repairs it while the others wait. After a close known to be clean, as the disk could not
+//! fail since the repository was opened, they must write nothing in the repository: the
+//! trace is marked around them, and checked once the trial ends. A writer's session ends
+//! when a call fails, or after a drawn time, so that some closes are clean.
 //!
 //! `URD_LOCAL_DIR_SYNC` says what a sync of a directory makes durable on the simulated
 //! disk: `journal` (the default) or `own` (see [`DirSync`]).
@@ -205,12 +207,12 @@ impl Record {
 
     /// Notes that the nemesis set the faults of the disk to `faults`.
     fn set_disk(&mut self, faults: &DiskFaults) {
-        let faulty = faults.read_error > 0.0
+        let can_fail = faults.read_error > 0.0
             || faults.write_error > 0.0
             || faults.sync_error > 0.0
             || faults.capacity.is_some();
-        let times = self.disk.0 + u64::from(faulty);
-        self.disk = (times, faulty);
+        let times = self.disk.0 + u64::from(can_fail);
+        self.disk = (times, can_fail);
     }
 
     /// The number of a recent object, from `draw`.
@@ -370,16 +372,18 @@ fn readers_at_once(trace: &Trace) -> usize {
         format!("lock {path} shared -> taken "),
         format!("unlock {path} shared "),
     );
+    // A lock's number, without what may follow it: `: the process ended` at a power cut.
+    let number = |rest: &str| rest.split([':', ' ']).next().unwrap_or_default().to_owned();
     let mut held = BTreeSet::new();
     let mut at_once = 0;
     for event in disk_events(trace) {
-        if let Some(number) = event.strip_prefix(&taken) {
+        if let Some(rest) = event.strip_prefix(&taken) {
             if !held.is_empty() {
                 at_once += 1;
             }
-            held.insert(number.to_owned());
-        } else if let Some(number) = event.strip_prefix(&freed) {
-            held.remove(number);
+            held.insert(number(rest));
+        } else if let Some(rest) = event.strip_prefix(&freed) {
+            held.remove(&number(rest));
         }
     }
     at_once
@@ -549,9 +553,9 @@ async fn run_host(
     // restart: everything acknowledged, the repository repaired first by one of them. At the
     // last boot, theirs is the check that counts. Their check stands for the first opening
     // for writing after it, of the same disk: nothing was written between. Tried even if no
-    // making was answered: the answer may be what the power cut took. At half the boots
-    // only, and always at the last: the readers that wait for the one that repairs wait
-    // whole retries of the lock, time that the clients lose.
+    // making was answered: the answer may be what the power cut took. At a quarter of the
+    // boots only, and always at the last: the readers that wait for the one that repairs
+    // wait whole retries of the lock, time that the clients lose.
     let last = lock(&record).phase == Phase::Finishing;
     let mut read = last || lock_rng(&rng).chance(0.25);
     let mut clean = false;

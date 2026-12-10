@@ -314,10 +314,10 @@ fn a_reader_that_repairs_holds_the_lock_alone_until_it_closes() {
         "{events:#?}"
     );
     // The repair, then the reads, under the lock alone.
-    let read_at = support::find(&events, 0, "create_dir_all /read ").unwrap();
+    let reads_done = support::find(&events, 0, "create_dir_all /read ").unwrap();
     assert_eq!(opened_for_writing(&events).len(), 1, "{events:#?}");
     assert!(locks[2].0 < opened_for_writing(&events)[0]);
-    assert!(locks[5].0 > read_at, "{events:#?}");
+    assert!(locks[5].0 > reads_done, "{events:#?}");
     check_lock_states(&events).unwrap();
 }
 
