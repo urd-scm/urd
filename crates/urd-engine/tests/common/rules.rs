@@ -15,7 +15,7 @@ use urd_engine::state::{
     decode_tag,
 };
 use urd_engine::{Moves, Oid, RefName, RefRules, Tag};
-use urd_meta::{APPEND_SUFFIX_LEN, KeyRange, MetaBackend, MetaError};
+use urd_meta::{APPEND_SUFFIX_LEN, Entry, KeyRange, MetaBackend, MetaError};
 use urd_store::{ObjectBackend, ObjectBackendExt, StoreError};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
@@ -169,62 +169,9 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
                 return Err(broken(format!("{shown}: a value in the index")));
             }
             state.index.insert(id);
-        } else if let Some(name) = key.strip_prefix(REF_PREFIX) {
-            let (head, rules) =
-                decode_ref(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
-            state
-                .refs
-                .insert(name_of(name)?, (head, rules, entry.version));
-        } else if let Some(rest) = key.strip_prefix(REF_LOG_PREFIX) {
-            let split = rest
-                .len()
-                .checked_sub(APPEND_SUFFIX_LEN + 1)
-                .ok_or_else(|| broken(format!("{shown}: a ref's log key too short")))?;
-            let (name, suffix) = rest.split_at(split);
-            let (end, revision) = suffix.split_at(1);
-            if end != [NAME_END] {
-                return Err(broken(format!(
-                    "{shown}: no end to the name of a ref's log"
-                )));
-            }
-            let revision = u64::from_be_bytes(revision.try_into().unwrap());
-            if revision != entry.version {
-                return Err(broken(format!(
-                    "{shown}: appended at {revision}, of version {}",
-                    entry.version
-                )));
-            }
-            let moved = RefMove::decode(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
-            state
-                .ref_logs
-                .entry(name_of(name)?)
-                .or_default()
-                .push((revision, moved));
-        } else if let Some(dir) = key.strip_prefix(REF_DIR_PREFIX) {
-            empty(&shown, &entry.value)?;
-            state.ref_dirs.insert(text(dir)?);
-        } else if let Some(name) = key.strip_prefix(TAG_PREFIX) {
-            let tag = decode_tag(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
-            state.tags.insert(name_of(name)?, tag);
-        } else if let Some(dir) = key.strip_prefix(TAG_DIR_PREFIX) {
-            empty(&shown, &entry.value)?;
-            state.tag_dirs.insert(text(dir)?);
-        } else if let Some(source) = key.strip_prefix(SOURCE_PREFIX) {
-            let config =
-                decode_declaration(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
-            state.sources.insert(text(source)?, (config, entry.version));
-        } else if let Some(rest) = key.strip_prefix(MAP_PREFIX) {
-            let slash = rest
-                .iter()
-                .position(|&b| b == b'/')
-                .ok_or_else(|| broken(format!("{shown}: no source")))?;
-            let (source, id) = (&rest[..slash], &rest[slash + 1..]);
-            if id.is_empty() || id.len() > urd_engine::SourceId::MAX_LEN {
-                return Err(broken(format!("{shown}: not an id")));
-            }
-            let mapped = decode_mapped(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
-            state.map.insert((text(source)?, id.to_vec()), mapped);
-        } else if !OTHERS.iter().any(|prefix| key.starts_with(prefix)) {
+        } else if !read_named(&mut state, &key, &entry)?
+            && !OTHERS.iter().any(|prefix| key.starts_with(prefix))
+        {
             return Err(broken(format!("{shown}: a key of no one")));
         }
     }
@@ -232,6 +179,70 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
         return Err(broken("no format"));
     }
     Ok(state)
+}
+
+/// Reads into `state` the entry `entry` of `key`, if it is a key of a ref, its log or its
+/// directories, of a tag or its directories, of a source or its map: whether it is.
+fn read_named(state: &mut State, key: &[u8], entry: &Entry) -> Result<bool, Problem> {
+    let shown = key.escape_ascii().to_string();
+    let decoded = |e: urd_engine::state::StateError| broken(e.to_string());
+    if let Some(name) = key.strip_prefix(REF_PREFIX) {
+        let (head, rules) = decode_ref(key, &entry.value).map_err(decoded)?;
+        state
+            .refs
+            .insert(name_of(name)?, (head, rules, entry.version));
+    } else if let Some(rest) = key.strip_prefix(REF_LOG_PREFIX) {
+        let split = rest
+            .len()
+            .checked_sub(APPEND_SUFFIX_LEN + 1)
+            .ok_or_else(|| broken(format!("{shown}: a ref's log key too short")))?;
+        let (name, suffix) = rest.split_at(split);
+        let (end, revision) = suffix.split_at(1);
+        if end != [NAME_END] {
+            return Err(broken(format!(
+                "{shown}: no end to the name of a ref's log"
+            )));
+        }
+        let revision = u64::from_be_bytes(revision.try_into().unwrap());
+        if revision != entry.version {
+            return Err(broken(format!(
+                "{shown}: appended at {revision}, of version {}",
+                entry.version
+            )));
+        }
+        let moved = RefMove::decode(key, &entry.value).map_err(decoded)?;
+        state
+            .ref_logs
+            .entry(name_of(name)?)
+            .or_default()
+            .push((revision, moved));
+    } else if let Some(dir) = key.strip_prefix(REF_DIR_PREFIX) {
+        empty(&shown, &entry.value)?;
+        state.ref_dirs.insert(text(dir)?);
+    } else if let Some(name) = key.strip_prefix(TAG_PREFIX) {
+        let tag = decode_tag(key, &entry.value).map_err(decoded)?;
+        state.tags.insert(name_of(name)?, tag);
+    } else if let Some(dir) = key.strip_prefix(TAG_DIR_PREFIX) {
+        empty(&shown, &entry.value)?;
+        state.tag_dirs.insert(text(dir)?);
+    } else if let Some(source) = key.strip_prefix(SOURCE_PREFIX) {
+        let config = decode_declaration(key, &entry.value).map_err(decoded)?;
+        state.sources.insert(text(source)?, (config, entry.version));
+    } else if let Some(rest) = key.strip_prefix(MAP_PREFIX) {
+        let slash = rest
+            .iter()
+            .position(|&b| b == b'/')
+            .ok_or_else(|| broken(format!("{shown}: no source")))?;
+        let (source, id) = (&rest[..slash], &rest[slash + 1..]);
+        if id.is_empty() || id.len() > urd_engine::SourceId::MAX_LEN {
+            return Err(broken(format!("{shown}: not an id")));
+        }
+        let mapped = decode_mapped(key, &entry.value).map_err(decoded)?;
+        state.map.insert((text(source)?, id.to_vec()), mapped);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Checks the logs of `state`: each a chain that starts with no head and ends at its

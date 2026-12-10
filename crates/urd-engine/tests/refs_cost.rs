@@ -138,7 +138,7 @@ fn a_ref_is_made_or_moved_in_one_transaction_and_read_in_one_read() {
         engine.move_ref(&any, c[5], made.version).await.unwrap();
         let (objects, meta, _) = setup.take();
         assert_eq!((meta.txns, meta.gets.len()), (1, 2));
-        assert!(objects.records.is_empty());
+        assert_eq!(objects.records, Vec::<Vec<u8>>::new());
 
         // A read: one read of the metadata store.
         assert_eq!(engine.reference(&main).await.unwrap(), Some(moved));
@@ -263,7 +263,7 @@ fn a_thousand_new_entries_are_one_transaction_and_a_thousand_read_one_batch_of_r
         assert_eq!(found, c.iter().copied().map(Some).collect::<Vec<_>>());
         assert_eq!((meta.txns, meta.scans, meta.gets.len()), (0, 0, 1_000));
         assert_eq!(in_flight, 1_000);
-        assert!(objects.records.is_empty());
+        assert_eq!(objects.records, Vec::<Vec<u8>>::new());
 
         // Written again: read, and nothing written.
         engine.map_ids(&git, entries).await.unwrap();
@@ -320,7 +320,11 @@ fn a_put_costs_what_a_creation_costs_less_the_move_of_its_head() {
                     .map(|made| encoded(made).1)
                     .or(tip)
                     .unwrap_or_else(|| encoded(&batches[0][0]).1);
-                batch.push(changeset(&[parent], [(at, write(n))].into(), n as i64));
+                batch.push(changeset(
+                    &[parent],
+                    [(at, write(n))].into(),
+                    i64::try_from(n).unwrap(),
+                ));
             }
             tip = batch.last().map(|made| encoded(made).1);
             batches.push(batch);

@@ -785,6 +785,45 @@ async fn create(
     }
 }
 
+/// Puts the contents numbered `numbers` through the engine and in the model.
+async fn put_contents(engine: &MemEngine, model: &mut Model, numbers: &[u64]) {
+    let contents: Vec<_> = numbers.iter().map(|&n| content(n)).collect();
+    let ids = engine.put_contents(contents.clone()).await.unwrap();
+    for bytes in &contents {
+        model
+            .contents
+            .insert(ContentId::of(bytes), bytes.len() as u64);
+    }
+    let expected: Vec<_> = contents.iter().map(|c| ContentId::of(c)).collect();
+    assert_eq!(ids, expected);
+}
+
+/// Puts the changesets of `batch` through the engine and in the model, compares their
+/// answers, and checks that no head moved.
+async fn put(engine: &MemEngine, model: &mut Model, seen: &Seen, batch: &[Spec], big: &Big) {
+    let mut ids = Vec::new();
+    let mut bytes = Vec::new();
+    for spec in batch {
+        let made = model.make(spec, &ids, big);
+        ids.push(encoded_id(&made));
+        bytes.push(made);
+    }
+    let heads = model.workspaces.clone();
+    let found = engine.put_changesets(bytes.clone()).await;
+    let expected = model.put(&bytes, big);
+    note(seen, put_kind(&expected));
+    match (found, expected) {
+        (Ok(found), Ok(expected)) => assert_eq!(found, expected),
+        (Err(Error::Refused(found)), Err(expected)) => assert_eq!(found, expected),
+        (found, expected) => panic!("{found:?}, not {expected:?}"),
+    }
+    for (name, head) in heads {
+        let ws = WorkspaceName::new(&name).unwrap();
+        let now = engine.workspace(&ws).await.unwrap();
+        assert_eq!(now.map(|w| (w.head, w.version)), Some(head));
+    }
+}
+
 /// Reads the entry at `at_path` in `at`, and compares it with the model's.
 async fn check_entry(engine: &MemEngine, model: &Model, at: ChangesetId, at_path: &RepoPath) {
     let found = engine.entry(at, at_path).await;
@@ -1177,17 +1216,7 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
     let mut model = start(engine).await;
     for op in ops {
         match op {
-            Op::Put(numbers) => {
-                let contents: Vec<_> = numbers.iter().map(|&n| content(n)).collect();
-                let ids = engine.put_contents(contents.clone()).await.unwrap();
-                for bytes in &contents {
-                    model
-                        .contents
-                        .insert(ContentId::of(bytes), bytes.len() as u64);
-                }
-                let expected: Vec<_> = contents.iter().map(|c| ContentId::of(c)).collect();
-                assert_eq!(ids, expected);
-            }
+            Op::Put(numbers) => put_contents(engine, &mut model, &numbers).await,
             Op::Has(numbers) => {
                 let ids: Vec<_> = numbers
                     .iter()
@@ -1227,30 +1256,7 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
                 };
                 create(engine, &mut model, seen, name, bytes, expected, &big).await;
             }
-            Op::PutChangesets(batch) => {
-                let mut ids = Vec::new();
-                let mut bytes = Vec::new();
-                for spec in &batch {
-                    let made = model.make(spec, &ids, &big);
-                    ids.push(encoded_id(&made));
-                    bytes.push(made);
-                }
-                let heads = model.workspaces.clone();
-                let found = engine.put_changesets(bytes.clone()).await;
-                let expected = model.put(&bytes, &big);
-                note(seen, put_kind(&expected));
-                match (found, expected) {
-                    (Ok(found), Ok(expected)) => assert_eq!(found, expected),
-                    (Err(Error::Refused(found)), Err(expected)) => assert_eq!(found, expected),
-                    (found, expected) => panic!("{found:?}, not {expected:?}"),
-                }
-                // No head moved.
-                for (name, head) in heads {
-                    let ws = WorkspaceName::new(&name).unwrap();
-                    let now = engine.workspace(&ws).await.unwrap();
-                    assert_eq!(now.map(|w| (w.head, w.version)), Some(head));
-                }
-            }
+            Op::PutChangesets(batch) => put(engine, &mut model, seen, &batch, &big).await,
             Op::Resend { workspace, stale } => {
                 let name = WORKSPACES[workspace];
                 let Some(bytes) = model.sent.get(name).cloned() else {

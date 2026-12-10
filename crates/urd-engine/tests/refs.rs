@@ -321,7 +321,7 @@ fn the_log_of_a_ref_holds_its_moves_only() {
             let n = name(n);
             if n.as_str() == "a/c" {
                 // `a` is a ref: `a/c` can't be one; its prefix still reads nothing of `a`.
-                assert!(log(&repo, &n).await.is_empty());
+                assert_eq!(log(&repo, &n).await, Vec::<(u64, RefMove)>::new());
                 continue;
             }
             let made = engine.make_ref(&n, c[0], FORWARD).await.unwrap();

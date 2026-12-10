@@ -162,7 +162,11 @@ fn source(n: usize) -> SourceName {
 
 /// The id numbered `n`: a few bytes, sometimes a git commit id's 20.
 fn sid(n: u8) -> SourceId {
-    let len = if n % 2 == 0 { 20 } else { 1 + usize::from(n) };
+    let len = if n.is_multiple_of(2) {
+        20
+    } else {
+        1 + usize::from(n)
+    };
     SourceId::new(vec![n; len]).unwrap()
 }
 
@@ -333,40 +337,36 @@ async fn move_ref(
         (Expected::Stale, Some(_)) => model.before.get(&key).copied().unwrap_or(1),
     };
     let found = engine.move_ref(&ref_name, to, version).await;
-    let answer = if !model.is_known(to) {
-        Err(Error::Refused(Refusal::UnknownChangeset(to)))
-    } else {
-        match now {
-            None => Err(Error::RefMoved { now: None }),
-            Some(now) if now.head == to => Ok(now),
-            Some(now) if now.version != version => Err(Error::RefMoved { now: Some(now) }),
-            Some(now)
-                if now.rules.moves == Moves::Forward
-                    && !model.history.is_ancestor(now.head, to) =>
-            {
-                Err(Error::Refused(Refusal::NotForward {
-                    name: ref_name,
-                    head: now.head,
-                    to,
-                }))
-            }
-            Some(now) => {
-                let moved = found.unwrap();
-                assert_eq!((moved.head, moved.rules), (to, now.rules));
-                assert!(moved.version > now.version);
-                note(
-                    seen,
-                    if now.rules.moves == Moves::Forward {
-                        "move: forward"
-                    } else {
-                        "move: anywhere"
-                    },
-                );
-                model.before.insert(key.clone(), now.version);
-                model.refs.insert(key.clone(), moved);
-                model.logs.get_mut(&key).unwrap().push((Some(now.head), to));
-                return;
-            }
+    let answer = match now {
+        _ if !model.is_known(to) => Err(Error::Refused(Refusal::UnknownChangeset(to))),
+        None => Err(Error::RefMoved { now: None }),
+        Some(now) if now.head == to => Ok(now),
+        Some(now) if now.version != version => Err(Error::RefMoved { now: Some(now) }),
+        Some(now)
+            if now.rules.moves == Moves::Forward && !model.history.is_ancestor(now.head, to) =>
+        {
+            Err(Error::Refused(Refusal::NotForward {
+                name: ref_name,
+                head: now.head,
+                to,
+            }))
+        }
+        Some(now) => {
+            let moved = found.unwrap();
+            assert_eq!((moved.head, moved.rules), (to, now.rules));
+            assert!(moved.version > now.version);
+            note(
+                seen,
+                if now.rules.moves == Moves::Forward {
+                    "move: forward"
+                } else {
+                    "move: anywhere"
+                },
+            );
+            model.before.insert(key.clone(), now.version);
+            model.refs.insert(key.clone(), moved);
+            model.logs.get_mut(&key).unwrap().push((Some(now.head), to));
+            return;
         }
     };
     note(
@@ -457,9 +457,7 @@ async fn map(
 ) {
     let found = engine.map_ids(&source(n), entries.clone()).await;
     let key = SOURCES[n].to_owned();
-    let refusal = if !model.sources.contains_key(&key) {
-        Some(Refusal::Undeclared { source: source(n) })
-    } else {
+    let refusal = if model.sources.contains_key(&key) {
         let mut batch: BTreeMap<SourceId, ChangesetId> = BTreeMap::new();
         let mut refusal = None;
         for (index, (id, changeset)) in entries.iter().enumerate() {
@@ -506,6 +504,8 @@ async fn map(
                 .extend(batch.into_iter().map(|(id, c)| ((key.clone(), id), c)));
         }
         refusal
+    } else {
+        Some(Refusal::Undeclared { source: source(n) })
     };
     match refusal {
         None => found.unwrap(),
@@ -538,6 +538,16 @@ fn page<T: Clone>(
     (all.iter().take(limit).cloned().collect(), all.len() > limit)
 }
 
+/// Compares a page found with a limit of `limit` with the model's `page`: refused for a
+/// limit of 0.
+fn same_page<T: PartialEq + std::fmt::Debug>(found: Result<T, Error>, limit: usize, page: &T) {
+    if limit == 0 {
+        same_error(found, &Error::Refused(Refusal::ZeroLimit));
+    } else {
+        assert_eq!(found.unwrap(), *page);
+    }
+}
+
 async fn check(ops: Vec<Op>, seen: &Seen) {
     let repo = Repo::new().await;
     let engine: &MemEngine = &repo.engine;
@@ -560,15 +570,11 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
             }
             Op::Refs { after, limit } => {
                 let found = engine.refs(after.map(name).as_ref(), limit).await;
-                if limit == 0 {
-                    same_error(found, &Error::Refused(Refusal::ZeroLimit));
-                    continue;
-                }
                 let (refs, more) = page(&model.refs, after, limit);
-                if more {
+                if limit > 0 && more {
                     note(seen, "refs: more");
                 }
-                assert_eq!(found.unwrap(), RefsPage { refs, more });
+                same_page(found, limit, &RefsPage { refs, more });
             }
             Op::MakeTag { name, at, note } => {
                 let tag = tag_of(model.pick(&at), note);
@@ -580,15 +586,11 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
             }
             Op::Tags { after, limit } => {
                 let found = engine.tags(after.map(name).as_ref(), limit).await;
-                if limit == 0 {
-                    same_error(found, &Error::Refused(Refusal::ZeroLimit));
-                    continue;
-                }
                 let (tags, more) = page(&model.tags, after, limit);
-                if more {
+                if limit > 0 && more {
                     note(seen, "tags: more");
                 }
-                assert_eq!(found.unwrap(), TagsPage { tags, more });
+                same_page(found, limit, &TagsPage { tags, more });
             }
             Op::Declare { source, config } => {
                 let config = Hash::from_bytes([config; 32]);
@@ -616,7 +618,12 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
             }
         }
     }
-    // Every log of a ref, read by its prefix as a reader would, is the model's.
+    check_end(&repo, &model).await;
+}
+
+/// Checks the state the calls left: every log of a ref, read by its prefix as a reader
+/// would, is the model's; the rules of the state hold; the refs and tags are the model's.
+async fn check_end(repo: &Repo, model: &Model) {
     for (key, moves) in &model.logs {
         let prefix = ref_log_prefix(&RefName::new(key.clone()).unwrap());
         let read = repo

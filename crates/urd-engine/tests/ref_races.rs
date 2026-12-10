@@ -239,7 +239,11 @@ fn two_writes_of_one_entry_with_two_changesets_one_wins() {
             other.map_ids(&git, vec![(id.clone(), c[1])])
         );
         let ((), lost) = one_wins(first, second);
-        let mapped = one.mapped_ids(&git, &[id.clone()]).await.unwrap()[0].unwrap();
+        let mapped = one
+            .mapped_ids(&git, std::slice::from_ref(&id))
+            .await
+            .unwrap()[0]
+            .unwrap();
         let given = if mapped == c[0] { c[1] } else { c[0] };
         match lost {
             Error::Refused(Refusal::MapConflict {
