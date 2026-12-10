@@ -4,6 +4,10 @@
 //! The bench runs the `urd` built beside it, which a build of the whole workspace makes. If
 //! it is missing, or git is not installed, the test fails when the variable `CI` is set,
 //! and passes with a message otherwise.
+//!
+//! The data goes to the system's temporary directory, not to the build's: the repositories
+//! the bench makes must not be inside the working copy of another urd repository, which
+//! `urd init` refuses, and a source tree tracked by urd itself holds one.
 
 #![allow(
     clippy::unwrap_used,
@@ -34,6 +38,16 @@ fn urd() -> Result<PathBuf, String> {
     Ok(urd)
 }
 
+/// A directory of its own for the data of the test `name`, outside the source tree, empty.
+/// A test that passes removes it; one that fails leaves it to look at.
+fn data_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("urd-bench-{name}-{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    dir
+}
+
 #[test]
 fn every_scenario_answers_the_same_with_both_tools() {
     let urd = match urd() {
@@ -44,7 +58,7 @@ fn every_scenario_answers_the_same_with_both_tools() {
             return;
         }
     };
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bench");
+    let dir = data_dir("bench");
     let output = Command::new(env!("CARGO_BIN_EXE_urd-bench"))
         .args([
             "--files",
@@ -65,6 +79,7 @@ fn every_scenario_answers_the_same_with_both_tools() {
         .unwrap();
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let rows = report["rows"].as_array().unwrap();
     let scenarios: Vec<&str> = rows
@@ -111,7 +126,7 @@ fn the_scenarios_of_larger_stores_run_at_a_tiny_size() {
             return;
         }
     };
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bench-sizes");
+    let dir = data_dir("bench-sizes");
     let output = Command::new(env!("CARGO_BIN_EXE_urd-bench"))
         .args(["open-size", "rebuild", "--sizes", "1"])
         .args([
@@ -133,6 +148,7 @@ fn the_scenarios_of_larger_stores_run_at_a_tiny_size() {
         .unwrap();
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let rows = report["rows"].as_array().unwrap();
     let scenarios: Vec<&str> = rows
@@ -165,7 +181,7 @@ fn a_commit_among_statuses_runs_at_a_tiny_size() {
             return;
         }
     };
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("bench-among");
+    let dir = data_dir("bench-among");
     let output = Command::new(env!("CARGO_BIN_EXE_urd-bench"))
         .arg("parallel-commit")
         .args([
@@ -187,6 +203,7 @@ fn a_commit_among_statuses_runs_at_a_tiny_size() {
         .unwrap();
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let rows = report["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
