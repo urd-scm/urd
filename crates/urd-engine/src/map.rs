@@ -12,13 +12,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use urd_env::Env;
-use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
+use urd_meta::{Cond, MetaBackend, MetaError, Outcome, Txn, Write};
 use urd_store::ObjectBackend;
 use urd_types::Hash;
 use urd_types::id::ChangesetId;
 
 use crate::engine::{Engine, Known, check_ids};
 use crate::join::join_all;
+use crate::refs::contradiction;
 use crate::state::{
     decode_declaration, decode_mapped, encode_declaration, encode_mapped, map_key, source_key,
 };
@@ -45,27 +46,37 @@ pub(crate) async fn declare<E: Env, O: ObjectBackend, M: MetaBackend>(
     config: Hash,
 ) -> Result<(), Error> {
     let key = source_key(source);
-    loop {
-        if let Some(recorded) = declaration(engine, source).await? {
-            if recorded == config {
-                return Ok(());
-            }
-            return Err(Error::Refused(Refusal::SourceDeclared {
+    let declared = |recorded: Hash| {
+        if recorded == config {
+            Ok(())
+        } else {
+            Err(Error::Refused(Refusal::SourceDeclared {
                 source: source.clone(),
                 recorded,
-            }));
+            }))
         }
-        let txn = Txn::new(
-            vec![Cond::Absent(key.clone())],
-            vec![Write::Put(key.clone(), encode_declaration(config))],
-        );
-        match engine.meta.txn(txn).await.map_err(Error::meta)? {
-            Outcome::Committed { .. } => return Ok(()),
-            // Declared by another call since it was read: read it.
-            Outcome::Conflict { .. } => {}
-        }
+    };
+    if let Some(recorded) = declaration(engine, source).await? {
+        return declared(recorded);
+    }
+    let txn = Txn::new(
+        vec![Cond::Absent(key.clone())],
+        vec![Write::Put(key.clone(), encode_declaration(config))],
+    );
+    match engine.meta.txn(txn).await.map_err(Error::meta)? {
+        Outcome::Committed { .. } => Ok(()),
+        // Declared by another call since it was read: read it. A declaration is never
+        // removed.
+        Outcome::Conflict { .. } => match declaration(engine, source).await? {
+            Some(recorded) => declared(recorded),
+            None => Err(contradiction(&key)),
+        },
     }
 }
+
+/// The most times a write of a map reads the map again, after other writes of it came
+/// between its reads and its transaction: past it, the store is busy.
+const ROUNDS: usize = 16;
 
 /// The changesets the ids `ids` of `source` became, in their order. See
 /// [`RepoApi::mapped_ids`](crate::RepoApi::mapped_ids).
@@ -109,7 +120,7 @@ pub(crate) async fn map_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
     let key = source_key(source);
     // Whether each changeset is known, looked up once: what is known stays known.
     let mut known: BTreeMap<ChangesetId, Known> = BTreeMap::new();
-    loop {
+    for _ in 0..ROUNDS {
         // The declaration, and the version of the map: read before the entries.
         let read = engine.meta.get(&key).await.map_err(Error::meta)?;
         let Some(declared) = read.value else {
@@ -187,4 +198,8 @@ pub(crate) async fn map_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
             Outcome::Conflict { .. } => {}
         }
     }
+    // Every round, another write of the map won: the call is worth sending again.
+    Err(Error::meta(MetaError::Internal(format!(
+        "the map of {source} was written by others {ROUNDS} times while this write read it"
+    ))))
 }

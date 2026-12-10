@@ -171,7 +171,9 @@
 //! its version, which keeps two writes of one map one after the other (a condition on each
 //! entry would leave a transaction room for half as many). A write that finds the
 //! declaration moved reads the entries again: those the other write made that name the same
-//! changesets are success, another changeset is refused.
+//! changesets are success, another changeset is refused. It does so at most 16 times, then
+//! fails as a busy store does: one source is written by one import at a time, so that is
+//! seldom more than once.
 //!
 //! # Contents
 //!

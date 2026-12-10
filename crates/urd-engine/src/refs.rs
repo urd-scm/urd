@@ -3,7 +3,7 @@
 //! tag is made once. Within each set, no name is the directory of another.
 
 use urd_env::Env;
-use urd_meta::{Cond, KeyRange, Limits, MetaBackend, Outcome, Txn, Write};
+use urd_meta::{Cond, KeyRange, Limits, MetaBackend, MetaError, Outcome, Txn, Write};
 use urd_store::ObjectBackend;
 use urd_types::id::ChangesetId;
 
@@ -346,38 +346,50 @@ pub(crate) async fn make_tag<E: Env, O: ObjectBackend, M: MetaBackend>(
     if !engine.known_named(made.changeset).await? {
         return Err(Error::Refused(Refusal::UnknownChangeset(made.changeset)));
     }
-    loop {
-        let (mut conditions, mut writes) = TAGS.guard(name);
-        if planted!(engine, TagOverwritten) {
-            conditions.remove(0);
-        }
-        writes.push(Write::Put(tag_key(name), value.clone()));
-        let failed = match engine
-            .meta
-            .txn(Txn::new(conditions, writes))
-            .await
-            .map_err(Error::meta)?
-        {
-            Outcome::Committed { .. } => return Ok(()),
-            Outcome::Conflict { failed } => failed,
-        };
-        if let Some(other) = TAGS.in_the_way(engine, name, &failed).await? {
-            return Err(Error::Refused(Refusal::TagClash {
-                name: name.clone(),
-                other,
-            }));
-        }
-        // Made already: as this call would have made it, its answer lost, or otherwise. A
-        // tag is never removed: it is there to read.
-        match tag(engine, name).await? {
-            Some(there) if there == made => return Ok(()),
-            Some(there) => {
-                return Err(Error::Refused(Refusal::TagExists {
-                    name: name.clone(),
-                    there: Box::new(there),
-                }));
-            }
-            None => {}
-        }
+    let (conditions, mut writes) = TAGS.guard(name);
+    let put = Write::Put(tag_key(name), value);
+    writes.push(put.clone());
+    let failed = match engine
+        .meta
+        .txn(Txn::new(conditions, writes))
+        .await
+        .map_err(Error::meta)?
+    {
+        Outcome::Committed { .. } => return Ok(()),
+        Outcome::Conflict { failed } => failed,
+    };
+    if let Some(other) = TAGS.in_the_way(engine, name, &failed).await? {
+        return Err(Error::Refused(Refusal::TagClash {
+            name: name.clone(),
+            other,
+        }));
     }
+    if planted!(engine, TagOverwritten) {
+        engine
+            .meta
+            .txn(Txn::new(Vec::new(), vec![put]))
+            .await
+            .map_err(Error::meta)?;
+        return Ok(());
+    }
+    // Made already: as this call would have made it, its answer lost, or otherwise.
+    match tag(engine, name).await? {
+        Some(there) if there == made => Ok(()),
+        Some(there) => Err(Error::Refused(Refusal::TagExists {
+            name: name.clone(),
+            there: Box::new(there),
+        })),
+        // A tag is never removed: a store that says it is there, then not, contradicts
+        // itself. Asking again is safe.
+        None => Err(contradiction(&tag_key(name))),
+    }
+}
+
+/// The failure of a metadata store that held a condition on `key` broken, then read no
+/// value there: a key of a ref, a tag or a declaration is never removed.
+pub(crate) fn contradiction(key: &[u8]) -> Error {
+    Error::meta(MetaError::Internal(format!(
+        "\"{}\" was there to a condition, then not to a read",
+        key.escape_ascii()
+    )))
 }

@@ -563,8 +563,10 @@ pub trait RepoApi: Send + Sync {
     /// [`Refusal::MapConflict`](crate::Refusal::MapConflict) for the first entry that gives
     /// a mapped id another changeset, naming both, and
     /// [`Refusal::MapUnknown`](crate::Refusal::MapUnknown) for the first that names a
-    /// changeset not known: then nothing is written; [`Error::Failed`] if a store fails;
-    /// [`Error::Damaged`] if something stored is wrong.
+    /// changeset not known: then nothing is written; [`Error::Failed`] if a store fails, or
+    /// if other writes of the same map came between this one's reads and its transaction
+    /// 16 times in a row (sending it again is safe); [`Error::Damaged`] if something stored
+    /// is wrong.
     fn map_ids(
         &self,
         source: &SourceName,
