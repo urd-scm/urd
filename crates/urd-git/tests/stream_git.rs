@@ -98,9 +98,16 @@ impl Git {
             .env("GIT_DIR", self.dir.join(repo))
             .current_dir(&self.dir)
             // On Windows, git refuses paths with control bytes, quotes or backslashes, which
-            // its file system can't hold, even in a repository with no files: these are
-            // bare, and the paths are tested on every system.
-            .args(["-c", "core.protectNTFS=false"]);
+            // its file system can't hold; on Windows and macOS, `git init` finds a file system
+            // that ignores case, and git then takes two names that differ by case for one.
+            // Both hold even in a repository with no files: these are bare, and the paths
+            // are tested the same on every system.
+            .args([
+                "-c",
+                "core.protectNTFS=false",
+                "-c",
+                "core.ignoreCase=false",
+            ]);
         git
     }
 
@@ -431,13 +438,25 @@ fn history(seed: u64) -> Vec<u8> {
                 ""
             };
             let message = format!("release {i}\n{signed}");
+            let tagged = mark;
+            mark += 1;
             write!(
                 out,
-                "tag v{i}\nfrom :{mark}\ntagger {} {time} {zone}\ndata {}\n{message}\n",
+                "tag v{i}\nmark :{mark}\nfrom :{tagged}\ntagger {} {time} {zone}\ndata {}\n\
+                 {message}\n",
                 draw.pick(&PEOPLE),
                 message.len()
             )
             .unwrap();
+            if draw.one_in(2) {
+                // A tag of that tag.
+                write!(
+                    out,
+                    "tag outer{i}\nfrom :{mark}\ntagger {} {time} {zone}\ndata 6\nouter\n\n",
+                    draw.pick(&PEOPLE),
+                )
+                .unwrap();
+            }
         }
     }
     // Notes on some of the commits, given inline and by mark.
@@ -457,7 +476,8 @@ fn history(seed: u64) -> Vec<u8> {
 }
 
 /// What `git fast-export` writes of `repo`: every reference, the original ids, signatures and
-/// encodings kept as they are, and `options`.
+/// encodings kept as they are, tags marked (without which git stops at a tag of a tag), and
+/// `options`.
 fn export(git: &Git, repo: &str, options: &[&str]) -> Vec<u8> {
     let mut args = vec![
         "fast-export",
@@ -466,6 +486,7 @@ fn export(git: &Git, repo: &str, options: &[&str]) -> Vec<u8> {
         "--signed-tags=verbatim",
         "--signed-commits=verbatim",
         "--reencode=no",
+        "--mark-tags",
     ];
     args.extend(options);
     git.ok(repo, &args, b"")
@@ -525,6 +546,11 @@ fn seen(items: &[Item]) -> Vec<&'static str> {
                 &["signed tag"]
             }
             Command::Tag(_) => &["tag"],
+            // Git writes a tag of a tag after a reset of its name to the null id.
+            Command::Reset(Reset {
+                from: Some(CommitIsh::Id(id)),
+                ..
+            }) if id.is_null() => &["tag of a tag"],
             Command::Reset(reset) if reset.branch.as_bytes().starts_with(b"refs/tags/") => {
                 &["light tag"]
             }
@@ -563,7 +589,16 @@ fn a_round_trip_through_the_reader_and_the_writer_keeps_every_id() {
         for options in [&[][..], &["-M", "-C"], &["--full-tree"]] {
             let (ours, theirs, seen) = round_trip(&git, &repo, options);
             assert_eq!(ours, theirs, "seed {seed}, {options:?}");
-            assert_eq!(ours, original, "seed {seed}, {options:?}");
+            // Git's own round trip changes a tag of a tag: it writes the inner tag again under
+            // the outer tag's name, and makes another inner object of it. Nothing else.
+            let changed: Vec<(&String, &String, Option<&String>)> = original
+                .iter()
+                .filter(|(name, id)| ours.get(*name) != Some(id))
+                .filter(|(name, _)| !name.starts_with("refs/tags/outer"))
+                .map(|(name, id)| (name, id, ours.get(name)))
+                .collect();
+            assert!(changed.is_empty(), "seed {seed}, {options:?}: {changed:?}");
+            assert_eq!(ours.len(), original.len());
             all_seen.extend(seen);
         }
     }
@@ -584,6 +619,7 @@ fn a_round_trip_through_the_reader_and_the_writer_keeps_every_id() {
         "signed tag",
         "tag",
         "light tag",
+        "tag of a tag",
     ];
     let missing: Vec<&&str> = expected.iter().filter(|w| !all_seen.contains(*w)).collect();
     assert!(missing.is_empty(), "never in the streams: {missing:?}");
@@ -649,10 +685,11 @@ fn the_round_trip_changes_only_what_git_s_own_changes() {
     for options in [&[][..], &["-M", "-C"], &["--full-tree"]] {
         let (ours, theirs, _) = round_trip(&git, repo, options);
         assert_eq!(ours, theirs, "{options:?}");
-        // Only the odd branch differs from the original.
+        // Only the odd branch differs from the original, besides the tags of tags.
         let changed: Vec<&String> = original
             .iter()
             .filter(|(name, id)| ours.get(*name) != Some(id))
+            .filter(|(name, _)| !name.starts_with("refs/tags/outer"))
             .map(|(name, _)| name)
             .collect();
         assert_eq!(changed, ["refs/heads/odd"], "{options:?}");
