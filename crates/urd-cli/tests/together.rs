@@ -143,9 +143,15 @@ async fn settled(env: &SimEnv, files: usize) -> PathBuf {
 /// The lock of the stat cache of the working copy `top`, taken by the test itself, as
 /// another command saving the cache would hold it.
 async fn hold_cache_lock<E: Env>(env: &E, top: &Path) -> LockOf<E> {
+    hold_cache_lock_as(env, top, LockKind::Exclusive).await
+}
+
+/// The lock of the stat cache of the working copy `top`, taken by the test itself as
+/// `kind`.
+async fn hold_cache_lock_as<E: Env>(env: &E, top: &Path, kind: LockKind) -> LockOf<E> {
     let location = Location::of_top(top.to_path_buf());
     let (fs, at) = (env.fs().clone(), repo::stat_cache_lock(&location));
-    env.blocking(move || fs.try_lock(&at, LockKind::Exclusive))
+    env.blocking(move || fs.try_lock(&at, kind))
         .await
         .unwrap()
         .unwrap()
@@ -238,8 +244,9 @@ fn a_commit_that_finds_the_cache_locked_commits_and_leaves_the_cache() {
     assert!(!saved, "a commit saved the cache without its lock");
 }
 
-/// The lock of the stat cache on a real disk: a save that finds it held saves nothing and
-/// says nothing; once it is free, the save writes the cache.
+/// The lock of the stat cache on a real disk: a save that finds it held, even shared, saves
+/// nothing and says nothing, as it takes it alone; once it is free, the save writes the
+/// cache.
 #[test]
 fn a_save_of_the_cache_tries_its_lock_on_a_real_disk() {
     let (held, free, warnings) = on_real(|env, root| async move {
@@ -247,14 +254,21 @@ fn a_save_of_the_cache_tries_its_lock_on_a_real_disk() {
         init(&env, &w).await;
         let location = Location::of_top(w.clone());
         let mut warnings = Vec::new();
-        let holder = hold_cache_lock(&env, &w).await;
-        repo::save_stat_cache(&env, &location, &StatCache::new(), &mut warnings).await;
-        let held = cache_saved(&env, &w).await;
-        drop(holder);
+        let mut held = Vec::new();
+        for kind in [LockKind::Exclusive, LockKind::Shared] {
+            let holder = hold_cache_lock_as(&env, &w, kind).await;
+            repo::save_stat_cache(&env, &location, &StatCache::new(), &mut warnings).await;
+            held.push((kind, cache_saved(&env, &w).await));
+            drop(holder);
+        }
         repo::save_stat_cache(&env, &location, &StatCache::new(), &mut warnings).await;
         (held, cache_saved(&env, &w).await, warnings)
     });
-    assert!(!held, "the cache was saved without its lock");
+    assert_eq!(
+        held,
+        [(LockKind::Exclusive, false), (LockKind::Shared, false)],
+        "the cache was saved without its lock"
+    );
     assert!(free, "the cache was not saved once its lock was free");
     assert_eq!(warnings, Vec::<String>::new());
 }
