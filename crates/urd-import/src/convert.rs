@@ -52,9 +52,16 @@
 //! **`raw`** is the last resort. Once the other keys are made, the commit is written back
 //! from the changeset as [`git_commit`] writes it: if that does not give its bytes, the
 //! commit is kept whole in `raw`, and the keys it makes needless (`headers`, `author`,
-//! `committer`, `message`) are left out. That is so for a commit whose headers are out of
-//! git's order, that repeats a header of the first block, writes an id in upper case,
-//! names a parent twice, or has no message at all (not even an empty one).
+//! `committer`, `message`) are left out. That is so for a commit whose first block of
+//! headers (`tree`, `parent`s, `author`, `committer`) is out of order, short, or repeats
+//! one of them; that writes an id in upper case, names a parent twice, or has no message
+//! at all (not even an empty one); or that lacks a person's line. A header of the first
+//! block that comes again after the committer is, for git, a header like any other there:
+//! `headers` gives it back, and the whole commit is not needed.
+//!
+//! A committer whose line is missing is absent from the changeset, as there is nothing to
+//! set; an author whose line is missing is an empty name and email at the time 0. Both
+//! commits are kept whole.
 //!
 //! # What fails, and what keeps going
 //!
@@ -86,7 +93,7 @@ use urd_types::id::{ChangesetId, ContentId, PatchId};
 use urd_types::path::RepoPath;
 use urd_types::shard::{BuildError, NewObject};
 
-use crate::changes::{Broken, Change, ChangesError, Outside};
+use crate::changes::{Broken, Change, ChangesError, Outside, Trees};
 use crate::config::Config;
 use crate::source::ObjectReader;
 
@@ -260,8 +267,9 @@ impl fmt::Display for GitCommitError {
 impl std::error::Error for GitCommitError {}
 
 /// Converts the commit `commit`, whose id is `id` and whose parents are `parents`, in its
-/// order: reads the changes of its tree against its first parent's with `reader` (against
-/// nothing for a root), then makes the changeset as [`changeset`] does.
+/// order: reads the changes of its tree against its first parent's (against nothing for a
+/// root) with `reader`, from `trees` where they hold them (see
+/// [`changes`](crate::changes::changes)), then makes the changeset as [`changeset`] does.
 ///
 /// # Errors
 ///
@@ -272,6 +280,7 @@ impl std::error::Error for GitCommitError {}
 )]
 pub fn convert<R, F, E, S>(
     reader: &mut R,
+    trees: &mut Trees,
     commit: &Commit<'_>,
     id: Oid,
     parents: &[Parent],
@@ -292,7 +301,7 @@ where
         });
     };
     let first = parents.first().map(|parent| parent.tree);
-    let changes = crate::changes::changes(reader, first, tree, config);
+    let changes = crate::changes::changes(reader, trees, first, tree, config);
     let parents: Vec<ChangesetId> = parents.iter().map(|parent| parent.changeset).collect();
     changeset(commit, id, &parents, changes, content, sink, config)
 }

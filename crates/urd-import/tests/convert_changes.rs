@@ -12,7 +12,7 @@ mod support;
 use std::collections::BTreeMap;
 
 use urd_git::oid::{Kind, Oid};
-use urd_import::changes::{Blob, Change, ChangesError, Outside, changes};
+use urd_import::changes::{Blob, Change, ChangesError, Outside, Trees, changes};
 use urd_import::config::Config;
 use urd_import::memory::MemoryRepository;
 use urd_import::source::Repository as _;
@@ -63,7 +63,7 @@ fn between(old: Option<State>, new: State) -> (Vec<Change>, Vec<(Oid, Option<Kin
     let State(new) = new;
     let new = put_model(&mut memory, &new);
     let mut reader = Counting::new(memory.reader().unwrap());
-    let found: Vec<Change> = changes(&mut reader, old, new, Config::default())
+    let found: Vec<Change> = changes(&mut reader, &mut Trees::none(), old, new, Config::default())
         .collect::<Result<_, _>>()
         .unwrap();
     (found, reader.reads)
@@ -156,9 +156,15 @@ fn an_unchanged_tree_reads_nothing() {
     let mut memory = MemoryRepository::new();
     let id = put_model(&mut memory, &state().0);
     let mut reader = Counting::new(memory.reader().unwrap());
-    let found: Vec<Change> = changes(&mut reader, Some(id), id, Config::default())
-        .collect::<Result<_, _>>()
-        .unwrap();
+    let found: Vec<Change> = changes(
+        &mut reader,
+        &mut Trees::none(),
+        Some(id),
+        id,
+        Config::default(),
+    )
+    .collect::<Result<_, _>>()
+    .unwrap();
     assert_eq!(found, []);
     assert_eq!(reader.reads, []);
 }
@@ -304,13 +310,15 @@ fn a_tree_that_is_not_there_or_is_not_a_tree_fails() {
     let blob = memory.insert(Kind::Blob, b"x".to_vec()).unwrap();
     let mut reader = memory.reader().unwrap();
     let missing = Oid::from_sha1([9; 20]);
-    let mut walk = changes(&mut reader, None, missing, Config::default());
+    let mut trees = Trees::none();
+    let mut walk = changes(&mut reader, &mut trees, None, missing, Config::default());
     assert!(matches!(
         walk.next(),
         Some(Err(ChangesError::Missing { id, path })) if id == missing && path.is_empty()
     ));
     assert!(walk.next().is_none(), "the walk ends at its first error");
-    let mut walk = changes(&mut reader, None, blob, Config::default());
+    let mut trees = Trees::none();
+    let mut walk = changes(&mut reader, &mut trees, None, blob, Config::default());
     assert!(matches!(
         walk.next(),
         Some(Err(ChangesError::NotATree {
@@ -363,9 +371,10 @@ fn every_change_of_a_long_history_is_in_order() {
         let old = previous.as_ref().map(|old| put_model(&mut memory, old));
         let new = put_model(&mut memory, &model);
         let mut reader = memory.reader().unwrap();
-        let found: Vec<Change> = changes(&mut reader, old, new, Config::default())
-            .collect::<Result<_, _>>()
-            .unwrap();
+        let found: Vec<Change> =
+            changes(&mut reader, &mut Trees::none(), old, new, Config::default())
+                .collect::<Result<_, _>>()
+                .unwrap();
         let key = |path: &[u8]| -> Vec<u8> {
             path.iter()
                 .map(|&b| if b == b'/' { 0 } else { b })

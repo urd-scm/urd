@@ -35,6 +35,7 @@ use std::process::Command;
 
 use urd_git::commit::Commit;
 use urd_git::oid::{Kind, Oid, oid};
+use urd_import::changes::Trees;
 use urd_import::config::Config;
 use urd_import::convert::{self, HEADERS, MODES, OUTSIDE, Parent, RAW};
 use urd_import::git::GitRepository;
@@ -481,6 +482,8 @@ fn check(repo: &Path, commits: &[Oid], seen: &mut Seen) {
     let repository = GitRepository::open(repo).unwrap();
     let mut reader = repository.reader().unwrap();
     let mut sizes = repository.reader().unwrap();
+    // Small, so that trees are let go of and read again.
+    let mut trees = Trees::new(64 << 10);
     let store = Store::default();
     let mut done: BTreeMap<Oid, Done> = BTreeMap::new();
     let mut commit_of: BTreeMap<ChangesetId, Oid> = BTreeMap::new();
@@ -507,6 +510,7 @@ fn check(repo: &Path, commits: &[Oid], seen: &mut Seen) {
             .collect();
         let converted = convert::convert(
             &mut reader,
+            &mut trees,
             &commit,
             step.id,
             &parents,
