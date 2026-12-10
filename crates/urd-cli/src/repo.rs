@@ -34,10 +34,8 @@
 //! saves nothing and says nothing: the other is saving a cache just as good, and at worst
 //! the next status reads a few files more. A commit saves it the same way.
 
-use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use urd_derive::Refusal as TreeRefusal;
@@ -48,11 +46,13 @@ use urd_engine::{
 use urd_env::{Env, Fs, LockKind};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
 use urd_meta::MetaBackend;
+use urd_types::Hash;
 use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_types::tree::Entry;
 use urd_wc::{
     BaseEntry, BaseTree, ExcludeNothing, FileState, Options as WcOptions, StatCache, StatusError,
+    Token,
 };
 
 use crate::context::Context;
@@ -200,11 +200,12 @@ pub struct Scanned {
 /// Reads the workspace `default` through `api`, and compares the working copy at
 /// `location` with the tree of its head: what `urd status` does, and the first step of
 /// `urd commit`. The stat cache is loaded first, and saved after if the status gained
-/// something by it ([`StatCache::gains_over`]: not for files that have not settled, which
+/// something by it ([`StatCache::worth_saving`]: not for files that have not settled, which
 /// the next status reads again anyway, unless the file system's clock, taken from
 /// [`CLOCK_FILE`], vouches for them), under its lock, tried once ([`save_stat_cache`]):
 /// a save that fails is a warning, pushed to `warnings`, as the next status only reads more
-/// files for it.
+/// files for it. The cache records which directories are level with the head, so that the
+/// next status lists nothing of the head's tree there.
 ///
 /// # Errors
 ///
@@ -224,13 +225,15 @@ pub async fn scan<E: Env, A: RepoApi>(
             head: None,
             version: 0,
         });
-    let status = scan_against(env, api, location, workspace.head, warnings).await?;
+    let status = scan_base(env, api, location, workspace.head, true, warnings).await?;
     Ok(Scanned { workspace, status })
 }
 
 /// Compares the working copy at `location` with the tree of `base` (the tree of no file if
 /// `None`), read through `api`: the status of [`scan`] against another changeset. The stat
-/// cache is loaded and saved as [`scan`] does.
+/// cache is loaded and saved as [`scan`] does; it records what it found of the base only if
+/// the base is the head of the workspace `default`, so that a status against another
+/// changeset does not undo what it recorded of the head.
 ///
 /// # Errors
 ///
@@ -242,13 +245,34 @@ pub async fn scan_against<E: Env, A: RepoApi>(
     base: Option<ChangesetId>,
     warnings: &mut Vec<String>,
 ) -> Result<urd_wc::Status, Failure> {
+    let head = api
+        .workspace(&WorkspaceName::default_workspace())
+        .await
+        .map_err(|error| engine_failure(&error, location))?
+        .and_then(|workspace| workspace.head);
+    scan_base(env, api, location, base, base == head, warnings).await
+}
+
+/// The status of [`scan_against`], whose `base` is the head if `head`.
+async fn scan_base<E: Env, A: RepoApi>(
+    env: &E,
+    api: &A,
+    location: &Location,
+    base: Option<ChangesetId>,
+    head: bool,
+    warnings: &mut Vec<String>,
+) -> Result<urd_wc::Status, Failure> {
     let path = stat_cache(location);
     let mut cache = StatCache::load(env, &path)
         .await
         .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
-    let loaded = cache.clone();
     let base = ApiBase::new(api, base);
     let options = WcOptions::default().with_clock_file(&wc_dir(location).join(CLOCK_FILE));
+    let options = if head {
+        options.against_head()
+    } else {
+        options
+    };
     let status = urd_wc::status(
         env,
         &location.top,
@@ -262,7 +286,7 @@ pub async fn scan_against<E: Env, A: RepoApi>(
         StatusError::Io { path, error } => Failure::io("can't read", Some(&path), &error),
         StatusError::Base(error) => engine_failure(&error, location),
     })?;
-    if cache.gains_over(&loaded, options.settle()) {
+    if cache.worth_saving() {
         save_stat_cache(env, location, &cache, warnings).await;
     }
     Ok(status)
@@ -313,46 +337,44 @@ pub async fn save_stat_cache<E: Env>(
 }
 
 /// The tree of a changeset, read through the engine's interface one directory at a time:
-/// the base of a status. It holds nothing but the ids of the directories that its listings
-/// gave and that the status has not listed yet: the top is listed by its changeset, and
-/// every other directory by the id the listing of its parent gave
-/// ([`RepoApi::list_tree`]), so that each node of the tree is read once, never the tree
-/// again from its top. A directory whose id it does not hold is listed by its path. Each
-/// is listed when the status asks for it, page after page.
+/// the base of a status. Its token for a directory is the id of the stored directory: the
+/// same id, the same entries to any depth. The top is listed by its changeset, and every
+/// other directory by the id that the listing of its parent gave, which the status gives
+/// back with it ([`RepoApi::list_tree`]), so that each node of the tree is read once, never
+/// the tree again from its top; a directory whose id it is not given is listed by its path.
+/// Each is listed when the status asks for it, page after page. The token of the top is
+/// asked for alone ([`RepoApi::root_tree`]), which reads no node: where the cache found the
+/// working copy level with a directory, nothing of it is listed.
 #[derive(Debug)]
 pub struct ApiBase<'a, A> {
     /// The interface.
     pub api: &'a A,
     /// The changeset whose tree it is: `None` for the empty tree.
     pub head: Option<ChangesetId>,
-    /// The ids of the directories listed in their parent and not yet themselves, by path.
-    trees: Mutex<BTreeMap<RepoPath, TreeId>>,
 }
 
 impl<'a, A> ApiBase<'a, A> {
     /// The tree of `head` (the empty tree if `None`), read through `api`.
     pub fn new(api: &'a A, head: Option<ChangesetId>) -> Self {
-        Self {
-            api,
-            head,
-            trees: Mutex::default(),
-        }
-    }
-
-    /// The ids of the directories not yet listed. Nothing panics while it is held.
-    fn trees(&self) -> MutexGuard<'_, BTreeMap<RepoPath, TreeId>> {
-        self.trees.lock().unwrap_or_else(PoisonError::into_inner)
+        Self { api, head }
     }
 }
 
 impl<A: RepoApi> BaseTree for ApiBase<'_, A> {
     type Error = EngineError;
 
-    async fn list(&self, dir: Option<&RepoPath>) -> Result<Vec<(Name, BaseEntry)>, EngineError> {
+    async fn list(
+        &self,
+        dir: Option<&RepoPath>,
+        token: Option<&Token>,
+    ) -> Result<Vec<(Name, BaseEntry)>, EngineError> {
         let Some(head) = self.head else {
             return Ok(Vec::new());
         };
-        let tree = dir.and_then(|dir| self.trees().remove(dir));
+        // The top by its changeset; below, by the id its parent's listing gave.
+        let tree = dir
+            .and(token)
+            .map(|token| TreeId::from_hash(Hash::from_bytes(token.to_bytes())));
         let mut entries: Vec<(Name, BaseEntry)> = Vec::new();
         loop {
             let after = entries.last().map(|(name, _)| name);
@@ -362,27 +384,29 @@ impl<A: RepoApi> BaseTree for ApiBase<'_, A> {
             };
             // A page that is empty can't say where the next one starts.
             let more = listing.more && !listing.entries.is_empty();
-            for (name, entry) in listing.entries {
-                if let Entry::Dir { tree, .. } = entry {
-                    let path = match dir {
-                        Some(dir) => dir.join(&name),
-                        None => Ok(RepoPath::from(name.clone())),
-                    };
-                    // A path too long for a repository has nothing below it to list.
-                    if let Ok(path) = path {
-                        self.trees().insert(path, tree);
-                    }
-                }
-                entries.push((name, base_entry(entry)));
-            }
+            entries.extend(
+                listing
+                    .entries
+                    .into_iter()
+                    .map(|(name, entry)| (name, base_entry(entry))),
+            );
             if !more {
                 return Ok(entries);
             }
         }
     }
+
+    async fn root_token(&self) -> Result<Option<Token>, EngineError> {
+        let Some(head) = self.head else {
+            return Ok(None);
+        };
+        let tree = self.api.root_tree(head).await?;
+        Ok(Some(Token::from_bytes(*tree.hash().as_bytes())))
+    }
 }
 
-/// The entry of a base for the entry `entry` of a tree.
+/// The entry of a base for the entry `entry` of a tree: a directory has the id of the
+/// stored directory as its token.
 fn base_entry(entry: Entry) -> BaseEntry {
     match entry {
         Entry::File {
@@ -394,7 +418,7 @@ fn base_entry(entry: Entry) -> BaseEntry {
             size,
             kind,
         }),
-        Entry::Dir { .. } => BaseEntry::Dir,
+        Entry::Dir { tree, .. } => BaseEntry::Dir(Some(Token::from_bytes(*tree.hash().as_bytes()))),
     }
 }
 
