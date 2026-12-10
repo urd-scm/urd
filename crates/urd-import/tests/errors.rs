@@ -1,0 +1,437 @@
+//! What goes wrong is an error that says what happened, never a hang or a panic; and after
+//! an error, a new reader works.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the tests make repositories with git, on a real disk"
+)]
+
+mod support;
+
+use std::fs;
+use std::path::Path;
+
+use support::{RefFormat, Rng, Scratch, history};
+use urd_git::oid::{Kind, Oid, oid};
+use urd_import::error::Error;
+use urd_import::git::GitRepository;
+use urd_import::source::{ObjectReader, Repository};
+
+#[test]
+fn git_not_found_names_the_program() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.init_bare("r.git", RefFormat::Files);
+    match GitRepository::open_with("urd-no-such-git-program", &repo) {
+        Err(Error::GitNotFound { program }) => assert_eq!(program, "urd-no-such-git-program"),
+        other => panic!("{other:?}"),
+    }
+    let missing = scratch.path("no-such-dir").join("git");
+    match GitRepository::open_with(&missing, &repo) {
+        Err(Error::GitNotFound { program }) => assert_eq!(program, missing.as_os_str()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_path_that_is_not_a_repository() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let empty = scratch.path("empty");
+    fs::create_dir(&empty).unwrap();
+    let file = scratch.path("file");
+    fs::write(&file, b"not a repository\n").unwrap();
+    // A directory inside a working directory: a repository is opened at its top only.
+    let work = scratch.path("work");
+    let output = scratch
+        .git()
+        .args(["init", "-q"])
+        .arg(&work)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let inside = work.join("sub");
+    fs::create_dir(&inside).unwrap();
+    for path in [empty, scratch.path("missing"), file, inside] {
+        match GitRepository::open(&path) {
+            Err(Error::NotARepository {
+                path: said,
+                message,
+            }) => {
+                assert_eq!(said, path);
+                assert!(!message.is_empty(), "{}", path.display());
+            }
+            other => panic!("{}: {other:?}", path.display()),
+        }
+    }
+}
+
+#[test]
+fn a_working_directory_opens_at_its_top_and_at_its_git_directory() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let work = scratch.path("work");
+    let output = scratch
+        .git()
+        .args(["init", "-q"])
+        .arg(&work)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let dot_git = work.join(".git");
+    scratch.write_objects(&dot_git, &history(5, false).objects);
+    let top = GitRepository::open(&work).unwrap();
+    let inner = GitRepository::open(&dot_git).unwrap();
+    assert_eq!(top.git_dir(), inner.git_dir());
+    let blob = history(5, false).objects[0].clone();
+    let id = oid(blob.0, &blob.1).unwrap();
+    for source in [top, inner] {
+        let object = source
+            .reader()
+            .unwrap()
+            .read(id, u64::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(object.bytes.unwrap(), blob.1);
+    }
+}
+
+#[test]
+fn a_repository_of_sha256_ids_or_a_shallow_one_is_not_read() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.path("sha256.git");
+    let output = scratch
+        .git()
+        .args(["init", "-q", "--bare", "--object-format=sha256"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    match GitRepository::open(&repo) {
+        Err(Error::Unsupported { path, what }) => {
+            assert_eq!(path, repo);
+            assert!(what.contains("sha256"), "{what}");
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let repo = scratch.init_bare("shallow.git", RefFormat::Files);
+    let history = history(6, false);
+    scratch.write_objects(&repo, &history.objects);
+    fs::write(repo.join("shallow"), format!("{}\n", history.commits[0])).unwrap();
+    match GitRepository::open(&repo) {
+        Err(Error::Unsupported { path, what }) => {
+            assert_eq!(path, repo);
+            assert!(what.contains("shallow"), "{what}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A blob of `len` bytes that zlib can't shrink.
+fn incompressible(seed: u64, len: usize) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    (0..len).map(|_| rng.next() as u8).collect()
+}
+
+#[test]
+fn git_ending_in_the_middle_of_an_answer_is_an_error_and_a_new_reader_works() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.init_bare("r.git", RefFormat::Files);
+    let big = incompressible(1, 200_000);
+    let small = b"small\n".to_vec();
+    scratch.write_objects(
+        &repo,
+        &[(Kind::Blob, big.clone()), (Kind::Blob, small.clone())],
+    );
+    let big_id = oid(Kind::Blob, &big).unwrap();
+    let small_id = oid(Kind::Blob, &small).unwrap();
+    // Git streams a blob over this size: it writes the header of the answer, then the bytes
+    // as it inflates them, and dies where the file ends.
+    scratch.ok_in(&repo, &["config", "core.bigFileThreshold", "1k"], b"");
+    let loose = scratch.loose(&repo, big_id);
+    let whole = fs::read(&loose).unwrap();
+    let mut permissions = fs::metadata(&loose).unwrap().permissions();
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "a test file, made writable to cut it"
+    )]
+    permissions.set_readonly(false);
+    fs::set_permissions(&loose, permissions).unwrap();
+    fs::write(&loose, &whole[..whole.len() / 2]).unwrap();
+
+    // Git itself starts the answer and stops in its middle.
+    let output = scratch.run_in(
+        &repo,
+        &["cat-file", "--batch"],
+        format!("{big_id}\n").as_bytes(),
+    );
+    let header = format!("{big_id} blob {}\n", big.len());
+    assert!(output.stdout.starts_with(header.as_bytes()), "{output:?}");
+    assert!(output.stdout.len() < header.len() + big.len());
+
+    let source = GitRepository::open(&repo).unwrap();
+    let mut reader = source.reader().unwrap();
+    match reader.read(big_id, u64::MAX) {
+        Err(Error::Cut {
+            command, message, ..
+        }) => {
+            assert_eq!(command, "cat-file");
+            assert!(!message.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        reader.read(small_id, u64::MAX),
+        Err(Error::Stopped)
+    ));
+    let mut again = source.reader().unwrap();
+    assert_eq!(
+        again
+            .read(small_id, u64::MAX)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .unwrap(),
+        small
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn git_killed_while_it_answers_is_an_error_and_a_new_reader_works() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.init_bare("r.git", RefFormat::Files);
+    let blobs: Vec<Vec<u8>> = (0..3).map(|seed| incompressible(seed, 3 << 20)).collect();
+    let objects: Vec<(Kind, Vec<u8>)> = blobs.iter().map(|b| (Kind::Blob, b.clone())).collect();
+    scratch.write_objects(&repo, &objects);
+    let ids: Vec<Oid> = blobs.iter().map(|b| oid(Kind::Blob, b).unwrap()).collect();
+    let source = GitRepository::open(&repo).unwrap();
+    let mut reader = source.reader().unwrap();
+    let pid = Pid::from_raw(i32::try_from(reader.process_id()).unwrap()).unwrap();
+    let mut answers = reader.read_many(ids.clone(), u64::MAX);
+    // The first answer is read; git is writing the next ones, which the pipe can't hold.
+    assert!(answers.next().unwrap().is_ok());
+    kill_process(pid, Signal::KILL).unwrap();
+    match answers.next() {
+        Some(Err(Error::Cut {
+            command, status, ..
+        })) => {
+            assert_eq!(command, "cat-file");
+            assert!(!status.success());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(answers.next().is_none());
+    drop(answers);
+    assert!(matches!(reader.read(ids[0], u64::MAX), Err(Error::Stopped)));
+    let mut again = source.reader().unwrap();
+    assert_eq!(
+        again
+            .read(ids[2], u64::MAX)
+            .unwrap()
+            .unwrap()
+            .bytes
+            .unwrap(),
+        blobs[2]
+    );
+}
+
+/// A program that stands for git: it answers `rev-parse` as git does for `dir`, and the
+/// other commands with `script`.
+#[cfg(unix)]
+fn fake_git(scratch: &Scratch, dir: &Path, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let program = scratch.path("fake-git");
+    let text = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*rev-parse*) printf '%s\\nsha1\\nfalse\\n' '{}' ;;\n*) {script} ;;\nesac\n",
+        dir.display()
+    );
+    fs::write(&program, text).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_that_does_not_read_is_an_error() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let id = oid(Kind::Blob, b"hello\n").unwrap();
+    let cases = [
+        // Not an answer at all.
+        (
+            "read line; printf 'not an answer\\n'; cat >/dev/null",
+            "BadAnswer",
+        ),
+        // The answer for another id.
+        (
+            "read line; printf '0000000000000000000000000000000000000001 blob 6\\nhello\\n\\n'; cat >/dev/null",
+            "BadAnswer",
+        ),
+        // A kind that is not one.
+        (
+            &*format!("read line; printf '{id} bolb 6\\nhello\\n\\n'; cat >/dev/null"),
+            "BadAnswer",
+        ),
+        // A size that is not a number.
+        (
+            &*format!("read line; printf '{id} blob six\\nhello\\n\\n'; cat >/dev/null"),
+            "BadAnswer",
+        ),
+        // No line feed after the bytes.
+        (
+            &*format!("read line; printf '{id} blob 6\\nhello\\nX'; cat >/dev/null"),
+            "BadAnswer",
+        ),
+        // Fewer bytes than said, then the end.
+        (
+            &*format!("read line; printf '{id} blob 60\\nhello\\n'"),
+            "Cut",
+        ),
+        // Nothing, then the end.
+        ("exit 3", "Cut"),
+    ];
+    for (script, expected) in cases {
+        let program = fake_git(&scratch, &scratch.dir, script);
+        let source = GitRepository::open_with(&program, scratch.path("anywhere")).unwrap();
+        let mut reader = source.reader().unwrap();
+        let result = reader.read(id, u64::MAX);
+        let found = match &result {
+            Err(Error::BadAnswer { command, .. }) => {
+                assert_eq!(*command, "cat-file");
+                "BadAnswer"
+            }
+            Err(Error::Cut { command, .. }) => {
+                assert_eq!(*command, "cat-file");
+                "Cut"
+            }
+            _ => "something else",
+        };
+        assert_eq!(found, expected, "{script}: {result:?}");
+        assert!(
+            matches!(reader.read(id, u64::MAX), Err(Error::Stopped)),
+            "{script}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_git_refuses_says_what_git_said() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.init_bare("r.git", RefFormat::Files);
+    // Git's own tests make it see a repository as another user's with this variable: the
+    // reader removes every variable of git's, so a program in front of git sets it.
+    let program = scratch.path("other-owner-git");
+    fs::write(
+        &program,
+        "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec git \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    match GitRepository::open_with(&program, &repo) {
+        Err(Error::Refused { path, message }) => {
+            assert_eq!(path, repo);
+            assert!(message.contains("dubious ownership"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_broken_history_fails_the_walk() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.init_bare("r.git", RefFormat::Files);
+    let tree = b"".to_vec();
+    let tree_id = oid(Kind::Tree, &tree).unwrap();
+    let absent = Oid::from_hex(b"2222222222222222222222222222222222222222").unwrap();
+    let orphan = format!(
+        "tree {tree_id}\nparent {absent}\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\norphan\n"
+    )
+    .into_bytes();
+    let orphan_id = oid(Kind::Commit, &orphan).unwrap();
+    let objects = vec![(Kind::Tree, tree), (Kind::Commit, orphan)];
+    scratch.write_objects(&repo, &objects);
+    let git = GitRepository::open(&repo).unwrap();
+    let result: Result<Vec<_>, _> = git.commits(&[orphan_id], &[]).unwrap().collect();
+    match result {
+        Err(Error::Failed {
+            command, message, ..
+        }) => {
+            assert_eq!(command, "rev-list");
+            assert!(message.contains(&absent.to_string()), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut memory = urd_import::memory::MemoryRepository::new();
+    for (kind, bytes) in objects {
+        memory.insert(kind, bytes).unwrap();
+    }
+    let result: Result<Vec<_>, _> = memory.commits(&[orphan_id], &[]).unwrap().collect();
+    assert!(
+        matches!(result, Err(Error::Missing(id)) if id == absent),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_tag_of_a_missing_object_fails_the_references() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.init_bare("r.git", RefFormat::Files);
+    let absent = Oid::from_hex(b"3333333333333333333333333333333333333333").unwrap();
+    let tag =
+        format!("object {absent}\ntype commit\ntag t\ntagger A <a@x> 1 +0000\n\nt\n").into_bytes();
+    let tag_id = oid(Kind::Tag, &tag).unwrap();
+    scratch.write_objects(&repo, &[(Kind::Tag, tag.clone())]);
+    scratch.ok_in(
+        &repo,
+        &["update-ref", "refs/tags/t", &tag_id.to_string()],
+        b"",
+    );
+    let git = GitRepository::open(&repo).unwrap();
+    match git.references() {
+        Err(Error::Failed { command, .. }) => assert_eq!(command, "for-each-ref"),
+        other => panic!("{other:?}"),
+    }
+    let mut memory = urd_import::memory::MemoryRepository::new();
+    memory.insert(Kind::Tag, tag).unwrap();
+    memory.set_reference(b"refs/tags/t".to_vec(), tag_id);
+    assert!(matches!(memory.references(), Err(Error::Missing(id)) if id == absent));
+    // A walk from it names what is missing, whichever reader walks.
+    for result in [
+        git.commits(&[tag_id], &[]).map(|walk| walk.count()),
+        memory.commits(&[tag_id], &[]).map(|walk| walk.count()),
+    ] {
+        assert!(
+            matches!(result, Err(Error::Missing(id)) if id == absent),
+            "{result:?}"
+        );
+    }
+}
