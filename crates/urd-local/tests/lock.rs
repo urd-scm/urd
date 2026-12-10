@@ -505,7 +505,11 @@ fn a_writer_among_readers_that_keep_coming_gets_in_behind_the_turnstile() {
     );
     let freed = at(taken, &format!("unlock {} exclusive", lock_path()));
     // At most one reader's command once it holds the turnstile, and one retry.
-    let held = events[taken].0 - events[turnstile].0;
+    let held = events[taken].0.saturating_sub(events[turnstile].0);
+    println!(
+        "the writer waited {waited:?}, {held:?} of it holding the turnstile; the readers \
+         read {reads:?} times"
+    );
     let longest = Duration::from_millis(READS[3]);
     assert!(held <= longest + LOCK_RETRY, "{held:?}");
     // No reader took the lock from the moment the writer held the turnstile until it freed
