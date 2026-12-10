@@ -449,19 +449,51 @@ fn dirs_of(tree: &Tree) -> Vec<String> {
     dirs
 }
 
+/// The lines of `text` each with its `!` turned: what it leaves out, included again, and the
+/// reverse. Blank lines and comments as they are.
+fn turned(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for line in without_bom(text).split_inclusive(|&byte| byte == b'\n') {
+        match line.first() {
+            Some(b'!') => out.extend_from_slice(&line[1..]),
+            None | Some(b'\n' | b'\r' | b'#') => out.extend_from_slice(line),
+            Some(_) => {
+                out.push(b'!');
+                out.extend_from_slice(line);
+            }
+        }
+    }
+    out
+}
+
 fn git_case() -> impl Strategy<Value = GitCase> {
     (
         ignore_trees::tree(".gitignore", 24),
-        prop::collection::vec((any::<Index>(), ignore_trees::ignore_text()), 0..4),
+        prop::collection::vec(
+            (any::<Index>(), ignore_trees::ignore_text(), any::<bool>()),
+            0..4,
+        ),
         ignore_trees::ignore_text(),
         ignore_trees::ignore_text(),
         any::<bool>(),
     )
         .prop_map(|(tree, own, exclude, global, named)| {
             let dirs = dirs_of(&tree);
+            // Half of them say the reverse of their directory's `.gitignore`: then which of
+            // the two decides first shows.
             let own = own
                 .into_iter()
-                .map(|(at, text)| (at.get(&dirs).clone(), text))
+                .map(|(at, text, reverse)| {
+                    let dir = at.get(&dirs).clone();
+                    let gitignore = tree
+                        .files
+                        .iter()
+                        .find(|(path, _)| *path == in_dir(&dir, ".gitignore"));
+                    match gitignore {
+                        Some((_, bytes)) if reverse => (dir, turned(bytes)),
+                        _ => (dir, text),
+                    }
+                })
                 .collect();
             GitCase {
                 tree,
