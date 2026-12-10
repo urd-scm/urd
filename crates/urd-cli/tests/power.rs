@@ -452,62 +452,6 @@ fn a_commit_whose_barrier_fails_says_io_and_never_committed() {
     assert!(at_the_barrier > 0, "no commit failed at its barrier");
 }
 
-/// The text of the file `path`, if it is there.
-async fn text_of(env: &SimEnv, path: &Path) -> Option<String> {
-    let (fs, path) = (env.fs().clone(), path.to_path_buf());
-    env.blocking(move || {
-        let file = fs.open(&path, &OpenOptions::read_only()).ok()?;
-        let mut bytes = vec![0; usize::try_from(file.len().ok()?).ok()?];
-        file.read_exact_at(&mut bytes, 0).ok()?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
-    })
-    .await
-}
-
-#[test]
-fn init_in_a_git_checkout_cut_at_any_moment_adds_its_line_once() {
-    let w = PathBuf::from("/w");
-    let exclude = w.join(".git").join("info").join("exclude");
-    let found = cut_everywhere(
-        {
-            let (w, exclude) = (w.clone(), exclude.clone());
-            async move |env: &SimEnv, ready: &Cell<bool>| {
-                write_synced(env, &exclude, b"*.o\n").await;
-                ready.set(true);
-                let ran = urd(env, &w, &no_vars(), &["init"]).await;
-                assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
-            }
-        },
-        {
-            let (w, exclude) = (w.clone(), exclude.clone());
-            async move |env: &SimEnv| {
-                let again = urd(env, &w, &no_vars(), &["init", "--json"]).await;
-                let after = match again.exit {
-                    Exit::Ok => After::Before,
-                    Exit::Error if again.out.contains("\"already-a-repository\"") => After::Done,
-                    _ => return Err(format!("init again: {again:?}")),
-                };
-                // Whole, whichever run finished it: the key and the line, once.
-                let text = text_of(env, &exclude).await.unwrap_or_default();
-                let lines = text.lines().filter(|line| *line == "/.urd/").count();
-                if lines != 1 || !text.starts_with("*.o\n") {
-                    return Err(format!("{after:?}: the exclusions hold {text:?}"));
-                }
-                let config = text_of(env, &w.join(".urd").join("config.toml")).await;
-                if !config.is_some_and(|config| config.contains("[ignore]\ngit = true\n")) {
-                    return Err(format!("{after:?}: the configuration lacks the key"));
-                }
-                status_answers(env, &w).await?;
-                Ok(after)
-            }
-        },
-    );
-    println!("cuts of init in a git checkout, (before, done): {found:?}");
-    for (way, (before, done)) in &found {
-        assert!(*before > 10 && *done >= 1, "{way}: {before} {done}");
-    }
-}
-
 #[test]
 fn commit_cut_at_any_moment_leaves_the_old_head_or_the_new() {
     let w = PathBuf::from("/w");
@@ -572,6 +516,62 @@ fn commit_cut_at_any_moment_leaves_the_old_head_or_the_new() {
         },
     );
     println!("cuts of commit, (before, done): {found:?}");
+    for (way, (before, done)) in &found {
+        assert!(*before > 10 && *done >= 1, "{way}: {before} {done}");
+    }
+}
+
+/// The text of the file `path`, if it is there.
+async fn text_of(env: &SimEnv, path: &Path) -> Option<String> {
+    let (fs, path) = (env.fs().clone(), path.to_path_buf());
+    env.blocking(move || {
+        let file = fs.open(&path, &OpenOptions::read_only()).ok()?;
+        let mut bytes = vec![0; usize::try_from(file.len().ok()?).ok()?];
+        file.read_exact_at(&mut bytes, 0).ok()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    })
+    .await
+}
+
+#[test]
+fn init_in_a_git_checkout_cut_at_any_moment_adds_its_line_once() {
+    let w = PathBuf::from("/w");
+    let exclude = w.join(".git").join("info").join("exclude");
+    let found = cut_everywhere(
+        {
+            let (w, exclude) = (w.clone(), exclude.clone());
+            async move |env: &SimEnv, ready: &Cell<bool>| {
+                write_synced(env, &exclude, b"*.o\n").await;
+                ready.set(true);
+                let ran = urd(env, &w, &no_vars(), &["init"]).await;
+                assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+            }
+        },
+        {
+            let (w, exclude) = (w.clone(), exclude.clone());
+            async move |env: &SimEnv| {
+                let again = urd(env, &w, &no_vars(), &["init", "--json"]).await;
+                let after = match again.exit {
+                    Exit::Ok => After::Before,
+                    Exit::Error if again.out.contains("\"already-a-repository\"") => After::Done,
+                    _ => return Err(format!("init again: {again:?}")),
+                };
+                // Whole, whichever run finished it: the key and the line, once.
+                let text = text_of(env, &exclude).await.unwrap_or_default();
+                let lines = text.lines().filter(|line| *line == "/.urd/").count();
+                if lines != 1 || !text.starts_with("*.o\n") {
+                    return Err(format!("{after:?}: the exclusions hold {text:?}"));
+                }
+                let config = text_of(env, &w.join(".urd").join("config.toml")).await;
+                if !config.is_some_and(|config| config.contains("[ignore]\ngit = true\n")) {
+                    return Err(format!("{after:?}: the configuration lacks the key"));
+                }
+                status_answers(env, &w).await?;
+                Ok(after)
+            }
+        },
+    );
+    println!("cuts of init in a git checkout, (before, done): {found:?}");
     for (way, (before, done)) in &found {
         assert!(*before > 10 && *done >= 1, "{way}: {before} {done}");
     }
