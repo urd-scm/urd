@@ -412,8 +412,18 @@ impl<E: Env> Stores<E> {
     /// defer, a barrier first: the objects synced and their entries written, then the
     /// metadata store's close commits all it held back, or the close fails.
     async fn close(&self) -> Result<(), StoreError> {
+        // In stores that defer, the gate stays shut until both stores are closed. A put that
+        // passed the check of the close before the close began, and reached the gate only
+        // after the objects' sync (another thread may run it), then finds the store of
+        // objects closed: it is never answered after that sync, where a transaction naming
+        // it could reach the metadata's closing commit while a failed sync of the objects'
+        // close went unseen.
+        let _shut = if self.defer {
+            Some(self.gate.write().await)
+        } else {
+            None
+        };
         let synced = if self.defer {
-            let _shut = self.gate.write().await;
             self.sync_objects().await
         } else {
             Ok(())
