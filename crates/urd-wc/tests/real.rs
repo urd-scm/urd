@@ -16,7 +16,7 @@ mod support;
 
 use urd_env::{Env, File, Fs, OpenOptions};
 use urd_types::frame::MAX_PAYLOAD_LEN;
-use urd_wc::{ExcludeNothing, ProblemKind, StatCache};
+use urd_wc::{ExcludeNothing, GitRules, ProblemKind, StatCache};
 
 #[cfg(unix)]
 use support::added;
@@ -61,6 +61,52 @@ on_the_real_disk!(
     a_nested_repository_is_not_entered,
     with_git_s_rules_a_git_checkout_inside_is_a_repository,
 );
+
+/// A status beside a repository of 10,000 files, in 100 directories, reads nothing of it, by
+/// the status's own counts: left out, it is not even listed; otherwise its top is listed, and
+/// nothing below it, no file of it read. The same for a git checkout with git's rules.
+#[test]
+fn a_status_beside_a_nested_repository_of_ten_thousand_files_reads_nothing_of_it() {
+    with_real_wc(|wc| async move {
+        wc.write("a", b"a");
+        for d in 0..100 {
+            for f in 0..100 {
+                wc.write(&format!("inner/d{d}/f{f}"), b"x");
+            }
+        }
+        wc.write("inner/.urd/config.toml", b"");
+        wc.write("clone/.git/HEAD", b"ref: refs/heads/main\n");
+        wc.write("clone/b", b"b");
+        let git = wc.options.clone().with_git_rules(GitRules::new());
+        // Directories listed, files read, problems.
+        for (ignore, options, expected) in [
+            // The root, the top of `inner`; `clone` and `clone/.git`, directories like the
+            // others without git's rules. `a`, `clone/b` and `clone/.git/HEAD`.
+            (false, &wc.options, (4, 3, 1)),
+            // The root, the tops of `inner` and `clone`. `a`.
+            (false, &git, (3, 1, 2)),
+            // The root. `a` and `.urdignore`.
+            (true, &git, (1, 2, 0)),
+        ] {
+            if ignore {
+                wc.write(".urdignore", b"inner/\nclone/\n");
+            }
+            let mut cache = StatCache::new();
+            let status = urd_wc::status(
+                &wc.env,
+                &wc.root,
+                &base(&[]),
+                &ExcludeNothing,
+                &mut cache,
+                options,
+            )
+            .await
+            .unwrap();
+            let found = (status.stats.dirs, status.stats.read, status.problems.len());
+            assert_eq!(found, expected, "{:?} {:?}", status.stats, status.problems);
+        }
+    });
+}
 
 #[test]
 fn a_file_too_large_is_a_problem_and_is_not_read() {

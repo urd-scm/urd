@@ -41,7 +41,7 @@ use proptest::test_runner::{Config, TestRunner};
 use urd_env::{EntryKind, Env, Fs, RealEnv};
 use urd_types::path::Name;
 use urd_wc::ignore::Patterns;
-use urd_wc::{Change, ExcludeNothing, GitRules, MemBase, Options, StatCache};
+use urd_wc::{Change, ExcludeNothing, GitRules, MemBase, Options, StatCache, Status};
 
 use ignore_cases::{CASES, Case};
 use ignore_trees::Tree;
@@ -512,17 +512,84 @@ fn files_under(env: &RealEnv, root: &Path) -> BTreeSet<String> {
     found
 }
 
-/// Writes the case twice: as a status of Urd sees it, and as git sees the same rules. In
-/// one directory, Urd's own file decides before `.gitignore`, and in one file the last line
-/// that matches decides: so git's `.gitignore` there is the tree's followed by the lines of
-/// `.urdignore`. Then asks git and a status with git's rules which files the base lacks
-/// that each leaves in, and which it leaves out. How many files the base lacks, and how
-/// many of them git leaves out; or what disagreed.
+/// Asks git and a status with git's rules which files of the case that the base lacks each
+/// leaves in, and which it leaves out. How many files the base lacks, and how many of them
+/// git leaves out; or what disagreed.
 fn compare_with_git_status(
     scratch: &mut Scratch,
     runtime: &tokio::runtime::Runtime,
     case: &GitCase,
 ) -> Result<(usize, usize), String> {
+    let (mine, theirs) = write_git_case(scratch, case);
+    let (untracked, ignored, other_lines) = git_status_of(scratch, &theirs);
+    let status = status_with_git_rules(scratch, runtime, case, &mine);
+    let mut added = BTreeSet::new();
+    let mut changed = Vec::new();
+    for change in &status.changes {
+        match change {
+            Change::Added { path, .. } => {
+                added.insert(path.to_string());
+            }
+            change => changed.push(change),
+        }
+    }
+    let new: BTreeSet<String> = files_under(&scratch.env, &mine)
+        .into_iter()
+        .filter(|path| !case.tree.base.contains(path))
+        .collect();
+    let left_out: BTreeSet<String> = new.difference(&added).cloned().collect();
+    if added == untracked
+        && left_out == ignored
+        && changed.is_empty()
+        && other_lines.is_empty()
+        && status.problems.is_empty()
+    {
+        return Ok((new.len(), left_out.len()));
+    }
+    let mut report = case_report(case);
+    let only = |one: &BTreeSet<String>, other: &BTreeSet<String>| {
+        one.difference(other).cloned().collect::<Vec<_>>()
+    };
+    writeln!(
+        report,
+        "added by the status alone: {:?}",
+        only(&added, &untracked)
+    )
+    .unwrap();
+    writeln!(
+        report,
+        "untracked for git alone: {:?}",
+        only(&untracked, &added)
+    )
+    .unwrap();
+    writeln!(
+        report,
+        "left out by the status alone: {:?}",
+        only(&left_out, &ignored)
+    )
+    .unwrap();
+    writeln!(
+        report,
+        "ignored by git alone: {:?}",
+        only(&ignored, &left_out)
+    )
+    .unwrap();
+    write!(
+        report,
+        "other changes: {changed:?}; git's other lines: {other_lines:?}; problems: {:?}",
+        status.problems
+    )
+    .unwrap();
+    Err(report)
+}
+
+/// Writes the case twice, in new directories: as a status of Urd sees it, and as git sees
+/// the same rules, in a new repository of git's whose index holds the base. In one
+/// directory, Urd's own file decides before `.gitignore`, and in one file the last line that
+/// matches decides: so git's `.gitignore` there is the tree's followed by the lines of
+/// `.urdignore`. The global file is where git's configuration names it, or where git looks
+/// without a word of it. The two directories.
+fn write_git_case(scratch: &mut Scratch, case: &GitCase) -> (PathBuf, PathBuf) {
     let (mine, theirs) = (scratch.tree(), scratch.tree());
     let mut gitignores: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (path, bytes) in &case.tree.files {
@@ -567,15 +634,23 @@ fn compare_with_git_status(
     } else {
         (String::new(), &xdg, &global)
     };
-    scratch.env.fs().create_dir_all(xdg.parent().unwrap()).unwrap();
-    write_file(scratch.env.fs(), &scratch.dir.join("config"), config.as_bytes()).unwrap();
+    scratch
+        .env
+        .fs()
+        .create_dir_all(xdg.parent().unwrap())
+        .unwrap();
+    write_file(
+        scratch.env.fs(),
+        &scratch.dir.join("config"),
+        config.as_bytes(),
+    )
+    .unwrap();
     write_file(scratch.env.fs(), written, &case.global).unwrap();
     // The file git does not read here leaves out everything: it must not count.
     write_file(scratch.env.fs(), other, b"*\n").unwrap();
-    let base: Vec<String> = case.tree.base.clone();
-    if !base.is_empty() {
+    if !case.tree.base.is_empty() {
         let mut input = Vec::new();
-        for path in &base {
+        for path in &case.tree.base {
             input.extend_from_slice(path.as_bytes());
             input.push(0);
         }
@@ -583,9 +658,19 @@ fn compare_with_git_status(
             .git(&theirs, &["update-index", "--add", "-z", "--stdin"], &input)
             .unwrap();
     }
+    (mine, theirs)
+}
+
+/// What `git status` says of its checkout at `theirs`: the files it finds untracked, those
+/// it leaves out (an ignored directory standing for every file in it), and its lines of any
+/// other kind.
+fn git_status_of(
+    scratch: &Scratch,
+    theirs: &Path,
+) -> (BTreeSet<String>, BTreeSet<String>, Vec<String>) {
     let listed = scratch
         .git(
-            &theirs,
+            theirs,
             &[
                 "status",
                 "--porcelain=v2",
@@ -598,18 +683,23 @@ fn compare_with_git_status(
         .unwrap();
     let (mut untracked, mut ignored, mut other_lines) =
         (BTreeSet::new(), BTreeSet::new(), Vec::new());
-    for entry in listed.split(|&byte| byte == 0).filter(|entry| !entry.is_empty()) {
+    for entry in listed
+        .split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
         let entry = String::from_utf8(entry.to_vec()).unwrap();
         if let Some(path) = entry.strip_prefix("? ") {
             untracked.insert(path.to_owned());
         } else if let Some(path) = entry.strip_prefix("! ") {
             ignored.insert(path.to_owned());
+        } else if entry.starts_with("1 A. ") {
+            // A file of the index, which no commit holds yet, the same on the disk: the
+            // base's.
         } else {
             other_lines.push(entry);
         }
     }
-    // An ignored directory stands for every file in it.
-    let on_disk = files_under(&scratch.env, &theirs);
+    let on_disk = files_under(&scratch.env, theirs);
     let ignored: BTreeSet<String> = on_disk
         .iter()
         .filter(|path| {
@@ -620,12 +710,22 @@ fn compare_with_git_status(
         })
         .cloned()
         .collect();
+    (untracked, ignored, other_lines)
+}
 
+/// The status of the case's tree at `mine` against its base, with git's rules: the patterns
+/// of its exclusions, then of its global file.
+fn status_with_git_rules(
+    scratch: &Scratch,
+    runtime: &tokio::runtime::Runtime,
+    case: &GitCase,
+    mine: &Path,
+) -> Status {
     let held = MemBase::from_files(
         case.tree
             .files
             .iter()
-            .filter(|(path, _)| base.contains(path))
+            .filter(|(path, _)| case.tree.base.contains(path))
             .map(|(path, bytes)| (support::p(path), support::file(bytes))),
     )
     .unwrap();
@@ -635,42 +735,27 @@ fn compare_with_git_status(
     let options = Options::default()
         .with_settle(Duration::ZERO)
         .with_git_rules(rules);
-    let status = runtime
+    runtime
         .block_on(urd_wc::status(
             &scratch.env,
-            &mine,
+            mine,
             &held,
             &ExcludeNothing,
             &mut StatCache::new(),
             &options,
         ))
-        .unwrap();
-    let mut added = BTreeSet::new();
-    let mut changed = Vec::new();
-    for change in &status.changes {
-        match change {
-            Change::Added { path, .. } => {
-                added.insert(path.to_string());
-            }
-            change => changed.push(change),
-        }
-    }
-    let new: BTreeSet<String> = files_under(&scratch.env, &mine)
-        .into_iter()
-        .filter(|path| !base.contains(path))
-        .collect();
-    let left_out: BTreeSet<String> = new.difference(&added).cloned().collect();
-    if added == untracked
-        && left_out == ignored
-        && changed.is_empty()
-        && other_lines.is_empty()
-        && status.problems.is_empty()
-    {
-        return Ok((new.len(), left_out.len()));
-    }
+        .unwrap()
+}
+
+/// The case, as a report of a disagreement shows it.
+fn case_report(case: &GitCase) -> String {
     let mut report = String::new();
     for (path, bytes) in &case.tree.files {
-        let tracked = if base.contains(path) { " (base)" } else { "" };
+        let tracked = if case.tree.base.contains(path) {
+            " (base)"
+        } else {
+            ""
+        };
         write!(report, "{path}{tracked}").unwrap();
         if path.ends_with(".gitignore") {
             write!(report, ": {:?}", String::from_utf8_lossy(bytes)).unwrap();
@@ -690,24 +775,15 @@ fn compare_with_git_status(
         report,
         "exclude: {:?}\nglobal ({}): {:?}",
         String::from_utf8_lossy(&case.exclude),
-        if case.named { "named" } else { "where git looks" },
+        if case.named {
+            "named"
+        } else {
+            "where git looks"
+        },
         String::from_utf8_lossy(&case.global)
     )
     .unwrap();
-    let only = |one: &BTreeSet<String>, other: &BTreeSet<String>| {
-        one.difference(other).cloned().collect::<Vec<_>>()
-    };
-    writeln!(report, "added by the status alone: {:?}", only(&added, &untracked)).unwrap();
-    writeln!(report, "untracked for git alone: {:?}", only(&untracked, &added)).unwrap();
-    writeln!(report, "left out by the status alone: {:?}", only(&left_out, &ignored)).unwrap();
-    writeln!(report, "ignored by git alone: {:?}", only(&ignored, &left_out)).unwrap();
-    write!(
-        report,
-        "other changes: {changed:?}; git's other lines: {other_lines:?}; problems: {:?}",
-        status.problems
-    )
-    .unwrap();
-    Err(report)
+    report
 }
 
 #[test]

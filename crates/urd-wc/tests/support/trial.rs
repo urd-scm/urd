@@ -101,14 +101,7 @@ const IGNORE_TEXTS: [&str; 9] = [
 /// Git's exclusions and the user's global file, and what they hold.
 const OUTSIDE: [&str; 2] = ["/wc/.git/info/exclude", "/home/global"];
 const OUTSIDE_TEXTS: [&str; 8] = [
-    "",
-    "f2\n",
-    "/f1\n",
-    "!f2\n",
-    "a/f2\n",
-    "n/\n",
-    "f1\nl1\n",
-    "!f1\n",
+    "", "f2\n", "/f1\n", "!f2\n", "a/f2\n", "n/\n", "f1\nl1\n", "!f1\n",
 ];
 /// Where the user makes a repository, and how many kinds she makes: Urd's, git's as a
 /// directory, and git's as a file.
@@ -759,7 +752,11 @@ fn apply<F: Fs>(fs: &F, edit: &Edit) -> io::Result<()> {
             write(fs, &dir.join("f1"), &bytes(seed, 5))?;
             match kind {
                 0 => write(fs, &dir.join(".urd").join("config.toml"), b""),
-                1 => write(fs, &dir.join(".git").join("HEAD"), b"ref: refs/heads/main\n"),
+                1 => write(
+                    fs,
+                    &dir.join(".git").join("HEAD"),
+                    b"ref: refs/heads/main\n",
+                ),
                 _ => write(fs, &dir.join(".git"), b"gitdir: ../.git/worktrees/n\n"),
             }
         }
@@ -970,6 +967,42 @@ async fn save(env: &SimEnv, log: &Shared, cache: StatCache) {
     }
 }
 
+/// The options of the command's status on a machine of `setup`, with `bug`: with git's
+/// rules, git's exclusions and the global file read once before it, as a command does.
+/// `None` if they could not be read, which is a violation on a disk healthy since `mark`.
+async fn options_of(
+    env: &SimEnv,
+    log: &Shared,
+    setup: Setup,
+    bug: Bug,
+    mark: (u64, u64),
+) -> Option<Options> {
+    let options = Options::default().with_bug(bug);
+    let options = match setup.clock {
+        Clock::None => options,
+        Clock::Synced | Clock::Unsynced => options.with_clock_file(Path::new(CLOCK)),
+    };
+    if !setup.git {
+        return Some(options);
+    }
+    let fs = env.fs().clone();
+    let Ok(texts) = env.blocking(move || outside_texts(&fs)).await else {
+        let mut log = lock(log);
+        if !faulty_since(&log, mark) {
+            let what = format!(
+                "status {}: git's files failed on a healthy disk",
+                log.statuses
+            );
+            log.violations.push(what);
+        }
+        return None;
+    };
+    let rules = texts.iter().fold(GitRules::new(), |rules, text| {
+        rules.with_patterns(Patterns::parse(text))
+    });
+    Some(options.with_git_rules(rules))
+}
+
 /// Asks for a status, with the cache, and checks it against the truth if no edit could
 /// be in flight. Returns it, if it completed and was checked.
 async fn status_checked(
@@ -986,37 +1019,9 @@ async fn status_checked(
             Some(back) => log.history[log.history.len() - 1 - back].clone(),
             None => log.base.clone(),
         };
-        (
-            base,
-            log.bug,
-            log.edits,
-            (log.breaks, log.heals),
-            log.setup,
-        )
+        (base, log.bug, log.edits, (log.breaks, log.heals), log.setup)
     };
-    let options = Options::default().with_bug(bug);
-    let options = match setup.clock {
-        Clock::None => options,
-        Clock::Synced | Clock::Unsynced => options.with_clock_file(Path::new(CLOCK)),
-    };
-    // Git's exclusions and the global file, read once before the status, as a command does.
-    let options = if setup.git {
-        let fs = env.fs().clone();
-        let Ok(texts) = env.blocking(move || outside_texts(&fs)).await else {
-            let mut log = lock(log);
-            if !faulty_since(&log, mark) {
-                let what = format!("status {}: git's files failed on a healthy disk", log.statuses);
-                log.violations.push(what);
-            }
-            return None;
-        };
-        let rules = texts.iter().fold(GitRules::new(), |rules, text| {
-            rules.with_patterns(Patterns::parse(text))
-        });
-        options.with_git_rules(rules)
-    } else {
-        options
-    };
+    let options = options_of(env, log, setup, bug, mark).await?;
     // Only the head is recorded.
     let options = if other.is_none() {
         options.against_head()
@@ -1045,7 +1050,15 @@ async fn status_checked(
         return None;
     }
     let (truth, nested) = truth(env, &base, true, setup.git).await?;
-    let expected = oracle::changes(&base, &truth);
+    // The base's files below a repository are not looked at: not reported removed.
+    let mut expected = oracle::changes(&base, &truth);
+    expected.retain(|change| {
+        let path = change.path().as_str();
+        !nested.iter().any(|dir| {
+            path.strip_prefix(dir.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    });
     let problems: BTreeSet<RepoPath> = status
         .problems
         .iter()
@@ -1055,8 +1068,7 @@ async fn status_checked(
     let mut log = lock(log);
     log.checked += 1;
     log.nested += u64::from(!nested.is_empty());
-    if status.changes != expected || problems != nested || status.problems.len() != nested.len()
-    {
+    if status.changes != expected || problems != nested || status.problems.len() != nested.len() {
         let wrong: Vec<String> = status
             .changes
             .iter()

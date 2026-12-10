@@ -692,9 +692,16 @@ fn the_patterns_from_outside_the_tree_are_those_of_each_status() {
         for outside in ["*.tmp\n", "*.tmp\n", "", "*.tmp\n", ""] {
             let rules = GitRules::new().with_patterns(Patterns::parse(outside));
             let options = wc.options.clone().with_git_rules(rules).against_head();
-            let status = urd_wc::status(&wc.env, &wc.root, &base, &ExcludeNothing, &mut cache, &options)
-                .await
-                .unwrap();
+            let status = urd_wc::status(
+                &wc.env,
+                &wc.root,
+                &base,
+                &ExcludeNothing,
+                &mut cache,
+                &options,
+            )
+            .await
+            .unwrap();
             let fresh = urd_wc::status(
                 &wc.env,
                 &wc.root,
@@ -713,7 +720,13 @@ fn the_patterns_from_outside_the_tree_are_those_of_each_status() {
     let level = DIRS as u64 + 1;
     assert_eq!(
         found,
-        [(0, 0), (0, level), (1, level - 1), (0, level - 1), (1, level - 1)]
+        [
+            (0, 0),
+            (0, level),
+            (1, level - 1),
+            (0, level - 1),
+            (1, level - 1)
+        ]
     );
 }
 
@@ -736,26 +749,23 @@ fn events_at(machine: &Machine, from: usize, dir: &str) -> (Vec<String>, Vec<Str
     )
 }
 
-/// A status beside a repository of 10,000 files reads nothing of it: nothing at all when an
-/// ignore line leaves it out; otherwise its top, listed once to know it is one, and nothing
-/// below it. The same for a git checkout with git's rules.
+/// A status beside a repository reads nothing of it, as every operation on the disk shows:
+/// nothing at all when an ignore line leaves it out; otherwise its top, listed once to know
+/// it is one, and nothing below it. The same for a git checkout with git's rules. (On the
+/// real disk, `tests/real.rs` counts the same for a repository of 10,000 files.)
 #[test]
 fn a_status_beside_a_nested_repository_reads_nothing_of_it() {
     let mut machine = Machine::new(SimBuilder::new(14));
     machine.run(|env| async move {
         let wc = sim_wc(env);
         wc.write("a", b"a");
-        for d in 0..100 {
-            for f in 0..100 {
-                wc.write(&format!("inner/d{d}/f{f}"), b"x");
-            }
-        }
-        wc.write("inner/.urd/config.toml", b"");
         for d in 0..10 {
-            for f in 0..100 {
+            for f in 0..20 {
+                wc.write(&format!("inner/d{d}/f{f}"), b"x");
                 wc.write(&format!("clone/d{d}/f{f}"), b"x");
             }
         }
+        wc.write("inner/.urd/config.toml", b"");
         wc.write("clone/.git/HEAD", b"ref: refs/heads/main\n");
     });
     for (ignored, git) in [(false, false), (false, true), (true, true)] {
@@ -797,7 +807,10 @@ fn a_status_beside_a_nested_repository_reads_nothing_of_it() {
             } else {
                 // Its own metadata, and its listing.
                 assert_eq!(at.len(), 2, "{dir}: {at:#?}");
-                assert!(at[1].starts_with(&format!("read_dir_with_metadata {dir} ")), "{at:#?}");
+                assert!(
+                    at[1].starts_with(&format!("read_dir_with_metadata {dir} ")),
+                    "{at:#?}"
+                );
             }
         }
         let expected: &[&str] = match (ignored, git) {
@@ -805,6 +818,10 @@ fn a_status_beside_a_nested_repository_reads_nothing_of_it() {
             (false, false) => &["inner"],
             (false, true) => &["clone", "inner"],
         };
-        assert_eq!(problem_paths(&found), expected, "ignored: {ignored}, git: {git}");
+        assert_eq!(
+            problem_paths(&found),
+            expected,
+            "ignored: {ignored}, git: {git}"
+        );
     }
 }
