@@ -302,6 +302,131 @@ fn init_cut_at_any_moment_finishes_when_run_again() {
     }
 }
 
+/// A commit that said "committed" is durable: the power goes right after it answered, and
+/// the head is the changeset it named, where each directory is synced on its own.
+#[test]
+fn a_power_cut_right_after_committed_keeps_the_new_head() {
+    let w = PathBuf::from("/w");
+    for seed in 0..8 {
+        let said: Rc<RefCell<String>> = Rc::default();
+        let out = said.clone();
+        let found = cut_after(
+            seed,
+            {
+                let w = w.clone();
+                async move |env: &SimEnv| {
+                    support::mkdir(env, &w).await;
+                    let ran = urd(env, &w, &no_vars(), &["init"]).await;
+                    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+                    write_synced(env, &w.join("a"), b"a").await;
+                    let ran = urd(env, &w, &identity(), &["commit", "-m", "old"]).await;
+                    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+                    write_synced(env, &w.join("b"), b"b").await;
+                    let ran = urd(env, &w, &identity(), &["commit", "-m", "new"]).await;
+                    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+                    *out.borrow_mut() = ran.out;
+                }
+            },
+            {
+                let w = w.clone();
+                async move |env: &SimEnv| head(env, &w).await
+            },
+        );
+        let said = said.borrow().clone();
+        let head = found.map(|head| head.to_string()).unwrap_or_default();
+        let short = &head[..head.len().min(12)];
+        assert!(
+            !short.is_empty() && said.starts_with(&format!("committed {short}:")),
+            "seed {seed}: said {said:?}, the head is {head:?}"
+        );
+    }
+}
+
+/// A commit whose barrier fails: the disk refuses every sync from the first write of an
+/// object on. It fails with `io` and its hint, exit code 1, and never says "committed";
+/// once the disk is healed, `urd status` and `urd log` work, and the head is the old one
+/// or the new one.
+#[test]
+fn a_commit_whose_barrier_fails_says_io_and_never_committed() {
+    let w = PathBuf::from("/w");
+    for seed in 0..4 {
+        let mut sim = SimBuilder::new(seed)
+            .duration(Duration::from_secs(600))
+            .build();
+        let step = Rc::new(Cell::new(0));
+        let ran: Rc<RefCell<Vec<support::Ran>>> = Rc::default();
+        {
+            let (w, step, ran) = (w.clone(), step.clone(), ran.clone());
+            sim.host(HOST, move |env: SimEnv| {
+                let (w, step, ran) = (w.clone(), step.clone(), ran.clone());
+                async move {
+                    support::mkdir(&env, &w).await;
+                    let made = urd(&env, &w, &no_vars(), &["init"]).await;
+                    assert_eq!(made.exit, Exit::Ok, "{made:?}");
+                    write_synced(&env, &w.join("a"), b"a").await;
+                    let first = urd(&env, &w, &identity(), &["commit", "-m", "old"]).await;
+                    assert_eq!(first.exit, Exit::Ok, "{first:?}");
+                    write_synced(&env, &w.join("b"), b"b").await;
+                    step.set(1);
+                    let vars = identity();
+                    let cut = urd(&env, &w, &vars, &["commit", "-m", "new", "--json"]).await;
+                    ran.borrow_mut().push(cut);
+                    step.set(2);
+                    // The test heals the disk.
+                    while step.get() < 3 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    ran.borrow_mut()
+                        .push(urd(&env, &w, &no_vars(), &["status"]).await);
+                    ran.borrow_mut()
+                        .push(urd(&env, &w, &no_vars(), &["log", "--json"]).await);
+                    step.set(4);
+                    std::future::pending().await
+                }
+            })
+            .unwrap();
+        }
+        while step.get() < 1 {
+            sim.step().unwrap();
+        }
+        // The first write of an object of the commit, held back: from there, every sync
+        // fails, the barrier's first.
+        let from = sim.trace().len();
+        let objects = "write /w/.urd/store/objects/";
+        while !sim.trace().events()[from..]
+            .iter()
+            .any(|event| event.detail.replace('\\', "/").starts_with(objects))
+        {
+            sim.step().unwrap();
+        }
+        let failing = DiskFaults {
+            sync_error: 1.0,
+            ..DiskFaults::default()
+        };
+        sim.set_disk_faults(HOST, failing).unwrap();
+        while step.get() < 2 {
+            sim.step().unwrap();
+        }
+        sim.set_disk_faults(HOST, DiskFaults::default()).unwrap();
+        step.set(3);
+        while step.get() < 4 {
+            sim.step().unwrap();
+        }
+        let ran = ran.borrow();
+        let (commit, status, log) = (&ran[0], &ran[1], &ran[2]);
+        assert_eq!(commit.exit, Exit::Error, "seed {seed}: {commit:?}");
+        assert!(
+            commit.out.contains("\"code\":\"io\"")
+                && commit.out.contains("urd log")
+                && !commit.out.contains("committed")
+                && !commit.err.contains("committed"),
+            "seed {seed}: {commit:?}"
+        );
+        assert_eq!(status.exit, Exit::Ok, "seed {seed}: {status:?}");
+        assert_eq!(log.exit, Exit::Ok, "seed {seed}: {log:?}");
+    }
+}
+
 #[test]
 fn commit_cut_at_any_moment_leaves_the_old_head_or_the_new() {
     let w = PathBuf::from("/w");
