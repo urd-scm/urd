@@ -313,18 +313,25 @@ impl MetaBackend for FaultyMeta {
 
 /// A metadata store in memory whose transactions that write a workspace wait until two of
 /// them are waiting: two creations started together both pass their checks before either
-/// moves its head.
+/// moves its head. Or those that put a key under another prefix.
 #[derive(Clone)]
 pub struct Gated {
     pub inner: MemMeta,
     barrier: Arc<Barrier>,
+    prefix: &'static [u8],
 }
 
 impl Gated {
     pub fn new(inner: MemMeta) -> Self {
+        Self::on(inner, b"ws/")
+    }
+
+    /// A store whose transactions that put a key under `prefix` wait for each other.
+    pub fn on(inner: MemMeta, prefix: &'static [u8]) -> Self {
         Self {
             inner,
             barrier: Arc::new(Barrier::new(2)),
+            prefix,
         }
     }
 }
@@ -332,7 +339,7 @@ impl Gated {
 impl MetaBackend for Gated {
     fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
         let moves = txn.writes.iter().any(|write| match write {
-            Write::Put(key, _) => key.starts_with(b"ws/"),
+            Write::Put(key, _) => key.starts_with(self.prefix),
             _ => false,
         });
         let (inner, barrier) = (self.inner.clone(), self.barrier.clone());
