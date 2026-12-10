@@ -1,0 +1,294 @@
+//! The names of refs and tags, of sources, and the ids a source gives: every rule at its
+//! edges, and every name of a ref also a name git takes for a reference.
+
+#![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
+
+use std::process::Command;
+
+use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
+use urd_engine::{
+    InvalidRefName, InvalidSourceId, InvalidSourceName, RefName, SourceId, SourceName,
+    WorkspaceName,
+};
+
+fn name(text: &str) -> Result<RefName, InvalidRefName> {
+    RefName::new(text)
+}
+
+#[test]
+fn a_name_is_components_of_a_workspace_name_separated_by_slashes() {
+    for good in [
+        "main",
+        "a",
+        "0",
+        "release/1.2",
+        "a/b/c",
+        "env/production",
+        "a_b-c.d/e",
+        "v1.0.0",
+        "a./b",
+        "a.-",
+        "x.lockx",
+        "lock",
+    ] {
+        assert_eq!(name(good).unwrap().as_str(), good, "{good}");
+    }
+    assert_eq!(name(""), Err(InvalidRefName::Empty));
+}
+
+#[test]
+fn no_component_is_empty() {
+    assert_eq!(name("/a"), Err(InvalidRefName::EmptyComponent { position: 0 }));
+    assert_eq!(name("a/"), Err(InvalidRefName::EmptyComponent { position: 2 }));
+    assert_eq!(name("a//b"), Err(InvalidRefName::EmptyComponent { position: 2 }));
+    assert_eq!(name("/"), Err(InvalidRefName::EmptyComponent { position: 0 }));
+    assert_eq!(
+        name("a/b/"),
+        Err(InvalidRefName::EmptyComponent { position: 4 })
+    );
+}
+
+#[test]
+fn each_component_starts_with_a_letter_or_a_digit() {
+    for (text, position) in [
+        ("-a", 0),
+        (".a", 0),
+        ("_a", 0),
+        ("a/.b", 2),
+        ("a/-b", 2),
+        ("a/_", 2),
+        // `.` and `..` are never components.
+        (".", 0),
+        ("..", 0),
+        ("a/.", 2),
+        ("a/../b", 2),
+        ("a/./b", 2),
+        (".lock", 0),
+    ] {
+        assert_eq!(
+            name(text),
+            Err(InvalidRefName::Start { position }),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn only_lowercase_letters_digits_three_signs_and_slashes() {
+    for (text, position) in [
+        ("A", 0),
+        ("mAin", 1),
+        ("a/B", 2),
+        ("a b", 1),
+        ("a\\b", 1),
+        ("a:b", 1),
+        ("a~1", 1),
+        ("a^", 1),
+        ("a?", 1),
+        ("a*", 1),
+        ("a[b", 1),
+        ("a@{1}", 1),
+        ("ab\0", 2),
+        // Not ASCII: its first byte is refused.
+        ("aé", 1),
+    ] {
+        assert_eq!(name(text), Err(InvalidRefName::Byte { position }), "{text}");
+    }
+}
+
+#[test]
+fn no_component_ends_with_lock() {
+    assert_eq!(name("a.lock"), Err(InvalidRefName::Lock { position: 0 }));
+    assert_eq!(name("a/b.lock"), Err(InvalidRefName::Lock { position: 2 }));
+    assert_eq!(
+        name("a.lock/b"),
+        Err(InvalidRefName::Lock { position: 0 })
+    );
+    assert_eq!(name("x/0.lock/y"), Err(InvalidRefName::Lock { position: 2 }));
+}
+
+#[test]
+fn no_two_dots_in_a_row_and_no_dot_at_the_end() {
+    // Both are refused by git in a reference, whatever the component.
+    assert_eq!(name("a..b"), Err(InvalidRefName::DoubleDot { position: 1 }));
+    assert_eq!(
+        name("a/b..c"),
+        Err(InvalidRefName::DoubleDot { position: 3 })
+    );
+    assert_eq!(name("a.."), Err(InvalidRefName::DoubleDot { position: 1 }));
+    assert_eq!(name("a."), Err(InvalidRefName::TrailingDot));
+    assert_eq!(name("a/b."), Err(InvalidRefName::TrailingDot));
+    // A dot ends a component that is not the last.
+    assert!(name("a./b").is_ok());
+}
+
+#[test]
+fn the_length_is_checked_first_then_each_component_in_order() {
+    // The longest name: four components, 64 + 1 + 64 + 1 + 64 + 1 + 60 bytes.
+    let longest = [
+        "a".repeat(64),
+        "b".repeat(64),
+        "c".repeat(64),
+        "d".repeat(60),
+    ]
+    .join("/");
+    assert_eq!(longest.len(), RefName::MAX_LEN);
+    assert_eq!(name(&longest).unwrap().as_str(), longest);
+    assert_eq!(RefName::MAX_LEN, 255);
+    let over = format!("{longest}d");
+    assert_eq!(name(&over), Err(InvalidRefName::TooLong { len: 256 }));
+    assert_eq!(
+        name(&"-".repeat(300)),
+        Err(InvalidRefName::TooLong { len: 300 })
+    );
+    // A component has the length of a workspace's name at most.
+    let component = "a".repeat(WorkspaceName::MAX_LEN);
+    assert!(name(&component).is_ok());
+    let long = format!("x/{component}b/c");
+    assert_eq!(
+        name(&long),
+        Err(InvalidRefName::LongComponent {
+            position: 2,
+            len: 65
+        })
+    );
+    // The first rule broken, in the order of the bytes.
+    assert_eq!(name("A/-"), Err(InvalidRefName::Byte { position: 0 }));
+    assert_eq!(name("a/-/B"), Err(InvalidRefName::Start { position: 2 }));
+    assert_eq!(
+        name("a..b/c.lock"),
+        Err(InvalidRefName::DoubleDot { position: 1 })
+    );
+    assert_eq!(
+        name("a.lock/b..c"),
+        Err(InvalidRefName::Lock { position: 0 })
+    );
+}
+
+#[test]
+fn a_name_says_its_directories_shortest_first() {
+    let dirs = |text: &str| -> Vec<String> {
+        name(text)
+            .unwrap()
+            .dirs()
+            .map(str::to_owned)
+            .collect()
+    };
+    assert!(dirs("main").is_empty());
+    assert_eq!(dirs("a/b"), ["a"]);
+    assert_eq!(dirs("a./b/c"), ["a.", "a./b"]);
+}
+
+#[test]
+fn a_name_as_text() {
+    let main = name("release/1.0").unwrap();
+    assert_eq!(main.to_string(), "release/1.0");
+    assert_eq!(format!("{main:?}"), "RefName(\"release/1.0\")");
+    assert_eq!(main, "release/1.0".parse().unwrap());
+    assert_eq!(
+        name("a.lock").unwrap_err().to_string(),
+        "the component of a ref's name at byte 0 ends with `.lock`"
+    );
+    assert!(name("a").unwrap() < name("a-b").unwrap());
+    assert!(name("a-b").unwrap() < name("a/b").unwrap());
+}
+
+/// Whether git takes `refs/tags/<text>` as the name of a reference.
+fn git_takes(text: &str) -> bool {
+    let status = Command::new("git")
+        .args(["check-ref-format", &format!("refs/tags/{text}")])
+        .status()
+        .unwrap_or_else(|error| panic!("git can't be run: {error}"));
+    status.success()
+}
+
+#[test]
+fn every_name_of_a_ref_is_a_name_of_a_git_reference() {
+    // The edges first, then names drawn from the bytes the rules are about.
+    for text in [
+        "a", "a./b", "a.-", "x.lockx", "a/b/c", "v1.0", "0", "a_b", "lock", "a-.b",
+    ] {
+        assert!(name(text).is_ok(), "{text}");
+        assert!(git_takes(text), "{text}");
+    }
+    for text in ["a.", "a..b", "a.lock", "a/.b", "a//b", "a/", ".a"] {
+        assert!(name(text).is_err(), "{text}");
+        assert!(!git_takes(text), "{text}");
+    }
+    let config = ProptestConfig {
+        cases: 200,
+        ..ProptestConfig::default()
+    };
+    let mut runner = TestRunner::new(config);
+    let mut taken = 0;
+    // Components mostly right, sometimes starting with a sign or ending with `.lock`.
+    let component = "[a-c0][a-c0._-]{0,5}|[a-c0][a-c.]{0,3}|[._-][a-c]{0,2}|[a-c]{1,2}\\.lock";
+    let names = prop_oneof![
+        8 => prop::collection::vec(component, 1..4).prop_map(|parts| parts.join("/")),
+        1 => "[a-c0._/-]{1,8}",
+    ];
+    let result = runner.run(&names, |text| {
+        if name(&text).is_ok() {
+            taken += 1;
+            prop_assert!(git_takes(&text), "{text} is taken here, not by git");
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        panic!("{error}");
+    }
+    assert!(taken >= 50, "only {taken} names were taken");
+}
+
+#[test]
+fn a_source_is_named_as_a_workspace() {
+    for good in ["git-main", "svn", "0", "a.b_c"] {
+        assert_eq!(SourceName::new(good).unwrap().as_str(), good);
+    }
+    assert_eq!(SourceName::new(""), Err(InvalidSourceName::Empty));
+    assert_eq!(
+        SourceName::new("a".repeat(65)),
+        Err(InvalidSourceName::TooLong { len: 65 })
+    );
+    assert!(SourceName::new("a".repeat(64)).is_ok());
+    assert_eq!(SourceName::new("-a"), Err(InvalidSourceName::Start));
+    assert_eq!(
+        SourceName::new("git/main"),
+        Err(InvalidSourceName::Byte { position: 3 })
+    );
+    assert_eq!(
+        SourceName::new("Git"),
+        Err(InvalidSourceName::Byte { position: 0 })
+    );
+    let svn = SourceName::new("svn").unwrap();
+    assert_eq!(svn.to_string(), "svn");
+    assert_eq!(format!("{svn:?}"), "SourceName(\"svn\")");
+    assert_eq!(svn, "svn".parse().unwrap());
+    assert_eq!(
+        SourceName::new("-a").unwrap_err().to_string(),
+        "a source's name starts with a letter or a digit"
+    );
+}
+
+#[test]
+fn an_id_of_a_source_is_1_to_64_bytes() {
+    assert_eq!(SourceId::new(Vec::new()), Err(InvalidSourceId::Empty));
+    assert_eq!(
+        SourceId::new(vec![0; 65]),
+        Err(InvalidSourceId::TooLong { len: 65 })
+    );
+    assert_eq!(SourceId::MAX_LEN, 64);
+    for len in [1, 20, 32, 64] {
+        let id = SourceId::new(vec![0xab; len]).unwrap();
+        assert_eq!(id.as_bytes(), vec![0xab; len]);
+    }
+    // Any bytes, shown in hexadecimal: a git commit id is 20.
+    let id = SourceId::new(vec![0x00, 0x2f, 0xff]).unwrap();
+    assert_eq!(id.to_string(), "002fff");
+    assert_eq!(format!("{id:?}"), "SourceId(002fff)");
+    assert_eq!(
+        InvalidSourceId::TooLong { len: 65 }.to_string(),
+        "an id of a source of 65 bytes, more than 64"
+    );
+}

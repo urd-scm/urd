@@ -3,13 +3,23 @@
 
 #![allow(clippy::unwrap_used, reason = "tests")]
 
+use std::collections::BTreeMap;
+
 use urd_engine::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, INDEX_VALUE, LOG_PREFIX, Move, StateError,
-    StateProblem, WORKSPACE_PREFIX, decode_head, encode_head, index_key, log_prefix, workspace_key,
+    Cause, DIR_VALUE, FORMAT, FORMAT_KEY, INDEX_PREFIX, INDEX_VALUE, LOG_PREFIX, MAP_PREFIX, Move,
+    NAME_END, REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause, RefMove, SOURCE_PREFIX,
+    StateError, StateProblem, TAG_DIR_PREFIX, TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration,
+    decode_head, decode_mapped, decode_ref, decode_tag, encode_declaration, encode_head,
+    encode_mapped, encode_ref, encode_tag, index_key, log_prefix, map_key, map_prefix,
+    ref_dir_key, ref_key, ref_log_prefix, source_key, tag_dir_key, tag_key, workspace_key,
 };
-use urd_engine::{InvalidWorkspaceName, WorkspaceName};
+use urd_engine::{
+    Annotation, InvalidWorkspaceName, Moves, RefName, RefRules, SourceId, SourceName, Tag,
+    WorkspaceName,
+};
 use urd_types::Hash;
 use urd_types::cbor;
+use urd_types::changeset::{Person, Timestamp};
 use urd_types::id::ChangesetId;
 
 fn id(byte: u8) -> ChangesetId {
@@ -270,4 +280,328 @@ fn a_move_decodes_strictly_and_names_its_key() {
         wrong(key, StateProblem::Inconsistent)
     );
     assert_eq!(moved(&[0x01]), wrong(key, StateProblem::NotAMap));
+}
+
+fn ref_name(text: &str) -> RefName {
+    RefName::new(text).unwrap()
+}
+
+#[test]
+fn the_keys_of_refs_tags_and_the_map_are_frozen() {
+    let name = ref_name("release/1.0");
+    assert_eq!(REF_PREFIX, b"ref/");
+    assert_eq!(REF_DIR_PREFIX, b"refdir/");
+    assert_eq!(REF_LOG_PREFIX, b"reflog/");
+    assert_eq!(TAG_PREFIX, b"tag/");
+    assert_eq!(TAG_DIR_PREFIX, b"tagdir/");
+    assert_eq!(SOURCE_PREFIX, b"src/");
+    assert_eq!(MAP_PREFIX, b"map/");
+    assert_eq!(NAME_END, 0);
+    assert_eq!(DIR_VALUE, b"");
+    assert_eq!(ref_key(&name), b"ref/release/1.0");
+    assert_eq!(ref_dir_key("release"), b"refdir/release");
+    assert_eq!(ref_log_prefix(&name), b"reflog/release/1.0\0");
+    assert_eq!(tag_key(&name), b"tag/release/1.0");
+    assert_eq!(tag_dir_key("release"), b"tagdir/release");
+    let svn = SourceName::new("svn").unwrap();
+    assert_eq!(source_key(&svn), b"src/svn");
+    assert_eq!(map_prefix(&svn), b"map/svn/");
+    let id = SourceId::new(vec![1, 0x2f, 0]).unwrap();
+    assert_eq!(map_key(&svn, &id), b"map/svn/\x01/\0");
+}
+
+#[test]
+fn the_log_of_one_ref_never_holds_the_entries_of_another() {
+    // A name holds `/`, and one name may start another: the prefix of a log ends with a
+    // byte no name holds.
+    for (a, b) in [
+        ("a", "a/b"),
+        ("a", "ab"),
+        ("a", "a-b"),
+        ("a", "a.b"),
+        ("a/b", "a/b/c"),
+        ("a/b", "a/bc"),
+    ] {
+        let (a, b) = (ref_name(a), ref_name(b));
+        assert!(
+            !ref_log_prefix(&b).starts_with(&ref_log_prefix(&a)),
+            "{a} {b}"
+        );
+    }
+    // Nor the map of one source the entries of another.
+    let svn = SourceName::new("svn").unwrap();
+    for other in ["svn2", "svn-a", "svn.b"] {
+        let other = SourceName::new(other).unwrap();
+        assert!(!map_prefix(&other).starts_with(&map_prefix(&svn)), "{other}");
+    }
+}
+
+#[test]
+fn the_bytes_of_a_ref_are_frozen() {
+    let forward = RefRules::default();
+    assert_eq!(forward.moves, Moves::Forward);
+    let anywhere = RefRules {
+        moves: Moves::Anywhere,
+    };
+    // {0: id, 1: {0: 0}}, and {0: id, 1: {0: 1}}.
+    let forward_bytes = [&[0xa2, 0x00][..], &id_bytes(7), &[0x01, 0xa1, 0x00, 0x00]].concat();
+    let anywhere_bytes = [&[0xa2, 0x00][..], &id_bytes(7), &[0x01, 0xa1, 0x00, 0x01]].concat();
+    assert_eq!(encode_ref(id(7), forward), forward_bytes);
+    assert_eq!(encode_ref(id(7), anywhere), anywhere_bytes);
+    assert_eq!(decode_ref(b"ref/a", &forward_bytes), Ok((id(7), forward)));
+    assert_eq!(decode_ref(b"ref/a", &anywhere_bytes), Ok((id(7), anywhere)));
+}
+
+#[test]
+fn the_bytes_of_a_move_of_a_ref_are_frozen() {
+    let time = [0x1b, 0x00, 0x00, 0x01, 0x9b, 0x76, 0xda, 0xa8, 0x00];
+    let made = RefMove {
+        before: None,
+        after: id(2),
+        millis: 1_767_225_600_000,
+        cause: RefCause::Made,
+    };
+    let made_bytes = [
+        &[0xa3, 0x01][..],
+        &id_bytes(2),
+        &[0x02],
+        &time,
+        &[0x03, 0x00],
+    ]
+    .concat();
+    assert_eq!(made.encode(), made_bytes);
+    assert_eq!(RefMove::decode(b"k", &made_bytes), Ok(made));
+    let moved = RefMove {
+        before: Some(id(2)),
+        after: id(3),
+        millis: -5,
+        cause: RefCause::Moved,
+    };
+    let moved_bytes = [
+        &[0xa4, 0x00][..],
+        &id_bytes(2),
+        &[0x01],
+        &id_bytes(3),
+        &[0x02, 0x24, 0x03, 0x01],
+    ]
+    .concat();
+    assert_eq!(moved.encode(), moved_bytes);
+    assert_eq!(RefMove::decode(b"k", &moved_bytes), Ok(moved));
+}
+
+fn annotated() -> Tag {
+    Tag {
+        changeset: id(7),
+        annotation: Some(Annotation {
+            tagger: Person {
+                name: "A".into(),
+                email: "a@b".into(),
+            },
+            time: Timestamp {
+                millis: 5,
+                offset_minutes: -60,
+            },
+            message: "m".into(),
+            extra: BTreeMap::from([("k".to_owned(), vec![1])]),
+        }),
+    }
+}
+
+#[test]
+fn the_bytes_of_a_tag_are_frozen() {
+    let plain = Tag {
+        changeset: id(7),
+        annotation: None,
+    };
+    let plain_bytes = [&[0xa1, 0x00][..], &id_bytes(7)].concat();
+    assert_eq!(encode_tag(&plain), plain_bytes);
+    assert_eq!(decode_tag(b"tag/a", &plain_bytes), Ok(plain));
+
+    // {0: id, 1: {0: {0: "A", 1: "a@b"}, 1: [5, -60], 2: "m", 3: [["k", h'01']]}}.
+    let tag = annotated();
+    let bytes = [
+        &[0xa2, 0x00][..],
+        &id_bytes(7),
+        &[0x01, 0xa4],
+        &[0x00, 0xa2, 0x00, 0x61, b'A', 0x01, 0x63, b'a', b'@', b'b'],
+        &[0x01, 0x82, 0x05, 0x38, 0x3b],
+        &[0x02, 0x61, b'm'],
+        &[0x03, 0x81, 0x82, 0x61, b'k', 0x41, 0x01],
+    ]
+    .concat();
+    assert_eq!(encode_tag(&tag), bytes);
+    assert_eq!(decode_tag(b"tag/a", &bytes), Ok(tag));
+
+    // Empty fields are left out: {0: id, 1: {0: {}, 1: [0, 0]}}.
+    let empty = Tag {
+        changeset: id(7),
+        annotation: Some(Annotation {
+            tagger: Person {
+                name: String::new(),
+                email: String::new(),
+            },
+            time: Timestamp {
+                millis: 0,
+                offset_minutes: 0,
+            },
+            message: String::new(),
+            extra: BTreeMap::new(),
+        }),
+    };
+    let empty_bytes = [
+        &[0xa2, 0x00][..],
+        &id_bytes(7),
+        &[0x01, 0xa2, 0x00, 0xa0, 0x01, 0x82, 0x00, 0x00],
+    ]
+    .concat();
+    assert_eq!(encode_tag(&empty), empty_bytes);
+    assert_eq!(decode_tag(b"tag/a", &empty_bytes), Ok(empty));
+}
+
+#[test]
+fn the_bytes_of_a_declaration_and_of_an_entry_are_frozen() {
+    let config = Hash::from_bytes([9; 32]);
+    let bytes = [&[0xa1, 0x00][..], &id_bytes(9)].concat();
+    assert_eq!(encode_declaration(config), bytes);
+    assert_eq!(decode_declaration(b"src/a", &bytes), Ok(config));
+    let entry = [&[0xa1, 0x00][..], &id_bytes(4)].concat();
+    assert_eq!(encode_mapped(id(4)), entry);
+    assert_eq!(decode_mapped(b"map/a/x", &entry), Ok(id(4)));
+}
+
+#[test]
+fn a_ref_and_its_moves_decode_strictly_and_name_their_keys() {
+    let key = b"ref/a";
+    let rules = |rules: &[u8]| [&[0xa2, 0x00][..], &id_bytes(1), &[0x01], rules].concat();
+    // {0: id}: no rules; {1: {0: 0}}: no head; {0: id, 1: 0}: rules not a map.
+    let no_rules = [&[0xa1, 0x00][..], &id_bytes(1)].concat();
+    assert_eq!(
+        decode_ref(key, &no_rules).map(drop),
+        wrong(key, StateProblem::MissingField(1))
+    );
+    assert_eq!(
+        decode_ref(key, &[0xa1, 0x01, 0xa1, 0x00, 0x00]).map(drop),
+        wrong(key, StateProblem::MissingField(0))
+    );
+    assert_eq!(
+        decode_ref(key, &rules(&[0x00])).map(drop),
+        wrong(key, StateProblem::Malformed(1))
+    );
+    // A way of moving, or a rule, that this version does not know.
+    assert_eq!(
+        decode_ref(key, &rules(&[0xa1, 0x00, 0x02])).map(drop),
+        wrong(key, StateProblem::UnknownRule(0))
+    );
+    assert_eq!(
+        decode_ref(key, &rules(&[0xa2, 0x00, 0x00, 0x01, 0x00])).map(drop),
+        wrong(key, StateProblem::UnknownRule(1))
+    );
+    // {}: the rules are written whole.
+    assert_eq!(
+        decode_ref(key, &rules(&[0xa0])).map(drop),
+        wrong(key, StateProblem::MissingRule(0))
+    );
+    // {0: id, 1: {0: 0}, 2: 0}.
+    let after = [
+        &[0xa3, 0x00][..],
+        &id_bytes(1),
+        &[0x01, 0xa1, 0x00, 0x00, 0x02, 0x00],
+    ]
+    .concat();
+    assert_eq!(
+        decode_ref(key, &after).map(drop),
+        wrong(key, StateProblem::UnknownField(2))
+    );
+
+    let key = b"reflog/a\0x";
+    let time = [0x02, 0x00];
+    // A move that made the ref has no head before; one that moved it has.
+    let made_with_before = [
+        &[0xa4, 0x00][..],
+        &id_bytes(1),
+        &[0x01],
+        &id_bytes(2),
+        &time,
+        &[0x03, 0x00],
+    ]
+    .concat();
+    assert_eq!(
+        RefMove::decode(key, &made_with_before).map(drop),
+        wrong(key, StateProblem::Inconsistent)
+    );
+    let moved_without_before = [&[0xa3, 0x01][..], &id_bytes(2), &time, &[0x03, 0x01]].concat();
+    assert_eq!(
+        RefMove::decode(key, &moved_without_before).map(drop),
+        wrong(key, StateProblem::Inconsistent)
+    );
+    assert_eq!(
+        RefMove::decode(key, &[0xa2, 0x02, 0x00, 0x03, 0x00]).map(drop),
+        wrong(key, StateProblem::MissingField(1))
+    );
+    let unknown = [&[0xa3, 0x01][..], &id_bytes(2), &time, &[0x03, 0x02]].concat();
+    assert_eq!(
+        RefMove::decode(key, &unknown).map(drop),
+        wrong(key, StateProblem::UnknownCause(2))
+    );
+}
+
+#[test]
+fn tags_declarations_and_entries_decode_strictly_and_name_their_keys() {
+    let key = b"tag/a";
+    let tag = |annotation: &[u8]| [&[0xa2, 0x00][..], &id_bytes(1), &[0x01], annotation].concat();
+    assert_eq!(
+        decode_tag(key, &tag(&[0x00])).map(drop),
+        wrong(key, StateProblem::Malformed(1))
+    );
+    assert_eq!(
+        decode_tag(key, &[0xa0]).map(drop),
+        wrong(key, StateProblem::MissingField(0))
+    );
+    // A name written though empty; the keys of `extra` out of order: bytes that decode,
+    // but are not the one encoding of what they hold.
+    let empty_name = [0xa2, 0x00, 0xa1, 0x00, 0x60, 0x01, 0x82, 0x00, 0x00];
+    assert_eq!(
+        decode_tag(key, &tag(&empty_name)).map(drop),
+        wrong(key, StateProblem::NotCanonical)
+    );
+    let unsorted = [
+        &[0xa3, 0x00, 0xa0, 0x01, 0x82, 0x00, 0x00, 0x03, 0x82][..],
+        &[0x82, 0x61, b'b', 0x40, 0x82, 0x61, b'a', 0x40],
+    ]
+    .concat();
+    assert_eq!(
+        decode_tag(key, &tag(&unsorted)).map(drop),
+        wrong(key, StateProblem::NotCanonical)
+    );
+    // A zone past the 16 bits of a timestamp's: [0, 40000].
+    let far_zone = [0xa2, 0x00, 0xa0, 0x01, 0x82, 0x00, 0x19, 0x9c, 0x40];
+    assert_eq!(
+        decode_tag(key, &tag(&far_zone)).map(drop),
+        wrong(key, StateProblem::Malformed(1))
+    );
+    // An annotation with no time.
+    assert_eq!(
+        decode_tag(key, &tag(&[0xa1, 0x00, 0xa0])).map(drop),
+        wrong(key, StateProblem::Malformed(1))
+    );
+
+    let key = b"src/a";
+    let short = [&[0xa1, 0x00, 0x58, 0x1f][..], &[1; 31]].concat();
+    assert_eq!(
+        decode_declaration(key, &short).map(drop),
+        wrong(key, StateProblem::Malformed(0))
+    );
+    assert_eq!(
+        decode_declaration(key, &[0xa0]).map(drop),
+        wrong(key, StateProblem::MissingField(0))
+    );
+    let key = b"map/a/x";
+    assert_eq!(
+        decode_mapped(key, &[0xa0]).map(drop),
+        wrong(key, StateProblem::MissingField(0))
+    );
+    assert_eq!(
+        decode_mapped(key, &[0xa1, 0x00, 0x00]).map(drop),
+        wrong(key, StateProblem::Malformed(0))
+    );
 }
