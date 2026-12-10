@@ -29,6 +29,14 @@
 //!
 //! `URD_LOCAL_DIR_SYNC` says what a sync of a directory makes durable on the simulated
 //! disk: `journal` (the default) or `own` (see [`DirSync`]).
+//!
+//! **The setup that defers durability** ([`Setup::Deferred`]) opens the repository to defer
+//! it, and runs beside the clients a task that makes a barrier at moments the seed chooses.
+//! What a session's answers and reads show is acknowledged only once a barrier, or the
+//! close, that was called after them answers; until then a get or a read in the session
+//! must still find it, and a crash may lose it. Clients also put an object and then set a
+//! record that names it, a link: after any crash, every link the repository holds names an
+//! object that is there, whole, whether a barrier covered it or not.
 
 #![allow(dead_code, reason = "each test crate uses a part of the harness")]
 
@@ -75,6 +83,27 @@ const SESSION: (Duration, Duration) = (Duration::from_millis(20), Duration::from
 
 fn dir() -> PathBuf {
     PathBuf::from("/repo")
+}
+
+/// How the repository is run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Setup {
+    /// Every call answered once durable, as a repository's default.
+    #[default]
+    Durable,
+    /// The repository defers durability to barriers, made at moments the seed chooses.
+    Deferred,
+}
+
+/// The longest the task of the deferred setup waits before its next barrier.
+const BARRIER_EVERY: Duration = Duration::from_millis(30);
+
+/// What the keys of links start with: records whose value is the id of an object.
+const LINK: &str = "n/";
+
+/// The key of the link to object `n`.
+fn link(n: u64) -> Vec<u8> {
+    format!("{LINK}{n}").into_bytes()
 }
 
 /// Object number `n`: up to 1,500 bytes, of a type that depends on `n`.
@@ -133,10 +162,16 @@ pub(crate) struct Stats {
     pub(crate) power_cuts: usize,
     pub(crate) restarts: usize,
     pub(crate) disk_faults: usize,
+    /// In the deferred setup: the barriers that answered, and the links found after an
+    /// opening, each naming an object that is there.
+    pub(crate) barriers: usize,
+    pub(crate) links: usize,
 }
 
 impl std::ops::AddAssign<&Stats> for Stats {
     fn add_assign(&mut self, other: &Stats) {
+        self.barriers += other.barriers;
+        self.links += other.links;
         self.objects += other.objects;
         self.records += other.records;
         self.conflicts += other.conflicts;
@@ -185,6 +220,21 @@ struct Record {
     disk: (u64, bool),
     violations: Vec<String>,
     stats: Stats,
+    setup: Setup,
+    /// In the deferred setup, what the session showed that no barrier made durable yet, in
+    /// order; and the objects and the values of records among it.
+    held: Vec<Held>,
+    held_objects: BTreeSet<Hash>,
+    held_records: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+/// What a session showed, held back until a barrier makes it durable.
+#[derive(Clone, Debug)]
+enum Held {
+    /// Object `n`.
+    Object(u64),
+    /// A record, with its value.
+    Record(Vec<u8>, Vec<u8>),
 }
 
 type Shared = Arc<Mutex<Record>>;
@@ -264,6 +314,71 @@ impl Record {
     fn acknowledged_record(&self, key: &[u8]) -> Option<Vec<u8>> {
         now(self.model.record(key)).ok().flatten()
     }
+
+    /// Notes that a call of the session showed object `n`: acknowledged in the durable
+    /// setup, held back in the deferred one.
+    fn note_object(&mut self, n: u64) {
+        if self.setup == Setup::Durable {
+            self.acknowledge_object(n);
+            return;
+        }
+        self.held_objects.insert(object(n).1);
+        self.held.push(Held::Object(n));
+    }
+
+    /// Notes that a call of the session showed the record `key` holding `value`: as
+    /// [`Record::acknowledge_record`] in the durable setup; held back in the deferred one,
+    /// once checked against what is acknowledged and what the session showed.
+    fn note_record(&mut self, key: &[u8], value: &[u8], how: &str) {
+        if self.setup == Setup::Durable {
+            self.acknowledge_record(key, value, how);
+            return;
+        }
+        let sent = self.sent.get(key).is_some_and(|sent| sent.contains(value));
+        let before = self
+            .held_records
+            .get(key)
+            .cloned()
+            .or_else(|| self.acknowledged_record(key));
+        if !sent || before.as_deref().is_some_and(|before| before != value) {
+            let what = format!(
+                "{how}: record {:?} holds {:?}, sent: {sent}, before: {before:?}",
+                key.escape_ascii().to_string(),
+                value.escape_ascii().to_string()
+            );
+            self.violation(what);
+            return;
+        }
+        self.held_records.insert(key.to_vec(), value.to_vec());
+        self.held.push(Held::Record(key.to_vec(), value.to_vec()));
+    }
+
+    /// The value of `key` acknowledged, or shown by the session.
+    fn shown_record(&self, key: &[u8]) -> Option<Vec<u8>> {
+        self.held_records
+            .get(key)
+            .cloned()
+            .or_else(|| self.acknowledged_record(key))
+    }
+
+    /// Notes that a barrier, or a close, called once the session had shown `count` things,
+    /// answered: they are acknowledged.
+    fn made_durable(&mut self, count: usize) {
+        let count = count.min(self.held.len());
+        for held in self.held.drain(..count).collect::<Vec<_>>() {
+            match held {
+                Held::Object(n) => self.acknowledge_object(n),
+                Held::Record(key, value) => self.acknowledge_record(&key, &value, "a barrier"),
+            }
+        }
+    }
+
+    /// Before an opening: what no barrier made durable may be lost.
+    fn rewind(&mut self) {
+        self.held.clear();
+        self.held_objects.clear();
+        self.held_records.clear();
+    }
 }
 
 /// Whether a call failed because the disk did, or because its store stopped after the disk
@@ -322,19 +437,29 @@ pub(crate) fn dir_sync() -> DirSync {
 
 /// Runs the trial of `seed`, with the deliberate bug `bug` if any.
 pub(crate) fn trial_of(seed: u64, bug: Option<Bug>) -> TrialOutcome {
+    trial_in(Setup::Durable, seed, bug)
+}
+
+/// Runs the trial of `seed` in `setup`, with the deliberate bug `bug` if any.
+pub(crate) fn trial_in(setup: Setup, seed: u64, bug: Option<Bug>) -> TrialOutcome {
     let mut sim = SimBuilder::new(seed)
         .duration(Duration::from_hours(1))
         .dir_sync(dir_sync())
         .build();
     let record = Shared::default();
+    lock(&record).setup = setup;
     let rng = Arc::new(Mutex::new(sim.rng("clients")));
-    let mut options = Options::default().with_segment_size(SEGMENT_SIZE);
+    let barrier_rng = Arc::new(Mutex::new(sim.rng("barriers")));
+    let mut options = Options::default()
+        .with_segment_size(SEGMENT_SIZE)
+        .with_defer(setup == Setup::Deferred);
     if let Some(bug) = bug {
         options = options.with_bug(bug);
     }
     let (host_record, host_rng) = (record.clone(), rng.clone());
     sim.host(HOST, move |env| {
-        run_host(env, options.clone(), host_record.clone(), host_rng.clone())
+        let rngs = (host_rng.clone(), barrier_rng.clone());
+        run_host(env, options.clone(), host_record.clone(), rngs)
     })
     .unwrap();
     let mut stats = Stats::default();
@@ -548,7 +673,7 @@ async fn run_host(
     env: SimEnv,
     options: Options,
     record: Shared,
-    rng: Arc<Mutex<SimRng>>,
+    (rng, barrier_rng): (Arc<Mutex<SimRng>>, Arc<Mutex<SimRng>>),
 ) -> std::io::Result<()> {
     // What commands that only read find first at a boot, which follows a power cut or a
     // restart: everything acknowledged, the repository repaired first by one of them. At the
@@ -561,6 +686,8 @@ async fn run_host(
     let mut read = last || lock_rng(&rng).chance(0.25);
     let mut clean = false;
     loop {
+        // What the last session held back may be lost.
+        lock(&record).rewind();
         let checked = read && read_together(&env, &options, &record, clean).await;
         // The disk as the session starts: a close is known clean only if it could not fail
         // meanwhile, as a store that the disk stopped closes as a crash would, without an
@@ -577,6 +704,10 @@ async fn run_host(
             for _ in 0..CLIENTS {
                 clients.spawn(run_client(local.clone(), record.clone(), rng.clone()));
             }
+            if lock(&record).setup == Setup::Deferred {
+                let barriers = make_barriers(local.clone(), record.clone(), barrier_rng.clone());
+                clients.spawn(barriers);
+            }
             // A client returns once a call failed. The time is up sooner or later, so that
             // some closes are clean, and readers follow them.
             let session = lock_rng(&rng).duration(SESSION.0, SESSION.1);
@@ -587,10 +718,31 @@ async fn run_host(
             }
             clients.shutdown().await;
         }
+        // A close is a barrier first.
+        let held = lock(&record).held.len();
         let closed = local.close().await.is_ok();
+        if closed {
+            lock(&record).made_durable(held);
+        }
         clean = closed && !disk.1 && lock(&record).disk == disk;
         read = closed;
         tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Makes a barrier of `local` at moments of `rng`, until one fails; each that answers
+/// acknowledges what the session showed before it was called.
+async fn make_barriers(local: Local<SimEnv>, record: Shared, rng: Arc<Mutex<SimRng>>) {
+    loop {
+        let pause = lock_rng(&rng).duration(Duration::from_millis(1), BARRIER_EVERY);
+        tokio::time::sleep(pause).await;
+        let held = lock(&record).held.len();
+        if local.barrier().await.is_err() {
+            return;
+        }
+        let mut record = lock(&record);
+        record.made_durable(held);
+        record.stats.barriers += 1;
     }
 }
 
@@ -729,6 +881,13 @@ async fn check(local: &Local<SimEnv>, record: &Shared) -> bool {
     for key in keys {
         let acknowledged = lock(record).acknowledged_record(&key);
         match local.record(&key).await {
+            Ok(Some(value)) if key.starts_with(LINK.as_bytes()) => {
+                // A link names an object that must be there, whole.
+                if !check_link(local, record, &key, &value).await {
+                    return false;
+                }
+                lock(record).acknowledge_record(&key, &value, "after opening");
+            }
             Ok(Some(value)) => lock(record).acknowledge_record(&key, &value, "after opening"),
             Ok(None) if acknowledged.is_some() => lock(record).violation(format!(
                 "after opening: acknowledged record {:?} is lost",
@@ -745,6 +904,36 @@ async fn check(local: &Local<SimEnv>, record: &Shared) -> bool {
         record.phase = Phase::Checked;
     }
     true
+}
+
+/// Checks that the link `key`, which holds `value`, names an object that is there whole.
+/// Returns `false` if the disk failed.
+async fn check_link(local: &Local<SimEnv>, record: &Shared, key: &[u8], value: &[u8]) -> bool {
+    let n = std::str::from_utf8(&key[LINK.len()..])
+        .ok()
+        .and_then(|n| n.parse::<u64>().ok());
+    let Some(n) = n else {
+        lock(record).violation(format!("a link of a key that is no number: {key:?}"));
+        return true;
+    };
+    let (ty, id, bytes) = object(n);
+    if value != id.as_bytes() {
+        lock(record).violation(format!("the link to object {n} holds {value:?}"));
+        return true;
+    }
+    match local.get(id).await {
+        Ok(Some(found)) if found == (Stored { ty, bytes }) => {
+            lock(record).stats.links += 1;
+            true
+        }
+        Err(error) if by_the_disk(&error) => false,
+        other => {
+            lock(record).violation(format!(
+                "after opening: the link to object {n} is there, its object is not: {other:?}"
+            ));
+            true
+        }
+    }
 }
 
 /// A client: puts, gets, sets and reads, one at a time, until a call fails.
@@ -770,6 +959,14 @@ async fn run_client(local: Local<SimEnv>, record: Shared, rng: Arc<Mutex<SimRng>
             45..=54 => {
                 let n = lock(&record).recent(draw);
                 get(&local, &record, n).await
+            }
+            55..=64 if lock(&record).setup == Setup::Deferred => {
+                let n = {
+                    let mut record = lock(&record);
+                    record.next_object += 1;
+                    record.next_object - 1
+                };
+                put_and_link(&local, &record, n).await
             }
             55..=84 => set(&local, &record, draw).await,
             _ => read(&local, &record, draw % KEYS).await,
@@ -800,19 +997,44 @@ async fn put(local: &Local<SimEnv>, record: &Shared, n: u64) -> bool {
         Ok(_) => {
             let mut record = lock(record);
             record.stats.objects += 1;
-            record.acknowledge_object(n);
+            record.note_object(n);
             true
         }
         Err(error) => failed(record, &format!("put of object {n}"), &error),
     }
 }
 
+/// Puts object `n`, then sets the link that names it.
+async fn put_and_link(local: &Local<SimEnv>, record: &Shared, n: u64) -> bool {
+    if !put(local, record, n).await {
+        return false;
+    }
+    let (key, value) = (link(n), object(n).1.as_bytes().to_vec());
+    lock(record)
+        .sent
+        .entry(key.clone())
+        .or_default()
+        .insert(value.clone());
+    match local.set_record(key.clone(), value.clone()).await {
+        Ok(_) => {
+            let mut record = lock(record);
+            record.stats.records += 1;
+            record.note_record(&key, &value, "a link answered");
+            true
+        }
+        Err(error) => failed(record, "set of a link", &error),
+    }
+}
+
 async fn get(local: &Local<SimEnv>, record: &Shared, n: u64) -> bool {
     let (ty, id, bytes) = object(n);
-    let must = lock(record).objects.contains_key(&id);
+    let must = {
+        let record = lock(record);
+        record.objects.contains_key(&id) || record.held_objects.contains(&id)
+    };
     match local.get(id).await {
         Ok(Some(found)) if found == (Stored { ty, bytes }) => {
-            lock(record).acknowledge_object(n);
+            lock(record).note_object(n);
             true
         }
         Ok(None) if !must => true,
@@ -843,7 +1065,7 @@ async fn set(local: &Local<SimEnv>, record: &Shared, draw: u64) -> bool {
                 SetOnce::Stored => "a set answered stored",
                 SetOnce::Same => "a set answered the same",
             };
-            record.acknowledge_record(&key, &value, how);
+            record.note_record(&key, &value, how);
             true
         }
         Err(StoreError::RecordConflict { key: at, existing }) => {
@@ -853,7 +1075,7 @@ async fn set(local: &Local<SimEnv>, record: &Shared, draw: u64) -> bool {
                 let what = format!("a set of {key:?} answered a conflict on {at:?}, {existing:?}");
                 record.violation(what);
             }
-            record.acknowledge_record(&key, &existing, "a set answered a conflict");
+            record.note_record(&key, &existing, "a set answered a conflict");
             true
         }
         Err(error) => failed(record, "set of a record", &error),
@@ -862,13 +1084,13 @@ async fn set(local: &Local<SimEnv>, record: &Shared, draw: u64) -> bool {
 
 async fn read(local: &Local<SimEnv>, record: &Shared, k: u64) -> bool {
     let key = key(k);
-    let acknowledged = lock(record).acknowledged_record(&key);
+    let acknowledged = lock(record).shown_record(&key);
     match local.record(&key).await {
         Ok(found) => {
             let mut record = lock(record);
             record.stats.reads += 1;
             match found {
-                Some(value) => record.acknowledge_record(&key, &value, "a read"),
+                Some(value) => record.note_record(&key, &value, "a read"),
                 None if acknowledged.is_some() => {
                     record.violation(format!("a read of {key:?} found nothing, acknowledged"));
                 }
@@ -883,8 +1105,18 @@ async fn read(local: &Local<SimEnv>, record: &Shared, k: u64) -> bool {
 /// The first of `seeds` whose trial, with the deliberate bug `bug` if any, finds a broken
 /// promise, and the promise.
 pub(crate) fn first_violation(seeds: u64, bug: Option<Bug>) -> Option<(u64, String)> {
+    first_violation_in(Setup::Durable, seeds, bug)
+}
+
+/// The first of `seeds` whose trial in `setup`, with the deliberate bug `bug` if any, finds
+/// a broken promise, and the promise.
+pub(crate) fn first_violation_in(
+    setup: Setup,
+    seeds: u64,
+    bug: Option<Bug>,
+) -> Option<(u64, String)> {
     (0..seeds).find_map(|seed| {
-        let outcome = trial_of(seed, bug);
+        let outcome = trial_in(setup, seed, bug);
         outcome.violations.into_iter().next().map(|why| (seed, why))
     })
 }

@@ -33,6 +33,14 @@
 //!
 //! `URD_ENGINE_DIR_SYNC` says what a sync of a directory makes durable on the simulated
 //! disk: `journal` (the default) or `own` (see [`DirSync`]).
+//!
+//! **The setup that defers durability** ([`Setup::Deferred`]) opens the repository to defer
+//! it, and runs beside the clients a task that makes a barrier at moments the seed chooses.
+//! What the clients were answered counts only once a barrier, or a close, made it durable:
+//! the answers since the last one may be lost to a crash, a creation among them as one whose
+//! answer was lost. So after any crash the head of each workspace is the last barrier's, or
+//! one the barrier in flight made durable, and every rule above holds of it: its log, and its
+//! closure, whole.
 
 #![allow(dead_code, reason = "each test crate uses a part of the harness")]
 
@@ -80,6 +88,19 @@ const SEGMENT_SIZE: u64 = 16 << 10;
 fn dir() -> PathBuf {
     PathBuf::from("/repo")
 }
+
+/// How the repository is run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Setup {
+    /// Every call answered once durable, as a repository's default.
+    #[default]
+    Durable,
+    /// The repository defers durability to barriers, made at moments the seed chooses.
+    Deferred,
+}
+
+/// The longest the task of the deferred setup waits before its next barrier.
+const BARRIER_EVERY: Duration = Duration::from_millis(60);
 
 fn path(text: &str) -> RepoPath {
     RepoPath::new(text).unwrap()
@@ -134,10 +155,13 @@ pub(crate) struct Stats {
     pub(crate) power_cuts: usize,
     pub(crate) restarts: usize,
     pub(crate) disk_faults: usize,
+    /// In the deferred setup, the barriers that answered.
+    pub(crate) barriers: usize,
 }
 
 impl std::ops::AddAssign<&Stats> for Stats {
     fn add_assign(&mut self, other: &Stats) {
+        self.barriers += other.barriers;
         self.created += other.created;
         self.changesets += other.changesets;
         self.lost_races += other.lost_races;
@@ -207,6 +231,20 @@ struct Record {
     verified_contents: BTreeSet<ContentId>,
     violations: Vec<String>,
     stats: Stats,
+    setup: Setup,
+    /// In the deferred setup, what of the answers a barrier or a close made durable; the
+    /// answers after it are held back.
+    durable: Held,
+}
+
+/// How far the answers of a session went, at a moment: what a barrier called then makes
+/// durable once it answers.
+#[derive(Clone, Debug, Default)]
+struct Held {
+    answered: usize,
+    known: usize,
+    put: BTreeSet<ContentId>,
+    last: BTreeMap<String, (u64, ChangesetId)>,
 }
 
 type Shared = Arc<Mutex<Record>>;
@@ -222,6 +260,43 @@ fn lock_rng(rng: &Mutex<SimRng>) -> MutexGuard<'_, SimRng> {
 impl Record {
     fn violation(&mut self, what: String) {
         self.violations.push(what);
+    }
+
+    /// How far the answers went now.
+    fn held(&self) -> Held {
+        Held {
+            answered: self.answered.len(),
+            known: self.known.len(),
+            put: self.put.clone(),
+            last: self.last.clone(),
+        }
+    }
+
+    /// Notes that a barrier, or a close, called when the answers went as far as `held`,
+    /// answered: they are durable.
+    fn made_durable(&mut self, held: Held) {
+        if held.answered >= self.durable.answered {
+            self.durable = held;
+        }
+    }
+
+    /// In the deferred setup, before an opening: the answers that no barrier made durable
+    /// may be lost. A creation among them is one whose answer was lost: whole, or absent.
+    fn rewind(&mut self) {
+        if self.setup != Setup::Deferred {
+            return;
+        }
+        let durable = self.durable.clone();
+        for (workspace, version, last) in self.answered.split_off(durable.answered) {
+            self.lost.push(Lost {
+                workspace,
+                expected: version.saturating_sub(1),
+                last,
+            });
+        }
+        self.known.truncate(durable.known);
+        self.put = durable.put;
+        self.last = durable.last;
     }
 
     /// Notes an answered creation on `workspace`.
@@ -340,16 +415,24 @@ pub(crate) fn trial(seed: u64) -> TrialOutcome {
 
 /// Runs the trial of `seed`, with the deliberate bug `bug` of the engine if any.
 pub(crate) fn trial_of(seed: u64, bug: Option<Bug>) -> TrialOutcome {
+    trial_in(Setup::Durable, seed, bug)
+}
+
+/// Runs the trial of `seed` in `setup`, with the deliberate bug `bug` of the engine if any.
+pub(crate) fn trial_in(setup: Setup, seed: u64, bug: Option<Bug>) -> TrialOutcome {
     let mut sim = SimBuilder::new(seed)
         .duration(Duration::from_hours(1))
         .tick(Duration::from_millis(1))
         .dir_sync(dir_sync())
         .build();
     let record = Shared::default();
+    lock(&record).setup = setup;
     let rng = Arc::new(Mutex::new(sim.rng("clients")));
+    let barriers = Arc::new(Mutex::new(sim.rng("barriers")));
     let (host_record, host_rng) = (record.clone(), rng.clone());
     sim.host(HOST, move |env| {
-        run_host(env, bug, host_record.clone(), host_rng.clone())
+        let rngs = (host_rng.clone(), barriers.clone());
+        run_host(env, bug, host_record.clone(), rngs)
     })
     .unwrap();
     let mut stats = Stats::default();
@@ -451,28 +534,51 @@ async fn run_host(
     env: SimEnv,
     bug: Option<Bug>,
     record: Shared,
-    rng: Arc<Mutex<SimRng>>,
+    rngs: (Arc<Mutex<SimRng>>, Arc<Mutex<SimRng>>),
 ) -> std::io::Result<()> {
     loop {
+        // What the last session held back may be lost.
+        lock(&record).rewind();
         let Some(local) = open_or_make(&env, &record).await else {
             tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
         };
         let meta = local.meta().clone();
-        boot(&env, &local, meta, bug, &record, &rng).await;
-        let _ = local.close().await;
+        boot(&env, &local, meta, bug, &record, &rngs).await;
+        // A close is a barrier first.
+        let held = lock(&record).held();
+        if local.close().await.is_ok() {
+            lock(&record).made_durable(held);
+        }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
-/// One boot with the repository open: the engine, its check, its clients.
+/// Makes a barrier of `local` at moments of `rng`, until one fails; each that answers makes
+/// durable the answers given before it was called.
+async fn make_barriers(local: Local<SimEnv>, record: Shared, rng: Arc<Mutex<SimRng>>) {
+    loop {
+        let pause = lock_rng(&rng).duration(Duration::from_millis(1), BARRIER_EVERY);
+        tokio::time::sleep(pause).await;
+        let held = lock(&record).held();
+        if local.barrier().await.is_err() {
+            return;
+        }
+        let mut record = lock(&record);
+        record.made_durable(held);
+        record.stats.barriers += 1;
+    }
+}
+
+/// One boot with the repository open: the engine, its check, its clients, and in the
+/// deferred setup the task that makes barriers.
 async fn boot<M: MetaBackend>(
     env: &SimEnv,
     local: &Local<SimEnv>,
     meta: M,
     bug: Option<Bug>,
     record: &Shared,
-    rng: &Arc<Mutex<SimRng>>,
+    (rng, barrier_rng): &(Arc<Mutex<SimRng>>, Arc<Mutex<SimRng>>),
 ) {
     let made = Engine::init(env.clone(), local.clone(), meta.clone()).await;
     let mut engine = match made {
@@ -503,7 +609,11 @@ async fn boot<M: MetaBackend>(
     for _ in 0..CLIENTS {
         clients.spawn(run_client(engine.clone(), record.clone(), rng.clone()));
     }
-    // A client returns once a call failed.
+    if lock(record).setup == Setup::Deferred {
+        let barriers = make_barriers(local.clone(), record.clone(), barrier_rng.clone());
+        clients.spawn(barriers);
+    }
+    // A client returns once a call failed, and the task of barriers once a barrier did.
     let _ = clients.join_next().await;
     clients.shutdown().await;
 }
@@ -511,7 +621,10 @@ async fn boot<M: MetaBackend>(
 /// Opens the repository of `urd-local`, or makes it if there is none: `None` if the disk
 /// failed.
 async fn open_or_make(env: &SimEnv, record: &Shared) -> Option<Local<SimEnv>> {
-    let options = Options::default().with_segment_size(SEGMENT_SIZE);
+    let deferred = lock(record).setup == Setup::Deferred;
+    let options = Options::default()
+        .with_segment_size(SEGMENT_SIZE)
+        .with_defer(deferred);
     let opened = match Local::open(env.clone(), &dir(), options.clone()).await {
         Err(OpenError::NotARepository { .. }) if !lock(record).made => {
             Local::init(env.clone(), &dir(), options).await
