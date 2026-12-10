@@ -49,7 +49,6 @@ use urd_types::changeset::FileKind;
 use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::path::{Name, PathError, RepoPath};
 
-use crate::Options;
 use crate::base::{BaseEntry, BaseTree, Token};
 use crate::cache::{self, Block, Entry, Item, Record, Stat, StatCache, Writer};
 use crate::filter::Filter;
@@ -58,6 +57,7 @@ use crate::join::join_all;
 use crate::local::{child, name_of};
 use crate::read::{Found, read};
 use crate::state::{FileState, kind_of};
+use crate::{GitRules, Options, Planted};
 
 /// What a status found: the changes against the base, and the problems.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -211,6 +211,9 @@ pub enum ProblemKind {
         /// Its size, in bytes.
         size: u64,
     },
+    /// A directory that holds a repository of its own, and that nothing leaves out: nothing
+    /// in it is looked at, and none of the base's files below it is reported removed.
+    NestedRepository,
 }
 
 impl fmt::Display for ProblemKind {
@@ -232,6 +235,9 @@ impl fmt::Display for ProblemKind {
                 "an ignore file of {size} bytes, more than the limit of {}: none of its lines \
                  apply",
                 ignore::MAX_LEN
+            ),
+            Self::NestedRepository => f.write_str(
+                "a repository of its own, which is not looked into: an ignore line leaves it out",
             ),
         }
     }
@@ -350,7 +356,7 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
         sys: root.to_path_buf(),
         in_base: true,
         token: root_token,
-        ignoring: Ignoring::Rules(None),
+        ignoring: Ignoring::Rules(outside_rules(options)),
     })];
     while !jobs.is_empty() {
         // The jobs on the stack are independent of each other: up to `LIST_AT_ONCE` of
@@ -364,6 +370,7 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
             match fetched {
                 Fetched::Dir(fetched) => scan.dir(*fetched, &mut next).await?,
                 Fetched::Removed { dir, listed } => scan.removed(&dir, listed, &mut next)?,
+                Fetched::Nested(job) => scan.nested(&job),
             }
             jobs.extend(next.into_iter().rev());
         }
@@ -419,51 +426,115 @@ struct DirJob {
     ignoring: Ignoring,
 }
 
-/// The patterns of an ignore file, and those of the directories above.
+/// The patterns of an ignore file, and those that decide after them.
 struct Rules {
     /// The directory of the ignore file (`None`: the root).
     dir: Option<RepoPath>,
     patterns: Patterns,
-    /// The rules of the directories above, if any applies.
+    /// Whether they come from a file outside the tree, with git's rules: they apply from
+    /// the root, after every ignore file of the tree.
+    outside: bool,
+    /// The rules that decide after these, if any applies: the directory's other ignore
+    /// files, those of the directories above, then those from outside the tree.
     up: Option<Arc<Rules>>,
 }
 
 /// What leaves out the entries of a directory that the base lacks, besides the filter.
 #[derive(Clone)]
 enum Ignoring {
-    /// The ignore files of the directory and of those above, the deepest first (`None`: no
-    /// file applies).
+    /// The ignore files of the directory and of those above, the deepest first, then the
+    /// patterns from outside the tree (`None`: nothing applies).
     Rules(Option<Arc<Rules>>),
     /// Everything: the directory is held by the base, and the ignore files leave it out.
     Everything,
 }
 
+/// The rules of the files outside the tree that `options` give, with git's rules: the first
+/// decides first. They are the last of every chain of rules.
+fn outside_rules(options: &Options) -> Option<Arc<Rules>> {
+    let outside = options.git_rules().map_or(&[][..], GitRules::outside);
+    outside
+        .iter()
+        .rev()
+        .filter(|patterns| !patterns.is_empty())
+        .fold(None, |up, patterns| {
+            Some(Arc::new(Rules {
+                dir: None,
+                patterns: patterns.clone(),
+                outside: true,
+                up,
+            }))
+        })
+}
+
 /// Whether `rules` leave out `path`: the deepest ignore file that says something of it
-/// decides.
-fn ignores(mut rules: Option<&Rules>, path: &RepoPath, is_dir: bool) -> bool {
+/// decides, a directory's in the order of its names, then the files outside the tree.
+fn ignores(rules: Option<&Rules>, path: &RepoPath, is_dir: bool, bug: Planted) -> bool {
+    if planted!(bug, OutsideFirst) {
+        return decide(rules, path, is_dir, bug, |rules| rules.outside)
+            .or_else(|| decide(rules, path, is_dir, bug, |rules| !rules.outside))
+            .unwrap_or(false);
+    }
+    decide(rules, path, is_dir, bug, |_| true).unwrap_or(false)
+}
+
+/// What the first of `rules` that `taken` takes and that says something of `path` says.
+fn decide(
+    mut rules: Option<&Rules>,
+    path: &RepoPath,
+    is_dir: bool,
+    bug: Planted,
+    taken: impl Fn(&Rules) -> bool,
+) -> Option<bool> {
     while let Some(here) = rules {
-        let below = match &here.dir {
-            None => Some(path.as_str()),
-            Some(dir) => path
-                .as_str()
-                .strip_prefix(dir.as_str())
-                .and_then(|rest| rest.strip_prefix('/')),
-        };
-        if let Some(decision) = below.and_then(|below| here.patterns.decide(below, is_dir)) {
-            return decision;
+        if taken(here) {
+            let decision = if here.outside && planted!(bug, OutsideInEveryDirectory) {
+                in_every_directory(&here.patterns, path, is_dir)
+            } else {
+                below(here.dir.as_ref(), path).and_then(|below| here.patterns.decide(below, is_dir))
+            };
+            if decision.is_some() {
+                return decision;
+            }
         }
         rules = here.up.as_deref();
     }
-    false
+    None
+}
+
+/// `path` from the directory `dir` (`None`: the root), if it is below it.
+fn below<'p>(dir: Option<&RepoPath>, path: &'p RepoPath) -> Option<&'p str> {
+    match dir {
+        None => Some(path.as_str()),
+        Some(dir) => path
+            .as_str()
+            .strip_prefix(dir.as_str())
+            .and_then(|rest| rest.strip_prefix('/')),
+    }
+}
+
+/// What `patterns` say of `path` from each directory above it, the deepest first: the
+/// deliberate bug that applies the patterns from outside the tree as if every directory held
+/// them.
+fn in_every_directory(patterns: &Patterns, path: &RepoPath, is_dir: bool) -> Option<bool> {
+    let path = path.as_str();
+    let starts = path
+        .match_indices('/')
+        .map(|(at, _)| at + 1)
+        .rev()
+        .chain([0]);
+    starts
+        .filter_map(|start| path.get(start..))
+        .find_map(|below| patterns.decide(below, is_dir))
 }
 
 /// What leaves out the entries of the subdirectory `path`, which the base holds if
 /// `in_base`, of a directory whose entries `ignoring` leaves out: a path that the base holds
 /// is never left out, but if the ignore files leave out the directory, they leave out
 /// everything below it that the base lacks.
-fn ignoring_below(ignoring: &Ignoring, path: &RepoPath, in_base: bool) -> Ignoring {
+fn ignoring_below(ignoring: &Ignoring, path: &RepoPath, in_base: bool, bug: Planted) -> Ignoring {
     match ignoring {
-        Ignoring::Rules(rules) if !in_base || !ignores(rules.as_deref(), path, true) => {
+        Ignoring::Rules(rules) if !in_base || !ignores(rules.as_deref(), path, true, bug) => {
             Ignoring::Rules(rules.clone())
         }
         _ => Ignoring::Everything,
@@ -615,6 +686,9 @@ enum Fetched<E> {
         dir: RepoPath,
         listed: Result<Vec<(Name, BaseEntry)>, E>,
     },
+    /// A directory below the root that holds a repository of its own: nothing in it is
+    /// looked at.
+    Nested(DirJob),
 }
 
 /// What the job of a directory on the disk read.
@@ -622,9 +696,9 @@ struct DirFetched<E> {
     job: DirJob,
     /// The directory, as the disk lists it.
     disk: io::Result<Option<Listing>>,
-    /// Its ignore file, if one applies, or why it could not be read.
-    ignore: Option<Result<IgnoreRead, (PathBuf, io::Error)>>,
-    /// What leaves out its entries, its ignore file included.
+    /// Its ignore files that apply, the first deciding first, or why one could not be read.
+    ignores: Result<Vec<IgnoreRead>, (PathBuf, io::Error)>,
+    /// What leaves out its entries, its ignore files included.
     ignoring: Ignoring,
     /// Whether it is level with the base again, as the cache recorded it.
     level: Option<Level>,
@@ -656,8 +730,41 @@ struct DirWork {
 }
 
 impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
-    fn is_admin(&self, dir: Option<&RepoPath>, name: &OsStr) -> bool {
-        dir.is_none() && name == OsStr::new(self.options.admin_dir())
+    /// Whether `name`, in the directory `dir`, is left out on both sides: the administrative
+    /// directory at the root, and with git's rules git's directory there.
+    fn left_out_at_root(&self, dir: Option<&RepoPath>, name: &OsStr) -> bool {
+        dir.is_none()
+            && (name == OsStr::new(self.options.admin_dir())
+                || self.options.git_rules().is_some()
+                    && name == OsStr::new(Options::GIT_DIR)
+                    && !planted!(self.options.bug, GitDirNotLeftOut))
+    }
+
+    /// Whether a directory listed as `listing` holds a repository of its own: an entry named
+    /// as the administrative directory, a directory or a link; with git's rules, an entry
+    /// `.git`, a directory, a link, or a file as in git's worktrees and submodules.
+    fn holds_repository(&self, listing: &Listing) -> bool {
+        let bug = self.options.bug;
+        if planted!(bug, EnterNestedRepositories) {
+            return false;
+        }
+        let kind = |name: &str| {
+            let index = listing
+                .entries
+                .binary_search_by(|(at, _)| at.as_os_str().cmp(OsStr::new(name)))
+                .ok()?;
+            listing.entries.get(index).map(|(_, found)| found.kind)
+        };
+        match kind(self.options.admin_dir()) {
+            Some(EntryKind::Dir | EntryKind::Symlink) => return true,
+            _ if self.options.git_rules().is_none() => return false,
+            _ => {}
+        }
+        match kind(Options::GIT_DIR) {
+            Some(EntryKind::Dir | EntryKind::Symlink) => true,
+            Some(EntryKind::File) => !planted!(bug, GitFileNotABoundary),
+            _ => false,
+        }
     }
 
     fn problem(&mut self, problem: Problem) {
@@ -665,7 +772,8 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
     }
 
     /// Reads what `job` needs before it is judged: the directory on the disk, its ignore
-    /// file, and the base's directory unless the directory is level with it again.
+    /// files, and the base's directory unless the directory is level with it again. A
+    /// directory below the root that holds a repository needs nothing more.
     async fn fetch(&self, job: Job) -> Fetched<B::Error> {
         let job = match job {
             Job::Dir(job) => job,
@@ -676,31 +784,40 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         };
         let follow = planted!(self.options.bug, FollowDirLinks);
         let disk = list(self.env, &job.sys, job.dir.is_none(), follow).await;
+        if let Ok(Some(listing)) = &disk
+            && job.dir.is_some()
+            && self.holds_repository(listing)
+        {
+            return Fetched::Nested(job);
+        }
         let mut ignoring = job.ignoring.clone();
-        let mut ignore = None;
+        let mut ignores = Ok(Vec::new());
         let mut level = None;
         if let (Ok(Some(listing)), Ignoring::Rules(up)) = (&disk, &job.ignoring) {
-            match self.read_ignore_file(&job, listing).await {
-                Ok(Some((read, patterns))) => {
+            ignores = self.read_ignore_files(&job, listing).await.map(|found| {
+                // The first file decides first: the last is the first pushed on the chain.
+                let mut rules = up.clone();
+                let mut reads = Vec::with_capacity(found.len());
+                for (read, patterns) in found.into_iter().rev() {
                     if !patterns.is_empty() {
-                        ignoring = Ignoring::Rules(Some(Arc::new(Rules {
+                        rules = Some(Arc::new(Rules {
                             dir: job.dir.clone(),
                             patterns,
-                            up: up.clone(),
-                        })));
+                            outside: false,
+                            up: rules,
+                        }));
                     }
-                    ignore = Some(Ok(read));
+                    reads.push(read);
                 }
-                Ok(None) => {}
-                Err(failed) => ignore = Some(Err(failed)),
-            }
+                reads.reverse();
+                ignoring = Ignoring::Rules(rules);
+                reads
+            });
         }
-        if let (Ok(Some(listing)), None | Some(Ok(_))) = (&disk, &ignore) {
-            let read = ignore.as_ref().and_then(|read| read.as_ref().ok());
-            level = self.level_again(&job, listing, &ignoring, read);
+        if let (Ok(Some(listing)), Ok(reads)) = (&disk, &ignores) {
+            level = self.level_again(&job, listing, &ignoring, reads);
         }
-        let listed =
-            job.in_base && level.is_none() && disk.is_ok() && !matches!(ignore, Some(Err(_)));
+        let listed = job.in_base && level.is_none() && disk.is_ok() && ignores.is_ok();
         let base = if listed {
             self.base.list(job.dir.as_ref(), job.token.as_ref()).await
         } else {
@@ -709,7 +826,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         Fetched::Dir(Box::new(DirFetched {
             job,
             disk,
-            ignore,
+            ignores,
             ignoring,
             level,
             base,
@@ -717,16 +834,43 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         }))
     }
 
-    /// Reads the ignore file of the directory of `job`, if `listing` lists one that is a
-    /// regular file: what reading it found, and its patterns, none if it can't be applied.
+    /// Reads the ignore files of the directory of `job` that `listing` lists as regular
+    /// files, in the order of the options' names: what reading each found, and its patterns,
+    /// none if it can't be applied.
+    async fn read_ignore_files(
+        &self,
+        job: &DirJob,
+        listing: &Listing,
+    ) -> Result<Vec<(IgnoreRead, Patterns)>, (PathBuf, io::Error)> {
+        let own = self.options.ignore_file();
+        let git = self
+            .options
+            .git_rules()
+            .map(|_| Options::GIT_IGNORE_FILE)
+            .filter(|git| Some(*git) != own);
+        let names = if planted!(self.options.bug, GitIgnoreFirst) {
+            [git, own]
+        } else {
+            [own, git]
+        };
+        let mut found = Vec::new();
+        for wanted in names.into_iter().flatten() {
+            if let Some(read) = self.read_ignore_file(job, listing, wanted).await? {
+                found.push(read);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Reads the ignore file `wanted` of the directory of `job`, if `listing` lists one that
+    /// is a regular file: what reading it found, and its patterns, none if it can't be
+    /// applied.
     async fn read_ignore_file(
         &self,
         job: &DirJob,
         listing: &Listing,
+        wanted: &str,
     ) -> Result<Option<(IgnoreRead, Patterns)>, (PathBuf, io::Error)> {
-        let Some(wanted) = self.options.ignore_file() else {
-            return Ok(None);
-        };
         let Ok(index) = listing
             .entries
             .binary_search_by(|(name, _)| name.as_os_str().cmp(OsStr::new(wanted)))
@@ -737,7 +881,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             return Ok(None);
         };
         // A link or a directory of that name applies nothing.
-        if found.kind != EntryKind::File || self.is_admin(job.dir.as_ref(), os_name) {
+        if found.kind != EntryKind::File || self.left_out_at_root(job.dir.as_ref(), os_name) {
             return Ok(None);
         }
         let Ok(name) = Name::new(wanted) else {
@@ -766,13 +910,13 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
     /// the block's token is the job's, the names on the disk that `ignoring` does not leave
     /// out are the block's, the cache vouches for every file of the block and its kind is
     /// the one the base gives, every subdirectory of the block is a directory, and the
-    /// ignore file, read as `ignore`, holds what the block recorded.
+    /// ignore files, read as `ignores`, hold what the block recorded.
     fn level_again(
         &self,
         job: &DirJob,
         listing: &Listing,
         ignoring: &Ignoring,
-        ignore: Option<&IgnoreRead>,
+        ignores: &[IgnoreRead],
     ) -> Option<Level> {
         let (old, token) = (self.old?, job.token?);
         if !job.in_base {
@@ -791,7 +935,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             excluded: 0,
         };
         for (index, (os_name, found)) in listing.entries.iter().enumerate() {
-            if self.is_admin(job.dir.as_ref(), os_name) {
+            if self.left_out_at_root(job.dir.as_ref(), os_name) {
                 continue;
             }
             level.entries += 1;
@@ -810,7 +954,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 Some((_, Record::Unreadable)) => return None,
                 Some((_, Record::File { entry, base })) => {
                     let base = base?;
-                    if let Some(read) = ignore.filter(|read| read.index == index) {
+                    if let Some(read) = ignores.iter().find(|read| read.index == index) {
                         if !holds(read, &entry, base) {
                             return None;
                         }
@@ -842,6 +986,19 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             return None;
         }
         Some(level)
+    }
+
+    /// The directory of `job`, below the root, holds a repository of its own: a problem,
+    /// since nothing left it out. Nothing in it is looked at, the base's files below it are
+    /// not reported removed, and the cache records nothing of it.
+    fn nested(&mut self, job: &DirJob) {
+        self.status.stats.dirs += 1;
+        if planted!(self.options.bug, SkipNestedRepositories) {
+            return;
+        }
+        if let Some(dir) = &job.dir {
+            self.problem(Problem::at(dir, ProblemKind::NestedRepository));
+        }
     }
 
     /// Every file of the base under `dir`, which `listed` lists, is removed.
@@ -883,7 +1040,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         let DirFetched {
             job,
             disk,
-            ignore,
+            ignores,
             ignoring,
             level,
             base,
@@ -894,11 +1051,9 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             path: job.sys.clone(),
             error,
         })?;
-        let ignore = ignore
-            .transpose()
-            .map_err(|(path, error)| StatusError::Io { path, error })?;
+        let ignores = ignores.map_err(|(path, error)| StatusError::Io { path, error })?;
         self.status.stats.base_dirs += u64::from(listed);
-        if let Some(read) = &ignore {
+        for read in &ignores {
             self.status.stats.ignore_files += 1;
             if let Found::Read(reading) = &read.found {
                 self.status.stats.retries += reading.retries;
@@ -906,19 +1061,18 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         }
         match (level, listing) {
             (Some(level), Some(_)) => {
-                // Its ignore file was read, as it is in a directory judged entry by entry.
-                if let Some(IgnoreRead {
-                    found: Found::Read(_),
-                    ..
-                }) = ignore
-                {
-                    self.status.stats.read += 1;
+                // Its ignore files were read, as they are in a directory judged entry by
+                // entry.
+                for read in &ignores {
+                    if let Found::Read(_) = read.found {
+                        self.status.stats.read += 1;
+                    }
                 }
                 self.level(&job, &level, &ignoring, next);
                 Ok(())
             }
             (_, listing) => {
-                self.judge_dir(job, listing, in_base, ignore, ignoring, next)
+                self.judge_dir(job, listing, in_base, ignores, ignoring, next)
                     .await
             }
         }
@@ -954,21 +1108,21 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 sys: job.sys.join(name.as_str()),
                 in_base: true,
                 token: Some(token),
-                ignoring: ignoring_below(ignoring, &path, true),
+                ignoring: ignoring_below(ignoring, &path, true, self.options.bug),
                 dir: Some(path),
             }));
         }
     }
 
     /// Judges the directory of `job` entry by entry: on the disk as `listing` lists it,
-    /// against the base's as `in_base` lists it, with its ignore file read as `ignore`, and
+    /// against the base's as `in_base` lists it, with its ignore files read as `ignores`, and
     /// `ignoring` leaving out what it leaves out. Then writes its new block.
     async fn judge_dir(
         &mut self,
         job: DirJob,
         listing: Option<Listing>,
         in_base: Vec<(Name, BaseEntry)>,
-        ignore: Option<IgnoreRead>,
+        ignores: Vec<IgnoreRead>,
         ignoring: Ignoring,
         next: &mut Vec<Job>,
     ) -> Result<(), StatusError<B::Error>> {
@@ -987,15 +1141,18 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         let disk = self.disk_names(dir.as_ref(), on_disk);
         let base: Vec<(Name, BaseEntry)> = in_base
             .into_iter()
-            .filter(|(name, _)| !self.is_admin(dir.as_ref(), OsStr::new(name.as_str())))
+            .filter(|(name, _)| !self.left_out_at_root(dir.as_ref(), OsStr::new(name.as_str())))
             .collect();
-        // The ignore file first, before any entry is judged.
-        let mut own = ignore.map(|read| {
-            if let Some(problem) = read.problem {
-                self.problem(Problem::at(&read.path, problem));
-            }
-            (read.name, read.found)
-        });
+        // The ignore files first, before any entry is judged.
+        let mut own: Vec<(Name, Found)> = ignores
+            .into_iter()
+            .map(|read| {
+                if let Some(problem) = read.problem {
+                    self.problem(Problem::at(&read.path, problem));
+                }
+                (read.name, read.found)
+            })
+            .collect();
 
         let old = self.old;
         let old_block = old.and_then(|old| old.block(dir.as_ref()));
@@ -1029,7 +1186,10 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                         sys: sys.join(os_name),
                         dir_modified,
                     };
-                    let ready = own.take_if(|(own, _)| *own == name).map(|(_, read)| read);
+                    let ready = own
+                        .iter()
+                        .position(|(own, _)| *own == name)
+                        .map(|at| own.swap_remove(at).1);
                     let judged = self
                         .entry(
                             at, name, was, &found, &ignoring, ready, record, next, &mut work,
@@ -1062,7 +1222,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
     ) -> Vec<(Name, OsString, Metadata)> {
         let mut disk = Vec::with_capacity(on_disk.len());
         for (os_name, found) in on_disk {
-            if self.is_admin(dir, &os_name) {
+            if self.left_out_at_root(dir, &os_name) {
                 continue;
             }
             self.status.stats.entries += 1;
@@ -1249,7 +1409,8 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         match ignoring {
             Ignoring::Everything => true,
             Ignoring::Rules(rules) => {
-                ignores(rules.as_deref(), path, is_dir) || self.filter.excludes(path, is_dir)
+                ignores(rules.as_deref(), path, is_dir, self.options.bug)
+                    || self.filter.excludes(path, is_dir)
             }
         }
     }
@@ -1338,8 +1499,8 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         // A path that the base holds is never left out; but if the ignore files leave out
         // the directory, they leave out everything below it that the base lacks.
         let below = match was {
-            None => ignoring_below(ignoring, &at.path, false),
-            Some(_) => ignoring_below(ignoring, &at.path, true),
+            None => ignoring_below(ignoring, &at.path, false, self.options.bug),
+            Some(_) => ignoring_below(ignoring, &at.path, true, self.options.bug),
         };
         if !in_base && matches!(below, Ignoring::Everything) {
             // Nothing of the base is below it: it would all be left out.

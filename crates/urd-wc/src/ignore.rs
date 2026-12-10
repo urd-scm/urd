@@ -18,6 +18,38 @@ use glob::Glob;
 /// none of its lines apply.
 pub const MAX_LEN: u64 = 1 << 20;
 
+/// Git's ignore rules, as a status follows them in a git checkout: see "Git's rules" in the
+/// [crate documentation](crate).
+///
+/// They hold the patterns of the files that git reads outside the tree, which the caller
+/// finds and reads once per status (git's own exclusions, `info/exclude`, then the user's
+/// global file): they apply from the root, after every ignore file of the tree, the first
+/// given deciding first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitRules {
+    outside: Vec<Patterns>,
+}
+
+impl GitRules {
+    /// Git's rules, with no patterns from outside the tree.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The same, with `patterns` from a file outside the tree, deciding after those given
+    /// before.
+    #[must_use]
+    pub fn with_patterns(mut self, patterns: Patterns) -> Self {
+        self.outside.push(patterns);
+        self
+    }
+
+    /// The patterns from outside the tree, the first deciding first.
+    pub fn outside(&self) -> &[Patterns] {
+        &self.outside
+    }
+}
+
 /// The patterns of one ignore file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Patterns {
