@@ -161,3 +161,10 @@ path = "fuzz_targets/git_person.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "git_stream"
+path = "fuzz_targets/git_stream.rs"
+test = false
+doc = false
+bench = false

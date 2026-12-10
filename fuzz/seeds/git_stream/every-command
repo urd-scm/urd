@@ -1,0 +1,48 @@
+feature date-format=raw
+feature done
+option git quiet
+blob
+mark :1
+original-oid 0123abc
+data 6
+hello
+
+reset refs/heads/main
+commit refs/heads/main
+mark :2
+original-oid deadbeef
+author A U Thor <a@x> 1700000000 +0100
+committer <c@x> -5 -0500
+gpgsig sha1 openpgp
+data 9
+signature
+encoding ISO-8859-1
+data 8
+message
+merge 1f3a0e4b8d2c6a9f5e7b3d1c0a2b4c6d8e0f1a2b
+M 100644 :1 a/file
+M 755 1f3a0e4b8d2c6a9f5e7b3d1c0a2b4c6d8e0f1a2b with space
+M 120000 inline link
+data 6
+target
+D gone
+C "a b" c
+R c "d\te\303\251"
+deleteall
+N inline :2
+data 4
+note
+
+tag v1.0
+mark :3
+from :2
+tagger T A Gger <t@x> 1700000200 +0000
+data 7
+release
+alias
+mark :4
+to :2
+
+checkpoint
+progress half way
+done
