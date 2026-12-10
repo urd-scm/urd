@@ -146,13 +146,13 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
     assert_eq!(listings, (1, dirs as u64));
 
     // The commit: a fixed number of syncs, whatever the number of files and directories, as
-    // everything is held back until one barrier. Of the store: one as the metadata store
-    // opens; one each time its file grows, as `redb` syncs a file that grows, four times
-    // here for the records of the thousand contents and the index's entries; at the
-    // barrier, the segment, which the commit made, and its directory, then the metadata's
-    // commit, of two syncs; four at the metadata store's own close, which shrinks the file
-    // here and syncs its new length. Measured: 13, and the stat cache's two. (Before the
-    // barrier: 94, one per directory and more.)
+    // everything is held back until the close, which is the barrier. Of the store: one as
+    // the metadata store opens; one each time its file grows, as `redb` syncs a file that
+    // grows, three times here for the records of the thousand contents and the index's
+    // entries; at the close, the segment, which the commit made, and its directory, then the
+    // metadata store's closing commit in two phases, its new length (the close shrinks the
+    // file here) and its header marked clean. Measured: 11, and the stat cache's two.
+    // (Before the barrier: 94, one per directory and more.)
     let events = between(&trace, "commit", "status");
     let syncs: Vec<&String> = events
         .iter()
@@ -167,7 +167,7 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
         .iter()
         .filter(|sync| sync.contains("/w/.urd/store"))
         .count();
-    assert!(store <= 13, "{store} syncs of the store");
+    assert!(store <= 11, "{store} syncs of the store");
     // A commit puts all its contents in one call, and its change lists in another. With no
     // sync to wait for, the store of objects may write the first content of a call before
     // the others are queued: a call is one or two groups, each one write.
@@ -222,7 +222,7 @@ fn syncs_by_call(events: &[String]) -> Vec<(String, String)> {
 
 /// The syncs of a commit of ten files, each with the call that makes it: the commit of
 /// `urd commit`, through a spy that marks each call of the engine in the trace, then its
-/// barrier and its close.
+/// close, which is its barrier.
 #[test]
 fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
     let ((), trace) = traced(|env| {
@@ -254,8 +254,6 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
             let mut warnings = Vec::new();
             let made = commit::commit(&env, &spy, &location, &w, what, &mut warnings).await;
             made.unwrap();
-            mark(&env, "barrier").await;
-            opened.local.barrier().await.unwrap();
             mark(&env, "close").await;
             opened.local.close().await.unwrap();
             mark(&env, "end").await;
@@ -281,14 +279,11 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
         // grows for the records of the contents, and `redb` syncs a file that grows, so
         // that its length is durable before any header names it; it writes no header.
         ("put_contents", meta),
-        // The barrier syncs the segment, then commits the metadata once, in two phases,
-        // with the index's entries.
-        ("barrier", segment),
-        ("barrier", meta),
-        ("barrier", meta),
+        // The close is the barrier: it syncs the segment, then the metadata store's own
+        // close commits what it held back with the index's entries and the state of its
+        // allocator, in two phases, and marks its header clean, one sync more.
+        ("close", segment),
     ];
-    // The close has nothing to make durable: the metadata store's own close, a commit of
-    // the state of its allocator, of two syncs, and its header marked clean, one more.
     expected.extend([("close", meta); 3]);
     assert_eq!(shown, expected, "{shown:#?}");
 }
@@ -318,15 +313,15 @@ fn a_commit_of_ten_files_makes_few_syncs() {
     for sync in &syncs {
         println!("  {sync}");
     }
-    // Of the store: one at the opening, one as the metadata store's file grows, three at the
-    // barrier (the segment, then the two phases of the metadata's commit), three at the
-    // metadata store's own close. Measured: 8. The stat cache's save syncs nothing.
+    // Of the store: one at the opening, one as the metadata store's file grows, and four at
+    // the close, which is the barrier: the segment, then the metadata store's closing commit
+    // in two phases and its header marked clean. Measured: 6. The stat cache's save syncs nothing.
     let store: Vec<&String> = syncs
         .iter()
         .filter(|sync| sync.contains("/w/.urd/store"))
         .collect();
     assert!(
-        store.len() <= 8,
+        store.len() <= 6,
         "{} syncs of the store: {store:#?}",
         store.len()
     );
