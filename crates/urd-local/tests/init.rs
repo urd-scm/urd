@@ -413,10 +413,14 @@ fn a_half_made_repository_whose_store_does_not_open_is_kept_and_named() {
             message.contains("half made") && message.contains(&display(&file)),
             "{message}"
         );
-        // The lock is all it added.
+        // The lock and its turnstile are all it added.
         let after: Vec<_> = listing(env.fs(), &repo())
             .into_iter()
-            .filter(|(path, _, _)| path != Path::new("lock") && path != Path::new("objects"))
+            .filter(|(path, _, _)| {
+                !["lock", "intent", "objects"]
+                    .iter()
+                    .any(|name| path == Path::new(name))
+            })
             .collect();
         assert_eq!(after, before);
 

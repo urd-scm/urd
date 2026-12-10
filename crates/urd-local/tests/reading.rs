@@ -329,9 +329,11 @@ fn a_commit_between_a_readers_release_and_its_take_alone_is_in_its_answer() {
     let (read_it, put_it) = (object.clone(), later.clone());
     let found = machine.run(move |env| async move {
         mark(&env, "/start");
-        // Another reader holds the lock shared for the first 60 ms: the reader below takes
-        // it shared too, finds what the crash left, and can't take it alone until then.
-        let held = hold(&env, LockKind::Shared).await;
+        // Another reader passing the turnstile holds it shared for the first 60 ms: the
+        // reader below passes it too, takes the lock shared, finds what the crash left, frees
+        // the lock, and can't take the turnstile alone, the first step to the lock alone,
+        // until then.
+        let held = hold(&env, "intent", LockKind::Shared).await;
         let wait = waiting(Duration::from_secs(1));
         let reader = async {
             let local = Local::open_reading(env.clone(), &repo(), wait.clone())
@@ -345,8 +347,8 @@ fn a_commit_between_a_readers_release_and_its_take_alone_is_in_its_answer() {
             local.close().await.unwrap();
             found
         };
-        // A commit, started 20 ms in: it takes the lock alone at 70 ms, before the reader
-        // tries again at 100 ms.
+        // A commit, started 20 ms in: it takes the turnstile and the lock alone at 70 ms,
+        // before the reader tries again at 100 ms.
         let writer = async {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let local = Local::open(env.clone(), &repo(), wait.clone())
