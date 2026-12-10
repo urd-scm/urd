@@ -148,6 +148,7 @@ fn in_a_git_checkout_no_command_starts_a_process() {
                 .env_clear()
                 .env("PATH", &bin)
                 .env("HOME", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("URD_USER_NAME", "Ada Lovelace")
                 .env("URD_USER_EMAIL", "ada@example.com")
                 .env("URD_CONFIG", home.join("urd.toml"))
