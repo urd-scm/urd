@@ -6,12 +6,15 @@ use std::fmt;
 
 use urd_derive::{
     ALIAS_PREFIX, ContentError, ContentInfo, DeriveError, GraphRecord, INFO_PREFIX, RootTree,
-    alias_key, content_info, decode_alias, derived, info_key,
+    StoredRecords, alias_key, content_info, decode_alias, derived, info_key,
 };
-use urd_engine::Oid;
 use urd_engine::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, LOG_PREFIX, Move, WORKSPACE_PREFIX, decode_head,
+    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, LOG_PREFIX, MAP_PREFIX, Move, NAME_END,
+    REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause, RefMove, SOURCE_PREFIX, TAG_DIR_PREFIX,
+    TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration, decode_head, decode_mapped, decode_ref,
+    decode_tag,
 };
+use urd_engine::{Moves, Oid, RefName, RefRules, Tag};
 use urd_meta::{APPEND_SUFFIX_LEN, KeyRange, MetaBackend, MetaError};
 use urd_store::{ObjectBackend, ObjectBackendExt, StoreError};
 use urd_types::Hash;
@@ -73,6 +76,20 @@ pub struct State {
     pub logs: BTreeMap<String, Vec<(u64, Move)>>,
     /// The changesets of the index.
     pub index: BTreeSet<ChangesetId>,
+    /// Each ref by name: its head, its rules and its version.
+    pub refs: BTreeMap<String, (ChangesetId, RefRules, u64)>,
+    /// The log of each ref by name: the revision of each entry, and the entry.
+    pub ref_logs: BTreeMap<String, Vec<(u64, RefMove)>>,
+    /// The directories of refs.
+    pub ref_dirs: BTreeSet<String>,
+    /// Each tag by name.
+    pub tags: BTreeMap<String, Tag>,
+    /// The directories of tags.
+    pub tag_dirs: BTreeSet<String>,
+    /// The declaration of each source: the hash of its configuration, and its version.
+    pub sources: BTreeMap<String, (Hash, u64)>,
+    /// The map of each source: each id, and the changeset it became.
+    pub map: BTreeMap<(String, Vec<u8>), ChangesetId>,
 }
 
 /// What a store of objects may keep in the metadata store, besides the engine: its records,
@@ -86,6 +103,21 @@ fn id(bytes: &[u8]) -> Option<ChangesetId> {
 
 fn text(bytes: &[u8]) -> Result<String, Problem> {
     String::from_utf8(bytes.to_vec()).map_err(|_| broken(bytes.escape_ascii().to_string()))
+}
+
+/// The name of a ref or a tag in a key, which must be one.
+fn name_of(bytes: &[u8]) -> Result<String, Problem> {
+    let name = text(bytes)?;
+    RefName::new(name.clone()).map_err(|e| broken(format!("{name}: {e}")))?;
+    Ok(name)
+}
+
+fn empty(shown: &str, value: &[u8]) -> Result<(), Problem> {
+    if value.is_empty() {
+        Ok(())
+    } else {
+        Err(broken(format!("{shown}: a value in a directory")))
+    }
 }
 
 /// Reads the state in `meta`: every value must decode, every key be the engine's (or a
@@ -137,6 +169,61 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
                 return Err(broken(format!("{shown}: a value in the index")));
             }
             state.index.insert(id);
+        } else if let Some(name) = key.strip_prefix(REF_PREFIX) {
+            let (head, rules) =
+                decode_ref(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
+            state
+                .refs
+                .insert(name_of(name)?, (head, rules, entry.version));
+        } else if let Some(rest) = key.strip_prefix(REF_LOG_PREFIX) {
+            let split = rest
+                .len()
+                .checked_sub(APPEND_SUFFIX_LEN + 1)
+                .ok_or_else(|| broken(format!("{shown}: a ref's log key too short")))?;
+            let (name, suffix) = rest.split_at(split);
+            let (end, revision) = suffix.split_at(1);
+            if end != [NAME_END] {
+                return Err(broken(format!(
+                    "{shown}: no end to the name of a ref's log"
+                )));
+            }
+            let revision = u64::from_be_bytes(revision.try_into().unwrap());
+            if revision != entry.version {
+                return Err(broken(format!(
+                    "{shown}: appended at {revision}, of version {}",
+                    entry.version
+                )));
+            }
+            let moved = RefMove::decode(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
+            state
+                .ref_logs
+                .entry(name_of(name)?)
+                .or_default()
+                .push((revision, moved));
+        } else if let Some(dir) = key.strip_prefix(REF_DIR_PREFIX) {
+            empty(&shown, &entry.value)?;
+            state.ref_dirs.insert(text(dir)?);
+        } else if let Some(name) = key.strip_prefix(TAG_PREFIX) {
+            let tag = decode_tag(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
+            state.tags.insert(name_of(name)?, tag);
+        } else if let Some(dir) = key.strip_prefix(TAG_DIR_PREFIX) {
+            empty(&shown, &entry.value)?;
+            state.tag_dirs.insert(text(dir)?);
+        } else if let Some(source) = key.strip_prefix(SOURCE_PREFIX) {
+            let config =
+                decode_declaration(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
+            state.sources.insert(text(source)?, (config, entry.version));
+        } else if let Some(rest) = key.strip_prefix(MAP_PREFIX) {
+            let slash = rest
+                .iter()
+                .position(|&b| b == b'/')
+                .ok_or_else(|| broken(format!("{shown}: no source")))?;
+            let (source, id) = (&rest[..slash], &rest[slash + 1..]);
+            if id.is_empty() || id.len() > urd_engine::SourceId::MAX_LEN {
+                return Err(broken(format!("{shown}: not an id")));
+            }
+            let mapped = decode_mapped(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
+            state.map.insert((text(source)?, id.to_vec()), mapped);
         } else if !OTHERS.iter().any(|prefix| key.starts_with(prefix)) {
             return Err(broken(format!("{shown}: a key of no one")));
         }
@@ -190,6 +277,111 @@ pub fn check_logs(state: &State) -> Result<BTreeSet<ChangesetId>, String> {
         .find(|n| !state.workspaces.contains_key(*n))
     {
         return Err(format!("a log of {name}, which is no workspace"));
+    }
+    Ok(named)
+}
+
+/// Checks that no name of `names` is a directory of another, that each directory of a name
+/// is in `dirs`, and that each of `dirs` has a name below it.
+fn check_dirs<'a>(
+    what: &str,
+    names: impl Iterator<Item = &'a String> + Clone,
+    dirs: &BTreeSet<String>,
+) -> Result<(), String> {
+    let all: BTreeSet<&String> = names.clone().collect();
+    let mut needed = BTreeSet::new();
+    for name in names {
+        for dir in RefName::new(name.clone()).unwrap().dirs() {
+            if all.contains(&dir.to_owned()) {
+                return Err(format!("the {what} {dir} is a directory of {name}"));
+            }
+            if !dirs.contains(dir) {
+                return Err(format!(
+                    "the directory {dir} of the {what} {name} is not kept"
+                ));
+            }
+            needed.insert(dir.to_owned());
+        }
+    }
+    if let Some(dir) = dirs.difference(&needed).next() {
+        return Err(format!("the directory {dir} has no {what} below it"));
+    }
+    Ok(())
+}
+
+/// Checks the refs, tags and map of `state`: each log of a ref a chain that starts where the
+/// ref was made and ends at its head, its last entry of the version of the ref; a ref that
+/// moves only forward moved only to descendants; no name the directory of another; every
+/// entry of a map of a declared source. Gives every changeset a ref, a log, a tag or an
+/// entry names.
+pub async fn check_refs<O: ObjectBackend>(
+    objects: &O,
+    state: &State,
+) -> Result<BTreeSet<ChangesetId>, Problem> {
+    let mut named = BTreeSet::new();
+    for (name, &(head, rules, version)) in &state.refs {
+        let log = state
+            .ref_logs
+            .get(name)
+            .ok_or_else(|| broken(format!("the ref {name} has no log")))?;
+        let mut at = None;
+        for (revision, moved) in log {
+            let cause = if at.is_none() {
+                RefCause::Made
+            } else {
+                RefCause::Moved
+            };
+            if moved.before != at || moved.cause != cause {
+                return Err(broken(format!(
+                    "the log of the ref {name} breaks at {revision}: {moved:?} after {at:?}"
+                )));
+            }
+            if let (Some(before), Moves::Forward) = (moved.before, rules.moves) {
+                let forward = urd_graph::stored::is_ancestor(
+                    StoredRecords::new(objects),
+                    before,
+                    moved.after,
+                )
+                .await
+                .map_err(|e| broken(format!("the ancestry of {before}: {e}")))?;
+                if !forward {
+                    return Err(broken(format!(
+                        "the ref {name} moves only forward, and moved from {before} to {} at \
+                         {revision}",
+                        moved.after
+                    )));
+                }
+            }
+            at = Some(moved.after);
+            named.extend(moved.before);
+            named.insert(moved.after);
+        }
+        if at != Some(head) {
+            return Err(broken(format!(
+                "the log of the ref {name} ends at {at:?}, its head is {head}"
+            )));
+        }
+        let last = log.last().map(|(revision, _)| *revision);
+        if last != Some(version) {
+            return Err(broken(format!(
+                "the ref {name} is of version {version}, its last move of {last:?}"
+            )));
+        }
+        named.insert(head);
+    }
+    if let Some(name) = state.ref_logs.keys().find(|n| !state.refs.contains_key(*n)) {
+        return Err(broken(format!("a log of {name}, which is no ref")));
+    }
+    check_dirs("ref", state.refs.keys(), &state.ref_dirs).map_err(broken)?;
+    check_dirs("tag", state.tags.keys(), &state.tag_dirs).map_err(broken)?;
+    named.extend(state.tags.values().map(|tag| tag.changeset));
+    for ((source, id), &changeset) in &state.map {
+        if !state.sources.contains_key(source) {
+            return Err(broken(format!(
+                "an entry {id:02x?} of {source}, which is not declared"
+            )));
+        }
+        named.insert(changeset);
     }
     Ok(named)
 }
@@ -392,7 +584,12 @@ pub async fn check_rules<O: ObjectBackend, M: MetaBackend>(
     meta: &M,
 ) -> Result<State, String> {
     let state = read_state(meta).await.map_err(|e| e.to_string())?;
-    let named = check_logs(&state)?;
+    let mut named = check_logs(&state)?;
+    named.extend(
+        check_refs(objects, &state)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
     check_known(
         objects,
         &state,
