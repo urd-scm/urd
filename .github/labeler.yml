@@ -59,6 +59,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-bench/**"
 
+"area: import":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-import/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
