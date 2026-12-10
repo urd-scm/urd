@@ -239,3 +239,38 @@ fn a_symbolic_reference_that_names_nothing_is_not_listed() {
     );
     assert_eq!(references, history.memory().references().unwrap());
 }
+
+/// Git before 2.44 peels a tag of a tag one step only in `for-each-ref`: the reader peels
+/// it to its end all the same. A program in the place of git gives the answers of such a
+/// git: the fields of the tag itself, which name the object one step down.
+#[cfg(unix)]
+#[test]
+fn a_tag_of_a_tag_is_peeled_to_its_end_whatever_git_peels() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let program = scratch.path("peel-once-git");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nif [ \"$1\" = for-each-ref ]; then\n  exec git for-each-ref '--format=%(objectname)%00%(object)%00%(type)%00%(symref)%00%(refname)'\nfi\nexec git \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Every history with an annotated tag has a tag of it, and some a tag of that.
+    let mut tags_of_tags = 0;
+    for seed in 0..12 {
+        let history = history(seed, false);
+        let repo = make(&scratch, &history, RefFormat::Files, false);
+        let git = GitRepository::open_with(&program, &repo).unwrap();
+        let expected = history.memory().references().unwrap();
+        tags_of_tags += expected
+            .iter()
+            .filter(|r| r.name == b"refs/tags/outer")
+            .count();
+        assert_eq!(git.references().unwrap(), expected, "seed {seed}");
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+    assert!(tags_of_tags > 3, "{tags_of_tags} tags of tags");
+}
