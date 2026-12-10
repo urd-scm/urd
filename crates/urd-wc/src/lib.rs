@@ -43,7 +43,10 @@
 //!   directory left out is not entered. A path that the base holds is never left out: the
 //!   filter is only asked about what the base lacks. One directory is always left out, on
 //!   both sides: the one at the root that [`Options::admin_dir`] names (`.urd` by default),
-//!   where Urd keeps its own files.
+//!   where Urd keeps its own files; with git's rules, `.git` at the root too (see "Git's
+//!   rules").
+//! - A directory below the root that holds a **repository of its own** is never entered:
+//!   nothing if it is left out, a problem otherwise (see "Repositories inside").
 //!
 //! [`status`] answers the question; [`read_verified`] reads a file for a commit, and checks
 //! that it still holds what the status said.
@@ -68,9 +71,11 @@
 //! way is read the same way here, with two differences, on purpose:
 //!
 //! 1. patterns match repository paths byte for byte, with case counting, on every system
-//!    (as git does with `core.ignorecase=false`): one tree gives one status everywhere;
+//!    (as git does with `core.ignorecase=false`; git folds case where that is set, as on
+//!    macOS and Windows by default): one tree gives one status everywhere;
 //! 2. only the files in the tree count: no file of the user's, none in the administrative
-//!    directory.
+//!    directory; but with git's rules, git's own files outside the tree, which the caller
+//!    reads (see "Git's rules").
 //!
 //! Besides, an ignore file that is not UTF-8, or larger than 1 MiB, applies nothing and is a
 //! problem (see below), where git applies what it can read of it.
@@ -129,6 +134,48 @@
 //!
 //! The filter applies too: a path that the base lacks is left out if the filter or the ignore
 //! files leave it out.
+//!
+//! # Git's rules
+//!
+//! In a git checkout, a status may follow git's rules too ([`Options::with_git_rules`]), so
+//! that what git leaves out, Urd leaves out, with git's own precedence (the deepest rule that
+//! says something decides):
+//!
+//! 1. in each directory, its own ignore file (`.urdignore`), then `.gitignore`
+//!    ([`Options::GIT_IGNORE_FILE`]): Urd's file decides first, so that it can include again
+//!    what git leaves out, or leave out more. Both are read as the directory is listed, with
+//!    the same rules: tracked as files, a problem if they can't be applied;
+//! 2. then the patterns of the files git reads outside the tree, which the caller reads once
+//!    per status and gives in [`GitRules`]: git's own exclusions (`info/exclude`), then the
+//!    user's global file. They apply from the root: a pattern with a `/` is matched against
+//!    the path from the root, as if it were in an ignore file at the root, deciding after
+//!    every file of the tree;
+//! 3. `.git` at the root ([`Options::GIT_DIR`]) is always left out, on both sides, as the
+//!    administrative directory is.
+//!
+//! A `.gitignore` costs what a `.urdignore` does: it is read only where the listing of its
+//! directory shows one. Without git's rules, a `.gitignore` and `.git` are a file and a
+//! directory like the others.
+//!
+//! # Repositories inside
+//!
+//! A directory below the root that holds an entry named as the administrative directory (a
+//! directory or a link, whole or not), or with git's rules an entry `.git` (a directory, a
+//! link, or a file as in git's worktrees and submodules), holds a **repository of its own**:
+//! another working copy, whose files are not this one's. A status never enters it:
+//!
+//! - left out, by the ignore files or the filter, it is nothing, as any directory left out:
+//!   never even listed;
+//! - otherwise it is a problem ([`ProblemKind::NestedRepository`]), so that a commit, which
+//!   records everything a status shows, can't silently leave it out: an ignore line is the
+//!   remedy. A directory that the base holds is never left out, so there it stays a problem.
+//!   Its top is listed once, which is how it is known to hold a repository, and nothing
+//!   below it; the base's files below it are not reported removed, since the problem says
+//!   why they are not looked at.
+//!
+//! The cache records nothing of such a directory, which is never level with the base: each
+//! status that reaches it looks at its top again. One that the base lacks also keeps the
+//! directory above it from being level, unless it is left out.
 //!
 //! # The rule of trust
 //!
@@ -301,8 +348,9 @@
 //!
 //! - Writing to the working copy: checkout, restoring a file.
 //! - Sparse working copies.
-//! - Ignore files outside the tree (a user's, or one in the administrative directory), and
-//!   saying which line leaves a path out.
+//! - Ignore files outside the tree but git's, which the caller reads, and saying which line
+//!   leaves a path out.
+//! - Patterns that match without regard to case, as git's do where `core.ignorecase` is set.
 //! - Names that differ from the base's only by case or by Unicode normalization: on macOS
 //!   and Windows, a file renamed that way shows as removed and added.
 //! - Files larger than [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN): they are
@@ -343,6 +391,7 @@ use std::time::Duration;
 pub use base::{BaseConflict, BaseEntry, BaseTree, MemBase, Token};
 pub use cache::StatCache;
 pub use filter::{ExcludeNothing, Filter};
+pub use ignore::GitRules;
 pub use read::{VerifyError, read_verified};
 pub use state::FileState;
 pub use status::{Change, Problem, ProblemKind, Stats, Status, StatusError, status};
@@ -352,6 +401,7 @@ pub use status::{Change, Problem, ProblemKind, Stats, Status, StatusError, statu
 pub struct Options {
     admin_dir: String,
     ignore_file: Option<String>,
+    git: Option<GitRules>,
     settle: Duration,
     read_budget: u64,
     clock_file: Option<PathBuf>,
@@ -369,6 +419,14 @@ impl Options {
 
     /// The name of the ignore files, by default.
     pub const DEFAULT_IGNORE_FILE: &str = ".urdignore";
+
+    /// The name of git's ignore files, which a status reads in each directory with git's
+    /// rules ([`Options::with_git_rules`]).
+    pub const GIT_IGNORE_FILE: &str = ".gitignore";
+
+    /// The name of git's directory: with git's rules, the one at the root is left out, and a
+    /// directory below that holds one is a repository of its own.
+    pub const GIT_DIR: &str = ".git";
 
     /// How many bytes of the files it reads a status holds at most, by default: the largest
     /// file it takes, [`MAX_PAYLOAD_LEN`](urd_types::frame::MAX_PAYLOAD_LEN), so that it
@@ -392,10 +450,21 @@ impl Options {
     }
 
     /// No ignore files: a file of any name is a file like the others, and only the filter
-    /// leaves out what the base lacks.
+    /// leaves out what the base lacks. Git's rules, if they are followed, still read
+    /// `.gitignore` files.
     #[must_use]
     pub fn without_ignore_files(mut self) -> Self {
         self.ignore_file = None;
+        self
+    }
+
+    /// Git's rules, as in a git checkout: `.gitignore` files after the ignore file in each
+    /// directory, then the patterns `rules` hold, from the root; git's directory left out at
+    /// the root, and a directory that holds one is a repository of its own (see "Git's
+    /// rules" in the [crate documentation](crate)).
+    #[must_use]
+    pub fn with_git_rules(mut self, rules: GitRules) -> Self {
+        self.git = Some(rules);
         self
     }
 
@@ -457,6 +526,11 @@ impl Options {
         self.ignore_file.as_deref()
     }
 
+    /// Git's rules, if a status follows them.
+    pub fn git_rules(&self) -> Option<&GitRules> {
+        self.git.as_ref()
+    }
+
     /// How long a file must have settled.
     pub fn settle(&self) -> Duration {
         self.settle
@@ -491,6 +565,7 @@ impl Default for Options {
         Self {
             admin_dir: Self::DEFAULT_ADMIN_DIR.to_owned(),
             ignore_file: Some(Self::DEFAULT_IGNORE_FILE.to_owned()),
+            git: None,
             settle: Self::DEFAULT_SETTLE,
             read_budget: Self::DEFAULT_READ_BUDGET,
             clock_file: None,
@@ -545,6 +620,24 @@ pub enum Bug {
     TrustUnsynced,
     /// The clock vouches for a file on another file system than the clock file's.
     IgnoreFileSystem,
+    /// With git's rules, a directory's `.gitignore` decides before its own ignore file.
+    GitIgnoreFirst,
+    /// With git's rules, the patterns from outside the tree decide before the ignore files
+    /// of the tree.
+    OutsideFirst,
+    /// With git's rules, the patterns from outside the tree apply from every directory, as
+    /// if each held them, rather than from the root alone.
+    OutsideInEveryDirectory,
+    /// A directory that holds a repository is entered, as any other.
+    EnterNestedRepositories,
+    /// A directory that holds a repository, and that nothing leaves out, is left out
+    /// without a word.
+    SkipNestedRepositories,
+    /// With git's rules, a file named `.git`, as in git's worktrees and submodules, does not
+    /// make its directory a repository.
+    GitFileNotABoundary,
+    /// With git's rules, git's directory at the root is not left out.
+    GitDirNotLeftOut,
 }
 
 /// The deliberate bug in force: a [`Bug`] with the feature `bugs`.
