@@ -14,7 +14,7 @@ use urd_engine::state::{
     ref_key, ref_log_prefix, source_key, tag_dir_key, tag_key, workspace_key,
 };
 use urd_engine::{
-    Annotation, InvalidWorkspaceName, Moves, RefName, RefRules, SourceId, SourceName, Tag,
+    Annotation, InvalidWorkspaceName, Moves, RefName, RefRules, SourceId, SourceName, Tag, Tagger,
     WorkspaceName,
 };
 use urd_types::Hash;
@@ -396,14 +396,16 @@ fn annotated() -> Tag {
     Tag {
         changeset: id(7),
         annotation: Some(Annotation {
-            tagger: Person {
-                name: "A".into(),
-                email: "a@b".into(),
-            },
-            time: Timestamp {
-                millis: 5,
-                offset_minutes: -60,
-            },
+            tagger: Some(Tagger {
+                person: Person {
+                    name: "A".into(),
+                    email: "a@b".into(),
+                },
+                time: Timestamp {
+                    millis: 5,
+                    offset_minutes: -60,
+                },
+            }),
             message: "m".into(),
             extra: BTreeMap::from([("k".to_owned(), vec![1])]),
         }),
@@ -439,14 +441,16 @@ fn the_bytes_of_a_tag_are_frozen() {
     let empty = Tag {
         changeset: id(7),
         annotation: Some(Annotation {
-            tagger: Person {
-                name: String::new(),
-                email: String::new(),
-            },
-            time: Timestamp {
-                millis: 0,
-                offset_minutes: 0,
-            },
+            tagger: Some(Tagger {
+                person: Person {
+                    name: String::new(),
+                    email: String::new(),
+                },
+                time: Timestamp {
+                    millis: 0,
+                    offset_minutes: 0,
+                },
+            }),
             message: String::new(),
             extra: BTreeMap::new(),
         }),
@@ -459,6 +463,33 @@ fn the_bytes_of_a_tag_are_frozen() {
     .concat();
     assert_eq!(encode_tag(&empty), empty_bytes);
     assert_eq!(decode_tag(b"tag/a", &empty_bytes), Ok(empty));
+
+    // No tagger: its person and its time are both left out, {0: id, 1: {2: "m"}}.
+    let mut untagged = annotated();
+    let annotation = untagged.annotation.as_mut().unwrap();
+    annotation.tagger = None;
+    annotation.extra.clear();
+    let untagged_bytes = [
+        &[0xa2, 0x00][..],
+        &id_bytes(7),
+        &[0x01, 0xa1, 0x02, 0x61, b'm'],
+    ]
+    .concat();
+    assert_eq!(encode_tag(&untagged), untagged_bytes);
+    assert_eq!(decode_tag(b"tag/a", &untagged_bytes), Ok(untagged));
+
+    // No tagger and nothing else: an annotation all the same, {0: id, 1: {}}.
+    let bare = Tag {
+        changeset: id(7),
+        annotation: Some(Annotation {
+            tagger: None,
+            message: String::new(),
+            extra: BTreeMap::new(),
+        }),
+    };
+    let bare_bytes = [&[0xa2, 0x00][..], &id_bytes(7), &[0x01, 0xa0]].concat();
+    assert_eq!(encode_tag(&bare), bare_bytes);
+    assert_eq!(decode_tag(b"tag/a", &bare_bytes), Ok(bare));
 }
 
 #[test]
@@ -582,9 +613,13 @@ fn tags_declarations_and_entries_decode_strictly_and_name_their_keys() {
         decode_tag(key, &tag(&far_zone)).map(drop),
         wrong(key, StateProblem::Malformed(1))
     );
-    // An annotation with no time.
+    // A tagger's person with no time, or a time with no person: the two come together.
     assert_eq!(
         decode_tag(key, &tag(&[0xa1, 0x00, 0xa0])).map(drop),
+        wrong(key, StateProblem::Malformed(1))
+    );
+    assert_eq!(
+        decode_tag(key, &tag(&[0xa1, 0x01, 0x82, 0x00, 0x00])).map(drop),
         wrong(key, StateProblem::Malformed(1))
     );
 
