@@ -1130,6 +1130,7 @@ dependencies = [
  "proptest",
  "rustix",
  "urd-git",
+ "urd-types",
 ]
 
 [[package]]

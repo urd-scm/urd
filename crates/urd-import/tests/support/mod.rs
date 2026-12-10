@@ -15,6 +15,8 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
+pub mod model;
+
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
