@@ -1,0 +1,29 @@
+reset refs/heads/master
+commit refs/heads/master
+mark :1
+author Jane Doe <jane@example.com> 1300000000 +0100
+committer Jane Doe <jane@example.com> 1300000000 +0100
+data 15
+Initial import
+M 644 inline README
+data 6
+hello
+M 755 inline bin/run.sh
+data 10
+#!/bin/sh
+
+commit refs/heads/master
+mark :2
+committer  <hg@localhost> 1300000100 -0700
+data 5
+link
+
+from :1
+M 120000 inline current
+data 6
+README
+D bin/run.sh
+
+reset refs/tags/1.0
+from :2
+

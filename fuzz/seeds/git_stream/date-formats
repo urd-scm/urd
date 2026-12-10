@@ -1,0 +1,8 @@
+feature date-format=rfc2822
+commit refs/heads/a
+committer C <c@x> Tue Feb 6 11:22:18 2007 -0500
+data 0
+M 160000 77c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8 sub
+M 040000 77c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8 dir
+N 77c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8 refs/heads/a^0
+
