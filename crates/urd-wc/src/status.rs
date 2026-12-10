@@ -1,18 +1,29 @@
 //! The status: which files of a working copy differ from the base.
 //!
 //! The scan walks the base and the disk together, one directory at a time: the base's
-//! entries, sorted by name, against the disk's, read in one piece of blocking work with
-//! the metadata of each. A file the stat cache vouches for is not read; any other is read
-//! and hashed (see [`crate::read`]), and the cache gets a new entry for it.
+//! entries, sorted by name, against the disk's, listed with the metadata of each in one
+//! call. A file the stat cache vouches for is not read; any other is read and hashed (see
+//! [`crate::read`]), and the cache gets a new entry for it.
+//!
+//! **A directory level with the base** is not listed in the base at all. The block of the
+//! stat cache that a status wrote for a directory records the base's token for it when the
+//! directory was level then: every file of the base there and equal, every directory of the
+//! base a directory, every other name left out. When the scan reaches the directory again
+//! with the same token, and finds the same names, every file vouched for by its entry, with
+//! the kind it had in the base, and every subdirectory still one, it is level again: its
+//! block is copied as it is, and its subdirectories are scanned with the tokens the block
+//! recorded. Otherwise the base is listed and the directory judged entry by entry, and its
+//! new block written. Why that is sound is in "The rule of trust" of the [crate
+//! documentation](crate).
 //!
 //! What waits on the disk is done several at a time, in the task of the status: the
 //! directories still to scan are independent of each other, so up to [`LIST_AT_ONCE`] of
-//! them are listed, on the disk and in the base, at the same time, and then judged one
-//! after the other; the files of a directory that must be read are read up to
-//! [`READ_AT_ONCE`] at the same time, as many as fit in the budget of bytes
-//! ([`Options::read_budget`](crate::Options::read_budget)), once every entry of the
-//! directory is judged, and their readings judged in the order of names. The answer is sorted at the end, so the
-//! order of the work does not show in it.
+//! them are listed, on the disk, in the base where they are not level, with their ignore
+//! files read, at the same time, and then judged one after the other; the files of a
+//! directory that must be read are read up to [`READ_AT_ONCE`] at the same time, as many as
+//! fit in the budget of bytes ([`Options::read_budget`](crate::Options::read_budget)), once
+//! every entry of the directory is judged, and their readings judged in the order of names.
+//! The answer is sorted at the end, so the order of the work does not show in it.
 //!
 //! The ignore file of a directory is read as soon as the directory is listed, before any of
 //! its entries is judged, and its patterns join those of the directories above: a list from
@@ -25,7 +36,7 @@
 //! turns out younger than its listing showed, read before the clock, records none, and is
 //! read again next time. The sync comes once every file is read.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -39,8 +50,8 @@ use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::path::{Name, PathError, RepoPath};
 
 use crate::Options;
-use crate::base::{BaseEntry, BaseTree};
-use crate::cache::{Entry, Stat, StatCache};
+use crate::base::{BaseEntry, BaseTree, Token};
+use crate::cache::{self, Block, Entry, Item, Record, Stat, StatCache, Writer};
 use crate::filter::Filter;
 use crate::ignore::{self, Patterns};
 use crate::join::join_all;
@@ -244,6 +255,11 @@ pub struct Stats {
     pub excluded: u64,
     /// Ignore files read: each once, for its lines and for its own status.
     pub ignore_files: u64,
+    /// Directories of the base listed.
+    pub base_dirs: u64,
+    /// Directories found level with the base again, as the cache recorded them: nothing of
+    /// the base was listed for them.
+    pub level: u64,
 }
 
 /// Why a status failed.
@@ -284,11 +300,15 @@ impl<B: std::error::Error + 'static> std::error::Error for StatusError<B> {
 /// out (see "Ignored files" in the [crate documentation](crate)), and so is the
 /// administrative directory that `options` names.
 ///
-/// `cache` saves reading the files it vouches for (see the rule of trust in the [crate
-/// documentation](crate)): none, if it was read in another boot of the machine or if the
-/// system can't tell its boot ([`Env::boot`]). It is brought up to date: a file read gets a
-/// new entry, the entries of paths that are gone are dropped, and it records the boot it
-/// was read in. It is left as it was if the status fails.
+/// `cache` saves reading the files it vouches for, and listing the directories of the base
+/// that it found level with it (see the rule of trust in the [crate documentation](crate)):
+/// none, if it was read in another boot of the machine or if the system can't tell its boot
+/// ([`Env::boot`]). It is brought up to date: a file read gets a new entry, the entries of
+/// paths that are gone are dropped, it records the boot it was read in, and, if `options`
+/// say that `base` is the head of the working copy
+/// ([`Options::against_head`](crate::Options::against_head)), which directories are level
+/// with it. Whether that is worth a save, it says itself ([`StatCache::worth_saving`]). It
+/// is left as it was if the status fails.
 ///
 /// With a clock file ([`Options::with_clock_file`](crate::Options::with_clock_file)), a
 /// status about to read a file younger than `settle` writes that file once, and syncs the
@@ -310,52 +330,53 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
 ) -> Result<Status, StatusError<B::Error>> {
     // Any failure to tell the boot is another boot.
     let boot = env.boot().ok();
+    let root_token = base.root_token().await.map_err(StatusError::Base)?;
+    let before: &StatCache = cache;
     let mut scan = Scan {
         env,
         base,
         filter,
         options,
-        cache: cache.read_in(boot, options.bug).then_some(&*cache),
-        entries: BTreeMap::new(),
+        old: before.read_in(boot, options.bug).then_some(before),
+        writer: Writer::with_capacity(before.size()),
         status: Status::default(),
         began: options.clock_file().map(|_| env.now()),
         clock: Clock::NotYet,
         clocked: false,
         synced_early: None,
     };
-    let mut jobs = vec![Job::Dir {
+    let mut jobs = vec![Job::Dir(DirJob {
         dir: None,
         sys: root.to_path_buf(),
         in_base: true,
+        token: root_token,
         ignoring: Ignoring::Rules(None),
-    }];
-    let follow = planted!(options.bug, FollowDirLinks);
+    })];
     while !jobs.is_empty() {
         // The jobs on the stack are independent of each other: up to `LIST_AT_ONCE` of
         // them have their directories listed at the same time, then each is judged in turn.
         let batch: Vec<Job> = std::iter::from_fn(|| jobs.pop())
             .take(LIST_AT_ONCE)
             .collect();
-        let fetched = join_all(batch.iter().map(|job| fetch(env, scan.base, follow, job))).await;
-        for (job, fetched) in batch.into_iter().zip(fetched) {
+        let fetched = join_all(batch.into_iter().map(|job| scan.fetch(job))).await;
+        for fetched in fetched {
             let mut next = Vec::new();
-            match job {
-                Job::Dir {
-                    dir, sys, ignoring, ..
-                } => scan.dir(dir, &sys, ignoring, fetched, &mut next).await?,
-                Job::Removed(dir) => scan.removed(&dir, fetched, &mut next)?,
+            match fetched {
+                Fetched::Dir(fetched) => scan.dir(*fetched, &mut next).await?,
+                Fetched::Removed { dir, listed } => scan.removed(&dir, listed, &mut next)?,
             }
             jobs.extend(next.into_iter().rev());
         }
     }
     let Scan {
-        mut entries,
+        writer,
         mut status,
         clock,
         clocked,
         synced_early,
         ..
     } = scan;
+    let mut made = writer.finish(boot);
     // What the clock vouches for must be durable before an entry may say so.
     if let (Clock::Taken { time, .. }, true) = (clock, clocked) {
         let synced = match synced_early {
@@ -365,12 +386,12 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
         if !synced && !planted!(options.bug, TrustUnsynced) {
             // Some entries trusted from the cache may have the same clock, from a status in
             // the same tick: they lose it too, which only costs a reading.
-            for entry in entries.values_mut() {
-                entry.clock = entry.clock.filter(|clock| *clock != time);
-            }
+            made.drop_clock(time);
         }
     }
-    cache.replace(entries, boot);
+    let worth = cache::gains_over(&made, before, options.settle());
+    made.set_worth_saving(worth);
+    *cache = made;
     status.changes.sort_by(|a, b| a.path().cmp(b.path()));
     status.problems.sort_by(|a, b| a.key().cmp(&b.key()));
     Ok(status)
@@ -378,16 +399,24 @@ pub async fn status<E: Env, B: BaseTree, F: Filter>(
 
 /// A directory still to scan.
 enum Job {
-    /// A directory on the disk at `sys`, and in the base if `in_base`; `ignoring` leaves out
-    /// its entries.
-    Dir {
-        dir: Option<RepoPath>,
-        sys: PathBuf,
-        in_base: bool,
-        ignoring: Ignoring,
-    },
-    /// A directory of the base that is not one on the disk: every file under it is removed.
-    Removed(RepoPath),
+    /// A directory on the disk.
+    Dir(DirJob),
+    /// A directory of the base that is not one on the disk, and its token: every file under
+    /// it is removed.
+    Removed { dir: RepoPath, token: Option<Token> },
+}
+
+/// A directory on the disk, still to scan.
+struct DirJob {
+    dir: Option<RepoPath>,
+    /// Its path on the system.
+    sys: PathBuf,
+    /// Whether the base has a directory there.
+    in_base: bool,
+    /// The token of the base's directory, if it gives one.
+    token: Option<Token>,
+    /// What leaves out its entries, but its own ignore file.
+    ignoring: Ignoring,
 }
 
 /// The patterns of an ignore file, and those of the directories above.
@@ -428,18 +457,31 @@ fn ignores(mut rules: Option<&Rules>, path: &RepoPath, is_dir: bool) -> bool {
     false
 }
 
+/// What leaves out the entries of the subdirectory `path`, which the base holds if
+/// `in_base`, of a directory whose entries `ignoring` leaves out: a path that the base holds
+/// is never left out, but if the ignore files leave out the directory, they leave out
+/// everything below it that the base lacks.
+fn ignoring_below(ignoring: &Ignoring, path: &RepoPath, in_base: bool) -> Ignoring {
+    match ignoring {
+        Ignoring::Rules(rules) if !in_base || !ignores(rules.as_deref(), path, true) => {
+            Ignoring::Rules(rules.clone())
+        }
+        _ => Ignoring::Everything,
+    }
+}
+
 /// A directory as the disk lists it.
 struct Listing {
     /// When its entries last changed; `None` if that can't be told.
     modified: Option<SystemTime>,
-    /// Its entries, with what they are.
+    /// Its entries, sorted by name, with what they are.
     entries: Vec<(OsString, Metadata)>,
 }
 
-/// Lists the directory at `sys`, in one piece of blocking work. `None` if it is no longer
-/// a directory: it was removed or replaced since its own directory was listed. The root
-/// must be one, or a link to one (whose own time is then unknown). Only the root is
-/// followed if it is a link, unless `follow` says otherwise.
+/// Lists the directory at `sys` with the metadata of its entries, in one piece of blocking
+/// work. `None` if it is no longer a directory: it was removed or replaced since its own
+/// directory was listed. The root must be one, or a link to one (whose own time is then
+/// unknown). Only the root is followed if it is a link, unless `follow` says otherwise.
 async fn list<E: Env>(
     env: &E,
     sys: &Path,
@@ -465,22 +507,11 @@ async fn list<E: Env>(
             _ if is_root || follow => None,
             _ => return Ok(None),
         };
-        let listed = match fs.read_dir(&sys) {
-            Ok(listed) => listed,
-            Err(error) if vanished(&error) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let mut entries = Vec::with_capacity(listed.len());
-        for entry in listed {
-            match fs.metadata(&sys.join(&entry.name)) {
-                Ok(found) => entries.push((entry.name, found)),
-                // Removed since the listing.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) if vanished(&error) => return Ok(None),
-                Err(error) => return Err(error),
-            }
+        match fs.read_dir_with_metadata(&sys) {
+            Ok(entries) => Ok(Some(Listing { modified, entries })),
+            Err(error) if vanished(&error) => Ok(None),
+            Err(error) => Err(error),
         }
-        Ok(Some(Listing { modified, entries }))
     })
     .await
 }
@@ -493,9 +524,9 @@ struct Scan<'a, E, B, F> {
     options: &'a Options,
     /// The cache, if it was read in the machine's current boot: none of it is trusted
     /// otherwise.
-    cache: Option<&'a StatCache>,
-    /// The new entries of the cache.
-    entries: BTreeMap<RepoPath, Entry>,
+    old: Option<&'a StatCache>,
+    /// The new cache, block by block.
+    writer: Writer,
     status: Status,
     /// When the status began, read only where it has a clock file: what tells, from a
     /// listing, a file younger than `settle`.
@@ -563,6 +594,67 @@ async fn sync_clock<E: Env>(env: &E, options: &Options) -> bool {
     env.blocking(move || fs.sync_fs(&path)).await.is_ok()
 }
 
+/// The ignore file of a directory, read as soon as the directory was listed.
+struct IgnoreRead {
+    /// Where it is in the listing of its directory.
+    index: usize,
+    name: Name,
+    path: RepoPath,
+    /// What reading it found, which is also its status.
+    found: Found,
+    /// Why its lines apply nothing, if they can't be applied.
+    problem: Option<ProblemKind>,
+}
+
+/// What a job read before it is judged.
+enum Fetched<E> {
+    /// A directory on the disk.
+    Dir(Box<DirFetched<E>>),
+    /// A directory of the base that is not one on the disk: its listing in the base.
+    Removed {
+        dir: RepoPath,
+        listed: Result<Vec<(Name, BaseEntry)>, E>,
+    },
+}
+
+/// What the job of a directory on the disk read.
+struct DirFetched<E> {
+    job: DirJob,
+    /// The directory, as the disk lists it.
+    disk: io::Result<Option<Listing>>,
+    /// Its ignore file, if one applies, or why it could not be read.
+    ignore: Option<Result<IgnoreRead, (PathBuf, io::Error)>>,
+    /// What leaves out its entries, its ignore file included.
+    ignoring: Ignoring,
+    /// Whether it is level with the base again, as the cache recorded it.
+    level: Option<Level>,
+    /// The base's directory, if it was listed: empty if the base has none there.
+    base: Result<Vec<(Name, BaseEntry)>, E>,
+    /// Whether the base was listed.
+    listed: bool,
+}
+
+/// A directory found level with the base again.
+struct Level {
+    /// Its block in the old cache.
+    block: Block,
+    /// Its entries, left out or not.
+    entries: u64,
+    /// Its files vouched for by the cache.
+    trusted: u64,
+    /// Its entries left out.
+    excluded: u64,
+}
+
+/// What the judging of one directory gathers for its new block.
+#[derive(Default)]
+struct DirWork {
+    /// Its files and links: each name, its new entry, and its kind in the base.
+    entries: Vec<(Name, Entry, Option<FileKind>)>,
+    /// The directories of the base in it, with their tokens.
+    subdirs: Vec<(Name, Option<Token>)>,
+}
+
 impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
     fn is_admin(&self, dir: Option<&RepoPath>, name: &OsStr) -> bool {
         dir.is_none() && name == OsStr::new(self.options.admin_dir())
@@ -572,14 +664,193 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         self.status.problems.push(problem);
     }
 
-    /// Every file of the base under `dir`, which `fetched` lists, is removed.
+    /// Reads what `job` needs before it is judged: the directory on the disk, its ignore
+    /// file, and the base's directory unless the directory is level with it again.
+    async fn fetch(&self, job: Job) -> Fetched<B::Error> {
+        let job = match job {
+            Job::Dir(job) => job,
+            Job::Removed { dir, token } => {
+                let listed = self.base.list(Some(&dir), token.as_ref()).await;
+                return Fetched::Removed { dir, listed };
+            }
+        };
+        let follow = planted!(self.options.bug, FollowDirLinks);
+        let disk = list(self.env, &job.sys, job.dir.is_none(), follow).await;
+        let mut ignoring = job.ignoring.clone();
+        let mut ignore = None;
+        let mut level = None;
+        if let (Ok(Some(listing)), Ignoring::Rules(up)) = (&disk, &job.ignoring) {
+            match self.read_ignore_file(&job, listing).await {
+                Ok(Some((read, patterns))) => {
+                    if !patterns.is_empty() {
+                        ignoring = Ignoring::Rules(Some(Arc::new(Rules {
+                            dir: job.dir.clone(),
+                            patterns,
+                            up: up.clone(),
+                        })));
+                    }
+                    ignore = Some(Ok(read));
+                }
+                Ok(None) => {}
+                Err(failed) => ignore = Some(Err(failed)),
+            }
+        }
+        if let (Ok(Some(listing)), None | Some(Ok(_))) = (&disk, &ignore) {
+            let read = ignore.as_ref().and_then(|read| read.as_ref().ok());
+            level = self.level_again(&job, listing, &ignoring, read);
+        }
+        let listed =
+            job.in_base && level.is_none() && disk.is_ok() && !matches!(ignore, Some(Err(_)));
+        let base = if listed {
+            self.base.list(job.dir.as_ref(), job.token.as_ref()).await
+        } else {
+            Ok(Vec::new())
+        };
+        Fetched::Dir(Box::new(DirFetched {
+            job,
+            disk,
+            ignore,
+            ignoring,
+            level,
+            base,
+            listed,
+        }))
+    }
+
+    /// Reads the ignore file of the directory of `job`, if `listing` lists one that is a
+    /// regular file: what reading it found, and its patterns, none if it can't be applied.
+    async fn read_ignore_file(
+        &self,
+        job: &DirJob,
+        listing: &Listing,
+    ) -> Result<Option<(IgnoreRead, Patterns)>, (PathBuf, io::Error)> {
+        let Some(wanted) = self.options.ignore_file() else {
+            return Ok(None);
+        };
+        let Ok(index) = listing
+            .entries
+            .binary_search_by(|(name, _)| name.as_os_str().cmp(OsStr::new(wanted)))
+        else {
+            return Ok(None);
+        };
+        let Some((os_name, found)) = listing.entries.get(index) else {
+            return Ok(None);
+        };
+        // A link or a directory of that name applies nothing.
+        if found.kind != EntryKind::File || self.is_admin(job.dir.as_ref(), os_name) {
+            return Ok(None);
+        }
+        let Ok(name) = Name::new(wanted) else {
+            return Ok(None);
+        };
+        let Ok(path) = child(job.dir.as_ref(), &name) else {
+            return Ok(None);
+        };
+        let at = job.sys.join(os_name);
+        let found = read(self.env, &at, EntryKind::File)
+            .await
+            .map_err(|error| (at, error))?;
+        let (patterns, problem) = patterns(&found);
+        let read = IgnoreRead {
+            index,
+            name,
+            path,
+            found,
+            problem,
+        };
+        Ok(Some((read, patterns)))
+    }
+
+    /// Whether the directory of `job`, as `listing` lists it, is level with the base again,
+    /// as the old cache recorded it, so that nothing of the base need be listed for it:
+    /// the block's token is the job's, the names on the disk that `ignoring` does not leave
+    /// out are the block's, the cache vouches for every file of the block and its kind is
+    /// the one the base gives, every subdirectory of the block is a directory, and the
+    /// ignore file, read as `ignore`, holds what the block recorded.
+    fn level_again(
+        &self,
+        job: &DirJob,
+        listing: &Listing,
+        ignoring: &Ignoring,
+        ignore: Option<&IgnoreRead>,
+    ) -> Option<Level> {
+        let (old, token) = (self.old?, job.token?);
+        if !job.in_base {
+            return None;
+        }
+        let block = old.block(job.dir.as_ref())?;
+        if StatCache::token(&block) != Some(token) {
+            return None;
+        }
+        let (settle, bug) = (self.options.settle(), self.options.bug);
+        let mut recorded = old.entries(&block).peekable();
+        let mut level = Level {
+            block,
+            entries: 0,
+            trusted: 0,
+            excluded: 0,
+        };
+        for (index, (os_name, found)) in listing.entries.iter().enumerate() {
+            if self.is_admin(job.dir.as_ref(), os_name) {
+                continue;
+            }
+            level.entries += 1;
+            let name = os_name.as_encoded_bytes();
+            // A name of the base before this one is gone from the disk.
+            if recorded.peek().is_some_and(|(at, _)| *at < name) {
+                return None;
+            }
+            match recorded.next_if(|(at, _)| *at == name) {
+                Some((_, Record::Dir(_))) => {
+                    if found.kind != EntryKind::Dir {
+                        return None;
+                    }
+                }
+                Some((_, Record::File { entry, base })) => {
+                    let base = base?;
+                    if let Some(read) = ignore.filter(|read| read.index == index) {
+                        if !holds(read, &entry, base) {
+                            return None;
+                        }
+                    } else {
+                        let stat = Stat::from(found);
+                        if !entry.vouches_for(&stat, listing.modified, settle, bug)
+                            || kind_of(entry.link, found.executable, Some(base)) != base
+                        {
+                            return None;
+                        }
+                        level.trusted += 1;
+                    }
+                }
+                // A name the base lacks: left out, or the directory is not level.
+                None => {
+                    let path = name_of(os_name)
+                        .ok()
+                        .and_then(|name| child(job.dir.as_ref(), &name).ok())?;
+                    let is_dir = found.kind == EntryKind::Dir;
+                    if !self.leaves_out(&path, is_dir, ignoring) {
+                        return None;
+                    }
+                    level.excluded += 1;
+                }
+            }
+        }
+        // Names of the base gone from the disk.
+        if recorded.next().is_some() {
+            return None;
+        }
+        Some(level)
+    }
+
+    /// Every file of the base under `dir`, which `listed` lists, is removed.
     fn removed(
         &mut self,
         dir: &RepoPath,
-        fetched: Fetched<B::Error>,
+        listed: Result<Vec<(Name, BaseEntry)>, B::Error>,
         next: &mut Vec<Job>,
     ) -> Result<(), StatusError<B::Error>> {
-        let listed = fetched.base.map_err(StatusError::Base)?;
+        let listed = listed.map_err(StatusError::Base)?;
+        self.status.stats.base_dirs += 1;
         for (name, entry) in listed {
             let path = match child(Some(dir), &name) {
                 Ok(path) => path,
@@ -594,27 +865,116 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             };
             match entry {
                 BaseEntry::File(was) => self.status.changes.push(Change::Removed { path, was }),
-                BaseEntry::Dir => next.push(Job::Removed(path)),
+                BaseEntry::Dir(token) => next.push(Job::Removed { dir: path, token }),
             }
         }
         Ok(())
     }
 
-    /// Scans the directory `dir`, at `sys` on the disk, against the base's, as `fetched`
-    /// lists both, leaving out what `ignoring` and the filter leave out.
+    /// Scans a directory on the disk, as `fetched` read it: level again, or judged entry by
+    /// entry against the base's.
     async fn dir(
         &mut self,
-        dir: Option<RepoPath>,
-        sys: &Path,
-        ignoring: Ignoring,
-        fetched: Fetched<B::Error>,
+        fetched: DirFetched<B::Error>,
         next: &mut Vec<Job>,
     ) -> Result<(), StatusError<B::Error>> {
-        let in_base = fetched.base.map_err(StatusError::Base)?;
-        let listing = fetched.disk.map_err(|error| StatusError::Io {
-            path: sys.to_path_buf(),
+        let DirFetched {
+            job,
+            disk,
+            ignore,
+            ignoring,
+            level,
+            base,
+            listed,
+        } = fetched;
+        let in_base = base.map_err(StatusError::Base)?;
+        let listing = disk.map_err(|error| StatusError::Io {
+            path: job.sys.clone(),
             error,
         })?;
+        let ignore = ignore
+            .transpose()
+            .map_err(|(path, error)| StatusError::Io { path, error })?;
+        self.status.stats.base_dirs += u64::from(listed);
+        if let Some(read) = &ignore {
+            self.status.stats.ignore_files += 1;
+            if let Found::Read(reading) = &read.found {
+                self.status.stats.retries += reading.retries;
+            }
+        }
+        match (level, listing) {
+            (Some(level), Some(_)) => {
+                // Its ignore file was read, as it is in a directory judged entry by entry.
+                if let Some(IgnoreRead {
+                    found: Found::Read(_),
+                    ..
+                }) = ignore
+                {
+                    self.status.stats.read += 1;
+                }
+                self.level(&job, &level, &ignoring, next);
+                Ok(())
+            }
+            (_, listing) => {
+                self.judge_dir(job, listing, in_base, ignore, ignoring, next)
+                    .await
+            }
+        }
+    }
+
+    /// The directory of `job` is level with the base again, as `level` found it: its block
+    /// is copied, and its subdirectories scanned with the tokens it records.
+    fn level(&mut self, job: &DirJob, level: &Level, ignoring: &Ignoring, next: &mut Vec<Job>) {
+        let stats = &mut self.status.stats;
+        stats.dirs += 1;
+        stats.entries += level.entries;
+        stats.trusted += level.trusted;
+        stats.excluded += level.excluded;
+        stats.level += 1;
+        let Some(old) = self.old else {
+            return;
+        };
+        self.writer.copy(old, &level.block);
+        for (name, record) in old.entries(&level.block) {
+            let Record::Dir(token) = record else {
+                continue;
+            };
+            let Some(name) = std::str::from_utf8(name)
+                .ok()
+                .and_then(|name| Name::new(name).ok())
+            else {
+                continue;
+            };
+            let Ok(path) = child(job.dir.as_ref(), &name) else {
+                continue;
+            };
+            next.push(Job::Dir(DirJob {
+                sys: job.sys.join(name.as_str()),
+                in_base: true,
+                token: Some(token),
+                ignoring: ignoring_below(ignoring, &path, true),
+                dir: Some(path),
+            }));
+        }
+    }
+
+    /// Judges the directory of `job` entry by entry: on the disk as `listing` lists it,
+    /// against the base's as `in_base` lists it, with its ignore file read as `ignore`, and
+    /// `ignoring` leaving out what it leaves out. Then writes its new block.
+    async fn judge_dir(
+        &mut self,
+        job: DirJob,
+        listing: Option<Listing>,
+        in_base: Vec<(Name, BaseEntry)>,
+        ignore: Option<IgnoreRead>,
+        ignoring: Ignoring,
+        next: &mut Vec<Job>,
+    ) -> Result<(), StatusError<B::Error>> {
+        let DirJob {
+            dir, sys, token, ..
+        } = job;
+        let (changes, problems) = (self.status.changes.len(), self.status.problems.len());
+        let present = listing.is_some();
         let (dir_modified, on_disk) = match listing {
             Some(listing) => {
                 self.status.stats.dirs += 1;
@@ -622,40 +982,32 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             }
             None => (None, Vec::new()),
         };
-
-        let mut disk: BTreeMap<Name, (OsString, Metadata)> = BTreeMap::new();
-        for (os_name, found) in on_disk {
-            if self.is_admin(dir.as_ref(), &os_name) {
-                continue;
-            }
-            self.status.stats.entries += 1;
-            match name_of(&os_name) {
-                Ok(name) => {
-                    disk.insert(name, (os_name, found));
-                }
-                Err(kind) => self.problem(Problem {
-                    dir: dir.clone(),
-                    name: os_name,
-                    kind,
-                }),
-            }
-        }
-        let mut base: BTreeMap<Name, BaseEntry> = in_base
+        let disk = self.disk_names(dir.as_ref(), on_disk);
+        let base: Vec<(Name, BaseEntry)> = in_base
             .into_iter()
             .filter(|(name, _)| !self.is_admin(dir.as_ref(), OsStr::new(name.as_str())))
             .collect();
-        let names: BTreeSet<Name> = disk.keys().chain(base.keys()).cloned().collect();
         // The ignore file first, before any entry is judged.
-        let (ignoring, mut own) = match ignoring {
-            Ignoring::Rules(up) => self.ignore_file(dir.as_ref(), sys, &disk, up).await?,
-            Ignoring::Everything => (Ignoring::Everything, None),
-        };
+        let mut own = ignore.map(|read| {
+            if let Some(problem) = read.problem {
+                self.problem(Problem::at(&read.path, problem));
+            }
+            (read.name, read.found)
+        });
 
+        let old = self.old;
+        let old_block = old.and_then(|old| old.block(dir.as_ref()));
+        let mut recorded = old.zip(old_block).map(|(old, block)| old.entries(&block));
+        let mut work = DirWork::default();
         // The files to read, read at the same time once every entry is judged.
         let mut pending = Vec::new();
-        for name in names {
-            let was = base.remove(&name);
-            let found = disk.remove(&name);
+        for (name, was, found) in merged(base, disk) {
+            let record = recorded
+                .as_mut()
+                .and_then(|recorded| recorded.seek(name.as_str().as_bytes()));
+            if let Some(BaseEntry::Dir(token)) = was {
+                work.subdirs.push((name.clone(), token));
+            }
             let path = match child(dir.as_ref(), &name) {
                 Ok(path) => path,
                 Err(error) => {
@@ -676,11 +1028,107 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                         dir_modified,
                     };
                     let ready = own.take_if(|(own, _)| *own == name).map(|(_, read)| read);
-                    pending.extend(self.entry(at, was, &found, &ignoring, ready, next).await?);
+                    let judged = self
+                        .entry(
+                            at, name, was, &found, &ignoring, ready, record, next, &mut work,
+                        )
+                        .await;
+                    pending.extend(judged?);
                 }
             }
         }
-        self.read_pending(pending, &ignoring, next).await
+        self.read_pending(pending, &ignoring, next, &mut work)
+            .await?;
+        // Level: no change and no problem among its own entries, every directory of the base
+        // a directory, and every other name left out.
+        let level = present
+            && self.status.changes.len() == changes
+            && self.status.problems.len() == problems
+            && next
+                .iter()
+                .all(|job| matches!(job, Job::Dir(DirJob { in_base: true, .. })));
+        self.write_block(dir.as_ref(), token, level, work, old_block);
+        Ok(())
+    }
+
+    /// The entries of the directory `dir` that `on_disk` lists, the administrative directory
+    /// apart, by name, sorted; a name that can't be one is a problem.
+    fn disk_names(
+        &mut self,
+        dir: Option<&RepoPath>,
+        on_disk: Vec<(OsString, Metadata)>,
+    ) -> Vec<(Name, OsString, Metadata)> {
+        let mut disk = Vec::with_capacity(on_disk.len());
+        for (os_name, found) in on_disk {
+            if self.is_admin(dir, &os_name) {
+                continue;
+            }
+            self.status.stats.entries += 1;
+            match name_of(&os_name) {
+                Ok(name) => disk.push((name, os_name, found)),
+                Err(kind) => self.problem(Problem {
+                    dir: dir.cloned(),
+                    name: os_name,
+                    kind,
+                }),
+            }
+        }
+        disk
+    }
+
+    /// Writes the new block of the directory `dir`, judged entry by entry into `work`,
+    /// found `level` with the base whose token for it is `token`; `old_block` was its block.
+    fn write_block(
+        &mut self,
+        dir: Option<&RepoPath>,
+        token: Option<Token>,
+        level: bool,
+        mut work: DirWork,
+        old_block: Option<Block>,
+    ) {
+        if !work.entries.is_sorted_by(|a, b| a.0 < b.0) {
+            work.entries.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        let complete = work.subdirs.iter().all(|(_, token)| token.is_some());
+        let token = if self.options.is_against_head() {
+            token.filter(|_| level && complete)
+        } else {
+            // Not the head: the block keeps what it recorded of the head, token and all, if
+            // its entries are the same.
+            if let (Some(old), Some(block)) = (self.old, old_block)
+                && StatCache::token(&block).is_some()
+                && same_entries(old, &block, &work.entries)
+            {
+                self.writer.copy(old, &block);
+                return;
+            }
+            None
+        };
+        let mut items = Vec::with_capacity(work.entries.len() + work.subdirs.len());
+        let mut subdirs = work
+            .subdirs
+            .iter()
+            .filter(|_| token.is_some())
+            .filter_map(|(name, token)| Some((name, (*token)?)))
+            .peekable();
+        for (name, entry, base) in &work.entries {
+            while let Some((dir, token)) = subdirs.next_if(|(dir, _)| *dir < name) {
+                items.push(Item::Dir {
+                    name: dir.as_str(),
+                    token,
+                });
+            }
+            items.push(Item::File {
+                name: name.as_str(),
+                entry: *entry,
+                base: *base,
+            });
+        }
+        items.extend(subdirs.map(|(dir, token)| Item::Dir {
+            name: dir.as_str(),
+            token,
+        }));
+        self.writer.write(dir, token, &items);
     }
 
     /// Reads the files of `pending`, up to [`READ_AT_ONCE`] at the same time and as many as
@@ -691,6 +1139,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         pending: Vec<Pending>,
         ignoring: &Ignoring,
         next: &mut Vec<Job>,
+        work: &mut DirWork,
     ) -> Result<(), StatusError<B::Error>> {
         let (env, budget) = (self.env, self.options.read_budget());
         let mut pending = pending.into_iter().peekable();
@@ -723,7 +1172,12 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 if let Found::Read(reading) = &reading {
                     self.status.stats.retries += reading.retries;
                 }
-                self.judge(file.at, file.was, reading, ignoring, next, true);
+                let judged = Judged {
+                    at: file.at,
+                    name: file.name,
+                    was: file.was,
+                };
+                self.judge(judged, reading, ignoring, next, Source::Batch, work);
             }
         }
         Ok(())
@@ -789,74 +1243,6 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             .then_some(time)
     }
 
-    /// Reads the ignore file of the directory `dir`, at `sys`, if `disk` lists one that is a
-    /// regular file: what leaves out the entries of the directory, the rules `up` of the
-    /// directories above with its own, and what reading it found, which is also its status.
-    async fn ignore_file(
-        &mut self,
-        dir: Option<&RepoPath>,
-        sys: &Path,
-        disk: &BTreeMap<Name, (OsString, Metadata)>,
-        up: Option<Arc<Rules>>,
-    ) -> Result<(Ignoring, Option<(Name, Found)>), StatusError<B::Error>> {
-        let listed = self
-            .options
-            .ignore_file()
-            .and_then(|name| disk.get_key_value(name));
-        let Some((name, (os_name, found))) = listed else {
-            return Ok((Ignoring::Rules(up), None));
-        };
-        // A link or a directory of that name applies nothing.
-        let path = match child(dir, name) {
-            Ok(path) if found.kind == EntryKind::File => path,
-            _ => return Ok((Ignoring::Rules(up), None)),
-        };
-        let at = sys.join(os_name);
-        let reading = read(self.env, &at, EntryKind::File)
-            .await
-            .map_err(|error| StatusError::Io { path: at, error })?;
-        self.status.stats.ignore_files += 1;
-        if let Found::Read(reading) = &reading {
-            self.status.stats.retries += reading.retries;
-        }
-        let patterns = self.patterns(&path, &reading);
-        let rules = if patterns.is_empty() {
-            up
-        } else {
-            Some(Arc::new(Rules {
-                dir: dir.cloned(),
-                patterns,
-                up,
-            }))
-        };
-        Ok((Ignoring::Rules(rules), Some((name.clone(), reading))))
-    }
-
-    /// The patterns of the ignore file at `path`, from what reading it `found`. One that
-    /// can't be applied is a problem, and applies nothing.
-    fn patterns(&mut self, path: &RepoPath, found: &Found) -> Patterns {
-        let kind = match found {
-            Found::Read(reading) if !reading.link => {
-                let size = reading.bytes.len() as u64;
-                if size > ignore::MAX_LEN {
-                    ProblemKind::IgnoreTooLarge { size }
-                } else if let Ok(text) = std::str::from_utf8(&reading.bytes) {
-                    return Patterns::parse(text);
-                } else {
-                    ProblemKind::IgnoreNotUtf8
-                }
-            }
-            // Too large to be read at all.
-            Found::Problem(ProblemKind::TooLarge { size }) => {
-                ProblemKind::IgnoreTooLarge { size: *size }
-            }
-            // Gone, no longer a regular file, or never holding still: no file to apply.
-            _ => return Patterns::default(),
-        };
-        self.problem(Problem::at(path, kind));
-        Patterns::default()
-    }
-
     /// Whether the entry at `path`, which the base lacks, is left out, by the ignore files or
     /// by the filter.
     fn leaves_out(&self, path: &RepoPath, is_dir: bool, ignoring: &Ignoring) -> bool {
@@ -872,22 +1258,30 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
     fn only_in_base(&mut self, path: RepoPath, was: Option<BaseEntry>, next: &mut Vec<Job>) {
         match was {
             Some(BaseEntry::File(was)) => self.status.changes.push(Change::Removed { path, was }),
-            Some(BaseEntry::Dir) => next.push(Job::Removed(path)),
+            Some(BaseEntry::Dir(token)) => next.push(Job::Removed { dir: path, token }),
             None => {}
         }
     }
 
-    /// The disk has what `found` describes at `at`, and the base `was`; `ignoring` applies
-    /// in its directory. `ready` is what reading it found already, for an ignore file. A file
-    /// that must be read is given back, to read with the others of its directory.
+    /// The disk has what `found` describes at `at`, named `name`, and the base `was`;
+    /// `ignoring` applies in its directory. `ready` is what reading it found already, for an
+    /// ignore file; `record` is what the old cache recorded of it. A file that must be read
+    /// is given back, to read with the others of its directory.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the entry, what the base, the disk and the cache say of it, and where it goes"
+    )]
     async fn entry(
         &mut self,
         at: Here,
+        name: Name,
         was: Option<BaseEntry>,
         found: &Metadata,
         ignoring: &Ignoring,
         ready: Option<Found>,
+        record: Option<Record>,
         next: &mut Vec<Job>,
+        work: &mut DirWork,
     ) -> Result<Option<Pending>, StatusError<B::Error>> {
         let is_dir = found.kind == EntryKind::Dir;
         let left_out = if was.is_none() {
@@ -907,10 +1301,15 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 kind = EntryKind::Dir;
             }
         }
+        let old = match record {
+            Some(Record::File { entry, .. }) => Some(entry),
+            Some(Record::Dir(_)) | None => None,
+        };
         match kind {
             EntryKind::Dir => self.disk_dir(at, was, ignoring, next),
             EntryKind::File | EntryKind::Symlink => {
-                return Ok(self.file(at, was, found, ignoring, ready, next));
+                let judged = Judged { at, name, was };
+                return Ok(self.file(judged, found, ignoring, ready, old, next, work));
             }
             EntryKind::Other => self.special(&at.path, was, next),
         }
@@ -932,67 +1331,87 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 was,
             });
         }
-        let in_base = was == Some(BaseEntry::Dir);
+        let (in_base, token) = match was {
+            Some(BaseEntry::Dir(token)) => (true, token),
+            _ => (false, None),
+        };
         // A path that the base holds is never left out; but if the ignore files leave out
         // the directory, they leave out everything below it that the base lacks.
-        let below = match ignoring {
-            Ignoring::Rules(rules)
-                if was.is_none() || !ignores(rules.as_deref(), &at.path, true) =>
-            {
-                Ignoring::Rules(rules.clone())
-            }
-            _ => Ignoring::Everything,
+        let below = match was {
+            None => ignoring_below(ignoring, &at.path, false),
+            Some(_) => ignoring_below(ignoring, &at.path, true),
         };
         if !in_base && matches!(below, Ignoring::Everything) {
             // Nothing of the base is below it: it would all be left out.
             self.status.stats.excluded += 1;
             return;
         }
-        next.push(Job::Dir {
+        next.push(Job::Dir(DirJob {
             dir: Some(at.path),
             sys: at.sys,
             in_base,
+            token,
             ignoring: below,
-        });
+        }));
     }
 
     /// The disk has something at `path` that can't be tracked, and the base `was`.
     fn special(&mut self, path: &RepoPath, was: Option<BaseEntry>, next: &mut Vec<Job>) {
         self.problem(Problem::at(path, ProblemKind::Special));
-        if was == Some(BaseEntry::Dir) {
-            next.push(Job::Removed(path.clone()));
+        if let Some(BaseEntry::Dir(token)) = was {
+            next.push(Job::Removed {
+                dir: path.clone(),
+                token,
+            });
         }
     }
 
-    /// The disk has a file or a link at `at`, which `found` describes, and the base `was`;
+    /// The disk has a file or a link where `judged` says, which `found` describes;
     /// `ignoring` applies in its directory. `ready` is what reading it found already, for an
-    /// ignore file: then it is neither taken from the cache nor read again. A file that the
-    /// cache does not vouch for is given back, to be read.
+    /// ignore file: then it is neither taken from the cache nor read again. `old` is its
+    /// entry in the old cache. A file that the cache does not vouch for is given back, to be
+    /// read.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the file, what the disk and the cache say of it, and where it goes"
+    )]
     fn file(
         &mut self,
-        at: Here,
-        was: Option<BaseEntry>,
+        judged: Judged,
         found: &Metadata,
         ignoring: &Ignoring,
         ready: Option<Found>,
+        old: Option<Entry>,
         next: &mut Vec<Job>,
+        work: &mut DirWork,
     ) -> Option<Pending> {
         if let Some(reading) = ready {
             // Read before its directory's other files, and never trusted: no clock for it.
-            self.judge(at, was, reading, ignoring, next, false);
+            self.judge(
+                judged,
+                reading,
+                ignoring,
+                next,
+                Source::IgnoreFile(old),
+                work,
+            );
             return None;
         }
+        let Judged { at, name, was } = judged;
         let is_link = found.kind == EntryKind::Symlink;
         if !is_link && found.len > u64::from(MAX_PAYLOAD_LEN) {
             let kind = ProblemKind::TooLarge { size: found.len };
             self.problem(Problem::at(&at.path, kind));
-            if was == Some(BaseEntry::Dir) {
-                next.push(Job::Removed(at.path));
+            if let Some(BaseEntry::Dir(token)) = was {
+                next.push(Job::Removed {
+                    dir: at.path,
+                    token,
+                });
             }
             return None;
         }
         let settle = self.options.settle();
-        if let Some(entry) = self.cache.and_then(|cache| cache.get(&at.path))
+        if let Some(entry) = old
             && entry.vouches_for(
                 &Stat::from(found),
                 at.dir_modified,
@@ -1000,19 +1419,19 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 self.options.bug,
             )
         {
-            let entry = *entry;
             self.status.stats.trusted += 1;
             let now = FileState {
                 content: entry.content,
                 size: entry.size,
                 kind: kind_of(entry.link, found.executable, base_kind(was)),
             };
-            self.entries.insert(at.path.clone(), entry);
+            work.entries.push((name, entry, base_kind(was)));
             self.compare(at.path, was, Some(now), next);
             return None;
         }
         Some(Pending {
             at,
+            name,
             was,
             kind: found.kind,
             len: found.len,
@@ -1021,18 +1440,18 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         })
     }
 
-    /// The disk has a file or a link at `at`, which reading found as `reading`, and the base
-    /// `was`; `ignoring` applies in its directory. `may_clock` says whether the reading may
-    /// record the file system's clock, if one was taken before it.
+    /// The disk has a file or a link where `judged` says, which reading found as `reading`;
+    /// `ignoring` applies in its directory. `source` says why it was read: see [`Source`].
     fn judge(
         &mut self,
-        at: Here,
-        was: Option<BaseEntry>,
+        judged: Judged,
         reading: Found,
         ignoring: &Ignoring,
         next: &mut Vec<Job>,
-        may_clock: bool,
+        source: Source,
+        work: &mut DirWork,
     ) {
+        let Judged { at, name, was } = judged;
         let base_kind = base_kind(was);
         match reading {
             Found::Read(reading) => {
@@ -1049,18 +1468,31 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                     checked: reading.checked,
                     clock: None,
                 };
-                if may_clock {
-                    entry.clock = self.clock_for(&entry, reading.file_system, at.dir_modified);
-                    self.clocked |= entry.clock.is_some();
+                match source {
+                    // An ignore file read again, the same as before.
+                    Source::IgnoreFile(Some(old))
+                        if old.stat() == entry.stat()
+                            && (old.content, old.size) == (entry.content, entry.size) =>
+                    {
+                        entry = old;
+                    }
+                    Source::IgnoreFile(_) => {}
+                    Source::Batch => {
+                        entry.clock = self.clock_for(&entry, reading.file_system, at.dir_modified);
+                        self.clocked |= entry.clock.is_some();
+                    }
                 }
-                self.entries.insert(at.path.clone(), entry);
+                work.entries.push((name, entry, base_kind));
                 self.compare(at.path, was, Some(now), next);
             }
             Found::Gone => self.compare(at.path, was, None, next),
             Found::Problem(kind) => {
                 self.problem(Problem::at(&at.path, kind));
-                if was == Some(BaseEntry::Dir) {
-                    next.push(Job::Removed(at.path));
+                if let Some(BaseEntry::Dir(token)) = was {
+                    next.push(Job::Removed {
+                        dir: at.path,
+                        token,
+                    });
                 }
             }
             // Judged again, as the directory it is now.
@@ -1088,8 +1520,11 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                 Some(Change::Modified { path, was, now })
             }
             (Some(BaseEntry::File(was)), None) => Some(Change::Removed { path, was }),
-            (Some(BaseEntry::Dir), now) => {
-                next.push(Job::Removed(path.clone()));
+            (Some(BaseEntry::Dir(token)), now) => {
+                next.push(Job::Removed {
+                    dir: path.clone(),
+                    token,
+                });
                 now.map(|now| Change::Added { path, now })
             }
             (None, Some(now)) => Some(Change::Added { path, now }),
@@ -1097,6 +1532,111 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         };
         self.status.changes.extend(change);
     }
+}
+
+/// A name of a directory, with what the base holds there, and what the disk does: its name
+/// as the system gave it, and its metadata.
+type Named = (Name, Option<BaseEntry>, Option<(OsString, Metadata)>);
+
+/// The names of `base` and of `disk`, together, in the order of names: each with what the
+/// base holds there and what the disk does.
+fn merged(
+    mut base: Vec<(Name, BaseEntry)>,
+    mut disk: Vec<(Name, OsString, Metadata)>,
+) -> Vec<Named> {
+    // Both sorted already, but for a base that breaks its word.
+    if !base.is_sorted_by(|a, b| a.0 < b.0) {
+        base.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if !disk.is_sorted_by(|a, b| a.0 < b.0) {
+        disk.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    let mut merged = Vec::with_capacity(base.len().max(disk.len()));
+    let (mut base, mut disk) = (base.into_iter().peekable(), disk.into_iter().peekable());
+    loop {
+        let order = match (base.peek(), disk.peek()) {
+            (None, None) => return merged,
+            (Some((in_base, _)), Some((on_disk, _, _))) => in_base.cmp(on_disk),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+        };
+        let (was, found) = match order {
+            Ordering::Less => (base.next(), None),
+            Ordering::Greater => (None, disk.next()),
+            Ordering::Equal => (base.next(), disk.next()),
+        };
+        let name = match (&was, &found) {
+            (Some((name, _)), _) | (None, Some((name, _, _))) => name.clone(),
+            (None, None) => return merged,
+        };
+        merged.push((
+            name,
+            was.map(|(_, was)| was),
+            found.map(|(_, os_name, found)| (os_name, found)),
+        ));
+    }
+}
+
+/// The patterns of an ignore file, from what reading it `found`, and why they apply
+/// nothing if they can't be applied.
+fn patterns(found: &Found) -> (Patterns, Option<ProblemKind>) {
+    let kind = match found {
+        Found::Read(reading) if !reading.link => {
+            let size = reading.bytes.len() as u64;
+            if size > ignore::MAX_LEN {
+                ProblemKind::IgnoreTooLarge { size }
+            } else if let Ok(text) = std::str::from_utf8(&reading.bytes) {
+                return (Patterns::parse(text), None);
+            } else {
+                ProblemKind::IgnoreNotUtf8
+            }
+        }
+        // Too large to be read at all.
+        Found::Problem(ProblemKind::TooLarge { size }) => {
+            ProblemKind::IgnoreTooLarge { size: *size }
+        }
+        // Gone, no longer a regular file, or never holding still: no file to apply.
+        _ => return (Patterns::default(), None),
+    };
+    (Patterns::default(), Some(kind))
+}
+
+/// Whether the ignore file `read`, read again, holds what `entry` recorded, as a file of
+/// the base of kind `base`, and looks as it did.
+fn holds(read: &IgnoreRead, entry: &Entry, base: FileKind) -> bool {
+    let Found::Read(reading) = &read.found else {
+        return false;
+    };
+    if read.problem.is_some() || reading.link || reading.stat != entry.stat() {
+        return false;
+    }
+    let kind = kind_of(false, reading.executable, Some(base));
+    FileState::of(&reading.bytes, kind)
+        == FileState {
+            content: entry.content,
+            size: entry.size,
+            kind: base,
+        }
+}
+
+/// Whether the entries of `block` in `old` are the files and links of `entries`, and no
+/// other.
+fn same_entries(
+    old: &StatCache,
+    block: &Block,
+    entries: &[(Name, Entry, Option<FileKind>)],
+) -> bool {
+    let mut files = old
+        .entries(block)
+        .filter_map(|(name, record)| match record {
+            Record::File { entry, .. } => Some((name, entry)),
+            Record::Dir(_) => None,
+        });
+    entries.iter().all(|(name, entry, _)| {
+        files
+            .next()
+            .is_some_and(|(at, old)| at == name.as_str().as_bytes() && old == *entry)
+    }) && files.next().is_none()
 }
 
 /// Where an entry is.
@@ -1108,42 +1648,27 @@ struct Here {
     dir_modified: Option<SystemTime>,
 }
 
+/// Why a file or a link was read.
+#[derive(Clone, Copy)]
+enum Source {
+    /// The cache did not vouch for it: it was read with the others of its directory, and
+    /// its entry may record the file system's clock, if one was taken before it.
+    Batch,
+    /// It is the ignore file of its directory, read whatever the cache said, and never with
+    /// the clock: its entry in the old cache, if any, which stays if the file still looks
+    /// the same and holds the same.
+    IgnoreFile(Option<Entry>),
+}
+
+/// A file or a link being judged: where it is, its name, and what the base holds there.
+struct Judged {
+    at: Here,
+    name: Name,
+    was: Option<BaseEntry>,
+}
+
 /// How many directories are listed at the same time, at most.
 const LIST_AT_ONCE: usize = 16;
-
-/// What a job reads before it is judged: the base's listing of its directory (empty if the
-/// base has none there), and the disk's, for a directory on the disk.
-struct Fetched<E> {
-    base: Result<Vec<(Name, BaseEntry)>, E>,
-    disk: io::Result<Option<Listing>>,
-}
-
-/// Reads what `job` needs, from `base` and from the disk of `env`; `follow` is the
-/// deliberate bug that follows links to directories.
-async fn fetch<E: Env, B: BaseTree>(
-    env: &E,
-    base: &B,
-    follow: bool,
-    job: &Job,
-) -> Fetched<B::Error> {
-    match job {
-        Job::Dir {
-            dir, sys, in_base, ..
-        } => {
-            let base = if *in_base {
-                base.list(dir.as_ref()).await
-            } else {
-                Ok(Vec::new())
-            };
-            let disk = list(env, sys, dir.is_none(), follow).await;
-            Fetched { base, disk }
-        }
-        Job::Removed(dir) => Fetched {
-            base: base.list(Some(dir)).await,
-            disk: Ok(None),
-        },
-    }
-}
 
 /// How many files of a directory are read at the same time, at most: enough to keep the
 /// disk and the cores busy, few enough to bound the threads of blocking work. The memory is
@@ -1153,6 +1678,8 @@ const READ_AT_ONCE: usize = 32;
 /// A file or a link that the cache does not vouch for, to read.
 struct Pending {
     at: Here,
+    /// Its name.
+    name: Name,
     /// What the base holds at its path.
     was: Option<BaseEntry>,
     /// What the listing found: a file or a link.
