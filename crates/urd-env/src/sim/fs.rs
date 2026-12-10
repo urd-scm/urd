@@ -141,6 +141,25 @@ impl Fs for SimFs {
         )
     }
 
+    fn sync_fs(&self, path: &Path) -> io::Result<()> {
+        self.host.disk(
+            Cost::Sync,
+            || format!("sync_fs {}", path.display()),
+            |ctx| {
+                if !ctx.disk.syncs_file_systems() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "this simulated system has no call that syncs a whole file system",
+                    ));
+                }
+                let point = ctx.disk.sync_fs(path)?;
+                ctx.inject_sync()?;
+                ctx.sync(point);
+                Ok(())
+            },
+        )
+    }
+
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
         self.host.disk(
             Cost::Plain,
@@ -217,6 +236,29 @@ impl Fs for SimFs {
             node,
             number,
         }))
+    }
+}
+
+impl SimFs {
+    /// Makes the empty directory at `dir` the root of a file system of its own, as if one
+    /// were mounted there, for a test of code that tells file systems apart: the directory
+    /// and everything made below it tell another
+    /// [`Metadata::file_system`](crate::Metadata::file_system), and a rename into it or out
+    /// of it fails with [`io::ErrorKind::CrossesDevices`]. It shares the disk's clock and
+    /// syncs: [`Fs::sync_fs`] of either syncs both. It stays so across crashes, for as long
+    /// as the directory exists.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::NotFound`] if nothing is at `dir`,
+    /// [`io::ErrorKind::NotADirectory`] if it is not a directory, and
+    /// [`io::ErrorKind::DirectoryNotEmpty`] if it holds anything.
+    pub fn mount(&self, dir: &Path) -> io::Result<()> {
+        self.host.disk(
+            Cost::Plain,
+            || format!("mount {}", dir.display()),
+            |ctx| ctx.disk.mount(dir),
+        )
     }
 }
 

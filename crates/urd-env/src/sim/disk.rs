@@ -23,6 +23,10 @@
 //!     of each directory are always those of a prefix of its changes. A rename between two
 //!     directories touches both. A directory moved to another directory touches every
 //!     directory: see [`DirSync::Own`] for why.
+//! - [`Fs::sync_fs`](crate::Fs::sync_fs) makes durable every change of the disk made before
+//!   it, in both modes: every file's operations so far, and every change of the journal so
+//!   far. It covers the whole disk, every file system mounted in it included (see "File
+//!   systems" below).
 //! - A sync takes effect when it **returns**: outside blocking work, at once. Inside
 //!   [`Env::blocking`](crate::Env::blocking) work, the operations happen one after the
 //!   other while the work sleeps its disk time, each taking the latency drawn for it, and a
@@ -103,6 +107,14 @@
 //! keeps while it exists, through every change and every crash it survives. Numbers are
 //! never given twice, even after a crash: a node that a crash lost leaves its number unused.
 //!
+//! # File systems
+//!
+//! The disk is one file system ([`Metadata::file_system`]), told by the number of its disk.
+//! A test may make an empty directory the root of another, as if one were mounted there
+//! ([`Disk::mount`]): the directory and everything made below it tell that one, and a rename
+//! can't move an entry across. Every file system of a disk shares its clock, its journal and
+//! its syncs: a sync of one is a sync of all.
+//!
 //! # Paths
 //!
 //! Paths start at the root, and have no `..`. A link's target may be relative to the link's
@@ -118,7 +130,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::rng::SimRng;
-use crate::{EntryKind, FileId, Metadata};
+use crate::{EntryKind, FileId, FileSystemId, Metadata};
 
 /// The unit of a torn write: a crash keeps or loses each sector of a write.
 pub const SECTOR_SIZE: u64 = 512;
@@ -359,6 +371,18 @@ pub(crate) enum SyncPoint {
     /// In [`DirSync::Own`], the changes that touch the directory `dir` and whose sequence
     /// number is below `before`, with every change they need (see [`Disk::covered`]).
     Dir { dir: NodeId, before: u64 },
+    /// Every change of the disk, to files and to the journal, made by an operation whose
+    /// number is below `before`: a sync of the whole file system.
+    Everything { before: u64 },
+}
+
+/// What the syncs of a disk do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Syncs {
+    /// What a sync of a directory makes durable.
+    pub(crate) dir: DirSync,
+    /// Whether a sync of a whole file system is supported.
+    pub(crate) file_system: bool,
 }
 
 struct DirNode {
@@ -498,9 +522,17 @@ pub(crate) struct Disk {
     granularity: Duration,
     /// Whether files have an executable bit, as on Unix, or none, as on Windows.
     executable_bit: bool,
-    /// The number of the disk, in the ids of its nodes; none if its file system gives no
-    /// ids.
-    device: Option<u64>,
+    /// The number of the disk, in the ids of its nodes and of its file systems.
+    device: u64,
+    /// Whether its file system gives ids to its nodes.
+    file_ids: bool,
+    /// Whether a sync of a whole file system is supported.
+    sync_fs: bool,
+    /// The nodes that are on another file system than the disk's own, and the number of
+    /// that file system: see [`Disk::mount`].
+    mounted: BTreeMap<NodeId, u64>,
+    /// How many file systems were mounted.
+    mounts: u64,
 }
 
 fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
@@ -613,15 +645,16 @@ fn round_down(time: SystemTime, granularity: Duration) -> SystemTime {
 }
 
 impl Disk {
-    /// An empty disk, made at `now`, whose times are rounded down to `granularity`, whose
-    /// files have an executable bit if `executable_bit`, ids that carry `device` if it is
-    /// given, and whose directory syncs are `dir_sync`.
+    /// An empty disk numbered `device`, made at `now`, whose times are rounded down to
+    /// `granularity`, whose files have an executable bit if `executable_bit` and ids if
+    /// `file_ids`, and whose syncs do what `syncs` says.
     pub(crate) fn new(
         now: SystemTime,
         granularity: Duration,
         executable_bit: bool,
-        device: Option<u64>,
-        dir_sync: DirSync,
+        device: u64,
+        file_ids: bool,
+        syncs: Syncs,
     ) -> Self {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT, Node::Dir(DirNode::new(round_down(now, granularity))));
@@ -631,12 +664,16 @@ impl Disk {
             journal: Vec::new(),
             journal_consumed: 0,
             next_seq: 0,
-            dir_sync,
+            dir_sync: syncs.dir,
             number: 0,
             now,
             granularity,
             executable_bit,
             device,
+            file_ids,
+            sync_fs: syncs.file_system,
+            mounted: BTreeMap::new(),
+            mounts: 0,
         }
     }
 
@@ -822,10 +859,14 @@ impl Disk {
         }
     }
 
-    /// Links a new node as `name` in `dir`, in the live tree and the journal.
+    /// Links a new node as `name` in `dir`, in the live tree and the journal. It is on the
+    /// file system of `dir`.
     fn link(&mut self, dir: NodeId, name: OsString, node: Node) -> io::Result<NodeId> {
         self.dir(dir)?;
         let id = self.new_node(node);
+        if let Some(&mounted) = self.mounted.get(&dir) {
+            self.mounted.insert(id, mounted);
+        }
         self.dir_mut(dir)?.live.insert(name.clone(), id);
         self.touch_dir(dir);
         self.log(MetaOp::Link {
@@ -972,6 +1013,12 @@ impl Disk {
         if from_dir == to_dir && from_name == to_name {
             return Ok(());
         }
+        if self.mounted.get(&node) != self.mounted.get(&to_dir) {
+            return Err(error(
+                io::ErrorKind::CrossesDevices,
+                "a rename can't move an entry to another file system",
+            ));
+        }
         if let Some(&target) = self.dir(to_dir)?.live.get(&to_name) {
             if self.is_dir(target) {
                 return Err(error(
@@ -1060,35 +1107,72 @@ impl Disk {
 
     /// The id that the node `id` shows, if the disk gives ids.
     fn id_of(&self, id: NodeId) -> Option<FileId> {
-        self.device.map(|device| FileId::new(device, id))
+        self.file_ids.then(|| FileId::new(self.device, id))
+    }
+
+    /// The file system the node `id` is on: the disk's own, numbered 0, or one mounted in
+    /// it, each with the disk's number.
+    fn file_system_of(&self, id: NodeId) -> FileSystemId {
+        let mounted = self.mounted.get(&id).copied().unwrap_or(0);
+        FileSystemId::new(self.device << 32 | mounted)
     }
 
     /// What the node `id` is.
     pub(crate) fn describe(&self, id: NodeId) -> io::Result<Metadata> {
-        Ok(match self.nodes.get(&id) {
-            Some(Node::File(file)) => Metadata {
-                kind: EntryKind::File,
-                len: file.live.len() as u64,
-                modified: file.modified,
-                executable: self.executable_bit.then_some(file.executable),
-                id: self.id_of(id),
-            },
-            Some(Node::Dir(dir)) => Metadata {
-                kind: EntryKind::Dir,
-                len: 0,
-                modified: dir.modified,
-                executable: None,
-                id: self.id_of(id),
-            },
+        let (kind, len, modified, executable) = match self.nodes.get(&id) {
+            Some(Node::File(file)) => (
+                EntryKind::File,
+                file.live.len() as u64,
+                file.modified,
+                self.executable_bit.then_some(file.executable),
+            ),
+            Some(Node::Dir(dir)) => (EntryKind::Dir, 0, dir.modified, None),
             // The length of the target, as on Unix.
-            Some(Node::Symlink(link)) => Metadata {
-                kind: EntryKind::Symlink,
-                len: link.target.as_os_str().len() as u64,
-                modified: link.modified,
-                executable: None,
-                id: self.id_of(id),
-            },
+            Some(Node::Symlink(link)) => (
+                EntryKind::Symlink,
+                link.target.as_os_str().len() as u64,
+                link.modified,
+                None,
+            ),
             None => return Err(error(io::ErrorKind::NotFound, "no such file")),
+        };
+        Ok(Metadata {
+            kind,
+            len,
+            modified,
+            executable,
+            id: self.id_of(id),
+            file_system: Some(self.file_system_of(id)),
+        })
+    }
+
+    /// Makes the empty directory at `path` the root of a file system of its own, as if one
+    /// were mounted there: it, and everything made below it, tell another file system, and
+    /// a rename can't move an entry into it or out of it.
+    pub(crate) fn mount(&mut self, path: &Path) -> io::Result<()> {
+        let id = self.lookup(path)?;
+        if !self.dir(id)?.live.is_empty() {
+            return Err(error(
+                io::ErrorKind::DirectoryNotEmpty,
+                "only an empty directory becomes a file system of its own",
+            ));
+        }
+        self.mounts += 1;
+        self.mounted.insert(id, self.mounts);
+        Ok(())
+    }
+
+    /// Whether a sync of a whole file system is supported.
+    pub(crate) fn syncs_file_systems(&self) -> bool {
+        self.sync_fs
+    }
+
+    /// The sync of the whole file system that holds `path`: every change made before it, on
+    /// every file system of the disk.
+    pub(crate) fn sync_fs(&self, path: &Path) -> io::Result<SyncPoint> {
+        self.lookup(path)?;
+        Ok(SyncPoint::Everything {
+            before: self.number,
         })
     }
 
@@ -1229,6 +1313,43 @@ impl Disk {
                 }
                 self.journal_consumed += made.len() as u64;
                 self.collect_garbage();
+            }
+            SyncPoint::Everything { before } => {
+                // Operations are numbered in the order they were made: what came before is a
+                // prefix of each file's pending operations, and of the journal.
+                for node in self.nodes.values_mut() {
+                    let Node::File(FileNode {
+                        durable,
+                        pending,
+                        consumed,
+                        durable_modified,
+                        ..
+                    }) = node
+                    else {
+                        continue;
+                    };
+                    let count = pending.iter().take_while(|op| op.number < before).count();
+                    for done in pending.drain(..count) {
+                        apply(durable, &done.op);
+                        *durable_modified = done.modified;
+                        made.push(done.number);
+                    }
+                    *consumed += count as u64;
+                }
+                let count = self
+                    .journal
+                    .iter()
+                    .take_while(|change| change.number < before)
+                    .count();
+                let committed: Vec<Logged> = self.journal.drain(..count).collect();
+                for change in &committed {
+                    self.apply_durable(&change.op);
+                    made.push(change.number);
+                }
+                self.journal_consumed += count as u64;
+                self.collect_garbage();
+                made.sort_unstable();
+                made.dedup();
             }
         }
         made
@@ -1638,6 +1759,7 @@ impl Disk {
             }
         }
         self.nodes.retain(|id, _| reachable.contains(id));
+        self.mounted.retain(|id, _| reachable.contains(id));
     }
 }
 

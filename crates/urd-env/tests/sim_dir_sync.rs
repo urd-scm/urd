@@ -456,7 +456,10 @@ fn a_sync_of_the_file_system_keeps_every_change_made_before_it_in_both_modes() {
             );
             let kept = tree.contains_key("/late");
             late.insert(kept);
-            let tree: Tree = tree.into_iter().filter(|(path, _)| path != "/late").collect();
+            let tree: Tree = tree
+                .into_iter()
+                .filter(|(path, _)| path != "/late")
+                .collect();
             assert_eq!(depth(&tree, seed), 4, "{mode:?}, seed {seed}");
         }
         // What came after it is not covered: a crash may lose it.

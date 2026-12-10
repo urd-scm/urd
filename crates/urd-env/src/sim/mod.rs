@@ -117,6 +117,9 @@
 //!   runs on does, but its clocks jump forward when it wakes.
 //! - **Only a power loss changes a boot.** On Windows a logoff changes it too, without
 //!   losing any write.
+//! - **The file systems of a disk share one journal.** A sync of one, by
+//!   [`Fs::sync_fs`](crate::Fs::sync_fs), makes every change of the disk durable, those of
+//!   the others included; a real one syncs its own. Nothing may rely on it.
 //! - **A file's id is never given again**, even after the file is gone. A real file system
 //!   gives a removed file's id to a later file, so a matching id says nothing on its own
 //!   (see [`Metadata::id`](crate::Metadata::id)); here code that wrongly trusts it is never
@@ -145,6 +148,15 @@
 //! the number of the entry on the host's disk. An entry keeps it while it exists, through a
 //! crash too, and no other entry ever gets it. [`SimBuilder::file_ids`] makes disks that give
 //! no ids, as some file systems.
+//!
+//! # File systems
+//!
+//! Each host's disk is a file system of its own
+//! ([`Metadata::file_system`](crate::Metadata::file_system)). [`SimFs::mount`] makes an empty
+//! directory the root of another, so that code that tells file systems apart can be tested;
+//! a rename across fails, as on a real system. The file systems of one disk share its clock
+//! and its syncs. [`Fs::sync_fs`](crate::Fs::sync_fs) syncs the whole disk;
+//! [`SimBuilder::sync_fs`] makes systems that can't, as macOS and Windows.
 
 mod disk;
 mod fs;
@@ -168,7 +180,7 @@ pub use rng::SimRng;
 pub use trace::{Event, EventKind, Trace};
 
 use crate::{Boot, Env};
-use disk::{Cost, Disk, SyncPoint};
+use disk::{Cost, Disk, SyncPoint, Syncs};
 use locks::{Holder, Locks};
 use work::Works;
 
@@ -215,6 +227,8 @@ struct State {
     boot_ids: bool,
     /// Whether the disks give ids to their files.
     file_ids: bool,
+    /// Whether the disks sync a whole file system.
+    sync_fs: bool,
     /// What a sync of a directory makes durable on the disks.
     dir_sync: DirSync,
     hosts: Vec<HostState>,
@@ -696,14 +710,15 @@ pub struct SimBuilder {
     executable_bit: bool,
     boot_ids: bool,
     file_ids: bool,
+    sync_fs: bool,
     dir_sync: DirSync,
 }
 
 impl SimBuilder {
     /// The defaults: a tick of 1 ms, at most 60 simulated seconds for [`Sim::run`], network
     /// latencies of 1 to 5 ms, an epoch of 2026-01-01 00:00:00 UTC, disks with modification
-    /// times to the nanosecond, an executable bit, file ids and one journal for directory
-    /// changes, and systems that tell their boot.
+    /// times to the nanosecond, an executable bit, file ids, one journal for directory
+    /// changes and a sync of the whole file system, and systems that tell their boot.
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
@@ -718,6 +733,7 @@ impl SimBuilder {
             executable_bit: true,
             boot_ids: true,
             file_ids: true,
+            sync_fs: true,
             dir_sync: DirSync::Journal,
         }
     }
@@ -800,6 +816,15 @@ impl SimBuilder {
         self
     }
 
+    /// Whether the disks sync a whole file system ([`Fs::sync_fs`](crate::Fs::sync_fs)), as
+    /// Linux does (the default), or not, as macOS and Windows: then it fails with
+    /// [`io::ErrorKind::Unsupported`], so that a caller's way around it can be tried.
+    #[must_use]
+    pub fn sync_fs(mut self, on: bool) -> Self {
+        self.sync_fs = on;
+        self
+    }
+
     /// What a sync of a directory makes durable on the disks, and so what a crash may undo
     /// of the changes to directories: with [`DirSync::Journal`] (the default), every change
     /// before it, as one ordered journal does; with [`DirSync::Own`], only the changes of
@@ -845,6 +870,7 @@ impl SimBuilder {
             executable_bit: self.executable_bit,
             boot_ids: self.boot_ids,
             file_ids: self.file_ids,
+            sync_fs: self.sync_fs,
             dir_sync: self.dir_sync,
             hosts: Vec::new(),
             trace: Trace::default(),
@@ -910,13 +936,17 @@ impl<'a> Sim<'a> {
         }
         let seed = state.seed;
         // The host's number tells its disk from the others.
-        let device = u64::try_from(state.hosts.len()).ok();
+        let device = u64::try_from(state.hosts.len()).unwrap_or(u64::MAX);
         let disk = Disk::new(
             state.epoch + state.time(),
             state.mtime_granularity,
             state.executable_bit,
-            device.filter(|_| state.file_ids),
-            state.dir_sync,
+            device,
+            state.file_ids,
+            Syncs {
+                dir: state.dir_sync,
+                file_system: state.sync_fs,
+            },
         );
         state.hosts.push(HostState {
             name: name.to_owned(),

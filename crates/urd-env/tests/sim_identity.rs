@@ -354,7 +354,11 @@ fn a_directory_made_a_file_system_of_its_own_tells_another_one_for_what_is_below
         fs.symlink(Path::new("m/d/f"), Path::new("/wc/l"))?;
         assert_eq!(on(&env, "/wc/l")?, disk);
         let through = fs.open(Path::new("/wc/l"), &OpenOptions::read_only())?;
-        assert_eq!(through.metadata()?.file_system, other, "opened through a link");
+        assert_eq!(
+            through.metadata()?.file_system,
+            other,
+            "opened through a link"
+        );
 
         // Renamed within one file system, a file stays on it; across two, it can't move.
         fs.rename(Path::new("/wc/m/d/f"), Path::new("/wc/m/g"))?;
@@ -377,7 +381,10 @@ fn a_directory_made_a_file_system_of_its_own_tells_another_one_for_what_is_below
         fs.create_dir_all(Path::new("/wc/n"))?;
         fs.mount(Path::new("/wc/n"))?;
         let third = on(&env, "/wc/n")?;
-        assert!(third.is_some() && third != disk && third != other, "{third:?}");
+        assert!(
+            third.is_some() && third != disk && third != other,
+            "{third:?}"
+        );
         Ok(())
     })
     .unwrap();
