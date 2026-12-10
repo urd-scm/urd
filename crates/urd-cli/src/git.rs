@@ -148,25 +148,25 @@ pub fn outside_files<F: Fs>(
     warnings: &mut Vec<String>,
 ) -> Outside {
     let common = common_dir(fs, top, warnings);
-    let home = home(vars);
+    let home = home(vars, top);
     let mut files = Vec::new();
     if !vars.get("GIT_CONFIG_NOSYSTEM").is_some_and(is_true) {
         match vars.get("GIT_CONFIG_SYSTEM") {
-            Some(file) => files.push(PathBuf::from(file)),
+            Some(file) => files.push(top.join(file)),
             None if vars.system() == System::Unix => files.push(PathBuf::from("/etc/gitconfig")),
             None => {}
         }
     }
     if let Some(file) = vars.get("GIT_CONFIG_GLOBAL") {
-        files.push(PathBuf::from(file));
+        files.push(top.join(file));
     } else {
-        files.extend(xdg_file(vars, home.as_deref(), "config"));
+        files.extend(xdg_file(vars, home.as_deref(), top, "config"));
         files.extend(home.as_ref().map(|home| home.join(".gitconfig")));
     }
     files.extend(common.as_ref().map(|common| common.join("config")));
     let global = match configuration::excludes_file(fs, &files, home.as_deref(), warnings) {
         Some(value) => pathname(&value, home.as_deref(), top),
-        None => xdg_file(vars, home.as_deref(), "ignore"),
+        None => xdg_file(vars, home.as_deref(), top, "ignore"),
     };
     Outside {
         exclude: common.map(|common| common.join("info").join("exclude")),
@@ -175,24 +175,25 @@ pub fn outside_files<F: Fs>(
 }
 
 /// Git's file `name` under the user's directory of configuration: `$XDG_CONFIG_HOME/git`,
-/// else `$HOME/.config/git`.
-fn xdg_file(vars: &Vars, home: Option<&Path>, name: &str) -> Option<PathBuf> {
+/// else `$HOME/.config/git`. A relative variable is from `top`, where git runs.
+fn xdg_file(vars: &Vars, home: Option<&Path>, top: &Path, name: &str) -> Option<PathBuf> {
     let dir = match vars.get("XDG_CONFIG_HOME") {
-        Some(dir) => PathBuf::from(dir),
+        Some(dir) => top.join(dir),
         None => home?.join(".config"),
     };
     Some(dir.join("git").join(name))
 }
 
-/// The user's home: `$HOME`, else on Windows `%USERPROFILE%`.
-fn home(vars: &Vars) -> Option<PathBuf> {
+/// The user's home: `$HOME`, else on Windows `%USERPROFILE%`; from `top`, where git runs,
+/// if it is relative.
+fn home(vars: &Vars, top: &Path) -> Option<PathBuf> {
     vars.get("HOME")
         .or_else(|| {
             (vars.system() == System::Windows)
                 .then(|| vars.get("USERPROFILE"))
                 .flatten()
         })
-        .map(PathBuf::from)
+        .map(|home| top.join(home))
 }
 
 /// Whether a variable of git's that holds a truth value says true, as git reads it.

@@ -196,6 +196,12 @@ fn the_last_of_git_s_files_of_configuration_wins() {
             vec![("GIT_CONFIG_GLOBAL", "/g/none")],
             default_global(),
         ),
+        // A relative one is from the top of the working copy, where git runs.
+        (
+            vec![("/w/g.conf", named("/from-top"))],
+            vec![("GIT_CONFIG_GLOBAL", "g.conf")],
+            Some(path("/from-top")),
+        ),
         // The system's file, under the user's.
         (
             vec![("/etc/gitconfig", named("/sys"))],
