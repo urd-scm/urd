@@ -289,8 +289,9 @@ pub(crate) fn check_lock_states(events: &[String]) -> Result<(), String> {
                 held.insert(outcome.to_owned(), kind.to_owned());
             }
         } else if let Some(rest) = event.strip_prefix(&unlock) {
+            // The number, without `: the process ended` at a power cut.
             if let Some((_, number)) = rest.split_once(' ') {
-                held.remove(number);
+                held.remove(number.split(':').next().unwrap_or_default());
             }
         } else if event.starts_with(&writing) {
             let kinds: Vec<&String> = held.values().collect();
