@@ -55,6 +55,7 @@ pub struct Calls {
     pub entry: u64,
     pub list_dir: u64,
     pub list_tree: u64,
+    pub root_tree: u64,
     pub find_changesets: u64,
     pub history: u64,
     /// The largest limit a page of history was asked with.
@@ -216,6 +217,11 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
             limit
         };
         self.inner.list_dir(at, dir, after, limit).await
+    }
+
+    async fn root_tree(&self, at: ChangesetId) -> Result<TreeId, Error> {
+        self.count(|calls| calls.root_tree += 1);
+        self.inner.root_tree(at).await
     }
 
     async fn list_tree(
