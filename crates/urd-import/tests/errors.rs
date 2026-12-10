@@ -398,6 +398,25 @@ fn a_repository_git_refuses_says_what_git_said() {
         }
         other => panic!("{other:?}"),
     }
+    // A directory inside a working directory git refuses is not a repository: git is
+    // never let climb to the one it would refuse.
+    let work = scratch.path("work");
+    let output = scratch
+        .git()
+        .args(["init", "-q"])
+        .arg(&work)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let inside = work.join("sub");
+    fs::create_dir(&inside).unwrap();
+    match GitRepository::open_with(&program, &inside) {
+        Err(Error::NotARepository { path, message }) => {
+            assert_eq!(path, inside);
+            assert!(message.contains("not a git repository"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
