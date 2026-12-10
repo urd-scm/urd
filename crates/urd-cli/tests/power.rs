@@ -576,3 +576,34 @@ fn init_in_a_git_checkout_cut_at_any_moment_adds_its_line_once() {
         assert!(*before > 10 && *done >= 1, "{way}: {before} {done}");
     }
 }
+
+/// The line `init` said it added to git's exclusions is durable when it answers, the
+/// directory it made for them included: in a checkout whose `.git/info` did not exist, the
+/// power goes right after `init` answered, where each directory is synced on its own, and the
+/// file and its line are there. (Running `init` again could not put them back: the
+/// repository is whole by then.)
+#[test]
+fn the_line_init_added_to_git_s_exclusions_survives_a_power_cut() {
+    let w = PathBuf::from("/w");
+    let exclude = w.join(".git").join("info").join("exclude");
+    for seed in 0..16 {
+        let found = cut_after(
+            seed,
+            {
+                let w = w.clone();
+                async move |env: &SimEnv| {
+                    // `.git` is there, durably; `.git/info` is not.
+                    write_synced(env, &w.join(".git").join("HEAD"), b"ref").await;
+                    let ran = urd(env, &w, &no_vars(), &["init"]).await;
+                    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+                    assert!(ran.out.contains("added /.urd/ to "), "{ran:?}");
+                }
+            },
+            {
+                let exclude = exclude.clone();
+                async move |env: &SimEnv| text_of(env, &exclude).await
+            },
+        );
+        assert_eq!(found.as_deref(), Some("/.urd/\n"), "seed {seed}");
+    }
+}
