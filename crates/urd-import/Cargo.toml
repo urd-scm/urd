@@ -1,6 +1,6 @@
 [package]
 name = "urd-import"
-description = "The import of histories from other version control systems: a git repository read through git itself, and its twin in memory."
+description = "The import of histories from other version control systems: a git repository read through git itself or held in memory, and its commits converted to changesets and back."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

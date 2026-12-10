@@ -8,9 +8,10 @@
 //! The pipeline, stage by stage:
 //!
 //! 1. **Reading** the repository: its references, its objects by id, and its commits
-//!    parents first. This crate holds this stage today: [`source`].
+//!    parents first: [`source`].
 //! 2. **Converting** each commit: the changes of its tree against its first parent's, read
-//!    only where the two trees differ, and the changeset they make.
+//!    only where the two trees differ, and the changeset they make: [`changes`],
+//!    [`convert`], under a [`config`].
 //! 3. **Uploading** the contents a changeset needs and the store does not have yet.
 //! 4. **Recording** the changesets, parents first, and the map from each commit to its
 //!    changeset, so that an import interrupted anywhere resumes where it stopped.
@@ -31,6 +32,33 @@
 //! - [`memory::MemoryRepository`] holds a repository in memory and answers as the first
 //!   does on the same objects and references, so that the later stages are tested without
 //!   a disk or a process.
+//!
+//! # What a commit becomes
+//!
+//! A commit becomes one changeset, and the conversion is a function: the same commit, with
+//! the same parents' changesets and the same [configuration](config::Config), gives the same
+//! changeset, so the same id, whenever and wherever it runs. That is what lets an import
+//! resume, and a second import of a history change nothing.
+//!
+//! It loses nothing. The changeset's own fields hold what Urd means by a commit: its
+//! parents, its author and committer, its times, its message, its file changes against the
+//! first parent. What git's commit says beyond that is kept in the changeset's `extra`:
+//! always the commit's id, and when needed the headers after the committer (a signature, an
+//! encoding), a person's line or a message whose bytes the fields can't give back, the
+//! entries of git's tree that Urd's tree does not hold (submodules, empty directories, names
+//! Urd can't hold), and the modes git wrote otherwise. So [`convert::git_commit`] writes the
+//! commit back from the changeset, byte for byte, with the same id; and git's tree can be
+//! computed again from Urd's tree and what is kept outside it, with the same id too.
+//!
+//! [`changes`] gives the changes of a tree: it walks the two trees at once and opens only
+//! the directories whose ids differ, so a commit that changes one file reads one tree per
+//! level on each side, never a blob. [`convert`] makes the changeset from them, streaming
+//! the file changes into a sharded list as they come, so that a first commit of a hundred
+//! thousand files holds no more than a few trees and a few nodes at once.
+//!
+//! What can't be made exact (a name that is not UTF-8, a tree git itself calls broken, a time
+//! out of Urd's range) fails the conversion by default, naming the commit; the configuration
+//! may keep going instead, and each case then says what it becomes.
 //!
 //! The formats of git's objects are known by the crate `urd-git`; this crate gives them a
 //! meaning for Urd and leaves the store of changesets to the engine.
