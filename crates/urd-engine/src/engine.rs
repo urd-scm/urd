@@ -27,8 +27,10 @@ use crate::state::{
 };
 use crate::{
     ChangesPage, Created, Damage, Error, FilesPage, Found, HistoryPage, Listing, MAX_BATCH,
-    MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Refusal, RepoApi, Workspace, WorkspaceName,
+    MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules, RefsPage, Refusal,
+    RepoApi, SourceId, SourceName, Tag, TagsPage, Workspace, WorkspaceName,
 };
+use urd_types::Hash;
 
 /// The most bytes of an unknown format that [`OpenError::UnknownFormat`] carries.
 const MAX_FOUND: usize = 64;
@@ -214,6 +216,20 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         } else {
             Known::No
         })
+    }
+
+    /// Whether changeset `id` is known, writing its index entry if it has none (a creation
+    /// stopped between the two): a ref, a tag and an entry of a map name only changesets
+    /// with their entries, as a head does.
+    pub(crate) async fn known_named(&self, id: ChangesetId) -> Result<bool, Error> {
+        match self.known(id).await? {
+            Known::Indexed => Ok(true),
+            Known::Unindexed => {
+                self.index(&[id]).await?;
+                Ok(true)
+            }
+            Known::No => Ok(false),
+        }
     }
 
     /// Writes the index entries of `ids`, which are known: one transaction.
@@ -498,6 +514,63 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
         check_batch(changesets.len())?;
         crate::create::put(self, changesets).await
+    }
+
+    async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
+        crate::refs::reference(self, name).await
+    }
+
+    async fn refs(&self, after: Option<&RefName>, limit: usize) -> Result<RefsPage, Error> {
+        crate::refs::refs(self, after, limit).await
+    }
+
+    async fn make_ref(
+        &self,
+        name: &RefName,
+        head: ChangesetId,
+        rules: RefRules,
+    ) -> Result<Ref, Error> {
+        crate::refs::make_ref(self, name, head, rules).await
+    }
+
+    async fn move_ref(&self, name: &RefName, to: ChangesetId, expected: u64) -> Result<Ref, Error> {
+        crate::refs::move_ref(self, name, to, expected).await
+    }
+
+    async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
+        crate::refs::tag(self, name).await
+    }
+
+    async fn tags(&self, after: Option<&RefName>, limit: usize) -> Result<TagsPage, Error> {
+        crate::refs::tags(self, after, limit).await
+    }
+
+    async fn make_tag(&self, name: &RefName, tag: Tag) -> Result<(), Error> {
+        crate::refs::make_tag(self, name, tag).await
+    }
+
+    async fn declare_source(&self, source: &SourceName, config: Hash) -> Result<(), Error> {
+        crate::map::declare(self, source, config).await
+    }
+
+    async fn declaration(&self, source: &SourceName) -> Result<Option<Hash>, Error> {
+        crate::map::declaration(self, source).await
+    }
+
+    async fn map_ids(
+        &self,
+        source: &SourceName,
+        entries: Vec<(SourceId, ChangesetId)>,
+    ) -> Result<(), Error> {
+        crate::map::map_ids(self, source, entries).await
+    }
+
+    async fn mapped_ids(
+        &self,
+        source: &SourceName,
+        ids: &[SourceId],
+    ) -> Result<Vec<Option<ChangesetId>>, Error> {
+        crate::map::mapped_ids(self, source, ids).await
     }
 
     async fn changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>, Error> {

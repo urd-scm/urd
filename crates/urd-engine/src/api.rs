@@ -406,6 +406,186 @@ pub trait RepoApi: Send + Sync {
         changesets: Vec<Vec<u8>>,
     ) -> impl Future<Output = Result<Vec<ChangesetId>, Error>> + Send;
 
+    /// The ref `name`, or `None` if there is none. One read of the metadata store.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails, [`Error::Damaged`] if its value does not
+    /// decode.
+    fn reference(&self, name: &RefName) -> impl Future<Output = Result<Option<Ref>, Error>> + Send;
+
+    /// A page of the refs whose names come after `after`, if given, in the order of names:
+    /// at most `limit`, cut to [`MAX_PAGE`]; and whether more follow. One scan of the
+    /// metadata store, of the page and one more key.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Failed`] if the store fails, [`Error::Damaged`] if a key or a value is not
+    /// a ref's.
+    fn refs(
+        &self,
+        after: Option<&RefName>,
+        limit: usize,
+    ) -> impl Future<Output = Result<RefsPage, Error>> + Send;
+
+    /// Makes the ref `name` at the known changeset `head`, with `rules`, and gives it.
+    ///
+    /// One transaction: on the condition that there is no ref `name`, none named as one of
+    /// its directories and none below it, it puts the ref, notes each of its directories,
+    /// and appends the first entry of its log. A changeset known without its index entry
+    /// gets it first.
+    ///
+    /// **Sent twice**: a ref there already at `head` with `rules` is the answer, as it is.
+    /// A ref there otherwise, made by another call first, is the lost race.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::UnknownChangeset`](crate::Refusal::UnknownChangeset) if `head` is not
+    /// known; [`Refusal::RefClash`](crate::Refusal::RefClash), naming the other ref, if one
+    /// is named as a directory of `name` or below it; [`Error::RefMoved`] with the ref if
+    /// it is there at another changeset or with other rules; [`Error::Failed`] if the store
+    /// fails; [`Error::Damaged`] if something stored is wrong.
+    fn make_ref(
+        &self,
+        name: &RefName,
+        head: ChangesetId,
+        rules: RefRules,
+    ) -> impl Future<Output = Result<Ref, Error>> + Send;
+
+    /// Moves the ref `name` to the known changeset `to`, if it is at version `expected`,
+    /// and gives it.
+    ///
+    /// A ref that moves only forward ([`Moves::Forward`]) moves only to a changeset that
+    /// descends from its head, as [`is_ancestor`](Self::is_ancestor) says, reading graph
+    /// records only. Then one transaction, on the condition of the version: it puts the
+    /// ref and appends the entry of its log. A ref at `to` already moves nothing.
+    ///
+    /// **Sent twice**: when the version is no longer `expected` but the ref is at `to`, the
+    /// answer is the ref as it is, as a creation of changesets answers.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::UnknownChangeset`](crate::Refusal::UnknownChangeset) if `to` is not
+    /// known; [`Error::RefMoved`] with the ref as it is if it is not at version `expected`
+    /// (no ref is at version 0), or with none if there is no ref `name`;
+    /// [`Refusal::NotForward`](crate::Refusal::NotForward) if it moves only forward and `to`
+    /// does not descend from its head; [`Error::Failed`] if a store fails;
+    /// [`Error::Damaged`] if something stored is wrong.
+    fn move_ref(
+        &self,
+        name: &RefName,
+        to: ChangesetId,
+        expected: u64,
+    ) -> impl Future<Output = Result<Ref, Error>> + Send;
+
+    /// The tag `name`, or `None` if there is none. One read of the metadata store.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails, [`Error::Damaged`] if its value does not
+    /// decode.
+    fn tag(&self, name: &RefName) -> impl Future<Output = Result<Option<Tag>, Error>> + Send;
+
+    /// A page of the tags whose names come after `after`, if given, as
+    /// [`refs`](Self::refs) gives refs.
+    ///
+    /// # Errors
+    ///
+    /// As [`refs`](Self::refs).
+    fn tags(
+        &self,
+        after: Option<&RefName>,
+        limit: usize,
+    ) -> impl Future<Output = Result<TagsPage, Error>> + Send;
+
+    /// Makes the tag `name`, `tag`, at a known changeset. A tag is made once, and never
+    /// moved: made again with the same value, it succeeds and writes nothing.
+    ///
+    /// One transaction, on the condition that there is no tag `name`, none named as one of
+    /// its directories and none below it. Its value is at most the largest value of the
+    /// metadata store.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::TagTooLarge`](crate::Refusal::TagTooLarge) past the largest value;
+    /// [`Refusal::UnknownChangeset`](crate::Refusal::UnknownChangeset) if its changeset is
+    /// not known; [`Refusal::TagExists`](crate::Refusal::TagExists) with what is there if
+    /// it is there with another value; [`Refusal::TagClash`](crate::Refusal::TagClash)
+    /// naming the other tag if one is named as a directory of `name` or below it;
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if something stored is
+    /// wrong.
+    fn make_tag(&self, name: &RefName, tag: Tag) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Declares the source `source` of an import, with `config`, the hash of the
+    /// configuration of the import, as the caller computes it: the same configuration gives
+    /// the same changesets. Declared again with the same hash, it succeeds and writes
+    /// nothing. The declaration comes before any entry of the source's map.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::SourceDeclared`](crate::Refusal::SourceDeclared) with the hash recorded,
+    /// if it is declared with another; [`Error::Failed`] if the store fails;
+    /// [`Error::Damaged`] if its declaration does not decode.
+    fn declare_source(
+        &self,
+        source: &SourceName,
+        config: Hash,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// The hash of the configuration `source` was declared with, or `None` if it is not
+    /// declared. One read of the metadata store.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails, [`Error::Damaged`] if its declaration does not
+    /// decode.
+    fn declaration(
+        &self,
+        source: &SourceName,
+    ) -> impl Future<Output = Result<Option<Hash>, Error>> + Send;
+
+    /// Writes `entries` into the map of `source`: each id the source gave a commit, and the
+    /// known changeset it became. An entry is set once.
+    ///
+    /// The entries are read, and the changesets they name looked up, each once, at the same
+    /// time. Then, in the order of the call: an id mapped already (or earlier in the call)
+    /// to the same changeset is success, to another is refused; a new one must name a known
+    /// changeset. The new entries are then written in **one transaction**, all or none,
+    /// with the declaration of the source put again unchanged on the condition of its
+    /// version: two writes of one map at once are one after the other, and the later reads
+    /// again what the first wrote.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ENTRIES`];
+    /// [`Refusal::Undeclared`](crate::Refusal::Undeclared) if `source` is not declared;
+    /// [`Refusal::MapConflict`](crate::Refusal::MapConflict) for the first entry that gives
+    /// a mapped id another changeset, naming both, and
+    /// [`Refusal::MapUnknown`](crate::Refusal::MapUnknown) for the first that names a
+    /// changeset not known: then nothing is written; [`Error::Failed`] if a store fails;
+    /// [`Error::Damaged`] if something stored is wrong.
+    fn map_ids(
+        &self,
+        source: &SourceName,
+        entries: Vec<(SourceId, ChangesetId)>,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// The changesets the ids `ids` of `source` became, in their order: `None` for an id
+    /// not mapped. One read of the metadata store for each, at the same time; no
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ITEMS`];
+    /// [`Error::Failed`] if the store fails, [`Error::Damaged`] if an entry does not
+    /// decode.
+    fn mapped_ids(
+        &self,
+        source: &SourceName,
+        ids: &[SourceId],
+    ) -> impl Future<Output = Result<Vec<Option<ChangesetId>>, Error>> + Send;
+
     /// The changesets `ids`, decoded, in their order: `None` for one the repository does
     /// not know.
     ///

@@ -21,11 +21,14 @@
 //! The interface holds contents, with what is known of each without reading it (its size
 //! and its git blob id); workspaces, creating changesets and the reads that show what was
 //! created; the questions on history: changesets found by the first digits of their ids,
-//! ranges of history in pages, ancestry, merge bases and first parents; and what changed:
-//! the file changes of a changeset, and the files that differ between two. Not
-//! here yet: references, landing, rebasing, merging, undo (the log of each workspace is
-//! written, nothing reads it back yet), snapshots, policies on paths, signatures (stored as
-//! given, never verified), access control.
+//! ranges of history in pages, ancestry, merge bases and first parents; what changed: the
+//! file changes of a changeset, and the files that differ between two; and what an import
+//! needs to record a history no workspace is on: changesets made known without moving a
+//! head, refs and tags, and the map from the ids a source gave its commits to the
+//! changesets they became. Not here yet: landing, rebasing, merging, who may move a ref,
+//! removing one, undo (the logs of workspaces and refs are written, nothing reads them back
+//! yet), snapshots, policies on paths, signatures (stored as given, never verified), access
+//! control.
 //!
 //! # The model
 //!
@@ -44,16 +47,26 @@
 //!
 //! # The state
 //!
-//! The engine keeps its state in the metadata store, under four prefixes of keys it owns
-//! (a store of objects may keep its records in the same metadata store, under another
-//! prefix). The [`state`] module gives the keys and the bytes:
+//! The engine keeps its state in the metadata store, under prefixes of keys it owns (a
+//! store of objects may keep its records in the same metadata store, under another prefix).
+//! The [`state`] module gives the keys and the bytes:
 //!
 //! | Key | Value | Written |
 //! |---|---|---|
 //! | `engine/format` | the ASCII bytes `1` | once, by [`Engine::init`] |
 //! | `ws/<name>` | the workspace: canonical CBOR, the map `{0: head}` with the 32 bytes of the head's id, the empty map (`a0`) when there is none | by `init`, and by each move |
 //! | `wslog/<name>/`, then 8 bytes: the revision of the transaction, big-endian | one move: the map `{0: head before, 1: head after, 2: time in milliseconds since the Unix epoch, 3: cause}`, a head left out when there was none; cause `0` = made, `1` = changesets created | in the transaction of each move |
-//! | `idx/cs/`, then the 32 bytes of a changeset's id | empty | once the changeset is known, before a head moves to it or past it |
+//! | `idx/cs/`, then the 32 bytes of a changeset's id | empty | once the changeset is known, before a head moves to it or past it, and before a ref, a tag or an entry names it |
+//! | `ref/<name>` | the ref: the map `{0: head, 1: rules}`, the rules the map `{0: how it moves}`, `0` only forward, `1` anywhere | by its making, and by each move |
+//! | `reflog/<name>`, the byte 0, then 8 bytes: the revision, big-endian | one move, as a workspace's: `{0: head before, 1: head after, 2: time, 3: cause}`, the head before left out when the ref was made; cause `0` = made, `1` = moved | in the transaction of each making and move |
+//! | `refdir/<directory>` | empty: a ref is named below the directory | in the transaction that makes such a ref |
+//! | `tag/<name>` | the tag: `{0: changeset, 1: annotation}`, the annotation `{0: tagger {0: name, 1: email}, 1: [milliseconds, minutes of the zone], 2: message, 3: [[key, bytes], …]}`, empty fields and no annotation left out | once |
+//! | `tagdir/<directory>` | empty: a tag is named below the directory | in the transaction that makes such a tag |
+//! | `src/<source>` | the declaration of a source: `{0: the 32 bytes of the hash of its configuration}` | once, and put again unchanged by each write of its map |
+//! | `map/<source>/`, then the bytes of an id | the entry: `{0: changeset}` | once, by a write of the map |
+//!
+//! The format stays `1`: these keys came after it, under prefixes of their own, and a
+//! repository made before them reads as one with no ref, no tag and no source.
 //!
 //! Decoding is strict: bytes that are not canonical, an unknown key of a map, a field of the
 //! wrong type and an unknown cause are refused, with the key ([`state::StateError`]).
@@ -115,6 +128,51 @@
 //!   on one workspace exactly one transaction wins and the other answers the lost race; on
 //!   different workspaces both win. Nothing takes a lock, nothing is retried by the engine.
 //!
+//! [`RepoApi::put_changesets`] is a creation without its head: the same code checks each
+//! changeset of the batch and makes it known, and nothing moves. A history that no
+//! workspace is on, as an import records, is made known so.
+//!
+//! # Refs and tags
+//!
+//! A **ref** ([`Ref`]) is a name ([`RefName`]) and a head, a known changeset, never none, with
+//! its rules ([`RefRules`]): whether it moves only forward, the default, or anywhere. Its
+//! version is the version of its key, as a workspace's. [`RepoApi::make_ref`] makes one, and
+//! [`RepoApi::move_ref`] moves it if it is at the version the caller read; a ref that moves
+//! only forward moves only to a descendant of its head, which the graph records say. Each
+//! making and each move is one transaction, with the entry of its log: the entries of a
+//! ref's log chain as a workspace's, from where it was made to its head. Sent twice, a
+//! making or a move whose ref is where it would put it answers with the ref as it is; any
+//! other mismatch is the lost race, [`Error::RefMoved`], with the ref as it is now.
+//!
+//! A **tag** ([`Tag`]) is a name and a known changeset, perhaps with an annotation (a
+//! person, a time, a message and an `extra` map as a changeset's), made once and never
+//! moved: made again with the same value it succeeds, with another it is refused, naming
+//! what is there. Its value is at most the largest value of the metadata store.
+//!
+//! Refs and tags are two sets of names. Within each, **no name is the directory of
+//! another** (`a` and `a/b`), as in git, so that the refs and tags of any repository can be
+//! written to git: the transaction that makes a name holds the conditions that no name of
+//! the set is one of its directories, nor is below it, and notes its directories, so that
+//! two makings that clash can't both commit. A making refused so names the other.
+//!
+//! # The map of an import
+//!
+//! A **source** of an import ([`SourceName`]) is declared once
+//! ([`RepoApi::declare_source`]) with the hash of the configuration of the import: the same
+//! configuration gives the same changesets, so a resumed import with another one is
+//! refused rather than forking the history. Its **map** ([`RepoApi::map_ids`]) takes each id
+//! the source gave a commit ([`SourceId`]) to the changeset it became, set once, written
+//! after the changeset is known; [`RepoApi::mapped_ids`] reads it, and a resumed import
+//! reads it first to skip what is done. An import writes contents, then changesets, then the
+//! map, then refs: each names only what is known before it.
+//!
+//! A write of the map is one transaction, of at most [`MAX_ENTRIES`] entries: the entries
+//! not there yet, and the declaration of the source put again unchanged on the condition of
+//! its version, which keeps two writes of one map one after the other (a condition on each
+//! entry would leave a transaction room for half as many). A write that finds the
+//! declaration moved reads the entries again: those the other write made that name the same
+//! changesets are success, another changeset is refused.
+//!
 //! # Contents
 //!
 //! Each content has, beside it in the store of objects, two set-once records that
@@ -150,7 +208,10 @@
 //! - every index entry names a known changeset, and every changeset a head reaches has its
 //!   entry: the entry of a changeset is written once it is known, before the next one of
 //!   the batch is made known and before the head moves; a parent found known without its
-//!   entry (a creation stopped between the two) gets it before a changeset names it.
+//!   entry (a creation stopped between the two) gets it before a changeset names it, and so
+//!   does a changeset a ref, a tag or an entry of a map is to name;
+//! - every ref, tag and entry of a map names a known changeset, with its index entry, and
+//!   every log of a ref chains to its head, for the same reasons as a workspace's.
 //!
 //! A crash before the head moves leaves known changesets that nothing names, and perhaps
 //! objects and derived values of a changeset not yet known: the same call again finishes
@@ -182,6 +243,15 @@
 //! a walk of a whole tree, as a status takes, reads each node of it once.
 //! [`RepoApi::root_tree`] gives the id of the top, reading the tree's record alone: a caller
 //! that keeps what it found under an id knows, from the id alone, a directory it met before.
+//!
+//! A put of changesets costs what their creation costs, less the read of the workspace and
+//! the transaction that moves its head. Making or moving a ref, or making a tag, is one
+//! transaction, after the look that its changeset is known; a move forward reads the graph
+//! records [`RepoApi::is_ancestor`] reads, and nothing else. Reading a ref, a tag or a
+//! declaration is one read; a page of refs or tags, one scan of the page and one more key. A
+//! write of `n` new entries of a map reads the declaration, then the `n` entries and the
+//! index entries of their changesets at the same time, and is one transaction; reading `n`
+//! is `n` reads at the same time, and no transaction.
 //!
 //! # Changesets by the first digits of their ids
 //!
@@ -285,8 +355,10 @@ mod create;
 mod engine;
 mod error;
 mod join;
+mod map;
 mod name;
 mod query;
+mod refs;
 pub mod state;
 
 pub use api::{
