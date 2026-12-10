@@ -407,14 +407,13 @@ where
     })
 }
 
+/// An edit of the working copy.
+type Edit = Box<dyn FnOnce(&Wc<urd_env::sim::SimEnv>)>;
+
 #[test]
 fn a_directory_level_before_is_judged_again_after_any_change_of_its_own() {
     let exe = FileState::of(b"d2/f1", FileKind::Executable);
-    let cases: Vec<(
-        &str,
-        Box<dyn FnOnce(&Wc<urd_env::sim::SimEnv>)>,
-        Vec<Change>,
-    )> = vec![
+    let cases: Vec<(&str, Edit, Vec<Change>)> = vec![
         (
             "the executable bit alone",
             Box::new(|wc| wc.set_executable("d2/f1", true)),
