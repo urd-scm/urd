@@ -202,9 +202,11 @@ fn a_commit_of_ten_files_makes_few_syncs() {
             mark(&env, "end").await;
         })
     });
-    let syncs: Vec<String> = between(&trace, "commit", "end")
-        .into_iter()
-        .filter(|detail| detail.starts_with("sync ") || detail.starts_with("sync_dir "))
+    let events = between(&trace, "commit", "end");
+    let is_sync = |detail: &String| detail.starts_with("sync ") || detail.starts_with("sync_dir ");
+    let syncs: Vec<String> = events
+        .iter()
+        .filter(|detail| is_sync(detail))
         .map(|detail| detail.split(" ->").next().unwrap().to_owned())
         .collect();
     println!("syncs of a commit of ten files: {}", syncs.len());
@@ -215,12 +217,124 @@ fn a_commit_of_ten_files_makes_few_syncs() {
     // index says what is durable; closing it writes the index in one commit of the
     // metadata store, of two syncs.
     assert!(syncs.len() <= 29, "{} syncs: {syncs:#?}", syncs.len());
-    let objects = syncs
+    // The opening and the status come before the stat cache is saved, which syncs nothing.
+    let objects = events
         .iter()
-        .take_while(|sync| !sync.contains("stat-cache"))
-        .filter(|sync| sync.contains("/store/objects") || sync.ends_with("/store"))
+        .take_while(|detail| !detail.contains("stat-cache"))
+        .filter(|detail| is_sync(detail))
+        .filter(|sync| sync.contains("/store/objects") || sync.contains("/store "))
         .count();
     assert_eq!(objects, 0, "syncs of the opening: {syncs:#?}");
+    assert!(
+        events.iter().any(|detail| detail.contains("stat-cache")),
+        "the stat cache was saved"
+    );
+    assert!(
+        !syncs.iter().any(|sync| sync.contains("/wc")),
+        "the stat cache's save synced: {syncs:#?}"
+    );
+}
+
+/// A status of a thousand settled files, with the cache warm, lists nothing of the base;
+/// after ten files are edited in five directories, it lists those five, by their ids; after
+/// their commit, the top and those five; then nothing again. A status against the changeset
+/// before lists the base only where it differs, and leaves the cache as it was for the head.
+#[test]
+fn a_status_lists_the_base_only_where_the_working_copy_or_the_base_changed() {
+    let (listings, trace) = traced(|env| {
+        Box::pin(async move {
+            let w = PathBuf::from("/w");
+            init(&env, &w).await;
+            large(&env, &w).await;
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let ran = urd(&env, &w, &identity(), &["commit", "-m", "large"]).await;
+            assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+            let location = Location::of_top(w.clone());
+            let first = support::head(&env, &w).await;
+            let mut listings = vec![status_listings(&env, &location, None).await];
+            mark(&env, "warm").await;
+            listings.push(status_listings(&env, &location, None).await);
+            mark(&env, "warm-end").await;
+            for d in 0..5 {
+                for f in 0..2 {
+                    let path = w.join(format!("d{:03}", d * 7)).join(format!("f{f:02}"));
+                    support::write(&env, &path, format!("edited {d} {f}\n").as_bytes()).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            listings.push(status_listings(&env, &location, None).await);
+            listings.push(status_listings(&env, &location, None).await);
+            let ran = urd(&env, &w, &identity(), &["commit", "-m", "ten"]).await;
+            assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+            listings.push(status_listings(&env, &location, None).await);
+            listings.push(status_listings(&env, &location, None).await);
+            listings.push(status_listings(&env, &location, first).await);
+            listings.push(status_listings(&env, &location, None).await);
+            listings
+        })
+    });
+    assert_eq!(
+        listings,
+        [
+            // The first after the commit records the tree's ids; then nothing is listed.
+            (1, DIRS as u64, 0),
+            (0, 0, 0),
+            // Ten files edited in five directories: those five, each time.
+            (0, 5, 10),
+            (0, 5, 10),
+            // Their commit: the top and the five; then nothing.
+            (1, 5, 0),
+            (0, 0, 0),
+            // Against the changeset before: the top and the five, which differ.
+            (1, 5, 10),
+            // And against the head again, nothing more than before.
+            (0, 0, 0),
+        ]
+    );
+    // The warm status, from the trace: a listing of each directory, no file opened, nothing
+    // written.
+    let events = between(&trace, "warm", "warm-end");
+    let listed = events
+        .iter()
+        .filter(|detail| detail.starts_with("read_dir_with_metadata /w"))
+        .count();
+    assert_eq!(listed, DIRS + 1, "{events:#?}");
+    let files = events
+        .iter()
+        .filter(|detail| detail.starts_with("open /w/d"))
+        .count();
+    assert_eq!(files, 0, "{events:#?}");
+    let written = events.iter().filter(|detail| {
+        ["write /w", "rename ", "sync", "remove_"]
+            .iter()
+            .any(|word| detail.starts_with(word))
+    });
+    assert_eq!(written.count(), 0, "{events:#?}");
+}
+
+/// The listings of the base that a status of the working copy at `location` made, against
+/// `base` if given, else against the head: by path, by id, and the changes it found.
+async fn status_listings<E: Env>(
+    env: &E,
+    location: &Location,
+    base: Option<urd_types::id::ChangesetId>,
+) -> (u64, u64, usize) {
+    let opened = repo::open_reading(env, location).await.unwrap();
+    let spy = Spy::new(&opened.engine, Trick::None);
+    let mut warnings = Vec::new();
+    let status = match base {
+        Some(base) => repo::scan_against(env, &spy, location, Some(base), &mut warnings).await,
+        None => repo::scan(env, &spy, location, &mut warnings)
+            .await
+            .map(|scanned| scanned.status),
+    };
+    opened.local.close().await.unwrap();
+    let calls = spy.calls();
+    (
+        calls.list_dir,
+        calls.list_tree,
+        status.unwrap().changes.len(),
+    )
 }
 
 /// A commit whose new files hold contents the engine has reads none of them again, and puts
