@@ -478,7 +478,15 @@ impl<E: Env> Local<E> {
         };
         let stores = Stores::open(env, dir, options, false).await?;
         stores.objects.close().await;
-        stores.meta.close().await.map_err(meta_error)?;
+        // A metadata store that the disk stopped, as the entries the store of objects writes
+        // as it closes may, closes as a crash would: still to repair, and its close answers
+        // as a clean one does. Asked first, it says so, and the disk is the cause.
+        let stopped = stores.meta.get(RECORD_PREFIX).await.err();
+        let closed = stores.meta.close().await;
+        if let Some(error) = stopped {
+            return Err(meta_error(error));
+        }
+        closed.map_err(meta_error)?;
         Stores::open_reading(env, dir, options)
             .await?
             .ok_or_else(|| {
