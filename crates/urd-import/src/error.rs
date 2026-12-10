@@ -23,6 +23,15 @@ pub enum Error {
         /// The program looked up, as it was given.
         program: OsString,
     },
+    /// The program of git is older than the reader needs.
+    GitTooOld {
+        /// The program, as it was given.
+        program: OsString,
+        /// The version it gave, as it gave it after `git version`.
+        found: String,
+        /// The first version the reader works with.
+        needed: &'static str,
+    },
     /// The system refused to start git, to talk to it or to wait for it.
     Io {
         /// What was being done.
@@ -111,6 +120,15 @@ impl fmt::Display for Error {
             Self::GitNotFound { program } => {
                 write!(f, "git was not found: no program {}", program.display())
             }
+            Self::GitTooOld {
+                program,
+                found,
+                needed,
+            } => write!(
+                f,
+                "{} is git {found}: git {needed} or later is needed",
+                program.display()
+            ),
             Self::Io { doing, error } => write!(f, "{doing}: {error}"),
             Self::NotARepository { path, message } => {
                 write!(f, "{} is not a git repository: {message}", path.display())

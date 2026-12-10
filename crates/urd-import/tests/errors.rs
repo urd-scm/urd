@@ -308,22 +308,6 @@ fn git_killed_while_it_answers_is_an_error_and_a_new_reader_works() {
     );
 }
 
-/// A program that stands for git: it answers `rev-parse` as git does for `dir`, and the
-/// other commands with `script`.
-#[cfg(unix)]
-fn fake_git(scratch: &Scratch, dir: &std::path::Path, script: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let program = scratch.path("fake-git");
-    let text = format!(
-        "#!/bin/sh\ncase \"$*\" in\n*rev-parse*) printf '%s\\nsha1\\nfalse\\ninfo/grafts\\n' '{}' ;;\n*) {script} ;;\nesac\n",
-        dir.display()
-    );
-    fs::write(&program, text).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-    program
-}
-
 #[cfg(unix)]
 #[test]
 fn an_answer_that_does_not_read_is_an_error() {
@@ -366,7 +350,7 @@ fn an_answer_that_does_not_read_is_an_error() {
         ("exit 3", "Cut"),
     ];
     for (script, expected) in cases {
-        let program = fake_git(&scratch, &scratch.dir, script);
+        let program = support::fake_git(&scratch, "fake-git", &scratch.dir, script);
         let source = GitRepository::open_with(&program, scratch.path("anywhere")).unwrap();
         let mut reader = source.reader().unwrap();
         let result = reader.read(id, u64::MAX);
@@ -489,4 +473,97 @@ fn a_tag_of_a_missing_object_fails_the_references() {
             "{result:?}"
         );
     }
+}
+
+/// The reader asks git for what git 2.39 and later know (`symbolic-ref --no-recurse`,
+/// `cat-file --batch-command`): an older git is refused at once, naming both versions,
+/// rather than failing later with its usage.
+#[cfg(unix)]
+#[test]
+fn a_git_older_than_the_reader_needs_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.init_bare("r.git", RefFormat::Files);
+    for (said, refused) in [
+        ("git version 2.38.5", true),
+        ("git version 1.9.0", true),
+        ("git version 2.39.0", false),
+        ("git version 2.43.0.vfs.0.0", false),
+        ("git version 2.50.1 (Apple Git-155)", false),
+        ("git version 3.0.0", false),
+    ] {
+        let program = scratch.path("versioned-git");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\nif [ \"$*\" = version ]; then echo '{said}'; exit 0; fi\nexec git \"$@\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        match GitRepository::open_with(&program, &repo) {
+            Err(Error::GitTooOld { found, needed, .. }) if refused => {
+                assert_eq!(found, said.trim_start_matches("git version "));
+                assert_eq!(needed, "2.39");
+            }
+            Ok(_) if !refused => {}
+            other => panic!("{said}: {other:?}"),
+        }
+    }
+}
+
+/// Git is told never to look above the path given, by a list of directories in which the
+/// separator of the list (`:`) can't be written. A directory whose name holds it, inside
+/// a working directory, is still not taken for that working directory.
+#[cfg(unix)]
+#[test]
+fn a_repository_above_is_never_taken_even_where_the_path_holds_the_separator() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let work = scratch.path("work");
+    let output = scratch
+        .git()
+        .args(["init", "-q"])
+        .arg(&work)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let inside = work.join("a:b").join("c");
+    fs::create_dir_all(&inside).unwrap();
+    // Git itself, told only that list, climbs to the working directory.
+    let output = scratch
+        .git()
+        .arg("-C")
+        .arg(&inside)
+        .args(["rev-parse", "--show-prefix"])
+        .env("GIT_CEILING_DIRECTORIES", inside.parent().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "a:b/c/\n");
+    match GitRepository::open(&inside) {
+        Err(Error::NotARepository { path, .. }) => assert_eq!(path, inside),
+        other => panic!("{other:?}"),
+    }
+    // Inside a repository of its own, the same.
+    let bare = scratch.init_bare("x:y.git", RefFormat::Files);
+    let objects = bare.join("objects");
+    match GitRepository::open(&objects) {
+        Err(Error::NotARepository { path, .. }) => assert_eq!(path, objects),
+        other => panic!("{other:?}"),
+    }
+    // Where the path itself holds it, a repository opens.
+    let repo = scratch.init_bare("p:q.git", RefFormat::Files);
+    assert!(GitRepository::open(&repo).is_ok());
+    let work = scratch.path("w:z");
+    let output = scratch
+        .git()
+        .args(["init", "-q"])
+        .arg(&work)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(GitRepository::open(&work).is_ok());
+    assert!(GitRepository::open(work.join(".git")).is_ok());
 }

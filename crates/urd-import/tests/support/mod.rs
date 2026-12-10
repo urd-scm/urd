@@ -291,6 +291,23 @@ impl Scratch {
     }
 }
 
+/// A program that stands for git, on Unix, named `name` in `scratch`: it answers
+/// `git version` as git 2.56.1 does, `rev-parse` as git does at the top of the bare
+/// repository `dir`, and any other command with `otherwise`, a command of the shell.
+#[cfg(unix)]
+pub fn fake_git(scratch: &Scratch, name: &str, dir: &Path, otherwise: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let program = scratch.path(name);
+    let text = format!(
+        "#!/bin/sh\ncase \"$*\" in\nversion) printf 'git version 2.56.1\\n' ;;\n*rev-parse*) printf '%s\\nsha1\\nfalse\\ninfo/grafts\\nfalse\\n\\n.\\n' '{}' ;;\n*) {otherwise} ;;\nesac\n",
+        dir.display()
+    );
+    fs::write(&program, text).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
 /// The path of the loose object `id` in `repo`.
 pub fn loose(repo: &Path, id: Oid) -> PathBuf {
     let hex = id.to_string();
