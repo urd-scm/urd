@@ -17,6 +17,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -265,10 +266,10 @@ impl Scratch {
     pub fn rev_list(&self, repo: &Path, reach: &[Oid], leave_out: &[Oid]) -> Vec<CommitParents> {
         let mut input = String::new();
         for id in reach {
-            input.push_str(&format!("{id}\n"));
+            writeln!(input, "{id}").unwrap();
         }
         for id in leave_out {
-            input.push_str(&format!("^{id}\n"));
+            writeln!(input, "^{id}").unwrap();
         }
         let out = self.ok_in(
             repo,
@@ -288,12 +289,12 @@ impl Scratch {
             })
             .collect()
     }
+}
 
-    /// The path of the loose object `id` in `repo`.
-    pub fn loose(&self, repo: &Path, id: Oid) -> PathBuf {
-        let hex = id.to_string();
-        repo.join("objects").join(&hex[..2]).join(&hex[2..])
-    }
+/// The path of the loose object `id` in `repo`.
+pub fn loose(repo: &Path, id: Oid) -> PathBuf {
+    let hex = id.to_string();
+    repo.join("objects").join(&hex[..2]).join(&hex[2..])
 }
 
 impl Drop for Scratch {
@@ -398,7 +399,7 @@ impl Rng {
 
     /// A number below `n`, which is not 0.
     pub fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
+        usize::try_from(self.next() % n as u64).unwrap()
     }
 
     /// True `p` times in a hundred.
@@ -417,7 +418,7 @@ impl Rng {
             .map(|_| match self.below(8) {
                 0 => b'\n',
                 1 => 0,
-                _ => self.next() as u8,
+                _ => self.next().to_le_bytes()[0],
             })
             .collect()
     }
@@ -427,7 +428,7 @@ impl Rng {
 pub fn absent_id(rng: &mut Rng) -> Oid {
     let mut bytes = [0; 20];
     for byte in &mut bytes {
-        *byte = rng.next() as u8;
+        *byte = rng.next().to_le_bytes()[0];
     }
     Oid::from_sha1(bytes)
 }
@@ -441,6 +442,10 @@ fn person(role: &str, time: u64) -> String {
 /// of a tag, of a tree and of a blob, references to a tree and to a blob, a symbolic
 /// reference, `HEAD` symbolic, unborn or detached, and, if `unusual_names`, names of
 /// references that are not UTF-8.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one history, drawn step by step in the order of its parts"
+)]
 pub fn history(seed: u64, unusual_names: bool) -> History {
     let mut rng = Rng::new(seed);
     let mut objects: Vec<(Kind, Vec<u8>)> = Vec::new();
@@ -452,7 +457,7 @@ pub fn history(seed: u64, unusual_names: bool) -> History {
         id
     };
     let mut blobs = Vec::new();
-    for i in 0..1 + rng.below(4) {
+    for i in 0..=rng.below(4) {
         let mut bytes = format!("blob {seed} {i}\n").into_bytes();
         let len = rng.below(300);
         bytes.extend(rng.bytes(len));
@@ -474,7 +479,7 @@ pub fn history(seed: u64, unusual_names: bool) -> History {
             blobs.push(put(&mut objects, Kind::Blob, bytes));
         }
         let mut entries = Vec::new();
-        for f in 0..1 + rng.below(4) {
+        for f in 0..=rng.below(4) {
             entries.push((
                 EntryKind::File,
                 format!("f{f}").into_bytes(),
@@ -512,13 +517,15 @@ pub fn history(seed: u64, unusual_names: bool) -> History {
         let time = 1_600_000_000 + 60 * i as u64;
         let mut bytes = format!("tree {tree}\n");
         for parent in &parents {
-            bytes.push_str(&format!("parent {parent}\n"));
+            writeln!(bytes, "parent {parent}").unwrap();
         }
-        bytes.push_str(&format!(
+        write!(
+            bytes,
             "{}\n{}\n\ncommit {i} of {seed}\n",
             person("author", time),
             person("committer", time)
-        ));
+        )
+        .unwrap();
         commits.push(put(&mut objects, Kind::Commit, bytes.into_bytes()));
     }
     let tag = |objects: &mut Vec<(Kind, Vec<u8>)>, target: Oid, kind: Kind, name: &str| {

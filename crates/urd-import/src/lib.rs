@@ -38,4 +38,6 @@
 pub mod error;
 pub mod git;
 pub mod memory;
+mod peel;
+mod process;
 pub mod source;

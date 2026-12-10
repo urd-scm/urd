@@ -14,6 +14,7 @@
 mod support;
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -39,7 +40,7 @@ fn unusual_objects(rng: &mut Rng) -> Vec<(Kind, Vec<u8>)> {
 fn reference_everything(scratch: &Scratch, repo: &Path) {
     let mut updates = String::new();
     for (id, _, _) in scratch.all_objects(repo) {
-        updates.push_str(&format!("update refs/all/{id} {id}\n"));
+        writeln!(updates, "update refs/all/{id} {id}").unwrap();
     }
     scratch.ok_in(repo, &["update-ref", "--stdin"], updates.as_bytes());
 }
@@ -112,8 +113,8 @@ fn every_object_loose_packed_mixed_and_through_an_alternate() {
     )
     .unwrap();
     scratch.write_objects(&borrower, &history(13, false).objects);
-    let borrowed = check_every_object(&scratch, &borrower);
-    assert!(borrowed > mixed);
+    let with_alternate = check_every_object(&scratch, &borrower);
+    assert!(with_alternate > mixed);
 }
 
 #[test]
@@ -266,9 +267,9 @@ fn bytes_that_do_not_hash_to_their_id_are_an_error_that_names_it() {
     let wrong_id = oid(Kind::Blob, &other).unwrap();
     // The loose file of one object, under the name of another: git reads it without
     // checking.
-    let to = scratch.loose(&repo, wrong_id);
+    let to = support::loose(&repo, wrong_id);
     fs::create_dir_all(to.parent().unwrap()).unwrap();
-    fs::copy(scratch.loose(&repo, good_id), &to).unwrap();
+    fs::copy(support::loose(&repo, good_id), &to).unwrap();
 
     let source = GitRepository::open(&repo).unwrap();
     let mut reader = source.reader().unwrap();
