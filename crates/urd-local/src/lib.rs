@@ -19,6 +19,7 @@
 //! |---|---|
 //! | `format` | the format mark: the 12 ASCII bytes `urd-local 1\n` ([`FORMAT_MARK`]) |
 //! | `lock` | the lock file: empty, never removed, never renamed |
+//! | `intent` | the turnstile of the lock, a lock file of its own: empty, never removed, never renamed; made by the first opening that passes it, as `lock` is |
 //! | `objects/` | the store of objects, a [`SegStore`] |
 //! | `meta/` | the metadata store, a [`LocalMeta`], whose file is `meta.redb`; it holds the records, the index of the store of objects, and the state of the layers above |
 //!
@@ -51,7 +52,7 @@
 //! A crash may stop `init` at any point. A half-made repository, `<dir>` without `format`,
 //! can then hold only:
 //!
-//! - `lock`, empty;
+//! - `lock` and `intent`, empty;
 //! - `objects/`, empty: no object is put before `format` is written;
 //! - `meta/`, empty, or with `meta.redb.new` (a metadata store being made, which the next
 //!   making replaces) or `meta.redb` (an empty store);
@@ -66,27 +67,47 @@
 //!
 //! # The lock
 //!
-//! Every opening takes the lock of `lock` (see [`Fs::try_lock`](urd_env::Fs::try_lock))
-//! before it reads or writes anything else in the directory, `format` included, and the
-//! repository holds it until [`Local::close`], or until its last clone is dropped:
+//! Every opening takes the lock of `lock` (see [`Fs::try_lock`](urd_env::Fs::try_lock)),
+//! after its turnstile (below), before it reads or writes anything else in the directory,
+//! `format` included, and the repository holds it until [`Local::close`], or until its last
+//! clone is dropped:
 //!
 //! - [`Local::init`] and [`Local::open`] take it **alone**: a repository that may write
 //!   excludes every other opening, whether it writes or reads;
 //! - [`Local::open_reading`] takes it **shared**, with any number of other readers and no
 //!   writer: see [Reading only](#reading-only) for the one case where it takes it alone.
 //!
-//! So a reader always sees a repository that no writer is changing. When another holds the
-//! lock in a way that excludes the opening, it tries again every [`LOCK_RETRY`] (50 ms) of
-//! the environment's time until [`Options::with_lock_wait`] has passed, by default at once,
-//! then fails with [`OpenError::Busy`]. Nothing else is tried again.
+//! So a reader always sees a repository that no writer is changing.
 //!
-//! The lock keeps no queue: readers that keep arriving can delay a writer for as long as
-//! one of them holds the lock at each of its tries.
+//! **The turnstile.** A shared lock alone keeps no queue: readers that keep coming would
+//! keep a writer out for as long as one of them holds the lock at each of its tries. So
+//! every opening passes a turnstile first, the lock of `intent`:
+//!
+//! - **a writer** takes `intent` alone, then `lock` alone, and frees `intent` as soon as it
+//!   holds `lock` (or gave up on it);
+//! - **a reader** takes `intent` shared, frees it at once, then takes `lock` shared.
+//!
+//! A writer that waits for `lock` holds `intent`, so the readers that come after it wait at
+//! the turnstile, and it waits only for those already past it: about one command. Then the
+//! readers pass, and wait for `lock` until the writer closes. Writers among themselves are
+//! in no order.
+//!
+//! This order can't deadlock: a writer that holds `intent` waits only for the holders of
+//! `lock`, who passed `intent` already; and nobody waits for `intent` while holding `lock`,
+//! as a reader frees `intent` before it takes `lock`, and a reader that must take the lock
+//! alone (see [Reading only](#reading-only)) frees its shared hold first.
+//!
+//! When another holds the turnstile or the lock in a way that excludes the opening, it
+//! tries again every [`LOCK_RETRY`] (50 ms) of the environment's time until
+//! [`Options::with_lock_wait`] has passed, one wait for both, by default at once, then
+//! fails with [`OpenError::Busy`], which names `lock` either way. Nothing else is tried
+//! again.
 //!
 //! The two stores are opened only under the lock, and closed before it is freed: when the
 //! last clone is dropped without a close, a task of the repository closes them, then frees
-//! the lock. The system frees the lock of a process that ends, however it ends, so a lock
-//! is never left behind to remove by hand.
+//! the lock. The system frees the locks of a process that ends, however it ends, `intent`
+//! as well as `lock`, so neither is ever left behind to remove by hand, and a writer that
+//! dies at the turnstile holds up nobody.
 //!
 //! # The index of the objects
 //!
@@ -99,8 +120,8 @@
 //! the prefix.
 //!
 //! The lock binds only those who take it, which every program of Urd does. Opening a
-//! directory that is no repository leaves an empty `lock` in it, as the lock is taken before
-//! anything is read.
+//! directory that is no repository leaves an empty `intent` and an empty `lock` in it, as
+//! the lock is taken before anything is read.
 //!
 //! # Reading only
 //!
@@ -123,7 +144,7 @@
 //! under a shared hold, so the reader that finds the mark:
 //!
 //! 1. closes what it opened, and frees its shared hold;
-//! 2. takes the lock alone, waiting for it as an opening does, a whole
+//! 2. takes the lock alone, through the turnstile as a writer does, waiting a whole
 //!    [`Options::with_lock_wait`] again: the wait for the shared hold was for a writer, and
 //!    this one is for the other readers of the same crash, one of which repairs while the
 //!    others wait. So it waits at most twice the wait in all;
@@ -210,7 +231,9 @@ use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::object::ObjectType;
 
 pub use error::{CallError, OpenError};
-pub use layout::{FORMAT_DRAFT, FORMAT_FILE, FORMAT_MARK, LOCK_FILE, META_DIR, OBJECTS_DIR};
+pub use layout::{
+    FORMAT_DRAFT, FORMAT_FILE, FORMAT_MARK, INTENT_FILE, LOCK_FILE, META_DIR, OBJECTS_DIR,
+};
 pub use lock::LOCK_RETRY;
 #[cfg(feature = "bugs")]
 pub use options::Bug;
