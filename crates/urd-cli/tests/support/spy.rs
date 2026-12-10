@@ -247,6 +247,7 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
     }
 
     async fn root_tree(&self, at: ChangesetId) -> Result<TreeId, Error> {
+        self.mark("root_tree");
         self.count(|calls| calls.root_tree += 1);
         self.inner.root_tree(at).await
     }

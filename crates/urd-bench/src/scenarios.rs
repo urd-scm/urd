@@ -169,6 +169,7 @@ pub fn run(ctx: &Ctx<'_>, name: &str) -> Result<Vec<Row>, Failure> {
         "parallel-commit" => parallel_commit(ctx).map(one),
         "settle-costs" => settle_costs(ctx),
         "commit" => commit(ctx),
+        "status-after-commit" => status_after_commit(ctx).map(one),
         "open-size" => open_size(ctx),
         "rebuild" => rebuild(ctx),
         _ => {

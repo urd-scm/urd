@@ -151,7 +151,7 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
     // grows, three times here for the records of the thousand contents and the index's
     // entries; at the close, the segment, which the commit made, and its directory, then the
     // metadata store's closing commit in two phases, its new length (the close shrinks the
-    // file here) and its header marked clean. Measured: 11, and the stat cache's two.
+    // file here) and its header marked clean. Measured: 11; the stat cache's save syncs nothing.
     // (Before the barrier: 94, one per directory and more.)
     let events = between(&trace, "commit", "status");
     let syncs: Vec<&String> = events
@@ -271,9 +271,7 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
     let mut expected = vec![
         // Opening the repository for writing: the metadata store marks its file in use.
         ("open", meta),
-        // The status saves the stat cache, after its last listing of the base.
-        ("list_tree", "sync /w/.urd/wc/stat-cache.tmp"),
-        ("list_tree", "sync_dir /w/.urd/wc"),
+        // The status saves the stat cache, which syncs nothing.
         // The contents, the changeset and its tree are put, their records set, the head
         // moved, all held back: no commit is made durable. But the metadata store's file
         // grows for the records of the contents, and `redb` syncs a file that grows, so
