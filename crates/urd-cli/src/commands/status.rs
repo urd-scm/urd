@@ -4,8 +4,9 @@
 //! It opens the repository, reads the head of the workspace `default`, and compares the
 //! working copy with the head's tree, reading the tree one directory at a time through the
 //! engine (see [`repo::scan`]). The stat cache spares reading the files that it can vouch
-//! for, and is saved again if the scan changed it. A file that is ignored (see `urd-wc`) is
-//! left out, unless the head holds it.
+//! for, and listing the directories of the head's tree that it found level with the
+//! working copy; it is saved again if the status gained something by it. A file that is
+//! ignored (see `urd-wc`) is left out, unless the head holds it.
 //!
 //! **Not paged.** A status is computed whole, and can't be taken up again where it stopped:
 //! the files may move between two calls. A working copy with many changes gives a long

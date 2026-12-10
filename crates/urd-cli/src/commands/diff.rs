@@ -9,7 +9,8 @@
 //! - **Two changesets**: the files that differ between their trees, as the engine compares
 //!   them, reading only where they differ.
 //! - **A changeset and the disk**: the status that `urd status` takes, with the tree of
-//!   `--from` as its base; the stat cache is saved as `urd status` saves it. The status
+//!   `--from` as its base; the stat cache is saved as `urd status` saves it, and records
+//!   which directories are level with the base only if `--from` is the head. The status
 //!   can't be taken up again where a page stopped, as the files may move between two calls:
 //!   **it is computed whole at each call, and the page is cut from it**. Its problems are
 //!   warnings, one line each, and the array `problems` of the document, as `urd status`
