@@ -1,5 +1,6 @@
 //! Creating changesets: each checked and made known in order, then one transaction that
-//! moves the head.
+//! moves the head. A put of changesets is the same, without the head: the same code checks
+//! both.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,13 +31,7 @@ pub(crate) async fn create<E: Env, O: ObjectBackend, M: MetaBackend>(
     changesets: Vec<Vec<u8>>,
     expected: u64,
 ) -> Result<Created, Error> {
-    let mut batch = Batch {
-        engine,
-        known: BTreeSet::new(),
-        trees: BTreeMap::new(),
-        late_trees: Vec::new(),
-        late_index: Vec::new(),
-    };
+    let mut batch = Batch::new(engine);
     let mut last = None;
     for (index, bytes) in changesets.into_iter().enumerate() {
         last = Some(batch.add(index, bytes).await?);
@@ -47,6 +42,22 @@ pub(crate) async fn create<E: Env, O: ObjectBackend, M: MetaBackend>(
     let moved = move_head(engine, workspace, last, expected).await;
     batch.after_head().await?;
     moved
+}
+
+/// Makes `changesets`, a batch neither empty nor too long, known, and moves nothing. See
+/// [`RepoApi::put_changesets`](crate::RepoApi::put_changesets).
+pub(crate) async fn put<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    changesets: Vec<Vec<u8>>,
+) -> Result<Vec<ChangesetId>, Error> {
+    let mut batch = Batch::new(engine);
+    let mut ids = Vec::with_capacity(changesets.len());
+    for (index, bytes) in changesets.into_iter().enumerate() {
+        ids.push(batch.add(index, bytes).await?);
+    }
+    // With a deliberate bug, what a creation does once its head moved.
+    batch.after_head().await?;
+    Ok(ids)
 }
 
 /// The changesets of a batch, as they are checked and made known.
@@ -74,7 +85,18 @@ fn refusal(index: usize, id: ChangesetId, why: ChangesetRefusal) -> Error {
     })
 }
 
-impl<E: Env, O: ObjectBackend, M: MetaBackend> Batch<'_, E, O, M> {
+impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
+    /// A batch of `engine`, with nothing known yet.
+    fn new(engine: &'a Engine<E, O, M>) -> Self {
+        Self {
+            engine,
+            known: BTreeSet::new(),
+            trees: BTreeMap::new(),
+            late_trees: Vec::new(),
+            late_index: Vec::new(),
+        }
+    }
+
     /// Checks changeset `index` of the batch, whose bytes are `bytes`, and makes it known:
     /// stored, with its tree, its graph record and its index entry.
     async fn add(&mut self, index: usize, bytes: Vec<u8>) -> Result<ChangesetId, Error> {

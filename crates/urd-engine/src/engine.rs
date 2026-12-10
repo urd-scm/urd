@@ -353,8 +353,22 @@ fn first_error(answers: Vec<Result<(), ContentError>>) -> Result<(), Error> {
         .map_err(Error::content)
 }
 
+/// Refuses a batch of `count` changesets, empty or past [`MAX_BATCH`].
+fn check_batch(count: usize) -> Result<(), Error> {
+    if count == 0 {
+        return Err(Error::Refused(Refusal::EmptyBatch));
+    }
+    if count > MAX_BATCH {
+        return Err(Error::Refused(Refusal::TooManyItems {
+            count,
+            max: MAX_BATCH,
+        }));
+    }
+    Ok(())
+}
+
 /// Refuses a list of `count` ids past [`MAX_ITEMS`].
-fn check_ids(count: usize) -> Result<(), Error> {
+pub(crate) fn check_ids(count: usize) -> Result<(), Error> {
     if count > MAX_ITEMS {
         return Err(Error::Refused(Refusal::TooManyItems {
             count,
@@ -477,16 +491,13 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         changesets: Vec<Vec<u8>>,
         expected: u64,
     ) -> Result<Created, Error> {
-        if changesets.is_empty() {
-            return Err(Error::Refused(Refusal::EmptyBatch));
-        }
-        if changesets.len() > MAX_BATCH {
-            return Err(Error::Refused(Refusal::TooManyItems {
-                count: changesets.len(),
-                max: MAX_BATCH,
-            }));
-        }
+        check_batch(changesets.len())?;
         crate::create::create(self, workspace, changesets, expected).await
+    }
+
+    async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
+        check_batch(changesets.len())?;
+        crate::create::put(self, changesets).await
     }
 
     async fn changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>, Error> {
