@@ -386,6 +386,16 @@ fn an_id_in_upper_case_keeps_the_whole_commit() {
         1,
         "the file of the tree"
     );
+
+    // Kept whole, a commit needs none of the keys it would need else: a person's line, a
+    // message that is not UTF-8, headers.
+    let line = "A U Thor <author@example.com> 1600000000 -0000";
+    let mut bytes =
+        format!("tree {upper}\nauthor {line}\ncommitter {LINE}\nencoding ISO-8859-1\n\n")
+            .into_bytes();
+    bytes.extend_from_slice(b"caf\xe9\n");
+    let converted = kept_whole(&repo, &bytes, &[], &[]);
+    assert_eq!(converted.changeset.message, "caf\u{fffd}\n");
 }
 
 #[test]
