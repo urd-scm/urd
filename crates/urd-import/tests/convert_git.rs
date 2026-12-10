@@ -16,6 +16,11 @@
 //!   git's tree.
 
 #![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+#![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "the tests make repositories with git, on a real disk"
@@ -102,7 +107,7 @@ impl Maker<'_> {
 
     /// Runs `git`, `stdin` on its input, and gives what it wrote, after checking it
     /// succeeded.
-    fn run(&self, mut git: Command, stdin: &[u8]) -> Vec<u8> {
+    fn run(mut git: Command, stdin: &[u8]) -> Vec<u8> {
         use std::io::Write as _;
         git.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -272,10 +277,10 @@ impl Maker<'_> {
         let mut git = self.git();
         git.env("GIT_INDEX_FILE", &index)
             .args(["update-index", "--index-info"]);
-        self.run(git, lines.as_bytes());
+        Self::run(git, lines.as_bytes());
         let mut git = self.git();
         git.env("GIT_INDEX_FILE", &index).arg("write-tree");
-        Self::id(&self.run(git, b""))
+        Self::id(&Self::run(git, b""))
     }
 
     /// A line of a person, its time drawn at random.
@@ -288,6 +293,50 @@ impl Maker<'_> {
         let time = 1_000_000_000 + self.rng.below(1_000_000_000);
         let zone = self.rng.pick(&ZONES);
         (name.to_owned(), email.to_owned(), format!("@{time} {zone}"))
+    }
+
+    /// A signed commit, or one with a merged tag, written by hand: signing needs a key.
+    fn by_hand(
+        &mut self,
+        tree: Oid,
+        parents: &[Oid],
+        (author, author_email, author_date): (&str, &str, &str),
+        (committer, committer_email, committer_date): (&str, &str, &str),
+        message: &[u8],
+    ) -> Oid {
+        let mut bytes = format!("tree {tree}\n");
+        for parent in parents {
+            writeln!(bytes, "parent {parent}").unwrap();
+        }
+        let time = |date: &str| date.trim_start_matches('@').to_owned();
+        writeln!(
+            bytes,
+            "author {author} <{author_email}> {}",
+            time(author_date)
+        )
+        .unwrap();
+        writeln!(
+            bytes,
+            "committer {committer} <{committer_email}> {}",
+            time(committer_date)
+        )
+        .unwrap();
+        if self.rng.percent(50) {
+            bytes.push_str(
+                "gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg\n \n -----END SSH SIGNATURE-----\n",
+            );
+        } else {
+            bytes.push_str(
+                "mergetag object 0123456789abcdef0123456789abcdef01234567\n type commit\n tag v1\n tagger A U Thor <a@example.com> 1600000000 +0000\n \n a tag\n",
+            );
+        }
+        bytes.push('\n');
+        let mut bytes = bytes.into_bytes();
+        bytes.extend_from_slice(message);
+        self.seen.signed += 1;
+        let mut git = self.git();
+        git.args(["hash-object", "-t", "commit", "-w", "--stdin"]);
+        Self::id(&Self::run(git, &bytes))
     }
 
     /// Makes the next commit.
@@ -347,42 +396,13 @@ impl Maker<'_> {
             message.clear();
         }
         let id = match self.rng.below(10) {
-            0 => {
-                // A signed commit, or one with a merged tag, written by hand.
-                let mut bytes = format!("tree {tree}\n");
-                for parent in &parents {
-                    writeln!(bytes, "parent {parent}").unwrap();
-                }
-                let time = |date: &str| date.trim_start_matches('@').to_owned();
-                writeln!(
-                    bytes,
-                    "author {author} <{author_email}> {}",
-                    time(&author_date)
-                )
-                .unwrap();
-                writeln!(
-                    bytes,
-                    "committer {committer} <{committer_email}> {}",
-                    time(&committer_date)
-                )
-                .unwrap();
-                if self.rng.percent(50) {
-                    bytes.push_str(
-                        "gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg\n \n -----END SSH SIGNATURE-----\n",
-                    );
-                } else {
-                    bytes.push_str(
-                        "mergetag object 0123456789abcdef0123456789abcdef01234567\n type commit\n tag v1\n tagger A U Thor <a@example.com> 1600000000 +0000\n \n a tag\n",
-                    );
-                }
-                bytes.push('\n');
-                let mut bytes = bytes.into_bytes();
-                bytes.extend_from_slice(&message);
-                self.seen.signed += 1;
-                let mut git = self.git();
-                git.args(["hash-object", "-t", "commit", "-w", "--stdin"]);
-                Self::id(&self.run(git, &bytes))
-            }
+            0 => self.by_hand(
+                tree,
+                &parents,
+                (&author, &author_email, &author_date),
+                (&committer, &committer_email, &committer_date),
+                &message,
+            ),
             n => {
                 let mut git = self.git();
                 if n == 1 {
@@ -402,7 +422,7 @@ impl Maker<'_> {
                     git.args(["-p", &parent.to_string()]);
                 }
                 git.args(["-F", "-"]);
-                Self::id(&self.run(git, &message))
+                Self::id(&Self::run(git, &message))
             }
         };
         self.commits.push((id, state));
@@ -410,7 +430,7 @@ impl Maker<'_> {
 }
 
 /// Makes the history of `seed` in a new repository; gives the repository and its commits.
-fn make(scratch: &Scratch, seed: u64, seen: &mut Seen) -> (PathBuf, Vec<Oid>) {
+fn make(scratch: &Scratch, seed: u64, tally: &mut Seen) -> (PathBuf, Vec<Oid>) {
     let repo = scratch.path(&format!("history-{seed}.git"));
     let output = scratch
         .git()
@@ -439,7 +459,7 @@ fn make(scratch: &Scratch, seed: u64, seen: &mut Seen) -> (PathBuf, Vec<Oid>) {
         empty_blob: ids[0],
         blobs: ids[1..].to_vec(),
         commits: Vec::new(),
-        seen,
+        seen: tally,
     };
     let count = 15 + maker.rng.below(15);
     for i in 0..count {
@@ -498,7 +518,7 @@ fn check(repo: &Path, commits: &[Oid], seen: &mut Seen) {
             Config::default(),
         )
         .unwrap_or_else(|error| panic!("{error}"));
-        assert!(converted.broken.is_empty());
+        assert_eq!(converted.broken, []);
         let changeset = converted.changeset;
         // The changeset is one the rules of changesets accept.
         let decoded = Changeset::from_bytes(&changeset.to_bytes()).unwrap();

@@ -1,6 +1,11 @@
 //! What a conversion reads: a commit that changes one file deep in a tree of 10,000 opens
 //! one tree per level on each side, and no blob.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
 mod support;
 
 use urd_git::oid::{Kind, Oid};
@@ -41,8 +46,10 @@ fn one_file_changed_deep_in_ten_thousand_opens_one_tree_per_level_on_each_side()
     let old_root = put_model(&mut memory, &old);
     let new_root = put_model(&mut memory, &new);
 
-    let bytes =
-        format!("tree {new_root}\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nm\n");
+    let parent = Oid::from_sha1([2; 20]);
+    let bytes = format!(
+        "tree {new_root}\nparent {parent}\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nm\n"
+    );
     let commit = urd_git::commit::Commit::parse(bytes.as_bytes()).unwrap();
     let mut reader = Counting::new(memory.reader().unwrap());
     let store = Store::default();
