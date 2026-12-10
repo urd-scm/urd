@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, Failure, FilesPage, Found, HistoryPage, Listing, Oid,
-    RepoApi, Workspace, WorkspaceName,
+    Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceName, Tag, TagsPage, Workspace,
+    WorkspaceName,
 };
 use urd_meta::MetaError;
+use urd_types::Hash;
 use urd_types::changeset::{Changeset, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::object::Object;
@@ -324,5 +326,68 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
             calls.largest_changed_files = calls.largest_changed_files.max(limit as u64);
         });
         self.inner.changed_files(from, to, after, limit).await
+    }
+
+    // What an import writes and reads, which no command asks yet: passed on, not counted.
+
+    async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
+        self.inner.put_changesets(changesets).await
+    }
+
+    async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
+        self.inner.reference(name).await
+    }
+
+    async fn refs(&self, after: Option<&RefName>, limit: usize) -> Result<RefsPage, Error> {
+        self.inner.refs(after, limit).await
+    }
+
+    async fn make_ref(
+        &self,
+        name: &RefName,
+        head: ChangesetId,
+        rules: RefRules,
+    ) -> Result<Ref, Error> {
+        self.inner.make_ref(name, head, rules).await
+    }
+
+    async fn move_ref(&self, name: &RefName, to: ChangesetId, expected: u64) -> Result<Ref, Error> {
+        self.inner.move_ref(name, to, expected).await
+    }
+
+    async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
+        self.inner.tag(name).await
+    }
+
+    async fn tags(&self, after: Option<&RefName>, limit: usize) -> Result<TagsPage, Error> {
+        self.inner.tags(after, limit).await
+    }
+
+    async fn make_tag(&self, name: &RefName, tag: Tag) -> Result<(), Error> {
+        self.inner.make_tag(name, tag).await
+    }
+
+    async fn declare_source(&self, source: &SourceName, config: Hash) -> Result<(), Error> {
+        self.inner.declare_source(source, config).await
+    }
+
+    async fn declaration(&self, source: &SourceName) -> Result<Option<Hash>, Error> {
+        self.inner.declaration(source).await
+    }
+
+    async fn map_ids(
+        &self,
+        source: &SourceName,
+        entries: Vec<(SourceId, ChangesetId)>,
+    ) -> Result<(), Error> {
+        self.inner.map_ids(source, entries).await
+    }
+
+    async fn mapped_ids(
+        &self,
+        source: &SourceName,
+        ids: &[SourceId],
+    ) -> Result<Vec<Option<ChangesetId>>, Error> {
+        self.inner.mapped_ids(source, ids).await
     }
 }
