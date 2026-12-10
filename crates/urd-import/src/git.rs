@@ -63,6 +63,10 @@ use crate::source::{CommitParents, Head, Object, ObjectReader, Reference, Reposi
 /// 64 of them stay under the 4 KiB that a pipe holds on every system.
 const WINDOW: usize = 64;
 
+/// The oldest git the reader works with, as numbers and as text: `symbolic-ref --no-recurse`
+/// came in 2.39, `cat-file --batch-command` in 2.36.
+const OLDEST: ((u32, u32), &str) = ((2, 39), "2.39");
+
 /// The longest header of an answer read: an id, a kind and a size take less than 80 bytes.
 const HEADER_MAX: u64 = 256;
 
@@ -108,6 +112,7 @@ impl GitRepository {
     /// # Errors
     ///
     /// - [`Error::GitNotFound`] if there is no program `program`;
+    /// - [`Error::GitTooOld`] if it is a git older than 2.39;
     /// - [`Error::NotARepository`] if `path` is not a repository, or not the top of a
     ///   working directory;
     /// - [`Error::Refused`] if git refuses to read it, for example because another user owns
@@ -118,6 +123,7 @@ impl GitRepository {
     pub fn open_with(program: impl Into<OsString>, path: impl AsRef<Path>) -> Result<Self, Error> {
         let program = program.into();
         let path = path.as_ref();
+        check_version(&program)?;
         let absolute = std::path::absolute(path).map_err(|error| Error::Io {
             doing: "finding the path of the repository",
             error,
@@ -797,6 +803,54 @@ fn write_revisions(input: &mut impl io::Write, reach: &[Oid], leave_out: &[Oid])
     input.flush()
 }
 
+/// Checks that `program` is a git the reader works with: [`OLDEST`] or later.
+fn check_version(program: &OsStr) -> Result<(), Error> {
+    let mut command = process::command(program, None);
+    command.arg("version");
+    let output = run(command, program)?;
+    if !output.status.success() {
+        return Err(Error::Failed {
+            command: "version",
+            status: output.status,
+            message: said(&output.stderr),
+        });
+    }
+    let (version, found) = version(&output.stdout).ok_or_else(|| Error::BadAnswer {
+        command: "version",
+        what: format!(
+            "the version {}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        ),
+    })?;
+    if version < OLDEST.0 {
+        return Err(Error::GitTooOld {
+            program: program.to_owned(),
+            found,
+            needed: OLDEST.1,
+        });
+    }
+    Ok(())
+}
+
+/// The version that `git version` gave, as its first two numbers, and as git wrote it
+/// after `git version`: `2.39.5`, `2.45.0.windows.1`, `2.50.1 (Apple Git-155)`.
+fn version(out: &[u8]) -> Option<((u32, u32), String)> {
+    let text = std::str::from_utf8(out)
+        .ok()?
+        .lines()
+        .next()?
+        .strip_prefix("git version ")?
+        .trim();
+    let mut numbers = text.split_whitespace().next()?.split('.');
+    let mut number = || {
+        numbers
+            .next()
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u32>().ok())
+    };
+    Some(((number()?, number()?), text.to_owned()))
+}
+
 /// A number in decimal digits, nothing else, that fits in 64 bits.
 fn decimal(digits: &[u8]) -> Option<u64> {
     if digits.is_empty() {
@@ -839,6 +893,29 @@ mod tests {
         ] {
             assert_eq!(decimal(not), None, "{}", String::from_utf8_lossy(not));
         }
+    }
+
+    #[test]
+    fn a_version_is_its_first_two_numbers() {
+        for (said, expected) in [
+            ("git version 2.39.5\n", Some((2, 39))),
+            ("git version 2.45.0.windows.1\n", Some((2, 45))),
+            ("git version 2.43.0.vfs.0.0\n", Some((2, 43))),
+            ("git version 2.50.1 (Apple Git-155)\n", Some((2, 50))),
+            ("git version 3.0\n", Some((3, 0))),
+            ("git version 2.47.GIT\n", Some((2, 47))),
+            ("git version 2\n", None),
+            ("git version 2.x\n", None),
+            ("git version +2.39\n", None),
+            ("version 2.39.0\n", None),
+            ("", None),
+        ] {
+            assert_eq!(version(said.as_bytes()).map(|(v, _)| v), expected, "{said}");
+        }
+        assert_eq!(
+            version(b"git version 2.50.1 (Apple Git-155)\n").map(|(_, text)| text),
+            Some("2.50.1 (Apple Git-155)".to_owned())
+        );
     }
 
     #[test]
