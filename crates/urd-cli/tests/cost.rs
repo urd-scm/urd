@@ -176,6 +176,113 @@ fn a_large_commit_syncs_little_and_the_status_after_reads_nothing() {
     );
 }
 
+/// A repository in `w` with a history of one commit of a hundred files in five directories,
+/// then ten of them edited, two in each directory, and settled.
+async fn ten_files_edited(env: &SimEnv, w: &Path) {
+    init(env, w).await;
+    files(env, w, 5 * FILES_PER_DIR).await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    let ran = urd(env, w, &identity(), &["commit", "-m", "first"]).await;
+    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+    for d in 0..5 {
+        for f in 0..2 {
+            let path = w.join(format!("d{d:03}")).join(format!("f{f:02}"));
+            support::write(env, &path, format!("edited {d} {f}\n").as_bytes()).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(300)).await;
+}
+
+/// The syncs among the disk events `events`, each with the call that makes it: the name of
+/// the last mark before it, a call through a marking spy (`call-<n>-<name>`) or a step of
+/// the test.
+fn syncs_by_call(events: &[String]) -> Vec<(String, String)> {
+    let mut call = String::new();
+    let mut syncs = Vec::new();
+    for event in events {
+        if let Some(mark) = event.strip_prefix("create_dir_all /marks/") {
+            let name = mark.split(' ').next().unwrap();
+            call = match name.strip_prefix("call-") {
+                Some(numbered) => numbered.split_once('-').unwrap().1.to_owned(),
+                None => name.to_owned(),
+            };
+        } else if event.starts_with("sync ") || event.starts_with("sync_dir ") {
+            let sync = event.split(" ->").next().unwrap().to_owned();
+            syncs.push((call.clone(), sync));
+        }
+    }
+    syncs
+}
+
+/// The syncs of a commit of ten files, each with the call that makes it: the commit of
+/// `urd commit`, through a spy that marks each call of the engine in the trace.
+#[test]
+fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
+    let ((), trace) = traced(|env| {
+        Box::pin(async move {
+            let w = PathBuf::from("/w");
+            ten_files_edited(&env, &w).await;
+            let location = Location::of_top(w.clone());
+            mark(&env, "open").await;
+            let opened = repo::open(&env, &location).await.unwrap();
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let marker = env.clone();
+            let marks = Box::new(move |call: &str| {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let name = format!("call-{n}-{call}");
+                marker
+                    .fs()
+                    .create_dir_all(&Path::new("/marks").join(name))
+                    .unwrap();
+            });
+            let spy = Spy::marking(&opened.engine, marks);
+            let what = What {
+                message: "ten".to_owned(),
+                author: Person {
+                    name: "Ada Lovelace".to_owned(),
+                    email: "ada@example.com".to_owned(),
+                },
+                offset: Some(0),
+            };
+            let mut warnings = Vec::new();
+            let made = commit::commit(&env, &spy, &location, &w, what, &mut warnings).await;
+            made.unwrap();
+            mark(&env, "close").await;
+            opened.local.close().await.unwrap();
+            mark(&env, "end").await;
+        })
+    });
+    let syncs = syncs_by_call(&between(&trace, "open", "end"));
+    let (meta, segment) = (
+        "sync /w/.urd/store/meta/meta.redb",
+        "sync /w/.urd/store/objects/0000000000000001.seg",
+    );
+    let shown: Vec<(&str, &str)> = syncs
+        .iter()
+        .map(|(call, sync)| (call.as_str(), sync.as_str()))
+        .collect();
+    let mut expected = vec![
+        // Opening the repository for writing: the metadata store marks its file in use.
+        ("open", meta),
+        // The status saves the stat cache, after its last listing of the base.
+        ("list_tree", "sync /w/.urd/wc/stat-cache.tmp"),
+        ("list_tree", "sync_dir /w/.urd/wc"),
+        // The ten contents, put at once: one group of the segment, then their infos and
+        // their aliases, each a commit of two syncs.
+        ("put_contents", segment),
+    ];
+    expected.extend([("put_contents", meta); 4]);
+    // The changeset and the nodes of its tree, the top and five directories, put one after
+    // the other, a group each; then four commits of the metadata store: the record of the
+    // tree derived, the record of the graph, the index entry, and the head with its log.
+    expected.extend([("create_changesets", segment); 7]);
+    expected.extend([("create_changesets", meta); 8]);
+    // The close: the index of the objects, one commit; then the metadata store's own close,
+    // a commit of the state of its allocator, and its header marked clean, flushed twice.
+    expected.extend([("close", meta); 6]);
+    assert_eq!(shown, expected, "{shown:#?}");
+}
+
 /// A commit of ten files edited in a repository that has a history: the syncs it makes,
 /// each shown with what it syncs.
 #[test]
@@ -183,19 +290,7 @@ fn a_commit_of_ten_files_makes_few_syncs() {
     let ((), trace) = traced(|env| {
         Box::pin(async move {
             let w = PathBuf::from("/w");
-            init(&env, &w).await;
-            files(&env, &w, 5 * FILES_PER_DIR).await;
-            tokio::time::sleep(Duration::from_secs(300)).await;
-            let ran = urd(&env, &w, &identity(), &["commit", "-m", "first"]).await;
-            assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
-            // Ten files edited, two in each directory.
-            for d in 0..5 {
-                for f in 0..2 {
-                    let path = w.join(format!("d{d:03}")).join(format!("f{f:02}"));
-                    support::write(&env, &path, format!("edited {d} {f}\n").as_bytes()).await;
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(300)).await;
+            ten_files_edited(&env, &w).await;
             mark(&env, "commit").await;
             let ran = urd(&env, &w, &identity(), &["commit", "-m", "ten"]).await;
             assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
