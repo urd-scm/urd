@@ -136,9 +136,13 @@ impl GitRepository {
             "--is-shallow-repository",
             "--git-path",
             "info/grafts",
+            "--is-inside-work-tree",
+            "--show-prefix",
+            "--git-dir",
         ]);
         // Git looks for a repository in the directory given, then in the ones above it:
-        // never above here.
+        // never above here. (The list is cut at a separator, which a path may hold: what
+        // git found is checked below.)
         if let Some(parent) = absolute.parent() {
             command.env("GIT_CEILING_DIRECTORIES", parent);
         }
@@ -164,23 +168,49 @@ impl GitRepository {
             command: "rev-parse",
             what: what.to_owned(),
         };
-        let mut lines = output.stdout.split(|&byte| byte == b'\n');
-        let git_dir = lines
-            .next()
+        let lines: Vec<&[u8]> = output.stdout.split(|&byte| byte == b'\n').collect();
+        let [
+            git_dir,
+            format,
+            shallow,
+            grafts,
+            in_work_tree,
+            prefix,
+            relative,
+            ..,
+        ] = lines.as_slice()
+        else {
+            return Err(bad("fewer lines than asked for"));
+        };
+        let git_dir = Some(*git_dir)
             .filter(|line| !line.is_empty())
+            .and_then(path_from_bytes)
             .ok_or_else(|| bad("no directory"))?;
-        let git_dir =
-            path_from_bytes(git_dir).ok_or_else(|| bad("a directory that is not a path"))?;
-        let format = lines.next().ok_or_else(|| bad("no object format"))?;
-        if format != b"sha1" {
+        // The repository is at the path itself: the top of a working directory, or a git
+        // directory itself; not a directory inside either.
+        let at_the_path = match *in_work_tree {
+            b"true" => prefix.is_empty(),
+            b"false" => *relative == b".",
+            _ => return Err(bad("no answer to whether it is in a working directory")),
+        };
+        if !at_the_path {
+            return Err(Error::NotARepository {
+                path: path.to_owned(),
+                message: format!(
+                    "it is inside the repository {}, not at its top",
+                    git_dir.display()
+                ),
+            });
+        }
+        if *format != b"sha1" {
             return Err(Error::Unsupported {
                 path: path.to_owned(),
                 what: format!("its ids are {}, not sha1", String::from_utf8_lossy(format)),
             });
         }
-        match lines.next() {
-            Some(b"false") => {}
-            Some(b"true") => {
+        match *shallow {
+            b"false" => {}
+            b"true" => {
                 return Err(Error::Unsupported {
                     path: path.to_owned(),
                     what: "it is shallow: its history is cut".to_owned(),
@@ -190,8 +220,7 @@ impl GitRepository {
         }
         // Git gives a commit the parents its grafts say, not those it holds, even without
         // replace references: such a history is not the one its objects hold.
-        let grafts = lines
-            .next()
+        let grafts = Some(*grafts)
             .filter(|line| !line.is_empty())
             .and_then(path_from_bytes)
             .ok_or_else(|| bad("no path of the grafts"))?;
