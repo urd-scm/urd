@@ -37,10 +37,15 @@
 //!   through the `winapi-util` crate, as `std` keeps them unstable: [`Fs::metadata`] opens
 //!   the entry itself to read them, as `std` does to read the rest. **File systems** come
 //!   from the same places: the device on Unix, the volume's serial number on Windows.
+//! - **A directory with the metadata of its entries** is listed by `std`, and each entry
+//!   told by `std::fs::DirEntry::metadata` on Unix, which asks relative to the open
+//!   directory; on Windows, which tells no id in a listing, each entry is opened as
+//!   [`Fs::metadata`] opens it.
 //! - **Errors** are the system's own, except where the systems disagree on an error that
 //!   the contract names: [`Fs::read_link`] and [`Fs::set_executable`] look at what is at
 //!   the path first, so that they fail the same way everywhere.
 
+use std::ffi::OsString;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -261,7 +266,7 @@ fn smallest_boot(urd: &winreg::RegKey) -> io::Result<Option<Boot>> {
 /// program's: it is left out.
 #[cfg(any(windows, test))]
 fn smallest_named(
-    names: impl IntoIterator<Item = io::Result<std::ffi::OsString>>,
+    names: impl IntoIterator<Item = io::Result<OsString>>,
 ) -> io::Result<Option<Boot>> {
     let mut smallest: Option<[u8; 16]> = None;
     for name in names {
@@ -402,6 +407,25 @@ impl Fs for RealFs {
         }
         entries.sort_unstable();
         Ok(entries)
+    }
+
+    fn read_dir_with_metadata(&self, path: &Path) -> io::Result<Vec<(OsString, Metadata)>> {
+        let listed = std::fs::read_dir(path)?;
+        #[cfg(windows)]
+        {
+            // The listing tells no id: each entry is opened, as `metadata` does.
+            with_metadata(listed, std::fs::DirEntry::file_name, |entry| {
+                windows_metadata(&entry.path())
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            // `fstatat` on the open directory, links not followed.
+            with_metadata(listed, std::fs::DirEntry::file_name, |entry| {
+                let found = entry.metadata()?;
+                describe(&found, id_of(&found), file_system_of(&found))
+            })
+        }
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -583,6 +607,27 @@ impl Drop for RealLock {
         // unlocking is at once. An error leaves the closing to release it.
         let _ = self.file.unlock();
     }
+}
+
+/// The entries that `listed` gives, each named by `name_of` and with what `describe` says
+/// of it, sorted by name. An entry that `describe` finds gone was removed since it was
+/// listed, and is left out; any other failure fails the whole.
+fn with_metadata<T>(
+    listed: impl IntoIterator<Item = io::Result<T>>,
+    name_of: impl Fn(&T) -> OsString,
+    describe: impl Fn(&T) -> io::Result<Metadata>,
+) -> io::Result<Vec<(OsString, Metadata)>> {
+    let mut entries = Vec::new();
+    for entry in listed {
+        let entry = entry?;
+        match describe(&entry) {
+            Ok(found) => entries.push((name_of(&entry), found)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(entries)
 }
 
 /// The permission bits `mode` with execute permission for everyone who may read
@@ -929,7 +974,6 @@ mod boot_tests {
 
 #[cfg(test)]
 mod listing_tests {
-    use std::ffi::OsString;
     use std::time::UNIX_EPOCH;
 
     use super::*;

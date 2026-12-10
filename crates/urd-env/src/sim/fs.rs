@@ -1,6 +1,7 @@
 //! The simulated file system of one host: the handles that code holds, over the host's
 //! [`Disk`](super::disk::Disk).
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -91,6 +92,18 @@ impl Fs for SimFs {
                 ctx.inject_read()?;
                 ctx.disk.read_dir(path)
             },
+        )
+    }
+
+    fn read_dir_with_metadata(&self, path: &Path) -> io::Result<Vec<(OsString, Metadata)>> {
+        self.host.disk_told(
+            Cost::Plain,
+            || format!("read_dir_with_metadata {}", path.display()),
+            |ctx| {
+                ctx.inject_read()?;
+                ctx.disk.read_dir_with_metadata(path)
+            },
+            |listed| format!("{} entries", listed.len()),
         )
     }
 

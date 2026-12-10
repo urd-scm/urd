@@ -556,7 +556,12 @@ fn listings_with_metadata<F: Fs>(fs: &F, dir: &Path) {
             "dangling" | "to-sub" => EntryKind::Symlink,
             _ => EntryKind::File,
         };
-        assert_eq!(found.kind, kind, "{name:?}: links are not followed");
+        assert_eq!(
+            found.kind,
+            kind,
+            "{}: links are not followed",
+            name.display()
+        );
     }
     let b = &listed[2].1;
     assert_eq!(b.len, 2);
