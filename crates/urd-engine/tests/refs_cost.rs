@@ -251,8 +251,8 @@ fn a_thousand_new_entries_are_one_transaction_and_a_thousand_read_one_batch_of_r
             meta.gets.len()
         );
         assert_eq!(meta.txns, 1);
-        // The declaration, then the entries and the index entries of their changesets, at
-        // the same time.
+        // The declaration, then the entries at the same time, then the index entries of
+        // their changesets at the same time.
         assert_eq!(meta.gets.len(), 1 + 2 * 1_000);
         assert!(in_flight >= 1_000, "{in_flight}");
         assert!(objects.records.is_empty() && objects.gets.is_empty());
