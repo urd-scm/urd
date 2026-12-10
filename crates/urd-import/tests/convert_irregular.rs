@@ -267,6 +267,33 @@ fn a_line_git_reads_and_urd_git_does_not_keeps_the_line() {
 }
 
 #[test]
+fn the_zone_of_a_line_urd_git_does_not_read_keeps_its_sign() {
+    let mut repo = Repo::default();
+    let tree = one_file(&mut repo);
+    // Two spaces before the email: git reads the line, `urd-git` does not.
+    for (zone, minutes) in [("-0130", -90), ("+0130", 90), ("-0000", 0)] {
+        let line = format!("A U Thor  <author@example.com> 1600000000 {zone}");
+        // As the author, then as the committer.
+        let by_author = format!("tree {tree}\nauthor {line}\ncommitter {LINE}\n\nm\n");
+        let by_committer = format!("tree {tree}\nauthor {LINE}\ncommitter {line}\n\nm\n");
+        for (bytes, key) in [(by_author, AUTHOR), (by_committer, COMMITTER)] {
+            let bytes = bytes.into_bytes();
+            let converted = convert_root(&repo, &bytes, Config::default()).unwrap();
+            let changeset = &converted.changeset;
+            let time = if key == AUTHOR {
+                changeset.author_time
+            } else {
+                changeset.commit_time.unwrap()
+            };
+            assert_eq!(time.offset_minutes, minutes, "{zone} as the {key}");
+            assert_eq!(time.millis, 1_600_000_000_000);
+            assert_eq!(bytes_of(&converted, key), line.as_bytes());
+            comes_back(&converted, &bytes, &[]);
+        }
+    }
+}
+
+#[test]
 fn a_message_that_is_not_utf8_keeps_its_bytes() {
     let mut repo = Repo::default();
     let tree = one_file(&mut repo);
