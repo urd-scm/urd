@@ -861,6 +861,28 @@ pub(crate) async fn a_nested_repository_is_not_entered<E: Env>(wc: &Wc<E>) {
     assert_eq!(status.stats.excluded, 1);
 }
 
+/// A link named as the administrative directory, below the root, makes its directory a
+/// repository of its own, as commands find a repository through such a link: with git's
+/// rules and without. Where it leads is not looked at.
+pub(crate) async fn a_link_named_as_the_administrative_directory_makes_a_repository<E: Env>(
+    wc: &Wc<E>,
+) {
+    if !wc.link("../kept", "linked/.urd") {
+        return;
+    }
+    wc.write("kept/a", b"a");
+    wc.write("linked/a", b"a");
+    let git = wc.options.clone().with_git_rules(GitRules::new());
+    for options in [&wc.options, &git] {
+        let status = status_with(wc, &base(&[]), options).await;
+        assert_eq!(added_paths(&status), ["kept/a"]);
+        assert_eq!(
+            problems(&status),
+            [("linked".to_owned(), ProblemKind::NestedRepository)]
+        );
+    }
+}
+
 /// With git's rules, a directory below the root that holds `.git`, as a directory, as a
 /// file (a worktree's, a submodule's) or as a link, is a repository of its own too; without
 /// them it is not.

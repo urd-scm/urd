@@ -64,6 +64,7 @@ in_the_simulation!(
     git_rules_decide_in_git_s_order,
     without_git_s_rules_git_s_files_are_files,
     a_nested_repository_is_not_entered,
+    a_link_named_as_the_administrative_directory_makes_a_repository,
     with_git_s_rules_a_git_checkout_inside_is_a_repository,
 );
 
