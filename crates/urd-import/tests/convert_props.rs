@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 use urd_git::commit::Commit;
 use urd_git::oid::{Kind, Oid, oid};
+use urd_import::changes::Trees;
 use urd_import::config::Config;
 use urd_import::convert::{self, Parent};
 use urd_import::memory::MemoryRepository;
@@ -131,6 +132,7 @@ fn history(seed: u64) -> (MemoryRepository, Vec<Drawn>) {
 /// `reader`; gives the bytes of its changeset.
 fn convert_one(
     reader: &mut impl urd_import::source::ObjectReader,
+    trees: &mut Trees,
     commits: &[Drawn],
     changesets: &[ChangesetId],
     at: usize,
@@ -148,6 +150,7 @@ fn convert_one(
     let store = Store::default();
     let converted = convert::convert(
         reader,
+        trees,
         &commit,
         oid(Kind::Commit, &drawn.bytes).unwrap(),
         &parents,
@@ -168,23 +171,25 @@ proptest! {
         order in any::<u64>(),
     ) {
         let (memory, commits) = history(seed);
-        // Parents first, with one reader.
+        // Parents first, with one reader, and trees kept from one commit to the next.
         let mut reader = memory.reader().unwrap();
+        let mut trees = Trees::new(1 << 20);
         let mut changesets: Vec<ChangesetId> = Vec::new();
         let mut first: Vec<Vec<u8>> = Vec::new();
         for at in 0..commits.len() {
-            let bytes = convert_one(&mut reader, &commits, &changesets, at);
+            let bytes = convert_one(&mut reader, &mut trees, &commits, &changesets, at);
             changesets.push(urd_types::changeset::Changeset::from_bytes(&bytes).unwrap().id());
             first.push(bytes);
         }
         // Each again, at once, with the same reader.
         for (at, bytes) in first.iter().enumerate() {
-            prop_assert_eq!(&convert_one(&mut reader, &commits, &changesets, at), bytes);
+            prop_assert_eq!(&convert_one(&mut reader, &mut trees, &commits, &changesets, at), bytes);
         }
-        // Each alone, with a reader of its own.
+        // Each alone, with a reader of its own and no tree kept.
         for (at, bytes) in first.iter().enumerate() {
             let mut alone = memory.reader().unwrap();
-            prop_assert_eq!(&convert_one(&mut alone, &commits, &changesets, at), bytes);
+            let mut none = Trees::none();
+            prop_assert_eq!(&convert_one(&mut alone, &mut none, &commits, &changesets, at), bytes);
         }
         // All in another order, with one reader.
         let mut rng = Rng::new(order);
@@ -193,8 +198,12 @@ proptest! {
             shuffled.swap(i, rng.below(i + 1));
         }
         let mut reader = memory.reader().unwrap();
+        let mut trees = Trees::new(4 << 10);
         for at in shuffled {
-            prop_assert_eq!(&convert_one(&mut reader, &commits, &changesets, at), &first[at]);
+            prop_assert_eq!(
+                &convert_one(&mut reader, &mut trees, &commits, &changesets, at),
+                &first[at]
+            );
         }
     }
 }

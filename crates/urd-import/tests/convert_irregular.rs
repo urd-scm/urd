@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use urd_git::commit::Commit;
 use urd_git::oid::{Kind, Oid, oid};
 use urd_git::tree::{self, Entry, Irregularity};
-use urd_import::changes::{Breakage, ChangesError, Unholdable};
+use urd_import::changes::{Breakage, ChangesError, Trees, Unholdable};
 use urd_import::config::Config;
 use urd_import::convert::{
     self, AUTHOR, COMMITTER, ConvertError, ConvertErrorKind, Converted, HEADERS, MESSAGE, MODES,
@@ -96,6 +96,7 @@ fn convert_in(
     let mut sizes = repo.reader().unwrap();
     convert::convert(
         &mut reader,
+        &mut Trees::none(),
         &commit,
         id,
         parents,
@@ -723,6 +724,61 @@ fn a_name_twice_fails_by_default_and_keeps_the_first_kept_going() {
         panic!("x removed")
     };
     assert_eq!(blobs[content], first);
+}
+
+#[test]
+fn a_broken_tree_of_the_first_parent_is_read_as_it_was_kept_and_not_said_again() {
+    let mut repo = Repo::default();
+    let first = repo.blob("first\n");
+    let second = repo.blob("second\n");
+    let other = repo.blob("other\n");
+    // The parent: `x` twice, which keeping going kept as the first.
+    let broken = repo.tree(&[("100644", b"x", first), ("100644", b"x", second)]);
+    let parent_bytes = Repo::commit(broken, &[], "p\n");
+    let parent = repo.put(Kind::Commit, parent_bytes.clone());
+    let store = Store::default();
+    let converted = convert_in(
+        &repo.memory,
+        &store,
+        &parent_bytes,
+        &[],
+        Config::keep_going(),
+    )
+    .unwrap();
+    assert_eq!(converted.broken.len(), 1);
+    let parents = [Parent {
+        changeset: converted.changeset.id(),
+        tree: broken,
+    }];
+    let model = Model::default().apply(&converted.changeset, &store);
+
+    // A child as git would write it: `x` once, the second. Its own tree is regular: it
+    // converts by default, and says nothing broken.
+    let fixed = repo.tree(&[("100644", b"x", second)]);
+    let child = Repo::commit(fixed, &[parent], "c\n");
+    for config in [Config::default(), Config::keep_going()] {
+        let converted = convert_in(&repo.memory, &store, &child, &parents, config).unwrap();
+        assert_eq!(converted.broken, []);
+        let files = store.file_changes(&converted.changeset);
+        assert_eq!(files.len(), 1, "x changed from the first to the second");
+        assert_eq!(
+            model.apply(&converted.changeset, &store).git_tree().0,
+            fixed
+        );
+    }
+
+    // A child that keeps the broken tree and changes another file says its own tree is
+    // broken, once: the first parent's is not said again.
+    let still = repo.tree(&[
+        ("100644", b"x", first),
+        ("100644", b"x", second),
+        ("100644", b"y", other),
+    ]);
+    let child = Repo::commit(still, &[parent], "c\n");
+    let converted =
+        convert_in(&repo.memory, &store, &child, &parents, Config::keep_going()).unwrap();
+    assert_eq!(converted.broken.len(), 1);
+    assert_eq!(converted.broken[0].tree, still);
 }
 
 #[test]

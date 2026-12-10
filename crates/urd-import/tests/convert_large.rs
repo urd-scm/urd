@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use urd_git::commit::Commit;
 use urd_git::oid::{Kind, Oid};
 use urd_git::tree::{self, EntryKind};
+use urd_import::changes::Trees;
 use urd_import::config::Config;
 use urd_import::convert;
 use urd_import::memory::MemoryRepository;
@@ -100,6 +101,7 @@ fn convert_root(files: usize) -> Measured {
     let start = Instant::now();
     let converted = convert::convert(
         &mut reader,
+        &mut Trees::none(),
         &commit,
         Oid::from_sha1([1; 20]),
         &[],

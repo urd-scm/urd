@@ -53,6 +53,15 @@
 //! configuration that keeps going reads it, without failing or saying anything: what it
 //! held is what the first parent's conversion found, and its conversion said it.
 //!
+//! # Trees kept from one commit to the next
+//!
+//! Commits are converted parents first, and a commit's tree is most often the first
+//! parent's of the commit converted next: each directory a commit changes would be read
+//! twice, once as the commit's own, once as its child's first parent's. [`Trees`] keeps the
+//! trees read, checked and sorted, up to a number of bytes, and the walk takes a tree from
+//! there before it reads it. On the history of git itself, that is half of what is read.
+//! What is kept changes what is read, never what is found.
+//!
 //! # Names Urd can't hold
 //!
 //! A name that is not UTF-8, longer than a name of Urd may be, `.` or `..`, or a path
@@ -61,8 +70,9 @@
 //! outside Urd's tree, a directory whole.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use urd_git::oid::{Kind, Oid};
 use urd_git::tree::{self, Entry, EntryKind, Irregularity, TreeError};
@@ -77,22 +87,92 @@ use crate::source::ObjectReader;
 pub const TREE_LIMIT: u64 = 256 << 20;
 
 /// The changes from the tree `old` (none for a root commit) to the tree `new`, read with
-/// `reader`, under `config`. See the [module documentation](self).
+/// `reader` unless `trees` holds them, under `config`. See the [module
+/// documentation](self).
 ///
 /// Nothing is read before the first call of [`next`](Iterator::next).
-pub fn changes<R: ObjectReader>(
-    reader: &mut R,
+pub fn changes<'r, R: ObjectReader>(
+    reader: &'r mut R,
+    trees: &'r mut Trees,
     old: Option<Oid>,
     new: Oid,
     config: Config,
-) -> Changes<'_, R> {
+) -> Changes<'r, R> {
     Changes {
         reader,
+        trees,
         keep_going: config.keep_going,
         start: Some((old, new)),
         stack: Vec::new(),
         queue: VecDeque::new(),
         done: false,
+    }
+}
+
+/// Trees read for earlier commits, kept to be walked again.
+///
+/// A commit's tree is most often the first parent's of the commit converted next, so each
+/// directory a commit changes would be read twice: as the commit's own, then as its
+/// child's first parent's. Kept here, it is read, checked and sorted once. What is kept is
+/// at most the number of bytes given: the trees used longest ago go first. Holding nothing
+/// ([`Trees::none`]) changes what is read, never what is found.
+#[derive(Debug, Default)]
+pub struct Trees {
+    /// The most bytes held.
+    limit: usize,
+    /// The bytes held.
+    held: usize,
+    /// The time of the last use, counted in uses.
+    clock: u64,
+    /// The trees, each with the time it was last used.
+    listings: BTreeMap<Oid, (u64, Arc<Listing>)>,
+    /// The trees by the time they were last used.
+    ages: BTreeMap<u64, Oid>,
+}
+
+impl Trees {
+    /// Trees that hold at most `limit` bytes: the trees' own bytes, and their entries as
+    /// they are sorted again.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
+    /// Trees that hold nothing: every tree is read each time it is needed.
+    pub fn none() -> Self {
+        Self::new(0)
+    }
+
+    /// The tree `id`, if it is held; it is then the one used last.
+    fn get(&mut self, id: Oid) -> Option<Arc<Listing>> {
+        let (age, listing) = self.listings.get_mut(&id)?;
+        self.ages.remove(age);
+        self.clock += 1;
+        *age = self.clock;
+        self.ages.insert(self.clock, id);
+        Some(Arc::clone(listing))
+    }
+
+    /// Keeps the tree `id`, and lets go of those used longest ago until what is held fits.
+    fn put(&mut self, id: Oid, listing: &Arc<Listing>) {
+        let size = listing.size();
+        if size > self.limit || self.listings.contains_key(&id) {
+            return;
+        }
+        self.clock += 1;
+        self.listings.insert(id, (self.clock, Arc::clone(listing)));
+        self.ages.insert(self.clock, id);
+        self.held += size;
+        while self.held > self.limit {
+            let Some((_, oldest)) = self.ages.pop_first() else {
+                break;
+            };
+            if let Some((_, gone)) = self.listings.remove(&oldest) {
+                self.held -= gone.size();
+            }
+        }
     }
 }
 
@@ -309,10 +389,11 @@ impl std::error::Error for ChangesError {
 /// The changes of a tree, read one directory at a time: see [`changes`].
 ///
 /// It holds the two trees of each directory on the way from the root to the current one,
-/// and the changes of one entry, and nothing else: what it holds does not grow with the
-/// number of files.
+/// and the changes of one entry, and what its [`Trees`] keep: what it holds does not grow
+/// with the number of files.
 pub struct Changes<'r, R> {
     reader: &'r mut R,
+    trees: &'r mut Trees,
     keep_going: bool,
     /// The two trees of the root, until they are read.
     start: Option<(Option<Oid>, Oid)>,
@@ -336,22 +417,31 @@ struct Frame {
     path: Option<RepoPath>,
     /// Whether Urd's files below it change: not below a path that becomes a file.
     files: bool,
-    /// The first parent's tree.
-    old: Listing,
-    /// The commit's tree.
-    new: Listing,
+    /// The first parent's tree, and how many of its entries were taken.
+    old: (Arc<Listing>, usize),
+    /// The commit's tree, and how many of its entries were taken.
+    new: (Arc<Listing>, usize),
 }
 
-/// The entries of one tree, sorted by name, and how many were taken.
-#[derive(Default)]
+/// The entries of one tree, sorted by name, with what git calls broken in it left out and
+/// said apart.
+#[derive(Debug, Default)]
 struct Listing {
     bytes: Vec<u8>,
     entries: Vec<Raw>,
-    next: usize,
+    /// What is broken in the tree, in the order `urd-git` says it.
+    broken: Vec<Breakage>,
+}
+
+impl Listing {
+    /// What the listing holds, in bytes.
+    fn size(&self) -> usize {
+        self.bytes.len() + self.entries.len() * size_of::<Raw>()
+    }
 }
 
 /// An entry of a tree, as offsets in its bytes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Raw {
     /// Where its mode starts.
     start: usize,
@@ -495,17 +585,9 @@ fn is_dir(mode: &[u8]) -> bool {
     Entry::new(mode, b"", EMPTY_TREE).is_ok_and(|entry| entry.is_dir())
 }
 
-/// The entries of the tree `tree`, whose bytes are `bytes` and whose path is `path`, sorted
-/// by name, with what git calls broken in it left out. If `check`, what is broken is said
-/// in `said`, or fails the walk unless `keep_going`.
-fn list(
-    tree: Oid,
-    bytes: Vec<u8>,
-    path: Option<&RepoPath>,
-    check: bool,
-    keep_going: bool,
-    said: &mut VecDeque<Change>,
-) -> Result<Listing, ChangesError> {
+/// The entries of the tree whose bytes are `bytes`, sorted by name, with what git calls
+/// broken in it left out, and said.
+fn list(bytes: Vec<u8>) -> Listing {
     let mut entries = Vec::new();
     let mut unreadable = None;
     let mut start = 0;
@@ -559,14 +641,9 @@ fn list(
     {
         broken = true;
     }
+    let mut found = Vec::new();
     if broken {
-        if check {
-            let mut found = breakages(tree, &bytes, path, unreadable);
-            if !keep_going && !found.is_empty() {
-                return Err(ChangesError::Broken(found.swap_remove(0)));
-            }
-            said.extend(found.into_iter().map(Change::Broken));
-        }
+        found = breakages(&bytes, unreadable);
         let mut previous: Option<Vec<u8>> = None;
         entries.retain(|raw| {
             let name = raw.name(&bytes);
@@ -576,23 +653,18 @@ fn list(
             keep
         });
     }
-    Ok(Listing {
+    Listing {
         bytes,
         entries,
-        next: 0,
-    })
+        broken: found,
+    }
 }
 
-/// What git calls broken in the tree `tree`, whose bytes are `bytes`: what `urd-git` says
-/// of its entries that git refuses, in their order, then the bytes that do not read.
-fn breakages(
-    tree: Oid,
-    bytes: &[u8],
-    path: Option<&RepoPath>,
-    unreadable: Option<TreeError>,
-) -> Vec<Broken> {
+/// What git calls broken in the tree whose bytes are `bytes`: what `urd-git` says of its
+/// entries that git refuses, in their order, then the bytes that do not read.
+fn breakages(bytes: &[u8], unreadable: Option<TreeError>) -> Vec<Breakage> {
     let entries: Vec<Entry<'_>> = tree::entries(bytes).map_while(Result::ok).collect();
-    let mut found: Vec<Broken> = tree::check(&entries)
+    let mut found: Vec<Breakage> = tree::check(&entries)
         .into_iter()
         .filter(|irregularity| {
             matches!(
@@ -603,49 +675,45 @@ fn breakages(
                     | Irregularity::Slash { .. }
             )
         })
-        .map(|irregularity| Broken {
-            path: path_bytes(path),
-            tree,
-            what: Breakage::Entry {
-                name: entries
-                    .get(irregularity.index())
-                    .map(|entry| entry.name().to_vec())
-                    .unwrap_or_default(),
-                irregularity,
-            },
+        .map(|irregularity| Breakage::Entry {
+            name: entries
+                .get(irregularity.index())
+                .map(|entry| entry.name().to_vec())
+                .unwrap_or_default(),
+            irregularity,
         })
         .collect();
-    found.extend(unreadable.map(|error| Broken {
-        path: path_bytes(path),
-        tree,
-        what: Breakage::Unreadable(error),
-    }));
+    found.extend(unreadable.map(Breakage::Unreadable));
     found
 }
 
 impl Frame {
     /// The next entry of either tree, or of both when they have it, in the order of names.
     fn next_pair(&mut self) -> Option<(Option<Raw>, Option<Raw>)> {
-        let old = self.old.entries.get(self.old.next).copied();
-        let new = self.new.entries.get(self.new.next).copied();
+        let (old_listing, old_at) = &mut self.old;
+        let (new_listing, new_at) = &mut self.new;
+        let old = old_listing.entries.get(*old_at).copied();
+        let new = new_listing.entries.get(*new_at).copied();
         let order = match (old, new) {
             (None, None) => return None,
             (Some(_), None) => Ordering::Less,
             (None, Some(_)) => Ordering::Greater,
-            (Some(old), Some(new)) => old.name(&self.old.bytes).cmp(new.name(&self.new.bytes)),
+            (Some(old), Some(new)) => old
+                .name(&old_listing.bytes)
+                .cmp(new.name(&new_listing.bytes)),
         };
         Some(match order {
             Ordering::Less => {
-                self.old.next += 1;
+                *old_at += 1;
                 (old, None)
             }
             Ordering::Greater => {
-                self.new.next += 1;
+                *new_at += 1;
                 (None, new)
             }
             Ordering::Equal => {
-                self.old.next += 1;
-                self.new.next += 1;
+                *old_at += 1;
+                *new_at += 1;
                 (old, new)
             }
         })
@@ -653,19 +721,28 @@ impl Frame {
 }
 
 impl<R: ObjectReader> Changes<'_, R> {
-    /// Reads the trees `old` and `new` of the directory at `path`, and makes them a frame.
-    fn enter(
+    /// The trees `ids` of the directory at `path`, from the trees kept or else read, in
+    /// order.
+    fn trees(
         &mut self,
-        path: Option<RepoPath>,
-        files: bool,
-        old: Option<Oid>,
-        new: Option<Oid>,
-    ) -> Result<(), ChangesError> {
-        let ids: Vec<Oid> = old.into_iter().chain(new).collect();
-        let mut read: Vec<Vec<u8>> = Vec::with_capacity(ids.len());
-        for answer in self.reader.read_many(ids.iter().copied(), TREE_LIMIT) {
+        path: Option<&RepoPath>,
+        ids: &[Oid],
+    ) -> Result<Vec<Arc<Listing>>, ChangesError> {
+        let mut found: Vec<Option<Arc<Listing>>> =
+            ids.iter().map(|&id| self.trees.get(id)).collect();
+        let missing: Vec<Oid> = ids
+            .iter()
+            .zip(&found)
+            .filter(|(_, held)| held.is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        if missing.is_empty() {
+            return Ok(found.into_iter().flatten().collect());
+        }
+        let mut read: Vec<Arc<Listing>> = Vec::with_capacity(missing.len());
+        for answer in self.reader.read_many(missing.iter().copied(), TREE_LIMIT) {
             let (id, object) = answer.map_err(ChangesError::Read)?;
-            let path = || path_bytes(path.as_ref());
+            let path = || path_bytes(path);
             let object = object.ok_or_else(|| ChangesError::Missing { path: path(), id })?;
             if object.kind != Kind::Tree {
                 return Err(ChangesError::NotATree {
@@ -679,42 +756,53 @@ impl<R: ObjectReader> Changes<'_, R> {
                 id,
                 size: object.size,
             })?;
-            read.push(bytes);
+            let listing = Arc::new(list(bytes));
+            self.trees.put(id, &listing);
+            read.push(listing);
         }
-        if read.len() != ids.len() {
+        if read.len() != missing.len() {
             return Err(ChangesError::Read(Error::Stopped));
         }
         let mut read = read.into_iter();
-        let keep_going = self.keep_going;
-        // The first parent's tree is read as the configuration that keeps going reads it,
-        // and says nothing: its own conversion said what it held.
-        let old = match old {
-            Some(id) => list(
-                id,
-                read.next().unwrap_or_default(),
-                path.as_ref(),
-                false,
-                true,
-                &mut self.queue,
-            )?,
-            None => Listing::default(),
-        };
-        let new = match new {
-            Some(id) => list(
-                id,
-                read.next().unwrap_or_default(),
-                path.as_ref(),
-                true,
-                keep_going,
-                &mut self.queue,
-            )?,
-            None => Listing::default(),
-        };
+        for slot in &mut found {
+            if slot.is_none() {
+                *slot = read.next();
+            }
+        }
+        Ok(found.into_iter().flatten().collect())
+    }
+
+    /// The trees `old` and `new` of the directory at `path`, made a frame. What is broken
+    /// in `new` is said, or fails the walk by default; what is broken in `old` is not.
+    fn enter(
+        &mut self,
+        path: Option<RepoPath>,
+        files: bool,
+        old: Option<Oid>,
+        new: Option<Oid>,
+    ) -> Result<(), ChangesError> {
+        let ids: Vec<Oid> = old.into_iter().chain(new).collect();
+        let mut trees = self.trees(path.as_ref(), &ids)?.into_iter();
+        let mut take = |id: Option<Oid>| id.and_then(|_| trees.next()).unwrap_or_default();
+        let (old_listing, new_listing) = (take(old), take(new));
+        if let Some(tree) = new {
+            let mut broken = new_listing.broken.iter().map(|what| Broken {
+                path: path_bytes(path.as_ref()),
+                tree,
+                what: what.clone(),
+            });
+            if !self.keep_going
+                && let Some(first) = broken.next()
+            {
+                return Err(ChangesError::Broken(first));
+            }
+            self.queue.extend(broken.map(Change::Broken));
+        }
         self.stack.push(Frame {
             path,
             files,
-            old,
-            new,
+            old: (old_listing, 0),
+            new: (new_listing, 0),
         });
         Ok(())
     }
@@ -730,7 +818,7 @@ impl<R: ObjectReader> Changes<'_, R> {
             self.stack.pop();
             return Ok(());
         };
-        let (old_bytes, new_bytes) = (&frame.old.bytes, &frame.new.bytes);
+        let (old_bytes, new_bytes) = (&frame.old.0.bytes, &frame.new.0.bytes);
         let name = match (old, new) {
             // Equal ids hold equal trees: nothing below changed.
             (Some(o), Some(n)) if o.oid == n.oid && o.mode(old_bytes) == n.mode(new_bytes) => {
