@@ -287,6 +287,9 @@ fn decoding_what_is_kept_refuses_what_is_not_written() {
             "a1 00 82 a3 00 41 73 01 66 313630303030 02 54 {s} \
              a3 00 43 732f74 01 66 313630303030 02 54 {s}"
         ),
+        // Modes out of order, and twice.
+        "a1 01 82 a2 00 61 67 01 66 313030363634 a2 00 61 66 01 66 313030363634".to_owned(),
+        "a1 01 82 a2 00 61 66 01 66 313030363634 a2 00 61 66 01 66 313030363634".to_owned(),
         // A mode git writes; a mode of a gitlink in the modes.
         "a1 01 81 a2 00 61 66 01 66 313030363434".to_owned(),
         "a1 01 81 a2 00 61 66 01 66 313630363634".to_owned(),
