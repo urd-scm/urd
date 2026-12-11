@@ -713,9 +713,9 @@ fn with_a_warm_cache_a_changeset_reads_the_infos_of_what_it_changed_and_its_dire
                     .collect::<BTreeSet<_>>(),
                 expected
             );
-            // Four reads of mappings (its own, its parent's twice, its tree's), one call for
-            // the root's record, and one per directory read.
-            assert_eq!(log.record_calls, 4 + 1 + 3, "{i}: calls to read records");
+            // Three reads of mappings (its own, its parent's, its tree's), one call for the
+            // root's record, and one per directory read.
+            assert_eq!(log.record_calls, 3 + 1 + 3, "{i}: calls to read records");
             parent = child;
         }
     });
@@ -748,9 +748,9 @@ fn with_a_new_cache_a_changeset_reads_what_it_reads_without_one_in_fewer_calls()
         // and the records of the root and of each directory in the directories read.
         assert_eq!(log.read_under(INFO_PREFIX).len(), 500);
         assert_eq!(log.read_under(GIT_TREE_PREFIX).len(), 1 + 10 + 5 * 10);
-        // Four reads of mappings (its own, its parent's twice, its tree's), one call for the
-        // root's record, and one per directory read: eleven.
-        assert_eq!(log.record_calls, 4 + 1 + 11, "calls to read records");
+        // Three reads of mappings (its own, its parent's, its tree's), one call for the root's
+        // record, and one per directory read: eleven.
+        assert_eq!(log.record_calls, 3 + 1 + 11, "calls to read records");
         // The cache learned what was read and written: the 500 contents, the records found
         // (5 at the top, 9 in each of the five directories above a change), and the 11
         // directories computed.

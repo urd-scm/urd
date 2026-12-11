@@ -397,8 +397,8 @@ fn a_changeset_with_no_change_has_its_parents_tree_and_writes_only_its_mapping()
         let log = store.take();
         assert_eq!(log.puts, []);
         assert_eq!(log.set_records, 1);
-        // The changeset, twice; no object of the tree.
-        assert_eq!(log.gets, [second.hash(), second.hash()]);
+        // The changeset, once; no object of the tree.
+        assert_eq!(log.gets, [second.hash()]);
     });
 }
 
