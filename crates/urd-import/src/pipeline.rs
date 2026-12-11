@@ -44,6 +44,13 @@
 //! The changesets of a batch are put only once the batch before it is durable: at a crash,
 //! at most one batch of changesets is lost, and done again.
 //!
+//! # Progress
+//!
+//! An import of a long history runs for a long time. Its caller may be told how far it has
+//! got ([`Import::with_progress`]): once when the walk ends, which gives the number of
+//! commits to come, and after each batch once its barrier has returned, so that what it is
+//! told is imported stays imported, whatever happens next.
+//!
 //! # What runs where
 //!
 //! Tasks joined by bounded queues, and the readers on the threads of [`Env::blocking`]:
@@ -92,6 +99,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -138,6 +146,47 @@ pub struct Import {
     pub batch: usize,
     /// What is held, beyond what the batches in flight need.
     pub limits: Limits,
+    /// What is told how far the import has got, if anything is: see [`Progress`].
+    pub progress: Option<OnProgress>,
+}
+
+/// How far an import has got: told once when the walk ends, and after each batch once it
+/// is durable (see [`Import::with_progress`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The commits so far: walked, skipped, and imported and verified in the batches made
+    /// durable. Once the import ends, the counts of its [`Report`].
+    pub commits: Commits,
+    /// Whether the walk has ended: `commits.walked` is then every commit the references
+    /// reach.
+    pub walked_all: bool,
+    /// The batches made durable.
+    pub batches: u64,
+    /// The time since the import started.
+    pub elapsed: Duration,
+}
+
+/// What is told how far an import has got: a function, called on a task of the import. It
+/// should return at once: the import waits for it.
+#[derive(Clone)]
+pub struct OnProgress(Arc<dyn Fn(&Progress) + Send + Sync>);
+
+impl OnProgress {
+    /// The function `tell`.
+    pub fn new(tell: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(tell))
+    }
+
+    /// Tells `progress`.
+    pub(crate) fn tell(&self, progress: &Progress) {
+        (self.0)(progress);
+    }
+}
+
+impl fmt::Debug for OnProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OnProgress(…)")
+    }
 }
 
 /// A ref an import makes, or moves.
@@ -185,6 +234,7 @@ impl Import {
             readers: DEFAULT_READERS,
             batch: DEFAULT_BATCH,
             limits: Limits::default(),
+            progress: None,
         }
     }
 
@@ -223,6 +273,17 @@ impl Import {
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// The same import, telling `tell` how far it has got: once when the walk ends, with
+    /// every commit walked, and after each batch, once its barrier has returned, so that
+    /// what it says is imported is durable. Each time, the counts include every count told
+    /// before; the last time, they are those of the [`Report`]. An import that finds nothing
+    /// new tells the walk's end alone.
+    #[must_use]
+    pub fn with_progress(mut self, tell: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
+        self.progress = Some(OnProgress::new(tell));
         self
     }
 }
@@ -594,6 +655,7 @@ where
         refs,
         tags,
         limits,
+        progress,
         ..
     } = import;
     match api.declare_source(&source, config.hash()).await {
@@ -627,7 +689,7 @@ where
         barrier: Arc::new(barrier),
         pool: read::Pool::new(opened),
         trees: Trees::new(limits.trees),
-        shared: Arc::new(shared::Shared::new(readers, batch)),
+        shared: Arc::new(shared::Shared::new(readers, batch, start, progress)),
         source: source.clone(),
         config,
         batch,

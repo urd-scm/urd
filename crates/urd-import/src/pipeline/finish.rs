@@ -101,20 +101,17 @@ where
         .await
         .map_err(repository("writing the map"))?;
     shared.set_mapped(index + 1);
-    shared.report_with(|report| {
-        report.stages.map.add(start.elapsed(), count, 0);
+    shared.stages(|stages| stages.map.add(start.elapsed(), count, 0));
+
+    // Durable: only then are its commits counted, and told.
+    let start = Instant::now();
+    barrier.barrier().await.map_err(ImportError::Barrier)?;
+    shared.batch_durable(|report| {
+        report.stages.barriers.add(start.elapsed(), 1, 0);
         report.commits.imported += count;
         report.commits.verified += found.verified;
         report.not_verifiable.extend(found.not_verifiable);
         report.not_verified.extend(found.not_verified);
-    });
-
-    // Durable.
-    let start = Instant::now();
-    barrier.barrier().await.map_err(ImportError::Barrier)?;
-    shared.report_with(|report| {
-        report.stages.barriers.add(start.elapsed(), 1, 0);
-        report.batches += 1;
     });
     Ok(())
 }

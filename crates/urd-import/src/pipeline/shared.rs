@@ -1,10 +1,14 @@
-//! What the stages of an import share: the report they fill, what each part holds, and how
-//! far the map is written.
+//! What the stages of an import share: the report they fill, what each part holds, how far
+//! the map is written, and what is told of the progress.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use super::report::{Report, Stages};
+use super::{OnProgress, Progress};
 
 /// A part of the import whose holding is counted: see [`Held`](super::Held).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +29,13 @@ pub(super) struct Shared {
     now: Mutex<[u64; 6]>,
     /// The batches whose map is written: every commit of a batch below this is mapped.
     mapped: AtomicU64,
+    /// What is told of the progress, and whether the walk has ended. Held while a progress
+    /// is told, and while what it tells changes, so that each progress told holds every
+    /// count told before it.
+    telling: Mutex<bool>,
+    progress: Option<OnProgress>,
+    /// When the import started.
+    start: Instant,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -32,7 +43,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    pub(super) fn new(readers: usize, batch: usize) -> Self {
+    pub(super) fn new(
+        readers: usize,
+        batch: usize,
+        start: Instant,
+        progress: Option<OnProgress>,
+    ) -> Self {
         Self {
             report: Mutex::new(Report {
                 readers,
@@ -41,7 +57,51 @@ impl Shared {
             }),
             now: Mutex::new([0; 6]),
             mapped: AtomicU64::new(0),
+            telling: Mutex::new(false),
+            progress,
+            start,
         }
+    }
+
+    /// Says the walk has ended, and tells it.
+    pub(super) fn walk_ended(&self) {
+        let mut walked_all = lock(&self.telling);
+        *walked_all = true;
+        self.tell(*walked_all);
+    }
+
+    /// Counts a batch made durable, what it imported and what its verification found, as
+    /// `change` does, and tells it.
+    pub(super) fn batch_durable(&self, change: impl FnOnce(&mut Report)) {
+        let walked_all = lock(&self.telling);
+        {
+            let mut report = lock(&self.report);
+            change(&mut report);
+            report.batches += 1;
+        }
+        self.tell(*walked_all);
+    }
+
+    /// Tells the progress as the report holds it, if anything is told; under `telling`.
+    fn tell(&self, walked_all: bool) {
+        let Some(progress) = &self.progress else {
+            return;
+        };
+        let (commits, batches) = {
+            let report = lock(&self.report);
+            (report.commits, report.batches)
+        };
+        progress.tell(&Progress {
+            commits,
+            walked_all,
+            batches,
+            elapsed: self.elapsed(),
+        });
+    }
+
+    /// The time since the import started.
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
     }
 
     /// Changes the report.

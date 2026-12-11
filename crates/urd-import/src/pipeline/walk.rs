@@ -109,6 +109,7 @@ where
             out.send(step).await.map_err(|_| Stop::Aborted)?;
         }
     }
+    shared.walk_ended();
     out.send(Step::End).await.map_err(|_| Stop::Aborted)?;
     Ok(())
 }
