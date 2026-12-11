@@ -66,16 +66,16 @@ use std::future::Future;
 use std::num::NonZeroU8;
 
 use crate::Hash;
-use crate::cbor::Value;
+use crate::cbor::{Reader, Value};
 use crate::changeset::FileKind;
 use crate::id::{ContentId, TreeId, TreeKind, TreeShardId, TreeShardKind};
-use crate::object::{self, Object, ObjectError, ObjectType};
+use crate::object::{Object, ObjectError, ObjectType};
 use crate::path::{Name, PathError, RepoPath};
 use crate::schema;
 use crate::shard::{
-    self, AsyncWalk, BuildError, Builder, Built, Change, Compare, DiffError, Fetch, FetchError,
-    LayoutError, Map, MapKind, NewObject, Node, Params, ReadError, Ready, Role, Start, UpdateError,
-    Walk,
+    self, AsyncWalk, BuildError, Builder, Built, Change, Compare, Decoded, DiffError, Fetch,
+    FetchError, Item, LayoutError, Map, MapKind, NewObject, Node, Params, ReadError, Ready, Start,
+    UpdateError, Walk,
 };
 
 /// The contents of a directory, by name. See the [module documentation](self).
@@ -271,38 +271,13 @@ impl TreeRoot {
 
     /// Decodes and checks with the constants `params`.
     pub(crate) fn decode_with(bytes: &[u8], params: Params) -> Result<Self, ObjectError> {
-        let root = object::decode(bytes, Self::from_value)?;
-        match &root {
-            Self::Flat(tree) => {
-                let items = shard::entry_items::<TreeMap>(&tree.entries);
-                shard::check_node(params, Role::Flat, 0, &items)?;
-            }
-            Self::Sharded { level, pointers } => {
-                shard::check_pointers::<TreeMap>(pointers)?;
-                let items = shard::pointer_items::<TreeMap>(pointers);
-                let entries_size = shard::entries_size::<TreeMap>(pointers);
-                let role = Role::Root { entries_size };
-                shard::check_node(params, role, level.get(), &items)?;
-            }
-        }
-        Ok(root)
-    }
-
-    fn from_value(value: Value) -> Result<Self, ObjectError> {
-        // Unsorted or repeated names read fine here, and fail the re-encoding check.
-        Ok(match shard::node_from_value::<TreeMap>(value, "tree")? {
+        Ok(match TreeMap::decode_root(bytes, params)?.node {
+            // The entries come sorted, each name once: the map is built from them in order.
             Node::Entries(entries) => Self::Flat(Tree {
                 entries: entries.into_iter().collect(),
             }),
             Node::Pointers(level, pointers) => Self::Sharded { level, pointers },
         })
-    }
-
-    fn into_node(self) -> Node<TreeMap> {
-        match self {
-            Self::Flat(tree) => Node::Entries(tree.entries.into_iter().collect()),
-            Self::Sharded { level, pointers } => Node::Pointers(level, pointers),
-        }
     }
 }
 
@@ -350,35 +325,10 @@ impl TreeShard {
 
     /// Decodes and checks with the constants `params`.
     pub(crate) fn decode_with(bytes: &[u8], params: Params) -> Result<Self, ObjectError> {
-        let shard = object::decode(bytes, Self::from_value)?;
-        match &shard {
-            Self::Entries(entries) => {
-                let items = shard::entry_items::<TreeMap>(entries);
-                shard::check_node(params, Role::Node, 0, &items)?;
-            }
-            Self::Pointers { level, pointers } => {
-                shard::check_pointers::<TreeMap>(pointers)?;
-                let items = shard::pointer_items::<TreeMap>(pointers);
-                shard::check_node(params, Role::Node, level.get(), &items)?;
-            }
-        }
-        Ok(shard)
-    }
-
-    fn from_value(value: Value) -> Result<Self, ObjectError> {
-        Ok(
-            match shard::node_from_value::<TreeMap>(value, "tree shard")? {
-                Node::Entries(entries) => Self::Entries(entries.into_iter().collect()),
-                Node::Pointers(level, pointers) => Self::Pointers { level, pointers },
-            },
-        )
-    }
-
-    fn into_node(self) -> Node<TreeMap> {
-        match self {
-            Self::Entries(entries) => Node::Entries(entries.into_iter().collect()),
-            Self::Pointers { level, pointers } => Node::Pointers(level, pointers),
-        }
+        Ok(match TreeMap::decode_shard(bytes, params)?.node {
+            Node::Entries(entries) => Self::Entries(entries.into_iter().collect()),
+            Node::Pointers(level, pointers) => Self::Pointers { level, pointers },
+        })
     }
 }
 
@@ -1221,6 +1171,8 @@ impl Map for TreeMap {
     const ROOT_TYPE: ObjectType = ObjectType::Tree;
     const SHARD_TYPE: ObjectType = ObjectType::TreeShard;
     const FLAT_ROOT: bool = true;
+    /// A file with a name of one byte and a size under 24: `[name, 0, id, size]`.
+    const SMALLEST_ITEM: usize = 1 + 2 + 1 + 34 + 1;
 
     type Key = Name;
     type Value = Entry;
@@ -1233,10 +1185,6 @@ impl Map for TreeMap {
 
     fn entry_value(key: &Name, value: &Entry) -> Value {
         entry_value(key, value)
-    }
-
-    fn entry_from_value(value: Value) -> Result<(Name, Entry), ObjectError> {
-        entry_from_value(value)
     }
 
     fn entry_totals(value: &Entry) -> Totals {
@@ -1290,20 +1238,16 @@ impl Map for TreeMap {
         pointer_value(pointer)
     }
 
-    fn pointer_from_value(value: Value) -> Result<TreePointer, ObjectError> {
-        pointer_from_value(value)
+    fn read_item(reader: &mut Reader<'_>) -> Result<Item<Self>, ObjectError> {
+        read_item(reader)
     }
 
-    fn looks_like_pointer(value: &Value) -> bool {
-        matches!(value, Value::Array(items) if items.get(1) == Some(&Value::Unsigned(POINTER)))
+    fn decode_root(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
+        shard::decode(bytes, ObjectType::Tree, "tree", params, true)
     }
 
-    fn decode_root(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError> {
-        TreeRoot::decode_with(bytes, params).map(TreeRoot::into_node)
-    }
-
-    fn decode_shard(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError> {
-        TreeShard::decode_with(bytes, params).map(TreeShard::into_node)
+    fn decode_shard(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
+        shard::decode(bytes, ObjectType::TreeShard, "tree shard", params, false)
     }
 }
 
@@ -1348,39 +1292,6 @@ fn entry_value(name: &Name, entry: &Entry) -> Value {
     }
 }
 
-fn entry_from_value(value: Value) -> Result<(Name, Entry), ObjectError> {
-    const WHAT: &str = "tree entry";
-    let mut items = schema::array(value, WHAT)?.into_iter();
-    let (Some(name), Some(code)) = (items.next(), items.next()) else {
-        return Err(ObjectError::Malformed(WHAT));
-    };
-    let name = Name::new(schema::text(name, "tree entry name")?)?;
-    let code = schema::unsigned(&code, "tree entry type")?;
-    let rest: Vec<Value> = items.collect();
-
-    let entry = if code == DIR {
-        let [tree, files, dirs, bytes] =
-            rest.try_into().map_err(|_| ObjectError::Malformed(WHAT))?;
-        Entry::Dir {
-            tree: TreeId::from_hash(schema::hash(tree, "tree entry id")?),
-            rollup: Rollup {
-                files: schema::unsigned(&files, "rollup")?,
-                dirs: schema::unsigned(&dirs, "rollup")?,
-                bytes: schema::unsigned(&bytes, "rollup")?,
-            },
-        }
-    } else {
-        let kind = FileKind::from_code(code).ok_or(ObjectError::Malformed("tree entry type"))?;
-        let [content, size] = rest.try_into().map_err(|_| ObjectError::Malformed(WHAT))?;
-        Entry::File {
-            content: ContentId::from_hash(schema::hash(content, "tree entry id")?),
-            size: schema::unsigned(&size, "file size")?,
-            kind,
-        }
-    };
-    Ok((name, entry))
-}
-
 fn pointer_value(pointer: &TreePointer) -> Value {
     Value::Array(vec![
         Value::Text(pointer.first.as_str().to_owned()),
@@ -1394,21 +1305,59 @@ fn pointer_value(pointer: &TreePointer) -> Value {
     ])
 }
 
-fn pointer_from_value(value: Value) -> Result<TreePointer, ObjectError> {
-    const WHAT: &str = "tree pointer";
-    let [first, code, shard, files, dirs, bytes, count, size] = schema::tuple(value, WHAT)?;
-    if code != Value::Unsigned(POINTER) {
+/// Reads an item of a tree straight from its bytes: an entry, or a pointer, as its type
+/// says. Its shape is checked as its encoding writes it: the number of elements its type
+/// has, each of its type.
+fn read_item(reader: &mut Reader<'_>) -> Result<Item<TreeMap>, ObjectError> {
+    const WHAT: &str = "tree entry";
+    let len = schema::read_array(reader, WHAT)?;
+    if len < 2 {
         return Err(ObjectError::Malformed(WHAT));
     }
-    Ok(TreePointer {
-        first: Name::new(schema::text(first, "tree pointer name")?)?,
-        shard: TreeShardId::from_hash(schema::hash(shard, "tree pointer id")?),
-        rollup: Rollup {
-            files: schema::unsigned(&files, "rollup")?,
-            dirs: schema::unsigned(&dirs, "rollup")?,
-            bytes: schema::unsigned(&bytes, "rollup")?,
-        },
-        count: schema::unsigned(&count, "tree pointer count")?,
-        entries_size: schema::unsigned(&size, "tree pointer size")?,
+    let name = Name::new(schema::read_text(reader, "tree entry name")?)?;
+    let code = schema::read_unsigned(reader, "tree entry type")?;
+    let (shape, what) = match code {
+        POINTER => (8, "tree pointer"),
+        DIR => (6, WHAT),
+        _ => (4, WHAT),
+    };
+    if len != shape {
+        return Err(ObjectError::Malformed(what));
+    }
+    Ok(match code {
+        POINTER => Item::Pointer(TreePointer {
+            first: name,
+            shard: TreeShardId::from_hash(schema::read_hash(reader, "tree pointer id")?),
+            rollup: Rollup {
+                files: schema::read_unsigned(reader, "rollup")?,
+                dirs: schema::read_unsigned(reader, "rollup")?,
+                bytes: schema::read_unsigned(reader, "rollup")?,
+            },
+            count: schema::read_unsigned(reader, "tree pointer count")?,
+            entries_size: schema::read_unsigned(reader, "tree pointer size")?,
+        }),
+        DIR => Item::Entry(
+            name,
+            Entry::Dir {
+                tree: TreeId::from_hash(schema::read_hash(reader, "tree entry id")?),
+                rollup: Rollup {
+                    files: schema::read_unsigned(reader, "rollup")?,
+                    dirs: schema::read_unsigned(reader, "rollup")?,
+                    bytes: schema::read_unsigned(reader, "rollup")?,
+                },
+            },
+        ),
+        code => {
+            let kind =
+                FileKind::from_code(code).ok_or(ObjectError::Malformed("tree entry type"))?;
+            Item::Entry(
+                name,
+                Entry::File {
+                    content: ContentId::from_hash(schema::read_hash(reader, "tree entry id")?),
+                    size: schema::read_unsigned(reader, "file size")?,
+                    kind,
+                },
+            )
+        }
     })
 }

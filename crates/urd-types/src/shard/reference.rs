@@ -102,6 +102,31 @@ pub(crate) fn file_change_list(
     Ok(list)
 }
 
+/// The sum of the sizes of the entries in and below a node: of its entries, each measured
+/// by encoding it, or as its pointers carry it.
+pub(crate) fn entries_size<M: Map>(node: &Node<M>) -> u64 {
+    match node {
+        Node::Entries(entries) => entries.iter().fold(0, |sum, (key, value)| {
+            sum.saturating_add(encoded_len(&M::entry_value(key, value)) as u64)
+        }),
+        Node::Pointers(_, pointers) => super::entries_size::<M>(pointers),
+    }
+}
+
+/// Whether the cut rule ends a node, decoded alone, at its last item: what a node that is
+/// not the last of its level must show.
+pub(crate) fn closed<M: Map>(node: &Node<M>, params: Params) -> bool {
+    let items = match node {
+        Node::Entries(entries) => entry_items::<M>(entries.iter().map(|(key, value)| (key, value))),
+        Node::Pointers(_, pointers) => pointer_items::<M>(pointers),
+    };
+    let level = match node {
+        Node::Entries(_) => 0,
+        Node::Pointers(level, _) => level.get(),
+    };
+    matches!(first_cut(params, level, &items), Ok(cut) if cut == items.len().checked_sub(1))
+}
+
 /// How the reference reads the items of a map from values.
 trait FromValue: Map {
     /// Decodes an entry.

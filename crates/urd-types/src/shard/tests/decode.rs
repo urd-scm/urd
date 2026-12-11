@@ -21,8 +21,8 @@ use crate::changeset::{FileChange, FileChangeList, FileChangeMap, FileChangesBui
 use crate::id::{ChangesetId, ContentId, TreeId};
 use crate::object::{ObjectError, ObjectType};
 use crate::path::{Name, RepoPath};
-use crate::shard::{MapKind, NewObject, Params, reference};
-use crate::tree::{Entry, Rollup, TreeBuilder, TreeRoot, TreeShard};
+use crate::shard::{Decoded, Map, MapKind, NewObject, Params, reference};
+use crate::tree::{Entry, Rollup, TreeBuilder, TreeMap, TreeRoot, TreeShard};
 
 /// Both results the same: both refusals, or the same node. Says whether it was accepted.
 fn same<T: PartialEq + Debug>(
@@ -42,25 +42,59 @@ fn same<T: PartialEq + Debug>(
 
 /// Decodes `bytes` both ways as an object of type `ty`, with the constants `params`, and
 /// checks that they agree. Says whether they were accepted.
+///
+/// Of a node accepted, what decoding found besides the node, which the readers use, is also
+/// what the reference measures by encoding the node: the size of its entries, and whether
+/// the cut rule ends it at its last item.
 fn agree(ty: ObjectType, bytes: &[u8], params: Params) -> bool {
     match ty {
-        ObjectType::Tree => same(
-            TreeRoot::decode_with(bytes, params),
-            reference::tree_root(bytes, params),
-            bytes,
-        ),
-        ObjectType::TreeShard => same(
-            TreeShard::decode_with(bytes, params),
-            reference::tree_shard(bytes, params),
-            bytes,
-        ),
-        ObjectType::FileChangeList => same(
-            FileChangeList::decode_with(bytes, params),
-            reference::file_change_list(bytes, params),
-            bytes,
-        ),
+        ObjectType::Tree => {
+            let new = TreeRoot::decode_with(bytes, params);
+            let accepted = same(new, reference::tree_root(bytes, params), bytes);
+            if accepted {
+                let decoded = TreeMap::decode_root(bytes, params).unwrap();
+                let flat = decoded.node.level() == 0;
+                check_facts(&decoded, params, flat);
+            }
+            accepted
+        }
+        ObjectType::TreeShard => {
+            let new = TreeShard::decode_with(bytes, params);
+            let accepted = same(new, reference::tree_shard(bytes, params), bytes);
+            if accepted {
+                check_facts(
+                    &TreeMap::decode_shard(bytes, params).unwrap(),
+                    params,
+                    false,
+                );
+            }
+            accepted
+        }
+        ObjectType::FileChangeList => {
+            let new = FileChangeList::decode_with(bytes, params);
+            let accepted = same(new, reference::file_change_list(bytes, params), bytes);
+            if accepted {
+                let decoded = FileChangeMap::decode_shard(bytes, params).unwrap();
+                check_facts(&decoded, params, false);
+                let root = FileChangeMap::decode_root(bytes, params).unwrap();
+                assert_eq!(root.entries_size, decoded.entries_size);
+            }
+            accepted
+        }
         _ => unreachable!("not a node: {ty:?}"),
     }
+}
+
+/// Checks what decoding found of a node besides its items against what the reference
+/// measures: a flat map is not cut.
+fn check_facts<M: Map>(decoded: &Decoded<M>, params: Params, flat: bool) {
+    assert_eq!(
+        decoded.entries_size,
+        reference::entries_size(&decoded.node),
+        "the size of the entries"
+    );
+    let closed = !flat && reference::closed(&decoded.node, params);
+    assert_eq!(decoded.closed, closed, "whether the node ends at a cut");
 }
 
 /// The three types of nodes.

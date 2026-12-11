@@ -21,8 +21,8 @@ use std::borrow::Borrow;
 use std::vec;
 
 use super::{
-    EntryOf, Fetch, FetchError, LayoutError, Map, Node, Params, ReadError, Ready, entries_size,
-    first_cut, infallible, now,
+    Decoded, EntryOf, Fetch, FetchError, LayoutError, Map, Node, Params, ReadError, Ready,
+    infallible, now,
 };
 use crate::Hash;
 use crate::object::ObjectType;
@@ -63,20 +63,18 @@ pub(crate) async fn load_root<M: Map, F: Fetch>(
     fetch: &mut F,
 ) -> Result<Node<M>, FetchError<F::Error>> {
     let bytes = fetch_object(fetch, root, M::ROOT_TYPE).await?;
-    let node =
+    let decoded =
         M::decode_root(&bytes, params).map_err(|error| ReadError::Object { hash: root, error })?;
     let wrong = |error| Err(ReadError::Layout { hash: root, error }.into());
-    match &node {
+    match &decoded.node {
         Node::Entries(_) if !M::FLAT_ROOT => wrong(LayoutError::Flat),
         Node::Pointers(_, pointers) if !M::FLAT_ROOT && pointers.len() < 2 => {
             wrong(LayoutError::TooFewPointers)
         }
-        Node::Pointers(_, pointers)
-            if !M::FLAT_ROOT && entries_size::<M>(pointers) <= params.limit as u64 =>
-        {
+        Node::Pointers(..) if !M::FLAT_ROOT && decoded.entries_size <= params.limit as u64 => {
             wrong(LayoutError::Flat)
         }
-        Node::Entries(_) | Node::Pointers(..) => Ok(node),
+        Node::Entries(_) | Node::Pointers(..) => Ok(decoded.node),
     }
 }
 
@@ -99,8 +97,11 @@ pub(crate) async fn descend<M: Map, F: Fetch>(
 ) -> Result<Node<M>, FetchError<F::Error>> {
     let hash = M::id(pointer);
     let bytes = fetch_object(fetch, hash, M::SHARD_TYPE).await?;
-    let node =
-        M::decode_shard(&bytes, params).map_err(|error| ReadError::Object { hash, error })?;
+    let Decoded {
+        node,
+        entries_size,
+        closed,
+    } = M::decode_shard(&bytes, params).map_err(|error| ReadError::Object { hash, error })?;
     let wrong = |error| Err(ReadError::Layout { hash, error }.into());
 
     // A node with pointers has a level of at least 1.
@@ -114,18 +115,13 @@ pub(crate) async fn descend<M: Map, F: Fetch>(
     if node.first_key() != Some(M::first(pointer)) {
         return wrong(LayoutError::FirstKey);
     }
-    if node.totals() != M::totals(pointer) || node.entries_size() != M::entries_size(pointer) {
+    if node.totals() != M::totals(pointer) || entries_size != M::entries_size(pointer) {
         return wrong(LayoutError::Totals);
     }
-    if !place.last {
-        let items = node.items();
-        let cut = first_cut(params, expected, &items).map_err(|error| ReadError::Object {
-            hash,
-            error: error.into(),
-        })?;
-        if cut != items.len().checked_sub(1) {
-            return wrong(LayoutError::NotClosed);
-        }
+    // Decoding found where the cut rule ends the node, if it does: at its last item, since a
+    // cut before it is refused.
+    if !place.last && !closed {
+        return wrong(LayoutError::NotClosed);
     }
     if let Some(upper) = place.upper
         && node.last_key().is_some_and(|last| last >= upper)

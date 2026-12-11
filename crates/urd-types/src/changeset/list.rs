@@ -5,16 +5,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 
-use super::{ChangesetError, FileChange, file_change_entry, file_change_value, path_value};
+use super::{ChangesetError, FileChange, file_change_value, path_value, read_path};
 use crate::Hash;
-use crate::cbor::Value;
+use crate::cbor::{Reader, Value};
 use crate::id::{ChangesetId, FileChangeListId, FileChangeListKind, PatchId};
 use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::RepoPath;
 use crate::schema;
 use crate::shard::{
-    self, AsyncWalk, BuildError, Builder, Built, Fetch, FetchError, LayoutError, Map, MapKind,
-    NewObject, Node, Params, ReadError, Ready, Role, Start, Walk,
+    self, AsyncWalk, BuildError, Builder, Built, Decoded, Fetch, FetchError, Item, LayoutError,
+    Map, MapKind, NewObject, Node, Params, ReadError, Ready, Start, Walk,
 };
 
 /// The file changes of a changeset: in it, or in a sharded list it names. See the
@@ -160,41 +160,11 @@ impl FileChangeList {
 
     /// Decodes and checks with the constants `params`.
     pub(crate) fn decode_with(bytes: &[u8], params: Params) -> Result<Self, ObjectError> {
-        let list = object::decode(bytes, Self::from_value)?;
-        match &list {
-            Self::Changes(changes) => {
-                let items = shard::entry_items::<FileChangeMap>(changes);
-                shard::check_node(params, Role::Node, 0, &items)?;
-                let mut previous = None;
-                for (path, change) in changes {
-                    check_nesting(previous, path)?;
-                    previous = Some((path, *change == FileChange::Delete));
-                }
-            }
-            Self::Pointers { level, pointers } => {
-                shard::check_pointers::<FileChangeMap>(pointers)?;
-                let items = shard::pointer_items::<FileChangeMap>(pointers);
-                shard::check_node(params, Role::Node, level.get(), &items)?;
-            }
-        }
-        Ok(list)
-    }
-
-    fn from_value(value: Value) -> Result<Self, ObjectError> {
-        // Unsorted or repeated paths read fine here, and fail the re-encoding check.
-        Ok(
-            match shard::node_from_value::<FileChangeMap>(value, "file change list")? {
-                Node::Entries(changes) => Self::Changes(changes.into_iter().collect()),
-                Node::Pointers(level, pointers) => Self::Pointers { level, pointers },
-            },
-        )
-    }
-
-    fn into_node(self) -> Node<FileChangeMap> {
-        match self {
-            Self::Changes(changes) => Node::Entries(changes.into_iter().collect()),
-            Self::Pointers { level, pointers } => Node::Pointers(level, pointers),
-        }
+        Ok(match FileChangeMap::decode_shard(bytes, params)?.node {
+            // The changes come sorted, each path once: the map is built from them in order.
+            Node::Entries(changes) => Self::Changes(changes.into_iter().collect()),
+            Node::Pointers(level, pointers) => Self::Pointers { level, pointers },
+        })
     }
 }
 
@@ -637,6 +607,8 @@ impl Map for FileChangeMap {
     const ROOT_TYPE: ObjectType = ObjectType::FileChangeList;
     const SHARD_TYPE: ObjectType = ObjectType::FileChangeList;
     const FLAT_ROOT: bool = false;
+    /// The deletion of a path of one byte: `[path, {}]`.
+    const SMALLEST_ITEM: usize = 1 + 2 + 1;
 
     type Key = RepoPath;
     type Value = FileChange;
@@ -650,10 +622,6 @@ impl Map for FileChangeMap {
 
     fn entry_value(key: &RepoPath, value: &FileChange) -> Value {
         file_change_value(key, value)
-    }
-
-    fn entry_from_value(value: Value) -> Result<(RepoPath, FileChange), ObjectError> {
-        file_change_entry(value)
     }
 
     fn entry_totals(_: &FileChange) -> u64 {
@@ -697,28 +665,44 @@ impl Map for FileChangeMap {
         pointer_value(pointer)
     }
 
-    fn pointer_from_value(value: Value) -> Result<FileChangePointer, ObjectError> {
-        const WHAT: &str = "file change pointer";
-        let [first, node, count, size] = schema::tuple(value, WHAT)?;
-        Ok(FileChangePointer {
-            first: RepoPath::new(schema::text(first, "file change pointer path")?)?,
-            node: FileChangeListId::from_hash(schema::hash(node, "file change pointer id")?),
-            count: schema::unsigned(&count, "file change pointer count")?,
-            entries_size: schema::unsigned(&size, "file change pointer size")?,
+    fn read_item(reader: &mut Reader<'_>) -> Result<Item<Self>, ObjectError> {
+        // A change is `[path, change]`, a pointer `[first path, node id, count, size]`.
+        const WHAT: &str = "file change entry";
+        Ok(match schema::read_array(reader, WHAT)? {
+            2 => {
+                let path = read_path(reader, "file change path")?;
+                Item::Entry(path, FileChange::read(reader)?)
+            }
+            4 => Item::Pointer(FileChangePointer {
+                first: read_path(reader, "file change pointer path")?,
+                node: FileChangeListId::from_hash(schema::read_hash(
+                    reader,
+                    "file change pointer id",
+                )?),
+                count: schema::read_unsigned(reader, "file change pointer count")?,
+                entries_size: schema::read_unsigned(reader, "file change pointer size")?,
+            }),
+            _ => return Err(ObjectError::Malformed(WHAT)),
         })
     }
 
-    fn looks_like_pointer(value: &Value) -> bool {
-        // A change is `[path, change]`, a pointer `[first path, node id, count, size]`.
-        matches!(value, Value::Array(items) if items.len() == 4)
+    /// No changed path holds the next one, unless it is deleted.
+    fn check_entries(changes: &[(RepoPath, FileChange)]) -> Result<(), ObjectError> {
+        let mut previous = None;
+        for (path, change) in changes {
+            check_nesting(previous, path)?;
+            previous = Some((path, *change == FileChange::Delete));
+        }
+        Ok(())
     }
 
-    fn decode_root(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError> {
-        FileChangeList::decode_with(bytes, params).map(FileChangeList::into_node)
+    fn decode_root(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
+        Self::decode_shard(bytes, params)
     }
 
-    fn decode_shard(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError> {
-        FileChangeList::decode_with(bytes, params).map(FileChangeList::into_node)
+    fn decode_shard(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
+        let ty = ObjectType::FileChangeList;
+        shard::decode(bytes, ty, "file change list", params, false)
     }
 }
 

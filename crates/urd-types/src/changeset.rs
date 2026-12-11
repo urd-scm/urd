@@ -80,7 +80,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::Hash;
-use crate::cbor::Value;
+use crate::cbor::{Reader, Value};
 use crate::id::{ChangeId, ChangesetId, ChangesetKind, ContentId, FileChangeListId, PatchId};
 use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::RepoPath;
@@ -525,6 +525,11 @@ fn path_from_value(value: Value, what: &'static str) -> Result<RepoPath, ObjectE
     Ok(RepoPath::new(schema::text(value, what)?)?)
 }
 
+/// Reads a path straight from its bytes.
+fn read_path(reader: &mut Reader<'_>, what: &'static str) -> Result<RepoPath, ObjectError> {
+    Ok(RepoPath::new(schema::read_text(reader, what)?)?)
+}
+
 impl Person {
     fn value(&self) -> Value {
         MapBuilder::new()
@@ -609,6 +614,49 @@ impl FileChange {
             content: ContentId::from_hash(content),
             size,
             kind,
+            copy_from,
+        })
+    }
+
+    /// Reads a change straight from its bytes, as [`from_value`](Self::from_value) reads it
+    /// from a value: the empty map, or the fields 0 to 2 and maybe 3, in order, each once,
+    /// each of its type.
+    fn read(reader: &mut Reader<'_>) -> Result<Self, ObjectError> {
+        const WHAT: &str = "file change";
+        let fields = schema::read_map(reader, WHAT)?;
+        if fields == 0 {
+            return Ok(Self::Delete);
+        }
+        let (mut content, mut size, mut kind, mut copy_from) = (None, None, None, None);
+        let mut previous = None;
+        for _ in 0..fields {
+            let key = schema::read_key(reader, previous)?;
+            previous = Some(key);
+            match key {
+                0 => content = Some(schema::read_hash(reader, "file content id")?),
+                1 => size = Some(schema::read_unsigned(reader, "file size")?),
+                2 => {
+                    let code = schema::read_unsigned(reader, "file kind")?;
+                    kind =
+                        Some(FileKind::from_code(code).ok_or(ObjectError::Malformed("file kind"))?);
+                }
+                3 => {
+                    const SOURCE: &str = "copy source";
+                    if schema::read_array(reader, SOURCE)? != 2 {
+                        return Err(ObjectError::Malformed(SOURCE));
+                    }
+                    let path = read_path(reader, "copy source path")?;
+                    let source = schema::read_hash(reader, "copy source changeset")?;
+                    copy_from = Some((path, ChangesetId::from_hash(source)));
+                }
+                _ => return Err(ObjectError::UnknownField { what: WHAT, key }),
+            }
+        }
+        let missing = |key| ObjectError::MissingField { what: WHAT, key };
+        Ok(Self::Change {
+            content: ContentId::from_hash(content.ok_or_else(|| missing(0))?),
+            size: size.ok_or_else(|| missing(1))?,
+            kind: kind.ok_or_else(|| missing(2))?,
             copy_from,
         })
     }

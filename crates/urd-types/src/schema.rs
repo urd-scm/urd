@@ -5,13 +5,16 @@
 //! list. Numbers and nested records are always written. Reading follows the same rule, so an
 //! omitted string reads as `""`, and an explicitly empty one is caught as non-canonical when
 //! the object is re-encoded.
+//!
+//! The nodes of sharded maps are read without a `Value`, straight from their bytes: the
+//! `read_*` functions read one value each from a [`Reader`].
 
 use std::collections::BTreeMap;
 use std::iter::Peekable;
 use std::vec;
 
 use crate::Hash;
-use crate::cbor::Value;
+use crate::cbor::{DecodeError, Reader, Value, major};
 use crate::object::ObjectError;
 
 /// Builds a map, field by field, in increasing key order.
@@ -216,6 +219,63 @@ pub(crate) fn tuple<const N: usize>(
     array(value, what)?
         .try_into()
         .map_err(|_| ObjectError::Malformed(what))
+}
+
+// Reading single values straight from bytes, for the decoders that read no `Value` (see
+// `cbor::Reader`). `what` names the value in errors, as above: a value of the wrong type or
+// length is malformed, bytes that are not canonical CBOR are a CBOR error.
+
+/// The length of an array.
+#[inline]
+pub(crate) fn read_array(reader: &mut Reader<'_>, what: &'static str) -> Result<u64, ObjectError> {
+    reader
+        .expect(major::ARRAY)?
+        .ok_or(ObjectError::Malformed(what))
+}
+
+/// The number of fields of a map.
+#[inline]
+pub(crate) fn read_map(reader: &mut Reader<'_>, what: &'static str) -> Result<u64, ObjectError> {
+    reader
+        .expect(major::MAP)?
+        .ok_or(ObjectError::Malformed(what))
+}
+
+#[inline]
+pub(crate) fn read_unsigned(
+    reader: &mut Reader<'_>,
+    what: &'static str,
+) -> Result<u64, ObjectError> {
+    reader
+        .expect(major::UNSIGNED)?
+        .ok_or(ObjectError::Malformed(what))
+}
+
+#[inline]
+pub(crate) fn read_text<'a>(
+    reader: &mut Reader<'a>,
+    what: &'static str,
+) -> Result<&'a str, ObjectError> {
+    let len = reader
+        .expect(major::TEXT)?
+        .ok_or(ObjectError::Malformed(what))?;
+    Ok(reader.take_text(len)?)
+}
+
+#[inline]
+pub(crate) fn read_hash(reader: &mut Reader<'_>, what: &'static str) -> Result<Hash, ObjectError> {
+    let bytes = reader.bytes_32()?.ok_or(ObjectError::Malformed(what))?;
+    Ok(Hash::from_bytes(bytes))
+}
+
+/// The key of the next field of a map whose last key read was `previous`: keys are
+/// unsigned, and strictly increasing.
+pub(crate) fn read_key(reader: &mut Reader<'_>, previous: Option<u64>) -> Result<u64, ObjectError> {
+    let key = reader.key()?;
+    if previous.is_some_and(|previous| key <= previous) {
+        return Err(DecodeError::MapKeyOrder.into());
+    }
+    Ok(key)
 }
 
 // Writing single values.

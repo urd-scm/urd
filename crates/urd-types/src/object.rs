@@ -24,6 +24,12 @@
 //! fields written with an empty value (they must be omitted), unsorted or repeated entries,
 //! and anything else a strict reading would let through.
 //!
+//! A changeset is checked so, by encoding it again. The nodes of trees and of lists of file
+//! changes, which every reader of a stored tree decodes, are read straight from their bytes
+//! instead, by decoders that accept nothing but that form as they read (see "Decoding" in
+//! [`shard`](crate::shard)): the same bytes are accepted, without a value built first and an
+//! encoding made after.
+//!
 //! Fields a reader doesn't know are rejected too, rather than skipped: a node can't vouch
 //! for an object it can't fully check.
 
@@ -163,23 +169,29 @@ pub(crate) fn decode<T: Object>(
     bytes: &[u8],
     from_value: impl FnOnce(Value) -> Result<T, ObjectError>,
 ) -> Result<T, ObjectError> {
+    let payload = payload(bytes, T::TYPE)?;
+    let object = from_value(cbor::decode(payload)?)?;
+    if object.to_bytes() != bytes {
+        return Err(ObjectError::NotCanonical);
+    }
+    Ok(object)
+}
+
+/// The CBOR payload of a structured object of type `ty`, once its envelope is checked.
+pub(crate) fn payload(bytes: &[u8], ty: ObjectType) -> Result<&[u8], ObjectError> {
     let [tag, version, payload @ ..] = bytes else {
         return Err(ObjectError::Truncated);
     };
-    if *tag != T::TYPE.tag() {
+    if *tag != ty.tag() {
         return Err(ObjectError::WrongType {
-            expected: T::TYPE,
+            expected: ty,
             found: *tag,
         });
     }
     if *version != FORMAT_VERSION {
         return Err(ObjectError::UnknownVersion(*version));
     }
-    let object = from_value(cbor::decode(payload)?)?;
-    if object.to_bytes() != bytes {
-        return Err(ObjectError::NotCanonical);
-    }
-    Ok(object)
+    Ok(payload)
 }
 
 /// Why bytes are not a valid object of the expected type.

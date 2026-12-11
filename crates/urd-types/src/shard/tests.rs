@@ -286,7 +286,7 @@ struct StoredNode {
 /// decoded alone with `decode`, which checks all a node shows alone.
 fn levels<M: Subject>(root: Hash, store: &Store) -> Vec<Vec<StoredNode>> {
     let mut levels = Vec::new();
-    let mut current = vec![(root, M::decode_root(&store[&root], M::PARAMS).unwrap())];
+    let mut current = vec![(root, M::decode_root(&store[&root], M::PARAMS).unwrap().node)];
     loop {
         let mut below = Vec::new();
         let mut stored = Vec::new();
@@ -304,7 +304,10 @@ fn levels<M: Subject>(root: Hash, store: &Store) -> Vec<Vec<StoredNode>> {
             if let Node::Pointers(_, pointers) = &node {
                 for pointer in pointers {
                     let child = M::id(pointer);
-                    below.push((child, M::decode_shard(&store[&child], M::PARAMS).unwrap()));
+                    below.push((
+                        child,
+                        M::decode_shard(&store[&child], M::PARAMS).unwrap().node,
+                    ));
                 }
             }
             stored.push(StoredNode { hash, items });
@@ -321,9 +324,9 @@ fn levels<M: Subject>(root: Hash, store: &Store) -> Vec<Vec<StoredNode>> {
 /// of these entries, measured on their encodings.
 fn totals_below<M: Subject>(hash: Hash, store: &Store, root: bool) -> (M::Totals, u64) {
     let node = if root {
-        M::decode_root(&store[&hash], M::PARAMS).unwrap()
+        M::decode_root(&store[&hash], M::PARAMS).unwrap().node
     } else {
-        M::decode_shard(&store[&hash], M::PARAMS).unwrap()
+        M::decode_shard(&store[&hash], M::PARAMS).unwrap().node
     };
     match node {
         Node::Entries(entries) => {
@@ -391,12 +394,22 @@ fn check_layout<M: Subject>(entries: &[(M::Key, M::Value)]) {
             }
             // Every node ends at a cut, but the last of its level, and none goes on past one.
             let decoded = if depth == 0 {
-                M::decode_root(&store[&node.hash], params).unwrap()
+                M::decode_root(&store[&node.hash], params).unwrap().node
             } else {
-                M::decode_shard(&store[&node.hash], params).unwrap()
+                M::decode_shard(&store[&node.hash], params).unwrap().node
             };
-            let items = decoded.items();
-            let cut = first_cut(params, number, &items).unwrap();
+            let keys: Vec<&[u8]> = match &decoded {
+                Node::Entries(entries) => {
+                    entries.iter().map(|(key, _)| M::key_bytes(key)).collect()
+                }
+                Node::Pointers(_, pointers) => pointers
+                    .iter()
+                    .map(|pointer| M::key_bytes(M::first(pointer)))
+                    .collect(),
+            };
+            let sizes = node.items.iter().map(Vec::len);
+            let items: Vec<(&[u8], usize)> = keys.into_iter().zip(sizes).collect();
+            let cut = first_cut(params, number, items.iter().copied()).unwrap();
             if i + 1 < level.len() {
                 assert_eq!(cut, Some(items.len() - 1), "a node not last is closed");
             } else {
@@ -786,10 +799,11 @@ fn edited(entries: &[(Name, Entry)], edits: &[(Name, Option<Entry>)]) -> Vec<(Na
 /// the last).
 fn ranges(root: Hash, store: &Store) -> BTreeMap<Hash, (Option<Name>, Option<Name>)> {
     let mut ranges = BTreeMap::new();
-    let mut level: Vec<TreePointerOf> = match TreeMap::decode_root(&store[&root], TREE).unwrap() {
-        Node::Entries(_) => return ranges,
-        Node::Pointers(_, pointers) => pointers,
-    };
+    let mut level: Vec<TreePointerOf> =
+        match TreeMap::decode_root(&store[&root], TREE).unwrap().node {
+            Node::Entries(_) => return ranges,
+            Node::Pointers(_, pointers) => pointers,
+        };
     while !level.is_empty() {
         let mut below = Vec::new();
         for (i, pointer) in level.iter().enumerate() {
@@ -797,7 +811,9 @@ fn ranges(root: Hash, store: &Store) -> BTreeMap<Hash, (Option<Name>, Option<Nam
             let upper = level.get(i + 1).map(|next| next.first.clone());
             ranges.insert(pointer.shard.hash(), (lower, upper));
             if let Node::Pointers(_, pointers) =
-                TreeMap::decode_shard(&store[&pointer.shard.hash()], TREE).unwrap()
+                TreeMap::decode_shard(&store[&pointer.shard.hash()], TREE)
+                    .unwrap()
+                    .node
             {
                 below.extend(pointers);
             }
@@ -1043,7 +1059,7 @@ proptest! {
         let root = built.root.unwrap();
         let store = store_of(&built.objects);
         for (hash, (lower, upper)) in ranges(root, &store) {
-            if let Node::Entries(_) = TreeMap::decode_shard(&store[&hash], TREE).unwrap() {
+            if let Node::Entries(_) = TreeMap::decode_shard(&store[&hash], TREE).unwrap().node {
                 continue;
             }
             let outside = |name: &Name| {
@@ -1564,7 +1580,7 @@ type KeyRange<M> = (Option<<M as Map>::Key>, Option<<M as Map>::Key>);
 /// The range of each node of a stored map, its root included.
 fn node_ranges<M: Subject>(root: Hash, store: &Store) -> BTreeMap<Hash, KeyRange<M>> {
     let mut ranges = BTreeMap::from([(root, (None, None))]);
-    let mut level: Vec<M::Pointer> = match M::decode_root(&store[&root], M::PARAMS).unwrap() {
+    let mut level: Vec<M::Pointer> = match M::decode_root(&store[&root], M::PARAMS).unwrap().node {
         Node::Entries(_) => return ranges,
         Node::Pointers(_, pointers) => pointers,
     };
@@ -1574,8 +1590,9 @@ fn node_ranges<M: Subject>(root: Hash, store: &Store) -> BTreeMap<Hash, KeyRange
             let lower = (i > 0).then(|| M::first(pointer).clone());
             let upper = level.get(i + 1).map(|next| M::first(next).clone());
             ranges.insert(M::id(pointer), (lower, upper));
-            if let Node::Pointers(_, pointers) =
-                M::decode_shard(&store[&M::id(pointer)], M::PARAMS).unwrap()
+            if let Node::Pointers(_, pointers) = M::decode_shard(&store[&M::id(pointer)], M::PARAMS)
+                .unwrap()
+                .node
             {
                 below.extend(pointers);
             }
@@ -1613,7 +1630,7 @@ fn around<M: Subject>(root: Option<Hash>, store: &Store, key: &M::Key) -> Around
 
 /// The number of levels of a stored map.
 fn depth_of<M: Subject>(root: Hash, store: &Store) -> usize {
-    match M::decode_root(&store[&root], M::PARAMS).unwrap() {
+    match M::decode_root(&store[&root], M::PARAMS).unwrap().node {
         Node::Entries(_) => 1,
         Node::Pointers(level, _) => usize::from(level.get()) + 1,
     }
