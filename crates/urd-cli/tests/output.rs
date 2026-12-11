@@ -44,6 +44,8 @@ Commands:
   diff     Show what differs between two changesets, or between one and the files on disk
   cat      Print the bytes of a file of a changeset
   ls       List a directory of a changeset
+  import   Import a history from another system, or check an import again
+  export   Write refs and tags, and their history, as a stream that `git fast-import` reads
   version  Print the version of urd
   help     Print the help of urd or of a command; with --json, the commands as data
 
@@ -144,6 +146,35 @@ const LS_NODE: &str = concat!(
     r#""arguments":[{"name":"REVISION[:PATH]","required":false,"repeats":false,"help":"The directory: a revision (@ if none is given), then `:` and its path from the top"}],"commands":[]}"#,
 );
 
+const IMPORT_NODE: &str = concat!(
+    r#"{"name":"import","about":"Import a history from another system, or check an import again","options":[],"arguments":[],"commands":["#,
+    r#"{"name":"git","about":"Import the branches and tags of a repository of git, and their history","options":["#,
+    r#"{"long":"ref","short":null,"value":"BRANCH[=NAME]","required":false,"repeats":true,"global":false,"help":"Import this branch (its name after `refs/heads/`), as NAME if given; given once or more, only the branches given"},"#,
+    r#"{"long":"tag","short":null,"value":"TAG[=NAME]","required":false,"repeats":true,"global":false,"help":"Import this tag (its name after `refs/tags/`), as NAME if given; given once or more, only the tags given"},"#,
+    r#"{"long":"no-tags","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Import no tag"},"#,
+    r#"{"long":"source","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The name of the source, under which the import keeps which commit became which changeset"},"#,
+    r#"{"long":"readers","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"How many processes of git read the repository at once"}],"#,
+    r#""arguments":[{"name":"PATH","required":true,"repeats":false,"help":"The repository of git: the top of its working directory, or a bare repository"}],"commands":[]},"#,
+    r#"{"name":"verify","about":"Check an import again","options":[],"arguments":[],"commands":["#,
+    r#"{"name":"git","about":"Check each commit imported from a repository of git by the id of its tree","options":["#,
+    r#"{"long":"source","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The name of the source of the import"},"#,
+    r#"{"long":"sample","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"Check N commits drawn over the whole history, instead of all"},"#,
+    r#"{"long":"seed","short":null,"value":"SEED","required":false,"repeats":false,"global":false,"help":"The seed of the sample's draw: the same seed draws the same commits"}],"#,
+    r#""arguments":[{"name":"PATH","required":true,"repeats":false,"help":"The repository of git the import came from"}],"commands":[]}]}]}"#,
+);
+
+const EXPORT_NODE: &str = concat!(
+    r#"{"name":"export","about":"Write refs and tags, and their history, as a stream that `git fast-import` reads","options":["#,
+    r#"{"long":"ref","short":null,"value":"NAME[=BRANCH]","required":false,"repeats":true,"global":false,"help":"Export this ref, as the branch BRANCH of git if given; given once or more, only the refs and tags given"},"#,
+    r#"{"long":"tag","short":null,"value":"NAME","required":false,"repeats":true,"global":false,"help":"Export this tag; given once or more, only the refs and tags given"},"#,
+    r#"{"long":"output","short":"o","value":"FILE","required":false,"repeats":false,"global":false,"help":"Write the stream to FILE, instead of standard output"},"#,
+    r#"{"long":"report-only","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Write no stream, only the report"},"#,
+    r#"{"long":"exact","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Fail, before anything is written, if a commit, a ref or a tag would not come back with the id it had"},"#,
+    r#"{"long":"report-file","short":null,"value":"FILE","required":false,"repeats":false,"global":false,"help":"Write each commit that would come back with another id to FILE, one JSON object a line"},"#,
+    r#"{"long":"has","short":null,"value":"CHANGESET=GIT-ID","required":false,"repeats":true,"global":false,"help":"The target has this changeset already, as the commit GIT-ID: neither it nor its ancestors are written"}],"#,
+    r#""arguments":[],"commands":[]}"#,
+);
+
 const VERSION_NODE: &str = r#"{"name":"version","about":"Print the version of urd","options":[],"arguments":[],"commands":[]}"#;
 
 const HELP_NODE: &str = concat!(
@@ -154,7 +185,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{IMPORT_NODE},{EXPORT_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));

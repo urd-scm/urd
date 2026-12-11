@@ -43,7 +43,6 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 use urd_engine::{Moves, RefName, SourceName};
 use urd_env::Env;
 use urd_import::config::Config;
@@ -758,8 +757,9 @@ fn unnamed_entry(skipped: &Skipped) -> UnnamedEntry {
 struct Shown<'a> {
     err: &'a mut dyn io::Write,
     terminal: bool,
-    /// When a line was last written.
-    last: Option<Instant>,
+    /// When a line was last written, in the time of the import: the command reads no clock
+    /// of its own.
+    last: Option<Duration>,
     /// The length of the line last written.
     width: usize,
 }
@@ -779,7 +779,8 @@ impl<'a> Shown<'a> {
 
     /// Shows `progress`, unless it is too soon after the last.
     fn show(&mut self, progress: &Progress) {
-        if !self.terminal || self.last.is_some_and(|last| last.elapsed() < EVERY) {
+        let soon = |last: Duration| progress.elapsed.saturating_sub(last) < EVERY;
+        if !self.terminal || self.last.is_some_and(soon) {
             return;
         }
         let commits = &progress.commits;
@@ -805,7 +806,7 @@ impl<'a> Shown<'a> {
         // There is nowhere to tell that standard error failed.
         let _ = write!(self.err, "\r{line}{:pad$}", "");
         let _ = self.err.flush();
-        self.last = Some(Instant::now());
+        self.last = Some(progress.elapsed);
     }
 
     /// Ends the line, if one was written.
