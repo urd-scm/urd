@@ -46,6 +46,65 @@ pub trait Derived: Sized + Clone + Send + Sync + 'static {
     fn from_bytes(bytes: &[u8]) -> Option<Self>;
 }
 
+/// A derived value whose derivation a caller can help with something it holds, such as a
+/// cache of facts that never change: [`derive_with`] passes it to each changeset's
+/// derivation.
+///
+/// The help changes what is read, never what is derived: the value is the one
+/// [`Derived::derive`] gives for the same arguments, byte for byte, and so is everything it
+/// stores on the way. A mapping derived with help and one derived without are the same.
+pub trait DerivedWith<H: ?Sized + Sync>: Derived {
+    /// [`Derived::derive`], helped by `help`: the same value.
+    fn derive_with<B: ObjectBackend>(
+        store: &B,
+        id: ChangesetId,
+        changeset: &Changeset,
+        parents: &[Self],
+        help: &H,
+    ) -> impl Future<Output = Result<Self, DeriveError>> + Send;
+}
+
+/// How a value is computed: alone, or with help.
+trait How<T: Derived>: Sync {
+    fn compute<B: ObjectBackend>(
+        &self,
+        store: &B,
+        id: ChangesetId,
+        changeset: &Changeset,
+        parents: &[T],
+    ) -> impl Future<Output = Result<T, DeriveError>> + Send;
+}
+
+/// [`Derived::derive`].
+struct Alone;
+
+impl<T: Derived> How<T> for Alone {
+    fn compute<B: ObjectBackend>(
+        &self,
+        store: &B,
+        id: ChangesetId,
+        changeset: &Changeset,
+        parents: &[T],
+    ) -> impl Future<Output = Result<T, DeriveError>> + Send {
+        T::derive(store, id, changeset, parents)
+    }
+}
+
+/// [`DerivedWith::derive_with`], with the help it holds.
+struct With<'h, H: ?Sized>(&'h H);
+
+impl<T: DerivedWith<H>, H: ?Sized + Sync> How<T> for With<'_, H> {
+    fn compute<B: ObjectBackend>(
+        &self,
+        store: &B,
+        id: ChangesetId,
+        changeset: &Changeset,
+        parents: &[T],
+    ) -> impl Future<Output = Result<T, DeriveError>> + Send {
+        T::derive_with(store, id, changeset, parents, self.0)
+    }
+}
+
 /// The longest name of a type of derived value: what the key of a mapping leaves of
 /// [`MAX_KEY_LEN`] once the prefix, the longest version, the slashes and the id are in.
 const MAX_NAME_LEN: usize = MAX_KEY_LEN - PREFIX.len() - 10 - 1 - 32 - 1;
@@ -179,13 +238,37 @@ pub async fn derive<T: Derived, B: ObjectBackend>(
     store: &B,
     changeset: ChangesetId,
 ) -> Result<T, DeriveError> {
+    derive_by::<T, B>(store, changeset, &Alone).await
+}
+
+/// [`derive()`], with each changeset's value derived by [`DerivedWith::derive_with`] with
+/// `help`: the same values, read and written in the same order, with what the help spares
+/// not read.
+///
+/// # Errors
+///
+/// Those of [`derive()`].
+pub async fn derive_with<T: DerivedWith<H>, B: ObjectBackend, H: ?Sized + Sync>(
+    store: &B,
+    changeset: ChangesetId,
+    help: &H,
+) -> Result<T, DeriveError> {
+    derive_by::<T, B>(store, changeset, &With(help)).await
+}
+
+/// [`derive()`], each value computed as `how` says.
+async fn derive_by<T: Derived, B: ObjectBackend>(
+    store: &B,
+    changeset: ChangesetId,
+    how: &impl How<T>,
+) -> Result<T, DeriveError> {
     if let Some(value) = derived::<T, B>(store, changeset).await? {
         return Ok(value);
     }
     for ancestor in underived::<T, B>(store, changeset).await? {
-        derive_one::<T, B>(store, ancestor).await?;
+        derive_one::<T, B>(store, ancestor, how).await?;
     }
-    derive_one::<T, B>(store, changeset).await
+    derive_one::<T, B>(store, changeset, how).await
 }
 
 /// One changeset whose value is not derived, and the parents still to look at.
@@ -266,11 +349,12 @@ async fn changeset<B: ObjectBackend>(store: &B, id: ChangesetId) -> Result<Chang
     }
 }
 
-/// Derives the value of `T` for `id`, whose parents all have their mappings, and writes
-/// its mapping.
+/// Derives the value of `T` for `id`, whose parents all have their mappings, as `how`
+/// says, and writes its mapping.
 async fn derive_one<T: Derived, B: ObjectBackend>(
     store: &B,
     id: ChangesetId,
+    how: &impl How<T>,
 ) -> Result<T, DeriveError> {
     let changeset = changeset(store, id).await?;
     let mut parents = Vec::with_capacity(changeset.parents.len());
@@ -286,7 +370,7 @@ async fn derive_one<T: Derived, B: ObjectBackend>(
             }
         }
     }
-    let value = T::derive(store, id, &changeset, &parents).await?;
+    let value = how.compute(store, id, &changeset, &parents).await?;
     let bytes = value.to_bytes();
     match store.set_record(mapping_key::<T>(id), bytes.clone()).await {
         Ok(_) => Ok(value),
