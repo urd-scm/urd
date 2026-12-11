@@ -8,8 +8,8 @@ use std::process::Command;
 use proptest::prelude::*;
 use proptest::test_runner::TestRunner;
 use urd_engine::{
-    InvalidRefName, InvalidSourceId, InvalidSourceName, RefName, SourceId, SourceName,
-    WorkspaceName,
+    InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName, RefName, SourceId,
+    SourceIdPrefix, SourceName, WorkspaceName,
 };
 
 fn name(text: &str) -> Result<RefName, InvalidRefName> {
@@ -287,6 +287,113 @@ fn a_source_is_named_as_a_workspace() {
         SourceName::new("-a").unwrap_err().to_string(),
         "a source's name starts with a letter or a digit"
     );
+}
+
+#[test]
+fn ref_and_tag_are_kept_for_revisions_and_name_no_source() {
+    // A revision names a commit of a source as `source#id`, and a ref or a tag alone as
+    // `ref#name` and `tag#name`: a source of either name could not be named.
+    for kept in ["ref", "tag"] {
+        assert_eq!(SourceName::new(kept), Err(InvalidSourceName::Kept));
+        assert!(kept.parse::<SourceName>().is_err());
+    }
+    for good in ["refs", "tags", "ref.x", "tag-1", "xref", "re", "ta"] {
+        assert_eq!(SourceName::new(good).unwrap().as_str(), good);
+    }
+    assert_eq!(
+        InvalidSourceName::Kept.to_string(),
+        "`ref` and `tag` are kept for revisions, and name no source"
+    );
+    // The other rules come first.
+    assert_eq!(
+        SourceName::new("Ref"),
+        Err(InvalidSourceName::Byte { position: 0 })
+    );
+}
+
+#[test]
+fn a_prefix_of_an_id_of_a_source_is_1_to_128_hex_digits() {
+    for (text, shown, digits) in [
+        ("a", "a", 1),
+        ("AB", "ab", 2),
+        ("0aF", "0af", 3),
+        ("0123456789abcdef", "0123456789abcdef", 16),
+    ] {
+        let prefix: SourceIdPrefix = text.parse().unwrap();
+        assert_eq!(prefix.to_string(), shown);
+        assert_eq!(prefix.digits(), digits);
+        assert_eq!(format!("{prefix:?}"), format!("SourceIdPrefix({shown})"));
+    }
+    let longest = "f".repeat(128);
+    assert_eq!(longest.parse::<SourceIdPrefix>().unwrap().digits(), 128);
+    assert_eq!(SourceIdPrefix::MAX_DIGITS, 2 * SourceId::MAX_LEN);
+    assert_eq!(
+        "".parse::<SourceIdPrefix>(),
+        Err(InvalidSourceIdPrefix::Empty)
+    );
+    assert_eq!(
+        "f".repeat(129).parse::<SourceIdPrefix>(),
+        Err(InvalidSourceIdPrefix::TooLong { len: 129 })
+    );
+    assert_eq!(
+        "abg".parse::<SourceIdPrefix>(),
+        Err(InvalidSourceIdPrefix::Digit { position: 2 })
+    );
+    // Positions count bytes: `é` is two.
+    assert_eq!(
+        "aé".parse::<SourceIdPrefix>(),
+        Err(InvalidSourceIdPrefix::Digit { position: 1 })
+    );
+    assert_eq!(
+        InvalidSourceIdPrefix::Digit { position: 2 }.to_string(),
+        "byte 2 of a prefix of an id of a source is not a hex digit"
+    );
+    assert_eq!(
+        InvalidSourceIdPrefix::Empty.to_string(),
+        "a prefix of an id of a source has at least one hex digit"
+    );
+    assert_eq!(
+        InvalidSourceIdPrefix::TooLong { len: 129 }.to_string(),
+        "a prefix of an id of a source of 129 digits, more than 128"
+    );
+}
+
+#[test]
+fn a_prefix_matches_the_ids_whose_text_starts_with_it() {
+    let id = SourceId::new(vec![0xab, 0xcd, 0x01]).unwrap();
+    for (text, matches) in [
+        ("a", true),
+        ("ab", true),
+        ("abc", true),
+        ("ABCD", true),
+        ("abcd0", true),
+        ("abcd01", true),
+        ("abcd010", false),
+        ("abcd02", false),
+        ("b", false),
+        ("abd", false),
+    ] {
+        let prefix: SourceIdPrefix = text.parse().unwrap();
+        assert_eq!(prefix.matches(&id), matches, "{text}");
+    }
+}
+
+proptest! {
+    #[test]
+    fn a_prefix_matches_exactly_the_ids_whose_text_starts_with_it(
+        bytes in prop::collection::vec(any::<u8>(), 1..8),
+        text in "[0-9a-f]{1,12}",
+    ) {
+        let id = SourceId::new(bytes).unwrap();
+        let prefix: SourceIdPrefix = text.parse().unwrap();
+        prop_assert_eq!(prefix.matches(&id), id.to_string().starts_with(&text));
+        // Each start of an id's text is a prefix that matches it.
+        let whole = id.to_string();
+        for digits in 1..=whole.len() {
+            let start: SourceIdPrefix = whole[..digits].parse().unwrap();
+            prop_assert!(start.matches(&id));
+        }
+    }
 }
 
 #[test]
