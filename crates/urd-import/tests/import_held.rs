@@ -70,7 +70,7 @@ fn line(count: usize) -> MemoryRepository {
 
 /// The longest an import here may take: one that waits for itself, its stages each waiting
 /// for another, fails rather than hangs.
-const DEADLINE: std::time::Duration = std::time::Duration::from_secs(900);
+const DEADLINE: std::time::Duration = std::time::Duration::from_mins(15);
 
 /// Imports a line of `count` commits; gives what was held at most.
 async fn held(count: usize) -> Held {
