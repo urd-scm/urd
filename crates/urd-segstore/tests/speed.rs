@@ -55,6 +55,7 @@
     reason = "counts and sizes shown as rates"
 )]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -406,7 +407,7 @@ fn puts_of_new_objects_that_defer() {
 fn repository_store() -> PathBuf {
     PathBuf::from(
         std::env::var("URD_SEGSTORE_STORE")
-            .expect("URD_SEGSTORE_STORE: the store of a repository, `.urd/store`"),
+            .unwrap_or_else(|_| panic!("URD_SEGSTORE_STORE: the store of a repository")),
     )
 }
 
@@ -592,7 +593,10 @@ fn blob_id(bytes: &[u8]) -> String {
     sha.update(format!("blob {}\0", bytes.len()).as_bytes());
     sha.update(bytes);
     let digest: [u8; 20] = sha.finalize().into();
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    digest.iter().fold(String::new(), |mut hex, byte| {
+        write!(hex, "{byte:02x}").unwrap();
+        hex
+    })
 }
 
 #[test]
