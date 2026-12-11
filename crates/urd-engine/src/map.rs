@@ -10,9 +10,10 @@
 //! condition broken, reads again, and finds the entries the other wrote.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use urd_env::Env;
-use urd_meta::{Cond, MetaBackend, MetaError, Outcome, Txn, Write};
+use urd_meta::{Cond, KeyRange, MetaBackend, MetaError, Outcome, Txn, Write};
 use urd_store::ObjectBackend;
 use urd_types::Hash;
 use urd_types::id::ChangesetId;
@@ -21,9 +22,13 @@ use crate::engine::{Engine, Known, check_ids};
 use crate::join::join_all;
 use crate::refs::contradiction;
 use crate::state::{
-    decode_declaration, decode_mapped, encode_declaration, encode_mapped, map_key, source_key,
+    decode_declaration, decode_mapped, encode_declaration, encode_mapped, map_key, map_prefix,
+    source_key,
 };
-use crate::{Error, MAX_ENTRIES, Refusal, SourceId, SourceName};
+use crate::{
+    Damage, Error, FoundMapped, MAX_ENTRIES, MAX_MATCHES, Refusal, SourceId, SourceIdPrefix,
+    SourceName,
+};
 
 /// The hash of the configuration `source` was declared with, if it was: one read.
 pub(crate) async fn declaration<E: Env, O: ObjectBackend, M: MetaBackend>(
@@ -102,6 +107,65 @@ async fn entry<E: Env, O: ObjectBackend, M: MetaBackend>(
         .value
         .map(|found| decode_mapped(&key, &found.value))
         .transpose()?)
+}
+
+/// The entries of the map of `source` whose ids start with `prefix`: one scan of the keys
+/// the prefix names. See [`RepoApi::find_mapped_ids`](crate::RepoApi::find_mapped_ids).
+pub(crate) async fn find_mapped_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    source: &SourceName,
+    prefix: &SourceIdPrefix,
+) -> Result<FoundMapped, Error> {
+    let base = map_prefix(source);
+    let read = engine
+        .meta
+        .scan(prefix_range(&base, prefix), MAX_MATCHES + 1)
+        .await
+        .map_err(Error::meta)?;
+    let mut found = Vec::with_capacity(read.value.len());
+    for (key, entry) in read.value {
+        let changeset = decode_mapped(&key, &entry.value)?;
+        let id = key
+            .strip_prefix(base.as_slice())
+            .and_then(|bytes| SourceId::new(bytes).ok());
+        match id {
+            Some(id) => found.push((id, changeset)),
+            None => return Err(Error::damaged(Damage::MapKey { key })),
+        }
+    }
+    Ok(match found.len() {
+        0 => FoundMapped::None,
+        1 => {
+            let (id, changeset) = found.swap_remove(0);
+            FoundMapped::One(id, changeset)
+        }
+        n => {
+            found.truncate(MAX_MATCHES);
+            FoundMapped::Several {
+                first: found,
+                more: n > MAX_MATCHES,
+            }
+        }
+    })
+}
+
+/// The keys of the map whose prefix is `base` that hold the ids `prefix` names: those that
+/// start with its whole bytes, and when its last digit is alone in its byte, whose next
+/// byte has that digit in its high half. The ids of the map lie after `base` in the order
+/// of their bytes, so they are one range, which ends before the keys of any other source:
+/// `base` ends with `/`, which no name of a source holds.
+fn prefix_range(base: &[u8], prefix: &SourceIdPrefix) -> KeyRange {
+    let (whole, last) = prefix.parts();
+    let start = [base, whole].concat();
+    match last {
+        None => KeyRange::prefix(&start),
+        Some(high) => {
+            // From the next byte `h0` to the last key that starts with `hf`.
+            let first = [&start[..], &[high]].concat();
+            let end = KeyRange::prefix(&[&start[..], &[high | 0x0f]].concat()).end;
+            KeyRange::new(Bound::Included(first), end)
+        }
+    }
 }
 
 /// Writes the entries `entries` of the map of `source`, those not there yet. See

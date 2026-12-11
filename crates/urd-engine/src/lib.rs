@@ -170,6 +170,16 @@
 //! reads it first to skip what is done. An import writes contents, then changesets, then the
 //! map, then refs: each names only what is known before it.
 //!
+//! A person names a commit of a source by the first digits of its id there
+//! ([`SourceIdPrefix`]). [`RepoApi::find_mapped_ids`] gives the entries whose ids start with
+//! them, as [`RepoApi::find_changesets`] gives changesets: none, one, or the first
+//! [`MAX_MATCHES`] and whether more follow ([`FoundMapped`]). The entries of a map lie in the
+//! order of their ids, under a prefix that ends with `/`, which no name of a source holds: so
+//! the answer is one scan of at most [`MAX_MATCHES`]` + 1` keys, that never reaches into the
+//! map of another source. `ref` and `tag` name no source ([`SourceName::KEPT`]): a revision
+//! names a commit of a source as `source#id`, and a ref or a tag as `ref#name` and
+//! `tag#name`.
+//!
 //! A write of the map is one transaction, of at most [`MAX_ENTRIES`] entries: the entries
 //! not there yet, and the declaration of the source put again unchanged on the condition of
 //! its version, which keeps two writes of one map one after the other (a condition on each
@@ -257,7 +267,8 @@
 //! declaration is one read; a page of refs or tags, one scan of the page and one more key. A
 //! write of `n` new entries of a map reads the declaration, then the `n` entries at the same
 //! time, then the index entries of their changesets at the same time, and is one
-//! transaction; reading `n` is `n` reads at the same time, and no transaction.
+//! transaction; reading `n` is `n` reads at the same time, and no transaction. Finding the
+//! entries of a prefix is one scan of at most [`MAX_MATCHES`]` + 1` keys.
 //!
 //! # Changesets by the first digits of their ids
 //!
@@ -368,7 +379,8 @@ mod refs;
 pub mod state;
 
 pub use api::{
-    Annotation, ChangesPage, Created, FilesPage, Found, HistoryPage, HistoryRange, Listing,
+    Annotation, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage, HistoryRange,
+    Listing,
     MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE,
     MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag, Tagger, TagsPage, Workspace,
 };
@@ -377,8 +389,8 @@ pub use bug::Bug;
 pub use engine::{Engine, GIT_CACHE_BYTES, Initialised};
 pub use error::{ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal};
 pub use name::{
-    InvalidRefName, InvalidSourceId, InvalidSourceName, InvalidWorkspaceName, RefName, SourceId,
-    SourceName, WorkspaceName,
+    InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,
+    InvalidWorkspaceName, RefName, SourceId, SourceIdPrefix, SourceName, WorkspaceName,
 };
 /// The info of a content, as [`RepoApi::content_infos`] gives it: re-exported from
 /// `urd-derive`, so that a caller names it through this crate.

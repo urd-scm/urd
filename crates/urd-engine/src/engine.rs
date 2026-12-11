@@ -26,9 +26,10 @@ use crate::state::{
     workspace_key,
 };
 use crate::{
-    ChangesPage, Created, Damage, Error, FilesPage, Found, HistoryPage, Listing, MAX_BATCH,
-    MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules, RefsPage, Refusal,
-    RepoApi, SourceId, SourceName, Tag, TagsPage, Workspace, WorkspaceName,
+    ChangesPage, Created, Damage, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
+    MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules, RefsPage,
+    Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagsPage, Workspace,
+    WorkspaceName,
 };
 use urd_types::Hash;
 
@@ -591,6 +592,14 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         ids: &[SourceId],
     ) -> Result<Vec<Option<ChangesetId>>, Error> {
         crate::map::mapped_ids(self, source, ids).await
+    }
+
+    async fn find_mapped_ids(
+        &self,
+        source: &SourceName,
+        prefix: &SourceIdPrefix,
+    ) -> Result<FoundMapped, Error> {
+        crate::map::find_mapped_ids(self, source, prefix).await
     }
 
     async fn changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>, Error> {

@@ -340,11 +340,17 @@ impl fmt::Display for InvalidRefName {
 
 impl std::error::Error for InvalidRefName {}
 
-/// The name of a source of an import (`git-main`, `svn`): the rule of a [`WorkspaceName`].
+/// The name of a source of an import (`git-main`, `svn`): the rule of a [`WorkspaceName`],
+/// but for the names [`KEPT`](Self::KEPT).
+///
+/// A revision names a commit of a source by its id there as `source#id`, and a ref or a tag
+/// alone as `ref#name` and `tag#name`: so `ref` and `tag` name no source, or the commits of
+/// that source could never be named. The rule holds here, not in one program that reads
+/// revisions, so that it holds for every repository whatever made its sources.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SourceName(String);
 
-/// Why a string is not a [`SourceName`]: the rule of a workspace's name.
+/// Why a string is not a [`SourceName`]: the rule of a workspace's name, or a name kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InvalidSourceName {
     /// The name is empty.
@@ -361,19 +367,27 @@ pub enum InvalidSourceName {
         /// Where it is, in bytes from the start.
         position: usize,
     },
+    /// The name is one of [`SourceName::KEPT`], which revisions use.
+    Kept,
 }
 
 impl SourceName {
     /// The longest name, in bytes: a workspace's.
     pub const MAX_LEN: usize = WorkspaceName::MAX_LEN;
 
+    /// The names kept for revisions, which name no source: `ref#name` and `tag#name` name a
+    /// ref and a tag.
+    pub const KEPT: [&'static str; 2] = ["ref", "tag"];
+
     /// Checks `name` against the rule.
     ///
     /// # Errors
     ///
-    /// The first rule broken, in the order of [`WorkspaceName::new`].
+    /// The first rule broken, in the order of [`WorkspaceName::new`]; then
+    /// [`InvalidSourceName::Kept`] for a name of [`KEPT`](Self::KEPT).
     pub fn new(name: impl Into<String>) -> Result<Self, InvalidSourceName> {
         match WorkspaceName::new(name) {
+            Ok(name) if Self::KEPT.contains(&name.as_str()) => Err(InvalidSourceName::Kept),
             Ok(name) => Ok(Self(name.0)),
             Err(InvalidWorkspaceName::Empty) => Err(InvalidSourceName::Empty),
             Err(InvalidWorkspaceName::TooLong { len }) => Err(InvalidSourceName::TooLong { len }),
@@ -425,6 +439,7 @@ impl fmt::Display for InvalidSourceName {
                 "byte {position} of a source's name is not a lowercase ASCII letter, a digit, \
                  `.`, `_` or `-`"
             ),
+            Self::Kept => f.write_str("`ref` and `tag` are kept for revisions, and name no source"),
         }
     }
 }
@@ -501,3 +516,142 @@ impl fmt::Display for InvalidSourceId {
 }
 
 impl std::error::Error for InvalidSourceId {}
+
+/// The start of the text of a [`SourceId`]: 1 to [`MAX_DIGITS`](Self::MAX_DIGITS) hex
+/// digits, so that it may end in the middle of a byte. It names every id whose text starts
+/// with it, as a person names a git commit by its first digits.
+///
+/// It is made from text, of either case, and printed in lowercase. The ids it names lie
+/// together in the order of ids, those of other lengths among them (`ab` before `abcd`), so
+/// that a store finds them all by one scan of its keys in order.
+///
+/// ```
+/// use urd_engine::{SourceId, SourceIdPrefix};
+///
+/// let prefix: SourceIdPrefix = "1A2".parse()?;
+/// assert_eq!(prefix.to_string(), "1a2");
+/// assert!(prefix.matches(&SourceId::new(vec![0x1a, 0x2f])?));
+/// assert!(!prefix.matches(&SourceId::new(vec![0x1a, 0x3f])?));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SourceIdPrefix {
+    /// The whole bytes the digits fill, then the byte of an odd last digit in its high half.
+    bytes: Vec<u8>,
+    /// Whether the last byte holds one digit only.
+    half: bool,
+}
+
+/// Why a string is not a [`SourceIdPrefix`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InvalidSourceIdPrefix {
+    /// No digit.
+    Empty,
+    /// More than [`SourceIdPrefix::MAX_DIGITS`] digits.
+    TooLong {
+        /// How many bytes the text has.
+        len: usize,
+    },
+    /// The byte at `position` is not a hex digit.
+    Digit {
+        /// Where it is, in bytes from the start.
+        position: usize,
+    },
+}
+
+impl SourceIdPrefix {
+    /// The most digits a prefix has: those of the longest id.
+    pub const MAX_DIGITS: usize = 2 * SourceId::MAX_LEN;
+
+    /// How many hex digits it has: 1 to [`MAX_DIGITS`](Self::MAX_DIGITS).
+    pub fn digits(&self) -> usize {
+        2 * self.bytes.len() - usize::from(self.half)
+    }
+
+    /// Whether the text of `id` starts with this prefix.
+    pub fn matches(&self, id: &SourceId) -> bool {
+        let (whole, last) = self.parts();
+        let bytes = id.as_bytes();
+        bytes.starts_with(whole)
+            && last.is_none_or(|high| bytes.get(whole.len()).is_some_and(|b| b >> 4 == high >> 4))
+    }
+
+    /// The bytes its digits fill whole, and the byte of an odd last digit, the digit in its
+    /// high half and zero in its low half.
+    pub fn parts(&self) -> (&[u8], Option<u8>) {
+        if self.half {
+            let (last, whole) = self.bytes.split_last().unwrap_or((&0, &[]));
+            (whole, Some(*last))
+        } else {
+            (&self.bytes, None)
+        }
+    }
+}
+
+impl FromStr for SourceIdPrefix {
+    type Err = InvalidSourceIdPrefix;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.is_empty() {
+            return Err(InvalidSourceIdPrefix::Empty);
+        }
+        if text.len() > Self::MAX_DIGITS {
+            return Err(InvalidSourceIdPrefix::TooLong { len: text.len() });
+        }
+        let mut bytes = Vec::with_capacity(text.len().div_ceil(2));
+        for (position, byte) in text.bytes().enumerate() {
+            let digit = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                b'A'..=b'F' => byte - b'A' + 10,
+                _ => return Err(InvalidSourceIdPrefix::Digit { position }),
+            };
+            if position.is_multiple_of(2) {
+                bytes.push(digit << 4);
+            } else if let Some(last) = bytes.last_mut() {
+                *last |= digit;
+            }
+        }
+        Ok(Self {
+            bytes,
+            half: !text.len().is_multiple_of(2),
+        })
+    }
+}
+
+/// Formats the prefix as its digits, in lowercase.
+impl fmt::Display for SourceIdPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (whole, last) = self.parts();
+        whole.iter().try_for_each(|byte| write!(f, "{byte:02x}"))?;
+        match last {
+            Some(byte) => write!(f, "{:x}", byte >> 4),
+            None => Ok(()),
+        }
+    }
+}
+
+impl fmt::Debug for SourceIdPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SourceIdPrefix({self})")
+    }
+}
+
+impl fmt::Display for InvalidSourceIdPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("a prefix of an id of a source has at least one hex digit"),
+            Self::TooLong { len } => write!(
+                f,
+                "a prefix of an id of a source of {len} digits, more than {}",
+                SourceIdPrefix::MAX_DIGITS
+            ),
+            Self::Digit { position } => write!(
+                f,
+                "byte {position} of a prefix of an id of a source is not a hex digit"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InvalidSourceIdPrefix {}

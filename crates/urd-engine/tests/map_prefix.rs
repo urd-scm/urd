@@ -15,7 +15,7 @@ use common::stores::CountingMeta;
 use common::{Clock, changeset, encoded, run};
 use urd_engine::state::map_prefix;
 use urd_engine::{
-    Damage, Engine, Error, FoundMapped, MAX_ENTRIES, MAX_MATCHES, RepoApi, SourceId,
+    Damage, Engine, Error, FoundMapped, MAX_BATCH, MAX_ENTRIES, MAX_MATCHES, RepoApi, SourceId,
     SourceIdPrefix, SourceName,
 };
 use urd_env::sim::{SimBuilder, SimEnv};
@@ -49,7 +49,9 @@ async fn roots<A: RepoApi>(api: &A, from: i64, count: i64) -> Vec<ChangesetId> {
     let (batch, ids): (Vec<_>, Vec<_>) = (from..from + count)
         .map(|n| encoded(&changeset(&[], BTreeMap::new(), n)))
         .unzip();
-    assert_eq!(api.put_changesets(batch).await.unwrap(), ids);
+    for (bytes, ids) in batch.chunks(MAX_BATCH).zip(ids.chunks(MAX_BATCH)) {
+        assert_eq!(api.put_changesets(bytes.to_vec()).await.unwrap(), ids);
+    }
     ids
 }
 
@@ -156,7 +158,8 @@ async fn contract<A: RepoApi>(api: &A) {
         }
     }
     // A whole id is one, with the changeset it became; a prefix of the shortest id finds
-    // the longer ones that start with it too, the shortest first.
+    // the longer ones that start with it too, in the order of their bytes: the shortest
+    // first.
     let whole = git_id(&[], 0xff);
     let became = entries.iter().find(|(id, _)| *id == whole).unwrap().1;
     assert_eq!(
@@ -172,13 +175,15 @@ async fn contract<A: RepoApi>(api: &A) {
     assert!(!more);
     assert_eq!(
         first.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
-        [sid(&[0xab]), sid(&[0xab, 0xcd]), sid(&[0xab; 64])]
+        [sid(&[0xab]), sid(&[0xab; 64]), sid(&[0xab, 0xcd])]
     );
 }
 
 /// Ten ids that start alike are all given; eleven, the first ten and that more follow.
 async fn many<A: RepoApi>(api: &A) {
-    let ids: Vec<SourceId> = (0..=u8::try_from(MAX_MATCHES).unwrap())
+    // Ten ids start with `12340` (`123400` to `123409`), and one more with `1234`.
+    let ids: Vec<SourceId> = (0..u8::try_from(MAX_MATCHES).unwrap())
+        .chain([0x10])
         .map(|n| git_id(&[0x12, 0x34, n], 0x00))
         .collect();
     let entries = mapped(api, &source("many"), &ids, 1000).await;

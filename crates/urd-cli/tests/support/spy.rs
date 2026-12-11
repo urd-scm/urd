@@ -6,9 +6,9 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use urd_engine::{
-    ChangesPage, ContentInfo, Created, Error, Failure, FilesPage, Found, HistoryPage, Listing,
-    NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceName, Tag, TagsPage,
-    Workspace, WorkspaceName,
+    ChangesPage, ContentInfo, Created, Error, Failure, FilesPage, Found, FoundMapped, HistoryPage,
+    Listing, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
+    SourceName, Tag, TagsPage, Workspace, WorkspaceName,
 };
 use urd_meta::MetaError;
 use urd_types::Hash;
@@ -28,7 +28,8 @@ pub enum Trick {
     Race,
     /// Contents put are answered with their ids, and dropped.
     Drop,
-    /// A listing, by path or by id, gives at most two entries.
+    /// A listing, by path or by id, and a page of refs or of tags, gives at most two
+    /// entries.
     SmallPages,
     /// Contents put fail as a store under the engine fails: its disk refused.
     StoreFails,
@@ -66,6 +67,12 @@ pub struct Calls {
     pub changed_files: u64,
     /// The largest limit a page of the files that differ was asked with.
     pub largest_changed_files: u64,
+    pub reference: u64,
+    pub refs: u64,
+    pub tag: u64,
+    pub tags: u64,
+    pub declaration: u64,
+    pub find_mapped_ids: u64,
 }
 
 /// What a [`Spy`] calls with the name of each call that a commit or a status makes, before
@@ -112,6 +119,15 @@ impl<'a, A: RepoApi> Spy<'a, A> {
 
     fn count(&self, what: impl FnOnce(&mut Calls)) {
         what(&mut self.calls.lock().unwrap());
+    }
+
+    /// The limit of a page asked with `limit`, as the trick cuts it.
+    fn page(&self, limit: usize) -> usize {
+        if self.trick == Trick::SmallPages {
+            limit.min(2)
+        } else {
+            limit
+        }
     }
 
     /// Moves the workspace `name` to an empty changeset on its head.
@@ -333,18 +349,44 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         self.inner.changed_files(from, to, after, limit).await
     }
 
-    // What an import writes and reads, which no command asks yet: passed on, not counted.
-
-    async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
-        self.inner.put_changesets(changesets).await
-    }
-
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
+        self.count(|calls| calls.reference += 1);
         self.inner.reference(name).await
     }
 
     async fn refs(&self, after: Option<&RefName>, limit: usize) -> Result<RefsPage, Error> {
-        self.inner.refs(after, limit).await
+        self.count(|calls| calls.refs += 1);
+        self.inner.refs(after, self.page(limit)).await
+    }
+
+    async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
+        self.count(|calls| calls.tag += 1);
+        self.inner.tag(name).await
+    }
+
+    async fn tags(&self, after: Option<&RefName>, limit: usize) -> Result<TagsPage, Error> {
+        self.count(|calls| calls.tags += 1);
+        self.inner.tags(after, self.page(limit)).await
+    }
+
+    async fn declaration(&self, source: &SourceName) -> Result<Option<Hash>, Error> {
+        self.count(|calls| calls.declaration += 1);
+        self.inner.declaration(source).await
+    }
+
+    async fn find_mapped_ids(
+        &self,
+        source: &SourceName,
+        prefix: &SourceIdPrefix,
+    ) -> Result<FoundMapped, Error> {
+        self.count(|calls| calls.find_mapped_ids += 1);
+        self.inner.find_mapped_ids(source, prefix).await
+    }
+
+    // What an import writes and reads, which no command asks yet: passed on, not counted.
+
+    async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
+        self.inner.put_changesets(changesets).await
     }
 
     async fn make_ref(
@@ -360,24 +402,12 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         self.inner.move_ref(name, to, expected).await
     }
 
-    async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
-        self.inner.tag(name).await
-    }
-
-    async fn tags(&self, after: Option<&RefName>, limit: usize) -> Result<TagsPage, Error> {
-        self.inner.tags(after, limit).await
-    }
-
     async fn make_tag(&self, name: &RefName, tag: Tag) -> Result<(), Error> {
         self.inner.make_tag(name, tag).await
     }
 
     async fn declare_source(&self, source: &SourceName, config: Hash) -> Result<(), Error> {
         self.inner.declare_source(source, config).await
-    }
-
-    async fn declaration(&self, source: &SourceName) -> Result<Option<Hash>, Error> {
-        self.inner.declaration(source).await
     }
 
     async fn map_ids(
