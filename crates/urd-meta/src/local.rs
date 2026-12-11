@@ -75,6 +75,7 @@
 //! `placed` is no change of format: a version that does not know it reads only the keys of
 //! the state it knows, and leaves the others as they are.
 
+mod activity;
 #[cfg(test)]
 mod tests;
 
@@ -102,6 +103,9 @@ use crate::error::MetaError;
 use crate::machine::{self, Table, View};
 use crate::read::{Entry, KeyRange, Read};
 use crate::txn::{Key, Limits, Outcome, Txn};
+
+use activity::Counts;
+pub use activity::{Activity, CommitterDoing};
 
 /// The name of the store's file in its directory.
 pub const LOCAL_FILE: &str = "meta.redb";
@@ -195,6 +199,8 @@ struct Shared<E> {
     status: Arc<Status>,
     settled: Arc<Settled>,
     breaks: Breaks,
+    /// What the committer and the reads are doing.
+    counts: Arc<Counts>,
 }
 
 /// The largest revision whose commit has returned: durable, or in a store that defers,
@@ -498,6 +504,11 @@ impl<E: Env> LocalMeta<E> {
         let status = Arc::new(Status::default());
         let (queue, inbox) = mpsc::unbounded_channel();
         let settled = Arc::new(Settled::new(revision));
+        let counts = Arc::new(Counts::new(if writable {
+            CommitterDoing::Idle
+        } else {
+            CommitterDoing::Stopped
+        }));
         if writable {
             let committer = Committer {
                 env: env.clone(),
@@ -509,6 +520,7 @@ impl<E: Env> LocalMeta<E> {
                 max_bytes: options.max_group_bytes,
                 defer: options.defer,
                 breaks,
+                counts: counts.clone(),
             };
             tokio::spawn(committer.run());
         }
@@ -522,8 +534,19 @@ impl<E: Env> LocalMeta<E> {
                 status,
                 settled,
                 breaks,
+                counts,
             }),
         }
+    }
+
+    /// What the committer and the reads were asked and did, and what the committer waits
+    /// on: for a caller that wants to say why the store stopped answering. Reads memory
+    /// only.
+    pub fn activity(&self) -> Activity {
+        let shared = &self.shared;
+        shared
+            .counts
+            .activity(shared.settled.revision.load(Ordering::SeqCst))
     }
 
     /// Closes the store: answers the transactions submitted before, refuses every later
@@ -597,8 +620,11 @@ impl<E: Env> LocalMeta<E> {
             .queue
             .send(Msg::Barrier(done))
             .map_err(|_| MetaError::Closed)?;
+        Counts::add(&shared.counts.barriers_asked, 1);
         // The committer dropped the answer only if it stopped first.
-        answered.await.unwrap_or(Err(MetaError::Closed))
+        let made = answered.await.unwrap_or(Err(MetaError::Closed));
+        Counts::add(&shared.counts.barriers_answered, 1);
+        made
     }
 
     /// Stops the store as an error of its disk would, for a caller that must never make
@@ -625,6 +651,7 @@ impl<E: Env> LocalMeta<E> {
             .queue
             .send(Msg::Txn(txn, answer))
             .map_err(|_| MetaError::Closed)?;
+        Counts::add(&shared.counts.txns_submitted, 1);
         Ok(answered)
     }
 
@@ -640,6 +667,19 @@ impl<E: Env> LocalMeta<E> {
     /// waits only for the commit that it saw to return: what it shows is held back, as the
     /// answers of the transactions are.
     async fn read<T, F>(&self, work: F) -> Result<Read<T>, MetaError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&ReadTransaction) -> Result<Read<T>, MetaError> + Send + 'static,
+    {
+        let counts = &self.shared.counts;
+        Counts::add(&counts.reads_started, 1);
+        let read = self.read_settled(work).await;
+        Counts::add(&counts.reads_answered, 1);
+        read
+    }
+
+    /// [`LocalMeta::read`], uncounted.
+    async fn read_settled<T, F>(&self, work: F) -> Result<Read<T>, MetaError>
     where
         T: Send + 'static,
         F: FnOnce(&ReadTransaction) -> Result<Read<T>, MetaError> + Send + 'static,
@@ -759,6 +799,8 @@ struct Committer<E> {
     /// Whether the store defers durability to a barrier.
     defer: bool,
     breaks: Breaks,
+    /// What it tells of what it does.
+    counts: Arc<Counts>,
 }
 
 /// How a group is committed.
@@ -774,8 +816,17 @@ struct Commit {
 
 impl<E: Env> Committer<E> {
     async fn run(mut self) {
+        self.serve().await;
+        self.counts.committer(CommitterDoing::Stopped);
+    }
+
+    async fn serve(&mut self) {
         // The queue ends when every clone of the store is dropped.
-        while let Some(first) = self.inbox.recv().await {
+        loop {
+            self.counts.committer(CommitterDoing::Idle);
+            let Some(first) = self.inbox.recv().await else {
+                break;
+            };
             let mut group = Vec::new();
             let mut barriers = Vec::new();
             let mut closing = Vec::new();
@@ -824,7 +875,15 @@ impl<E: Env> Committer<E> {
     /// a store that defers, once it is applied; then answers `barriers`. With a barrier, in a
     /// store that defers, the commit is durable, and made even with no transaction if any is
     /// held back.
-    async fn commit(&self, group: Vec<(Txn, Answer)>, mut barriers: Vec<Done>) {
+    async fn commit(&self, group: Vec<(Txn, Answer)>, barriers: Vec<Done>) {
+        let txns = group.len() as u64;
+        self.apply(group, barriers).await;
+        Counts::add(&self.counts.txns_answered, txns);
+        Counts::add(&self.counts.groups, 1);
+    }
+
+    /// [`Committer::commit`], uncounted.
+    async fn apply(&self, group: Vec<(Txn, Answer)>, mut barriers: Vec<Done>) {
         let held = self.status.held.load(Ordering::SeqCst);
         let durable = !self.defer || !barriers.is_empty() || self.breaks.durable_mid_session;
         let how = Commit {
@@ -855,7 +914,9 @@ impl<E: Env> Committer<E> {
         let applied = if let Err(error) = self.status.check() {
             Err(error)
         } else {
+            self.counts.committer(CommitterDoing::Database);
             let db = self.db.clone().read_owned().await;
+            self.counts.committer(CommitterDoing::Applying);
             self.env
                 .blocking(move || {
                     let db = db.as_ref().ok_or(MetaError::Closed)?;

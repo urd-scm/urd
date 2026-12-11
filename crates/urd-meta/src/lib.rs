@@ -135,7 +135,7 @@ mod txn;
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
 pub use error::MetaError;
-pub use local::{LOCAL_FILE, LocalMeta, LocalOptions};
+pub use local::{Activity, CommitterDoing, LOCAL_FILE, LocalMeta, LocalOptions};
 pub use mem::MemMeta;
 pub use read::{Entry, KeyRange, Read};
 pub use txn::{
