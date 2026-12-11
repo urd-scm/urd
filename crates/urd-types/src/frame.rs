@@ -26,7 +26,23 @@
 //! [`decode`] tells a frame that is cut short ([`FrameError::Incomplete`]: at the end of a
 //! file, a write that didn't finish) from one that is wrong. A torn write can leave any
 //! prefix of a frame, including part of the magic, and decodes as incomplete.
+//!
+//! # Compressed payloads
+//!
+//! With the feature `zstd`, [`compress`] makes the payload of a frame of [`Codec::Zstd`]:
+//! one zstd frame, which records the length of the bytes it holds. [`Frame::unpack`] gives
+//! back the object's bytes from any frame of [`Codec::None`] or [`Codec::Zstd`].
+//!
+//! A payload is data anyone may have written: a segment can be damaged, or copied from
+//! elsewhere, and a frame travels on the wire. So the decompression is **bounded by the raw
+//! length**: one above [`MAX_PAYLOAD_LEN`] is refused before anything is allocated, and the
+//! payload is decompressed into room for the raw length and one byte more, never further.
+//! Bytes of any other length are refused. Bytes of the right length may still be wrong,
+//! since zstd's frames carry no checksum here: the checksum of the frame catches what the
+//! disk does to them, and a store hashes them against the id before it trusts them.
 
+#[cfg(feature = "zstd")]
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::Hash;
@@ -112,6 +128,84 @@ impl Frame<'_> {
     pub const fn encoded_len(&self) -> usize {
         HEADER_LEN + self.payload.len() + TRAILER_LEN
     }
+}
+
+#[cfg(feature = "zstd")]
+impl<'a> Frame<'a> {
+    /// The object's bytes: the payload itself if it is not compressed, else the payload
+    /// decompressed, which must give exactly the raw length (feature `zstd`). See
+    /// [Compressed payloads](self#compressed-payloads).
+    ///
+    /// It does not check that the bytes hash to the frame's id: that is the reader's part.
+    ///
+    /// # Errors
+    ///
+    /// - [`PayloadError::Unsupported`] for a codec whose payload this version can't read: a
+    ///   dictionary's;
+    /// - [`PayloadError::TooLarge`] if the raw length is above [`MAX_PAYLOAD_LEN`], before
+    ///   anything is decompressed;
+    /// - [`PayloadError::LengthMismatch`] if the payload records, or decompresses to, another
+    ///   length than the raw length;
+    /// - [`PayloadError::Malformed`] if it is no zstd data that decompresses.
+    pub fn unpack(&self) -> Result<Cow<'a, [u8]>, PayloadError> {
+        match self.codec {
+            // `decode` and `encode` checked that the lengths agree.
+            Codec::None => Ok(Cow::Borrowed(self.payload)),
+            Codec::Zstd => decompress(self.payload, self.raw_len).map(Cow::Owned),
+            Codec::ZstdDict => Err(PayloadError::Unsupported(self.codec)),
+        }
+    }
+}
+
+/// Compresses `bytes` at the zstd `level` (from `-131072` to `22`; `0` is zstd's own
+/// default), if that takes at most `limit` bytes: the payload of a frame of
+/// [`Codec::Zstd`] (feature `zstd`). It is one zstd frame, which records the length of
+/// `bytes`.
+///
+/// Gives `None` if the payload takes more than `limit` bytes. It is made whole first, in
+/// room for zstd's bound of its length: zstd may need more room on the way than the payload
+/// takes in the end, so a smaller room could refuse a payload that fits.
+#[cfg(feature = "zstd")]
+pub fn compress(bytes: &[u8], level: i32, limit: usize) -> Option<Vec<u8>> {
+    let mut compressor = zstd::bulk::Compressor::new(level).ok()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(zstd::zstd_safe::compress_bound(bytes.len()))
+        .ok()?;
+    compressor.compress_to_buffer(bytes, &mut out).ok()?;
+    (out.len() <= limit).then_some(out)
+}
+
+/// The bytes of `payload` decompressed, which must be `raw_len` long: see
+/// [`Frame::unpack`].
+#[cfg(feature = "zstd")]
+fn decompress(payload: &[u8], raw_len: u32) -> Result<Vec<u8>, PayloadError> {
+    if raw_len > MAX_PAYLOAD_LEN {
+        return Err(PayloadError::TooLarge {
+            len: raw_len.into(),
+        });
+    }
+    let expected = raw_len as usize;
+    match zstd::zstd_safe::get_frame_content_size(payload) {
+        Ok(Some(recorded)) if recorded != u64::from(raw_len) => {
+            return Err(PayloadError::LengthMismatch);
+        }
+        Ok(_) => {}
+        Err(_) => return Err(PayloadError::Malformed),
+    }
+    // Room for one byte more than the raw length, so that data longer than it shows.
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected + 1)
+        .map_err(|_| PayloadError::TooLarge {
+            len: raw_len.into(),
+        })?;
+    let mut decompressor = zstd::bulk::Decompressor::new().map_err(|_| PayloadError::Malformed)?;
+    let len = decompressor
+        .decompress_to_buffer(payload, &mut out)
+        .map_err(|_| PayloadError::Malformed)?;
+    if len != expected || out.len() != expected {
+        return Err(PayloadError::LengthMismatch);
+    }
+    Ok(out)
 }
 
 /// Appends the encoding of `frame` to `out`.
@@ -265,3 +359,52 @@ impl fmt::Display for FrameError {
 }
 
 impl std::error::Error for FrameError {}
+
+/// Why a frame's payload does not give back the object's bytes: see [`Frame::unpack`]
+/// (feature `zstd`).
+#[cfg(feature = "zstd")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PayloadError {
+    /// A codec whose payload this version can't read: one compressed with a dictionary.
+    Unsupported(Codec),
+    /// A raw length above [`MAX_PAYLOAD_LEN`]: nothing was decompressed.
+    TooLarge {
+        /// The raw length.
+        len: u64,
+    },
+    /// The payload records, or decompresses to, more or fewer bytes than the raw length.
+    LengthMismatch,
+    /// The payload is no zstd data that decompresses.
+    Malformed,
+}
+
+#[cfg(feature = "zstd")]
+impl fmt::Display for PayloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(Codec::ZstdDict) => {
+                f.write_str("a payload compressed with a dictionary, which this version can't read")
+            }
+            Self::Unsupported(codec) => {
+                write!(
+                    f,
+                    "a payload of codec {}, which this version can't read",
+                    codec.code()
+                )
+            }
+            Self::TooLarge { len } => write!(
+                f,
+                "a raw length of {len} bytes, more than the limit of {MAX_PAYLOAD_LEN}"
+            ),
+            Self::LengthMismatch => {
+                f.write_str("the payload decompresses to more or fewer bytes than the raw length")
+            }
+            Self::Malformed => {
+                f.write_str("the payload is no zstd data this version can decompress")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "zstd")]
+impl std::error::Error for PayloadError {}
