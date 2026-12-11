@@ -103,10 +103,10 @@ where
         verifier.abort();
         return Err(stop);
     }
-    let verified = shared
+    let joined = shared
         .waiting(Part::Finish, Waiting::Verification, verifier)
         .await;
-    let found = match verified {
+    let found = match joined {
         Ok(found) => found?,
         Err(error) => return Err(Stop::Failed(ImportError::Stopped(error.to_string()))),
     };

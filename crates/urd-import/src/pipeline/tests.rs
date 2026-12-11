@@ -123,13 +123,13 @@ fn line(count: usize) -> (MemoryRepository, Vec<Oid>) {
                 tree::write(&[Entry::new(b"100644", b"f", blob).unwrap()]),
             )
             .unwrap();
-        let mut bytes = format!("tree {tree}\n");
-        if let Some(parent) = commits.last() {
-            bytes.push_str(&format!("parent {parent}\n"));
-        }
-        bytes.push_str(&format!(
-            "author A <a@example.com> {i} +0000\ncommitter A <a@example.com> {i} +0000\n\n{i}\n"
-        ));
+        let parent = commits
+            .last()
+            .map_or_else(String::new, |parent| format!("parent {parent}\n"));
+        let bytes = format!(
+            "tree {tree}\n{parent}author A <a@example.com> {i} +0000\n\
+             committer A <a@example.com> {i} +0000\n\n{i}\n"
+        );
         commits.push(repo.insert(Kind::Commit, bytes.into_bytes()).unwrap());
     }
     repo.set_reference("refs/heads/main", *commits.last().unwrap());
