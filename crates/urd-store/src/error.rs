@@ -14,7 +14,8 @@ use urd_types::object::{ObjectError, ObjectType};
 ///
 /// - **Refusals**: the call broke a rule of the store ([`WrongId`](Self::WrongId),
 ///   [`ObjectTooLong`](Self::ObjectTooLong), [`InvalidKey`](Self::InvalidKey),
-///   [`ValueTooLong`](Self::ValueTooLong), [`RecordConflict`](Self::RecordConflict)).
+///   [`ValueTooLong`](Self::ValueTooLong), [`RecordConflict`](Self::RecordConflict),
+///   [`TooManyKeys`](Self::TooManyKeys)).
 ///   Nothing happened, and asking again gives the same refusal.
 ///   [`is_refusal`](Self::is_refusal) is true for these, and only these.
 /// - **A failure** of the store itself ([`Failed`](Self::Failed)): a disk, a network. The
@@ -62,6 +63,14 @@ pub enum StoreError {
         /// The value the key already holds, which stays.
         existing: Vec<u8>,
     },
+    /// [`records`](crate::ObjectBackend::records) was given more keys than
+    /// [`MAX_RECORDS_READ`](crate::MAX_RECORDS_READ).
+    TooManyKeys {
+        /// The number of keys given.
+        count: usize,
+        /// The most one call reads.
+        max: usize,
+    },
     /// The id names an object of another type than the one asked for.
     WrongType {
         /// The id.
@@ -100,7 +109,8 @@ impl StoreError {
             | Self::ObjectTooLong { .. }
             | Self::InvalidKey { .. }
             | Self::ValueTooLong { .. }
-            | Self::RecordConflict { .. } => true,
+            | Self::RecordConflict { .. }
+            | Self::TooManyKeys { .. } => true,
             Self::WrongType { .. } | Self::Undecodable { .. } | Self::Failed(_) => false,
         }
     }
@@ -135,6 +145,9 @@ impl fmt::Display for StoreError {
                 key.escape_ascii(),
                 existing.len()
             ),
+            Self::TooManyKeys { count, max } => {
+                write!(f, "{count} record keys read at once, more than {max}")
+            }
             Self::WrongType {
                 id,
                 expected,

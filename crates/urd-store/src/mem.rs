@@ -20,7 +20,8 @@ use urd_types::Hash;
 use urd_types::object::ObjectType;
 
 use crate::{
-    ObjectBackend, Put, SetOnce, StoreError, Stored, check_key, check_object, check_record,
+    ObjectBackend, Put, SetOnce, StoreError, Stored, check_key, check_keys, check_object,
+    check_record,
 };
 
 /// A store in memory, and the reference model of [`ObjectBackend`].
@@ -134,6 +135,19 @@ impl ObjectBackend for MemObjects {
         key: &[u8],
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
         ready(check_key(key).map(|()| self.lock().records.get(key).cloned()))
+    }
+
+    /// Every key under one lock.
+    fn records(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, StoreError>> + Send {
+        ready(check_keys(keys).map(|()| {
+            let inner = self.lock();
+            keys.iter()
+                .map(|key| inner.records.get(key).cloned())
+                .collect()
+        }))
     }
 }
 

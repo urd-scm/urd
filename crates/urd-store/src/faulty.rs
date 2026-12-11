@@ -29,6 +29,10 @@ use crate::{ObjectBackend, Put, SetOnce, StoreError, Stored};
 ///
 /// Clones share the store below and the faults to come.
 ///
+/// A read of many records ([`records`](ObjectBackend::records)) is the trait's default: a
+/// [`record`](ObjectBackend::record) per key, one after the other, each a call of its own
+/// that a fault may choose. A fault on any of them fails the whole read.
+///
 /// ```
 /// use urd_store::{Fault, Faulty, MemObjects, ObjectBackend, Put};
 /// use urd_types::object::ObjectType;

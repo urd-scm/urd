@@ -44,7 +44,8 @@
 //! 5. `has` is true exactly when `get` would return the object.
 //! 6. `set_record` sets a key once: the same value again is fine, another one is an error
 //!    that carries the value already there; of tasks that race, exactly one wins.
-//! 7. `record` returns the value or nothing.
+//! 7. `record` returns the value or nothing; `records` reads many keys at once, and answers
+//!    for each what `record` would.
 //! 8. After an error other than a refusal, the call may or may not have happened, never in
 //!    part, and doing it again is safe.
 //! 9. Many tasks may call a store at once, and clones share one store.
@@ -114,8 +115,8 @@ mod mem;
 mod typed;
 
 pub use backend::{
-    MAX_KEY_LEN, MAX_VALUE_LEN, ObjectBackend, Put, SetOnce, Stored, check_key, check_object,
-    check_record,
+    MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, ObjectBackend, Put, SetOnce, Stored, check_key,
+    check_keys, check_object, check_record,
 };
 pub use error::StoreError;
 pub use faulty::{Call, Fault, Faulty, InjectedFault};
