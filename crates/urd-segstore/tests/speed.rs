@@ -188,10 +188,11 @@ fn a_long_session_holds_flat_memory() {
             tokio::spawn(async move {
                 while sampling.load(Ordering::SeqCst) {
                     let held = store.held();
-                    let mut most = most.lock().unwrap();
-                    most.0 = most.0.max(held.objects);
-                    most.1 = most.1.max(held.bytes);
-                    drop(most);
+                    {
+                        let mut most = most.lock().unwrap();
+                        most.0 = most.0.max(held.objects);
+                        most.1 = most.1.max(held.bytes);
+                    }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
