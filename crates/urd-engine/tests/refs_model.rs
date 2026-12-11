@@ -713,12 +713,20 @@ fn refs_tags_and_maps_answer_as_the_model() {
     };
     let mut runner = TestRunner::new(config);
     let ops = prop::collection::vec(op(), 10..60);
-    let result = runner.run(&ops, |ops| {
-        run(check(ops, &seen));
-        Ok(())
-    });
-    if let Err(error) = result {
-        panic!("{error}");
+    // A rare outcome may not come in one run drawn at random: the cases are drawn again,
+    // a few times at most, until every outcome has come.
+    for _ in 0..4 {
+        let result = runner.run(&ops, |ops| {
+            run(check(ops, &seen));
+            Ok(())
+        });
+        if let Err(error) = result {
+            panic!("{error}");
+        }
+        let seen = seen.lock().unwrap();
+        if KINDS.iter().all(|kind| seen.contains_key(kind)) {
+            break;
+        }
     }
     let seen = seen.lock().unwrap();
     eprintln!("the outcomes: {seen:#?}");

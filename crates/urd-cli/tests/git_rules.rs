@@ -844,9 +844,11 @@ fn a_status_with_git_s_rules_leaves_out_what_git_status_leaves_out() {
             "git status was asked about {CASES} cases: both left out {left_out} of their \
              {files} files, in {cases_left_out} of the cases"
         );
-        // The cases reach the rules: files are left out in many, and kept in many.
+        // The cases reach the rules: files are left out in many, and kept in many. A
+        // quarter of the cases is far below what the generator gives (about two thirds),
+        // so that a run drawn at random does not fail for being unlucky.
         assert!(
-            cases_left_out * 2 >= CASES as usize,
+            cases_left_out * 4 >= CASES as usize,
             "{cases_left_out} cases"
         );
         assert!(
