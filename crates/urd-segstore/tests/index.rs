@@ -578,9 +578,9 @@ fn foreign_frame(object: &Object) -> Vec<u8> {
     let frame = Frame {
         id: object.id,
         tag: object.ty.tag(),
-        codec: Codec::Zstd,
+        codec: Codec::ZstdDict,
         raw_len: 100,
-        payload: b"not really zstd",
+        payload: b"no dictionary here",
     };
     let mut out = Vec::new();
     frame::encode(&frame, &mut out).unwrap();
@@ -935,9 +935,9 @@ fn an_object_held_only_in_a_foreign_frame_stays_unsupported_until_put() {
         let frame = Frame {
             id: a.id,
             tag: a.ty.tag(),
-            codec: Codec::Zstd,
+            codec: Codec::ZstdDict,
             raw_len: 100,
-            payload: b"not really zstd",
+            payload: b"no dictionary here",
         };
         let mut out = Vec::new();
         frame::encode(&frame, &mut out).unwrap();

@@ -283,13 +283,13 @@ fn a_frame_whose_bytes_do_not_hash_to_its_id_is_damage() {
 #[test]
 fn frames_this_version_cannot_read_are_stepped_over_not_damaged() {
     let first = object(ObjectType::Content, b"first");
-    // Compressed: this version can't check its bytes against its id.
+    // Compressed with a dictionary: this version can't check its bytes against its id.
     let compressed = raw_frame(
         Hash::from_bytes([1; 32]),
         ObjectType::Content.tag(),
-        Codec::Zstd,
+        Codec::ZstdDict,
         1000,
-        b"not really zstd",
+        b"no dictionary here",
     );
     // A type this version doesn't know.
     let unknown = raw_frame(

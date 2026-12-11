@@ -1018,9 +1018,9 @@ fn foreign_frame(object: &Object) -> Vec<u8> {
     let frame = frame::Frame {
         id: object.id,
         tag: object.ty.tag(),
-        codec: frame::Codec::Zstd,
+        codec: frame::Codec::ZstdDict,
         raw_len: 100,
-        payload: b"not really zstd",
+        payload: b"no dictionary here",
     };
     let mut out = Vec::new();
     frame::encode(&frame, &mut out).unwrap();
