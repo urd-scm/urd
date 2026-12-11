@@ -170,8 +170,10 @@ fn dirs(files: &Files) -> BTreeSet<String> {
 /// at, above or below it (it may clash with Urd's tree, which is a value too), or taken
 /// away; a mode put on a file or a directory, or taken away.
 fn kept_changes(rng: &mut Rng, files: &Files, kept: &Kept) -> (BTreeMap<String, Vec<u8>>, Kept) {
+    /// An entry kept outside put, with its mode and id, or none for a removal.
+    type Put = Option<(&'static str, urd_git::oid::Oid)>;
     let mut after = kept.clone();
-    let mut outside: Vec<(Vec<u8>, Option<(&str, urd_git::oid::Oid)>)> = Vec::new();
+    let mut outside: Vec<(Vec<u8>, Put)> = Vec::new();
     let mut modes: Vec<(String, Option<&str>)> = Vec::new();
     if rng.percent(30) {
         if !kept.outside.is_empty() && rng.percent(40) {
@@ -225,7 +227,7 @@ fn kept_changes(rng: &mut Rng, files: &Files, kept: &Kept) -> (BTreeMap<String, 
             }
         }
     }
-    let outside: Vec<(&[u8], Option<(&str, urd_git::oid::Oid)>)> = outside
+    let outside: Vec<common::OutsideChange<'_>> = outside
         .iter()
         .map(|(p, put)| (p.as_slice(), *put))
         .collect();

@@ -209,7 +209,7 @@ impl fmt::Debug for GitIdCache {
             .field("facts", &self.len())
             .field("bytes", &self.bytes())
             .field("bound", &self.bound)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(size_of::<Slot>(), 64);
         let cache = GitIdCache::new(64 << 20);
         assert_eq!(cache.capacity(), 4_096 * 255);
-        assert!(FIXED_BYTES + 4_096 * CHUNK_BYTES <= 64 << 20);
+        const { assert!(FIXED_BYTES + 4_096 * CHUNK_BYTES <= 64 << 20) };
         assert!(GitIdCache::new(1 << 20).capacity() > 0);
     }
 
