@@ -12,16 +12,19 @@
 mod support;
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use support::everything;
-use urd_env::sim::{CrashMode, DirSync, DiskFaults, Sim, SimBuilder, SimEnv};
-use urd_env::{Env, File as _, Fs, OpenOptions};
+use urd_env::sim::{CrashMode, DirSync, DiskFaults, Sim, SimBuilder, SimEnv, SimFs};
+use urd_env::{Boot, DirEntry, Env, File as _, Fs, LockKind, Metadata, OpenOptions};
 use urd_meta::{
     Entry, Key, LOCAL_FILE, LocalMeta, LocalOptions, MetaBackend, MetaError, Outcome, Read, Txn,
     Write,
@@ -125,27 +128,138 @@ impl Machine {
         self.sim.crash(HOST).unwrap();
         self.sim.restart(HOST).unwrap();
     }
+}
 
-    fn set_faults(&mut self, faults: DiskFaults) {
-        self.sim.set_disk_faults(HOST, faults).unwrap();
-    }
+/// What the failed sync of [`FailOnceFs`] says.
+const FAILURE: &str = "the sync of the store's directory failed on purpose";
 
-    /// The number of events so far.
-    fn events(&self) -> usize {
-        self.sim.trace().len()
-    }
+/// The simulated environment, whose file system fails the next sync of one directory.
+#[derive(Clone)]
+struct FailOnce {
+    env: SimEnv,
+    fs: FailOnceFs,
+}
 
-    /// The details of the events from `from` on.
-    fn details(&self, from: usize) -> Vec<String> {
-        self.sim.trace().events()[from..]
-            .iter()
-            .map(|event| event.detail.clone())
-            .collect()
+impl FailOnce {
+    /// `env`, whose next sync of `dir` fails.
+    fn new(env: SimEnv, dir: PathBuf) -> Self {
+        let fs = FailOnceFs {
+            fs: env.fs().clone(),
+            dir,
+            armed: Arc::new(AtomicBool::new(true)),
+        };
+        Self { env, fs }
     }
 }
 
-/// How many makings that failed at the sync of the store's directory each test tries.
-const FAILED_MAKINGS: u64 = 100;
+impl Env for FailOnce {
+    type Fs = FailOnceFs;
+    type Net = <SimEnv as Env>::Net;
+
+    fn now(&self) -> SystemTime {
+        self.env.now()
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> io::Result<()> {
+        self.env.fill_random(buf)
+    }
+
+    fn fs(&self) -> &Self::Fs {
+        &self.fs
+    }
+
+    fn net(&self) -> &Self::Net {
+        self.env.net()
+    }
+
+    fn boot(&self) -> io::Result<Boot> {
+        self.env.boot()
+    }
+
+    fn blocking<T, F>(&self, work: F) -> impl Future<Output = T> + Send
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.env.blocking(work)
+    }
+}
+
+/// The simulated file system, whose next sync of `dir` fails, as a disk may fail it: it
+/// makes nothing durable.
+#[derive(Clone)]
+struct FailOnceFs {
+    fs: SimFs,
+    dir: PathBuf,
+    armed: Arc<AtomicBool>,
+}
+
+impl Fs for FailOnceFs {
+    type File = <SimFs as Fs>::File;
+    type Lock = <SimFs as Fs>::Lock;
+
+    fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<Self::File> {
+        self.fs.open(path, options)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.fs.create_dir_all(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+        self.fs.read_dir(path)
+    }
+
+    fn read_dir_with_metadata(&self, path: &Path) -> io::Result<Vec<(OsString, Metadata)>> {
+        self.fs.read_dir_with_metadata(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.fs.rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.fs.remove_file(path)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.fs.remove_dir(path)
+    }
+
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        if path == self.dir && self.armed.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other(FAILURE));
+        }
+        self.fs.sync_dir(path)
+    }
+
+    fn sync_fs(&self, path: &Path) -> io::Result<()> {
+        self.fs.sync_fs(path)
+    }
+
+    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+        self.fs.metadata(path)
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        self.fs.read_link(path)
+    }
+
+    fn symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
+        self.fs.symlink(target, link)
+    }
+
+    fn set_executable(&self, path: &Path, executable: bool) -> io::Result<()> {
+        self.fs.set_executable(path, executable)
+    }
+
+    fn try_lock(&self, path: &Path, kind: LockKind) -> io::Result<Option<Self::Lock>> {
+        self.fs.try_lock(path, kind)
+    }
+}
+
+/// How many seeds each test of a failed making tries, with each way of syncing directories.
+const SEEDS: u64 = 100;
 
 #[test]
 fn a_store_whose_making_failed_at_its_directory_sync_keeps_every_commit_at_a_power_cut() {
@@ -153,42 +267,22 @@ fn a_store_whose_making_failed_at_its_directory_sync_keeps_every_commit_at_a_pow
     // fails, the rename may not be durable: an opening that finds the store under its name
     // after a restart makes it durable before it answers a commit, or a power cut takes the
     // file away, with the commit.
-    let failing = DiskFaults {
-        sync_error: 0.1,
-        ..DiskFaults::default()
-    };
-    let sync_of_dir = format!("sync_dir {} ->", dir().display());
     for (dir_sync, crash_mode) in [
         (DirSync::Journal, CrashMode::Prefix),
         (DirSync::Own, CrashMode::AnySubset),
     ] {
-        let (mut tried, mut failed) = (0, 0);
-        while failed < FAILED_MAKINGS {
-            let seed = tried;
-            tried += 1;
-            assert!(
-                tried < 100 * FAILED_MAKINGS,
-                "{dir_sync:?}: {failed} makings of {tried} failed at the directory's sync"
-            );
+        let mut lost = Vec::new();
+        for seed in 0..SEEDS {
             let mut machine = Machine::new(seed, dir_sync, crash_mode);
-            let faults = DiskFaults {
-                crash_mode,
-                ..failing.clone()
-            };
-            machine.set_faults(faults);
-            let from = machine.events();
-            let made = machine.run(|env| async move { open(&env).await.is_ok() });
-            // The making failed at the directory's sync if that was its last fault.
-            let details = machine.details(from);
-            let last_fault = details.iter().rev().find(|e| e.contains("injected"));
-            if made || !last_fault.is_some_and(|fault| fault.starts_with(&sync_of_dir)) {
-                continue;
-            }
-            failed += 1;
-            machine.set_faults(DiskFaults {
-                crash_mode,
-                ..DiskFaults::default()
+            let made = machine.run(|env| async move {
+                let failing = FailOnce::new(env, dir());
+                let made = LocalMeta::open(failing, &dir(), LocalOptions::default()).await;
+                made.map(drop).map_err(|error| error.to_string())
             });
+            assert!(
+                matches!(&made, Err(why) if why.contains(FAILURE)),
+                "seed {seed}: {made:?}"
+            );
             machine.restart();
             let answer = machine.run(|env| async move {
                 let meta = open(&env).await.unwrap();
@@ -197,20 +291,23 @@ fn a_store_whose_making_failed_at_its_directory_sync_keeps_every_commit_at_a_pow
             });
             assert!(
                 matches!(answer, Outcome::Committed { .. }),
-                "{dir_sync:?}, seed {seed}: {answer:?}"
+                "seed {seed}: {answer:?}"
             );
             machine.crash();
             let found = machine.run(|env| async move {
                 let meta = open(&env).await.unwrap();
                 meta.get(b"k").await.unwrap().value
             });
-            assert!(
-                found.is_some(),
-                "{dir_sync:?}, {crash_mode:?}, seed {seed}: the making failed at the \
-                 directory's sync; after a restart, a commit and a power cut, the key is lost"
-            );
+            if found.is_none() {
+                lost.push(seed);
+            }
         }
-        println!("{dir_sync:?}: {failed} makings of {tried} failed at the directory's sync");
+        assert!(
+            lost.is_empty(),
+            "{dir_sync:?}, {crash_mode:?}: the making failed at the directory's sync; after a \
+             restart, a commit and a power cut, the key is lost at {} seeds of {SEEDS}: {lost:?}",
+            lost.len()
+        );
     }
 }
 
