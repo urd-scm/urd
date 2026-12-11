@@ -163,6 +163,15 @@ fn the_activity_counts_the_barriers_and_the_puts_of_the_store_of_objects() {
             (2, 2),
             "{synced}"
         );
+        assert_eq!(
+            (synced.meta.barriers_asked, synced.meta.barriers_answered),
+            (2, 2),
+            "{synced}"
+        );
+        assert_eq!(
+            synced.meta.txns_submitted, synced.meta.txns_answered,
+            "{synced}"
+        );
         local.close().await.unwrap();
     });
 }

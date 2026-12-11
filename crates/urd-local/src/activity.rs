@@ -36,6 +36,8 @@ pub struct Activity {
     pub barrier: BarrierDoing,
     /// The store of objects: its writer and its indexer.
     pub objects: urd_segstore::Activity,
+    /// The metadata store: its committer and its reads.
+    pub meta: urd_meta::Activity,
 }
 
 impl fmt::Display for Activity {
@@ -43,13 +45,14 @@ impl fmt::Display for Activity {
         write!(
             f,
             "{} puts at the gate, {} past it; barriers: {} asked, {} answered, the one under \
-             way: {:?}; objects: {}",
+             way: {:?}; objects: {}; metadata: {}",
             self.puts_at_gate,
             self.puts_in,
             self.barriers_asked,
             self.barriers_answered,
             self.barrier,
-            self.objects
+            self.objects,
+            self.meta
         )
     }
 }
@@ -98,8 +101,13 @@ impl Counts {
         self.barriers_answered.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// What the counts say, with the store of objects' `objects`.
-    pub(crate) fn activity(&self, objects: urd_segstore::Activity) -> Activity {
+    /// What the counts say, with the store of objects' `objects` and the metadata store's
+    /// `meta`.
+    pub(crate) fn activity(
+        &self,
+        objects: urd_segstore::Activity,
+        meta: urd_meta::Activity,
+    ) -> Activity {
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         let barrier = match self.barrier.load(Ordering::Relaxed) {
             1 => BarrierDoing::Gate,
@@ -114,6 +122,7 @@ impl Counts {
             barriers_answered: load(&self.barriers_answered),
             barrier,
             objects,
+            meta,
         }
     }
 }
