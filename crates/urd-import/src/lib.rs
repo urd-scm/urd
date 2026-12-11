@@ -69,6 +69,7 @@ pub mod convert;
 pub mod error;
 pub mod git;
 pub mod memory;
+pub mod names;
 mod peel;
 mod process;
 pub mod source;
