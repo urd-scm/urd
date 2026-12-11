@@ -23,6 +23,11 @@
 //!   `URD_IMPORT_KILL_AFTER` seconds (else a time drawn from the clock, up to ten minutes),
 //!   then run again to its end: its ids, map and references are compared with those of the
 //!   whole import, and the changesets put twice counted.
+//!
+//! Every import here is watched: one that makes no progress for `URD_IMPORT_WATCH_SECS`
+//! seconds (120 by default) prints what each of its stages waits on, its readers, and what
+//! the repository's barrier and store of objects are doing, then ends the process with a
+//! failure.
 
 #![allow(
     clippy::unwrap_used,
@@ -54,7 +59,7 @@ use urd_env::RealEnv;
 use urd_import::config::Config;
 use urd_import::git::GitRepository;
 use urd_import::names::propose;
-use urd_import::pipeline::{Import, Report, Stage, import};
+use urd_import::pipeline::{Import, Report, Stage, Watch, import};
 use urd_import::source::Repository as _;
 use urd_local::{Local, Options};
 
@@ -140,6 +145,16 @@ fn clear(path: &Path) {
     if path.exists() {
         std::fs::remove_dir_all(path).unwrap();
     }
+}
+
+/// How long an import may make no progress before its watchdog says what it waits on and
+/// the measurement stops: `URD_IMPORT_WATCH_SECS` seconds, 120 by default.
+fn watch_after() -> Duration {
+    let seconds = std::env::var("URD_IMPORT_WATCH_SECS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or(120);
+    Duration::from_secs(seconds)
 }
 
 /// Prints the stages, what was held and what became of the commits of `report`.
@@ -228,6 +243,14 @@ async fn import_into(
             async move { local.barrier().await }
         }
     };
+    let watch = {
+        let local = local.clone();
+        Watch::new(watch_after(), move |stall| {
+            // A measurement that stopped is a failed one: what it waited on is all it gives.
+            eprintln!("{stall}\n  the store: {}", local.activity());
+            std::process::exit(3);
+        })
+    };
     let report = import(
         &env,
         git,
@@ -235,7 +258,8 @@ async fn import_into(
         barrier,
         Import::new(source(), Config::default())
             .with_proposal(&proposal)
-            .with_readers(readers),
+            .with_readers(readers)
+            .with_watch(watch),
     )
     .await
     .unwrap_or_else(|error| panic!("{error}"));
