@@ -1,4 +1,7 @@
 //! Futures run at the same time, in one task.
+//!
+//! The same code as the join of `urd-engine`, with the same tests: a helper of each crate,
+//! part of neither's interface. A change to one is a change to both.
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
