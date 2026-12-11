@@ -343,7 +343,10 @@ async fn derive_by<T: Derived, B: ObjectBackend>(
             ));
             continue;
         }
-        let value = derive_one::<T, B>(store, top, how).await?;
+        // On the heap: the derivation of a changeset is a large future (git's tree of a
+        // changeset derives its tree inside it), which the walk would otherwise hold and
+        // move through its own frame, on a stack that must stay small.
+        let value = Box::pin(derive_one::<T, B>(store, top, how)).await?;
         let Some(child) = below.pop() else {
             return Ok(value);
         };
