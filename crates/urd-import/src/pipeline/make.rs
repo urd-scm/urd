@@ -23,6 +23,7 @@ use super::lru::Lru;
 use super::read::{Item, ReadCommit};
 use super::shared::{Gauge, Shared};
 use super::walk::source_id;
+use super::watch::{Part, Waiting};
 use super::{ImportError, Staged, Stop, repository};
 use crate::changes::Broken;
 use crate::config::Config;
@@ -150,8 +151,16 @@ pub(super) async fn conversion<A: RepoApi>(
         index: 0,
         entries: Vec::with_capacity(size),
     };
+    shared.counts.set(Part::Conversion, Waiting::Working);
     loop {
-        match input.recv().await.ok_or(Stop::Aborted)? {
+        let item = shared
+            .waiting(Part::Conversion, Waiting::Input, input.recv())
+            .await
+            .ok_or(Stop::Aborted)?;
+        if !matches!(item, Item::End) {
+            shared.counts.took(Part::Conversion, 1);
+        }
+        match item {
             Item::Skip { id, changeset } => {
                 table.skip(id, changeset);
                 shared.set(Gauge::Commits, table.len() as u64);
@@ -161,7 +170,7 @@ pub(super) async fn conversion<A: RepoApi>(
                 table.release(shared.mapped());
                 let start = Instant::now();
                 let changes = read.changes.len() as u64;
-                let entry = convert_one(&api, &source, config, &mut table, *read).await?;
+                let entry = convert_one(&api, &source, config, &mut table, *read, &shared).await?;
                 let bytes = entry.bytes.len() as u64;
                 shared.stages(|stages| stages.convert.add(start.elapsed(), 1, bytes));
                 table.add(entry.commit, entry.changeset, batch.index);
@@ -176,18 +185,28 @@ pub(super) async fn conversion<A: RepoApi>(
                         entries: Vec::with_capacity(size),
                     };
                     let full = std::mem::replace(&mut batch, next);
-                    out.send(Batched::Batch(full))
+                    let sent = out.send(Batched::Batch(full));
+                    shared
+                        .waiting(Part::Conversion, Waiting::Output, sent)
                         .await
                         .map_err(|_| Stop::Aborted)?;
+                    shared.counts.gave(Part::Conversion, 1);
                 }
             }
             Item::End => {
                 if !batch.entries.is_empty() {
-                    out.send(Batched::Batch(batch))
+                    let sent = out.send(Batched::Batch(batch));
+                    shared
+                        .waiting(Part::Conversion, Waiting::Output, sent)
                         .await
                         .map_err(|_| Stop::Aborted)?;
+                    shared.counts.gave(Part::Conversion, 1);
                 }
-                out.send(Batched::End).await.map_err(|_| Stop::Aborted)?;
+                shared
+                    .waiting(Part::Conversion, Waiting::Output, out.send(Batched::End))
+                    .await
+                    .map_err(|_| Stop::Aborted)?;
+                shared.counts.set(Part::Conversion, Waiting::Ended);
                 return Ok(());
             }
         }
@@ -201,6 +220,7 @@ async fn convert_one<A: RepoApi>(
     config: Config,
     table: &mut Table,
     read: ReadCommit,
+    shared: &Shared,
 ) -> Result<Entry, Stop> {
     let ReadCommit {
         id,
@@ -232,8 +252,9 @@ async fn convert_one<A: RepoApi>(
             .iter()
             .map(|&parent| source_id(parent))
             .collect::<Result<Vec<_>, _>>()?;
-        let mapped = api
-            .mapped_ids(source, &ids)
+        let looked_up = api.mapped_ids(source, &ids);
+        let mapped = shared
+            .waiting(Part::Conversion, Waiting::Repository, looked_up)
             .await
             .map_err(repository("looking parents up in the map"))?;
         let mapped: BTreeMap<Oid, ChangesetId> = misses
@@ -270,7 +291,9 @@ async fn convert_one<A: RepoApi>(
         config,
     )
     .map_err(ImportError::Convert)?;
-    put_nodes(api, nodes).await?;
+    shared
+        .waiting(Part::Conversion, Waiting::Repository, put_nodes(api, nodes))
+        .await?;
     let changeset = converted.changeset.to_bytes();
     Ok(Entry {
         commit: id,

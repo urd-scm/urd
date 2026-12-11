@@ -11,6 +11,7 @@ use urd_git::oid::Oid;
 
 use super::read::Step;
 use super::shared::{Gauge, Shared};
+use super::watch::{Part, Waiting};
 use super::{ImportError, Staged, Stop, repository};
 use crate::error::Error;
 use crate::source::{CommitParents, Repository};
@@ -45,7 +46,8 @@ where
     let start = Instant::now();
     let walk = {
         let repo = Arc::clone(&repo);
-        env.blocking(move || repo.commits(&reach, &[])).await?
+        let walk = env.blocking(move || repo.commits(&reach, &[]));
+        shared.waiting(Part::Walk, Waiting::Source, walk).await?
     };
     shared.stages(|stages| stages.walk.add(start.elapsed(), 0, 0));
     let mut walk = Some(walk);
@@ -54,26 +56,26 @@ where
             break;
         };
         let start = Instant::now();
-        let (commits, chunk) = env
-            .blocking(move || {
-                let mut chunk: Vec<CommitParents> = Vec::with_capacity(CHUNK);
-                let mut failed = None;
-                for next in commits.by_ref() {
-                    match next {
-                        Ok(commit) => chunk.push(commit),
-                        Err(error) => {
-                            failed = Some(error);
-                            break;
-                        }
-                    }
-                    if chunk.len() == CHUNK {
+        let read = env.blocking(move || {
+            let mut chunk: Vec<CommitParents> = Vec::with_capacity(CHUNK);
+            let mut failed = None;
+            for next in commits.by_ref() {
+                match next {
+                    Ok(commit) => chunk.push(commit),
+                    Err(error) => {
+                        failed = Some(error);
                         break;
                     }
                 }
-                (commits, failed.map_or(Ok(chunk), Err))
-            })
-            .await;
+                if chunk.len() == CHUNK {
+                    break;
+                }
+            }
+            (commits, failed.map_or(Ok(chunk), Err))
+        });
+        let (commits, chunk) = shared.waiting(Part::Walk, Waiting::Source, read).await;
         let chunk: Vec<CommitParents> = chunk.map_err(|error: Error| Stop::from(error))?;
+        shared.counts.took(Part::Walk, chunk.len() as u64);
         if chunk.len() == CHUNK {
             walk = Some(commits);
         }
@@ -84,7 +86,9 @@ where
         let mapped = if ids.is_empty() {
             Vec::new()
         } else {
-            api.mapped_ids(&source, &ids)
+            let looked_up = api.mapped_ids(&source, &ids);
+            shared
+                .waiting(Part::Walk, Waiting::Repository, looked_up)
                 .await
                 .map_err(repository("looking commits up in the map"))?
         };
@@ -106,10 +110,18 @@ where
                 None => Step::Todo(commit.id),
             };
             shared.hold(Gauge::Queued, 1);
-            out.send(step).await.map_err(|_| Stop::Aborted)?;
+            shared
+                .waiting(Part::Walk, Waiting::Output, out.send(step))
+                .await
+                .map_err(|_| Stop::Aborted)?;
+            shared.counts.gave(Part::Walk, 1);
         }
     }
     shared.walk_ended();
-    out.send(Step::End).await.map_err(|_| Stop::Aborted)?;
+    shared
+        .waiting(Part::Walk, Waiting::Output, out.send(Step::End))
+        .await
+        .map_err(|_| Stop::Aborted)?;
+    shared.counts.set(Part::Walk, Waiting::Ended);
     Ok(())
 }

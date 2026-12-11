@@ -94,6 +94,7 @@ mod refs;
 mod report;
 mod shared;
 mod walk;
+mod watch;
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -121,6 +122,8 @@ pub use report::{
     Commits, Held, NotVerifiable, NotVerified, RefDone, RefOutcome, RefRefused, Report, Stage,
     Stages, TagDone, TagOutcome, TagRefused,
 };
+use watch::Part;
+pub use watch::{Readers, StageState, Stall, Waiting, Watch};
 
 /// The readers an import opens by default.
 pub const DEFAULT_READERS: usize = 4;
@@ -148,6 +151,9 @@ pub struct Import {
     pub limits: Limits,
     /// What is told how far the import has got, if anything is: see [`Progress`].
     pub progress: Option<OnProgress>,
+    /// What to do if the import stops making progress: nothing by default. See
+    /// [`Watch`].
+    pub watch: Option<Watch>,
 }
 
 /// How far an import has got: told once when the walk ends, and after each batch once it
@@ -235,6 +241,7 @@ impl Import {
             batch: DEFAULT_BATCH,
             limits: Limits::default(),
             progress: None,
+            watch: None,
         }
     }
 
@@ -284,6 +291,13 @@ impl Import {
     #[must_use]
     pub fn with_progress(mut self, tell: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
         self.progress = Some(OnProgress::new(tell));
+        self
+    }
+
+    /// The same import, watched by `watch`.
+    #[must_use]
+    pub fn with_watch(mut self, watch: Watch) -> Self {
+        self.watch = Some(watch);
         self
     }
 }
@@ -656,6 +670,7 @@ where
         tags,
         limits,
         progress,
+        watch,
         ..
     } = import;
     match api.declare_source(&source, config.hash()).await {
@@ -695,19 +710,33 @@ where
         batch,
         limits,
     };
+    if let Some(watch) = watch {
+        watch::start(watch, &setup.shared.counts, setup.pool.turns());
+    }
     setup.run(reach).await?;
     let Setup {
         barrier,
         trees,
         shared,
+        pool,
         ..
     } = setup;
     shared.held_trees(trees.held());
 
     let refs_start = Instant::now();
-    let (refs, tags) = refs::references(env, &repo, api, &source, refs, tags, config).await?;
+    shared.counts.set(Part::References, Waiting::Working);
+    let (refs, tags) =
+        refs::references(env, &repo, api, &source, refs, tags, config, &shared).await?;
     let barrier_start = Instant::now();
-    barrier.barrier().await.map_err(ImportError::Barrier)?;
+    shared.counts.barrier_asked();
+    shared
+        .waiting(Part::References, Waiting::Barrier, barrier.barrier())
+        .await
+        .map_err(ImportError::Barrier)?;
+    shared.counts.barrier_answered();
+    shared.counts.set(Part::References, Waiting::Ended);
+    // The readers are kept until here, so that the watchdog follows the import to its end.
+    drop(pool);
     let mut report = shared.report();
     report.stages.barriers.add(barrier_start.elapsed(), 1, 0);
     report.stages.refs.add(
