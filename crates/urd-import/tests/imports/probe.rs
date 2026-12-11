@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
     NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagsPage, Workspace, WorkspaceName,
+    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceName,
 };
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
@@ -210,6 +210,14 @@ impl<A: RepoApi> RepoApi for Probe<A> {
         ids: &[SourceId],
     ) -> Result<Vec<Option<ChangesetId>>, Error> {
         self.inner.mapped_ids(source, ids).await
+    }
+
+    async fn tag_changesets(
+        &self,
+        after: Option<&RefName>,
+        limit: usize,
+    ) -> Result<TagChangesetsPage, Error> {
+        self.inner.tag_changesets(after, limit).await
     }
 
     async fn find_mapped_ids(

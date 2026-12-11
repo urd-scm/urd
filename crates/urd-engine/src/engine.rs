@@ -28,8 +28,8 @@ use crate::state::{
 use crate::{
     ChangesPage, Created, Damage, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
     MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules, RefsPage,
-    Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagsPage, Workspace,
-    WorkspaceName,
+    Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
+    Workspace, WorkspaceName,
 };
 use urd_types::Hash;
 
@@ -564,6 +564,14 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
 
     async fn tags(&self, after: Option<&RefName>, limit: usize) -> Result<TagsPage, Error> {
         crate::refs::tags(self, after, limit).await
+    }
+
+    async fn tag_changesets(
+        &self,
+        after: Option<&RefName>,
+        limit: usize,
+    ) -> Result<TagChangesetsPage, Error> {
+        crate::refs::tag_changesets(self, after, limit).await
     }
 
     async fn make_tag(&self, name: &RefName, tag: Tag) -> Result<(), Error> {

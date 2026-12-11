@@ -66,7 +66,10 @@ fn tag(n: usize, at: ChangesetId) -> Tag {
         _ => Some(annotation(
             Some(tagger),
             BTreeMap::from([
-                ("import.git.raw".to_owned(), vec![u8::try_from(n % 251).unwrap(); 2000]),
+                (
+                    "import.git.raw".to_owned(),
+                    vec![u8::try_from(n % 251).unwrap(); 2000],
+                ),
                 ("import.git.sha1".to_owned(), vec![0x54; 21]),
             ]),
         )),
@@ -143,11 +146,16 @@ async fn contract<A: RepoApi>(api: &A) {
     // Every start: none, each name, and names between and beyond them.
     let mut starts: Vec<Option<RefName>> = vec![None];
     starts.extend(made.iter().map(|(name, _)| Some(name.clone())));
-    starts.extend(["a", "r", "r-0", "release", "release/0", "v", "zz"].map(|text| Some(name(text))));
+    starts
+        .extend(["a", "r", "r-0", "release", "release/0", "v", "zz"].map(|text| Some(name(text))));
     for after in &starts {
         for limit in [1, 2, 3, 7, 39, 40, 41, MAX_PAGE, MAX_PAGE + 1] {
             let light = api.tag_changesets(after.as_ref(), limit).await.unwrap();
-            assert_eq!(light, full(api, after.as_ref(), limit).await, "{after:?} {limit}");
+            assert_eq!(
+                light,
+                full(api, after.as_ref(), limit).await,
+                "{after:?} {limit}"
+            );
         }
     }
     // Paged at every size, the pages give every tag once, in order.
@@ -251,7 +259,10 @@ fn the_head_of_a_value_is_read_as_the_full_read_reads_it() {
     for (bytes, id) in [
         (plain([7; 32]), [7; 32]),
         (annotated([9; 32]), [9; 32]),
-        (encode_tag(&tag(3, ChangesetId::from_hash(Hash::from_bytes([3; 32])))), [3; 32]),
+        (
+            encode_tag(&tag(3, ChangesetId::from_hash(Hash::from_bytes([3; 32])))),
+            [3; 32],
+        ),
     ] {
         assert_eq!(
             decode_tag_changeset(key, &bytes),
@@ -290,7 +301,10 @@ fn damaged() -> Vec<(&'static str, Vec<u8>)> {
         ("an array", [&[0x81][..], &plain[1..]].concat()),
         ("an empty map", vec![0xa0]),
         ("a map of three", three),
-        ("an indefinite map", [&[0xbf][..], &plain[1..], &[0xff][..]].concat()),
+        (
+            "an indefinite map",
+            [&[0xbf][..], &plain[1..], &[0xff][..]].concat(),
+        ),
         ("the first key not 0", first_key),
         ("an id of 31 bytes", short_id),
         ("an id as text", text_id),

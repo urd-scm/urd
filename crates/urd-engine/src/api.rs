@@ -131,6 +131,15 @@ pub struct TagsPage {
     pub more: bool,
 }
 
+/// A page of tags, by name, each with the changeset it names only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TagChangesetsPage {
+    /// The tags, in the order of names, each with the changeset it names.
+    pub tags: Vec<(RefName, ChangesetId)>,
+    /// Whether more tags follow the last one: the next page starts after its name.
+    pub more: bool,
+}
+
 /// A workspace: its head, and its version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Workspace {
@@ -524,6 +533,30 @@ pub trait RepoApi: Send + Sync {
         after: Option<&RefName>,
         limit: usize,
     ) -> impl Future<Output = Result<TagsPage, Error>> + Send;
+
+    /// A page of the tags whose names come after `after`, if given, as
+    /// [`tags`](Self::tags) gives them, but each with the changeset it names only: what a
+    /// caller that shows the tags at each changeset needs, without their annotations, which
+    /// an import fills with the whole tag of git. The same scan as [`tags`](Self::tags), of
+    /// the page and one more key; no annotation is decoded, nothing of it is copied out.
+    ///
+    /// Each value is read only as far as its changeset, which is checked as the full read
+    /// checks it ([`decode_tag_changeset`](crate::state::decode_tag_changeset)): the same
+    /// changeset, read from the same bytes, and a value whose head is not a tag's is damage,
+    /// never another changeset. What it leaves to the full read is the annotation past its
+    /// first byte: a tag whose annotation alone is damaged gives its changeset here, and
+    /// [`tags`](Self::tags) and [`tag`](Self::tag) refuse it.
+    ///
+    /// # Errors
+    ///
+    /// As [`refs`](Self::refs): [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a
+    /// limit of 0; [`Error::Failed`] if the store fails, [`Error::Damaged`] if a key is not a
+    /// tag's or the head of a value is not a tag's.
+    fn tag_changesets(
+        &self,
+        after: Option<&RefName>,
+        limit: usize,
+    ) -> impl Future<Output = Result<TagChangesetsPage, Error>> + Send;
 
     /// Makes the tag `name`, `tag`, at a known changeset. A tag is made once, and never
     /// moved: made again with the same value, it succeeds and writes nothing.

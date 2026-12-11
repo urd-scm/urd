@@ -11,9 +11,13 @@ use crate::engine::Engine;
 use crate::query::{is_ancestor, page_limit};
 use crate::state::{
     DIR_VALUE, REF_DIR_PREFIX, REF_PREFIX, RefCause, RefMove, TAG_DIR_PREFIX, TAG_PREFIX,
-    decode_ref, decode_tag, encode_ref, encode_tag, ref_key, ref_log_prefix, tag_key,
+    decode_ref, decode_tag, decode_tag_changeset, encode_ref, encode_tag, ref_key, ref_log_prefix,
+    tag_key,
 };
-use crate::{Damage, Error, Moves, Ref, RefName, RefRules, RefsPage, Refusal, Tag, TagsPage};
+use crate::{
+    Damage, Error, Moves, Ref, RefName, RefRules, RefsPage, Refusal, Tag, TagChangesetsPage,
+    TagsPage,
+};
 
 /// The keys of one set of names, refs or tags: of a name, and of a directory of names.
 struct Names {
@@ -326,6 +330,22 @@ pub(crate) async fn tags<E: Env, O: ObjectBackend, M: MetaBackend>(
         .map(|(name, key, entry)| Ok((name, decode_tag(&key, &entry.value)?)))
         .collect::<Result<_, Error>>()?;
     Ok(TagsPage { tags, more })
+}
+
+/// A page of the tags after `after`, of at most `limit`, each with the changeset it names,
+/// read from the head of its value only. See
+/// [`RepoApi::tag_changesets`](crate::RepoApi::tag_changesets).
+pub(crate) async fn tag_changesets<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    after: Option<&RefName>,
+    limit: usize,
+) -> Result<TagChangesetsPage, Error> {
+    let (page, more) = TAGS.page(engine, after, limit).await?;
+    let tags = page
+        .into_iter()
+        .map(|(name, key, entry)| Ok((name, decode_tag_changeset(&key, &entry.value)?)))
+        .collect::<Result<_, Error>>()?;
+    Ok(TagChangesetsPage { tags, more })
 }
 
 /// Makes the tag `name`, `tag`, unless it is there with that value. See
