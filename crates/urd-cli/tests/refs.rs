@@ -515,15 +515,16 @@ fn refs_are_listed_with_their_changesets_in_pages() {
         document(&ran[2]),
         serde_json::json!({"schema": "urd.refs.v1", "refs": entries[..2], "more": true})
     );
+    // Hex digits sort before letters: `main` and `release/1.0` follow `dev`, and no more.
     let after_dev: Vec<Value> = entries
         .iter()
         .filter(|entry| entry["name"].as_str().unwrap() > "dev")
-        .take(2)
         .cloned()
         .collect();
+    assert_eq!(after_dev.len(), 2);
     assert_eq!(
         document(&ran[3]),
-        serde_json::json!({"schema": "urd.refs.v1", "refs": after_dev, "more": true})
+        serde_json::json!({"schema": "urd.refs.v1", "refs": after_dev, "more": false})
     );
     let two: String = text.lines().take(2).map(|line| format!("{line}\n")).collect();
     assert_eq!(ran[4].out, two);
