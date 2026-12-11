@@ -17,6 +17,8 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+# The checksum of a frame, to make good the checksum of an input.
+crc32c = "0.6.9"
 # Licensed `(MIT OR Apache-2.0) AND NCSA`: NCSA is the licence of the libFuzzer sources it
 # bundles, and is not on the allow-list of the main workspace. That is fine here: this is
 # test tooling, and it is never shipped.
@@ -25,7 +27,8 @@ urd-derive = { path = "../crates/urd-derive" }
 urd-git = { path = "../crates/urd-git" }
 urd-store = { path = "../crates/urd-store" }
 urd-text = { path = "../crates/urd-text" }
-urd-types = { path = "../crates/urd-types" }
+# With the decompression of frames, which the frame target reaches.
+urd-types = { path = "../crates/urd-types", features = ["zstd"] }
 
 [workspace]
 

@@ -3,7 +3,8 @@
 //! as that version left them after a clean close. Every later version must open it from its
 //! index's mark, and read every object the same.
 //!
-//! `writes_the_fixture`, ignored, made the fixture; it is kept to show how.
+//! `writes_the_fixture`, ignored, made the fixture; it is kept to show how. A store that
+//! compresses nothing still writes the fixture's segments byte for byte.
 
 #![allow(
     clippy::unwrap_used,
@@ -19,6 +20,7 @@ use support::{DIR, Machine, Object, segment_path, write_file};
 use urd_env::sim::{DiskFaults, SimEnv};
 use urd_meta::{KeyRange, MemMeta, MetaBackend, Outcome, Txn, Write};
 use urd_segstore::{Index, IndexOpen, Options, Rebuild, Recovery, SegStore};
+use urd_types::frame::{self, Codec};
 use urd_types::object::ObjectType;
 
 /// The segments of the fixture: for each, its number and its length (`u64`, little-endian),
@@ -215,19 +217,15 @@ fn a_store_written_whole_reads_the_same_when_every_segment_is_scanned() {
     assert_eq!(reports[1].index, IndexOpen::Rebuild(Rebuild::Missing));
 }
 
-/// Makes the fixture: puts the objects in a new store with its index in memory, closes it,
-/// and writes its segments and the keys of its index under `tests/fixtures`.
-#[test]
-#[ignore = "makes the fixture, once: run by hand"]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "writes the fixture into the source tree"
-)]
-fn writes_the_fixture() {
+/// The segments and the keys of the index of a new store, with its index in memory, into
+/// which the fixture's objects were put with `options`, then closed: as the fixture holds
+/// them.
+fn store_of_the_fixture(options: Options) -> (Vec<u8>, Vec<u8>) {
     let mut machine = Machine::new(1, DiskFaults::default());
     let index = machine.run(|env| async move {
         let meta = MemMeta::new();
-        let (store, _) = SegStore::open(env.clone(), Path::new(DIR), indexed(&meta))
+        let options = options.with_index(Index::new(meta.clone(), PREFIX));
+        let (store, _) = SegStore::open(env.clone(), Path::new(DIR), options)
             .await
             .unwrap();
         for object in objects() {
@@ -255,6 +253,115 @@ fn writes_the_fixture() {
             keys.extend_from_slice(part);
         }
     }
+    (segments, keys)
+}
+
+/// The options the fixture was made with: those of the version that made it.
+fn options_of_the_fixture() -> Options {
+    Options::default()
+        .with_segment_size(SEGMENT_SIZE)
+        .with_compression(None)
+}
+
+#[test]
+fn a_store_that_compresses_nothing_writes_the_fixtures_segments_byte_for_byte() {
+    let (segments, _) = store_of_the_fixture(options_of_the_fixture());
+    assert!(
+        segments == SEGMENTS,
+        "the segments differ from the fixture's"
+    );
+}
+
+#[test]
+fn objects_written_compressed_beside_those_of_the_fixture_read_with_them() {
+    let new: Vec<Object> = (0..8)
+        .map(|n| Object::new(ObjectType::Content, &text(100 + n, 4_000)))
+        .collect();
+    let mut machine = Machine::new(4, DiskFaults::default());
+    let added = new.clone();
+    let meta = machine.run(|env| async move {
+        write_segments(&env).await;
+        let meta = fixture_index().await;
+        let (store, report) = SegStore::open(env.clone(), Path::new(DIR), indexed(&meta))
+            .await
+            .unwrap();
+        assert_eq!(report.index, end());
+        for object in &added {
+            object.put(&store).await.unwrap();
+        }
+        store.close().await;
+        meta
+    });
+    // The last segment of the fixture holds frames whole, then frames compressed.
+    let (last, before) = segments().pop().unwrap();
+    let after = machine.file(&segment_path(last)).unwrap();
+    assert!(after.len() > before.len());
+    assert_eq!(after[..before.len()], before[..]);
+    let mut at = before.len();
+    let mut compressed = 0;
+    while at < after.len() {
+        let (frame, used) = frame::decode(&after[at..]).unwrap();
+        assert_eq!(frame.codec, Codec::Zstd);
+        compressed += 1;
+        at += used;
+    }
+    assert!(compressed > 0);
+    // Read from the mark, with every segment scanned, and with the index made again.
+    let all: Vec<Object> = objects().into_iter().chain(new).collect();
+    let mut stats = Vec::new();
+    for how in 0..3 {
+        let (all, meta) = (all.clone(), meta.clone());
+        stats.push(machine.run(move |env| async move {
+            let options = match how {
+                0 => indexed(&meta),
+                1 => Options::default().with_segment_size(SEGMENT_SIZE),
+                _ => {
+                    Index::new(meta.clone(), PREFIX).remove().await.unwrap();
+                    indexed(&meta)
+                }
+            };
+            let (store, _) = SegStore::open(env.clone(), Path::new(DIR), options)
+                .await
+                .unwrap();
+            for object in &all {
+                assert_eq!(store.get(object.id).await.unwrap(), Some(object.stored()));
+            }
+            let stats = store.stats();
+            store.close().await;
+            stats
+        }));
+    }
+    assert!(stats.iter().all(|s| *s == stats[0]), "{stats:?}");
+    assert_eq!(stats[0].objects, all.len() as u64);
+    assert!(stats[0].whole > stats[0].bytes, "{:?}", stats[0]);
+}
+
+#[test]
+fn the_stats_of_a_store_written_whole_say_that_nothing_is_compressed() {
+    let mut machine = Machine::new(5, DiskFaults::default());
+    let stats = machine.run(|env| async move {
+        write_segments(&env).await;
+        let meta = fixture_index().await;
+        let (store, _) = SegStore::open(env.clone(), Path::new(DIR), indexed(&meta))
+            .await
+            .unwrap();
+        let stats = store.stats();
+        store.close().await;
+        stats
+    });
+    assert_eq!(stats.whole, stats.bytes);
+}
+
+/// Makes the fixture: puts the objects in a new store with its index in memory, closes it,
+/// and writes its segments and the keys of its index under `tests/fixtures`.
+#[test]
+#[ignore = "makes the fixture, once: run by hand"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "writes the fixture into the source tree"
+)]
+fn writes_the_fixture() {
+    let (segments, keys) = store_of_the_fixture(options_of_the_fixture());
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("whole.segments"), segments).unwrap();
