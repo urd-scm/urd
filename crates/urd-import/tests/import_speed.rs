@@ -26,8 +26,10 @@
 //!
 //! Every import here is watched: one that makes no progress for `URD_IMPORT_WATCH_SECS`
 //! seconds (120 by default) prints what each of its stages waits on, its readers, and what
-//! the repository's barrier and store of objects are doing, then ends the process with a
-//! failure.
+//! the repository's barrier, store of objects and metadata store are doing; then the
+//! store's again every minute, until the import goes on, or for
+//! `URD_IMPORT_STALL_EXIT_SECS` seconds (600 by default), after which the process ends
+//! with a failure.
 
 #![allow(
     clippy::unwrap_used,
@@ -157,6 +159,40 @@ fn watch_after() -> Duration {
     Duration::from_secs(seconds)
 }
 
+/// Once a stop of the import is told: prints what the store does every minute, says if the
+/// import goes on, and if it is still stopped after `URD_IMPORT_STALL_EXIT_SECS` seconds
+/// (600 by default), ends the process with a failure: a measurement that stopped is a
+/// failed one, and what it waited on is all it gives.
+fn after_a_stop(local: &Local<RealEnv>, seen: &Mutex<Seen>) {
+    let exit_after = Duration::from_secs(
+        std::env::var("URD_IMPORT_STALL_EXIT_SECS")
+            .ok()
+            .and_then(|seconds| seconds.parse().ok())
+            .unwrap_or(600),
+    );
+    let puts = || seen.lock().unwrap().puts.len();
+    let (start, at_stop) = (Instant::now(), puts());
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+        let still = start.elapsed().as_secs_f64();
+        if puts() != at_stop {
+            eprintln!(
+                "  the import went on, {still:.0} s after its stop was told; the store: {}",
+                local.activity()
+            );
+            return;
+        }
+        eprintln!(
+            "  still stopped, {still:.0} s after; load {}; the store: {}",
+            load(),
+            local.activity()
+        );
+        if start.elapsed() >= exit_after {
+            std::process::exit(3);
+        }
+    }
+}
+
 /// Prints the stages, what was held and what became of the commits of `report`.
 fn print_report(report: &Report) {
     let stage = |name: &str, stage: &Stage| {
@@ -228,7 +264,7 @@ async fn import_into(
     let (engine, _) = Engine::init(env.clone(), local.clone(), local.meta().clone())
         .await
         .unwrap();
-    let mut api = Probe::new(engine, seen);
+    let mut api = Probe::new(engine, Arc::clone(&seen));
     api.on_put = on_put;
     let git = GitRepository::open(repo).unwrap();
     let proposal = propose(&git.references().unwrap(), &git.head().unwrap());
@@ -244,11 +280,11 @@ async fn import_into(
         }
     };
     let watch = {
-        let local = local.clone();
+        let (local, seen) = (local.clone(), Arc::clone(&seen));
         Watch::new(watch_after(), move |stall| {
-            // A measurement that stopped is a failed one: what it waited on is all it gives.
             eprintln!("{stall}\n  the store: {}", local.activity());
-            std::process::exit(3);
+            let (local, seen) = (local.clone(), Arc::clone(&seen));
+            std::thread::spawn(move || after_a_stop(&local, &seen));
         })
     };
     let report = import(
