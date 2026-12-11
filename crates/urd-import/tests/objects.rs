@@ -292,6 +292,49 @@ fn bytes_that_do_not_hash_to_their_id_are_an_error_that_names_it() {
     assert_eq!(object.bytes, None);
 }
 
+#[test]
+fn only_a_reader_opened_unchecked_gives_bytes_that_do_not_hash_to_their_id() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.init_bare("r.git", RefFormat::Files);
+    let good = b"the bytes git has\n".to_vec();
+    let other = b"the bytes the id was made from\n".to_vec();
+    scratch.write_objects(&repo, &[(Kind::Blob, good.clone())]);
+    let good_id = oid(Kind::Blob, &good).unwrap();
+    let wrong_id = oid(Kind::Blob, &other).unwrap();
+    let to = support::loose(&repo, wrong_id);
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::copy(support::loose(&repo, good_id), &to).unwrap();
+
+    let source = GitRepository::open(&repo).unwrap();
+    // Unchecked: the bytes git gives, as git gives them, for a caller that checks them in
+    // its own way.
+    let mut unchecked = source.unchecked_reader().unwrap();
+    let object = unchecked.read(wrong_id, u64::MAX).unwrap().unwrap();
+    assert_eq!((object.kind, object.bytes), (Kind::Blob, Some(good.clone())));
+    let answers: Vec<_> = unchecked
+        .read_many([wrong_id, good_id], u64::MAX)
+        .map(|answer| answer.unwrap().1.unwrap().bytes.unwrap())
+        .collect();
+    assert_eq!(answers, [good.clone(), good.clone()]);
+    // Every reader opened otherwise checks, before and after one was opened unchecked.
+    for _ in 0..2 {
+        let mut checked = source.reader().unwrap();
+        assert!(matches!(
+            checked.read(wrong_id, u64::MAX),
+            Err(urd_import::error::Error::HashMismatch { .. })
+        ));
+        let _ = source.unchecked_reader().unwrap();
+    }
+    // The references and the walk peel tags through readers that check.
+    let clone = source.clone();
+    assert!(matches!(
+        clone.reader().unwrap().read(wrong_id, u64::MAX),
+        Err(urd_import::error::Error::HashMismatch { .. })
+    ));
+}
+
 /// The URL of the repository at `path`, read through the protocol `file://`.
 fn file_url(path: &Path) -> String {
     let text = path.to_str().unwrap().replace('\\', "/");
