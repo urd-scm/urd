@@ -23,8 +23,8 @@ use support::everything;
 use urd_env::sim::{CrashMode, DirSync, DiskFaults, EventKind, Sim, SimBuilder, SimEnv, Trace};
 use urd_env::{Env, Fs};
 use urd_meta::{
-    Cond, KeyRange, LOCAL_FILE, LocalMeta, LocalOptions, MetaBackend, MetaError, Outcome, Txn,
-    Write,
+    CommitterDoing, Cond, KeyRange, LOCAL_FILE, LocalMeta, LocalOptions, MetaBackend, MetaError,
+    Outcome, Txn, Write,
 };
 
 const HOST: &str = "store";
@@ -163,6 +163,38 @@ fn transactions_held_back_sync_nothing_and_a_barrier_makes_them_durable_in_two_s
     // makes them the commit, synced.
     assert_eq!(file_syncs(&trace, barrier, again), 2);
     assert_eq!(file_syncs(&trace, again, end), 0);
+}
+
+#[test]
+fn the_activity_counts_the_transactions_barriers_and_reads() {
+    let mut sim = Sim::new(6);
+    sim.client("test", |env| async move {
+        let meta = open(&env).await.map_err(io_error)?;
+        let start = meta.activity();
+        assert_eq!(start.committer, CommitterDoing::Idle, "{start}");
+        for n in 0..3_u64 {
+            meta.txn(claim(n)).await.map_err(io_error)?;
+        }
+        meta.get(&0_u64.to_be_bytes()).await.map_err(io_error)?;
+        meta.barrier().await.map_err(io_error)?;
+        let done = meta.activity();
+        assert_eq!((done.txns_submitted, done.txns_answered), (3, 3), "{done}");
+        assert_eq!(
+            (done.barriers_asked, done.barriers_answered),
+            (1, 1),
+            "{done}"
+        );
+        assert_eq!((done.reads_started, done.reads_answered), (1, 1), "{done}");
+        assert!(done.groups >= 2, "{done}");
+        assert!(done.settled >= 3, "{done}");
+        assert_eq!(done.committer, CommitterDoing::Idle, "{done}");
+        meta.close().await.map_err(io_error)?;
+        let closed = meta.activity();
+        assert_eq!(closed.committer, CommitterDoing::Stopped, "{closed}");
+        Ok(())
+    })
+    .unwrap();
+    sim.run().unwrap();
 }
 
 #[test]
