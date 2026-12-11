@@ -34,7 +34,6 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use tokio::time::Instant;
 use urd_engine::{Oid, RefName, RepoApi};
 use urd_env::{Env, File as _, FileOf, Fs as _, OpenOptions};
 use urd_git::stream::{DateFormat, WriteError};
@@ -74,8 +73,6 @@ pub struct ExportDocument {
     /// The file of the stream; `None` without a stream.
     #[serde(serialize_with = "optional_path_text")]
     pub output: Option<PathBuf>,
-    /// The time the export took, in milliseconds.
-    pub time_ms: u64,
 }
 
 /// What becomes of the commits, as a document writes it.
@@ -194,7 +191,6 @@ struct Exported {
     report: Report,
     /// The first commits that differ.
     first: Vec<CommitReport>,
-    time_ms: u64,
 }
 
 /// How an export ended, when it did not fail.
@@ -314,7 +310,6 @@ async fn run<E: Env>(
         .report_file
         .as_ref()
         .map(|path| context.cwd().join(path));
-    let start = Instant::now();
     let how = How {
         env: &env,
         location: &location,
@@ -356,17 +351,7 @@ async fn run<E: Env>(
         Err(Attempt::Stop(stop)) => return Err(stop),
         Ok(outcome) => outcome,
     };
-    let time_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(match outcome {
-        Outcome::Done(exported) => Outcome::Done(Exported {
-            time_ms,
-            ..exported
-        }),
-        Outcome::NotExact(exported) => Outcome::NotExact(Exported {
-            time_ms,
-            ..exported
-        }),
-    })
+    Ok(outcome)
 }
 
 /// Why an attempt stopped.
@@ -548,11 +533,7 @@ impl<E: Env> How<'_, E> {
                 return Err(Failure::io("can't write", Some(path), &error).into());
             }
         }
-        let exported = Exported {
-            report,
-            first,
-            time_ms: 0,
-        };
+        let exported = Exported { report, first };
         Ok(if exact {
             Outcome::Done(exported)
         } else {
@@ -745,12 +726,7 @@ fn write_report(err: &mut dyn io::Write, exported: &Exported, output: &str) -> i
             )?;
         }
     }
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "a time shown to a person, to the tenth of a second"
-    )]
-    let seconds = exported.time_ms as f64 / 1000.0;
-    writeln!(err, "the stream: {output}; took {seconds:.1} s")
+    writeln!(err, "the stream: {output}")
 }
 
 /// The document of `exported`, whose stream went to `output`.
@@ -809,7 +785,6 @@ fn document_of(exported: &Exported, output: Option<PathBuf>) -> ExportDocument {
             trees: report.held.trees,
         },
         output,
-        time_ms: exported.time_ms,
     }
 }
 
