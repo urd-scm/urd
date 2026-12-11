@@ -172,34 +172,27 @@ async fn fixture(env: &SimEnv) -> Fixture {
 
     let a = git_id(&[0xab, 0xcd, 0x00], 0x01);
     let b = git_id(&[0xab, 0xcd, 0x11], 0x02);
-    api.declare_source(&source("git"), Hash::from_bytes([1; 32]))
-        .await
-        .unwrap();
-    api.map_ids(
-        &source("git"),
-        vec![(a.clone(), c[0]), (b.clone(), c[1]), (tip_id.clone(), c[3])],
-    )
-    .await
-    .unwrap();
-    api.declare_source(&source("other"), Hash::from_bytes([2; 32]))
-        .await
-        .unwrap();
-    api.map_ids(&source("other"), vec![(a.clone(), c[2])])
-        .await
-        .unwrap();
-    // A source whose ids are of several lengths: `abcd` is whole, and starts `abcdef`.
-    api.declare_source(&source("long"), Hash::from_bytes([3; 32]))
-        .await
-        .unwrap();
-    api.map_ids(
-        &source("long"),
-        vec![
-            (SourceId::new(vec![0xab, 0xcd]).unwrap(), c[0]),
-            (SourceId::new(vec![0xab, 0xcd, 0xef]).unwrap(), c[1]),
-        ],
-    )
-    .await
-    .unwrap();
+    let maps = [
+        (
+            "git",
+            vec![(a.clone(), c[0]), (b.clone(), c[1]), (tip_id.clone(), c[3])],
+        ),
+        ("other", vec![(a.clone(), c[2])]),
+        // A source whose ids are of several lengths: `abcd` is whole, and starts `abcdef`.
+        (
+            "long",
+            vec![
+                (SourceId::new(vec![0xab, 0xcd]).unwrap(), c[0]),
+                (SourceId::new(vec![0xab, 0xcd, 0xef]).unwrap(), c[1]),
+            ],
+        ),
+    ];
+    for (n, (name, entries)) in (1..).zip(maps) {
+        api.declare_source(&source(name), Hash::from_bytes([n; 32]))
+            .await
+            .unwrap();
+        api.map_ids(&source(name), entries).await.unwrap();
+    }
     opened.local.close().await.unwrap();
     Fixture {
         c,
