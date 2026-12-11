@@ -385,7 +385,6 @@ fn ten_files_in_five_directories_beside_git_write_tree() {
                 let child =
                     put_changeset(&engine, &[tip], &files, i64::try_from(version).unwrap()).await;
                 local.barrier().await.unwrap();
-                // Asked of an engine that holds nothing: what it needs is read.
                 let cold = fresh_engine(&local).await;
                 let start = Instant::now();
                 let id = cold.git_tree(child).await.unwrap().unwrap();
@@ -410,10 +409,9 @@ fn ten_files_in_five_directories_beside_git_write_tree() {
             );
             git.write_tree()
         };
-        // In turns: Urd first in even runs, git first in odd ones.
+        // In turns: Urd first in even runs (a tuple is made in order), git first in odd ones.
         let ((child, id, derived, barrier), (git_time, git_tree)) = if run % 2 == 0 {
-            let urd = urd(tip);
-            (urd, in_git())
+            (urd(tip), in_git())
         } else {
             let git = in_git();
             (urd(tip), git)
@@ -677,13 +675,16 @@ fn tree_of(files: &BTreeMap<String, Vec<u8>>) -> Oid {
     trees_of(files)[""]
 }
 
+/// An entry of git's tree being made: its mode, its name and its id.
+type Listed = (Vec<u8>, Vec<u8>, Oid);
+
 /// Git's tree of every directory of `files`, by path (`""` for the root), and the bytes of
 /// each.
 fn trees_with_bytes(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, (Oid, Vec<u8>)> {
     use urd_git::oid::{Kind, oid};
     use urd_git::tree::{self, Entry};
 
-    let mut dirs: BTreeMap<String, Vec<(Vec<u8>, Vec<u8>, Oid)>> = BTreeMap::new();
+    let mut dirs: BTreeMap<String, Vec<Listed>> = BTreeMap::new();
     for (path, bytes) in files {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
         dirs.entry(dir.to_owned()).or_default().push((
