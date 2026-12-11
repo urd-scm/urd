@@ -191,7 +191,7 @@ impl<'a, A: RepoApi> Resolver<'a, A> {
                 text,
                 &format!("the ids of several changesets start with {prefix}"),
                 &[],
-                &Ids::of(prefix, &first, more),
+                &Matches::of(prefix, &first, more),
             )),
         }
     }
@@ -229,14 +229,14 @@ impl<'a, A: RepoApi> Resolver<'a, A> {
                     text,
                     &format!("the ids of several changesets start with {prefix}"),
                     &[],
-                    &Ids::of(prefix, &first, more),
+                    &Matches::of(prefix, &first, more),
                 )),
             };
         }
         let ids = match found {
             Found::None => return pick(text, &name, named),
-            Found::One(id) => Ids::of(prefix, &[id], false),
-            Found::Several { first, more } => Ids::of(prefix, &first, more),
+            Found::One(id) => Matches::of(prefix, &[id], false),
+            Found::Several { first, more } => Matches::of(prefix, &first, more),
         };
         let starts = if ids.ids.len() == 1 {
             "the id of a changeset"
@@ -279,7 +279,7 @@ impl<'a, A: RepoApi> Resolver<'a, A> {
                     text,
                     &format!("the ids of several commits of `{source}` start with {id}"),
                     &[],
-                    &Ids::of_source(source, id, &ids, more),
+                    &Matches::of_source(source, id, &ids, more),
                 ))
             }
             FoundMapped::None => {
@@ -330,7 +330,7 @@ fn pick(text: &str, name: &RefName, named: Named) -> Result<ChangesetId, Failure
             text,
             &format!("{} that name", named.what()),
             &named.forms(name),
-            &Ids::none(),
+            &Matches::none(),
         )),
         (Some(id), None) | (None, Some(id)) => Ok(id),
         (None, None) => {
@@ -357,7 +357,7 @@ fn pick(text: &str, name: &RefName, named: Named) -> Result<ChangesetId, Failure
 
 /// The ids that the digits of an ambiguous revision start: whole for a program, as a person
 /// gives them.
-struct Ids {
+struct Matches {
     /// The whole ids, in the order of ids.
     ids: Vec<String>,
     /// What a person gives to name each: the first digits.
@@ -368,7 +368,7 @@ struct Ids {
     prefix: String,
 }
 
-impl Ids {
+impl Matches {
     fn none() -> Self {
         Self {
             ids: Vec::new(),
@@ -387,7 +387,12 @@ impl Ids {
         }
     }
 
-    fn of_source(source: &SourceName, prefix: &SourceIdPrefix, ids: &[&SourceId], more: bool) -> Self {
+    fn of_source(
+        source: &SourceName,
+        prefix: &SourceIdPrefix,
+        ids: &[&SourceId],
+        more: bool,
+    ) -> Self {
         Self {
             ids: ids.iter().map(ToString::to_string).collect(),
             shown: ids
@@ -467,7 +472,7 @@ fn past_root(text: &str, from: ChangesetId, back: u64) -> Failure {
 
 /// The failure of `text`, which names several things, as `why` says: those `forms` name
 /// alone, and the ids its digits start, `ids`.
-fn ambiguous(text: &str, why: &str, forms: &[String], ids: &Ids) -> Failure {
+fn ambiguous(text: &str, why: &str, forms: &[String], ids: &Matches) -> Failure {
     let mut ways: Vec<String> = forms.iter().map(|form| format!("`{form}`")).collect();
     if !ids.ids.is_empty() {
         let mut shown = ids.shown.clone();
@@ -479,7 +484,11 @@ fn ambiguous(text: &str, why: &str, forms: &[String], ids: &Ids) -> Failure {
         } else {
             "more digits of an id"
         };
-        ways.push(format!("{digits}: {} starts {}", ids.prefix, shown.join(", ")));
+        ways.push(format!(
+            "{digits}: {} starts {}",
+            ids.prefix,
+            shown.join(", ")
+        ));
     }
     let hint = if forms.is_empty() {
         ways.join("")

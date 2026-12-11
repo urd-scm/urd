@@ -380,8 +380,7 @@ pub mod state;
 
 pub use api::{
     Annotation, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage, HistoryRange,
-    Listing,
-    MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE,
+    Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE,
     MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag, Tagger, TagsPage, Workspace,
 };
 #[cfg(feature = "bugs")]

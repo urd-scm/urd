@@ -120,7 +120,11 @@ pub async fn page<A: RepoApi>(
         .await
         .map_err(|error| engine_failure(&error, location))?;
     Ok(Tags {
-        tags: page.tags.iter().map(|(name, tag)| entry(name, tag)).collect(),
+        tags: page
+            .tags
+            .iter()
+            .map(|(name, tag)| entry(name, tag))
+            .collect(),
         more: page.more,
     })
 }
