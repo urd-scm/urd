@@ -9,7 +9,8 @@
 //!
 //! What they make goes under the build's folder for tests (`CARGO_TARGET_TMPDIR`,
 //! `segstore-speed/`), and is removed after. The load of the machine is printed beside each
-//! figure. `URD_SEGSTORE_RUNS` sets the runs of the timed ones (5 by default).
+//! figure. `URD_SEGSTORE_RUNS` sets the runs of the timed ones (5 by default), and
+//! `URD_SEGSTORE_CASE` the cases of the puts, by a part of their names.
 //!
 //! - `a_long_session_holds_flat_memory`: 5,000,000 puts of objects of 100 bytes by 64
 //!   tasks, the index lag at its default; for each million, the most the store held in
@@ -331,6 +332,10 @@ fn puts_of_new_objects_that_defer() {
     let mut times: Vec<Vec<Duration>> = vec![Vec::new(); cases.len()];
     for run in 0..runs() {
         for (case, &(name, indexed, tasks, every)) in cases.iter().enumerate() {
+            let chosen = std::env::var("URD_SEGSTORE_CASE").unwrap_or_default();
+            if !name.contains(chosen.as_str()) {
+                continue;
+            }
             let dir = fresh("puts");
             let took = runtime.block_on(async {
                 let env = RealEnv::new();
@@ -363,6 +368,9 @@ fn puts_of_new_objects_that_defer() {
         }
     }
     for (&(name, _, _, _), times) in cases.iter().zip(times) {
+        if times.is_empty() {
+            continue;
+        }
         let took = median(times);
         println!(
             "  median, {name}: {:.0} ms, {:.1} µs a put",
