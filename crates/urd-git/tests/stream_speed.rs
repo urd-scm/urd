@@ -11,6 +11,7 @@
 //! The measure of a whole repository reads the repository `URD_STREAM_BENCH_REPO` names,
 //! which it never writes to, and is skipped without it. Its streams and the repositories
 //! made from them go in a folder of the build's (`CARGO_TARGET_TMPDIR`), removed after.
+//! `URD_STREAM_BENCH_NO_IMPORT` leaves out the imports by git, which take the longest.
 
 #![allow(
     clippy::unwrap_used,
@@ -38,6 +39,7 @@ use urd_git::commit::Commit as GitCommit;
 use urd_git::headed::Header;
 use urd_git::oid::Oid;
 use urd_git::stream::{Command, Reader, Writer};
+use urd_git::tree;
 
 /// How many times each side runs.
 const ROUNDS: usize = 2;
@@ -307,8 +309,23 @@ fn marks(path: &Path) -> BTreeMap<u64, String> {
         .collect()
 }
 
-/// What makes a commit that git's own round trip changes come out otherwise.
-fn cause(commit: &[u8], changed: &BTreeSet<Oid>) -> &'static str {
+/// Whether the tree `id` of `repo`, or a tree in it, holds a mode git no longer writes,
+/// which `git fast-export` writes as the mode git writes now.
+fn odd_modes(repo: &Path, id: Oid) -> bool {
+    let out = git(repo)
+        .args(["cat-file", "tree", &id.to_string()])
+        .output()
+        .unwrap();
+    let entries = tree::parse(&out.stdout).unwrap();
+    entries.iter().any(|entry| !entry.mode().is_canonical())
+        || entries
+            .iter()
+            .filter(|entry| entry.is_dir())
+            .any(|entry| odd_modes(repo, entry.oid()))
+}
+
+/// What makes a commit of `repo` that git's own round trip changes come out otherwise.
+fn cause(repo: &Path, commit: &[u8], changed: &BTreeSet<Oid>) -> &'static str {
     let Ok(commit) = GitCommit::parse(commit) else {
         return "not read as a commit";
     };
@@ -328,6 +345,8 @@ fn cause(commit: &[u8], changed: &BTreeSet<Oid>) -> &'static str {
         "irregular"
     } else if commit.parents().iter().any(|p| changed.contains(p)) {
         "a parent changed"
+    } else if commit.tree().is_some_and(|tree| odd_modes(repo, tree)) {
+        "a mode git no longer writes in its tree, written as git writes it now"
     } else {
         "other"
     }
@@ -359,8 +378,10 @@ fn a_whole_repository() {
         "--mark-tags",
     ];
 
-    // Git's export, then reading it, then reading and writing it, in turn.
-    let mut times = [Duration::MAX; 3];
+    // Git's export, then reading it, reading and writing it to a file, and, to tell the
+    // writer's cost from the disk's, reading and writing it to nothing and copying the file
+    // as it is; in turn.
+    let mut times = [Duration::MAX; 5];
     let mut found = Read_::default();
     for _ in 0..ROUNDS {
         let time = timed(git(&repo).args(export), None, Some(&theirs));
@@ -389,9 +410,44 @@ fn a_whole_repository() {
         let time = start.elapsed();
         times[2] = times[2].min(time);
         println!("  read and written: {time:.2?} (load {})", load());
+
+        let start = Instant::now();
+        let mut writer = Writer::new(io::sink());
+        pass(
+            BufReader::with_capacity(128 << 10, File::open(&theirs).unwrap()),
+            Some(&mut writer),
+        );
+        writer.finish().unwrap();
+        let time = start.elapsed();
+        times[3] = times[3].min(time);
+        println!(
+            "  read and written to nothing: {time:.2?} (load {})",
+            load()
+        );
+
+        let start = Instant::now();
+        let copied = dir.join("copied.stream");
+        let mut copy = BufWriter::with_capacity(128 << 10, File::create(&copied).unwrap());
+        io::copy(
+            &mut BufReader::with_capacity(128 << 10, File::open(&theirs).unwrap()),
+            &mut copy,
+        )
+        .unwrap();
+        copy.flush().unwrap();
+        drop(copy);
+        let time = start.elapsed();
+        fs::remove_file(&copied).unwrap();
+        times[4] = times[4].min(time);
+        println!("  the file copied as it is: {time:.2?} (load {})", load());
     }
     let size = fs::metadata(&theirs).unwrap().len();
-    let [e, read, written] = times;
+    let [e, read, written, to_nothing, copied] = times;
+    println!(
+        "controls: read and written to nothing {to_nothing:.2?} = {:.3} E; the file copied as \
+         it is {copied:.2?} = {:.3} E",
+        to_nothing.as_secs_f64() / e.as_secs_f64(),
+        copied.as_secs_f64() / e.as_secs_f64()
+    );
     println!(
         "stream: {:.0} MB, {} commands, {:.0} MB of data; the reader held at most {} bytes",
         size as f64 / 1e6,
@@ -409,6 +465,12 @@ fn a_whole_repository() {
     );
     if let (Some(peak), Some(now)) = (memory("VmHWM:"), memory("VmRSS:")) {
         println!("this process: peak {peak:.1} MiB, now {now:.1} MiB");
+    }
+
+    if std::env::var_os("URD_STREAM_BENCH_NO_IMPORT").is_some() {
+        println!("URD_STREAM_BENCH_NO_IMPORT is set: no import");
+        let _ = fs::remove_dir_all(&dir);
+        return;
     }
 
     // `git fast-import` of git's stream and of the writer's, in turn, each into a new
@@ -510,7 +572,7 @@ fn a_whole_repository() {
         output.read_exact(&mut bytes).unwrap();
         bytes.pop();
         let what = if fields[1] == "commit" {
-            cause(&bytes, &changed_ids)
+            cause(&repo, &bytes, &changed_ids)
         } else {
             "a tag of a changed object, or itself changed"
         };
