@@ -222,7 +222,6 @@ pub(crate) async fn recover<E: Env>(
     };
     let indexer = pending.then(|| indexer::Start {
         written: trust.written,
-        trusted: trust.trusted,
         rebuild: !trust.trusting,
         sealed: sealed.map(|(number, _)| number),
     });
@@ -479,7 +478,7 @@ impl<E: Env> Recovering<'_, E> {
         }
 
         let prior = if !trust.trusting || trust.trusted == Mark::NONE {
-            Prior::Absent
+            Prior::Absent(Mark::NONE)
         } else {
             Prior::Unknown
         };

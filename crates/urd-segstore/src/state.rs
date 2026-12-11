@@ -1,5 +1,12 @@
 //! What readers, the writer and the indexer share: the objects found in memory, the mark
 //! up to which the index is trusted, and the frames waiting for their entries.
+//!
+//! An object stays in memory only until the index holds it: once the transaction that
+//! writes its entry, and moves the index's mark past its frame, commits, the object leaves
+//! memory and the mark below which the index is trusted moves to the one that transaction
+//! wrote, both under the lock of the state ([`State::committed`]). A reader looks in memory,
+//! then below the mark, each under the lock: it can't find an object gone from memory
+//! while the mark still excludes its entry.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -8,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use urd_env::{Env, FileOf};
 use urd_types::Hash;
 
-use crate::index::Index;
+use crate::index::{self, Index};
 use crate::{Options, StoreError};
 
 /// The most locations of the index kept in memory: about 4 MiB.
@@ -81,8 +88,10 @@ pub(crate) enum Item {
 pub(crate) enum Prior {
     /// Nothing: the indexer looks before it writes the entry.
     Unknown,
-    /// The index does not hold the id.
-    Absent,
+    /// The index does not hold the id, readable, before this mark: the mark trusted when
+    /// the put looked. Once the mark has moved, objects left memory for the index in
+    /// between, perhaps this one: the frame then knows nothing, as [`Prior::Unknown`].
+    Absent(Mark),
     /// The index holds a copy that failed its checks, which this frame replaces: the
     /// index's count of objects holds the id already.
     Replaced,
@@ -99,24 +108,38 @@ pub(crate) enum Flush {
 }
 
 /// What the store knows, in memory.
+///
+/// **The count.** [`State::object_count`] is `indexed + objects.len() - overlap`: the
+/// objects the index holds before `trusted`, and those in memory, less those known to be
+/// in both. Each step keeps it so: a frame taken in adds to `objects`, and to `overlap` if
+/// its put found a copy before the mark (which it replaces); the indexer adds to `overlap`
+/// when it finds an earlier copy of a frame whose put knew nothing; and when a transaction
+/// commits, the objects it covers leave `objects`, those in `overlap` leave it too, and
+/// `indexed` becomes the count that transaction wrote, which grew by the others. A frame
+/// whose put knew nothing is counted twice until the indexer looks: after a crash, an
+/// object past the mark that the index holds before it.
 pub(crate) struct State<E: Env> {
-    /// The frames found in memory: past the index's mark when the store opened (every frame
-    /// without an index, or when it is rebuilt), and those this session wrote. Only frames
-    /// that verified, at recovery or because the store wrote and synced them, are here.
+    /// The frames found in memory, until the index holds them below its mark: those past
+    /// the index's mark when the store opened (every frame without an index, or when it is
+    /// rebuilt), and those this session wrote. Only frames that verified, at recovery or
+    /// because the store wrote and synced them, are here.
     pub(crate) objects: BTreeMap<Hash, Location>,
-    /// Ids held only in frames this version can't read, among those found in memory.
+    /// Ids held only in frames this version can't read, among those found in memory, until
+    /// the index holds them below its mark.
     pub(crate) foreign: BTreeSet<Hash>,
-    /// The index's entries before this mark are trusted: its mark when the store opened.
-    /// Every later frame is in memory.
+    /// The index's entries before this mark are trusted: its mark when the store opened,
+    /// then the mark of each transaction of the indexer that commits. Every later frame is
+    /// in memory.
     pub(crate) trusted: Mark,
-    /// The objects the index held before `trusted`.
+    /// The objects the index holds before `trusted`: the count its state holds.
     pub(crate) indexed: u64,
     /// The objects counted both in `indexed` and in `objects`: copies found in memory of
     /// objects the index holds before `trusted`, once known.
     pub(crate) overlap: u64,
-    /// The locations the index gave, before `trusted`, during this session: they hold
-    /// until the store opens again, so that an object is looked up in the index once. At
-    /// most [`LOOKED_UP`]; emptied when full.
+    /// The locations the index gave, before `trusted`, during this session, so that an
+    /// object is looked up in the index once; a location leaves when a later copy of its
+    /// object does, which the index names from then on. At most [`LOOKED_UP`]; emptied when
+    /// full.
     pub(crate) looked_up: BTreeMap<Hash, Location>,
     /// The frames waiting for their entries, in order, if the store writes an index.
     pub(crate) pending: VecDeque<Item>,
@@ -179,6 +202,13 @@ impl<E: Env> State<E> {
     /// wins, and a get finds it from now on. Returns what waits for the index once the frame
     /// is durable, as `prior` says of the index.
     pub(crate) fn take_in(&mut self, id: Hash, at: Location, foreign: bool, prior: Prior) -> Item {
+        let prior = match prior {
+            // The put looked below a mark that has moved since: objects left memory for the
+            // index in between, and this one may be among them, now absent from memory but
+            // indexed. The indexer looks again, below the mark it has then.
+            Prior::Absent(seen) if seen != self.trusted => Prior::Unknown,
+            prior => prior,
+        };
         let checked = prior != Prior::Unknown;
         let counted = prior == Prior::Replaced;
         let entry = if foreign {
@@ -213,10 +243,67 @@ impl<E: Env> State<E> {
         self.pending.push_back(item);
     }
 
-    /// The objects the store holds: those the index held before `trusted`, and those found
-    /// in memory, each once.
+    /// The objects the store holds: those the index holds before `trusted`, and those found
+    /// in memory, each once (see [the count](State)).
     pub(crate) fn object_count(&self) -> u64 {
         (self.indexed + self.objects.len() as u64).saturating_sub(self.overlap)
+    }
+
+    /// The transaction that wrote the entries of `items`, frames of memory in the order
+    /// the indexer took them, and the state `written`, committed: the objects of `items`
+    /// leave memory, and the mark below which the index is trusted moves to the mark of
+    /// `written`, together. The caller holds the lock across both, so that no reader finds
+    /// an object gone from memory while the mark still excludes its entry.
+    pub(crate) fn committed(&mut self, items: &[Item], written: &index::State) {
+        self.leave(items, true);
+        self.lift(written);
+    }
+
+    /// The objects and foreign ids of `items` leave memory: the index holds each, below its
+    /// mark, at this frame or at an earlier copy that verified. Only the copy memory holds
+    /// leaves: a later copy may be there, which a later transaction covers. Forgets the
+    /// locations the index gave of them before, if `forget`: a copy that failed its checks
+    /// may have been replaced. Returns how many objects left.
+    pub(crate) fn leave(&mut self, items: &[Item], forget: bool) -> u64 {
+        let mut left = 0;
+        for item in items {
+            let Item::Frame {
+                id,
+                at,
+                foreign,
+                counted,
+                ..
+            } = *item
+            else {
+                continue;
+            };
+            if foreign {
+                // A foreign frame whose entry the index holds, or one of an id the index holds
+                // otherwise; or of an id memory holds readable, which never was in the set.
+                self.foreign.remove(&id);
+                continue;
+            }
+            if self.objects.get(&id) != Some(&at) {
+                continue;
+            }
+            self.objects.remove(&id);
+            if counted {
+                // Counted in `indexed` already, and known so.
+                self.overlap = self.overlap.saturating_sub(1);
+            }
+            if forget {
+                self.looked_up.remove(&id);
+            }
+            left += 1;
+        }
+        left
+    }
+
+    /// The mark below which the index is trusted moves to the mark of `written`, a state of
+    /// the index that committed, and the count of the objects it holds becomes the state's.
+    pub(crate) fn lift(&mut self, written: &index::State) {
+        self.trusted = written.mark();
+        self.indexed = written.objects;
     }
 
     /// The error of a call made once the store has stopped, if it has: closed, or poisoned.

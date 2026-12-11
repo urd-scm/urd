@@ -11,6 +11,13 @@
 //! that a rebuild is clearing it, with nothing indexed, then every record and entry is
 //! deleted, and only then are entries written. So an entry left by an earlier index is
 //! never before the mark.
+//!
+//! Once a transaction that moves the mark commits, the objects of the frames it covers
+//! leave memory, and the store trusts the index below the new mark, under one lock: from
+//! then on, a get, a contains or a put finds them through the index. A rebuild's objects
+//! leave so only once its clearing has committed, since they leave with a mark written
+//! after it. A transaction that fails moves no mark, and nothing leaves: a store whose
+//! index failed keeps its objects in memory.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -27,11 +34,14 @@ pub(crate) struct Indexer<E: Env> {
     shared: Arc<Shared<E>>,
     index: Index,
     queue: mpsc::UnboundedReceiver<Flush>,
-    /// The state of the index as last written, or as read when the store opened.
+    /// The state of the index as last written, or as read when the store opened. Its mark
+    /// is the one the store trusts: an entry of an unchecked frame's id before it is an
+    /// earlier copy (see [`Indexer::resolve`]).
     written: State,
-    /// The mark up to which the index was trusted when the store opened: an entry of an
-    /// unchecked frame's id before it is an earlier copy.
-    trusted: Mark,
+    /// The mark of the index when the store opened, for a deliberate bug.
+    opened: Mark,
+    /// A state whose mark is yet to be lifted, for a deliberate bug.
+    late: Option<State>,
     /// Whether the index must be cleared before any entry is written: a rebuild.
     clear: bool,
     /// Whether the state must be written even with no frame waiting: a rebuild.
@@ -45,8 +55,8 @@ pub(crate) struct Indexer<E: Env> {
 /// What the indexer starts from.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Start {
+    /// The state of the index: its mark is the one the store trusts as it opens.
     pub(crate) written: State,
-    pub(crate) trusted: Mark,
     pub(crate) rebuild: bool,
     pub(crate) sealed: Option<u64>,
 }
@@ -63,7 +73,8 @@ impl<E: Env> Indexer<E> {
             index,
             queue,
             written: start.written,
-            trusted: start.trusted,
+            opened: start.written.mark(),
+            late: None,
             clear: start.rebuild,
             must_write: start.rebuild,
             sealed: start.sealed,
@@ -74,6 +85,10 @@ impl<E: Env> Indexer<E> {
     /// Writes as it is asked, until it is closed or every handle of the store is gone.
     pub(crate) async fn run(mut self) {
         while let Some(first) = self.queue.recv().await {
+            if let Some(written) = self.late.take() {
+                // The deliberate bug that lifts the mark only once asked again.
+                self.shared.state().lift(&written);
+            }
             let mut told = Vec::new();
             let mut closing = None;
             let mut next = Some(first);
@@ -143,12 +158,18 @@ impl<E: Env> Indexer<E> {
             return Ok(());
         }
         if self.clear {
+            if planted!(self.shared.options, RebuildLeavesEarly) {
+                self.leave_early(&items);
+            }
             if !planted!(self.shared.options, RebuildWithoutClear) {
                 self.clear_index().await?;
             }
             self.clear = false;
         }
         let items = self.resolve(items).await?;
+        if planted!(self.shared.options, LeaveBeforeCommit) {
+            self.shared.state().leave(&items, true);
+        }
         let (mut chunks, state) = self.batches(&items);
         let mut last = chunks.pop().unwrap_or_default();
         if !chunks.is_empty() {
@@ -165,10 +186,63 @@ impl<E: Env> Indexer<E> {
             self.index.state_key(),
             index::encode_state(&state),
         ));
-        self.index.submit(vec![Txn::new(Vec::new(), last)]).await?;
+        let committed = self.index.submit(vec![Txn::new(Vec::new(), last)]).await;
+        if committed.is_err() && planted!(self.shared.options, DropOnFailure) {
+            self.shared.state().leave(&items, true);
+        }
+        committed?;
         self.written = state;
         self.must_write = false;
+        self.committed(&items, &state);
         Ok(())
+    }
+
+    /// The transaction that wrote the entries of `items` and the state `written` committed:
+    /// their objects leave memory and the store trusts the index below the new mark, under
+    /// one lock (see [`crate::state::State::committed`]).
+    fn committed(&mut self, items: &[Item], written: &State) {
+        let options = &self.shared.options;
+        let late = planted!(options, MarkLiftedLate);
+        if !late
+            && !planted!(options, MarkNotLifted)
+            && !planted!(options, CountLeftTwice)
+            && !planted!(options, LookedUpKept)
+        {
+            self.shared.state().committed(items, written);
+            return;
+        }
+        // The deliberate bugs of leaving memory.
+        {
+            let mut state = self.shared.state();
+            let before = state.indexed;
+            let left = state.leave(items, !planted!(options, LookedUpKept));
+            if !late && !planted!(options, MarkNotLifted) {
+                state.lift(written);
+            }
+            if planted!(options, CountLeftTwice) {
+                state.indexed = before + left;
+            }
+        }
+        if late {
+            self.late = Some(*written);
+        }
+    }
+
+    /// The deliberate bug that has a rebuild's objects leave memory, and the mark move past
+    /// them, before the index is cleared.
+    fn leave_early(&self, items: &[Item]) {
+        let end = items.iter().rev().find_map(|item| match item {
+            Item::Frame { at, .. } => Some(Mark {
+                segment: at.segment,
+                offset: at.end(),
+            }),
+            Item::End { .. } => None,
+        });
+        let mut state = self.shared.state();
+        state.leave(items, true);
+        if let Some(end) = end {
+            state.trusted = end;
+        }
     }
 
     /// Clears the index for a rebuild, if it holds anything but its state.
@@ -197,8 +271,24 @@ impl<E: Env> Indexer<E> {
     /// (the first copy that verifies wins), but for a foreign mark that a readable frame
     /// replaces. An object the index holds readable is counted there already: so noted,
     /// for the index's count and the stats.
+    ///
+    /// The trusted mark is the one this indexer last wrote, or read as the store opened:
+    /// the store's own, which moves with each transaction that commits. Below it, an entry
+    /// was trusted when the store opened, or this indexer wrote it, after the index was
+    /// cleared if it rebuilds, for a frame that was durable and verified. Either way the
+    /// index holds the object there, counted, and the frame looked up, past the mark, is a
+    /// later copy: an object that left memory and was written again by a put that could not
+    /// tell (the index failed it, or the mark moved while it looked). With the mark of the
+    /// opening instead, such an object would be indexed and counted twice. An entry at or
+    /// past the mark is never trusted: a transaction of an earlier session may have left it
+    /// without its state.
     async fn resolve(&self, mut items: Vec<Item>) -> Result<Vec<Item>, MetaError> {
-        if self.trusted == Mark::NONE {
+        let trusted = if planted!(self.shared.options, IndexerTrustsOpenMark) {
+            self.opened
+        } else {
+            self.written.mark()
+        };
+        if trusted == Mark::NONE {
             return Ok(items);
         }
         for item in &mut items {
@@ -220,7 +310,7 @@ impl<E: Env> Indexer<E> {
             let Some(held) = self.index.lookup(*id).await? else {
                 continue;
             };
-            if !held.at.before(self.trusted) {
+            if !held.at.before(trusted) {
                 continue;
             }
             if !*foreign && !held.foreign {
