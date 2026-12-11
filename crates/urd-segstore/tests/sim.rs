@@ -461,9 +461,9 @@ fn an_object_held_only_in_a_frame_this_version_cannot_read_is_unsupported() {
         let frame = Frame {
             id: a.id,
             tag: a.ty.tag(),
-            codec: Codec::Zstd,
+            codec: Codec::ZstdDict,
             raw_len: 100,
-            payload: b"not really zstd",
+            payload: b"no dictionary here",
         };
         let mut out = Vec::new();
         frame::encode(&frame, &mut out).unwrap();
