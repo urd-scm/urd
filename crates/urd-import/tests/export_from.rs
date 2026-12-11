@@ -23,7 +23,7 @@ mod support;
 use std::collections::BTreeMap;
 
 use urd_engine::{Moves, RefName, RefRules, RepoApi};
-use urd_git::oid::Oid;
+use urd_git::oid::{Kind, Oid, oid};
 use urd_import::config::Config;
 use urd_import::export::{Export, ExportError, export};
 use urd_types::id::ChangesetId;
@@ -196,4 +196,91 @@ async fn a_parent_the_target_has_needs_its_id() {
         Err(error) => panic!("{error}"),
     }
     assert!(nothing.is_empty(), "nothing is written before the report");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_follows_only_from_a_changeset_given_above_it() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    // root ← a (main); root ← b1 ← b2 (b); b1 ← c (c).
+    let repo = scratch.path("lines.git");
+    let output = scratch
+        .git()
+        .args(["init", "-q", "--bare"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let blob = (Kind::Blob, b"one\n".to_vec());
+    let blob_id = oid(blob.0, &blob.1).unwrap();
+    let tree =
+        urd_git::tree::write(&[urd_git::tree::Entry::new(b"100644", b"f", blob_id).unwrap()]);
+    let tree_id = oid(Kind::Tree, &tree).unwrap();
+    let people =
+        "author A <a@example.com> 1500000000 +0000\ncommitter A <a@example.com> 1500000000 +0000\n";
+    let commit = |parent: Option<Oid>, message: &str| {
+        let parent = parent.map_or_else(String::new, |p| format!("parent {p}\n"));
+        let bytes = format!("tree {tree_id}\n{parent}{people}\n{message}\n").into_bytes();
+        (oid(Kind::Commit, &bytes).unwrap(), bytes)
+    };
+    let (root, root_bytes) = commit(None, "root");
+    let (a, a_bytes) = commit(Some(root), "a");
+    let (b1, b1_bytes) = commit(Some(root), "b1");
+    let (b2, b2_bytes) = commit(Some(b1), "b2");
+    let (c, c_bytes) = commit(Some(b1), "c");
+    scratch.write_objects(
+        &repo,
+        &[
+            blob,
+            (Kind::Tree, tree),
+            (Kind::Commit, root_bytes),
+            (Kind::Commit, a_bytes),
+            (Kind::Commit, b1_bytes),
+            (Kind::Commit, b2_bytes),
+            (Kind::Commit, c_bytes),
+        ],
+    );
+    let updates =
+        format!("create refs/heads/main {a}\ncreate refs/heads/b {b2}\ncreate refs/heads/c {c}\n");
+    scratch.ok_in(&repo, &["update-ref", "--stdin"], updates.as_bytes());
+    scratch.ok_in(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"], b"");
+    let api = imported(&repo, Config::default()).await;
+    let head = |name: &'static str| {
+        let api = &api;
+        async move {
+            api.reference(&RefName::new(name).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .head
+        }
+    };
+    let (at_a, at_b2) = (head("main").await, head("b").await);
+    let only_c = Export::new().with_ref(RefName::new("c").unwrap());
+
+    // `a` is given at its own id, but `b1`, the parent of `c`, is not below it; `b2`, above
+    // `b1`, is given at another id. So `b1`'s id is not known.
+    let mut other: [u8; 20] = b2.as_bytes().try_into().unwrap();
+    other[0] ^= 1;
+    let unknown = only_c
+        .clone()
+        .with_has(at_a, a)
+        .with_has(at_b2, Oid::from_sha1(other));
+    let mut nothing = Vec::new();
+    match export(&api, &unknown, &mut nothing, |_| {}).await {
+        Err(ExportError::Unknown { .. }) => {}
+        Ok(_) => panic!("the id of `b1` followed from `a`, which is not above it"),
+        Err(error) => panic!("{error}"),
+    }
+    assert_eq!(nothing, b"");
+
+    // `b2` at its own id: `b1` follows.
+    let known = only_c.with_has(at_a, a).with_has(at_b2, b2);
+    let (stream, report, each) = stream_of(&api, &known).await;
+    assert_eq!(each.len(), 1);
+    assert_eq!(each[0].id, c);
+    assert_eq!(report.commits.exact, 1);
+    let from = format!("\nfrom {b1}\n");
+    assert!(stream.windows(from.len()).any(|w| w == from.as_bytes()));
 }
