@@ -154,6 +154,7 @@ pub(super) async fn conversion<A: RepoApi>(
         match input.recv().await.ok_or(Stop::Aborted)? {
             Item::Skip { id, changeset } => {
                 table.skip(id, changeset);
+                shared.set(Gauge::Commits, table.len() as u64);
                 shared.release(Gauge::Queued, 1);
             }
             Item::Read(read) => {

@@ -121,7 +121,7 @@ impl<R: ObjectReader> ObjectReader for Counted<R> {
 pub(super) struct Pool<R> {
     idle: Mutex<Vec<R>>,
     /// One for each reader idle.
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,7 +130,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl<R: ObjectReader + Send + 'static> Pool<R> {
     pub(super) fn new(readers: Vec<R>) -> Arc<Self> {
-        let permits = Semaphore::new(readers.len());
+        let permits = Arc::new(Semaphore::new(readers.len()));
         Arc::new(Self {
             idle: Mutex::new(readers),
             permits,
@@ -138,22 +138,29 @@ impl<R: ObjectReader + Send + 'static> Pool<R> {
     }
 
     /// Runs `job` with a reader, on `env`'s blocking threads, once one is idle.
+    ///
+    /// The reader is given back as the job ends, on its thread, not when its answer is
+    /// taken: a stage that waits to pass its answers on holds no reader meanwhile, so the
+    /// stages that read can't wait for each other's readers.
     pub(super) async fn run<E: Env, T: Send + 'static>(
         self: Arc<Self>,
         env: E,
         job: impl FnOnce(&mut R) -> T + Send + 'static,
     ) -> Result<T, ImportError> {
         let stopped = || ImportError::Stopped("the readers were given up".to_owned());
-        let _permit = self.permits.acquire().await.map_err(|_| stopped())?;
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| stopped())?;
         let mut reader = lock(&self.idle).pop().ok_or_else(stopped)?;
-        let (reader, out) = env
+        Ok(env
             .blocking(move || {
                 let out = job(&mut reader);
-                (reader, out)
+                lock(&self.idle).push(reader);
+                drop(permit);
+                out
             })
-            .await;
-        lock(&self.idle).push(reader);
-        Ok(out)
+            .await)
     }
 }
 
