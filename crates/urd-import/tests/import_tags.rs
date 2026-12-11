@@ -1,0 +1,125 @@
+//! The tags of an import: a tag is made once and never moved, and what it keeps of git's tag
+//! is the tag git holds.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test helpers may panic on bad fixtures"
+)]
+
+mod imports;
+mod support;
+
+use std::collections::BTreeMap;
+
+use urd_engine::{RefName, RepoApi as _, Tag};
+use urd_env::RealEnv;
+use urd_git::oid::{Kind, Oid};
+use urd_import::config::Config;
+use urd_import::memory::MemoryRepository;
+use urd_import::pipeline::{Import, ImportError, Report, TagOutcome, TagRefused, import};
+use urd_import::source::{Head, Repository};
+use urd_types::changeset::FileKind;
+use urd_types::path::RepoPath;
+
+use imports::{MemoryApi, commit_bytes, in_memory, memory_api, proposal, source, tag_bytes};
+use support::model::{Model, put_model};
+
+/// A line of `count` commits, each writing the file `f` anew, `main` at the last; gives the
+/// repository and its commits.
+fn line(count: usize) -> (MemoryRepository, Vec<Oid>) {
+    let mut repo = MemoryRepository::new();
+    let mut commits = Vec::new();
+    let mut model = Model::default();
+    for i in 0..count {
+        let blob = repo
+            .insert(Kind::Blob, format!("version {i}\n").into_bytes())
+            .unwrap();
+        model
+            .files
+            .insert(RepoPath::new("f").unwrap(), (FileKind::Regular, blob));
+        let tree = put_model(&mut repo, &model);
+        let parents: Vec<Oid> = commits.last().copied().into_iter().collect();
+        let id = repo
+            .insert(
+                Kind::Commit,
+                commit_bytes(tree, &parents, 100 + i as u64, &format!("{i}")),
+            )
+            .unwrap();
+        commits.push(id);
+    }
+    repo.set_reference("refs/heads/main", commits[count - 1]);
+    repo.set_head(Head::Symbolic(b"refs/heads/main".to_vec()));
+    (repo, commits)
+}
+
+/// Imports `from` into `api` as `import_` says.
+async fn run<R>(from: R, api: &MemoryApi, import_: Import) -> Result<Report, ImportError>
+where
+    R: Repository + 'static,
+    R::Reader: 'static,
+    R::Commits: 'static,
+{
+    import(&RealEnv::new(), from, api, in_memory(), import_).await
+}
+
+/// An import of every reference `repo` names.
+fn of_all(repo: &MemoryRepository) -> Import {
+    Import::new(source(), Config::default()).with_proposal(&proposal(repo))
+}
+
+/// The tag `name` of `api`.
+async fn tag(api: &MemoryApi, name: &str) -> Option<Tag> {
+    api.tag(&RefName::new(name).unwrap()).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tag_changed_at_the_source_is_reported_and_stays_as_it_was() {
+    let (mut repo, commits) = line(3);
+    repo.set_reference("refs/tags/light", commits[1]);
+    let first = repo
+        .insert(Kind::Tag, tag_bytes(commits[1], Kind::Commit, "note", true))
+        .unwrap();
+    repo.set_reference("refs/tags/note", first);
+    let api = memory_api().await;
+    let report = run(repo.clone(), &api, of_all(&repo)).await.unwrap();
+    assert!(
+        report
+            .tags
+            .iter()
+            .all(|done| matches!(done.outcome, TagOutcome::Made { .. })),
+        "{:?}",
+        report.tags
+    );
+    let before: BTreeMap<&str, Tag> = BTreeMap::from([
+        ("light", tag(&api, "light").await.unwrap()),
+        ("note", tag(&api, "note").await.unwrap()),
+    ]);
+
+    // At the source, the lightweight tag moves to another commit, and the annotated one is
+    // made again at the same commit with another message.
+    repo.set_reference("refs/tags/light", commits[2]);
+    let mut again = tag_bytes(commits[1], Kind::Commit, "note", true);
+    again.extend_from_slice(b"with a line more\n");
+    let second = repo.insert(Kind::Tag, again).unwrap();
+    repo.set_reference("refs/tags/note", second);
+    let report = run(repo.clone(), &api, of_all(&repo)).await.unwrap();
+    assert_eq!(report.tags.len(), 2);
+    for done in &report.tags {
+        let there = before[done.name.as_str()].clone();
+        assert_eq!(
+            done.outcome,
+            TagOutcome::Refused(TagRefused::Exists {
+                there: Box::new(there.clone())
+            }),
+            "the tag {}",
+            done.name
+        );
+        assert_eq!(
+            tag(&api, done.name.as_str()).await,
+            Some(there),
+            "the tag {} stays as it was",
+            done.name
+        );
+    }
+}
