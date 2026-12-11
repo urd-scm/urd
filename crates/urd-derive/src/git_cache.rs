@@ -352,7 +352,7 @@ mod tests {
     fn a_slot_is_64_bytes_and_4096_chunks_fit_in_64_mib() {
         assert_eq!(size_of::<Slot>(), 64);
         let cache = GitIdCache::new(64 << 20);
-        assert_eq!(cache.capacity(), 4_096 * 255);
+        assert_eq!(cache.capacity(), 4_096 * 248);
         const { assert!(FIXED_BYTES + 4_096 * CHUNK_BYTES <= 64 << 20) };
         assert!(GitIdCache::new(1 << 20).capacity() > 0);
     }
@@ -404,14 +404,44 @@ mod tests {
         let table = cache.lock();
         assert!(table.chunks.len().is_power_of_two());
         assert!(table.chunks.len() < table.max_chunks);
+        // Two choices keep it dense: at most two slots for each fact it holds.
+        let slots = table.chunks.len() * CHUNK_SLOTS;
+        assert!(
+            slots <= 2 * facts.len(),
+            "{slots} slots for {}",
+            facts.len()
+        );
+    }
+
+    #[test]
+    fn a_fact_in_either_of_its_buckets_is_found_through_every_doubling() {
+        let cache = GitIdCache::new(64 << 20);
+        // Ids whose first eight bytes are one: all choose one bucket first, so that most
+        // go to their other, and doubling moves each by the part that chose its bucket.
+        let facts: Vec<(ContentId, Oid)> = (0..400_u64)
+            .map(|n| {
+                (
+                    ContentId::from_hash(hash(42, n.wrapping_mul(0x9e37_79b9_7f4a_7c15))),
+                    oid(n),
+                )
+            })
+            .collect();
+        for fact in &facts {
+            cache.learn(std::slice::from_ref(fact), &[]);
+            for (content, id) in &facts[..=facts.iter().position(|f| f == fact).unwrap()] {
+                assert_eq!(cache.blob(*content), Some(*id));
+            }
+        }
+        assert_eq!(cache.len(), 400);
+        assert!(cache.lock().chunks.len() > 1, "the table doubled");
     }
 
     #[test]
     fn at_its_bound_the_cache_holds_the_facts_used_last() {
-        // Eight chunks: 2,040 facts at most.
+        // Eight chunks: 1,984 facts at most.
         let bound = FIXED_BYTES + 8 * CHUNK_BYTES;
         let cache = GitIdCache::new(bound);
-        assert_eq!(cache.capacity(), 2_040);
+        assert_eq!(cache.capacity(), 1_984);
         let content = |n: u64| ContentId::from_hash(spread(n));
         // A few facts used all along, among 50,000 that come once.
         let hot: Vec<u64> = (0..20).map(|n| 1_000_000 + n).collect();
