@@ -187,6 +187,19 @@ async fn fixture(env: &SimEnv) -> Fixture {
     api.map_ids(&source("other"), vec![(a.clone(), c[2])])
         .await
         .unwrap();
+    // A source whose ids are of several lengths: `abcd` is whole, and starts `abcdef`.
+    api.declare_source(&source("long"), Hash::from_bytes([3; 32]))
+        .await
+        .unwrap();
+    api.map_ids(
+        &source("long"),
+        vec![
+            (SourceId::new(vec![0xab, 0xcd]).unwrap(), c[0]),
+            (SourceId::new(vec![0xab, 0xcd, 0xef]).unwrap(), c[1]),
+        ],
+    )
+    .await
+    .unwrap();
     opened.local.close().await.unwrap();
     Fixture {
         c,
@@ -371,6 +384,10 @@ fn a_commit_of_a_source_by_its_id_there() {
             words(&["show", "git#abcd", "--json"]),
             words(&["show", "git#abce", "--json"]),
             words(&["show", "svn#abcd", "--json"]),
+            // A whole id names its commit, though a longer id starts with it.
+            words(&["show", "long#abcd", "--json"]),
+            words(&["show", "long#ABCDE", "--json"]),
+            words(&["show", "long#abcd0", "--json"]),
         ]
     });
     let c: Vec<String> = fixture.c.iter().map(ToString::to_string).collect();
@@ -415,6 +432,12 @@ fn a_commit_of_a_source_by_its_id_there() {
         "unknown revision `svn#abcd`: nothing was imported from a source `svn`"
     );
     assert_eq!(unknown["details"]["reason"], "unknown-source");
+    assert_eq!(shown(&ran[9]), c[0]);
+    assert_eq!(shown(&ran[10]), c[1]);
+    assert_eq!(
+        failure(&ran[11], "unknown-revision")["details"]["reason"],
+        "not-mapped"
+    );
 }
 
 #[test]
