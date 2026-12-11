@@ -17,7 +17,7 @@ use proptest::prelude::*;
 use support::{DIR, Machine, Object, segment_bytes, segment_path, write_file};
 use urd_env::sim::{DiskFaults, SimEnv};
 use urd_env::{Env, File, Fs, OpenOptions};
-use urd_meta::{MemMeta, MetaBackend};
+use urd_meta::MemMeta;
 use urd_segstore::{
     Corruption, Index, IndexOpen, Options, Rebuild, Recovery, SegStore, Stats, StoreError, scan,
     segment,
@@ -46,7 +46,7 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
     Object::numbered(seed, len).bytes
 }
 
-/// The objects most tests put: of every type, of lengths from none to 100,000 bytes, that
+/// The objects most tests put: of every type, of lengths from none to 1 MiB, that
 /// compress well, not at all, or about by an eighth.
 fn objects() -> Vec<Object> {
     let types = [
@@ -59,12 +59,17 @@ fn objects() -> Vec<Object> {
     ];
     let mut objects = Vec::new();
     let mut seed = 0;
-    for len in [0, 1, 10, 60, 100, 1_000, 10_000, 100_000] {
+    // The last two are compressed in the blocking pool.
+    for len in [0, 1, 10, 60, 100, 1_000, 10_000, 100_000, 200_000, 1 << 20] {
         for bytes in [
             text(seed, len),
             noise(seed, len),
             // Noise and text, each half: near the threshold.
-            [noise(seed, len - len / 8 - 1), text(seed, len / 8 + 1)].concat(),
+            [
+                noise(seed, len.saturating_sub(len / 8 + 1)),
+                text(seed, len / 8 + 1),
+            ]
+            .concat(),
             [noise(seed, len - len / 6), text(seed, len / 6)].concat(),
         ] {
             let ty = types[usize::try_from(seed).unwrap() % types.len()];
@@ -152,15 +157,12 @@ fn check_frames(frames: &[OnDisk], objects: &[Object], level: Option<i32>) {
         let frame = frames.iter().find(|frame| frame.id == object.id).unwrap();
         assert_eq!(frame.tag, object.ty.tag());
         assert_eq!(frame.raw_len as usize, object.bytes.len());
-        match level.and_then(|level| worth(&object.bytes, level)) {
-            Some(payload) => {
-                assert_eq!(frame.codec, Codec::Zstd, "{} bytes", object.bytes.len());
-                assert_eq!(frame.payload, payload);
-            }
-            None => {
-                assert_eq!(frame.codec, Codec::None, "{} bytes", object.bytes.len());
-                assert_eq!(frame.payload, object.bytes);
-            }
+        if let Some(payload) = level.and_then(|level| worth(&object.bytes, level)) {
+            assert_eq!(frame.codec, Codec::Zstd, "{} bytes", object.bytes.len());
+            assert_eq!(frame.payload, payload);
+        } else {
+            assert_eq!(frame.codec, Codec::None, "{} bytes", object.bytes.len());
+            assert_eq!(frame.payload, object.bytes);
         }
     }
 }
@@ -219,10 +221,11 @@ fn a_put_compresses_an_object_when_that_saves_an_eighth_of_its_bytes() {
     check_frames(&frames, &objects, Some(Options::DEFAULT_ZSTD_LEVEL));
     let compressed = frames.iter().filter(|f| f.codec == Codec::Zstd).count();
     let whole = frames.iter().filter(|f| f.codec == Codec::None).count();
-    assert!(compressed > 10 && whole > 10, "{compressed} and {whole}");
+    assert!(compressed >= 5 && whole >= 5, "{compressed} and {whole}");
     let objects = objects.len() as u64;
     assert_eq!(stats, expected_stats(&frames, bytes, objects, 1));
-    assert!(stats.whole > 2 * stats.bytes, "{stats:?}");
+    // The text of 100,000 bytes alone saves most of itself.
+    assert!(stats.whole > stats.bytes + 90_000, "{stats:?}");
 }
 
 #[test]

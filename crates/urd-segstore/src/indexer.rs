@@ -391,8 +391,12 @@ impl<E: Env> Indexer<E> {
                     foreign,
                     entry,
                     counted,
+                    saved,
                     ..
                 } => {
+                    // Every frame the mark passes, a later copy of an object too, as every
+                    // byte of the segments counts in their length.
+                    state.saved += saved;
                     let unindexed = skip_last && Some(i) == last_frame;
                     if entry && !unindexed {
                         let found = Found { foreign, at };

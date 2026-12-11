@@ -34,7 +34,7 @@ use urd_types::Hash;
 
 use crate::activity::WriterDoing;
 use crate::segment::{self, HEADER_LEN};
-use crate::state::{self, Flush, Item, Location, Prior, Shared};
+use crate::state::{self, Flush, Item, Location, Prior, Shared, Taken};
 use crate::{Put, StoreError};
 
 /// The most bytes one group writes, unless its first frame alone is larger: a bound on the
@@ -60,6 +60,8 @@ pub(crate) struct Request {
     pub(crate) id: Hash,
     /// The object's frame, encoded.
     pub(crate) frame: Vec<u8>,
+    /// What compression saved: the bytes the frame would take more with the object whole.
+    pub(crate) saved: u64,
     /// What the put found of the object in the index.
     pub(crate) prior: Prior,
     pub(crate) answer: oneshot::Sender<Result<Put, StoreError>>,
@@ -125,12 +127,40 @@ pub(crate) struct Writer<E: Env> {
     dir_dirty: bool,
 }
 
+/// A new frame of a group.
+#[derive(Clone, Copy)]
+struct Placed {
+    id: Hash,
+    /// Where it goes, relative to the group's start.
+    at: u64,
+    len: u64,
+    /// What its put found of the object in the index.
+    prior: Prior,
+    /// What compression saved.
+    saved: u64,
+}
+
+impl Placed {
+    /// The frame, once written at `offset` of the segment `number`.
+    fn taken(&self, number: u64, offset: u64) -> Taken {
+        Taken {
+            id: self.id,
+            at: Location {
+                segment: number,
+                offset: offset + self.at,
+                len: self.len,
+            },
+            foreign: false,
+            saved: self.saved,
+        }
+    }
+}
+
 /// One group: the frames to write and who waits for them.
 struct Group {
     bytes: Vec<u8>,
-    /// Where each new frame goes, relative to the group's start, and whether its put found
-    /// that the index does not hold it.
-    frames: Vec<(Hash, u64, u64, Prior)>,
+    /// The new frames, in order.
+    frames: Vec<Placed>,
     /// The puts of the new frames.
     stored: Vec<Request>,
     /// Puts of an object whose frame is in this group already.
@@ -389,9 +419,13 @@ impl<E: Env> Writer<E> {
                 continue;
             }
             ids.insert(request.id);
-            group
-                .frames
-                .push((request.id, group.bytes.len() as u64, len, request.prior));
+            group.frames.push(Placed {
+                id: request.id,
+                at: group.bytes.len() as u64,
+                len,
+                prior: request.prior,
+                saved: request.saved,
+            });
             group.bytes.extend_from_slice(&request.frame);
             group.stored.push(request);
         }
@@ -465,25 +499,20 @@ impl<E: Env> Writer<E> {
     /// In a store that defers its syncs: takes in the frames written at `offset` of the
     /// segment `number`, not synced, in memory, where a get finds them; with an index, they
     /// wait for the next sync before they wait for their entries.
-    fn written(&mut self, number: u64, offset: u64, frames: &[(Hash, u64, u64, Prior)]) {
+    fn written(&mut self, number: u64, offset: u64, frames: &[Placed]) {
         self.dirty = true;
         // The deliberate bug that hands them to the index before their sync.
         let early = planted!(self.shared.options, PendingBeforeSync);
         let relies = planted!(self.shared.options, StaleAbsent);
         {
             let mut state = self.shared.state();
-            for &(id, at, len, prior) in frames {
-                let location = Location {
-                    segment: number,
-                    offset: offset + at,
-                    len,
-                };
+            for frame in frames {
                 let prior = if relies {
-                    relied_on(prior, &state)
+                    relied_on(frame.prior, &state)
                 } else {
-                    prior
+                    frame.prior
                 };
-                let item = state.take_in(id, location, false, prior);
+                let item = state.take_in(frame.taken(number, offset), prior);
                 if self.indexer.is_none() {
                     continue;
                 }
@@ -505,49 +534,42 @@ impl<E: Env> Writer<E> {
         &self,
         number: u64,
         offset: u64,
-        frames: impl IntoIterator<Item = &'a (Hash, u64, u64, Prior)>,
+        frames: impl IntoIterator<Item = &'a Placed>,
         pending: bool,
     ) {
         let pending = pending && self.indexer.is_some();
         let relies = planted!(self.shared.options, StaleAbsent);
         let mut state = self.shared.state();
-        for &(id, at, len, prior) in frames {
-            let location = Location {
-                segment: number,
-                offset: offset + at,
-                len,
-            };
+        for frame in frames {
             let prior = if relies {
-                relied_on(prior, &state)
+                relied_on(frame.prior, &state)
             } else {
-                prior
+                frame.prior
             };
-            state.found(id, location, false, pending, prior);
+            state.found(frame.taken(number, offset), pending, prior);
         }
     }
 
     /// The deliberate bug that gives frames to the indexer before they are durable, and
     /// asks it to write them at once.
-    fn wait_for_index(&self, number: u64, offset: u64, frames: &[(Hash, u64, u64, Prior)]) {
+    fn wait_for_index(&self, number: u64, offset: u64, frames: &[Placed]) {
         if self.indexer.is_none() {
             return;
         }
         {
             let mut state = self.shared.state();
-            for &(id, at, len, prior) in frames {
-                let entry = !state.objects.contains_key(&id);
-                state.pending_bytes += len;
+            for frame in frames {
+                let entry = !state.objects.contains_key(&frame.id);
+                state.pending_bytes += frame.len;
+                let Taken { id, at, saved, .. } = frame.taken(number, offset);
                 state.pending.push_back(Item::Frame {
                     id,
-                    at: Location {
-                        segment: number,
-                        offset: offset + at,
-                        len,
-                    },
+                    at,
                     foreign: false,
                     entry,
-                    checked: prior != Prior::Unknown,
-                    counted: prior == Prior::Replaced,
+                    checked: frame.prior != Prior::Unknown,
+                    counted: frame.prior == Prior::Replaced,
+                    saved,
                 });
             }
         }

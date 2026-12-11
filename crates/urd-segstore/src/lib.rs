@@ -16,7 +16,8 @@
 //!   to. One store is one keyspace; the layer above decides which store an object goes to.
 //! - A segment is a 16-byte header, then one **frame** per object, in the encoding of
 //!   [`urd_types::frame`]: magic, id, type tag, codec, lengths, payload and checksum (see
-//!   [`segment`] for names and headers). This version writes uncompressed frames only.
+//!   [`segment`] for names and headers). The payload is the object's bytes, whole or
+//!   compressed with zstd: see [Compression](#compression).
 //! - The **index** maps an id to the segment, offset and length of its frame. It is kept in
 //!   a metadata store that the caller gives ([`Options::with_index`]), and in memory for the
 //!   frames that follow its mark: see [The index](#the-index). Without one, it lives in
@@ -36,8 +37,9 @@
 //!   checks is replaced by a new copy. A store that defers its syncs answers once the frame
 //!   is written, and [`SegStore::sync`] makes it durable: see [Deferring the
 //!   syncs](#deferring-the-syncs).
-//! - [`SegStore::get`] reads the frame, checks its checksum and that its bytes hash to the
-//!   id, and only then returns them. A frame that fails either check is an error
+//! - [`SegStore::get`] reads the frame, checks its checksum, decompresses its payload if it
+//!   is compressed, to exactly the length its header gives, checks that the bytes hash to
+//!   the id, and only then returns them. A frame that fails any check is an error
 //!   ([`StoreError::Corrupt`]), never data.
 //! - [`SegStore::get`] and [`SegStore::contains`] look in memory first, then in the index;
 //!   [`SegStore::stats`] reads memory only. Many tasks may call at once, and reads never
@@ -50,6 +52,28 @@
 //!   every later put and get with [`StoreError::Closed`], writes the entries of the frames
 //!   past the index's mark, and returns only once nothing more will be written: then
 //!   another store may open the directory, and the index's store be closed.
+//!
+//! # Compression
+//!
+//! A put compresses the object with zstd, at the level of the options
+//! ([`Options::with_compression`], zstd's default level `3` unless told otherwise), and
+//! writes the frame compressed ([`Codec::Zstd`]) if that saves at least an eighth of the
+//! object's bytes, else whole, as earlier versions wrote every frame. So objects that don't
+//! compress, already compressed or random, cost no decompression when they are read. The
+//! object's id is the hash of its bytes whole, whatever its frame holds, and the frame's
+//! checksum covers what is written.
+//!
+//! Each object is compressed alone: the likeness between objects, versions of one file say,
+//! is not used. A small object is compressed on the caller's task, as its hash is; one larger
+//! than 128 KiB in [`urd_env::Env::blocking`], so that the caller's thread does not stop for
+//! long.
+//!
+//! Reading does not depend on the options: frames of both kinds read, whatever wrote them, a
+//! store of an earlier version too, and a segment may hold both. A compressed payload is
+//! decompressed into room for the length its header gives and no more, and refused if it
+//! gives another length (see [`urd_types::frame::Frame::unpack`]); a header that claims more
+//! than [`MAX_PAYLOAD_LEN`] is refused before anything is decompressed. [`SegStore::stats`]
+//! gives the bytes the segments take and the bytes they would take with every object whole.
 //!
 //! # Group commit
 //!
@@ -131,10 +155,11 @@
 //! # Opening, and recovery
 //!
 //! Recovery **never trusts position, only frames that verify**: a frame counts when it
-//! decodes with a good checksum, a known type, an uncompressed payload, and bytes that hash
-//! to its id. Such a frame *is* the object with that id, wherever it was found, so indexing
-//! it can never return wrong data. The index is trusted only up to its mark, and only if
-//! the segments agree with it. [`SegStore::open`]:
+//! decodes with a good checksum, a known type, a payload whole or compressed with zstd that
+//! decompresses to the length its header gives, and bytes that hash to its id. Such a frame
+//! *is* the object with that id, wherever it was found, so indexing it can never return
+//! wrong data. The index is trusted only up to its mark, and only if the segments agree with
+//! it. [`SegStore::open`]:
 //!
 //! 1. reads the index's state and the records of the segments its mark has passed;
 //! 2. creates the directory if it is missing, and makes its entry durable, unless the index
@@ -189,15 +214,16 @@
 //! segment in memory. What it indexes need not be durable: it answers no put that could
 //! rely on it. The next open for writing repairs what it left, and writes the index.
 //!
-//! Frames whose checksum is good but that this version can't read (compressed, or of a type
-//! it doesn't know) are **foreign**: the scan steps over them, so that recovery never cuts
-//! away what a later version wrote, and a get of their id answers
+//! Frames whose checksum is good but that this version can't read (compressed with a
+//! dictionary, or of a type it doesn't know) are **foreign**: the scan steps over them, so
+//! that recovery never cuts away what a later version wrote, and a get of their id answers
 //! [`StoreError::Unsupported`].
 //!
 //! # Known costs
 //!
-//! - A rebuild reads and hashes every segment, and holds one whole segment in memory at a
-//!   time.
+//! - A rebuild reads and hashes every segment, decompressing every compressed frame, and
+//!   holds one whole segment in memory at a time. So does an opening for what follows the
+//!   index's mark.
 //! - **Memory**, in a store that writes an index, is bounded by what waits for the index,
 //!   whatever a session writes:
 //!   - the frames past the mark: at most the index lag ([`Options::with_index_lag`], 64 MiB
@@ -227,7 +253,9 @@
 //! - The search after damage may checksum up to a whole frame at each false start of the
 //!   magic. It only runs after damage.
 //! - Every segment stays open, for reads.
-//! - A put hashes its bytes on the caller's task.
+//! - A put hashes its bytes on the caller's task, and compresses a new object there too,
+//!   up to 128 KiB: zstd at its default level takes a few hundred microseconds for that much.
+//!   A get decompresses in the blocking pool, where it reads.
 
 /// Whether the deliberate bug `$bug` is on: always `false` without the feature `bugs`.
 #[cfg(feature = "bugs")]
@@ -286,6 +314,7 @@ pub struct Options {
     index: Option<Index>,
     index_lag: u64,
     defer: bool,
+    compression: Option<i32>,
     #[cfg(feature = "bugs")]
     bug: Bug,
 }
@@ -296,6 +325,9 @@ impl Options {
 
     /// The default bound of the frames past the index's mark: 64 MiB.
     pub const DEFAULT_INDEX_LAG: u64 = 64 << 20;
+
+    /// The default level of zstd that puts compress with: zstd's own default, `3`.
+    pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
     /// The segment size: a segment is sealed when the next frame would take it past this
     /// many bytes. A segment always holds at least one frame, however small the size.
@@ -354,6 +386,22 @@ impl Options {
         self.defer
     }
 
+    /// The level of zstd a put compresses an object with, from `-131072` (fastest) to `22`
+    /// (smallest), or `None` to store every object whole. An object is stored compressed
+    /// only if that saves at least an eighth of its bytes: see [Compression](crate#compression).
+    /// [`Options::DEFAULT_ZSTD_LEVEL`] by default. Reads don't depend on it: a store reads
+    /// frames of both kinds, whatever level wrote them.
+    #[must_use]
+    pub fn with_compression(mut self, level: Option<i32>) -> Self {
+        self.compression = level;
+        self
+    }
+
+    /// The level of zstd puts compress with, if they compress.
+    pub fn compression(&self) -> Option<i32> {
+        self.compression
+    }
+
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
     #[cfg(feature = "bugs")]
     #[must_use]
@@ -364,14 +412,15 @@ impl Options {
 }
 
 impl Default for Options {
-    /// Segments of 1 GiB, no index, a bound of 64 MiB for one, and every put answered once
-    /// durable.
+    /// Segments of 1 GiB, no index, a bound of 64 MiB for one, every put answered once
+    /// durable, and objects compressed at zstd's default level when that saves enough.
     fn default() -> Self {
         Self {
             segment_size: Self::DEFAULT_SEGMENT_SIZE,
             index: None,
             index_lag: Self::DEFAULT_INDEX_LAG,
             defer: false,
+            compression: Some(Self::DEFAULT_ZSTD_LEVEL),
             #[cfg(feature = "bugs")]
             bug: Bug::None,
         }
@@ -502,8 +551,12 @@ pub struct Stats {
     pub objects: u64,
     /// The segments.
     pub segments: u64,
-    /// The bytes of all segments.
+    /// The bytes of all segments: what the store takes on the disk.
     pub bytes: u64,
+    /// The bytes the segments would take with every object stored whole: `bytes`, and what
+    /// compression saved in every frame that verifies, later copies of an object included.
+    /// So `whole / bytes` is what compression gains.
+    pub whole: u64,
 }
 
 /// A store of immutable objects in one directory: see the [crate documentation](crate).
@@ -717,19 +770,25 @@ impl<E: Env> SegStore<E> {
             Ok((Lookup::Foreign | Lookup::Absent, below)) => Prior::Absent(below),
             Err(_) => Prior::Unknown,
         };
+        let compressed = self.compress(bytes).await;
+        let (codec, payload) = match &compressed {
+            Some(payload) => (Codec::Zstd, payload.as_slice()),
+            None => (Codec::None, bytes),
+        };
         let mut encoded = Vec::new();
         let frame = Frame {
             id,
             tag,
-            codec: Codec::None,
+            codec,
             raw_len,
-            payload: bytes,
+            payload,
         };
         frame::encode(&frame, &mut encoded).map_err(|_| too_large())?;
         let (answer, answered) = oneshot::channel();
         let request = Request {
             id,
             frame: encoded,
+            saved: (bytes.len() - payload.len()) as u64,
             prior,
             answer,
         };
@@ -749,6 +808,22 @@ impl<E: Env> SegStore<E> {
             }
         }
         answer
+    }
+
+    /// The payload of `bytes` compressed at the level of the options, if they compress and
+    /// that saves at least an eighth of them. On the caller's task, as the hash; in the
+    /// blocking pool for an object larger than [`COMPRESSED_HERE`].
+    async fn compress(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let level = self.shared.options.compression?;
+        let limit = bytes.len() - bytes.len().div_ceil(MIN_SAVING);
+        if bytes.len() <= COMPRESSED_HERE {
+            return frame::compress(bytes, level, limit);
+        }
+        let bytes = bytes.to_vec();
+        self.shared
+            .env
+            .blocking(move || frame::compress(&bytes, level, limit))
+            .await
     }
 
     /// Whether the frame at `location` is the object `id`, and it verifies.
@@ -968,6 +1043,7 @@ impl<E: Env> SegStore<E> {
             objects: state.object_count(),
             segments: state.segments.len() as u64,
             bytes: state.bytes,
+            whole: state.bytes + state.saved,
         }
     }
 
@@ -1003,6 +1079,13 @@ impl<E: Env> SegStore<E> {
     }
 }
 
+/// A put stores an object compressed only if that saves at least one byte in this many.
+const MIN_SAVING: usize = 8;
+
+/// The largest object a put compresses on its caller's task: a larger one is compressed in
+/// the blocking pool, so that the caller's thread does not stop for long.
+const COMPRESSED_HERE: usize = 128 << 10;
+
 /// The error of a read that the index's store failed: an error of the disk to the caller,
 /// as the store's own disk errors are, with the store's error as its cause.
 fn index_failed(error: MetaError) -> StoreError {
@@ -1034,15 +1117,18 @@ fn read_object<F: File + ?Sized>(
     let (frame, used) =
         frame::decode(&bytes).map_err(|error| ReadError::Corrupt(Corruption::Frame(error)))?;
     let ty = ObjectType::from_tag(frame.tag);
-    let Some(ty) = ty.filter(|_| used == len && frame.id == id && frame.codec == Codec::None)
+    let Some(ty) = ty.filter(|_| used == len && frame.id == id && scan::readable(frame.codec))
     else {
         return Err(ReadError::Corrupt(Corruption::OtherFrame));
     };
-    if ty.hash(frame.payload) != id {
+    let object = frame
+        .unpack()
+        .map_err(|error| ReadError::Corrupt(Corruption::Payload(error)))?;
+    if ty.hash(&object) != id {
         return Err(ReadError::Corrupt(Corruption::Hash));
     }
     Ok(Stored {
         tag: frame.tag,
-        bytes: frame.payload.to_vec(),
+        bytes: object.into_owned(),
     })
 }

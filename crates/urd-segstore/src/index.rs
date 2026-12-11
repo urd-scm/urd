@@ -14,15 +14,21 @@
 //!
 //! ```text
 //! state  := layout (1) ‖ flags (1) ‖ objects (u64) ‖ segment (u64)
-//!         ‖ last offset (u64) ‖ last length (u64) ‖ last id (32)
+//!         ‖ last offset (u64) ‖ last length (u64) ‖ last id (32) ‖ saved (u64)
 //! record := length (u64) ‖ has last (1) ‖ last offset (u64) ‖ last length (u64) ‖ last id (32)
 //! entry  := kind (1) ‖ segment (u64) ‖ offset (u64) ‖ length (u64)
 //! ```
 //!
 //! The **mark** is the end of the state's last frame, in the state's segment; segment `0`
 //! means that nothing is indexed yet. The flags say whether a rebuild is clearing the index
-//! (`1`), and whether the mark's segment was sealed by damage (`2`). An entry's kind says
-//! whether the frame can be read (`0`) or is foreign (`1`).
+//! (`1`), and whether the mark's segment was sealed by damage (`2`). **Saved** is what
+//! compression saved in the frames before the mark: the bytes they would take more if every
+//! object were stored whole. An entry's kind says whether the frame can be read (`0`) or is
+//! foreign (`1`).
+//!
+//! This is layout `2`. Layout `1` had no saved bytes, and was written by versions that stored
+//! every object whole: its state reads as one that saved nothing, and is written again in
+//! layout `2` by the next transaction, so that an index of layout `1` needs no rebuild.
 
 use std::fmt;
 use std::future::Future;
@@ -35,8 +41,11 @@ use urd_types::Hash;
 
 use crate::state::{Location, Mark};
 
-/// The layout of the keys and values this version writes and reads.
-pub(crate) const LAYOUT: u8 = 1;
+/// The layout of the keys and values this version writes.
+pub(crate) const LAYOUT: u8 = 2;
+
+/// The layout of the versions that stored every object whole, which this version reads.
+const WHOLE_LAYOUT: u8 = 1;
 
 /// The most writes in one transaction, the state's included: within the default limits of a
 /// metadata store (1,024 conditions and writes).
@@ -57,7 +66,9 @@ const CLEARING: u8 = 1;
 /// The flag of a state whose mark's segment was sealed by damage.
 const SEALED: u8 = 2;
 
-const STATE_LEN: usize = 2 + 8 * 4 + Hash::LEN;
+const STATE_LEN: usize = WHOLE_STATE_LEN + 8;
+/// The length of a state of layout `1`, without its saved bytes.
+const WHOLE_STATE_LEN: usize = 2 + 8 * 4 + Hash::LEN;
 const RECORD_LEN: usize = 8 + 1 + 8 * 2 + Hash::LEN;
 const ENTRY_LEN: usize = 1 + 8 * 3;
 
@@ -243,7 +254,7 @@ impl Index {
         }
         let state = state.ok_or(Rebuild::Missing)?;
         let layout = state.first().copied().unwrap_or(0);
-        if layout != LAYOUT {
+        if layout != LAYOUT && layout != WHOLE_LAYOUT {
             return Err(Rebuild::Layout(layout));
         }
         let state =
@@ -393,6 +404,9 @@ pub(crate) struct State {
     pub(crate) segment: u64,
     /// The last frame indexed: the mark is its end.
     pub(crate) last: Option<Last>,
+    /// What compression saved in the frames before the mark: the bytes they would take
+    /// more with every object whole.
+    pub(crate) saved: u64,
 }
 
 impl State {
@@ -403,6 +417,7 @@ impl State {
         objects: 0,
         segment: 0,
         last: None,
+        saved: 0,
     };
 
     /// The mark.
@@ -487,13 +502,17 @@ pub(crate) fn encode_state(state: &State) -> Vec<u8> {
     };
     out.extend_from_slice(&segment.to_le_bytes());
     put_last(&mut out, state.last.filter(|_| segment != 0));
+    out.extend_from_slice(&state.saved.to_le_bytes());
     out
 }
 
+/// The state in `bytes`, of this layout or of layout `1`, which saved nothing.
 fn decode_state(bytes: &[u8]) -> Option<State> {
-    if bytes.len() != STATE_LEN || bytes[0] != LAYOUT {
-        return None;
-    }
+    let saved = match (bytes.first().copied(), bytes.len()) {
+        (Some(LAYOUT), STATE_LEN) => u64_at(bytes, WHOLE_STATE_LEN)?,
+        (Some(WHOLE_LAYOUT), WHOLE_STATE_LEN) => 0,
+        _ => return None,
+    };
     let flags = bytes[1];
     if flags & !(CLEARING | SEALED) != 0 {
         return None;
@@ -511,6 +530,7 @@ fn decode_state(bytes: &[u8]) -> Option<State> {
         objects: u64_at(bytes, 2)?,
         segment,
         last: (segment != 0).then_some(last),
+        saved,
     })
 }
 
@@ -585,6 +605,7 @@ mod tests {
                 objects: 12,
                 segment: 3,
                 last,
+                saved: 70_000,
             },
         ] {
             assert_eq!(decode_state(&encode_state(&state)), Some(state));
@@ -614,5 +635,43 @@ mod tests {
         flagged[1] = 4;
         assert_eq!(decode_state(&flagged), None);
         assert_eq!(decode_entry(&[2; ENTRY_LEN]), None);
+    }
+
+    #[test]
+    fn a_state_of_the_layout_before_reads_as_one_that_saved_nothing() {
+        let id = Hash::from_bytes([7; Hash::LEN]);
+        // As a version that stored every object whole wrote it.
+        let mut before = vec![1, SEALED];
+        before.extend_from_slice(&12_u64.to_le_bytes());
+        before.extend_from_slice(&3_u64.to_le_bytes());
+        before.extend_from_slice(&16_u64.to_le_bytes());
+        before.extend_from_slice(&200_u64.to_le_bytes());
+        before.extend_from_slice(id.as_bytes());
+        let state = State {
+            clearing: false,
+            sealed: true,
+            objects: 12,
+            segment: 3,
+            last: Some(Last {
+                offset: 16,
+                len: 200,
+                id,
+            }),
+            saved: 0,
+        };
+        assert_eq!(decode_state(&before), Some(state));
+        // Written again, in this layout: the same, and its saved bytes after.
+        let written = encode_state(&state);
+        assert_eq!(written[0], 2);
+        assert_eq!(written[1..before.len()], before[1..]);
+        assert_eq!(written[before.len()..], 0_u64.to_le_bytes());
+        // Each layout with its own length only.
+        let mut longer = before.clone();
+        longer.extend_from_slice(&[0; 8]);
+        assert_eq!(decode_state(&longer), None);
+        assert_eq!(decode_state(&written[..before.len()]), None);
+        let mut other = written.clone();
+        other[0] = 3;
+        assert_eq!(decode_state(&other), None);
     }
 }

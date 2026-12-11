@@ -75,12 +75,15 @@ impl Placed {
         self.offset + self.len
     }
 
+    /// As the scan finds it: a frame whole, its raw length that of its payload.
     fn found(&self) -> Found {
+        let overhead = (frame::HEADER_LEN + frame::TRAILER_LEN) as u64;
         Found {
             offset: self.offset,
             len: self.len,
             id: self.id,
             tag: self.tag,
+            raw_len: u32::try_from(self.len - overhead).unwrap(),
         }
     }
 }
@@ -413,6 +416,7 @@ proptest! {
             len: inner.len() as u64,
             id: inner_type.hash(&inner_bytes),
             tag: inner_type.tag(),
+            raw_len: u32::try_from(inner_bytes.len()).unwrap(),
         };
         prop_assert!(found.objects.contains(&inner_found));
         prop_assert!(found.objects.iter().all(|f| f.id != outer_type.hash(&outer_bytes)));
