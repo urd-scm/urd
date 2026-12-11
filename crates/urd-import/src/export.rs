@@ -14,7 +14,9 @@
 //! - Each changeset once, **parents first**, as a `commit` with a mark, its first parent
 //!   as `from` and the others as `merge`, in their order. Every commit is made on one
 //!   branch, the first ref's (else the first tag's reference), which is set to its own
-//!   commit at the end; a root resets it first, so that git gives it no parent.
+//!   commit at the end; a root resets it first, so that git gives it no parent. Within a
+//!   batch of changesets, a changeset comes right after its first parent where it can:
+//!   each time the stream goes to another line of history, git loads another tree.
 //! - Its people, `encoding`, signatures and message as the keys of an imported changeset
 //!   give them back (see [`convert`](crate::convert)): the lines as they were where the
 //!   stream carries them. A changeset made in Urd is written from its fields: the author
@@ -340,7 +342,7 @@ const BATCH: usize = 512;
 const TREES: usize = 1 << 16;
 
 /// The report of the export `export` of `api`, without writing it: each commit's to
-/// `each`, in the order the stream writes them, parents first.
+/// `each`, parents first.
 ///
 /// # Errors
 ///

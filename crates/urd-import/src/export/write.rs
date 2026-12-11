@@ -2,7 +2,7 @@
 //! tags.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::iter::Peekable;
 
@@ -52,6 +52,8 @@ pub(crate) async fn write<A: RepoApi, W: Write>(
     }
     let mut contents = Contents::default();
     let mut marks = Marks(0);
+    // The changeset written last.
+    let mut last: Option<ChangesetId> = None;
     let Some(branch) = &scope.carrier else {
         // No ref and no tag: nothing reaches any changeset.
         writer.command(&Command::Done)?;
@@ -65,7 +67,8 @@ pub(crate) async fn write<A: RepoApi, W: Write>(
     };
     while !ready.is_empty() {
         let next = chunks.next();
-        let batch = std::mem::take(&mut ready);
+        let batch = chained(std::mem::take(&mut ready), last);
+        last = batch.last().map(|(id, _, _)| *id);
         contents.ahead(api, &batch).await?;
         let (fetched, done) = tokio::join!(
             async {
@@ -225,6 +228,64 @@ fn reference(name: &[u8]) -> urd_git::stream::RefName {
 #[allow(clippy::panic, reason = "a name of Urd's is always one of git's")]
 fn unreachable_name() -> urd_git::stream::RefName {
     panic!("a name of Urd's that git refuses")
+}
+
+/// The changesets of `batch`, parents first, in an order that keeps a changeset right
+/// after its first parent where it can, `last` being the one written before them: each
+/// time the stream goes to another line of history, `git fast-import` loads the tree of
+/// the commit it goes on from. The batch comes in the order of generations, where the lines
+/// of history are mixed.
+fn chained(
+    batch: Vec<(ChangesetId, u32, Changeset)>,
+    mut last: Option<ChangesetId>,
+) -> Vec<(ChangesetId, u32, Changeset)> {
+    let at: BTreeMap<ChangesetId, usize> = batch
+        .iter()
+        .enumerate()
+        .map(|(index, (id, _, _))| (*id, index))
+        .collect();
+    // For each changeset, its parents in the batch not written yet, and its children in it.
+    let mut waiting = vec![0_usize; batch.len()];
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); batch.len()];
+    // The changesets of the batch by their first parent's id.
+    let mut by_first: BTreeMap<ChangesetId, Vec<usize>> = BTreeMap::new();
+    for (index, (_, _, changeset)) in batch.iter().enumerate() {
+        for parent in &changeset.parents {
+            if let Some(&parent) = at.get(parent) {
+                waiting[index] += 1;
+                children[parent].push(index);
+            }
+        }
+        if let Some(first) = changeset.parents.first() {
+            by_first.entry(*first).or_default().push(index);
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..batch.len())
+        .filter(|&index| waiting[index] == 0)
+        .collect();
+    let mut order = Vec::with_capacity(batch.len());
+    while let Some(&first_ready) = ready.first() {
+        let next = last
+            .and_then(|last| by_first.get(&last))
+            .and_then(|indices| indices.iter().find(|index| ready.contains(index)))
+            .copied()
+            .unwrap_or(first_ready);
+        ready.remove(&next);
+        order.push(next);
+        for &child in &children[next] {
+            waiting[child] -= 1;
+            if waiting[child] == 0 {
+                ready.insert(child);
+            }
+        }
+        last = Some(batch[next].0);
+    }
+    let mut slots: Vec<Option<(ChangesetId, u32, Changeset)>> =
+        batch.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|index| slots.get_mut(index).and_then(Option::take))
+        .collect()
 }
 
 /// The changesets of `chunk`, from its end, each with its number of children: read at the
