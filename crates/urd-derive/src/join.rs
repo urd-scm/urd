@@ -220,6 +220,38 @@ mod tests {
     }
 
     #[test]
+    fn a_future_woken_twice_before_its_poll_is_polled_once_and_ends() {
+        let polls = Rc::new(Cell::new(0));
+        let held: Vec<(Rc<Cell<bool>>, Kept)> = (0..2)
+            .map(|_| (Rc::new(Cell::new(false)), Rc::new(Cell::new(None))))
+            .collect();
+        let futures = held.iter().map(|(gone, waker)| Held {
+            gone: gone.clone(),
+            polls: polls.clone(),
+            waker: waker.clone(),
+        });
+        let mut joined = pin!(join_all(futures));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(joined.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(polls.get(), 2);
+        // The first is let go, and woken twice, by two clones of its waker, before the join
+        // is polled again: it is polled once, and ends.
+        let (gone, waker) = &held[0];
+        gone.set(true);
+        let waker = waker.take().unwrap();
+        waker.wake_by_ref();
+        waker.wake();
+        assert!(joined.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(polls.get(), 3, "the future woken, polled once");
+        // The second is let go and woken: the join ends.
+        let (gone, waker) = &held[1];
+        gone.set(true);
+        waker.take().unwrap().wake();
+        assert!(joined.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(polls.get(), 4);
+    }
+
+    #[test]
     fn a_future_that_wakes_itself_is_polled_again_and_nothing_is_lost() {
         // Each yields three times, waking itself each time, as a store that waits does.
         let futures = (0..50_u32).map(|n| async move {
