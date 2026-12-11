@@ -692,6 +692,11 @@ impl<E: Env> MetaBackend for LocalMeta<E> {
         self.read(move |read| read_entry(read, &key)).await
     }
 
+    /// Every key in one read transaction, in one blocking work.
+    async fn get_many(&self, keys: Vec<Key>) -> Result<Read<Vec<Option<Entry>>>, MetaError> {
+        self.read(move |read| read_entries(read, &keys)).await
+    }
+
     async fn scan(
         &self,
         range: KeyRange,
@@ -1044,6 +1049,25 @@ fn read_entry(read: &ReadTransaction, key: &[u8]) -> Result<Read<Option<Entry>>,
         Some(stored) => Some(decode(stored.value())?),
         None => None,
     };
+    Ok(Read {
+        revision: revision(&state)?,
+        value,
+    })
+}
+
+fn read_entries(
+    read: &ReadTransaction,
+    keys: &[Key],
+) -> Result<Read<Vec<Option<Entry>>>, MetaError> {
+    let state = read.open_table(STATE).map_err(engine)?;
+    let entries = read.open_table(ENTRIES).map_err(engine)?;
+    let mut value = Vec::with_capacity(keys.len());
+    for key in keys {
+        value.push(match entries.get(key.as_slice()).map_err(engine)? {
+            Some(stored) => Some(decode(stored.value())?),
+            None => None,
+        });
+    }
     Ok(Read {
         revision: revision(&state)?,
         value,

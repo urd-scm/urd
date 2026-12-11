@@ -100,7 +100,8 @@
 //!   durable ([`LocalOptions::defer`]).
 //! - **Reads are consistent.** A read sees every transaction answered before the read began,
 //!   and each transaction entirely or not at all; a [scan](MetaBackend::scan) is one picture,
-//!   in key order, of one revision, which [`Read::revision`] gives.
+//!   in key order, of one revision, which [`Read::revision`] gives, and so is a read of many
+//!   keys at once ([`MetaBackend::get_many`]), in the order of its keys.
 //! - **Transactions apply in the order they are submitted.** A transaction is submitted when
 //!   [`MetaBackend::txn`] is called, not when its future is first polled, so the transactions
 //!   of one task apply in the order of its calls.
@@ -168,6 +169,46 @@ pub trait MetaBackend: Clone + Send + Sync + 'static {
         &self,
         key: &[u8],
     ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send;
+
+    /// The entries of `keys`, in the order given: for each key what [`get`](Self::get)
+    /// finds, `None` for a key with no value, and a key given twice answered twice. All are
+    /// read from one revision, which [`Read::revision`] gives: a transaction is in every
+    /// answer or in none.
+    ///
+    /// The answers are held in memory together: the caller bounds the list, as the limit of
+    /// a [scan](Self::scan) bounds what it holds.
+    ///
+    /// [`MemMeta`] and [`LocalMeta`] read every key in one read: on disk, one blocking work
+    /// and one read transaction, where a get per key would make one of each. The default
+    /// reads one key after another with [`get`](Self::get), each from its own revision, and
+    /// gives the last of them (with no key, the revision a scan of nothing gives): it is
+    /// for a store that wraps another in tests, never for a store of data.
+    ///
+    /// # Errors
+    ///
+    /// If the store fails.
+    fn get_many(
+        &self,
+        keys: Vec<Key>,
+    ) -> impl Future<Output = Result<Read<Vec<Option<Entry>>>, MetaError>> + Send {
+        async move {
+            if keys.is_empty() {
+                let read = self.scan(KeyRange::all(), 0).await?;
+                return Ok(Read {
+                    revision: read.revision,
+                    value: Vec::new(),
+                });
+            }
+            let mut revision = 0;
+            let mut value = Vec::with_capacity(keys.len());
+            for key in &keys {
+                let read = self.get(key).await?;
+                revision = read.revision;
+                value.push(read.value);
+            }
+            Ok(Read { revision, value })
+        }
+    }
 
     /// The first `limit` entries of `range`, in key order, all from one revision.
     ///
