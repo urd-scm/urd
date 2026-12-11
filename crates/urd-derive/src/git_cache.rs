@@ -10,14 +10,15 @@ use urd_git::oid::Oid;
 use urd_types::Hash;
 use urd_types::id::{ContentId, TreeId};
 
-/// The entries of a bucket: an entry goes to one bucket, and is looked for there only.
-const WAYS: usize = 5;
+/// The entries of a bucket: an entry goes to one of its two buckets, and is looked for in
+/// those two only.
+const WAYS: usize = 8;
 
 /// The buckets of a chunk, the unit the table grows by.
-const CHUNK_BUCKETS: usize = 51;
+const CHUNK_BUCKETS: usize = 31;
 
-/// The entries of a chunk: 255, of 64 bytes each, so that a chunk and its pointer take
-/// 16,336 bytes, and 4,096 of them fit in 64 MiB.
+/// The entries of a chunk: 248, of 64 bytes each, so that a chunk and its pointer take
+/// 15,888 bytes, and 4,096 of them fit in 64 MiB.
 const CHUNK_SLOTS: usize = CHUNK_BUCKETS * WAYS;
 
 /// What a slot holds.
@@ -64,13 +65,15 @@ const FIXED_BYTES: usize = size_of::<Mutex<Table>>() + 2 * size_of::<usize>();
 ///
 /// # Bound and eviction
 ///
-/// The cache is a table of slots of 64 bytes, in buckets of five; an id goes to the bucket
-/// its first eight bytes choose, and is compared there whole. The table starts empty, and
-/// takes chunks of 255 slots as it fills, doubling, up to the most that its bound holds
-/// with every byte counted ([`bytes`](Self::bytes)): 4,096 chunks, 1,044,480 facts, in 64
-/// MiB. A fact that finds its bucket full once the table is at its largest takes the
-/// place of the one of the bucket that was used least recently: a hit or a fact learned
-/// marks it used. A cache too small for one chunk holds nothing.
+/// The cache is a table of slots of 64 bytes, in buckets of eight. An id has two buckets,
+/// which its first eight bytes and its next eight choose; it goes to the emptier, and is
+/// compared there whole. Two choices keep the buckets even: the table fills to about half
+/// before a bucket and its other choice are both full. The table starts empty, and takes
+/// chunks of 248 slots as it fills, doubling when a fact finds both its buckets full, up to
+/// the most that its bound holds with every byte counted ([`bytes`](Self::bytes)): 4,096
+/// chunks, 1,015,808 facts, in 64 MiB. Once the table is at its largest, a fact that finds
+/// both its buckets full takes the place of the one of them that was used least recently:
+/// a hit or a fact learned marks it used. A cache too small for one chunk holds nothing.
 ///
 /// Clones share one cache; it serves many tasks at once, each holding its lock for a
 /// lookup or a learning of a directory's facts, never across a wait.
@@ -219,15 +222,24 @@ impl Table {
         self.chunks.len() * CHUNK_BUCKETS
     }
 
-    /// The bucket of `key` among `buckets`: its first eight bytes, as a number below 2⁶⁴,
-    /// scaled to the buckets. Doubling the buckets sends the facts of bucket `b` to `2b`
-    /// or `2b + 1`.
-    fn bucket_of(key: &[u8; Hash::LEN], buckets: usize) -> usize {
-        let mut first = [0; 8];
-        first.copy_from_slice(&key[..8]);
-        let wide = u128::from(u64::from_le_bytes(first)) * buckets as u128;
+    /// The bucket that the bytes `part` (0 or 1) of `key` choose among `buckets`: its eight
+    /// bytes from `8 × part`, as a number below 2⁶⁴, scaled to the buckets. Doubling the
+    /// buckets sends a fact of bucket `b`, by the part that chose it, to `2b` or `2b + 1`.
+    fn bucket_of(key: &[u8; Hash::LEN], part: usize, buckets: usize) -> usize {
+        let mut eight = [0; 8];
+        eight.copy_from_slice(&key[8 * part..8 * part + 8]);
+        let wide = u128::from(u64::from_le_bytes(eight)) * buckets as u128;
         // Below `buckets`, which is a `usize`.
         usize::try_from(wide >> 64).unwrap_or(0)
+    }
+
+    /// The two buckets of `key`.
+    fn buckets_of(&self, key: &[u8; Hash::LEN]) -> [usize; 2] {
+        let buckets = self.buckets();
+        [
+            Self::bucket_of(key, 0, buckets),
+            Self::bucket_of(key, 1, buckets),
+        ]
     }
 
     /// The slots of bucket `bucket`.
@@ -239,18 +251,23 @@ impl Table {
         }
     }
 
+    /// The slot that holds the fact `kind` of `key`, in either of its buckets.
+    fn find(&mut self, kind: u8, key: &[u8; Hash::LEN]) -> Option<&mut Slot> {
+        let [first, second] = self.buckets_of(key);
+        let holds = |slot: &&mut Slot| slot.kind == kind && slot.key == *key;
+        if self.slots(first).iter_mut().any(|slot| holds(&slot)) {
+            return self.slots(first).iter_mut().find(holds);
+        }
+        self.slots(second).iter_mut().find(holds)
+    }
+
     fn get(&mut self, kind: u8, key: Hash) -> Option<[u8; 20]> {
         if self.chunks.is_empty() {
             return None;
         }
-        let key = key.as_bytes();
         self.tick += 1;
         let tick = self.tick;
-        let bucket = Self::bucket_of(key, self.buckets());
-        let slot = self
-            .slots(bucket)
-            .iter_mut()
-            .find(|slot| slot.kind == kind && slot.key == *key)?;
+        let slot = self.find(kind, key.as_bytes())?;
         slot.used = tick;
         Some(slot.value)
     }
@@ -265,42 +282,71 @@ impl Table {
         }
         let key = *key.as_bytes();
         self.tick += 1;
-        let used = self.tick;
         let fact = Slot {
             key,
             value,
             kind,
-            used,
+            used: self.tick,
         };
+        if let Some(slot) = self.find(kind, &key) {
+            *slot = fact;
+            return;
+        }
         loop {
-            let largest = self.chunks.len() >= self.max_chunks;
-            let bucket = Self::bucket_of(&key, self.buckets());
-            let slots = self.slots(bucket);
-            if let Some(slot) = slots
-                .iter_mut()
-                .find(|slot| slot.kind == kind && slot.key == key)
-            {
-                *slot = fact;
-                return;
-            }
-            if let Some(slot) = slots.iter_mut().find(|slot| slot.kind == EMPTY) {
-                *slot = fact;
-                self.len += 1;
-                return;
-            }
-            if largest {
-                // The fact used least recently in the bucket gives way.
-                if let Some(slot) = slots.iter_mut().min_by_key(|slot| slot.used) {
+            let [first, second] = self.buckets_of(&key);
+            let free = |table: &mut Self, bucket| {
+                table
+                    .slots(bucket)
+                    .iter()
+                    .filter(|slot| slot.kind == EMPTY)
+                    .count()
+            };
+            // The emptier of the two, the first if they are as empty.
+            let (free_first, free_second) = (free(self, first), free(self, second));
+            let bucket = if free_first >= free_second {
+                first
+            } else {
+                second
+            };
+            if free_first.max(free_second) > 0 {
+                if let Some(slot) = self
+                    .slots(bucket)
+                    .iter_mut()
+                    .find(|slot| slot.kind == EMPTY)
+                {
                     *slot = fact;
+                    self.len += 1;
                 }
                 return;
             }
-            self.double();
+            if self.chunks.len() < self.max_chunks {
+                self.double();
+                continue;
+            }
+            // At its largest: the fact used least recently in the two buckets gives way.
+            let oldest = |table: &mut Self, bucket| {
+                table
+                    .slots(bucket)
+                    .iter()
+                    .map(|slot| slot.used)
+                    .min()
+                    .unwrap_or(0)
+            };
+            let bucket = if oldest(self, first) <= oldest(self, second) {
+                first
+            } else {
+                second
+            };
+            if let Some(slot) = self.slots(bucket).iter_mut().min_by_key(|slot| slot.used) {
+                *slot = fact;
+            }
+            return;
         }
     }
 
     /// Doubles the buckets: new chunks at the end, then the facts of each bucket, from the
-    /// last down, to the two buckets it becomes, which no fact of a bucket below holds.
+    /// last down, each to `2b` or `2b + 1` by the part of its id that chose `b`: buckets
+    /// that no fact of a bucket below goes to, and that take at most the facts of one.
     fn double(&mut self) {
         let before = self.buckets();
         for _ in 0..self.chunks.len() {
@@ -313,7 +359,8 @@ impl Table {
                 *keep = std::mem::replace(slot, VACANT);
             }
             for fact in held.into_iter().filter(|slot| slot.kind != EMPTY) {
-                let to = Self::bucket_of(&fact.key, after);
+                let part = usize::from(Self::bucket_of(&fact.key, 0, before) != bucket);
+                let to = Self::bucket_of(&fact.key, part, after);
                 if let Some(slot) = self.slots(to).iter_mut().find(|slot| slot.kind == EMPTY) {
                     *slot = fact;
                 }
