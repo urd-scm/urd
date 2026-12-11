@@ -15,6 +15,7 @@
     reason = "the tests make repositories with git, on a real disk"
 )]
 
+pub mod maker;
 pub mod model;
 
 use std::collections::BTreeSet;

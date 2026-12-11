@@ -312,7 +312,10 @@ fn only_a_reader_opened_unchecked_gives_bytes_that_do_not_hash_to_their_id() {
     // its own way.
     let mut unchecked = source.unchecked_reader().unwrap();
     let object = unchecked.read(wrong_id, u64::MAX).unwrap().unwrap();
-    assert_eq!((object.kind, object.bytes), (Kind::Blob, Some(good.clone())));
+    assert_eq!(
+        (object.kind, object.bytes),
+        (Kind::Blob, Some(good.clone()))
+    );
     let answers: Vec<_> = unchecked
         .read_many([wrong_id, good_id], u64::MAX)
         .map(|answer| answer.unwrap().1.unwrap().bytes.unwrap())
