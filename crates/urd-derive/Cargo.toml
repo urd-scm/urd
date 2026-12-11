@@ -18,7 +18,8 @@ urd-types.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+# `sync` and `time` for the join woken from other threads, within a deadline.
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 # Git commits converted to changesets, with what they keep outside Urd's tree: a second form
 # of the law against git.
 urd-import = { path = "../urd-import" }

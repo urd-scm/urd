@@ -276,6 +276,46 @@ mod tests {
         assert_eq!(outputs, (0..50).collect::<Vec<_>>());
     }
 
+    #[test]
+    fn every_wake_from_another_thread_reaches_the_task_that_runs_the_join() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (senders, receivers): (Vec<_>, Vec<_>) = (0..64_u32)
+                .map(|_| tokio::sync::oneshot::channel::<u32>())
+                .unzip();
+            let (started, polled) = tokio::sync::oneshot::channel::<()>();
+            let joined = tokio::spawn(async move {
+                let _ = started.send(());
+                join_all(
+                    receivers
+                        .into_iter()
+                        .map(|receiver| async move { receiver.await.unwrap_or(u32::MAX) }),
+                )
+                .await
+            });
+            polled.await.unwrap();
+            // Each answer comes from a task of its own, after some turns of the scheduler,
+            // on whichever thread runs it.
+            for (n, sender) in (0..).zip(senders) {
+                tokio::spawn(async move {
+                    for _ in 0..n % 4 {
+                        tokio::task::yield_now().await;
+                    }
+                    let _ = sender.send(n);
+                });
+            }
+            let outputs = tokio::time::timeout(std::time::Duration::from_secs(10), joined)
+                .await
+                .expect("a wake was lost: the join never ended")
+                .unwrap();
+            assert_eq!(outputs, (0..64).collect::<Vec<_>>());
+        });
+    }
+
     /// Polls `future` until it ends, with a waker that does nothing.
     fn futures_now<T>(future: impl Future<Output = T>) -> T {
         let mut future = pin!(future);
