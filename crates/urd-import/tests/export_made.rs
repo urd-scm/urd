@@ -647,7 +647,7 @@ async fn what_can_t_be_exported_is_refused_before_anything_is_written() {
     let content = api.put_contents(vec![b"x\n".to_vec()]).await.unwrap()[0];
     let first = put_one(&api, &[], "a", content, 2, 1).await;
     let second = put_one(&api, &[first], "b", content, 2, 2).await;
-    for (name, at) in [("main", second), ("old", first)] {
+    for (name, at) in [("main", second), ("old", first), ("other", first)] {
         api.make_ref(&RefName::new(name).unwrap(), at, RefRules::default())
             .await
             .unwrap();
@@ -682,7 +682,9 @@ async fn what_can_t_be_exported_is_refused_before_anything_is_written() {
     let error = refused(
         Export::new()
             .with_ref(name("main"))
-            .with_ref_as(name("old"), branch("main/old")),
+            // A branch between the two in the order of names hides nothing.
+            .with_ref_as(name("old"), branch("main-x"))
+            .with_ref_as(name("other"), branch("main/old")),
     )
     .await;
     assert!(

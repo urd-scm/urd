@@ -1,5 +1,5 @@
-//! The changesets an export writes, in the order it writes them, and the refs and tags it
-//! writes: what both of its passes follow.
+//! The changesets an export writes, in the order of history it goes through, and the refs
+//! and tags it writes: what both of its passes follow.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,15 +55,26 @@ impl Scope {
             branches.push([b"refs/heads/".as_slice(), out.branch.as_bytes()].concat());
         }
         // No branch twice, and none a directory of another, which git refuses.
-        branches.sort();
-        for pair in branches.windows(2) {
-            let (first, second) = (&pair[0], &pair[1]);
-            if first == second
-                || (second.starts_with(first) && second.get(first.len()) == Some(&b'/'))
-            {
+        let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
+        for branch in &branches {
+            if !seen.insert(branch) {
                 return Err(ExportError::Branches {
-                    first: first.clone(),
-                    second: second.clone(),
+                    first: branch.clone(),
+                    second: branch.clone(),
+                });
+            }
+        }
+        for branch in &branches {
+            let above = branch
+                .iter()
+                .enumerate()
+                .filter(|&(_, &byte)| byte == b'/')
+                .map(|(at, _)| &branch[..at])
+                .find(|above| seen.contains(above));
+            if let Some(above) = above {
+                return Err(ExportError::Branches {
+                    first: above.to_vec(),
+                    second: branch.clone(),
                 });
             }
         }
