@@ -1009,6 +1009,94 @@ fn failed_index_keeps_objects(bug: Bug) -> Option<String> {
     })
 }
 
+/// A frame of `object` that this version can't read: its codec is one it doesn't decode.
+fn foreign_frame(object: &Object) -> Vec<u8> {
+    let frame = frame::Frame {
+        id: object.id,
+        tag: object.ty.tag(),
+        codec: frame::Codec::Zstd,
+        raw_len: 100,
+        payload: b"not really zstd",
+    };
+    let mut out = Vec::new();
+    frame::encode(&frame, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn an_id_held_only_in_a_foreign_frame_leaves_memory_once_indexed() {
+    let mut machine = Machine::new(38, DiskFaults::default());
+    machine.run(|env| async move {
+        let options = Options::default().with_index(Index::new(MemMeta::new(), PREFIX));
+        let (a, b) = (Object::numbered(1, 100), Object::numbered(2, 100));
+        let (store, _) = open(&env, options.clone()).await;
+        b.put(&store).await.unwrap();
+        let end = store.stats().bytes;
+        store.close().await;
+        // A frame of `a` that this version can't read follows the mark.
+        let (fs, foreign) = (env.fs().clone(), foreign_frame(&a));
+        env.blocking(move || {
+            let file = fs.open(&segment_path(1), &OpenOptions::read_write())?;
+            file.write_all_at(&foreign, end)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+        let (store, report) = open(&env, options).await;
+        assert_eq!((report.foreign, store.held().foreign), (1, 1));
+        store.sync().await.unwrap();
+        assert_eq!(store.held().foreign, 0);
+        assert!(matches!(
+            store.get(a.id).await,
+            Err(StoreError::Unsupported { id }) if id == a.id
+        ));
+        assert!(!store.contains(a.id).await.unwrap());
+        check(&store, std::slice::from_ref(&b)).await;
+        // A put of it stores a copy this version reads, which leaves memory in its turn.
+        assert_eq!(a.put(&store).await.unwrap(), Put::Stored);
+        store.sync().await.unwrap();
+        assert_eq!(store.held().objects, 0);
+        check(&store, &[a, b]).await;
+        assert_eq!(store.stats().objects, 2);
+        store.close().await;
+    });
+}
+
+#[test]
+fn a_location_read_while_a_later_copy_left_memory_is_not_kept() {
+    let mut machine = Machine::new(39, DiskFaults::default());
+    machine.run(|env| async move {
+        let meta = Meta::over(&MemMeta::new());
+        let options = Options::default().with_index(Index::new(meta.clone(), PREFIX));
+        let (a, b) = (Object::numbered(1, 300), Object::numbered(2, 300));
+        let (store, _) = open(&env, options).await;
+        put_all(&store, &[a.clone(), b.clone()]).await;
+        store.sync().await.unwrap();
+        // A byte of `a` flips; a get reads the entry of that copy, slowly.
+        flip(&env, 1, 16 + 100).await;
+        meta.slow_reads.store(true, Ordering::SeqCst);
+        let slow = {
+            let (store, id) = (store.clone(), a.id);
+            tokio::spawn(async move { store.get(id).await })
+        };
+        tokio::task::yield_now().await;
+        meta.slow_reads.store(false, Ordering::SeqCst);
+        // Meanwhile a put replaces the copy, and the new one leaves memory.
+        assert_eq!(a.put(&store).await.unwrap(), Put::Stored);
+        store.sync().await.unwrap();
+        assert_eq!(store.held().objects, 0);
+        let first = slow.await.unwrap();
+        assert!(
+            matches!(first, Err(StoreError::Corrupt { .. })),
+            "the slow get read the damaged copy: {first:?}"
+        );
+        // Later gets find the new copy, through the index.
+        assert_eq!(store.get(a.id).await.unwrap(), Some(a.stored()));
+        check(&store, &[a, b]).await;
+        store.close().await;
+    });
+}
+
 // The deliberate bugs.
 
 /// A check that a deliberate bug breaks: what it found wrong with stores that have this
