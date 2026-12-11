@@ -160,6 +160,75 @@ fn map_keys_out_of_order_or_twice_are_refused() {
     );
 }
 
+// Each element of an item.
+
+#[test]
+fn an_element_of_a_file_change_out_of_its_values_or_its_shape_is_refused() {
+    // A file `a` of 5 bytes, of kind `kind`, maybe copied, and the change of `a/b`.
+    let node = |change: &str| format!("11 01 a1 00 81 82 6161 {change}");
+    let file = |kind: &str| format!("a3 00 5820 {{22*32}} 01 05 02 {kind}");
+    let copied = |source: &str| format!("a4 00 5820 {{22*32}} 01 05 02 00 03 {source}");
+    for accepted in [
+        node(&file("00")),
+        node(&file("01")),
+        node(&file("02")),
+        node("a0"),
+        node(&copied("82 6162 5820 {01*32}")),
+    ] {
+        assert!(list(&accepted).is_ok(), "{accepted}");
+    }
+    for refused in [
+        // Kinds past the three there are.
+        node(&file("03")),
+        node(&file("17")),
+        node(&file("1818")),
+        node(&file("1bffffffffffffffff")),
+        node(&file("20")),
+        // A field missing, a field no change has, a field of the wrong type.
+        node("a2 00 5820 {22*32} 01 05"),
+        node("a2 01 05 02 00"),
+        node("a4 00 5820 {22*32} 01 05 02 00 04 00"),
+        node("a3 00 5820 {22*32} 01 6135 02 00"),
+        node("a3 00 581f {22*31} 01 05 02 00"),
+        node("a3 00 5821 {22*33} 01 05 02 00"),
+        // A copy's source of the wrong shape, or with no valid path.
+        node(&copied("81 6162")),
+        node(&copied("83 6162 5820 {01*32} 00")),
+        node(&copied("82 6162 581f {01*31}")),
+        node(&copied("82 60 5820 {01*32}")),
+        node(&copied("82 622e2e 5820 {01*32}")),
+        // A change that is no map, and an item of three elements.
+        node("80"),
+        "11 01 a1 00 81 83 6161 a0 00".to_owned(),
+    ] {
+        assert!(list(&refused).is_err(), "{refused}");
+    }
+}
+
+#[test]
+fn an_element_of_a_tree_entry_out_of_its_values_or_its_shape_is_refused() {
+    let entry = |code: &str, rest: &str| format!("20 01 a1 00 81 84 6161 {code} {rest}");
+    assert!(root(&entry("00", "5820 {22*32} 05")).is_ok());
+    for refused in [
+        // Types past the four of entries, and the pointer's at level 0.
+        entry("05", "5820 {22*32} 05"),
+        entry("17", "5820 {22*32} 05"),
+        entry("04", "5820 {22*32} 05"),
+        // A size or an id of the wrong type.
+        entry("00", "5820 {22*32} 6135"),
+        entry("00", "4135 05"),
+        entry("00", "5820 {22*32} 3b0000000000000000"),
+    ] {
+        assert!(root(&refused).is_err(), "{refused}");
+    }
+    // A directory, then one with each total of the wrong type.
+    let dir = |totals: &str| format!("20 01 a1 00 81 86 6164 03 5820 {{33*32}} {totals}");
+    assert!(root(&dir("02 00 0a")).is_ok());
+    for totals in ["20 00 0a", "02 f5 0a", "02 00 80"] {
+        assert!(root(&dir(totals)).is_err(), "{totals}");
+    }
+}
+
 // Names and paths.
 
 #[test]
