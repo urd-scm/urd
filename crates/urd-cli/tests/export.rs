@@ -298,6 +298,17 @@ fn exact_fails_before_anything_is_written_and_passes_where_all_comes_back() {
         ] {
             assert_eq!(made.get(name), theirs.get(name), "{name}");
         }
+
+        // A branch of git may hold `=`, a name of Urd never does: the first `=` ends the name.
+        let (exit, doc) = json(
+            &env,
+            &w,
+            &["export", "--report-only", "--ref", "main=release=1"],
+        )
+        .await;
+        assert_eq!(exit, Exit::Ok, "{doc}");
+        assert_eq!(doc["refs"][0]["name"], "main");
+        assert_eq!(doc["refs"][0]["branch"], "refs/heads/release=1");
         assert_eq!(made.len(), 4, "{made:?}");
     });
 }
