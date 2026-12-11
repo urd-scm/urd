@@ -142,7 +142,7 @@ fn a_prefix_shared_by_two_changesets_is_refused_with_both() {
                 short(pair[1].0)
             ),
             &format!(
-                "{{\"text\":\"{text}\",\"matches\":[\"{}\",\"{}\"],\"more\":false}}",
+                "{{\"text\":\"{text}\",\"matches\":[\"{}\",\"{}\"],\"more\":false,\"forms\":[]}}",
                 ids[0], ids[1]
             ),
         )
@@ -274,7 +274,7 @@ fn a_text_that_is_not_a_revision_is_refused_before_any_is_looked_for() {
     let ran = with_changesets(
         Vec::new(),
         vec![
-            line(&["log", "@", "--exclude", "xyz", "--json"]),
+            line(&["log", "@", "--exclude", "Xyz", "--json"]),
             line(&["cat", "@~x:f", "--json"]),
             line(&["ls", "@x", "--json"]),
         ],

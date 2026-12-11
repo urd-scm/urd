@@ -74,7 +74,8 @@ fn entry(id: ChangesetId, changeset: &Changeset) -> String {
         "{{\"id\":\"{id}\",\"parents\":[{}],\"author\":{{\"name\":{},\"email\":{}}},\
          \"author_time\":{{\"millis\":{},\"offset_minutes\":{}}},\"committer\":null,\
          \"commit_time\":null,\"change_id\":{change_id},\"message\":{},\"provenance\":null,\
-         \"snapshot\":false,\"extra\":{{}},\"signature\":null}}",
+         \"snapshot\":false,\"extra\":{{}},\"signature\":null,\"refs\":[],\"tags\":[],\
+         \"git_commit\":null}}",
         parents.join(","),
         serde_json::to_string(&changeset.author.name).unwrap(),
         serde_json::to_string(&changeset.author.email).unwrap(),
