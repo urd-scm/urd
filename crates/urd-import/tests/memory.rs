@@ -136,6 +136,34 @@ fn an_object_is_put_by_its_bytes_and_read_by_its_id() {
 }
 
 #[test]
+fn a_repository_that_lies_is_caught_by_a_reader_that_checks_only() {
+    let mut memory = MemoryRepository::new();
+    let good = memory.insert(Kind::Blob, b"good\n".to_vec()).unwrap();
+    let named = oid(Kind::Blob, b"the bytes the id was made from\n").unwrap();
+    // Bytes under an id they do not have, as a pack that lies.
+    memory.insert_under(named, Kind::Blob, b"other bytes\n".to_vec());
+    let found = oid(Kind::Blob, b"other bytes\n").unwrap();
+    let mut checked = memory.reader().unwrap();
+    match checked.read(named, u64::MAX) {
+        Err(urd_import::error::Error::HashMismatch { id, found: hashed }) => {
+            assert_eq!((id, hashed), (named, found));
+        }
+        other => panic!("{other:?}"),
+    }
+    // The reader goes on, as one over git does.
+    assert!(checked.read(good, u64::MAX).unwrap().is_some());
+    // Over the limit, the bytes are not read, so not checked.
+    assert_eq!(checked.read(named, 0).unwrap().unwrap().bytes, None);
+    let mut unchecked = memory.unchecked_reader().unwrap();
+    assert_eq!(
+        unchecked.read(named, u64::MAX).unwrap().unwrap().bytes,
+        Some(b"other bytes\n".to_vec())
+    );
+    // Opening one unchecked changes no other.
+    assert!(memory.reader().unwrap().read(named, u64::MAX).is_err());
+}
+
+#[test]
 fn a_reader_sees_the_repository_as_it_was_opened() {
     let mut memory = MemoryRepository::new();
     let first = memory.insert(Kind::Blob, b"first\n".to_vec()).unwrap();
