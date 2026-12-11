@@ -265,6 +265,33 @@ fn empty_directories_and_names_around_a_directory_are_git_s() {
 }
 
 #[test]
+fn a_directory_kept_outside_is_sorted_as_git_sorts_a_directory() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    run(async {
+        let store = MemObjects::new();
+        let mut history = History::new(store.clone());
+        let (f, f_id) = file(&scratch, &store, b"f\n", FileKind::Regular).await;
+        let empty = oid(EMPTY_TREE);
+        let c0 = history
+            .commit(&[], &changes([("e-x", f.clone()), ("e.c", f)]))
+            .await;
+
+        // An empty directory `e`, kept outside: git sorts it as `e/`, after `e-x` and
+        // `e.c`, where a file `e` would come before them.
+        let kept = kept_extra(&[(b"e", Some(("40000", empty)))], &[]);
+        let c1 = history.commit_with(&[c0], &Changes::new(), kept).await;
+        let git1 = scratch.mktree(&[
+            ("100644", "blob", f_id, b"e-x"),
+            ("100644", "blob", f_id, b"e.c"),
+            ("40000", "tree", empty, b"e"),
+        ]);
+        assert_eq!(git_id(&store, c1).await, git1);
+    });
+}
+
+#[test]
 fn a_changeset_of_no_file_has_git_s_empty_tree() {
     let Some(scratch) = Scratch::new() else {
         return;
