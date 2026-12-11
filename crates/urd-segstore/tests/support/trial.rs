@@ -91,8 +91,22 @@ pub(crate) enum Setup {
 const SYNC_EVERY: Duration = Duration::from_millis(30);
 
 /// The object numbered `n`: 1 to 997 bytes long, so that frames cross sector boundaries.
+/// One in three is text, which the store writes compressed when it is long enough; the
+/// others are noise, written whole.
 fn object(n: u64) -> Object {
-    Object::numbered(n, 1 + usize::try_from(n * 7919 % 997).unwrap_or(0))
+    let len = 1 + usize::try_from(n * 7919 % 997).unwrap_or(0);
+    if n.is_multiple_of(3) {
+        let mut bytes = Vec::with_capacity(len);
+        let mut line = 0;
+        while bytes.len() < len {
+            bytes.extend_from_slice(format!("line {line} of object {n}\n").as_bytes());
+            line += 1;
+        }
+        bytes.truncate(len);
+        Object::new(urd_types::object::ObjectType::Content, &bytes)
+    } else {
+        Object::numbered(n, len)
+    }
 }
 
 /// The disk when nothing is wrong: an operation takes 10 to 100 µs, a sync 1 to 10 ms,
@@ -399,6 +413,9 @@ pub(crate) struct Outcome {
     pub(crate) simulated: Duration,
     /// The syncs of the deferred setup that answered.
     pub(crate) syncs: usize,
+    /// The frames that verify on the disk at the end, and those of them compressed.
+    pub(crate) frames: usize,
+    pub(crate) compressed: usize,
 }
 
 /// What a sync of a directory makes durable on the simulated disk, as
@@ -465,6 +482,7 @@ pub(crate) fn trial_in(setup: Setup, seed: u64, bug: Bug) -> Result<Outcome, Sim
     while lock(&log).phase != Phase::Checked && sim.is_running(HOST)? {
         sim.step()?;
     }
+    let (frames, compressed) = compressed_frames(&sim)?;
     let mut log = lock(&log);
     if log.phase != Phase::Checked {
         log.violation("the last opening never finished its check".to_owned());
@@ -479,7 +497,26 @@ pub(crate) fn trial_in(setup: Setup, seed: u64, bug: Bug) -> Result<Outcome, Sim
         index: log.index,
         simulated: sim.elapsed(),
         syncs: log.syncs,
+        frames,
+        compressed,
     })
+}
+
+/// The frames that verify in the segments on the disk, and those of them compressed.
+fn compressed_frames(sim: &Sim<'_>) -> Result<(usize, usize), SimError> {
+    let (mut frames, mut compressed) = (0, 0);
+    for (_, bytes) in segment_files(sim)? {
+        let body = bytes.get(segment::HEADER_LEN..).unwrap_or_default();
+        for found in scan::scan(body).objects {
+            frames += 1;
+            let at = usize::try_from(found.offset).unwrap_or(usize::MAX);
+            let codec = urd_types::frame::decode(&body[at..]).map(|(frame, _)| frame.codec);
+            if codec == Ok(urd_types::frame::Codec::Zstd) {
+                compressed += 1;
+            }
+        }
+    }
+    Ok((frames, compressed))
 }
 
 /// The software of the machine: may lose the index, then opens the store, checks it, and

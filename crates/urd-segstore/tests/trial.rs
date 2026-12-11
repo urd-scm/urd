@@ -1,5 +1,6 @@
 //! The trial: the store on a simulated machine, under a workload and a seeded nemesis,
-//! keeps its invariants, and the trial catches each of four deliberate bugs.
+//! keeps its invariants, with some of its objects written compressed, and the trial
+//! catches each of its deliberate bugs.
 //!
 //! `URD_SEGSTORE_SEEDS` sets how many seeds each test tries (by default [`DEFAULT_SEEDS`]).
 //! `URD_SEGSTORE_DIR_SYNC=own` runs every trial on a disk whose directory syncs cover only
@@ -29,6 +30,7 @@ fn seeds() -> u64 {
 #[test]
 fn the_invariants_hold_over_a_seed_sweep() {
     let (mut acknowledged, mut opens, mut crashes, mut flips) = (0, 0, 0, 0);
+    let (mut frames, mut compressed) = (0, 0);
     let mut index = IndexStats::default();
     for seed in 0..seeds() {
         let outcome = trial(seed, Bug::None).unwrap();
@@ -48,11 +50,19 @@ fn the_invariants_hold_over_a_seed_sweep() {
         crashes += outcome.crashes;
         flips += outcome.flips;
         index += outcome.index;
+        frames += outcome.frames;
+        compressed += outcome.compressed;
     }
     println!(
         "{} seeds: {acknowledged} objects acknowledged, {opens} openings, {crashes} crashes, \
-         {flips} bytes flipped; the index: {index:?}",
+         {flips} bytes flipped, {compressed} of {frames} frames compressed; the index: \
+         {index:?}",
         seeds()
+    );
+    // About one object in three compresses, and some of them are short.
+    assert!(
+        compressed * 8 > frames,
+        "{compressed} of {frames} frames compressed"
     );
     // Over the run: openings from the mark and rebuilds, clean closes, the index lost.
     let seeds = usize::try_from(seeds()).unwrap();
@@ -104,6 +114,7 @@ fn a_recovery_that_cuts_at_the_first_damage_is_caught() {
 #[test]
 fn the_invariants_hold_over_a_seed_sweep_when_the_store_defers_its_syncs() {
     let (mut acknowledged, mut opens, mut crashes, mut syncs) = (0, 0, 0, 0);
+    let (mut frames, mut compressed) = (0, 0);
     let mut index = IndexStats::default();
     for seed in 0..seeds() {
         let outcome = trial_in(Setup::Deferred, seed, Bug::None).unwrap();
@@ -124,11 +135,18 @@ fn the_invariants_hold_over_a_seed_sweep_when_the_store_defers_its_syncs() {
         crashes += outcome.crashes;
         syncs += outcome.syncs;
         index += outcome.index;
+        frames += outcome.frames;
+        compressed += outcome.compressed;
     }
     println!(
         "{} seeds, deferred: {acknowledged} objects acknowledged, {syncs} syncs, {opens} \
-         openings, {crashes} crashes; the index: {index:?}",
+         openings, {crashes} crashes, {compressed} of {frames} frames compressed; the \
+         index: {index:?}",
         seeds()
+    );
+    assert!(
+        compressed * 8 > frames,
+        "{compressed} of {frames} frames compressed"
     );
 }
 
