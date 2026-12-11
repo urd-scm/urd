@@ -22,10 +22,13 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 urd-env.workspace = true
 # The store of the index: a key-value store the caller gives.
 urd-meta.workspace = true
-urd-types.workspace = true
+# Frames written compressed with zstd, and read back.
+urd-types = { workspace = true, features = ["zstd"] }
 
 [dev-dependencies]
 proptest.workspace = true
+# The ids git gives contents, for a measurement beside `git cat-file`.
+sha1-checked.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 urd-env = { workspace = true, features = ["sim"] }
 # The tests can always switch on the deliberate bugs, and count what a store holds in memory,

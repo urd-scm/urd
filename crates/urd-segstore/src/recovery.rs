@@ -20,7 +20,7 @@ use crate::index::{Disagreement, Known, Last, Rebuild, State as IndexState};
 use crate::indexer;
 use crate::scan::{Scan, scan};
 use crate::segment::{self, HEADER_LEN};
-use crate::state::{Item, Location, Mark, Prior, State};
+use crate::state::{Item, Location, Mark, Prior, State, Taken};
 use crate::writer::{self, Active};
 use crate::{Options, StoreError};
 
@@ -372,6 +372,7 @@ impl<E: Env> Recovering<'_, E> {
     ) -> io::Result<Option<(u64, Fate<E>)>> {
         self.state.trusted = trust.trusted;
         self.state.indexed = trust.written.objects;
+        self.state.saved = trust.written.saved;
         self.report.index = trust.report.clone();
         let mark = trust.trusted;
         let mut tail = None;
@@ -519,12 +520,17 @@ impl<E: Env> Recovering<'_, E> {
             } else {
                 self.report.frames += 1;
             }
-            let at = Location {
-                segment: number,
-                offset,
-                len: frame.len,
+            let taken = Taken {
+                id: frame.id,
+                at: Location {
+                    segment: number,
+                    offset,
+                    len: frame.len,
+                },
+                foreign,
+                saved: if foreign { 0 } else { frame.saved() },
             };
-            self.state.found(frame.id, at, foreign, pending, prior);
+            self.state.found(taken, pending, prior);
         }
     }
 }

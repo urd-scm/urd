@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use urd_env::{EntryKind, Env, Fs, RealEnv};
 use urd_segstore::{Options, Put, SegStore, Stats, StoreError, Stored, segment};
 use urd_types::Hash;
-use urd_types::frame::{HEADER_LEN, MAX_PAYLOAD_LEN, TRAILER_LEN};
+use urd_types::frame::{self, HEADER_LEN, MAX_PAYLOAD_LEN, TRAILER_LEN};
 use urd_types::object::ObjectType;
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -101,8 +101,18 @@ impl Object {
         }
     }
 
-    /// The length of its frame.
+    /// The length of its frame, as a store of the default options writes it: compressed if
+    /// that saves at least an eighth of its bytes.
     fn frame_len(&self) -> u64 {
+        let len = self.bytes.len();
+        let limit = len - len.div_ceil(8);
+        let payload = frame::compress(&self.bytes, Options::DEFAULT_ZSTD_LEVEL, limit)
+            .map_or(len, |payload| payload.len());
+        (HEADER_LEN + payload + TRAILER_LEN) as u64
+    }
+
+    /// The length of its frame with the object whole.
+    fn whole_frame_len(&self) -> u64 {
         (HEADER_LEN + self.bytes.len() + TRAILER_LEN) as u64
     }
 }
@@ -147,7 +157,10 @@ fn objects_put_are_got_back_and_kept_across_a_reopen() {
             objects: 3,
             segments: 1,
             bytes,
+            whole: 16 + objects.iter().map(Object::whole_frame_len).sum::<u64>(),
         };
+        // The run of 3,000 sevens is stored compressed.
+        assert!(stats.whole > stats.bytes + 2_900, "{stats:?}");
         assert_eq!(store.stats(), stats);
         assert_eq!(names(&env, &dir), ["0000000000000001.seg"]);
         drop(store);

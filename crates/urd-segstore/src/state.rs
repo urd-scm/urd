@@ -140,9 +140,23 @@ pub(crate) enum Item {
         /// Whether the index's count of objects holds the id already: its copy before the
         /// mark failed its checks, and this one replaces it.
         counted: bool,
+        /// What compression saved: the bytes the frame would take more if its object were
+        /// stored whole. Zero for a frame whole, or foreign.
+        saved: u64,
     },
     /// A segment that takes no more frames, and its length.
     End { segment: u64, len: u64 },
+}
+
+/// A frame that verified, or a foreign one, as the store takes it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Taken {
+    pub(crate) id: Hash,
+    pub(crate) at: Location,
+    /// Whether this version can't read it.
+    pub(crate) foreign: bool,
+    /// What compression saved: see [`Item::Frame`].
+    pub(crate) saved: u64,
 }
 
 /// What the writer of a frame knows of its id in the index, before the mark.
@@ -215,6 +229,10 @@ pub(crate) struct State<E: Env> {
     pub(crate) segments: BTreeMap<u64, Arc<FileOf<E>>>,
     /// The bytes of all segments.
     pub(crate) bytes: u64,
+    /// What compression saved in all segments: the bytes the frames that verify would take
+    /// more if their objects were stored whole. The index's state gives it for the frames
+    /// before its mark when the store opened; each frame taken in since adds its own.
+    pub(crate) saved: u64,
     /// Why the store stopped, once it has: see [`StoreError::Poisoned`].
     pub(crate) poison: Option<Arc<StoreError>>,
     /// Whether the store was closed: see [`StoreError::Closed`].
@@ -235,23 +253,18 @@ impl<E: Env> State<E> {
             pending_bytes: 0,
             segments: BTreeMap::new(),
             bytes: 0,
+            saved: 0,
             poison: None,
             closed: false,
         }
     }
 
-    /// Takes in the frame of `id` at `at`, durable, foreign if `foreign`: in memory, the
-    /// first copy wins; if `pending`, it waits for the index, as `prior` says of the index.
-    /// Says whether it is the first copy of a readable object in memory.
-    pub(crate) fn found(
-        &mut self,
-        id: Hash,
-        at: Location,
-        foreign: bool,
-        pending: bool,
-        prior: Prior,
-    ) -> bool {
-        let item = self.take_in(id, at, foreign, prior);
+    /// Takes in the frame of `id` at `at`, durable, foreign if `foreign`, which saved
+    /// `saved` bytes: in memory, the first copy wins; if `pending`, it waits for the index,
+    /// as `prior` says of the index. Says whether it is the first copy of a readable object
+    /// in memory.
+    pub(crate) fn found(&mut self, frame: Taken, pending: bool, prior: Prior) -> bool {
+        let item = self.take_in(frame, prior);
         if pending {
             self.wait_for_index(item);
         }
@@ -265,10 +278,17 @@ impl<E: Env> State<E> {
         )
     }
 
-    /// Takes in the frame of `id` at `at`, foreign if `foreign`, in memory: the first copy
-    /// wins, and a get finds it from now on. Returns what waits for the index once the frame
-    /// is durable, as `prior` says of the index.
-    pub(crate) fn take_in(&mut self, id: Hash, at: Location, foreign: bool, prior: Prior) -> Item {
+    /// Takes in `frame` in memory: the first copy wins, and a get finds it from now on; what
+    /// it saved counts. Returns what waits for the index once the frame is durable, as
+    /// `prior` says of the index.
+    pub(crate) fn take_in(&mut self, frame: Taken, prior: Prior) -> Item {
+        let Taken {
+            id,
+            at,
+            foreign,
+            saved,
+        } = frame;
+        self.saved += saved;
         let prior = match prior {
             // The put looked below a mark that has moved since: objects left memory for the
             // index in between, and this one may be among them, now absent from memory but
@@ -299,6 +319,7 @@ impl<E: Env> State<E> {
             entry,
             checked,
             counted,
+            saved,
         }
     }
 

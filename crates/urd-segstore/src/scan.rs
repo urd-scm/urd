@@ -4,18 +4,21 @@
 //! be tested on its own: bytes in, frames and damaged ranges out.
 //!
 //! A frame **verifies** when it decodes with a good checksum (see [`urd_types::frame`]), its
-//! tag is a type this version knows, its payload is not compressed, and its payload hashes
-//! to its id in the domain of its type. Such a frame *is* the object with that id, wherever
-//! it is found: indexing it can never return wrong data. Position proves nothing.
+//! tag is a type this version knows, its payload is whole or compressed with zstd, and the
+//! object's bytes it holds (the payload, decompressed to exactly its raw length if it is
+//! compressed) hash to its id in the domain of its type. Such a frame *is* the object with
+//! that id, wherever it is found: indexing it can never return wrong data. Position proves
+//! nothing. A frame of zstd whose payload does not decompress, or decompresses to another
+//! length or to other bytes, is damage, as a frame whole whose bytes hash elsewhere is.
 //!
 //! The scan reads frame after frame. Where a frame doesn't verify, it searches forward for
 //! the frame magic, tries to decode there, and goes on from the first frame that verifies;
 //! the bytes it skipped are a **damaged range**. So damage hides nothing that follows it.
 //!
 //! A frame whose checksum is good but that this version can't check (a type it doesn't
-//! know, or a compressed payload) is **foreign**: the scan steps over it whole, as it would
-//! over an object, but the store never serves it. It is not damage, so that recovery never
-//! cuts away frames that a later version wrote.
+//! know, or a payload compressed with a dictionary) is **foreign**: the scan steps over it
+//! whole, as it would over an object, but the store never serves it. It is not damage, so
+//! that recovery never cuts away frames that a later version wrote.
 //!
 //! A frame hidden inside another frame's payload (an object whose bytes hold a segment, say)
 //! is only part of that payload while the outer frame verifies. Once the outer frame is
@@ -24,12 +27,12 @@
 //!
 //! The search costs up to a checksum of a whole frame at each place the magic appears after
 //! damage, so it can be slow when the bytes that follow hold many false starts. It only runs
-//! after damage.
+//! after damage. A frame compressed costs its decompression as well as its hash.
 
 use std::ops::Range;
 
 use urd_types::Hash;
-use urd_types::frame::{self, Codec, MAGIC};
+use urd_types::frame::{self, Codec, HEADER_LEN, MAGIC, TRAILER_LEN};
 use urd_types::object::ObjectType;
 
 /// A frame found by a [`scan`].
@@ -43,12 +46,22 @@ pub struct Found {
     pub id: Hash,
     /// The tag of the frame's type.
     pub tag: u8,
+    /// The length of the object's bytes, before compression: as the frame's header says, and
+    /// checked for a frame that verifies.
+    pub raw_len: u32,
 }
 
 impl Found {
     /// Where the frame ends: the offset of the byte after it.
     pub const fn end(&self) -> u64 {
         self.offset + self.len
+    }
+
+    /// What compression saved: how many bytes more the frame would take with its object
+    /// stored whole. Zero for a frame whole, and for one that compression made longer.
+    pub const fn saved(&self) -> u64 {
+        let whole = (HEADER_LEN + TRAILER_LEN) as u64 + self.raw_len as u64;
+        whole.saturating_sub(self.len)
     }
 }
 
@@ -92,17 +105,21 @@ pub(crate) fn check(bytes: &[u8]) -> Check {
         len: len as u64,
         id: frame.id,
         tag: frame.tag,
+        raw_len: frame.raw_len,
     };
     match ObjectType::from_tag(frame.tag) {
-        Some(ty) if frame.codec == Codec::None => {
-            if ty.hash(frame.payload) == frame.id {
-                Check::Object(found)
-            } else {
-                Check::Invalid
-            }
-        }
+        Some(ty) if readable(frame.codec) => match frame.unpack() {
+            Ok(bytes) if ty.hash(&bytes) == frame.id => Check::Object(found),
+            _ => Check::Invalid,
+        },
         _ => Check::Foreign(found),
     }
+}
+
+/// Whether this version reads the payloads of `codec`: whole, or compressed with zstd
+/// without a dictionary.
+pub(crate) fn readable(codec: Codec) -> bool {
+    matches!(codec, Codec::None | Codec::Zstd)
 }
 
 /// The first place at or after `from` where the frame magic starts, if any.

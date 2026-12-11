@@ -5,7 +5,7 @@ use std::io;
 use std::sync::Arc;
 
 use urd_types::Hash;
-use urd_types::frame::{FrameError, MAX_PAYLOAD_LEN};
+use urd_types::frame::{FrameError, MAX_PAYLOAD_LEN, PayloadError};
 
 /// Why the store refused or failed a call.
 ///
@@ -39,8 +39,8 @@ pub enum StoreError {
         /// What is wrong with it.
         why: Corruption,
     },
-    /// The store holds the object only in a frame this version can't read: compressed, or
-    /// of a type it doesn't know.
+    /// The store holds the object only in a frame this version can't read: compressed with
+    /// a dictionary, or of a type it doesn't know.
     Unsupported {
         /// The object asked for.
         id: Hash,
@@ -74,6 +74,9 @@ pub enum Corruption {
     OtherFrame,
     /// The frame is valid, but its bytes don't hash to its id.
     Hash,
+    /// The frame is valid, but its payload does not give back bytes of its raw length: it
+    /// is compressed, and does not decompress, or decompresses to another length.
+    Payload(PayloadError),
 }
 
 impl StoreError {
@@ -132,6 +135,7 @@ impl fmt::Display for Corruption {
             Self::Frame(error) => write!(f, "{error}"),
             Self::OtherFrame => f.write_str("another frame is there"),
             Self::Hash => f.write_str("its bytes don't hash to its id"),
+            Self::Payload(error) => write!(f, "{error}"),
         }
     }
 }
