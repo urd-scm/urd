@@ -22,6 +22,24 @@
 //!   after the other and by 16 tasks, in a new store and in one whose index holds objects
 //!   already; and in a new store with a sync every 10,000 puts, after which the objects
 //!   synced leave memory.
+//!
+//! These read the store of a repository that `URD_SEGSTORE_STORE` names (`.urd/store`, as
+//! `urd` makes it), and leave it as it is:
+//!
+//! - `the_store_of_a_repository_by_type`: per type of object, the frames, how many are
+//!   compressed, the bytes they take and the bytes they would take whole;
+//! - `the_levels_of_zstd_on_the_contents_of_a_repository`: one content in
+//!   `URD_SEGSTORE_SAMPLE` (8 by default), compressed one by one at each level of
+//!   `URD_SEGSTORE_LEVELS`, on one thread: the ratio with the store's rule (compressed only
+//!   if that saves an eighth) and with every object compressed, and the speeds of writing
+//!   and reading, in MB of whole bytes a second;
+//! - `gets_of_contents_of_a_repository`: 10,000 contents spread over the store, got one
+//!   after the other by a store open for reading, warm; it writes their blob ids (the SHA-1
+//!   of a header and the bytes) to `segstore-speed/gets-of-contents/blobs`, for a reader of
+//!   blobs to time beside;
+//! - `recovery_scans_frames_written_compressed_and_whole`: about 1 GiB of the contents,
+//!   written to a store that compresses and to one that does not, then each opened without
+//!   an index, which scans every segment, warm, in turns.
 
 #![allow(
     clippy::unwrap_used,
@@ -46,8 +64,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use urd_env::RealEnv;
 use urd_meta::{LocalMeta, LocalOptions};
-use urd_segstore::{Index, Options, Put, SegStore};
+use urd_segstore::{Index, Options, Put, SegStore, segment};
 use urd_types::Hash;
+use urd_types::frame::{self, Codec, Frame};
 use urd_types::object::ObjectType;
 
 /// The prefix of the index's keys.
@@ -380,4 +399,366 @@ fn puts_of_new_objects_that_defer() {
     }
     std::fs::remove_dir_all(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("segstore-speed"))
         .unwrap();
+}
+
+/// The store of a repository that `URD_SEGSTORE_STORE` names: the directory that holds its
+/// `objects` and its `meta`, as `urd` makes it (`.urd/store`).
+fn repository_store() -> PathBuf {
+    PathBuf::from(
+        std::env::var("URD_SEGSTORE_STORE")
+            .expect("URD_SEGSTORE_STORE: the store of a repository, `.urd/store`"),
+    )
+}
+
+/// Calls `each` with every frame of the segments in `dir`, in order, and its encoded
+/// length. The segments must be whole: a frame that does not decode stops the measurement.
+fn each_frame(dir: &Path, mut each: impl FnMut(&Frame<'_>, usize)) {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "seg"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        let bytes = std::fs::read(&path).unwrap();
+        let mut at = segment::HEADER_LEN;
+        while at < bytes.len() {
+            let (frame, used) = frame::decode(&bytes[at..]).unwrap();
+            each(&frame, used);
+            at += used;
+        }
+    }
+}
+
+/// The name of the type whose tag is `tag`.
+fn type_name(tag: u8) -> String {
+    ObjectType::from_tag(tag).map_or_else(|| format!("tag {tag:#04x}"), |ty| format!("{ty:?}"))
+}
+
+fn stored_mib(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1 << 20)
+}
+
+#[test]
+#[ignore = "a measurement of a repository's store, run by hand in release"]
+fn the_store_of_a_repository_by_type() {
+    // Per type: frames, frames compressed, bytes of the frames, bytes they would take whole.
+    let mut types: std::collections::BTreeMap<u8, (u64, u64, u64, u64)> =
+        std::collections::BTreeMap::new();
+    let store = repository_store();
+    let overhead = (frame::HEADER_LEN + frame::TRAILER_LEN) as u64;
+    each_frame(&store.join("objects"), |frame, used| {
+        let row = types.entry(frame.tag).or_default();
+        row.0 += 1;
+        row.1 += u64::from(frame.codec == Codec::Zstd);
+        row.2 += used as u64;
+        row.3 += overhead + u64::from(frame.raw_len);
+    });
+    println!("the store in {}; load {}", store.display(), load());
+    println!("| type | objects | compressed | stored MiB | whole MiB | ratio |");
+    println!("|---|---|---|---|---|---|");
+    let mut total = (0, 0, 0, 0);
+    for (tag, (count, compressed, stored, whole)) in &types {
+        println!(
+            "| {} | {count} | {compressed} | {:.1} | {:.1} | {:.2} |",
+            type_name(*tag),
+            stored_mib(*stored),
+            stored_mib(*whole),
+            *whole as f64 / *stored as f64
+        );
+        total = (
+            total.0 + count,
+            total.1 + compressed,
+            total.2 + stored,
+            total.3 + whole,
+        );
+    }
+    println!(
+        "| all | {} | {} | {:.1} | {:.1} | {:.2} |",
+        total.0,
+        total.1,
+        stored_mib(total.2),
+        stored_mib(total.3),
+        total.3 as f64 / total.2 as f64
+    );
+    let size = |dir: &Path| -> u64 {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    println!(
+        "segments {:.1} MiB, metadata store {:.1} MiB",
+        stored_mib(size(&store.join("objects"))),
+        stored_mib(size(&store.join("meta")))
+    );
+}
+
+/// The contents of the repository's store: every `sample`-th, whole, and the count of all.
+fn contents(sample: u64) -> (Vec<Vec<u8>>, u64) {
+    let (mut picked, mut seen) = (Vec::new(), 0);
+    each_frame(&repository_store().join("objects"), |frame, _| {
+        if frame.tag != ObjectType::Content.tag() {
+            return;
+        }
+        if seen % sample == 0 {
+            picked.push(frame.unpack().unwrap().into_owned());
+        }
+        seen += 1;
+    });
+    (picked, seen)
+}
+
+#[test]
+#[ignore = "a measurement of a repository's contents, run by hand in release"]
+fn the_levels_of_zstd_on_the_contents_of_a_repository() {
+    let sample: u64 = std::env::var("URD_SEGSTORE_SAMPLE")
+        .ok()
+        .and_then(|sample| sample.parse().ok())
+        .unwrap_or(8);
+    let levels: Vec<i32> = std::env::var("URD_SEGSTORE_LEVELS")
+        .unwrap_or_else(|_| "-1,1,2,3,4,5,6,7,9,12,15,19".to_owned())
+        .split(',')
+        .map(|level| level.parse().unwrap())
+        .collect();
+    let (objects, all) = contents(sample);
+    let whole: usize = objects.iter().map(Vec::len).sum();
+    println!(
+        "{} of {all} contents (one in {sample}), {:.1} MiB whole; one thread; load {}",
+        objects.len(),
+        mib(whole),
+        load()
+    );
+    println!(
+        "| level | ratio, an eighth saved | ratio, all compressed | compressed | write MB/s \
+         | read MB/s | load |"
+    );
+    println!("|---|---|---|---|---|---|---|");
+    for level in levels {
+        let (mut stored, mut every, mut compressed) = (0, 0, 0_u32);
+        let mut payloads = Vec::with_capacity(objects.len());
+        let start = std::time::Instant::now();
+        for bytes in &objects {
+            let payload = frame::compress(bytes, level, usize::MAX).unwrap();
+            every += payload.len();
+            let limit = bytes.len() - bytes.len().div_ceil(8);
+            if payload.len() <= limit {
+                stored += payload.len();
+                compressed += 1;
+                payloads.push(Some(payload));
+            } else {
+                stored += bytes.len();
+                payloads.push(None);
+            }
+        }
+        let wrote = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut read = 0;
+        for (bytes, payload) in objects.iter().zip(&payloads) {
+            let raw_len = u32::try_from(bytes.len()).unwrap();
+            let (codec, payload) = match payload {
+                Some(payload) => (Codec::Zstd, payload.as_slice()),
+                None => (Codec::None, bytes.as_slice()),
+            };
+            let frame = Frame {
+                id: Hash::from_bytes([0; 32]),
+                tag: ObjectType::Content.tag(),
+                codec,
+                raw_len,
+                payload,
+            };
+            // As a get gives it: owned.
+            read += frame.unpack().unwrap().into_owned().len();
+        }
+        let took = start.elapsed();
+        assert_eq!(read, whole);
+        println!(
+            "| {level} | {:.2} | {:.2} | {:.0}% | {:.0} | {:.0} | {} |",
+            whole as f64 / stored as f64,
+            whole as f64 / every as f64,
+            100.0 * f64::from(compressed) / objects.len() as f64,
+            whole as f64 / wrote.as_secs_f64() / 1e6,
+            whole as f64 / took.as_secs_f64() / 1e6,
+            load()
+        );
+    }
+}
+
+/// The id the other system gives the content `bytes`, in hexadecimal: the SHA-1 of a
+/// header and the bytes.
+fn blob_id(bytes: &[u8]) -> String {
+    use sha1_checked::Digest as _;
+    let mut sha = sha1_checked::Sha1::new();
+    sha.update(format!("blob {}\0", bytes.len()).as_bytes());
+    sha.update(bytes);
+    let digest: [u8; 20] = sha.finalize().into();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+#[ignore = "a measurement of a repository's store, run by hand in release"]
+fn gets_of_contents_of_a_repository() {
+    const COUNT: u64 = 10_000;
+    let store = repository_store();
+    // Contents spread over the whole store, and their blob ids, for `cat-file`.
+    let mut total = 0;
+    each_frame(&store.join("objects"), |frame, _| {
+        total += u64::from(frame.tag == ObjectType::Content.tag());
+    });
+    let every = (total / COUNT).max(1);
+    let (mut ids, mut blob_ids, mut seen, mut bytes) = (Vec::new(), String::new(), 0, 0);
+    each_frame(&store.join("objects"), |frame, _| {
+        if frame.tag != ObjectType::Content.tag() {
+            return;
+        }
+        if seen % every == 0 && (ids.len() as u64) < COUNT {
+            let object = frame.unpack().unwrap();
+            ids.push(frame.id);
+            blob_ids.push_str(&blob_id(&object));
+            blob_ids.push('\n');
+            bytes += object.len();
+        }
+        seen += 1;
+    });
+    let list = fresh("gets-of-contents").join("blobs");
+    std::fs::write(&list, blob_ids).unwrap();
+    println!(
+        "{} contents of {total}, {:.1} MiB whole; their blob ids in {}",
+        ids.len(),
+        mib(bytes),
+        list.display()
+    );
+    runtime().block_on(async {
+        let env = RealEnv::new();
+        let meta =
+            LocalMeta::open_reading(env.clone(), &store.join("meta"), LocalOptions::default())
+                .await
+                .unwrap()
+                .unwrap();
+        let options = Options::default().with_index(Index::new(meta.clone(), PREFIX));
+        let (objects, _) = SegStore::open_reading(env.clone(), &store.join("objects"), options)
+            .await
+            .unwrap();
+        let mut times = Vec::new();
+        for run in 0..=runs() {
+            let start = Instant::now();
+            let mut got = 0;
+            for &id in &ids {
+                got += objects.get(id).await.unwrap().unwrap().bytes.len();
+            }
+            let took = start.elapsed();
+            assert_eq!(got, bytes);
+            println!(
+                "  run {run}{}: {:.0} ms, {:.1} µs a get; load {}",
+                if run == 0 { " (warming)" } else { "" },
+                took.as_secs_f64() * 1000.0,
+                us(took) / ids.len() as f64,
+                load()
+            );
+            if run > 0 {
+                times.push(took);
+            }
+        }
+        let took = median(times);
+        println!(
+            "  median: {:.0} ms, {:.1} µs a get",
+            took.as_secs_f64() * 1000.0,
+            us(took) / ids.len() as f64
+        );
+        objects.close().await;
+        meta.close().await.unwrap();
+    });
+}
+
+#[test]
+#[ignore = "a measurement on a real disk, run by hand in release"]
+fn recovery_scans_frames_written_compressed_and_whole() {
+    // About 1 GiB of the repository's contents, whole.
+    const WHOLE: usize = 1 << 30;
+    let (all, _) = contents(1);
+    let mut objects = Vec::new();
+    let mut whole = 0;
+    for bytes in all {
+        if whole >= WHOLE {
+            break;
+        }
+        whole += bytes.len();
+        objects.push(bytes);
+    }
+    let objects = Arc::new(objects);
+    println!(
+        "{} contents, {:.1} MiB whole; load {}",
+        objects.len(),
+        mib(whole),
+        load()
+    );
+    let runtime = runtime();
+    let mut dirs = Vec::new();
+    for (name, level) in [
+        ("compressed", Some(Options::DEFAULT_ZSTD_LEVEL)),
+        ("whole", None),
+    ] {
+        let dir = fresh(&format!("scan-{name}"));
+        runtime.block_on(async {
+            let env = RealEnv::new();
+            let options = Options::default().with_compression(level);
+            let (store, _) = SegStore::open(env, &dir, options).await.unwrap();
+            let mut putting = JoinSet::new();
+            for task in 0..8 {
+                let (store, objects) = (store.clone(), objects.clone());
+                putting.spawn(async move {
+                    for bytes in objects.iter().skip(task).step_by(8) {
+                        let id = ObjectType::Content.hash(bytes);
+                        store
+                            .put(id, ObjectType::Content.tag(), bytes)
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+            while let Some(done) = putting.join_next().await {
+                done.unwrap();
+            }
+            println!("  {name}: {:?}", store.stats());
+            store.close().await;
+        });
+        dirs.push((name, dir));
+    }
+    let mut times: Vec<Vec<Duration>> = vec![Vec::new(); dirs.len()];
+    for run in 0..=runs() {
+        for (i, (name, dir)) in dirs.iter().enumerate() {
+            let (took, report) = runtime.block_on(async {
+                let start = Instant::now();
+                let (store, report) = SegStore::open(RealEnv::new(), dir, Options::default())
+                    .await
+                    .unwrap();
+                let took = start.elapsed();
+                store.close().await;
+                (took, report)
+            });
+            println!(
+                "  run {run}{}, {name}: scanned {:.1} MiB, {} frames, in {:.0} ms ({:.0} MB/s \
+                 of segments, {:.0} MB/s whole); load {}",
+                if run == 0 { " (warming)" } else { "" },
+                stored_mib(report.scanned),
+                report.frames,
+                took.as_secs_f64() * 1000.0,
+                report.scanned as f64 / took.as_secs_f64() / 1e6,
+                whole as f64 / took.as_secs_f64() / 1e6,
+                load()
+            );
+            if run > 0 {
+                times[i].push(took);
+            }
+        }
+    }
+    for ((name, _), times) in dirs.iter().zip(times) {
+        println!(
+            "  median, {name}: {:.0} ms",
+            median(times).as_secs_f64() * 1000.0
+        );
+    }
+    for (_, dir) in dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
