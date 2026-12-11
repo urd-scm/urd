@@ -6,6 +6,10 @@
 //! revision, `@`; in a repository without history, that is no changeset, and the answer is
 //! empty. `@` written out names nothing there: `unknown-revision`.
 //!
+//! Each changeset comes with the refs and tags at it, and in a document the id in git of the
+//! commit it was imported from (see [`names`](crate::names)): the refs and tags are read once
+//! for the command, beside its first page.
+//!
 //! **For a program**, one page of at most `--limit` changesets (100 if absent, 1,000 at
 //! most), and `rest`: the range of what follows, as the engine gives it, or `null` when
 //! the page ends the history. `urd log` of the ids of its `include`, with each id of its
@@ -23,11 +27,12 @@ use urd_engine::{HistoryPage, RepoApi};
 use urd_env::Env;
 use urd_types::id::ChangesetId;
 
-use crate::changeset::{self, ChangesetEntry};
+use crate::changeset::{self, ChangesetEntry, Shown};
 use crate::cli::LogArgs;
 use crate::commands::{document_limit, person_page};
 use crate::context::Context;
 use crate::failure::Failure;
+use crate::names::Names;
 use crate::output::{Document, Parts, Stop};
 use crate::repo::{self, engine_failure};
 use crate::repository::Location;
@@ -112,15 +117,17 @@ pub async fn page<A: RepoApi>(
             rest: None,
         });
     };
-    let page = api
-        .history(&include, &exclude, document_limit(args.limit))
-        .await
-        .map_err(|error| engine_failure(&error, location))?;
+    let (names, page) = tokio::join!(
+        Names::read(api, location),
+        api.history(&include, &exclude, document_limit(args.limit))
+    );
+    let page = page.map_err(|error| engine_failure(&error, location))?;
+    let names = names?;
     Ok(Log {
         changesets: page
             .changesets
             .iter()
-            .map(|(id, changeset)| ChangesetEntry::of(*id, changeset))
+            .map(|(id, changeset)| ChangesetEntry::of(*id, changeset, &names))
             .collect(),
         rest: page.rest.map(|rest| RestEntry {
             include: rest.include.iter().map(ToString::to_string).collect(),
@@ -146,12 +153,20 @@ pub async fn write<A: RepoApi>(
         return Ok(());
     };
     let mut left = args.limit;
+    // The names are read once, beside the first page.
+    let (names, first) = tokio::join!(
+        Names::read(api, location),
+        api.history(&include, &exclude, person_page(left))
+    );
+    let names = names?;
+    let mut next = Some(first);
     loop {
-        let page: HistoryPage = api
-            .history(&include, &exclude, person_page(left))
-            .await
-            .map_err(|error| engine_failure(&error, location))?;
-        parts.write(|out| write_changesets(&page, out))?;
+        let page = match next.take() {
+            Some(page) => page,
+            None => api.history(&include, &exclude, person_page(left)).await,
+        };
+        let page: HistoryPage = page.map_err(|error| engine_failure(&error, location))?;
+        parts.write(|out| write_changesets(&page, &names, out))?;
         left = left.map(|left| left.saturating_sub(page.changesets.len()));
         let Some(rest) = page.rest else {
             return Ok(());
@@ -168,10 +183,14 @@ pub async fn write<A: RepoApi>(
     }
 }
 
-/// Writes the changesets of `page` for a person.
-fn write_changesets(page: &HistoryPage, out: &mut dyn io::Write) -> io::Result<()> {
+/// Writes the changesets of `page` for a person, each with its names in `names`.
+fn write_changesets(page: &HistoryPage, names: &Names, out: &mut dyn io::Write) -> io::Result<()> {
+    let shown = Shown {
+        names,
+        imported: false,
+    };
     for (id, changeset) in &page.changesets {
-        changeset::write_text(*id, changeset, out)?;
+        changeset::write_text(*id, changeset, shown, out)?;
     }
     Ok(())
 }

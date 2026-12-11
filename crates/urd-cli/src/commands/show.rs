@@ -10,9 +10,13 @@
 //! differ, as `urd diff` writes them: at most `--limit` (100 if absent, 1,000 at most),
 //! after `--after` if given; `more` says whether more follow.
 //!
-//! **For a person**, the changeset as `urd log` prints it, then the patch (see
+//! **For a person**, the changeset as `urd log` prints it, with the commit it was imported
+//! from as a revision names it (`git#1a2b3c4d5e6f`), then the patch (see
 //! [`patch`](crate::patch)), written a file at a time. With `--after`, the answer goes on
 //! from an earlier one: the patch alone, from that path on.
+//!
+//! Either way, the changeset comes with the refs and tags at it, read beside it (see
+//! [`names`](crate::names)).
 
 use serde::Serialize;
 use urd_engine::RepoApi;
@@ -20,7 +24,8 @@ use urd_env::Env;
 use urd_types::changeset::Changeset;
 use urd_types::id::ChangesetId;
 
-use crate::changeset::{self, ChangesetEntry};
+use crate::changeset::{self, ChangesetEntry, Shown};
+use crate::names::Names;
 use crate::cli::ShowArgs;
 use crate::commands::commit::short;
 use crate::commands::diff::{self, Asked};
@@ -94,7 +99,7 @@ pub async fn page<A: RepoApi>(
     location: &Location,
     args: &ShowArgs,
 ) -> Result<Show, Failure> {
-    let (id, changeset) = named(api, location, args).await?;
+    let ((id, changeset), names) = named(api, location, args).await?;
     let first = changeset.parents.first().copied();
     let (changes, more) = diff::tree_page(
         api,
@@ -106,7 +111,7 @@ pub async fn page<A: RepoApi>(
     )
     .await?;
     Ok(Show {
-        changeset: ChangesetEntry::of(id, &changeset),
+        changeset: ChangesetEntry::of(id, &changeset, &names),
         changes,
         more,
     })
@@ -125,9 +130,13 @@ pub async fn write<A: RepoApi>(
     parts: &mut Parts<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<(), Stop> {
-    let (id, changeset) = named(api, location, args).await?;
+    let ((id, changeset), names) = named(api, location, args).await?;
     if args.after.is_none() {
-        parts.write(|out| changeset::write_text(id, &changeset, out))?;
+        let shown = Shown {
+            names: &names,
+            imported: true,
+        };
+        parts.write(|out| changeset::write_text(id, &changeset, shown, out))?;
     }
     let asked = Asked {
         after: args.after.as_ref(),
@@ -138,13 +147,27 @@ pub async fn write<A: RepoApi>(
     diff::write_trees(api, location, first, id, &asked, parts, warnings).await
 }
 
-/// The changeset that `args` names, and its object.
+/// The changeset that `args` names, and its object; and the names of the repository, read
+/// beside it.
 async fn named<A: RepoApi>(
     api: &A,
     location: &Location,
     args: &ShowArgs,
-) -> Result<(ChangesetId, Changeset), Failure> {
+) -> Result<((ChangesetId, Changeset), Names), Failure> {
     let text = args.revision.as_deref().unwrap_or("@");
+    let (changeset, names) = tokio::join!(
+        changeset(api, location, text),
+        Names::read(api, location)
+    );
+    Ok((changeset?, names?))
+}
+
+/// The changeset that `text` names, and its object.
+async fn changeset<A: RepoApi>(
+    api: &A,
+    location: &Location,
+    text: &str,
+) -> Result<(ChangesetId, Changeset), Failure> {
     let id = Resolver::new(api, location).parse(text).await?;
     let found = api
         .changesets(&[id])

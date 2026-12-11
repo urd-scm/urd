@@ -3,6 +3,10 @@
 //!
 //! Both come from the definition the parser reads (see [`crate::cli`]), so neither can
 //! disagree with what the parser accepts.
+//!
+//! `urd help TOPIC` tells about what many commands share and no one command owns:
+//! `revisions`, how a command names a changeset. With `--json`, the document
+//! `urd.topic.v1`: the topic's name and its text.
 
 use std::io;
 
@@ -106,6 +110,54 @@ pub async fn run<E: Env>(path: &[String], _context: &mut Context<E>) -> Result<H
         command: describe(node),
         text,
     })
+}
+
+/// A topic of the help: what is not a command, but every command that reads it shares.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Topic {
+    /// Its name: what `urd help` is given.
+    pub name: String,
+    /// What it says, for a person.
+    pub text: String,
+}
+
+impl Document for Topic {
+    const SCHEMA: &'static str = "urd.topic.v1";
+}
+
+impl Answer for Topic {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        out.write_all(self.text.as_bytes())
+    }
+}
+
+/// The topics, by name, and what each says.
+pub const TOPICS: [(&str, &str); 1] = [("revisions", crate::revision::TOPIC)];
+
+/// Whether `path` names a topic rather than a command.
+pub fn is_topic(path: &[String]) -> bool {
+    matches!(path, [name] if TOPICS.iter().any(|(topic, _)| topic == name))
+}
+
+/// Runs `urd help TOPIC`: what the topic `path` names says.
+///
+/// # Errors
+///
+/// `usage` if `path` names no topic.
+#[allow(
+    clippy::unused_async,
+    reason = "every command has the same shape, whether it waits or not"
+)]
+pub async fn topic<E: Env>(path: &[String], _context: &mut Context<E>) -> Result<Topic, Failure> {
+    let name = path.join(" ");
+    TOPICS
+        .iter()
+        .find(|(topic, _)| *topic == name)
+        .map(|(topic, text)| Topic {
+            name: (*topic).to_owned(),
+            text: (*text).to_owned(),
+        })
+        .ok_or_else(|| unknown(&[], &name))
 }
 
 /// The failure of `urd help` for a command named `name` that is not below `parent`.

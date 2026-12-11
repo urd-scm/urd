@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
+use urd_engine::RefName;
 use urd_types::path::RepoPath;
 
 use crate::failure::{Details, Failure};
@@ -19,7 +20,8 @@ use crate::failure::{Details, Failure};
     name = "urd",
     disable_help_flag = true,
     disable_version_flag = true,
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    after_help = TOPICS_HELP
 )]
 pub struct Cli {
     /// Answer with one JSON document, for a program, instead of text
@@ -42,6 +44,11 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 }
+
+/// What the help of `urd` says after its commands: the topics of `urd help`.
+const TOPICS_HELP: &str = "\
+Topics:
+  urd help revisions  How a command names a changeset: @, an id, a ref, a tag, git#ID";
 
 /// The commands.
 #[derive(Debug, Subcommand)]
@@ -76,6 +83,10 @@ pub enum Command {
     Cat(CatArgs),
     /// List a directory of a changeset
     Ls(LsArgs),
+    /// List the refs, each with its changeset
+    Refs(RefsArgs),
+    /// List the tags, each with its changeset, and who made an annotated one, when and why
+    Tags(TagsArgs),
     /// Import a history from another system, or check an import again
     #[command(after_help = IMPORT_EXAMPLE)]
     Import(ImportArgs),
@@ -164,6 +175,28 @@ pub struct LsArgs {
     #[arg(long, value_name = "PATH", value_parser = repo_path)]
     pub after: Option<RepoPath>,
     /// List at most N entries
+    #[arg(long, value_name = "N", value_parser = limit)]
+    pub limit: Option<usize>,
+}
+
+/// The arguments of `urd refs`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct RefsArgs {
+    /// List the refs after this name only
+    #[arg(long, value_name = "NAME", value_parser = ref_name)]
+    pub after: Option<RefName>,
+    /// List at most N refs
+    #[arg(long, value_name = "N", value_parser = limit)]
+    pub limit: Option<usize>,
+}
+
+/// The arguments of `urd tags`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct TagsArgs {
+    /// List the tags after this name only
+    #[arg(long, value_name = "NAME", value_parser = ref_name)]
+    pub after: Option<RefName>,
+    /// List at most N tags
     #[arg(long, value_name = "N", value_parser = limit)]
     pub limit: Option<usize>,
 }
@@ -348,6 +381,11 @@ fn limit(text: &str) -> Result<usize, String> {
 /// A path of the repository, from the top.
 fn repo_path(text: &str) -> Result<RepoPath, String> {
     RepoPath::new(text).map_err(|error| format!("not a path of a repository: {error}"))
+}
+
+/// The name of a ref or a tag.
+fn ref_name(text: &str) -> Result<RefName, String> {
+    RefName::new(text).map_err(|error| format!("not a name of a ref or a tag: {error}"))
 }
 
 /// The definition of the command line, as the parser reads it.

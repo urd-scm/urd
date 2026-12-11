@@ -102,8 +102,8 @@
 //! | `invalid-config` | 1 | a file of configuration is not valid TOML, gives a known key a value of the wrong type, or is larger than 1 MiB |
 //! | `no-identity` | 1 | a command records who made a change, and the name or the email is missing |
 //! | `invalid-revision` | 1 | a revision does not follow the grammar of revisions |
-//! | `unknown-revision` | 1 | a revision names no changeset: `@` without history, digits that start no id, or `~N` past the root |
-//! | `ambiguous-revision` | 1 | the digits of a revision start the ids of several changesets |
+//! | `unknown-revision` | 1 | a revision names no changeset: `@` without history, digits that start no id, a name of no ref or tag, an id of no commit of the source, or `~N` past the root |
+//! | `ambiguous-revision` | 1 | the digits of a revision start the ids of several changesets or commits, or it names a ref and a tag, or a name and an id |
 //! | `no-such-path` | 1 | the tree of a changeset has nothing at the path asked for |
 //! | `not-a-file` | 1 | the path asked for is a directory, where a file is needed |
 //! | `io` | 1 | the system failed to read or write something |
@@ -167,6 +167,8 @@
 //!   [`commands::cat`]).
 //! - `urd ls [REVISION[:PATH]] [--recursive]` lists a directory of a changeset (see
 //!   [`commands::ls`]).
+//! - `urd refs` lists the refs, each with its changeset (see [`commands::refs`]); `urd tags`
+//!   the tags, with what an annotated one says (see [`commands::tags`]).
 //! - `urd import git PATH` imports the branches and tags of a repository of git, and run
 //!   again, what is new; a run stopped anywhere goes on from where it stopped (see
 //!   [`commands::import`]).
@@ -205,23 +207,37 @@
 //!
 //! # Revisions
 //!
-//! A command that takes a changeset reads it in this grammar (see [`revision`]):
+//! A command that takes a changeset reads it in this grammar (see [`revision`]; `urd help
+//! revisions` tells a person):
 //!
 //! ```text
 //! revision  =  base { "~" [ count ] }
-//! base      =  "@"  |  hex                  ; 4 to 64 hex digits, either case
+//! base      =  "@"                          ; the changeset of the working copy
+//!           |  hex                          ; 4 to 64 hex digits: the start of a changeset's id
+//!           |  name                         ; a ref, else a tag
+//!           |  "ref#" name  |  "tag#" name  ; a ref only, a tag only
+//!           |  source "#" id                ; a commit of an imported source, by its id there
 //! count     =  a decimal number             ; absent: 1
 //! at-path   =  revision ":" [ path ]        ; names separated by "/", from the top
 //! ```
 //!
 //! `@` is the changeset the working copy is at: the head of the workspace `default`; `~N`
-//! goes `N` first parents back, and several add up. A text that does not parse is the
-//! failure `invalid-revision`, which says at which character, and what was expected there.
+//! goes `N` first parents back, and several add up. A name is a ref's or a tag's
+//! (lowercase); hex digits written in lowercase may be one too, in upper case they are an id
+//! only. `git#1a2b3c4` is the changeset the commit of the source `git` whose id starts with
+//! those digits became. A text that does not parse is the failure `invalid-revision`, which
+//! says at which character, and what was expected there.
 //!
 //! What a revision names is asked of the repository (see [`resolve`]): `@` without history,
-//! digits that start no id, and `~N` past the first changeset of the line are
-//! `unknown-revision`, with the reason; digits that start the ids of several changesets
-//! are `ambiguous-revision`, with the first ten: never the first of them.
+//! digits that start no id, a name that no ref or tag has, an id that no commit of the
+//! source has, and `~N` past the first changeset of the line are `unknown-revision`, with
+//! the reason; digits that start the ids of several changesets, or of several commits of a
+//! source, are `ambiguous-revision`, with the first ten: never the first of them. So is a
+//! name of both a ref and a tag, or hex digits that are a name and start an id: the failure
+//! gives each form that names one alone (`ref#main`, `tag#main`).
+//!
+//! `urd log` and `urd show` give the refs and tags at each changeset they show, and the id
+//! in git of the commit an imported one came from (see [`names`]).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -238,6 +254,7 @@ pub mod config;
 pub mod context;
 pub mod failure;
 pub mod git;
+pub mod names;
 pub mod output;
 pub mod patch;
 pub mod repo;
@@ -388,6 +405,18 @@ async fn dispatch<E: Env>(
         Some(Command::Ls(args)) => {
             written(commands::ls::text(&args, context, &mut Parts::new(out)).await)
         }
+        Some(Command::Refs(args)) if json => {
+            document(commands::refs::document(&args, context).await)
+        }
+        Some(Command::Refs(args)) => {
+            written(commands::refs::text(&args, context, &mut Parts::new(out)).await)
+        }
+        Some(Command::Tags(args)) if json => {
+            document(commands::tags::document(&args, context).await)
+        }
+        Some(Command::Tags(args)) => {
+            written(commands::tags::text(&args, context, &mut Parts::new(out)).await)
+        }
         Some(Command::Import(args)) => match args.command {
             ImportCommand::Git(args) => reply(commands::import::run(&args, context, err).await),
             ImportCommand::Verify(args) => match args.command {
@@ -406,6 +435,9 @@ async fn dispatch<E: Env>(
             written(commands::export::text(&args, context, out, err).await)
         }
         Some(Command::Version) => reply(commands::version::run(context).await),
+        Some(Command::Help { command }) if commands::help::is_topic(&command) => {
+            reply(commands::help::topic(&command, context).await)
+        }
         Some(Command::Help { command }) => reply(commands::help::run(&command, context).await),
         None => {
             if let Some(help) = cli::help_text(&[]) {
