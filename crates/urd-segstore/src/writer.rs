@@ -32,6 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 use urd_env::{Env, File, FileOf, Fs, OpenOptions};
 use urd_types::Hash;
 
+use crate::activity::WriterDoing;
 use crate::segment::{self, HEADER_LEN};
 use crate::state::{self, Flush, Item, Location, Prior, Shared};
 use crate::{Put, StoreError};
@@ -178,7 +179,9 @@ impl<E: Env> Writer<E> {
 
     /// Runs until every handle of the store is gone, the store is closed, or the disk fails.
     pub(crate) async fn run(mut self) {
+        self.shared.counts.writer(WriterDoing::Idle);
         let closing = self.serve().await;
+        self.shared.counts.writer(WriterDoing::Stopped);
         // The writer's state goes first, its segment with it, so that a closer that runs on
         // another thread at once finds the writer gone.
         drop(self);
@@ -197,7 +200,10 @@ impl<E: Env> Writer<E> {
             // A sync asked stops the reading too, until it is done: the puts after it wait.
             if closing.is_none() && self.syncs.is_empty() {
                 if self.waiting.is_empty() {
-                    match self.queue.recv().await {
+                    self.shared.counts.writer(WriterDoing::Idle);
+                    let received = self.queue.recv().await;
+                    self.shared.counts.writer(WriterDoing::Writing);
+                    match received {
                         Some(msg) => self.take(msg, &mut closing),
                         None => return None,
                     }
@@ -262,6 +268,14 @@ impl<E: Env> Writer<E> {
     /// frames written since the last sync to the index. Syncs nothing if nothing is to be
     /// synced: in a store that does not defer, nothing ever is.
     async fn sync(&mut self) -> Result<(), StoreError> {
+        let synced = self.sync_written().await;
+        self.shared.counts.writer(WriterDoing::Writing);
+        synced
+    }
+
+    /// [`Writer::sync`], said to be syncing.
+    async fn sync_written(&mut self) -> Result<(), StoreError> {
+        self.shared.counts.writer(WriterDoing::Syncing);
         let env = &self.shared.env;
         if self.dirty {
             if let Some(active) = &self.active {

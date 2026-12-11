@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use urd_env::{Env, FileOf};
 use urd_types::Hash;
 
+use crate::activity::Counts;
 use crate::index::{self, Index};
 use crate::{Options, StoreError};
 
@@ -409,6 +410,8 @@ pub(crate) struct Shared<E: Env> {
     /// `counts`, for tests only).
     #[cfg(feature = "counts")]
     pub(crate) checked_puts: std::sync::atomic::AtomicU64,
+    /// What the writer and the indexer were asked and did.
+    pub(crate) counts: Counts,
 }
 
 impl<E: Env> Shared<E> {
@@ -421,6 +424,7 @@ impl<E: Env> Shared<E> {
             state: Mutex::new(state),
             #[cfg(feature = "counts")]
             checked_puts: std::sync::atomic::AtomicU64::new(0),
+            counts: Counts::new(),
         }
     }
 

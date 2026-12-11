@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use urd_env::Env;
 use urd_meta::{Key, MetaError, Txn, Value, Write};
 
+use crate::activity::{Counts, IndexerDoing};
 use crate::index::{self, Found, Index, Last, MAX_WRITES, Record, State};
 use crate::state::{Flush, Item, Location, Mark, Shared};
 
@@ -89,6 +90,9 @@ impl<E: Env> Indexer<E> {
 
     /// Writes as it is asked, until it is closed or every handle of the store is gone.
     pub(crate) async fn run(mut self) {
+        let counts = Arc::clone(&self.shared);
+        let counts = &counts.counts;
+        counts.indexer(IndexerDoing::Idle);
         while let Some(first) = self.queue.recv().await {
             if let Some(written) = self.late.take() {
                 // The deliberate bug that lifts the mark only once asked again.
@@ -98,6 +102,7 @@ impl<E: Env> Indexer<E> {
             let mut closing = None;
             let mut next = Some(first);
             while let Some(msg) = next.take() {
+                Counts::add(&counts.flushes_asked);
                 match msg {
                     Flush::Now => {}
                     Flush::Tell(answer) => told.push(answer),
@@ -107,15 +112,20 @@ impl<E: Env> Indexer<E> {
                     next = self.queue.try_recv().ok();
                 }
             }
+            counts.indexer(IndexerDoing::Writing);
             self.flush().await;
+            Counts::add(&counts.flushes_done);
+            counts.indexer(IndexerDoing::Idle);
             for answer in told {
                 let _ = answer.send(());
             }
             if let Some(closed) = closing {
+                counts.indexer(IndexerDoing::Stopped);
                 self.stop(closed);
                 return;
             }
         }
+        counts.indexer(IndexerDoing::Stopped);
     }
 
     /// Stops: answers every message still queued, then the close.
