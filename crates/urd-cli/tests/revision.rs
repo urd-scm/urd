@@ -80,7 +80,13 @@ fn accepted_revisions() {
     let sha1 = "0123456789abcdef0123456789abcdef01234567";
     let longest_id = "f".repeat(128);
     // 255 bytes, in parts of at most 64.
-    let longest_name = ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(63)].join("/");
+    let longest_name = [
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(63),
+    ]
+    .join("/");
     for (text, revision) in [
         ("@", at(0)),
         ("@~", at(1)),
@@ -119,7 +125,10 @@ fn accepted_revisions() {
         ("git#1a2b", mapped("git", "1a2b", 0)),
         ("git#1A2B3C4~1", mapped("git", "1a2b3c4", 1)),
         (&format!("git#{sha1}"), mapped("git", sha1, 0)),
-        (&format!("svn-main#{longest_id}"), mapped("svn-main", &longest_id, 0)),
+        (
+            &format!("svn-main#{longest_id}"),
+            mapped("svn-main", &longest_id, 0),
+        ),
         ("a.b_c-d#0000", mapped("a.b_c-d", "0000", 0)),
         ("refs#abcd", mapped("refs", "abcd", 0)),
     ] {
@@ -130,7 +139,13 @@ fn accepted_revisions() {
 #[test]
 fn refused_revisions_say_where_and_what_was_expected() {
     let long = "a".repeat(65);
-    let long_name = ["a".repeat(64), "b".repeat(63), "c".repeat(63), "d".repeat(63)].join("/");
+    let long_name = [
+        "a".repeat(64),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(63),
+    ]
+    .join("/");
     let long_part = format!("x/{}", "c".repeat(65));
     let long_source = format!("{}#abcd", "s".repeat(65));
     let long_id = format!("git#{}", "f".repeat(129));
@@ -335,7 +350,15 @@ fn a_refusal_is_the_failure_invalid_revision() {
     );
     // The hint gives every form, with an example of each.
     let hint = failure.hint.unwrap();
-    for form in ["@~2", "1a2b3c4d", "main", "ref#main", "tag#v1.0", "git#1a2b3c4", "urd help revisions"] {
+    for form in [
+        "@~2",
+        "1a2b3c4d",
+        "main",
+        "ref#main",
+        "tag#v1.0",
+        "git#1a2b3c4",
+        "urd help revisions",
+    ] {
         assert!(hint.contains(form), "{form}: {hint}");
     }
     assert_eq!(revision::revision("@~2"), Ok(at(2)));

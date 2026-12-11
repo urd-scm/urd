@@ -84,7 +84,8 @@ struct Fixture {
 /// The changeset on `parent` imported from the commit `id`: its id kept under
 /// `import.git.sha1`, as an import keeps it.
 fn imported(parent: ChangesetId, id: &SourceId) -> (ChangesetId, Vec<u8>) {
-    let (_, bytes, _) = history::encode(&[parent], &Files::new(), &Files::new(), &Meta::message("i"));
+    let (_, bytes, _) =
+        history::encode(&[parent], &Files::new(), &Files::new(), &Meta::message("i"));
     let mut changeset = Changeset::from_bytes(&bytes).unwrap();
     changeset.extra = BTreeMap::from([(
         "import.git.sha1".to_owned(),
@@ -99,17 +100,17 @@ fn imported(parent: ChangesetId, id: &SourceId) -> (ChangesetId, Vec<u8>) {
 
 /// Makes the repository of these tests at `/w`.
 async fn fixture(env: &SimEnv) -> Fixture {
-    let w = PathBuf::from("/w");
-    init(env, &w).await;
-    let opened = repo::open(env, &Location::of_top(w.clone()))
+    let top = PathBuf::from("/w");
+    init(env, &top).await;
+    let opened = repo::open(env, &Location::of_top(top.clone()))
         .await
         .unwrap();
     let api = &opened.engine;
     let mut c = history::line(api, None, 3).await;
-    let i = git_id(&[0x12, 0x34], 0x56);
-    let (top, bytes) = imported(c[2], &i);
+    let tip_id = git_id(&[0x12, 0x34], 0x56);
+    let (tip, bytes) = imported(c[2], &tip_id);
     history::create(api, vec![bytes]).await;
-    c.push(top);
+    c.push(tip);
 
     let forward = RefRules::default();
     let anywhere = RefRules {
@@ -176,7 +177,7 @@ async fn fixture(env: &SimEnv) -> Fixture {
         .unwrap();
     api.map_ids(
         &source("git"),
-        vec![(a.clone(), c[0]), (b.clone(), c[1]), (i.clone(), c[3])],
+        vec![(a.clone(), c[0]), (b.clone(), c[1]), (tip_id.clone(), c[3])],
     )
     .await
     .unwrap();
@@ -191,7 +192,7 @@ async fn fixture(env: &SimEnv) -> Fixture {
         c,
         a,
         b,
-        i,
+        i: tip_id,
         hex,
         free,
     }
@@ -221,14 +222,29 @@ fn document(ran: &Ran) -> Value {
 /// The changeset a `urd show --json` names.
 fn shown(ran: &Ran) -> String {
     assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
-    document(ran)["changeset"]["id"].as_str().unwrap().to_owned()
+    document(ran)["changeset"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 #[test]
 fn a_name_is_a_ref_else_a_tag_and_each_form_names_one() {
     let texts = [
-        "main", "ref#main", "dev", "v1", "tag#v1", "v0", "ref#both", "tag#both",
-        "release/1.0", "main~1", "v1~1", "ref#both~0", "tag#both~1", "release/1.0~1",
+        "main",
+        "ref#main",
+        "dev",
+        "v1",
+        "tag#v1",
+        "v0",
+        "ref#both",
+        "tag#both",
+        "release/1.0",
+        "main~1",
+        "v1~1",
+        "ref#both~0",
+        "tag#both~1",
+        "release/1.0~1",
     ];
     let (fixture, ran) = in_fixture(move |_| {
         texts
@@ -238,8 +254,8 @@ fn a_name_is_a_ref_else_a_tag_and_each_form_names_one() {
     });
     let c: Vec<String> = fixture.c.iter().map(ToString::to_string).collect();
     let expected = [
-        &c[3], &c[3], &c[1], &c[1], &c[1], &c[0], &c[0], &c[1], &c[1], &c[2], &c[0], &c[0],
-        &c[0], &c[0],
+        &c[3], &c[3], &c[1], &c[1], &c[1], &c[0], &c[0], &c[1], &c[1], &c[2], &c[0], &c[0], &c[0],
+        &c[0],
     ];
     for ((text, ran), expected) in texts.iter().zip(&ran).zip(expected) {
         assert_eq!(&shown(ran), expected, "{text}");
@@ -298,7 +314,11 @@ fn hex_digits_that_name_a_ref_and_start_an_id_are_refused_with_every_form() {
             words(&["show", &format!("ref#{}", fixture.hex), "--json"]),
             // Hex digits that start no id name the ref.
             words(&["show", &fixture.free, "--json"]),
-            words(&["show", &format!("{}~1", fixture.hex.to_uppercase()), "--json"]),
+            words(&[
+                "show",
+                &format!("{}~1", fixture.hex.to_uppercase()),
+                "--json",
+            ]),
         ]
     });
     let c1 = fixture.c[1].to_string();
@@ -306,7 +326,9 @@ fn hex_digits_that_name_a_ref_and_start_an_id_are_refused_with_every_form() {
     let hex = &fixture.hex;
     assert_eq!(
         document["message"],
-        format!("ambiguous revision `{hex}`: a ref has that name, and it starts the id of a changeset")
+        format!(
+            "ambiguous revision `{hex}`: a ref has that name, and it starts the id of a changeset"
+        )
     );
     assert_eq!(
         document["hint"],
@@ -333,11 +355,15 @@ fn hex_digits_that_name_a_ref_and_start_an_id_are_refused_with_every_form() {
 #[test]
 fn a_commit_of_a_source_by_its_id_there() {
     let (fixture, ran) = in_fixture(|fixture| {
-        let (a, b, i) = (fixture.a.to_string(), fixture.b.to_string(), fixture.i.to_string());
+        let (a, b, i) = (
+            fixture.a.to_string(),
+            fixture.b.to_string(),
+            fixture.i.to_string(),
+        );
         vec![
             words(&["show", &format!("git#{a}"), "--json"]),
             words(&["show", &format!("git#{}", &b[..7]), "--json"]),
-            words(&["show", &format!("git#{}", &i[..4].to_uppercase()), "--json"]),
+            words(&["show", &format!("git#{}", i[..4].to_uppercase()), "--json"]),
             words(&["show", &format!("other#{}", &a[..4]), "--json"]),
             words(&["show", &format!("git#{}~2", &i[..8]), "--json"]),
             words(&["show", &format!("git#{}~1", &b[..5]), "--json"]),
@@ -430,10 +456,12 @@ fn a_name_that_is_neither_a_ref_nor_a_tag() {
 #[test]
 fn what_is_not_a_revision_is_refused_before_anything_is_looked_for() {
     let (_, ran) = in_fixture(|_| {
-        ["ref#", "#x", "git#", "git#abc", "Main", "maIn", "ref#Main", "a..b"]
-            .iter()
-            .map(|text| words(&["show", text, "--json"]))
-            .collect()
+        [
+            "ref#", "#x", "git#", "git#abc", "Main", "maIn", "ref#Main", "a..b",
+        ]
+        .iter()
+        .map(|text| words(&["show", text, "--json"]))
+        .collect()
     });
     let at: Vec<(Value, Value)> = ran
         .iter()
@@ -442,10 +470,16 @@ fn what_is_not_a_revision_is_refused_before_anything_is_looked_for() {
             (details["position"].clone(), details["expected"].clone())
         })
         .collect();
-    let positions: Vec<u64> = at.iter().map(|(position, _)| position.as_u64().unwrap()).collect();
+    let positions: Vec<u64> = at
+        .iter()
+        .map(|(position, _)| position.as_u64().unwrap())
+        .collect();
     assert_eq!(positions, [4, 0, 4, 7, 0, 2, 4, 2]);
     assert_eq!(at[0].1, "the name of a ref or a tag");
-    assert_eq!(at[1].1, "the name of a source, or `ref` or `tag`, before `#`");
+    assert_eq!(
+        at[1].1,
+        "the name of a source, or `ref` or `tag`, before `#`"
+    );
     assert_eq!(
         at[5].1,
         "a lowercase ASCII letter, a digit, `.`, `_`, `-` or `/`: a name has no upper case"
@@ -457,7 +491,9 @@ fn import_refuses_ref_and_tag_as_names_of_sources() {
     let (_, ran) = in_fixture(|_| {
         vec![
             words(&["import", "git", "/nowhere", "--source", "ref", "--json"]),
-            words(&["import", "verify", "git", "/nowhere", "--source", "tag", "--json"]),
+            words(&[
+                "import", "verify", "git", "/nowhere", "--source", "tag", "--json",
+            ]),
         ]
     });
     for (ran, kept) in ran.iter().zip(["ref", "tag"]) {
@@ -496,10 +532,11 @@ fn refs_are_listed_with_their_changesets_in_pages() {
         (fixture.free.clone(), c[0], "forward"),
     ];
     names.sort();
-    let text: String = names
+    let lines: Vec<String> = names
         .iter()
         .map(|(name, at, _)| format!("{}  {name}\n", short(*at)))
         .collect();
+    let text = lines.concat();
     assert_eq!(ran[0], support::answered(&text));
     let entries: Vec<Value> = names
         .iter()
@@ -526,11 +563,13 @@ fn refs_are_listed_with_their_changesets_in_pages() {
         document(&ran[3]),
         serde_json::json!({"schema": "urd.refs.v1", "refs": after_dev, "more": false})
     );
-    let two: String = text.lines().take(2).map(|line| format!("{line}\n")).collect();
-    assert_eq!(ran[4].out, two);
+    assert_eq!(ran[4].out, lines[..2].concat());
     assert_eq!(
         ran[4].err,
-        format!("warning: more refs follow: `--after {}` goes on\n", names[1].0)
+        format!(
+            "warning: more refs follow: `--after {}` goes on\n",
+            names[1].0
+        )
     );
     assert_eq!(ran[5].exit, Exit::Error);
 }
@@ -575,9 +614,11 @@ fn tags_are_listed_with_their_annotations_in_pages() {
         serde_json::json!({"schema": "urd.tags.v1", "tags": [both, v0, v1], "more": false})
     );
     // The schema and its keys in their order.
-    assert!(ran[1].out.starts_with(
-        "{\"schema\":\"urd.tags.v1\",\"tags\":[{\"name\":\"both\",\"changeset\":"
-    ));
+    assert!(
+        ran[1]
+            .out
+            .starts_with("{\"schema\":\"urd.tags.v1\",\"tags\":[{\"name\":\"both\",\"changeset\":")
+    );
     assert_eq!(
         document(&ran[2]),
         serde_json::json!({"schema": "urd.tags.v1", "tags": [v0], "more": true})
@@ -626,7 +667,11 @@ fn log_and_show_give_the_names_and_the_imported_id() {
                 serde_json::json!(["both", "v1"]),
                 Value::Null
             ),
-            (serde_json::json!(at_c0), serde_json::json!(["v0"]), Value::Null),
+            (
+                serde_json::json!(at_c0),
+                serde_json::json!(["v0"]),
+                Value::Null
+            ),
         ]
     );
     // The keys come after the fields of the changeset.
@@ -833,7 +878,8 @@ fn revisions_name_what_an_import_of_git_made() {
     assert_eq!(tags.len(), 3, "{}", ran[7].out);
     assert!(tags[0].ends_with("  v1"), "{}", ran[7].out);
     assert!(
-        tags[1].contains("  v2  ") && tags[1].ends_with("C O Mitter <committer@example.com>  version 2"),
+        tags[1].contains("  v2  ")
+            && tags[1].ends_with("C O Mitter <committer@example.com>  version 2"),
         "{}",
         ran[7].out
     );

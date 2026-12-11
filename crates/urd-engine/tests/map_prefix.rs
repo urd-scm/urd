@@ -67,8 +67,7 @@ async fn mapped<A: RepoApi>(
         .await
         .unwrap();
     let changesets = roots(api, from, i64::try_from(ids.len()).unwrap()).await;
-    let mut entries: Vec<(SourceId, ChangesetId)> =
-        ids.iter().cloned().zip(changesets).collect();
+    let mut entries: Vec<(SourceId, ChangesetId)> = ids.iter().cloned().zip(changesets).collect();
     for chunk in entries.chunks(MAX_ENTRIES) {
         api.map_ids(source, chunk.to_vec()).await.unwrap();
     }
@@ -132,13 +131,17 @@ async fn contract<A: RepoApi>(api: &A) {
         .unwrap();
 
     let texts: Vec<String> = [
-        "0", "00", "000", "0000", "00000", "0001", "7", "7f", "7fff", "8", "80", "800", "f",
-        "ff", "fff", "ffff", "fffe", "a", "ab", "abc", "abcd", "abcd0", "ac", "1", "e",
+        "0", "00", "000", "0000", "00000", "0001", "7", "7f", "7fff", "8", "80", "800", "f", "ff",
+        "fff", "ffff", "fffe", "a", "ab", "abc", "abcd", "abcd0", "ac", "1", "e",
     ]
     .iter()
     .map(|text| (*text).to_owned())
     .chain(ids.iter().map(ToString::to_string))
-    .chain(["ff".repeat(19) + "fe", "ff".repeat(20) + "0", "ab".repeat(64)])
+    .chain([
+        "ff".repeat(19) + "fe",
+        "ff".repeat(20) + "0",
+        "ab".repeat(64),
+    ])
     .collect();
     for text in &texts {
         let asked = prefix(text);
@@ -168,7 +171,8 @@ async fn contract<A: RepoApi>(api: &A) {
             .unwrap(),
         FoundMapped::One(whole, became)
     );
-    let FoundMapped::Several { first, more } = api.find_mapped_ids(&git, &prefix("ab")).await.unwrap()
+    let FoundMapped::Several { first, more } =
+        api.find_mapped_ids(&git, &prefix("ab")).await.unwrap()
     else {
         panic!("several ids start with ab");
     };
@@ -300,9 +304,12 @@ fn a_wrong_key_or_entry_of_the_map_is_damage() {
                 Vec::new(),
                 vec![
                     Write::Put(wrong.clone(), b"no".to_vec()),
-                    Write::Put(long.clone(), urd_engine::state::encode_mapped(
-                        ChangesetId::from_hash(Hash::from_bytes([9; 32])),
-                    )),
+                    Write::Put(
+                        long.clone(),
+                        urd_engine::state::encode_mapped(ChangesetId::from_hash(Hash::from_bytes(
+                            [9; 32],
+                        ))),
+                    ),
                 ],
             ))
             .await

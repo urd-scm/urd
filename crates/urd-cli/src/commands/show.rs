@@ -25,7 +25,6 @@ use urd_types::changeset::Changeset;
 use urd_types::id::ChangesetId;
 
 use crate::changeset::{self, ChangesetEntry, Shown};
-use crate::names::Names;
 use crate::cli::ShowArgs;
 use crate::commands::commit::short;
 use crate::commands::diff::{self, Asked};
@@ -33,6 +32,7 @@ use crate::commands::document_limit;
 use crate::commands::status::ChangeEntry;
 use crate::context::Context;
 use crate::failure::{Details, Failure};
+use crate::names::Names;
 use crate::output::{Document, Parts, Stop};
 use crate::repo::{self, engine_failure, store_dir};
 use crate::repository::Location;
@@ -155,10 +155,8 @@ async fn named<A: RepoApi>(
     args: &ShowArgs,
 ) -> Result<((ChangesetId, Changeset), Names), Failure> {
     let text = args.revision.as_deref().unwrap_or("@");
-    let (changeset, names) = tokio::join!(
-        changeset(api, location, text),
-        Names::read(api, location)
-    );
+    let (changeset, names) =
+        tokio::join!(changeset(api, location, text), Names::read(api, location));
     Ok((changeset?, names?))
 }
 

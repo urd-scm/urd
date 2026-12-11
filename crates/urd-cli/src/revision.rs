@@ -426,8 +426,7 @@ fn source_id(text: &str, offset: usize) -> Result<SourceIdPrefix, RevisionError>
             Expected::EndOfSourceId,
         ));
     }
-    text.parse()
-        .map_err(|_| refuse(offset, Expected::IdDigit))
+    text.parse().map_err(|_| refuse(offset, Expected::IdDigit))
 }
 
 /// Parses the revision at the start of `chars`, and returns it with how many characters it
