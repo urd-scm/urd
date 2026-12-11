@@ -784,7 +784,9 @@ impl<E: Env> Local<E> {
     /// why the repository stopped answering. Reads memory only.
     pub fn activity(&self) -> Activity {
         let stores = &self.inner.stores;
-        stores.counts.activity(stores.objects.activity())
+        stores
+            .counts
+            .activity(stores.objects.activity(), stores.meta.activity())
     }
 
     /// Fails once the repository is closed, or if it was opened for reading.
