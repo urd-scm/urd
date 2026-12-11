@@ -489,21 +489,22 @@ fn tag_bytes(object: Oid, kind: Kind, name: &str, tagger: bool, signed: bool) ->
     bytes.into_bytes()
 }
 
-/// Adds branches and tags to the history `commits` of `repo`, drawn from `seed`, and sets
-/// `HEAD` on a branch. Gives each reference made, by whole name, with the id it holds.
+/// Adds branches and tags to the history `commits` of `repo`, drawn from the seed
+/// `drawn_from`, and sets `HEAD` on a branch. Gives each reference made, by whole name, with
+/// the id it holds.
 pub fn references(
     scratch: &Scratch,
     repo: &Path,
     commits: &[Oid],
-    seed: u64,
+    drawn_from: u64,
     seen: &mut Seen,
 ) -> Vec<(String, Oid)> {
-    let mut rng = Rng::new(seed ^ 0x7a65);
+    let mut rng = Rng::new(drawn_from ^ 0x7a65);
     let mut references: BTreeMap<String, Oid> = BTreeMap::new();
     let pick = |rng: &mut Rng| commits[rng.below(commits.len())];
     // The last commit is always reached, so that every commit may be.
     references.insert("refs/heads/w".to_owned(), commits[commits.len() - 1]);
-    for _ in 0..1 + rng.below(3) {
+    for _ in 0..=rng.below(3) {
         let name = rng.pick(&REFERENCE_NAMES);
         if name.starts_with("deep") || name == "w" {
             continue;

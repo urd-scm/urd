@@ -96,7 +96,7 @@ async fn every_commit_and_reference_comes_over_and_is_proved_by_its_ids() {
         let (repo, commits) = make(&scratch, seed, &mut seen);
         references(&scratch, &repo, &commits, seed, &mut seen);
         let dir = scratch.path("urd");
-        let report = import_into(&dir, &repo, 1 + seed as usize % 3).await;
+        let report = import_into(&dir, &repo, 1 + usize::try_from(seed).unwrap() % 3).await;
         assert_eq!(report.commits.imported, report.commits.walked);
         assert_eq!(report.commits.verified, report.commits.walked);
 

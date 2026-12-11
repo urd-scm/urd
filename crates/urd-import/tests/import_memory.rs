@@ -65,16 +65,15 @@ fn of_all(repo: &MemoryRepository) -> Import {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_history_comes_over_whole_with_its_ids_its_trees_and_its_references() {
     for seed in 0..8 {
-        let history = memory_history(seed, 30 + 5 * seed as usize);
+        let n = usize::try_from(seed).unwrap();
+        let history = memory_history(seed, 30 + 5 * n);
         let proposal = proposal(&history.repo);
         let walked = reached(&history.repo, &proposal);
         let api = memory_api().await;
         let report = run(
             &history.repo,
             &api,
-            of_all(&history.repo)
-                .with_batch(7)
-                .with_readers(1 + seed as usize % 3),
+            of_all(&history.repo).with_batch(7).with_readers(1 + n % 3),
         )
         .await
         .unwrap();
@@ -513,7 +512,7 @@ async fn a_broken_tree_fails_by_default_and_is_reported_not_verifiable_when_kept
     let report = run(&repo, &api, kept).await.unwrap();
     assert_eq!(report.not_verifiable.len(), 1);
     assert_eq!(report.not_verifiable[0].commit, first);
-    assert!(!report.not_verifiable[0].broken.is_empty());
+    assert_ne!(report.not_verifiable[0].broken, []);
     // The next commit's tree is whole: it verifies.
     assert_eq!(report.commits.verified, 1);
     assert_eq!(report.not_verified, []);
