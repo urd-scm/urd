@@ -107,11 +107,9 @@ impl fmt::Display for Unnamed {
             Self::Symbolic => f.write_str("it is symbolic: Urd's refs name changesets only"),
             Self::NotUtf8 => f.write_str("its name is not UTF-8"),
             Self::Invalid(error) => write!(f, "{error}"),
-            Self::Taken { by } => write!(
-                f,
-                "its name is given to {}, which `HEAD` names",
-                Shown(by)
-            ),
+            Self::Taken { by } => {
+                write!(f, "its name is given to {}, which `HEAD` names", Shown(by))
+            }
             Self::Clash { with } => write!(
                 f,
                 "its name would be a directory of the name {with}, or below it"
@@ -163,11 +161,11 @@ pub fn propose(references: &[Reference], head: &Head) -> Proposal {
     }
     let mut given: [BTreeSet<String>; 2] = [BTreeSet::new(), BTreeSet::new()];
     for (set, name, reference) in candidates {
-        let (names, named) = match set {
+        let (taken, named) = match set {
             Set::Refs => (&mut given[0], &mut proposal.refs),
             Set::Tags => (&mut given[1], &mut proposal.tags),
         };
-        let why = if names.contains(name.as_str()) {
+        let why = if taken.contains(name.as_str()) {
             Some(Unnamed::Taken {
                 by: named
                     .iter()
@@ -176,20 +174,19 @@ pub fn propose(references: &[Reference], head: &Head) -> Proposal {
                     .unwrap_or_default(),
             })
         } else {
-            clash(names, &name).map(|with| Unnamed::Clash { with })
+            clash(taken, &name).map(|with| Unnamed::Clash { with })
         };
-        match why {
-            Some(why) => proposal.skipped.push(Skipped {
+        if let Some(why) = why {
+            proposal.skipped.push(Skipped {
                 reference: reference.clone(),
                 why,
-            }),
-            None => {
-                names.insert(name.as_str().to_owned());
-                named.push(Named {
-                    name,
-                    reference: reference.clone(),
-                });
-            }
+            });
+        } else {
+            taken.insert(name.as_str().to_owned());
+            named.push(Named {
+                name,
+                reference: reference.clone(),
+            });
         }
     }
     proposal.refs.sort_by(|a, b| a.name.cmp(&b.name));

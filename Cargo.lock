@@ -1130,8 +1130,13 @@ version = "0.0.0"
 dependencies = [
  "proptest",
  "rustix",
+ "tokio",
  "urd-engine",
+ "urd-env",
  "urd-git",
+ "urd-local",
+ "urd-meta",
+ "urd-store",
  "urd-types",
 ]
 
