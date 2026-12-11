@@ -407,7 +407,10 @@ fn a_repair_that_the_disk_stops_fails_by_the_disk() {
         local.put(first.ty, first.id, first.bytes).await.unwrap();
         local.close().await.unwrap();
         let local = open(&env).await.unwrap();
-        for n in 2..8 {
+        // Enough objects that their entries outgrow the room the metadata store's file has
+        // to spare (the entries of sixty-two still fit): a full disk refuses only a write
+        // that makes a file grow.
+        for n in 2..200 {
             let object = Object::numbered(n, 300);
             local.put(object.ty, object.id, object.bytes).await.unwrap();
         }
