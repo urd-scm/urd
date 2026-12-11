@@ -9,7 +9,7 @@
 )]
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -68,6 +68,18 @@ impl Gates {
         while state.closed.contains(&id) {
             state = self.changed.wait(state).unwrap();
         }
+    }
+}
+
+/// Opens every gate once dropped: a test that fails while a reader waits at a gate ends,
+/// rather than wait for that reader as its runtime shuts down.
+struct OpenOnDrop(Arc<Gates>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed.clear();
+        self.0.changed.notify_all();
     }
 }
 
@@ -144,6 +156,7 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 async fn a_turn_given_to_a_run_while_the_reading_waits_to_send_comes_back() {
     let (repo, commits) = line(40);
     let gates = Arc::new(Gates::default());
+    let _opens = OpenOnDrop(Arc::clone(&gates));
     let reader = Gated {
         inner: repo.unchecked_reader().unwrap(),
         gates: Arc::clone(&gates),

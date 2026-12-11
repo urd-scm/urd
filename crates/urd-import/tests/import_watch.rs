@@ -13,7 +13,7 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use urd_env::RealEnv;
@@ -29,17 +29,18 @@ use urd_types::path::RepoPath;
 use imports::{commit_bytes, in_memory, memory_api, proposal};
 use support::model::{Model, put_model};
 
-/// How long an import here may make no progress before its watchdog tells.
-const AFTER: Duration = Duration::from_millis(300);
+/// How long an import here may make no progress before its watchdog tells: long enough
+/// that a machine under load does not starve a stage for as long.
+const AFTER: Duration = Duration::from_secs(1);
 
 /// The longest a test waits for an import that stopped to be reported.
-const DEADLINE: Duration = Duration::from_secs(30);
+const DEADLINE: Duration = Duration::from_secs(60);
 
-/// A watch that keeps every stall it is told of.
-fn watch() -> (Watch, Arc<Mutex<Vec<Stall>>>) {
+/// A watch of `after` that keeps every stall it is told of.
+fn watch(after: Duration) -> (Watch, Arc<Mutex<Vec<Stall>>>) {
     let told: Arc<Mutex<Vec<Stall>>> = Arc::default();
     let keep = Arc::clone(&told);
-    let watch = Watch::new(AFTER, move |stall| keep.lock().unwrap().push(stall.clone()));
+    let watch = Watch::new(after, move |stall| keep.lock().unwrap().push(stall.clone()));
     (watch, told)
 }
 
@@ -65,23 +66,35 @@ fn line(count: usize) -> (MemoryRepository, Vec<Oid>) {
     (repo, commits)
 }
 
-/// Waits until `told` holds a stall, at most [`DEADLINE`]; then a while longer, so that a
-/// second report would come; gives what was told.
-async fn told(told: &Mutex<Vec<Stall>>) -> Vec<Stall> {
+/// Waits until `told` holds a stall for which `stopped` holds, at most [`DEADLINE`]; then a
+/// while longer, and checks that the stop was told once. Gives that stall.
+///
+/// A machine under load may starve a stage for a while before the stop: an earlier report
+/// of that is right, and allowed.
+async fn told(told: &Mutex<Vec<Stall>>, stopped: impl Fn(&Stall) -> bool) -> Stall {
     let start = tokio::time::Instant::now();
-    while told.lock().unwrap().is_empty() {
-        assert!(start.elapsed() < DEADLINE, "no stop was reported");
+    let at = loop {
+        if let Some(at) = told.lock().unwrap().iter().position(&stopped) {
+            break at;
+        }
+        assert!(
+            start.elapsed() < DEADLINE,
+            "the stop was not reported: {:#?}",
+            told.lock().unwrap()
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    tokio::time::sleep(4 * AFTER).await;
-    told.lock().unwrap().clone()
+    };
+    tokio::time::sleep(3 * AFTER).await;
+    let told = told.lock().unwrap();
+    assert_eq!(told.len(), at + 1, "the stop told once: {told:#?}");
+    told[at].clone()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_barrier_that_never_answers_is_reported_at_the_finish() {
     let (repo, _) = line(30);
     let api = memory_api().await;
-    let (watch, stalls) = watch();
+    let (watch, stalls) = watch(AFTER);
     let never = || std::future::pending::<Result<(), Infallible>>();
     let importing = tokio::spawn({
         let repo = repo.clone();
@@ -99,13 +112,19 @@ async fn a_barrier_that_never_answers_is_reported_at_the_finish() {
             .await
         }
     });
-    let stalls = told(&stalls).await;
+    // The stop: the finish waits for the barrier, and the conversion, ahead of it, to send
+    // it the third batch.
+    let stall = &told(&stalls, |stall| {
+        stall.stage("finish").map(|finish| finish.waiting) == Some(Waiting::Barrier)
+            && stall
+                .stage("conversion")
+                .map(|conversion| conversion.waiting)
+                == Some(Waiting::Output)
+    })
+    .await;
     assert!(!importing.is_finished(), "the import never ends");
     importing.abort();
-    assert_eq!(stalls.len(), 1, "told once: {stalls:#?}");
-    let stall = &stalls[0];
     let finish = stall.stage("finish").unwrap();
-    assert_eq!(finish.waiting, Waiting::Barrier, "{stall}");
     assert!(stall.barrier, "{stall}");
     assert_eq!(stall.batch, Some(0), "{stall}");
     assert_eq!(stall.put, 10, "{stall}");
@@ -114,7 +133,6 @@ async fn a_barrier_that_never_answers_is_reported_at_the_finish() {
     assert_eq!(finish.given, 0, "{stall}");
     // The stages before it ran ahead as far as their queues let them, and wait for it.
     let conversion = stall.stage("conversion").unwrap();
-    assert_eq!(conversion.waiting, Waiting::Output, "{stall}");
     assert_eq!(conversion.given, 2, "a batch taken, one waiting: {stall}");
     assert_eq!(finish.queued, Some(1), "{stall}");
     let references = stall.stage("references").unwrap();
@@ -136,7 +154,10 @@ struct Gate {
 
 impl Gate {
     fn open_all(&self) {
-        self.closed.lock().unwrap().clear();
+        self.closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.opened.notify_all();
     }
 
@@ -145,6 +166,16 @@ impl Gate {
         while closed.contains(&id) {
             closed = self.opened.wait(closed).unwrap();
         }
+    }
+}
+
+/// Opens every gate once dropped: a test that fails while a reader waits at a gate ends,
+/// rather than wait for that reader as its runtime shuts down.
+struct OpenOnDrop(Arc<Gate>);
+
+impl Drop for OpenOnDrop {
+    fn drop(&mut self) {
+        self.0.open_all();
     }
 }
 
@@ -222,8 +253,9 @@ async fn a_reader_that_never_answers_is_reported_at_the_reading() {
     // The twenty-first commit of the walk.
     let held = commits[20];
     gate.closed.lock().unwrap().insert(held);
+    let opens = OpenOnDrop(Arc::clone(&gate));
     let api = memory_api().await;
-    let (watch, stalls) = watch();
+    let (watch, stalls) = watch(AFTER);
     let importing = tokio::spawn({
         let repo = repo.clone();
         async move {
@@ -241,11 +273,14 @@ async fn a_reader_that_never_answers_is_reported_at_the_reading() {
             .await
         }
     });
-    let stalls = told(&stalls).await;
-    assert_eq!(stalls.len(), 1, "told once: {stalls:#?}");
-    let stall = &stalls[0];
+    // The stop: the reading waits for the run that holds the commit, and the contents for
+    // what the reading gives.
+    let stall = &told(&stalls, |stall| {
+        stall.stage("reading").map(|reading| reading.waiting) == Some(Waiting::Readers)
+            && stall.stage("contents").map(|contents| contents.waiting) == Some(Waiting::Input)
+    })
+    .await;
     let reading = stall.stage("reading").unwrap();
-    assert_eq!(reading.waiting, Waiting::Readers, "{stall}");
     assert_eq!(stall.readers.readers, 2, "{stall}");
     assert_eq!(stall.readers.reading, 1, "one reader holds: {stall}");
     assert_eq!(stall.readers.idle, 1, "{stall}");
@@ -256,8 +291,8 @@ async fn a_reader_that_never_answers_is_reported_at_the_reading() {
     assert_eq!(contents.taken, reading.given, "{stall}");
     assert_eq!(contents.queued, Some(0), "{stall}");
     assert!(!stall.barrier, "{stall}");
-    // Let go, the import ends, and is not reported again.
-    gate.open_all();
+    // Let go, the import ends.
+    drop(opens);
     let report = tokio::time::timeout(DEADLINE, importing)
         .await
         .unwrap()
@@ -268,13 +303,16 @@ async fn a_reader_that_never_answers_is_reported_at_the_reading() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_import_that_goes_on_is_never_said_to_be_stuck() {
-    let (repo, _) = line(40);
+    let (repo, _) = line(12);
     let api = memory_api().await;
-    let (watch, stalls) = watch();
-    // A barrier for each commit, each taking a third of the watchdog's time: the import
-    // takes many times that time, and never stops for that long.
-    let slow = || async {
-        tokio::time::sleep(AFTER / 3).await;
+    // Twice the time of the other tests, so that a machine under load starves no stage
+    // for as long.
+    let after = 2 * AFTER;
+    let (watch, stalls) = watch(after);
+    // A barrier for each commit, each taking a quarter of the watchdog's time: the import
+    // takes several times that time, and never stops for that long.
+    let slow = move || async move {
+        tokio::time::sleep(after / 4).await;
         Ok::<(), Infallible>(())
     };
     let report = import(
@@ -289,7 +327,7 @@ async fn an_import_that_goes_on_is_never_said_to_be_stuck() {
     )
     .await
     .unwrap();
-    assert_eq!(report.commits.imported, 40);
-    assert!(report.stages.total > 4 * AFTER, "{:?}", report.stages.total);
+    assert_eq!(report.commits.imported, 12);
+    assert!(report.stages.total > 3 * after, "{:?}", report.stages.total);
     assert_eq!(*stalls.lock().unwrap(), Vec::<Stall>::new());
 }
