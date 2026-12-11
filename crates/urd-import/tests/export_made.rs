@@ -552,6 +552,72 @@ async fn the_stream_of_a_small_history_byte_for_byte() {
     assert_eq!(String::from_utf8(stream).unwrap(), expected);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tagger_made_in_urd_is_written_in_whole_seconds_with_the_sign_of_its_zone() {
+    // A tag's tagger is written from its fields: its time in the second that holds it,
+    // before 1970 too, and a zone of 0 as `+0000`, as git writes UTC.
+    let api = memory_api().await;
+    let ada = Person {
+        name: "Ada".to_owned(),
+        email: "ada@example.com".to_owned(),
+    };
+    let mut first = Changeset::new(
+        ada.clone(),
+        Timestamp {
+            millis: 1_000,
+            offset_minutes: 0,
+        },
+    );
+    first.message = "first\n".to_owned();
+    let (bytes, first_id) = encoded(&first);
+    api.put_changesets(vec![bytes]).await.unwrap();
+    api.make_ref(
+        &RefName::new("main").unwrap(),
+        first_id,
+        RefRules::default(),
+    )
+    .await
+    .unwrap();
+    for (name, millis, offset_minutes) in [("utc", -1_500, 0), ("west", 1_999, -90)] {
+        api.make_tag(
+            &RefName::new(name).unwrap(),
+            Tag {
+                changeset: first_id,
+                annotation: Some(Annotation {
+                    tagger: Some(Tagger {
+                        person: ada.clone(),
+                        time: Timestamp {
+                            millis,
+                            offset_minutes,
+                        },
+                    }),
+                    message: format!("{name}\n"),
+                    extra: BTreeMap::new(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let export = Export::new()
+        .with_ref(RefName::new("main").unwrap())
+        .with_tag(RefName::new("utc").unwrap())
+        .with_tag(RefName::new("west").unwrap());
+    let (_, stream) = export_bytes(&api, &export).await;
+    let stream = String::from_utf8(stream).unwrap();
+    let taggers: Vec<&str> = stream
+        .lines()
+        .filter(|line| line.starts_with("tagger "))
+        .collect();
+    assert_eq!(
+        taggers,
+        [
+            "tagger Ada <ada@example.com> -2 +0000",
+            "tagger Ada <ada@example.com> 1 -0130",
+        ]
+    );
+}
+
 /// The report and the stream of `export_` of `api`.
 async fn export_bytes<A: RepoApi>(
     api: &A,
