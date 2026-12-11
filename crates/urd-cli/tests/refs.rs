@@ -793,9 +793,18 @@ fn the_names_are_read_once_per_command_and_every_page_of_them() {
     });
     assert_eq!(logged.history, 3, "{logged:?}");
     // Six refs and three tags, in pages of two.
-    assert_eq!((logged.refs, logged.tags), (3, 2), "{logged:?}");
+    // The tags as names and changesets only, never the full question.
+    assert_eq!(
+        (logged.refs, logged.tag_changesets, logged.tags),
+        (3, 2, 0),
+        "{logged:?}"
+    );
     assert_eq!((logged.reference, logged.tag), (0, 0), "{logged:?}");
-    assert_eq!((showed.refs, showed.tags), (3, 2), "{showed:?}");
+    assert_eq!(
+        (showed.refs, showed.tag_changesets, showed.tags),
+        (3, 2, 0),
+        "{showed:?}"
+    );
     // The names of the last page of tags are given too.
     assert!(out.contains("tag: v1)"), "{out}");
     assert!(out.contains("tag: v0)"), "{out}");
@@ -815,12 +824,12 @@ fn a_repository_with_no_refs_asks_one_empty_page_of_each() {
     });
     assert_eq!(logged.history, 3, "{logged:?}");
     assert_eq!(
-        (logged.refs, logged.tags, logged.reference, logged.tag),
+        (logged.refs, logged.tag_changesets, logged.reference, logged.tag),
         (1, 1, 0, 0),
         "{logged:?}"
     );
     assert_eq!(
-        (showed.refs, showed.tags, showed.reference, showed.tag),
+        (showed.refs, showed.tag_changesets, showed.reference, showed.tag),
         (1, 1, 0, 0),
         "{showed:?}"
     );

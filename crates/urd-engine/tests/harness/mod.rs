@@ -887,6 +887,47 @@ async fn check_questions<M: MetaBackend>(
         record.stats.questions += 1;
         record.stats.pages += pages;
     }
+    check_tag_changesets(engine, state, record, size).await
+}
+
+/// Checks that the tags as names and changesets, read in pages of `size`, are those of the
+/// state read whole.
+async fn check_tag_changesets<M: MetaBackend>(
+    engine: &Engine<SimEnv, Local<SimEnv>, M>,
+    state: &State,
+    record: &Shared,
+    size: usize,
+) -> bool {
+    let expected: Vec<(String, ChangesetId)> = state
+        .tags
+        .iter()
+        .map(|(name, tag)| (name.clone(), tag.changeset))
+        .collect();
+    let mut found = Vec::new();
+    let mut after: Option<urd_engine::RefName> = None;
+    loop {
+        let page = match engine.tag_changesets(after.as_ref(), size).await {
+            Ok(page) => page,
+            Err(error) => return question_failed(record, "a page of tags", &error),
+        };
+        found.extend(
+            page.tags
+                .iter()
+                .map(|(name, changeset)| (name.to_string(), *changeset)),
+        );
+        match page.tags.last() {
+            Some((last, _)) if page.more && found.len() <= expected.len() => {
+                after = Some(last.clone());
+            }
+            _ => break,
+        }
+    }
+    if found != expected {
+        lock(record).violation(format!(
+            "the tags as changesets, in pages of {size}: {found:?}, not {expected:?}"
+        ));
+        return false;
+    }
     true
 }
 

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, Failure, FilesPage, Found, FoundMapped, HistoryPage,
     Listing, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagsPage, Workspace, WorkspaceName,
+    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceName,
 };
 use urd_meta::MetaError;
 use urd_types::Hash;
@@ -71,6 +71,7 @@ pub struct Calls {
     pub refs: u64,
     pub tag: u64,
     pub tags: u64,
+    pub tag_changesets: u64,
     pub declaration: u64,
     pub find_mapped_ids: u64,
 }
@@ -367,6 +368,15 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
     async fn tags(&self, after: Option<&RefName>, limit: usize) -> Result<TagsPage, Error> {
         self.count(|calls| calls.tags += 1);
         self.inner.tags(after, self.page(limit)).await
+    }
+
+    async fn tag_changesets(
+        &self,
+        after: Option<&RefName>,
+        limit: usize,
+    ) -> Result<TagChangesetsPage, Error> {
+        self.count(|calls| calls.tag_changesets += 1);
+        self.inner.tag_changesets(after, self.page(limit)).await
     }
 
     async fn declaration(&self, source: &SourceName) -> Result<Option<Hash>, Error> {
