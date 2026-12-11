@@ -250,6 +250,7 @@ macro_rules! planted {
     }};
 }
 
+mod activity;
 mod error;
 mod layout;
 mod lock;
@@ -271,6 +272,7 @@ use urd_types::Hash;
 use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::object::ObjectType;
 
+pub use activity::{Activity, BarrierDoing};
 pub use error::{CallError, OpenError};
 pub use layout::{
     FORMAT_DRAFT, FORMAT_FILE, FORMAT_MARK, INTENT_FILE, LOCK_FILE, META_DIR, OBJECTS_DIR,
@@ -332,6 +334,8 @@ struct Stores<E: Env> {
     gate: Arc<RwLock<()>>,
     /// The options, for their deliberate bug.
     options: Options,
+    /// What the puts and the barriers are doing.
+    counts: Arc<activity::Counts>,
 }
 
 impl<E: Env> Stores<E> {
@@ -343,6 +347,7 @@ impl<E: Env> Stores<E> {
             defer: writing && options.defers(),
             gate: Arc::new(RwLock::new(())),
             options: options.clone(),
+            counts: Arc::default(),
         }
     }
 
@@ -444,12 +449,22 @@ impl<E: Env> Stores<E> {
         if !self.defer {
             return Ok(());
         }
+        self.counts.barrier_asked();
+        let made = self.make_durable().await;
+        self.counts.barrier_answered();
+        made
+    }
+
+    /// The barrier of stores that defer.
+    async fn make_durable(&self) -> Result<(), StoreError> {
         let _shut = self.gate.write().await;
+        self.counts.barrier(BarrierDoing::Objects);
         if planted!(self.options, MetaBeforeObjects) {
             self.meta.barrier().await.map_err(meta_failed)?;
             return self.objects.sync().await.map_err(objects_failed);
         }
         self.sync_objects().await?;
+        self.counts.barrier(BarrierDoing::Meta);
         self.meta.barrier().await.map_err(meta_failed)
     }
 
@@ -764,6 +779,14 @@ impl<E: Env> Local<E> {
         self.inner.stores.barrier().await
     }
 
+    /// What the repository's puts and barriers, and its store of objects' writer and
+    /// indexer, were asked and did, and what each waits on: for a caller that wants to say
+    /// why the repository stopped answering. Reads memory only.
+    pub fn activity(&self) -> Activity {
+        let stores = &self.inner.stores;
+        stores.counts.activity(stores.objects.activity())
+    }
+
     /// Fails once the repository is closed, or if it was opened for reading.
     fn check_writable(&self) -> Result<(), StoreError> {
         self.check_open()?;
@@ -846,11 +869,13 @@ impl<E: Env> ObjectBackend for Local<E> {
         // answered after the barrier synced the objects could be named by a transaction it
         // then makes durable.
         let passes = stores.defer && !planted!(stores.options, PutsPassBarrier);
+        let mut putting = stores.counts.put();
         let _passing = if passes {
             Some(stores.gate.read().await)
         } else {
             None
         };
+        putting.passed();
         match stores.objects.put(id, ty.tag(), &bytes).await {
             Ok(urd_segstore::Put::Stored) => Ok(Put::Stored),
             Ok(urd_segstore::Put::AlreadyPresent) => Ok(Put::AlreadyThere),

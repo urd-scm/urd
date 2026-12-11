@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use support::{Machine, Object, mark, repo};
 use urd_env::sim::{CrashMode, DiskFaults, SimEnv};
-use urd_local::{Bug, Local, Options};
+use urd_local::{BarrierDoing, Bug, Local, Options};
 use urd_meta::{MetaBackend, Txn, Write};
 use urd_store::{ObjectBackend, Stored};
 
@@ -136,6 +136,35 @@ async fn found(local: &Local<SimEnv>, objects: &[Object], first: u64) -> Vec<(bo
         found.push((stored.is_some(), record.is_some()));
     }
     found
+}
+
+#[test]
+fn the_activity_counts_the_barriers_and_the_puts_of_the_store_of_objects() {
+    let objects: Vec<Object> = (0..4).map(|n| Object::numbered(n, 400)).collect();
+    let mut machine = Machine::new(4);
+    machine.run(move |env| async move {
+        let local = init(&env).await;
+        write(&local, &objects, 0).await;
+        let written = local.activity();
+        assert_eq!((written.puts_at_gate, written.puts_in), (0, 0), "{written}");
+        assert_eq!(written.objects.puts_answered, 4, "{written}");
+        assert_eq!(written.barrier, BarrierDoing::None, "{written}");
+        local.barrier().await.unwrap();
+        local.barrier().await.unwrap();
+        let synced = local.activity();
+        assert_eq!(
+            (synced.barriers_asked, synced.barriers_answered),
+            (2, 2),
+            "{synced}"
+        );
+        assert_eq!(synced.barrier, BarrierDoing::None, "{synced}");
+        assert_eq!(
+            (synced.objects.syncs_asked, synced.objects.syncs_answered),
+            (2, 2),
+            "{synced}"
+        );
+        local.close().await.unwrap();
+    });
 }
 
 #[test]
