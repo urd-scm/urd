@@ -498,16 +498,8 @@ async fn walk<B: ObjectBackend>(
     cache: Option<&GitIdCache>,
 ) -> Result<Result<Oid, NoGitTree>, DeriveError> {
     let plain = kept.is_empty();
-    if plain {
-        if let Some(id) = cache.and_then(|cache| cache.tree(root)) {
-            return Ok(Ok(id));
-        }
-        if let Some(id) = recorded(store, root).await? {
-            if let Some(cache) = cache {
-                cache.learn(&[], &[(root, id)]);
-            }
-            return Ok(Ok(id));
-        }
+    if plain && let Some(id) = known(store, root, cache).await? {
+        return Ok(Ok(id));
     }
     // The directory being made, and those above it, the root first.
     let mut top = match frame(store, kept, Vec::new(), None, Some(root), plain, cache).await? {
@@ -911,6 +903,23 @@ fn write(mut entries: Vec<GitEntry<'_>>) -> Vec<u8> {
         bytes.extend_from_slice(entry.id.as_bytes());
     }
     bytes
+}
+
+/// Git's id of the plain directory `tree`, if `cache` holds it or it has a record, which
+/// the cache then learns.
+async fn known<B: ObjectBackend>(
+    store: &B,
+    tree: TreeId,
+    cache: Option<&GitIdCache>,
+) -> Result<Option<Oid>, DeriveError> {
+    if let Some(id) = cache.and_then(|cache| cache.tree(tree)) {
+        return Ok(Some(id));
+    }
+    let found = recorded(store, tree).await?;
+    if let (Some(cache), Some(id)) = (cache, found) {
+        cache.learn(&[], &[(tree, id)]);
+    }
+    Ok(found)
 }
 
 /// The git id the record of the directory `tree` holds, if it has one.

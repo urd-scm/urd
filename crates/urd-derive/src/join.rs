@@ -136,11 +136,14 @@ mod tests {
 
     use super::join_all;
 
+    /// Where a future keeps the waker of its last poll.
+    type Kept = Rc<Cell<Option<Waker>>>;
+
     /// A future that ends once it is let go, and counts its polls.
     struct Held {
         gone: Rc<Cell<bool>>,
         polls: Rc<Cell<usize>>,
-        waker: Rc<Cell<Option<Waker>>>,
+        waker: Kept,
     }
 
     impl Future for Held {
@@ -160,7 +163,7 @@ mod tests {
     fn futures_that_end_one_at_a_time_cost_a_poll_each() {
         let count = 200;
         let polls = Rc::new(Cell::new(0));
-        let held: Vec<(Rc<Cell<bool>>, Rc<Cell<Option<Waker>>>)> = (0..count)
+        let held: Vec<(Rc<Cell<bool>>, Kept)> = (0..count)
             .map(|_| (Rc::new(Cell::new(false)), Rc::new(Cell::new(None))))
             .collect();
         let futures = held.iter().map(|(gone, waker)| Held {
@@ -184,8 +187,7 @@ mod tests {
     #[test]
     fn outputs_come_in_the_order_of_the_futures_whatever_order_they_end_in() {
         let gates: Vec<Rc<Cell<bool>>> = (0..5).map(|_| Rc::new(Cell::new(false))).collect();
-        let wakers: Vec<Rc<Cell<Option<Waker>>>> =
-            (0..5).map(|_| Rc::new(Cell::new(None))).collect();
+        let wakers: Vec<Kept> = (0..5).map(|_| Rc::new(Cell::new(None))).collect();
         let futures = gates
             .iter()
             .zip(&wakers)
