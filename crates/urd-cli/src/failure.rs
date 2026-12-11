@@ -56,7 +56,8 @@ pub enum Code {
     InvalidRevision,
     /// A revision names no changeset.
     UnknownRevision,
-    /// The digits of a revision start the ids of several changesets.
+    /// A revision names several changesets: its digits start the ids of several, or it is a
+    /// name of a ref and of a tag, or hex digits that are a name and start an id.
     AmbiguousRevision,
     /// A changeset has nothing at the path asked for.
     NoSuchPath,
@@ -309,8 +310,12 @@ pub enum Details {
         /// The revision, as it was written.
         text: String,
         /// Why it names nothing, as a word: `no-history` (`@` in a repository without
-        /// history), `no-match` (no changeset's id starts with its digits) or `past-root`
-        /// (its `~` goes back past the first changeset of its line of first parents).
+        /// history), `no-match` (no changeset's id starts with its digits), `no-name` (no
+        /// ref or tag has its name), `no-ref` and `no-tag` (no ref, no tag of the name after
+        /// `ref#` or `tag#`), `unknown-source` (nothing was imported from the source before
+        /// `#`), `not-mapped` (no commit imported from the source has an id that starts with
+        /// its digits) or `past-root` (its `~` goes back past the first changeset of its line
+        /// of first parents).
         reason: &'static str,
         /// Of `past-root`: the changeset that the `~` counted back from.
         from: Option<String>,
@@ -319,10 +324,15 @@ pub enum Details {
     AmbiguousRevision {
         /// The revision, as it was written.
         text: String,
-        /// The first ids that its digits start, in the order of ids: at most ten.
+        /// The first ids that its digits start, in the order of ids: at most ten. Ids of
+        /// changesets, or for `source#id` the ids of the source's commits; none for a name
+        /// that is no hex digits.
         matches: Vec<String>,
         /// Whether more ids than these start with its digits.
         more: bool,
+        /// The revisions that name alone each ref and tag it may name: `ref#NAME`,
+        /// `tag#NAME`.
+        forms: Vec<String>,
     },
     /// Of `no-such-path`.
     NoSuchPath {
