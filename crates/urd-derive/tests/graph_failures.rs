@@ -117,9 +117,9 @@ fn whatever_call_fails_every_mapping_has_its_parents_and_a_retry_ends_the_work()
         }
         failures += 1;
     }
-    // Every call of the derivation failed in turn: each changeset read twice, the mappings
-    // of the parents and of the ancestors the records jump to, a dozen written. 70 counted.
-    assert!(failures >= 70, "{failures}");
+    // Every call of the derivation failed in turn: each changeset read once, the mappings
+    // of the parents and of the ancestors the records jump to, a dozen written. 47 counted.
+    assert!(failures >= 47, "{failures}");
 }
 
 #[test]

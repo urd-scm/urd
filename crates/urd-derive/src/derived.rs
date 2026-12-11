@@ -221,10 +221,16 @@ pub async fn derived<T: Derived, B: ObjectBackend>(
 ///
 /// It reads the mapping of `changeset`. If there is none, it walks from `changeset` to its
 /// parents, reading each changeset from the store, and stops at every ancestor that has a
-/// mapping. Then it derives each changeset it found, each once and after all its parents,
-/// and writes its mapping once the value's data is in the store. It holds the ids of the
-/// changesets found and of their parents, never a changeset's content, and never recurses
-/// once per changeset: a history of any length takes a small stack.
+/// mapping, whose value it keeps. Each changeset it found is derived once, as soon as its
+/// parents have their values, and its mapping written once the value's data is in the
+/// store; its value goes to the child the walk came from. So the changeset the walk read is
+/// the one derived, and a parent's mapping the walk read is the value given.
+///
+/// It never recurses once per changeset, and holds for each changeset waiting the ids of its
+/// parents; for the 64 nearest the changeset asked, besides, its content and the values of
+/// its parents found so far. A changeset past those is read again to be derived, and the
+/// mappings of its parents too. So a history of any length takes a small stack, and memory
+/// for a few changesets.
 ///
 /// # Errors
 ///
@@ -256,7 +262,53 @@ pub async fn derive_with<T: DerivedWith<H>, B: ObjectBackend, H: ?Sized + Sync>(
     derive_by::<T, B>(store, changeset, &With(help)).await
 }
 
+/// How many changesets a walk keeps the content of, with the values of their parents found:
+/// those nearest the changeset asked. One derived on its own, as a line is, a changeset at a
+/// time, needs one.
+const KEPT: usize = 64;
+
+/// One changeset whose value is not derived, waiting for its parents'.
+struct Pending<T> {
+    id: ChangesetId,
+    /// Its parents, in order.
+    parents: Vec<ChangesetId>,
+    /// The next parent to look at.
+    next: usize,
+    /// The changeset, as the walk read it; `None` past the first [`KEPT`] on the walk.
+    changeset: Option<Changeset>,
+    /// The value of each parent, when the walk found its mapping or derived it, and keeps
+    /// it.
+    values: Vec<Option<T>>,
+}
+
+impl<T> Pending<T> {
+    /// The changeset `id`, read as `changeset`, kept if `keep`.
+    fn new(id: ChangesetId, changeset: Changeset, keep: bool) -> Self {
+        let parents = changeset.parents.clone();
+        Self {
+            id,
+            values: parents.iter().map(|_| None).collect(),
+            parents,
+            next: 0,
+            changeset: keep.then_some(changeset),
+        }
+    }
+
+    /// Keeps `value` as the value of its parent at `slot`, if it keeps what it is given.
+    fn keep(&mut self, slot: usize, value: T) {
+        if self.changeset.is_some()
+            && let Some(kept) = self.values.get_mut(slot)
+        {
+            *kept = Some(value);
+        }
+    }
+}
+
 /// [`derive()`], each value computed as `how` says.
+///
+/// A depth-first walk, with a stack of its own rather than recursion: the changeset at the
+/// top is derived once all its parents have their values, and gives its own to the one
+/// below it, whose parent it is.
 async fn derive_by<T: Derived, B: ObjectBackend>(
     store: &B,
     changeset: ChangesetId,
@@ -265,77 +317,49 @@ async fn derive_by<T: Derived, B: ObjectBackend>(
     if let Some(value) = derived::<T, B>(store, changeset).await? {
         return Ok(value);
     }
-    for ancestor in underived::<T, B>(store, changeset).await? {
-        derive_one::<T, B>(store, ancestor, how).await?;
-    }
-    derive_one::<T, B>(store, changeset, how).await
-}
-
-/// One changeset whose value is not derived, and the parents still to look at.
-struct Pending {
-    id: ChangesetId,
-    parents: Vec<ChangesetId>,
-    /// The next parent to look at.
-    next: usize,
-}
-
-/// The ancestors of `changeset` without a mapping of `T`, parents first, each once.
-/// `changeset` itself, which has none, is not in the list.
-///
-/// A depth-first walk, with a stack of its own rather than recursion: a changeset is listed
-/// once all its parents are.
-async fn underived<T: Derived, B: ObjectBackend>(
-    store: &B,
-    changeset: ChangesetId,
-) -> Result<Vec<ChangesetId>, DeriveError> {
     let mut seen = BTreeSet::from([changeset]);
-    let mut order = Vec::new();
-    let mut stack = vec![Pending {
-        id: changeset,
-        parents: parents(store, changeset).await?,
-        next: 0,
-    }];
-    while let Some(pending) = stack.last_mut() {
-        let Some(&parent) = pending.parents.get(pending.next) else {
-            let id = pending.id;
-            stack.pop();
-            if !stack.is_empty() {
-                order.push(id);
+    let read = read_changeset(store, changeset).await?;
+    let mut top = Pending::<T>::new(changeset, read, true);
+    let mut below: Vec<Pending<T>> = Vec::new();
+    loop {
+        if let Some(&parent) = top.parents.get(top.next) {
+            let slot = top.next;
+            top.next += 1;
+            // A parent seen already was derived on the way, or found with its mapping: its
+            // value is read again when its child is derived.
+            if !seen.insert(parent) {
+                continue;
             }
+            if let Some(value) = derived::<T, B>(store, parent).await? {
+                top.keep(slot, value);
+                continue;
+            }
+            let read = read_changeset(store, parent).await?;
+            // The changesets kept are the first on the walk, nearest the one asked.
+            let keep = below.len() + 1 < KEPT;
+            below.push(std::mem::replace(
+                &mut top,
+                Pending::new(parent, read, keep),
+            ));
             continue;
+        }
+        let value = derive_one::<T, B>(store, top, how).await?;
+        let Some(child) = below.pop() else {
+            return Ok(value);
         };
-        pending.next += 1;
-        if !seen.insert(parent) {
-            continue;
+        top = child;
+        // The changeset derived is the parent it looked at last.
+        if let Some(slot) = top.next.checked_sub(1) {
+            top.keep(slot, value);
         }
-        let key = mapping_key::<T>(parent);
-        if store
-            .record(&key)
-            .await
-            .map_err(DeriveError::Store)?
-            .is_some()
-        {
-            continue;
-        }
-        stack.push(Pending {
-            id: parent,
-            parents: parents(store, parent).await?,
-            next: 0,
-        });
     }
-    Ok(order)
-}
-
-/// The parents of `id`, read from the store.
-async fn parents<B: ObjectBackend>(
-    store: &B,
-    id: ChangesetId,
-) -> Result<Vec<ChangesetId>, DeriveError> {
-    Ok(changeset(store, id).await?.parents)
 }
 
 /// The changeset `id`, read from the store.
-async fn changeset<B: ObjectBackend>(store: &B, id: ChangesetId) -> Result<Changeset, DeriveError> {
+async fn read_changeset<B: ObjectBackend>(
+    store: &B,
+    id: ChangesetId,
+) -> Result<Changeset, DeriveError> {
     match store.get_object::<Changeset>(id).await {
         Ok(Some(changeset)) => Ok(changeset),
         Ok(None) => Err(DeriveError::Missing {
@@ -349,17 +373,31 @@ async fn changeset<B: ObjectBackend>(store: &B, id: ChangesetId) -> Result<Chang
     }
 }
 
-/// Derives the value of `T` for `id`, whose parents all have their mappings, as `how`
-/// says, and writes its mapping.
+/// Derives the value of `T` for the changeset `pending`, whose parents all have their
+/// mappings, as `how` says, and writes its mapping. The changeset and the values of its
+/// parents are those the walk kept; what it did not keep is read.
 async fn derive_one<T: Derived, B: ObjectBackend>(
     store: &B,
-    id: ChangesetId,
+    pending: Pending<T>,
     how: &impl How<T>,
 ) -> Result<T, DeriveError> {
-    let changeset = changeset(store, id).await?;
+    let Pending {
+        id,
+        changeset,
+        values,
+        ..
+    } = pending;
+    let changeset = match changeset {
+        Some(changeset) => changeset,
+        None => read_changeset(store, id).await?,
+    };
     let mut parents = Vec::with_capacity(changeset.parents.len());
-    for &parent in &changeset.parents {
-        // Rule 1: the mapping of every parent is checked, not assumed.
+    for (&parent, kept) in changeset.parents.iter().zip(values) {
+        if let Some(value) = kept {
+            parents.push(value);
+            continue;
+        }
+        // Rule 1: the mapping of every parent is read, not assumed.
         match derived::<T, B>(store, parent).await? {
             Some(value) => parents.push(value),
             None => {
