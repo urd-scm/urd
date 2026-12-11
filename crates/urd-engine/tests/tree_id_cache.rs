@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::{Clock, MemEngine, changeset, content, encoded, put_all, run, write};
 use urd_derive::ContentInfo;
@@ -24,7 +24,7 @@ use urd_types::path::RepoPath;
 fn git_tree(files: &BTreeMap<String, Vec<u8>>) -> Oid {
     fn dir(files: &BTreeMap<String, Vec<u8>>, prefix: &str) -> Oid {
         let mut listed: Vec<(&str, Vec<u8>, Oid)> = Vec::new();
-        let mut inner: BTreeMap<String, ()> = BTreeMap::new();
+        let mut inner: BTreeSet<String> = BTreeSet::new();
         for (path, bytes) in files.range(prefix.to_owned()..) {
             let Some(rest) = path.strip_prefix(prefix) else {
                 break;
@@ -36,11 +36,11 @@ fn git_tree(files: &BTreeMap<String, Vec<u8>>) -> Oid {
                     ContentInfo::of(bytes).1.git.unwrap(),
                 )),
                 Some((name, _)) => {
-                    inner.insert(name.to_owned(), ());
+                    inner.insert(name.to_owned());
                 }
             }
         }
-        for name in inner.keys() {
+        for name in &inner {
             let id = dir(files, &format!("{prefix}{name}/"));
             listed.push(("40000", name.as_bytes().to_vec(), id));
         }
@@ -65,7 +65,7 @@ async fn line<A: RepoApi>(engine: &A) -> Vec<(ChangesetId, Oid)> {
         for k in 0..=(n % 3) {
             let at = format!("d{}/e{}/f{}", (n + k) % 3, (n * 7 + k) % 4, (n + 3 * k) % 9);
             let bytes = content(n * 10 + k);
-            put_all(engine, &[bytes.clone()]).await;
+            put_all(engine, std::slice::from_ref(&bytes)).await;
             changes.insert(RepoPath::new(&at).unwrap(), write(&bytes));
             files.insert(at, bytes);
         }
