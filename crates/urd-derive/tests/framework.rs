@@ -244,7 +244,7 @@ fn a_line_derived_in_one_call_reads_each_changeset_and_mapping_once() {
         let log = store.take();
         // Each changeset read once, from the head down; each mapping read once, found
         // missing; each value given to the child derived next, not read again.
-        let read: Vec<Hash> = ids.iter().rev().map(|id| id.hash()).collect();
+        let read: Vec<Hash> = ids.iter().rev().map(ChangesetId::hash).collect();
         assert_eq!(log.gets, read);
         assert_eq!(log.records, 64);
         assert_eq!(log.set_records, 64);

@@ -103,11 +103,16 @@
 //!    ancestor.
 //! 2. **Order.** [`derive()`] reads the mapping. If it is missing, it finds the ancestors
 //!    without one, reading changesets from the store and walking to their parents, and
-//!    stops at every ancestor that has one. It derives them parents first, each once.
+//!    stops at every ancestor that has one. It derives them parents first, each once, each
+//!    as soon as its parents have their values: from the changeset the walk read, and the
+//!    values of its parents the walk read or derived.
 //! 3. **No recursion on history, no history in memory.** Nothing recurses once per
 //!    changeset, and what is held for each changeset waiting to be derived is its id and
-//!    its parents' ids, never its content: a chain of 100,000 changesets never derived is
-//!    derived in one call, on a small stack.
+//!    its parents' ids; its content and its parents' values only for the 64 nearest the
+//!    changeset asked, so that one derived on its own is never read twice. A chain of
+//!    100,000 changesets never derived is derived in one call, on a small stack, holding
+//!    64 changesets; the others are read again to be derived, and so are their parents'
+//!    mappings.
 //! 4. **Races are harmless.** Two derivations of one changeset at the same time, in one
 //!    process or two, write the same objects and the same mapping, and both succeed.
 //!    Nothing takes a lock.
@@ -174,7 +179,7 @@
 //! layouts have at most `l` levels (1 for a directory of one object), the derivation reads
 //! at most `3 × k × p × l` objects of the tree and writes at most `2 × k × p × l`, whatever
 //! the number of files in the tree. Besides, it reads each node of a sharded list of
-//! changes once, the changeset twice, and the mappings of its parents.
+//! changes once, the changeset once, and the mapping of each parent once.
 //!
 //! The tests hold it to that bound on a tree of 100,000 files, paths of three components at
 //! most, one directory of which holds 50,000 entries in three levels (`p = l = 3`). Counted
@@ -267,9 +272,9 @@
 //! ## Cost
 //!
 //! Counted in calls to the store. Deriving the record of a changeset whose parents are
-//! derived reads the changeset twice (to find its parents, then to derive it), its own
-//! mapping once (to find it missing), the mapping of each parent twice (to find it there,
-//! then for its value), and what [`new_record`](urd_graph::stored::new_record) reads
+//! derived reads the changeset once (to find its parents, kept to derive it), its own
+//! mapping once (to find it missing), the mapping of each parent once (to find it there,
+//! kept for its value), and what [`new_record`](urd_graph::stored::new_record) reads
 //! besides; it writes one mapping, and no object. With one parent, `new_record` reads at
 //! most the jump target of the parent on each tree: on a line, where the two trees are one,
 //! at most one mapping. A merge reads the walks to the nearest common ancestor of its
@@ -284,9 +289,9 @@
 //!
 //! | Operation | Read | Bound |
 //! |---|---|---|
-//! | deriving a child of a changeset of the line | 4 at most | 4 |
-//! | deriving a child of a changeset above a merge, where the two trees differ | 5 at most | 5 |
-//! | deriving a merge of the tip and the branch's tip | 42 | 5 + 2·L + 8 |
+//! | deriving a child of a changeset of the line | 3 at most | 3 |
+//! | deriving a child of a changeset above a merge, where the two trees differ | 4 at most | 4 |
+//! | deriving a merge of the tip and the branch's tip | 40 | 3 + 2·L + 8 |
 //! | `is_ancestor` of the root and the tip | 10 | L + 2 |
 //! | `is_ancestor` of a changeset halfway and the tip | 39 | 6·L + 2 |
 //! | `first_parent_ancestor` from the tip to the root | 10 | L + 1 |
@@ -294,8 +299,9 @@
 //! | the first ten changesets of a `range` from the tip | 11 | 11 |
 //!
 //! Deriving a history from nothing, by one call at its head, reads each changeset twice
-//! and writes each mapping once, and reads a few mappings per changeset: 31,788 for
-//! 10,000 changesets with a merge every 64 (the bound is 4 per changeset).
+//! but the 64 nearest the head, once, and writes each mapping once, and reads a few
+//! mappings per changeset: 31,722 for 10,000 changesets with a merge every 64 (the bound
+//! is 4 per changeset).
 //!
 //! ## Errors
 //!
