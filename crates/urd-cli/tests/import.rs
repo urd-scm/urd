@@ -480,3 +480,17 @@ fn the_help_says_a_run_stopped_goes_on_and_gives_an_example() {
         assert!(ran.out.contains(command), "{command}: {}", ran.out);
     }
 }
+
+#[test]
+fn the_program_gives_threads_to_an_import_and_an_export_only() {
+    let wants = |args: &[&str]| {
+        urd_cli::wants_threads(&args.iter().map(OsString::from).collect::<Vec<_>>())
+    };
+    assert!(wants(&["import", "git", "x"]));
+    assert!(wants(&["--json", "export", "--output", "f"]));
+    assert!(wants(&["-R", "w", "import", "verify", "git", "x"]));
+    assert!(!wants(&["status"]));
+    assert!(!wants(&["-R", "import", "status"]));
+    assert!(!wants(&["log", "--", "export"]));
+    assert!(!wants(&["help", "import"]));
+}
