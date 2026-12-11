@@ -267,6 +267,31 @@ fn the_branches_and_tags_chosen_are_imported_under_the_names_given() {
         let (refs, tags, _) = held(&env, &w3, "git", &small.commits).await;
         assert_eq!(refs.keys().collect::<Vec<_>>(), ["main", "topic"]);
         assert_eq!(tags, BTreeMap::new());
+
+        // A branch of git may hold `=`, a name of Urd never does: the last `=` ends the
+        // branch.
+        small.repo.git(&["branch", "release=1", &small.commits[0]]);
+        let w4 = scratch.join("w4");
+        init(&env, &w4).await;
+        let (exit, doc) = json(
+            &env,
+            &w4,
+            &[
+                "import",
+                "git",
+                arg(&small.repo.dir),
+                "--ref",
+                "release=1=rel",
+                "--no-tags",
+            ],
+        )
+        .await;
+        assert_eq!(exit, Exit::Ok, "{doc}");
+        let (refs, _, mapped) = held(&env, &w4, "git", &small.commits).await;
+        assert_eq!(
+            refs,
+            BTreeMap::from([("rel".to_owned(), mapped[0].unwrap())])
+        );
     });
 }
 
