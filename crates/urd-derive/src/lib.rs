@@ -28,6 +28,13 @@
 //! value is stored as. [`derive()`] gives the value of a changeset, deriving and storing on the
 //! way what is missing; [`derived`] reads it if it was derived, and derives nothing.
 //!
+//! A type may also take **help** from its caller ([`DerivedWith`]), such as a cache of
+//! facts that never change, which [`derive_with`] passes to the derivation of each
+//! changeset. Help changes what is read, never what is derived: the values, and everything
+//! stored on the way, are those of [`derive()`], byte for byte. Git's tree of a changeset
+//! takes a cache of git's ids so ([`GitIdCache`], see [Facts held in
+//! memory](#facts-held-in-memory)).
+//!
 //! ```
 //! use std::collections::BTreeMap;
 //!
@@ -423,12 +430,18 @@
 //! plain directory in it. It writes the record of each plain directory it computes, and its
 //! mapping. So its reads follow the directories that differ, and their sizes: a file
 //! changed in a directory of 100 files reads the infos of those 100, not of the 10,000 of
-//! the tree (the record of a directory holds its git id, not the ids of its entries).
+//! the tree (the record of a directory holds its git id, not the ids of its entries). With
+//! a cache of git's ids ([`derive_with`]), it reads only what the cache does not hold: see
+//! [Facts held in memory](#facts-held-in-memory).
 //!
-//! The infos and the records a directory needs are read at the same time, 256 at a time,
-//! once its nodes are read; the records of the directories computed are written at the same
-//! time, once the walk ends. A store that serves reads side by side, or groups writes, does
-//! so for them, where one after the other each would wait for the one before.
+//! The infos and the records a directory needs are read together, once its nodes are read,
+//! in reads of many records ([`records`](urd_store::ObjectBackend::records)), at most
+//! [`MAX_RECORDS_READ`](urd_store::MAX_RECORDS_READ) each, made at the same time: on a disk,
+//! one read for a directory of up to 1,024 entries, where a read per entry made one each.
+//! An info that is missing is healed where it is met, one at a time. The records of the
+//! directories computed are written at the same time, once the walk ends. A store that
+//! groups writes does so for them, where one after the other each would wait for the one
+//! before.
 //!
 //! The tests hold it to that on a tree of 10,000 files in 100 directories of 100, its first
 //! parent's derived. Counted there:
@@ -438,6 +451,35 @@
 //! | ten files in five directories (in five directories above them) | 11 | 500 | 61 | 11, and the mapping |
 //! | one file, with a submodule kept in another directory | 5 | 200 | 28 | 2, and the mapping |
 //! | none, with that submodule | 3 | 100 | 18 | the mapping |
+//!
+//! The first of these reads its infos and records in 12 calls of the store: one for the
+//! root's record, one for each directory read.
+//!
+//! ## Facts held in memory
+//!
+//! Two facts the records hold never change, wherever and whenever they are computed: the
+//! git blob id of a content is a function of its bytes, and git's id of a plain directory a
+//! function of its [`TreeId`](urd_types::id::TreeId). A caller that asks git's tree of many
+//! changesets, as an import does to prove each commit, holds them in a [`GitIdCache`] and
+//! derives with it ([`derive_with`]): a fact the cache holds is not read, and every fact
+//! read, or written, the cache learns. So a changed directory reads the infos of the files
+//! the cache does not hold, which in a line of changesets are the files that changed, and
+//! the records of the directories it does not hold, which are those that changed.
+//!
+//! - **Same values.** A value derived with a cache is the value derived without one, byte
+//!   for byte, whatever the cache holds, and so is every record written: a directory is
+//!   learned once its record is written, so a fact the cache holds is in the store, and a
+//!   derivation computes the directories it would compute without the cache.
+//! - **Only facts.** A content's git id is learned only from an info that has one; a
+//!   directory's git id only for a plain directory, the one a record holds; the root, only
+//!   when nothing is kept.
+//! - **Bounded.** The cache holds at most the bytes it is given, every byte counted, and
+//!   evicts the facts used least recently: see [`GitIdCache`].
+//!
+//! Counted on the tree above, one changeset after another changing one file in a directory
+//! of 100, with a cache that holds the tree: each reads the info of the file it wrote and
+//! no other, and the record of each of its three changed directories once, finding none,
+//! in four calls of the store besides its mappings.
 //!
 //! # What a store knows of a content
 //!
@@ -508,6 +550,7 @@
 mod content;
 mod derived;
 mod error;
+mod git_cache;
 mod git_tree;
 mod graph;
 mod join;
@@ -519,8 +562,9 @@ pub use content::{
     alias_key, blob_content, content_info, decode_alias, encode_alias, heal_info, healed_info,
     info_key, put_content,
 };
-pub use derived::{Derived, derive, derived, mapping_key};
+pub use derived::{Derived, DerivedWith, derive, derive_with, derived, mapping_key};
 pub use error::{DeriveError, Refusal, What};
+pub use git_cache::GitIdCache;
 pub use git_tree::{GIT_TREE_PREFIX, GitTree, KeptValue, MAX_HELD, NoGitTree, git_tree_key};
 pub use graph::{GraphRecord, StoredRecords};
 pub use kept::{Kept, KeptDamage, KeptKey, KeptProblem, MODES_KEY, OUTSIDE_KEY};

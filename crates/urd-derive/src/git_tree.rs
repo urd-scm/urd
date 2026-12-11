@@ -9,7 +9,7 @@ use std::ops::Bound;
 
 use urd_git::oid::{Kind, Oid, oid};
 use urd_git::tree::{EntryKind, compare};
-use urd_store::{ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
+use urd_store::{MAX_RECORDS_READ, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
 use urd_types::Hash;
 use urd_types::cbor::{self, Value};
 use urd_types::changeset::{Changeset, FileKind};
@@ -18,13 +18,17 @@ use urd_types::object::ObjectType;
 use urd_types::path::{Name, RepoPath};
 use urd_types::tree::{self, Entry};
 
+use crate::git_cache::GitIdCache;
 use crate::join::join_all;
 use crate::kept::{
     Kept, KeptDamage, KeptKey, KeptProblem, MODES_KEY, OUTSIDE_KEY, Outside, PathKey, encode,
     is_outside_path, mode_kind,
 };
 use crate::tree::fetch_error;
-use crate::{ContentError, DeriveError, Derived, RootTree, What, derive, healed_info};
+use crate::{
+    ContentError, ContentInfo, DeriveError, Derived, DerivedWith, RootTree, What, derive,
+    heal_info, info_key,
+};
 
 /// What the key of the record of git's id of a directory starts with: the 32 bytes of the
 /// directory's [`TreeId`] follow.
@@ -113,47 +117,7 @@ impl Derived for GitTree {
         changeset: &Changeset,
         parents: &[Self],
     ) -> Result<Self, DeriveError> {
-        let before = match parents.first() {
-            None => KeptValue::Nothing,
-            // What the first parent keeps is not known: nor is what this one keeps.
-            Some(Self {
-                id: Err(damaged @ NoGitTree::Damaged { .. }),
-                ..
-            }) => {
-                return Ok(Self {
-                    id: Err(damaged.clone()),
-                    kept: KeptValue::Nothing,
-                });
-            }
-            Some(parent) => parent.kept.clone(),
-        };
-        let changes =
-            changeset.extra.contains_key(OUTSIDE_KEY) || changeset.extra.contains_key(MODES_KEY);
-        let (kept, value) = if changes {
-            match load(store, &before).await?.after(changeset) {
-                Ok(after) => {
-                    let value = keep(store, &after).await?;
-                    (after, value)
-                }
-                Err(damage) => {
-                    return Ok(Self {
-                        id: Err(NoGitTree::Damaged {
-                            changeset: id,
-                            damage,
-                        }),
-                        kept: KeptValue::Nothing,
-                    });
-                }
-            }
-        } else {
-            (load(store, &before).await?, before)
-        };
-        let RootTree(root) = derive::<RootTree, B>(store, id).await?;
-        let tree = git_id(store, root, &kept).await?;
-        Ok(Self {
-            id: tree,
-            kept: value,
-        })
+        Self::compute(store, id, changeset, parents, None).await
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -203,6 +167,73 @@ impl Derived for GitTree {
             return None;
         }
         Some(Self { id, kept })
+    }
+}
+
+/// Git's tree with a cache of git's ids: the facts it holds are not read, and what is read
+/// or written is learned. The same value as without.
+impl DerivedWith<GitIdCache> for GitTree {
+    async fn derive_with<B: ObjectBackend>(
+        store: &B,
+        id: ChangesetId,
+        changeset: &Changeset,
+        parents: &[Self],
+        cache: &GitIdCache,
+    ) -> Result<Self, DeriveError> {
+        Self::compute(store, id, changeset, parents, Some(cache)).await
+    }
+}
+
+impl GitTree {
+    /// The value of [`Derived::derive`], with `cache` if one is given.
+    async fn compute<B: ObjectBackend>(
+        store: &B,
+        id: ChangesetId,
+        changeset: &Changeset,
+        parents: &[Self],
+        cache: Option<&GitIdCache>,
+    ) -> Result<Self, DeriveError> {
+        let before = match parents.first() {
+            None => KeptValue::Nothing,
+            // What the first parent keeps is not known: nor is what this one keeps.
+            Some(Self {
+                id: Err(damaged @ NoGitTree::Damaged { .. }),
+                ..
+            }) => {
+                return Ok(Self {
+                    id: Err(damaged.clone()),
+                    kept: KeptValue::Nothing,
+                });
+            }
+            Some(parent) => parent.kept.clone(),
+        };
+        let changes =
+            changeset.extra.contains_key(OUTSIDE_KEY) || changeset.extra.contains_key(MODES_KEY);
+        let (kept, value) = if changes {
+            match load(store, &before).await?.after(changeset) {
+                Ok(after) => {
+                    let value = keep(store, &after).await?;
+                    (after, value)
+                }
+                Err(damage) => {
+                    return Ok(Self {
+                        id: Err(NoGitTree::Damaged {
+                            changeset: id,
+                            damage,
+                        }),
+                        kept: KeptValue::Nothing,
+                    });
+                }
+            }
+        } else {
+            (load(store, &before).await?, before)
+        };
+        let RootTree(root) = derive::<RootTree, B>(store, id).await?;
+        let tree = git_id(store, root, &kept, cache).await?;
+        Ok(Self {
+            id: tree,
+            kept: value,
+        })
     }
 }
 
@@ -424,23 +455,34 @@ struct Frame<'k> {
 /// Git's id of the tree `root` of Urd with what `kept` keeps outside it, or why it has none;
 /// with the record of each plain directory computed on the way written, all at the same
 /// time once the walk ends, so that a store that groups its writes makes one group of them.
+/// `cache`, if given, holds facts the walk need not read, and learns each record written.
 async fn git_id<B: ObjectBackend>(
     store: &B,
     root: TreeId,
     kept: &Kept,
+    cache: Option<&GitIdCache>,
 ) -> Result<Result<Oid, NoGitTree>, DeriveError> {
     let mut computed = Vec::new();
-    let found = walk(store, root, kept, &mut computed).await?;
-    for written in join_all(
-        computed
-            .into_iter()
-            .map(|(tree, id)| record(store, tree, id)),
-    )
-    .await
-    {
-        written?;
+    let found = walk(store, root, kept, &mut computed, cache).await?;
+    let written = join_all(computed.iter().map(|&(tree, id)| record(store, tree, id))).await;
+    let mut first_error = None;
+    let mut recorded = Vec::with_capacity(computed.len());
+    for (&fact, written) in computed.iter().zip(written) {
+        match written {
+            Ok(()) => recorded.push(fact),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
     }
-    Ok(found)
+    // Learned once written: a fact the cache holds is in the store.
+    if let Some(cache) = cache {
+        cache.learn(&[], &recorded);
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(found),
+    }
 }
 
 /// Git's id of the tree `root` of Urd with what `kept` keeps outside it, or why it has none;
@@ -453,13 +495,22 @@ async fn walk<B: ObjectBackend>(
     root: TreeId,
     kept: &Kept,
     computed: &mut Vec<(TreeId, Oid)>,
+    cache: Option<&GitIdCache>,
 ) -> Result<Result<Oid, NoGitTree>, DeriveError> {
     let plain = kept.is_empty();
-    if plain && let Some(id) = recorded(store, root).await? {
-        return Ok(Ok(id));
+    if plain {
+        if let Some(id) = cache.and_then(|cache| cache.tree(root)) {
+            return Ok(Ok(id));
+        }
+        if let Some(id) = recorded(store, root).await? {
+            if let Some(cache) = cache {
+                cache.learn(&[], &[(root, id)]);
+            }
+            return Ok(Ok(id));
+        }
     }
     // The directory being made, and those above it, the root first.
-    let mut top = match frame(store, kept, Vec::new(), None, Some(root), plain).await? {
+    let mut top = match frame(store, kept, Vec::new(), None, Some(root), plain, cache).await? {
         Ok(frame) => frame,
         Err(why) => return Ok(Err(why)),
     };
@@ -509,7 +560,7 @@ async fn walk<B: ObjectBackend>(
                 }
                 let path = child(&top.path, name.as_str().as_bytes());
                 let urd = urd_path(top.urd.as_ref(), &name, tree)?;
-                match frame(store, kept, path, Some(urd), Some(tree), plain).await? {
+                match frame(store, kept, path, Some(urd), Some(tree), plain, cache).await? {
                     Ok(frame) => stack.push(std::mem::replace(&mut top, frame)),
                     Err(why) => return Ok(Err(why)),
                 }
@@ -525,7 +576,7 @@ async fn walk<B: ObjectBackend>(
             }
             Some(Item::Only { name }) => {
                 let path = child(&top.path, &name);
-                match frame(store, kept, path, None, None, false).await? {
+                match frame(store, kept, path, None, None, false, cache).await? {
                     Ok(frame) => stack.push(std::mem::replace(&mut top, frame)),
                     Err(why) => return Ok(Err(why)),
                 }
@@ -610,7 +661,12 @@ fn mode<'k>(kept: &'k Kept, dir: &[u8], name: &[u8], kind: EntryKind) -> Cow<'k,
 
 /// What the directory at `path` of git's tree holds: the entries of Urd's tree `tree`, if
 /// it is one, and those kept outside below `path`, in the order of names. `plain` when
-/// nothing kept is below it, so that it is recorded by its tree.
+/// nothing kept is below it, so that it is recorded by its tree. What its items need is
+/// taken from `cache` where it holds it, and read otherwise.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a frame is made in three places, each with what it knows of the directory"
+)]
 async fn frame<'k, B: ObjectBackend>(
     store: &B,
     kept: &'k Kept,
@@ -618,6 +674,7 @@ async fn frame<'k, B: ObjectBackend>(
     urd: Option<RepoPath>,
     tree: Option<TreeId>,
     plain: bool,
+    cache: Option<&GitIdCache>,
 ) -> Result<Result<Frame<'k>, NoGitTree>, DeriveError> {
     let mut entries = Vec::new();
     if let Some(tree) = tree {
@@ -705,7 +762,7 @@ async fn frame<'k, B: ObjectBackend>(
             (None, None) => break,
         });
     }
-    read_ahead(store, &mut items).await?;
+    read_ahead(store, &mut items, cache).await?;
     items.reverse();
     Ok(Ok(Frame {
         path,
@@ -716,52 +773,118 @@ async fn frame<'k, B: ObjectBackend>(
     }))
 }
 
-/// The most reads of a directory's items made at the same time.
-const READ_AHEAD: usize = 256;
-
-/// What an item of a directory needs read, read.
-enum Ahead {
-    /// The git blob id of a file's contents, as their info gives it.
-    Git(Option<Oid>),
-    /// The git id a plain directory's record holds.
-    Recorded(Option<Oid>),
-    /// Nothing to read.
-    Nothing,
-}
-
-/// Reads what the items of a directory need, at the same time, [`READ_AHEAD`] at a time:
-/// the info of each file's contents (healed if it has none), and the record of each plain
-/// directory. A store that serves reads side by side serves them so, where one after the
-/// other each would wait for the one before. The first error in the order of the items is
-/// given.
-async fn read_ahead<B: ObjectBackend>(store: &B, items: &mut [Item]) -> Result<(), DeriveError> {
-    for group in items.chunks_mut(READ_AHEAD) {
-        let reads = join_all(group.iter().map(|item| async move {
-            match item {
-                Item::File { content, .. } => {
-                    let info = healed_info(store, *content)
+/// Reads what the items of a directory need: the git blob id of each file's contents, and
+/// the git id of each plain directory, if it has one. What `cache` holds is taken from it;
+/// the rest from the records, the info of each file's contents and the record of each
+/// plain directory, [`MAX_RECORDS_READ`] in each call to the store, the calls made at the
+/// same time: a store reads them together, where one after the other each would wait for
+/// the one before. An info missing is healed, one at a time, in the order of the items.
+/// What was read, the cache learns.
+///
+/// The first error is given: a call that failed, else the first in the order of the items.
+async fn read_ahead<B: ObjectBackend>(
+    store: &B,
+    items: &mut [Item],
+    cache: Option<&GitIdCache>,
+) -> Result<(), DeriveError> {
+    // Whether each item has what it needs from the cache.
+    let mut known = vec![false; items.len()];
+    if let Some(cache) = cache {
+        let contents = items
+            .iter()
+            .enumerate()
+            .filter_map(|(at, item)| match item {
+                Item::File { content, .. } => Some((at, *content)),
+                _ => None,
+            });
+        let trees = items
+            .iter()
+            .enumerate()
+            .filter_map(|(at, item)| match item {
+                Item::Dir {
+                    tree, plain: true, ..
+                } => Some((at, *tree)),
+                _ => None,
+            });
+        let mut found = Vec::new();
+        cache.look_up(contents, trees, |at, id| found.push((at, id)));
+        for (at, id) in found {
+            if let (Some(item), Some(known)) = (items.get_mut(at), known.get_mut(at)) {
+                match item {
+                    Item::File { git, .. } => *git = Some(id),
+                    Item::Dir { recorded, .. } => *recorded = Some(id),
+                    Item::Leaf { .. } | Item::Only { .. } => {}
+                }
+                *known = true;
+            }
+        }
+    }
+    // The key of the record each item that needs one needs, in the order of the items.
+    let needs = |item: &Item, known: bool| {
+        !known && matches!(item, Item::File { .. } | Item::Dir { plain: true, .. })
+    };
+    let keys: Vec<Vec<u8>> = items
+        .iter()
+        .zip(&known)
+        .filter(|(item, known)| needs(item, **known))
+        .filter_map(|(item, _)| match item {
+            Item::File { content, .. } => Some(info_key(*content)),
+            Item::Dir { tree, .. } => Some(git_tree_key(*tree)),
+            Item::Leaf { .. } | Item::Only { .. } => None,
+        })
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut values = Vec::with_capacity(keys.len());
+    for read in join_all(
+        keys.chunks(MAX_RECORDS_READ)
+            .map(|keys| store.records(keys)),
+    )
+    .await
+    {
+        values.extend(read.map_err(DeriveError::Store)?);
+    }
+    let (mut blobs, mut trees) = (Vec::new(), Vec::new());
+    let mut read = keys.iter().zip(values);
+    for (item, known) in items.iter_mut().zip(&known) {
+        if !needs(item, *known) {
+            continue;
+        }
+        let Some((key, value)) = read.next() else {
+            break;
+        };
+        match item {
+            Item::File { content, git, .. } => {
+                let content = *content;
+                let info = match value {
+                    Some(bytes) => ContentInfo::decode(key, &bytes)
+                        .map_err(|error| content_error(content, ContentError::Record(error)))?,
+                    None => heal_info(store, content)
                         .await
-                        .map_err(|error| content_error(*content, error))?
+                        .map_err(|error| content_error(content, error))?
                         .ok_or(DeriveError::Missing {
                             what: What::Content,
                             id: content.hash(),
-                        })?;
-                    Ok(Ahead::Git(info.git))
+                        })?,
+                };
+                *git = info.git;
+                if let Some(id) = info.git {
+                    blobs.push((content, id));
                 }
-                Item::Dir {
-                    tree, plain: true, ..
-                } => Ok(Ahead::Recorded(recorded(store, *tree).await?)),
-                _ => Ok(Ahead::Nothing),
             }
-        }))
-        .await;
-        for (item, read) in group.iter_mut().zip(reads) {
-            match (item, read?) {
-                (Item::File { git, .. }, Ahead::Git(found)) => *git = found,
-                (Item::Dir { recorded, .. }, Ahead::Recorded(found)) => *recorded = found,
-                _ => {}
+            Item::Dir { tree, recorded, .. } => {
+                let found = value.map(|bytes| record_value(*tree, &bytes)).transpose()?;
+                *recorded = found;
+                if let Some(id) = found {
+                    trees.push((*tree, id));
+                }
             }
+            Item::Leaf { .. } | Item::Only { .. } => {}
         }
+    }
+    if let Some(cache) = cache {
+        cache.learn(&blobs, &trees);
     }
     Ok(())
 }
@@ -792,15 +915,18 @@ fn write(mut entries: Vec<GitEntry<'_>>) -> Vec<u8> {
 
 /// The git id the record of the directory `tree` holds, if it has one.
 async fn recorded<B: ObjectBackend>(store: &B, tree: TreeId) -> Result<Option<Oid>, DeriveError> {
-    let Some(bytes) = store
+    store
         .record(&git_tree_key(tree))
         .await
         .map_err(DeriveError::Store)?
-    else {
-        return Ok(None);
-    };
-    match <[u8; 20]>::try_from(bytes.as_slice()) {
-        Ok(id) => Ok(Some(Oid::from_sha1(id))),
+        .map(|bytes| record_value(tree, &bytes))
+        .transpose()
+}
+
+/// The git id that `bytes`, the value of the record of the directory `tree`, hold.
+fn record_value(tree: TreeId, bytes: &[u8]) -> Result<Oid, DeriveError> {
+    match <[u8; 20]>::try_from(bytes) {
+        Ok(id) => Ok(Oid::from_sha1(id)),
         Err(_) => Err(DeriveError::damaged(
             What::GitTreeRecord,
             tree.hash(),

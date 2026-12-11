@@ -1,0 +1,447 @@
+//! Git's ids that never change, held in memory and bounded: the git blob id of a content,
+//! and git's id of a plain directory. See the [crate
+//! documentation](crate#facts-held-in-memory).
+
+use std::fmt;
+use std::mem::size_of;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use urd_git::oid::Oid;
+use urd_types::Hash;
+use urd_types::id::{ContentId, TreeId};
+
+/// The entries of a bucket: an entry goes to one bucket, and is looked for there only.
+const WAYS: usize = 5;
+
+/// The buckets of a chunk, the unit the table grows by.
+const CHUNK_BUCKETS: usize = 51;
+
+/// The entries of a chunk: 255, of 64 bytes each, so that a chunk and its pointer take
+/// 16,336 bytes, and 4,096 of them fit in 64 MiB.
+const CHUNK_SLOTS: usize = CHUNK_BUCKETS * WAYS;
+
+/// What a slot holds.
+const EMPTY: u8 = 0;
+const BLOB: u8 = 1;
+const TREE: u8 = 2;
+
+/// One entry: the 32 bytes of an id, the 20 of git's, what kind of fact it is, and when it
+/// was last used.
+#[derive(Clone, Copy)]
+struct Slot {
+    key: [u8; Hash::LEN],
+    value: [u8; 20],
+    kind: u8,
+    used: u64,
+}
+
+const VACANT: Slot = Slot {
+    key: [0; Hash::LEN],
+    value: [0; 20],
+    kind: EMPTY,
+    used: 0,
+};
+
+/// The bytes of a chunk, and of the pointer to it.
+const CHUNK_BYTES: usize = CHUNK_SLOTS * size_of::<Slot>() + size_of::<Box<[Slot]>>();
+
+/// The bytes the cache holds whatever it holds: the table and its lock, and the counts of
+/// the shared allocation they are in.
+const FIXED_BYTES: usize = size_of::<Mutex<Table>>() + 2 * size_of::<usize>();
+
+/// Git's ids that never change, held in memory, at most [`bound`](Self::bound) bytes of it:
+/// the git blob id of a content (a function of its bytes), and git's id of a **plain**
+/// directory, one with nothing kept outside Urd's tree at or below it (a function of its
+/// [`TreeId`]). They are the facts that the records of contents' infos and of directories'
+/// git ids hold: a derivation of [`GitTree`](crate::GitTree) with a cache
+/// ([`derive_with`](crate::derive_with)) reads the record of a fact only when the cache
+/// does not hold it, and gives the same value, byte for byte, writing the same records.
+///
+/// A fact is learned from its record once read, or written: a directory computed is
+/// learned once its record is written. So, over one store, every fact the cache holds is
+/// in the store too. The facts are the same in every repository, so a cache may serve
+/// several; the records it spares reading are not written then.
+///
+/// # Bound and eviction
+///
+/// The cache is a table of slots of 64 bytes, in buckets of five; an id goes to the bucket
+/// its first eight bytes choose, and is compared there whole. The table starts empty, and
+/// takes chunks of 255 slots as it fills, doubling, up to the most that its bound holds
+/// with every byte counted ([`bytes`](Self::bytes)): 4,096 chunks, 1,044,480 facts, in 64
+/// MiB. A fact that finds its bucket full once the table is at its largest takes the
+/// place of the one of the bucket that was used least recently: a hit or a fact learned
+/// marks it used. A cache too small for one chunk holds nothing.
+///
+/// Clones share one cache; it serves many tasks at once, each holding its lock for a
+/// lookup or a learning of a directory's facts, never across a wait.
+#[derive(Clone)]
+pub struct GitIdCache {
+    table: Arc<Mutex<Table>>,
+    bound: usize,
+}
+
+/// The table: its chunks, and the clock of its uses.
+struct Table {
+    /// The chunks, each [`CHUNK_SLOTS`] slots long: their number is a power of two, at most
+    /// `max_chunks`; the pointers are allocated for `max_chunks` with the first chunk.
+    chunks: Vec<Box<[Slot]>>,
+    max_chunks: usize,
+    /// The slots that hold a fact.
+    len: usize,
+    /// The clock of uses: raised at each hit and each fact learned.
+    tick: u64,
+}
+
+impl GitIdCache {
+    /// An empty cache that holds at most `bound` bytes.
+    pub fn new(bound: usize) -> Self {
+        let mut max_chunks = 0_usize;
+        while let Some(next) = max_chunks.checked_mul(2).map(|n| n.max(1))
+            && next
+                .checked_mul(CHUNK_BYTES)
+                .and_then(|bytes| bytes.checked_add(FIXED_BYTES))
+                .is_some_and(|bytes| bytes <= bound)
+        {
+            max_chunks = next;
+        }
+        Self {
+            table: Arc::new(Mutex::new(Table {
+                chunks: Vec::new(),
+                max_chunks,
+                len: 0,
+                tick: 0,
+            })),
+            bound,
+        }
+    }
+
+    /// The most bytes the cache holds.
+    pub fn bound(&self) -> usize {
+        self.bound
+    }
+
+    /// The bytes the cache holds now: its slots, the pointers to them, the table and its
+    /// lock. At most [`bound`](Self::bound).
+    pub fn bytes(&self) -> usize {
+        let table = self.lock();
+        FIXED_BYTES
+            + table.chunks.capacity() * size_of::<Box<[Slot]>>()
+            + table.chunks.len() * CHUNK_SLOTS * size_of::<Slot>()
+    }
+
+    /// The most facts the cache holds, at its largest.
+    pub fn capacity(&self) -> usize {
+        self.lock().max_chunks * CHUNK_SLOTS
+    }
+
+    /// The facts the cache holds now.
+    pub fn len(&self) -> usize {
+        self.lock().len
+    }
+
+    /// Whether the cache holds no fact.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The git blob id of `content`, if the cache holds it.
+    pub fn blob(&self, content: ContentId) -> Option<Oid> {
+        self.lock().get(BLOB, content.hash()).map(Oid::from_sha1)
+    }
+
+    /// Git's id of the plain directory `tree`, if the cache holds it.
+    pub fn tree(&self, tree: TreeId) -> Option<Oid> {
+        self.lock().get(TREE, tree.hash()).map(Oid::from_sha1)
+    }
+
+    /// Looks up many facts under one lock: `blob` for each content of `contents`, then
+    /// `tree` for each directory of `trees`, each answer given to `found` with its place.
+    pub(crate) fn look_up(
+        &self,
+        contents: impl IntoIterator<Item = (usize, ContentId)>,
+        trees: impl IntoIterator<Item = (usize, TreeId)>,
+        mut found: impl FnMut(usize, Oid),
+    ) {
+        let mut table = self.lock();
+        for (at, content) in contents {
+            if let Some(id) = table.get(BLOB, content.hash()) {
+                found(at, Oid::from_sha1(id));
+            }
+        }
+        for (at, tree) in trees {
+            if let Some(id) = table.get(TREE, tree.hash()) {
+                found(at, Oid::from_sha1(id));
+            }
+        }
+    }
+
+    /// Learns, under one lock, the git blob id of each content of `blobs` and git's id of
+    /// each plain directory of `trees`: each read from its record, or written to it.
+    pub(crate) fn learn(&self, blobs: &[(ContentId, Oid)], trees: &[(TreeId, Oid)]) {
+        if blobs.is_empty() && trees.is_empty() {
+            return;
+        }
+        let mut table = self.lock();
+        // An id of SHA-1 is 20 bytes: one of another length is not held.
+        for (content, id) in blobs {
+            if let Ok(value) = <[u8; 20]>::try_from(id.as_bytes()) {
+                table.insert(BLOB, content.hash(), value);
+            }
+        }
+        for (tree, id) in trees {
+            if let Ok(value) = <[u8; 20]>::try_from(id.as_bytes()) {
+                table.insert(TREE, tree.hash(), value);
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Table> {
+        // Every change to the table is whole before the lock is let go: a panic elsewhere
+        // can't leave it half done.
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Shows what the cache holds, not the facts.
+impl fmt::Debug for GitIdCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitIdCache")
+            .field("facts", &self.len())
+            .field("bytes", &self.bytes())
+            .field("bound", &self.bound)
+            .finish()
+    }
+}
+
+impl Table {
+    /// The number of buckets.
+    fn buckets(&self) -> usize {
+        self.chunks.len() * CHUNK_BUCKETS
+    }
+
+    /// The bucket of `key` among `buckets`: its first eight bytes, as a number below 2⁶⁴,
+    /// scaled to the buckets. Doubling the buckets sends the facts of bucket `b` to `2b`
+    /// or `2b + 1`.
+    fn bucket_of(key: &[u8; Hash::LEN], buckets: usize) -> usize {
+        let mut first = [0; 8];
+        first.copy_from_slice(&key[..8]);
+        let wide = u128::from(u64::from_le_bytes(first)) * buckets as u128;
+        // Below `buckets`, which is a `usize`.
+        usize::try_from(wide >> 64).unwrap_or(0)
+    }
+
+    /// The slots of bucket `bucket`.
+    fn slots(&mut self, bucket: usize) -> &mut [Slot] {
+        let (chunk, at) = (bucket / CHUNK_BUCKETS, (bucket % CHUNK_BUCKETS) * WAYS);
+        match self.chunks.get_mut(chunk) {
+            Some(chunk) => &mut chunk[at..at + WAYS],
+            None => &mut [],
+        }
+    }
+
+    fn get(&mut self, kind: u8, key: Hash) -> Option<[u8; 20]> {
+        if self.chunks.is_empty() {
+            return None;
+        }
+        let key = key.as_bytes();
+        self.tick += 1;
+        let tick = self.tick;
+        let bucket = Self::bucket_of(key, self.buckets());
+        let slot = self
+            .slots(bucket)
+            .iter_mut()
+            .find(|slot| slot.kind == kind && slot.key == *key)?;
+        slot.used = tick;
+        Some(slot.value)
+    }
+
+    fn insert(&mut self, kind: u8, key: Hash, value: [u8; 20]) {
+        if self.max_chunks == 0 {
+            return;
+        }
+        if self.chunks.is_empty() {
+            self.chunks.reserve_exact(self.max_chunks);
+            self.chunks.push(new_chunk());
+        }
+        let key = *key.as_bytes();
+        self.tick += 1;
+        let used = self.tick;
+        let fact = Slot {
+            key,
+            value,
+            kind,
+            used,
+        };
+        loop {
+            let largest = self.chunks.len() >= self.max_chunks;
+            let bucket = Self::bucket_of(&key, self.buckets());
+            let slots = self.slots(bucket);
+            if let Some(slot) = slots
+                .iter_mut()
+                .find(|slot| slot.kind == kind && slot.key == key)
+            {
+                *slot = fact;
+                return;
+            }
+            if let Some(slot) = slots.iter_mut().find(|slot| slot.kind == EMPTY) {
+                *slot = fact;
+                self.len += 1;
+                return;
+            }
+            if largest {
+                // The fact used least recently in the bucket gives way.
+                if let Some(slot) = slots.iter_mut().min_by_key(|slot| slot.used) {
+                    *slot = fact;
+                }
+                return;
+            }
+            self.double();
+        }
+    }
+
+    /// Doubles the buckets: new chunks at the end, then the facts of each bucket, from the
+    /// last down, to the two buckets it becomes, which no fact of a bucket below holds.
+    fn double(&mut self) {
+        let before = self.buckets();
+        for _ in 0..self.chunks.len() {
+            self.chunks.push(new_chunk());
+        }
+        let after = self.buckets();
+        for bucket in (0..before).rev() {
+            let mut held = [VACANT; WAYS];
+            for (slot, keep) in self.slots(bucket).iter_mut().zip(&mut held) {
+                *keep = std::mem::replace(slot, VACANT);
+            }
+            for fact in held.into_iter().filter(|slot| slot.kind != EMPTY) {
+                let to = Self::bucket_of(&fact.key, after);
+                if let Some(slot) = self.slots(to).iter_mut().find(|slot| slot.kind == EMPTY) {
+                    *slot = fact;
+                }
+            }
+        }
+    }
+}
+
+fn new_chunk() -> Box<[Slot]> {
+    vec![VACANT; CHUNK_SLOTS].into_boxed_slice()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(first: u64, rest: u64) -> Hash {
+        let mut bytes = [0; Hash::LEN];
+        bytes[..8].copy_from_slice(&first.to_le_bytes());
+        bytes[8..16].copy_from_slice(&rest.to_le_bytes());
+        Hash::from_bytes(bytes)
+    }
+
+    /// The `n`-th of many ids, spread as hashes are.
+    fn spread(n: u64) -> Hash {
+        ContentId::of(&n.to_le_bytes()).hash()
+    }
+
+    fn oid(n: u64) -> Oid {
+        let mut bytes = [0; 20];
+        bytes[..8].copy_from_slice(&n.to_le_bytes());
+        Oid::from_sha1(bytes)
+    }
+
+    #[test]
+    fn a_slot_is_64_bytes_and_4096_chunks_fit_in_64_mib() {
+        assert_eq!(size_of::<Slot>(), 64);
+        let cache = GitIdCache::new(64 << 20);
+        assert_eq!(cache.capacity(), 4_096 * 255);
+        assert!(FIXED_BYTES + 4_096 * CHUNK_BYTES <= 64 << 20);
+        assert!(GitIdCache::new(1 << 20).capacity() > 0);
+    }
+
+    #[test]
+    fn a_cache_too_small_for_a_chunk_holds_nothing() {
+        for bound in [0, FIXED_BYTES, FIXED_BYTES + CHUNK_BYTES - 1] {
+            let cache = GitIdCache::new(bound);
+            cache.learn(&[(ContentId::from_hash(spread(1)), oid(1))], &[]);
+            assert_eq!(cache.capacity(), 0);
+            assert_eq!(cache.blob(ContentId::from_hash(spread(1))), None);
+            assert!(cache.is_empty());
+            assert!(cache.bytes() <= bound.max(FIXED_BYTES));
+        }
+        let one = GitIdCache::new(FIXED_BYTES + CHUNK_BYTES);
+        assert_eq!(one.capacity(), CHUNK_SLOTS);
+    }
+
+    #[test]
+    fn ids_that_share_their_first_eight_bytes_are_two_facts() {
+        let cache = GitIdCache::new(1 << 20);
+        let (a, b) = (hash(7, 1), hash(7, 2));
+        cache.learn(
+            &[(ContentId::from_hash(a), oid(1))],
+            &[(TreeId::from_hash(b), oid(2))],
+        );
+        cache.learn(&[(ContentId::from_hash(b), oid(3))], &[]);
+        assert_eq!(cache.blob(ContentId::from_hash(a)), Some(oid(1)));
+        assert_eq!(cache.blob(ContentId::from_hash(b)), Some(oid(3)));
+        assert_eq!(cache.tree(TreeId::from_hash(b)), Some(oid(2)));
+        // A content's id is not a directory's, though the bytes are the same.
+        assert_eq!(cache.tree(TreeId::from_hash(a)), None);
+        assert_eq!(cache.len(), 3);
+    }
+
+    #[test]
+    fn the_cache_grows_by_doubling_and_keeps_every_fact_until_it_is_full() {
+        let cache = GitIdCache::new(64 << 20);
+        let facts: Vec<(ContentId, Oid)> = (0..20_000)
+            .map(|n| (ContentId::from_hash(spread(n)), oid(n)))
+            .collect();
+        for chunk in facts.chunks(100) {
+            cache.learn(chunk, &[]);
+        }
+        assert_eq!(cache.len(), facts.len());
+        for (content, id) in &facts {
+            assert_eq!(cache.blob(*content), Some(*id));
+        }
+        let table = cache.lock();
+        assert!(table.chunks.len().is_power_of_two());
+        assert!(table.chunks.len() < table.max_chunks);
+    }
+
+    #[test]
+    fn at_its_bound_the_cache_holds_the_facts_used_last() {
+        // Eight chunks: 2,040 facts at most.
+        let bound = FIXED_BYTES + 8 * CHUNK_BYTES;
+        let cache = GitIdCache::new(bound);
+        assert_eq!(cache.capacity(), 2_040);
+        let content = |n: u64| ContentId::from_hash(spread(n));
+        // A few facts used all along, among 50,000 that come once.
+        let hot: Vec<u64> = (0..20).map(|n| 1_000_000 + n).collect();
+        for n in 0..50_000_u64 {
+            cache.learn(&[(content(n), oid(n))], &[]);
+            if n % 100 == 0 {
+                let hot: Vec<(ContentId, Oid)> =
+                    hot.iter().map(|&h| (content(h), oid(h))).collect();
+                cache.learn(&hot, &[]);
+            }
+            assert!(cache.bytes() <= bound, "{} bytes", cache.bytes());
+            assert!(cache.len() <= cache.capacity());
+            for h in &hot {
+                if n > 100 {
+                    assert_eq!(
+                        cache.blob(content(*h)),
+                        Some(oid(*h)),
+                        "a fact in use evicted"
+                    );
+                }
+            }
+        }
+        assert!(cache.len() > 1_500, "{} facts held", cache.len());
+        // The last facts that came are held; the first are gone.
+        for n in 49_990..50_000 {
+            assert_eq!(cache.blob(content(n)), Some(oid(n)));
+        }
+        let first = (0..100)
+            .filter(|&n| cache.blob(content(n)).is_some())
+            .count();
+        assert_eq!(first, 0, "facts of long ago held");
+    }
+}
