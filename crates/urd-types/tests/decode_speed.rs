@@ -6,7 +6,9 @@
 //! ```
 //!
 //! - **A flat tree of 1,024 entries**, files and directories with names of 8 to 30 bytes:
-//!   every check but the cut rule, which a flat tree does not follow.
+//!   every check but the cut rule, which a flat tree does not follow. And the same read as
+//!   a reader of a stored tree reads it: its bytes checked against their id, then its
+//!   entries one by one.
 //! - **A shard of 1,024 entries**, the last of its level, whose names pass no hash test:
 //!   the cut rule is checked at every entry past the minimum.
 //! - **A node of 1,024 file changes**, the last of its level, likewise.
@@ -34,7 +36,7 @@ use urd_types::id::{ContentId, TreeId};
 use urd_types::object::Object;
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::{MINIMUM, boundary_hash, threshold};
-use urd_types::tree::{Entry, Rollup, Tree, TreeRoot, TreeShard};
+use urd_types::tree::{self, Entry, Rollup, Tree, TreeRoot, TreeShard};
 
 /// The number of entries of each node.
 const ENTRIES: usize = 1_024;
@@ -139,6 +141,28 @@ fn a_flat_tree_of_1024_entries() {
     let bytes = TreeRoot::Flat(tree).to_bytes();
     time("a flat tree of 1,024 entries", &bytes, |bytes| {
         TreeRoot::from_bytes(bytes).is_ok()
+    });
+}
+
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn a_flat_tree_of_1024_entries_read_as_a_reader_reads_it() {
+    // What every reader of a stored tree pays for one node: its bytes checked against their
+    // id, decoded, and its entries given one by one.
+    let tree = Tree {
+        entries: (0..ENTRIES)
+            .map(|i| (Name::new(name_text(i)).unwrap(), entry(i)))
+            .collect(),
+    };
+    let bytes = TreeRoot::Flat(tree).to_bytes();
+    let id = TreeId::of(&bytes);
+    time("a flat tree of 1,024 entries, read", &bytes, |bytes| {
+        let mut read = 0;
+        for entry in tree::entries(id, |_| Some(bytes.to_vec())) {
+            black_box(entry.unwrap());
+            read += 1;
+        }
+        read == ENTRIES
     });
 }
 
