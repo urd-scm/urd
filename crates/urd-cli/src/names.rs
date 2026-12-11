@@ -3,9 +3,9 @@
 //!
 //! The refs and tags are read **once per command**, whole, a page of the engine's largest at
 //! a time ([`MAX_PAGE`]), the two at the same time, and beside the first changesets the
-//! command reads; a tag only as far as its changeset
-//! ([`RepoApi::tag_changesets`](urd_engine::RepoApi::tag_changesets)), never its annotation,
-//! which an import fills with the whole tag of git. Then they are kept by changeset: a
+//! command reads; a tag only as far as its changeset ([`RepoApi::tag_changesets`]), never
+//! its annotation, which an import fills with the whole tag of git. Then they are kept by
+//! changeset: a
 //! history of any length costs one look per changeset in memory, and a repository with no
 //! ref and no tag costs one empty page of each. What they hold in memory is in proportion to
 //! the number of refs and tags.
