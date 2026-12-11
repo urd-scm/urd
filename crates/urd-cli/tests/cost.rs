@@ -276,9 +276,9 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
         // The status saves the stat cache, which syncs nothing.
         // The contents, the changeset and its tree are put, their records set, the head
         // moved, all held back: no commit is made durable. But the metadata store's file
-        // grows for the records of the contents, and `redb` syncs a file that grows, so
+        // grows for the records of the changeset, and `redb` syncs a file that grows, so
         // that its length is durable before any header names it; it writes no header.
-        ("put_contents", meta),
+        ("create_changesets", meta),
         // The close is the barrier: it syncs the segment, then the metadata store's own
         // close commits what it held back with the index's entries and the state of its
         // allocator, in two phases, and marks its header clean, one sync more.
