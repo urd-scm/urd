@@ -68,12 +68,17 @@ fn line(count: usize) -> MemoryRepository {
     repo
 }
 
+/// The longest an import here may take: one that waits for itself, its stages each waiting
+/// for another, fails rather than hangs.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(900);
+
 /// Imports a line of `count` commits; gives what was held at most.
 async fn held(count: usize) -> Held {
     let repo = line(count);
     let api = memory_api().await;
-    let report = import(
-        &RealEnv::new(),
+    let env = RealEnv::new();
+    let imported = import(
+        &env,
         repo.clone(),
         &api,
         in_memory(),
@@ -82,9 +87,11 @@ async fn held(count: usize) -> Held {
             .with_batch(BATCH)
             .with_readers(READERS)
             .with_limits(LIMITS),
-    )
-    .await
-    .unwrap();
+    );
+    let report = tokio::time::timeout(DEADLINE, imported)
+        .await
+        .unwrap_or_else(|_| panic!("an import of {count} commits stuck for {DEADLINE:?}"))
+        .unwrap();
     assert_eq!(report.commits.imported, count as u64);
     assert_eq!(report.commits.verified, count as u64);
     report.held
