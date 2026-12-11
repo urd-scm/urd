@@ -68,7 +68,7 @@ fn a_tree_refuses_every_head_not_in_its_shortest_form() {
         // The entry, its name, its type, its id, its size.
         format!("20 01 a1 00 81 {}", file("9804", "6161", "5820", "05")),
         format!("20 01 a1 00 81 {}", file("84", "780161", "5820", "05")),
-        format!("20 01 a1 00 81 84 6161 1800 5820 {{22*32}} 05"),
+        "20 01 a1 00 81 84 6161 1800 5820 {22*32} 05".to_owned(),
         format!("20 01 a1 00 81 {}", file("84", "6161", "590020", "05")),
         format!("20 01 a1 00 81 {}", file("84", "6161", "5820", "1805")),
         format!("20 01 a1 00 81 {}", file("84", "6161", "5820", "190005")),
@@ -112,13 +112,12 @@ fn a_list_of_changes_refuses_every_head_not_in_its_shortest_form() {
         format!("11 01 a1 00 81 {}", change("b803", "05", "00")),
         format!("11 01 a1 00 81 {}", change("a3", "1805", "00")),
         format!("11 01 a1 00 81 {}", change("a3", "05", "1800")),
-        format!("11 01 a1 00 81 9802 6161 a0"),
-        format!("11 01 a1 00 81 82 780161 a0"),
-        format!("11 01 a1 00 81 82 6161 b800"),
+        "11 01 a1 00 81 9802 6161 a0".to_owned(),
+        "11 01 a1 00 81 82 780161 a0".to_owned(),
+        "11 01 a1 00 81 82 6161 b800".to_owned(),
         // A copy's source.
-        format!(
-            "11 01 a1 00 81 82 6161 a4 00 5820 {{22*32}} 01 05 02 00 03 9802 6162 5820 {{01*32}}"
-        ),
+        "11 01 a1 00 81 82 6161 a4 00 5820 {22*32} 01 05 02 00 03 9802 6162 5820 {01*32}"
+            .to_owned(),
     ] {
         assert_eq!(list(&refused).unwrap_err(), NON_SHORTEST, "{refused}");
     }
