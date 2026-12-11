@@ -702,7 +702,7 @@ fn write_report(err: &mut dyn io::Write, exported: &Exported, output: &str) -> i
                 "differs: ref {} ({}): {} will be {}",
                 out.name,
                 out.branch.escape_ascii(),
-                out.original.map(|id| id.to_string()).unwrap_or_default(),
+                out.original.map_or_else(String::new, |id| id.to_string()),
                 out.id
             )?;
         }
@@ -733,14 +733,15 @@ fn write_report(err: &mut dyn io::Write, exported: &Exported, output: &str) -> i
             writeln!(
                 err,
                 "  {} -> {} ({}): {}",
-                commit.original.map(|id| id.to_string()).unwrap_or_default(),
+                commit
+                    .original
+                    .map_or_else(String::new, |id| id.to_string()),
                 commit.id,
                 short(&commit.changeset),
                 commit
                     .reason
                     .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_default()
+                    .map_or_else(String::new, ToString::to_string)
             )?;
         }
     }

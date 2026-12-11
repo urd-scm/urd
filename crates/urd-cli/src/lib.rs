@@ -177,7 +177,10 @@
 //!   had (see [`commands::export`]).
 //!
 //! The commands that read write nothing to the store, which they open for reading only:
-//! only `urd diff` against the disk saves the stat cache, as `urd status` does. Ids are
+//! only `urd diff` against the disk saves the stat cache, as `urd status` does; and `urd
+//! export` and `urd import verify`, which need git's id of the tree of each changeset, open
+//! it for writing to store that id where it was never derived (a changeset made in Urd).
+//! `urd import git` holds the repository alone for its whole run. Ids are
 //! whole for a program and their first 12 digits for a person; paths are from the top for a
 //! program, and from the working directory for a person, but in a patch, whose paths are
 //! from the top. A path given to a command (`--after`, or after the `:` of a revision) is

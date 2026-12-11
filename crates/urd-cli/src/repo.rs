@@ -24,9 +24,11 @@
 //! that only read and come after it wait behind it, so that they can't keep a commit out.
 //!
 //! **A command that only reads opens the store for reading** ([`open_reading`]): `status`,
-//! `diff`, `log`, `show`, `cat` and `ls`. Once the store was closed cleanly, such a command
-//! writes no byte to it and syncs nothing; after a crash, it repairs the store first, as
-//! [`open`] would. Only `init` and `commit` open it for writing.
+//! `diff`, `log`, `show`, `cat` and `ls`, and `export` and `import verify` until they find
+//! a changeset whose git tree was never derived, which they must store: then they open it
+//! for writing, and ask again. Once the store was closed cleanly, such a command writes no
+//! byte to it and syncs nothing; after a crash, it repairs the store first, as [`open`]
+//! would. `init`, `commit` and `import git` open it for writing.
 //!
 //! **The stat cache is saved under its own lock**, `wc/lock`, taken alone and tried once,
 //! never waited for ([`save_stat_cache`]): several statuses at once may each want to save
