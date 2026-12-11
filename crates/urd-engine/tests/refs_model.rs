@@ -19,7 +19,7 @@ use proptest::test_runner::{TestRng, TestRunner};
 use urd_engine::state::{RefCause, RefMove, ref_log_prefix};
 use urd_engine::{
     Annotation, Error, MAX_PAGE, Moves, Ref, RefName, RefRules, RefsPage, Refusal, RepoApi,
-    SourceId, SourceName, Tag, Tagger, TagsPage,
+    SourceId, SourceName, Tag, TagChangesetsPage, Tagger, TagsPage,
 };
 use urd_meta::{KeyRange, MetaBackend};
 use urd_types::Hash;
@@ -592,10 +592,24 @@ async fn check(ops: Vec<Op>, seen: &Seen) {
             }
             Op::Tags { after, limit } => {
                 let found = engine.tags(after.map(name).as_ref(), limit).await;
+                let light = engine.tag_changesets(after.map(name).as_ref(), limit).await;
                 let (tags, more) = page(&model.tags, after, limit);
                 if limit > 0 && more {
                     note(seen, "tags: more");
                 }
+                // The tags as names and changesets only: the same page.
+                let changesets = tags
+                    .iter()
+                    .map(|(name, tag)| (name.clone(), tag.changeset))
+                    .collect();
+                same_page(
+                    light,
+                    limit,
+                    &TagChangesetsPage {
+                        tags: changesets,
+                        more,
+                    },
+                );
                 same_page(found, limit, &TagsPage { tags, more });
             }
             Op::Declare { source, config } => {
