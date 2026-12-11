@@ -311,7 +311,7 @@ impl FileChangeRules {
 ///
 /// Paths sort component by component, so the paths inside a path come right after it: if it
 /// contains any, it contains the next one.
-pub(super) fn check_nesting(
+pub(crate) fn check_nesting(
     previous: Option<(&RepoPath, bool)>,
     path: &RepoPath,
 ) -> Result<(), ChangesetError> {

@@ -392,6 +392,8 @@ mod build;
 mod diff;
 mod read;
 #[cfg(test)]
+mod reference;
+#[cfg(test)]
 mod tests;
 mod update;
 

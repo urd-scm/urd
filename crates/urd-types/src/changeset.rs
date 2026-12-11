@@ -94,7 +94,7 @@ pub use list::{
     file_changes_async, lookup_file_change, lookup_file_change_async,
 };
 #[cfg(test)]
-pub(crate) use list::{FileChangeMap, check_file_changes_with};
+pub(crate) use list::{FileChangeMap, check_file_changes_with, check_nesting};
 
 /// A changeset. See the [module documentation](self).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,7 +509,7 @@ fn file_change_value(path: &RepoPath, change: &FileChange) -> Value {
     Value::Array(vec![path_value(path), change.value()])
 }
 
-fn file_change_entry(value: Value) -> Result<(RepoPath, FileChange), ObjectError> {
+pub(crate) fn file_change_entry(value: Value) -> Result<(RepoPath, FileChange), ObjectError> {
     let [path, change] = schema::tuple(value, "file change entry")?;
     Ok((
         path_from_value(path, "file change path")?,
