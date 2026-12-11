@@ -39,16 +39,19 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::future::Future;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 
 use common::{build_changes, changeset, encoded, path};
 use urd_engine::{ContentInfo, Engine, Oid, RepoApi};
-use urd_env::RealEnv;
+use urd_env::{Boot, Env, RealEnv};
 use urd_local::{Local, Options};
 use urd_types::changeset::{FileChange, FileKind};
 use urd_types::id::{ChangesetId, ContentId};
@@ -879,4 +882,116 @@ fn the_first_changeset_of_70_000_files_beside_git_write_tree() {
     );
     runtime.block_on(local.close()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The world of a real disk, counting the blocking works it runs: each is a round trip to a
+/// thread that may wait for the disk.
+#[derive(Clone)]
+struct Counted {
+    real: RealEnv,
+    works: Arc<AtomicU64>,
+}
+
+impl Env for Counted {
+    type Fs = <RealEnv as Env>::Fs;
+    type Net = <RealEnv as Env>::Net;
+
+    fn now(&self) -> SystemTime {
+        self.real.now()
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> io::Result<()> {
+        self.real.fill_random(buf)
+    }
+
+    fn fs(&self) -> &Self::Fs {
+        self.real.fs()
+    }
+
+    fn net(&self) -> &Self::Net {
+        self.real.net()
+    }
+
+    fn boot(&self) -> io::Result<Boot> {
+        self.real.boot()
+    }
+
+    fn blocking<T, F>(&self, work: F) -> impl Future<Output = T> + Send
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.works.fetch_add(1, Ordering::Relaxed);
+        self.real.blocking(work)
+    }
+}
+
+/// The lines of the count of round trips: what each is, its base, and its changesets.
+type Shape<'a> = (
+    &'a str,
+    &'a [(String, Vec<u8>)],
+    fn(u64) -> Vec<Vec<(String, Vec<u8>)>>,
+);
+
+#[test]
+#[ignore = "a count on a real disk, run by hand in release"]
+fn blocking_round_trips_per_changeset_of_a_line() {
+    let ten_thousand: Vec<(String, Vec<u8>)> =
+        (0..10_000).map(|n| (file(n), bytes(0, n))).collect();
+    let git_git: Vec<(String, Vec<u8>)> = (0..2_059).map(|n| (git_shape(n), bytes(0, n))).collect();
+    let shapes: [Shape<'_>; 2] = [
+        (
+            "a tree of 10,000 files, one file each",
+            &ten_thousand,
+            one_file_each,
+        ),
+        (
+            "the shape of git.git, three files each",
+            &git_git,
+            three_files_each,
+        ),
+    ];
+    for (what, files, commits) in shapes {
+        let dir = folder("tree-id-round-trips");
+        let runtime = runtime();
+        let env = Counted {
+            real: RealEnv::new(),
+            works: Arc::new(AtomicU64::new(0)),
+        };
+        let urd_files: Vec<(RepoPath, Vec<u8>)> = files
+            .iter()
+            .map(|(text, bytes)| (path(text), bytes.clone()))
+            .collect();
+        let line = &commits(1)[..100];
+        let (questions, puts) = runtime.block_on(async {
+            let options = Options::default().with_defer(true);
+            let local = Local::init(env.clone(), &dir.join("urd"), options)
+                .await
+                .unwrap();
+            let (engine, _) = Engine::init(env.clone(), local.clone(), local.meta().clone())
+                .await
+                .unwrap();
+            let first = put_changeset(&engine, &[], &urd_files, 0).await;
+            engine.git_tree(first).await.unwrap().unwrap();
+            local.barrier().await.unwrap();
+            let start = env.works.load(Ordering::Relaxed);
+            let ids = line_of(&engine, first, line).await;
+            let puts = env.works.load(Ordering::Relaxed) - start;
+            local.barrier().await.unwrap();
+            let start = env.works.load(Ordering::Relaxed);
+            for &id in &ids {
+                engine.git_tree(id).await.unwrap().unwrap();
+            }
+            let questions = env.works.load(Ordering::Relaxed) - start;
+            local.close().await.unwrap();
+            (questions, puts)
+        });
+        println!(
+            "{what}: {:.2} blocking round trips per question of git's tree, one question per \
+             changeset of a line of 100; {:.2} per changeset to make it known",
+            questions as f64 / 100.0,
+            puts as f64 / 100.0,
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
