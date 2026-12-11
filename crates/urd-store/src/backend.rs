@@ -14,6 +14,10 @@ pub const MAX_KEY_LEN: usize = 1024;
 /// The longest record value, in bytes (64 KiB). A value may be empty.
 pub const MAX_VALUE_LEN: usize = 64 << 10;
 
+/// The most keys one call of [`records`](ObjectBackend::records) reads: 1,024, so that its
+/// answer holds at most 64 MiB of values.
+pub const MAX_RECORDS_READ: usize = 1024;
+
 /// A store of objects and set-once records: what the rest of Urd asks of a store, wherever
 /// it keeps its bytes.
 ///
@@ -58,7 +62,11 @@ pub const MAX_VALUE_LEN: usize = 64 << 10;
 ///    [`StoreError::ValueTooLong`].
 /// 7. **[`record`](Self::record) returns the value or nothing.** An empty value is a value,
 ///    not nothing. A key outside the limits of promise 6 is refused with
-///    [`StoreError::InvalidKey`], since no record can have it.
+///    [`StoreError::InvalidKey`], since no record can have it. **[`records`](Self::records)
+///    reads many keys at once**: for each key, in the order given, what `record` would
+///    return, a key given twice answered twice; a list that holds a key outside the limits
+///    is refused with [`StoreError::InvalidKey`], one of more than [`MAX_RECORDS_READ`]
+///    keys with [`StoreError::TooManyKeys`].
 /// 8. **After an error other than a refusal** ([`StoreError::is_refusal`]: promises 2 and
 ///    6, and the limits), the call may or may not have happened, but never in part. Doing
 ///    it again is always safe: every write here is idempotent. After a refusal, nothing
@@ -131,6 +139,34 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
         &self,
         key: &[u8],
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send;
+
+    /// The values of the records `keys`, in the order given: for each key what
+    /// [`record`](Self::record) would return, `None` for a key with no record (promise 7).
+    ///
+    /// A store reads them together, where a read of each would wait for the one before:
+    /// in [`MemObjects`](crate::MemObjects), under one lock; on a disk, in one read. The
+    /// default reads one key after another with [`record`](Self::record): it is for a
+    /// store that wraps another in tests, such as [`Faulty`](crate::Faulty), never for a
+    /// store of data.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::TooManyKeys`] past [`MAX_RECORDS_READ`] keys,
+    /// [`StoreError::InvalidKey`] if no record can have one of the keys (the first), and
+    /// [`StoreError::Failed`] if the store fails.
+    fn records(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, StoreError>> + Send {
+        async move {
+            check_keys(keys)?;
+            let mut values = Vec::with_capacity(keys.len());
+            for key in keys {
+                values.push(self.record(key).await?);
+            }
+            Ok(values)
+        }
+    }
 }
 
 /// What [`put`](ObjectBackend::put) did.
@@ -207,6 +243,24 @@ pub fn check_key(key: &[u8]) -> Result<(), StoreError> {
         return Err(StoreError::InvalidKey { len: key.len() });
     }
     Ok(())
+}
+
+/// Checks the keys given to [`records`](ObjectBackend::records): their number first, then
+/// each key against the limits of promise 6, in order.
+///
+/// # Errors
+///
+/// [`StoreError::TooManyKeys`] past [`MAX_RECORDS_READ`] keys, then
+/// [`StoreError::InvalidKey`] for the first key that is empty or longer than
+/// [`MAX_KEY_LEN`].
+pub fn check_keys(keys: &[Vec<u8>]) -> Result<(), StoreError> {
+    if keys.len() > MAX_RECORDS_READ {
+        return Err(StoreError::TooManyKeys {
+            count: keys.len(),
+            max: MAX_RECORDS_READ,
+        });
+    }
+    keys.iter().try_for_each(|key| check_key(key))
 }
 
 /// Checks a record given to [`set_record`](ObjectBackend::set_record) against the limits of
