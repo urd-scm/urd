@@ -301,6 +301,148 @@ impl<'a> Decoder<'a> {
     }
 }
 
+/// The head of an item: its major type and its argument (a value, or a length).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub(crate) major: u8,
+    pub(crate) argument: u64,
+}
+
+/// Reads canonical CBOR straight from its bytes, one head at a time, for a decoder that
+/// knows the shape it expects: nothing is built but what it asks for, and nothing is
+/// encoded again to be checked.
+///
+/// It accepts what [`decode`] accepts and nothing else, where it reads: shortest heads,
+/// definite lengths, valid UTF-8, the items of the subset. The decoder checks the rest,
+/// which needs the shape: map keys in increasing order, no item missing or left over, and
+/// no byte after the last item ([`is_empty`](Self::is_empty)).
+pub(crate) struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    /// A reader of `bytes`, from the start.
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { rest: bytes }
+    }
+
+    /// The number of bytes not read yet. The size of an item is how much reading it took off.
+    #[inline]
+    pub(crate) fn remaining(&self) -> usize {
+        self.rest.len()
+    }
+
+    /// Whether every byte was read.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    /// Reads the head of the next item. Tags and the simple values other than `false` and
+    /// `true` are outside the subset, as [`decode`] says; for those two, the argument is
+    /// their additional information.
+    #[inline]
+    pub(crate) fn head(&mut self) -> Result<Head, DecodeError> {
+        let (&initial, rest) = self.rest.split_first().ok_or(DecodeError::UnexpectedEnd)?;
+        let major = initial >> 5;
+        let info = initial & 0x1f;
+        // Most heads hold their argument: they are read here, the others below.
+        if major <= MAP && info < FOLLOWING_1 {
+            self.rest = rest;
+            return Ok(Head {
+                major,
+                argument: u64::from(info),
+            });
+        }
+        self.long_head()
+    }
+
+    /// Reads the next head, whose initial byte does not hold its argument, or is of major
+    /// type 6 or 7.
+    fn long_head(&mut self) -> Result<Head, DecodeError> {
+        let mut decoder = Decoder { rest: self.rest };
+        let [initial] = decoder.array()?;
+        let major = initial >> 5;
+        let argument = match (major, initial) {
+            (0..=MAP, _) => decoder.argument(initial & 0x1f)?,
+            (_, FALSE | TRUE) => u64::from(initial & 0x1f),
+            _ => return Err(DecodeError::Unsupported),
+        };
+        self.rest = decoder.rest;
+        Ok(Head { major, argument })
+    }
+
+    /// Reads the head of the next item: its argument if it is of major type `major`, `None`
+    /// if it is of another type.
+    #[inline]
+    pub(crate) fn expect(&mut self, major: u8) -> Result<Option<u64>, DecodeError> {
+        let head = self.head()?;
+        Ok((head.major == major).then_some(head.argument))
+    }
+
+    /// Takes the `len` bytes of a string whose head was read.
+    #[inline]
+    pub(crate) fn take(&mut self, len: u64) -> Result<&'a [u8], DecodeError> {
+        // A length that does not fit in `usize` (on a 32-bit machine) is longer than any
+        // input can be.
+        let len = usize::try_from(len).map_err(|_| DecodeError::UnexpectedEnd)?;
+        let (bytes, rest) = self
+            .rest
+            .split_at_checked(len)
+            .ok_or(DecodeError::UnexpectedEnd)?;
+        self.rest = rest;
+        Ok(bytes)
+    }
+
+    /// Takes the `len` bytes of a text string whose head was read, as text.
+    #[inline]
+    pub(crate) fn take_text(&mut self, len: u64) -> Result<&'a str, DecodeError> {
+        std::str::from_utf8(self.take(len)?).map_err(|_| DecodeError::InvalidUtf8)
+    }
+
+    /// Reads a byte string of exactly 32 bytes: `None` for one of another length, or for
+    /// another item.
+    #[inline]
+    pub(crate) fn bytes_32(&mut self) -> Result<Option<[u8; 32]>, DecodeError> {
+        // Its head, in shortest form: a byte string whose length follows in one byte.
+        const HEAD: [u8; 2] = [BYTES << 5 | FOLLOWING_1, 32];
+        if let Some((head, rest)) = self.rest.split_first_chunk::<2>()
+            && *head == HEAD
+            && let Some((bytes, rest)) = rest.split_first_chunk::<32>()
+        {
+            self.rest = rest;
+            return Ok(Some(*bytes));
+        }
+        // Another head: of another type, or the length is wrong, or the input ends there.
+        let Some(len) = self.expect(BYTES)? else {
+            return Ok(None);
+        };
+        self.take(len)?;
+        Ok(None)
+    }
+
+    /// Reads a map key, which must be an unsigned integer.
+    pub(crate) fn key(&mut self) -> Result<u64, DecodeError> {
+        let head = self.head()?;
+        if head.major == UNSIGNED {
+            Ok(head.argument)
+        } else {
+            Err(DecodeError::MapKeyNotUnsigned)
+        }
+    }
+}
+
+/// The major types a decoder that reads heads expects.
+pub(crate) mod major {
+    /// An unsigned integer.
+    pub(crate) const UNSIGNED: u8 = super::UNSIGNED;
+    /// A text string.
+    pub(crate) const TEXT: u8 = super::TEXT;
+    /// An array.
+    pub(crate) const ARRAY: u8 = super::ARRAY;
+    /// A map.
+    pub(crate) const MAP: u8 = super::MAP;
+}
+
 /// Why a [`Value`] cannot be encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncodeError {

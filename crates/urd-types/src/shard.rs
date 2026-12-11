@@ -156,6 +156,25 @@
 //! - **no early cut**: in every object but a flat map, scanning the items with the cut rule
 //!   from the first, no item before the last ends the node ([`ShardError::EarlyCut`]).
 //!
+//! **Decoding.** A node is decoded straight from its bytes, in one reading, into the entries
+//! or pointers it holds, with every check above made from what that reading sees:
+//!
+//! - canonical form while reading: a head not the shortest, map keys out of order or unknown,
+//!   a list written empty, an item with an element too many or of the wrong type, keys not
+//!   strictly increasing are each refused where they are met. What is left has one encoding,
+//!   so nothing is encoded again to be compared;
+//! - the size of an item is the length of the bytes it was read from, which for a canonical
+//!   item is the length of its encoding: the limit, the cut rule and the size of the entries
+//!   below a pointer are checked from those lengths, never by encoding the item;
+//! - a node is the map `{0: [items], 1: level}`, its level after its items: each item is read
+//!   by its own shape, an entry or a pointer, and the level, once read, refuses the wrong
+//!   kind. The cut rule, which needs the level, runs over the keys and sizes once the items
+//!   are read. That run also tells whether the node ends at a cut, which a reader asks of
+//!   every node but the last of its level.
+//!
+//! It accepts exactly the bytes a reading to a generic CBOR value, then to the node, then
+//! encoded again, accepts; the tests hold the two to it.
+//!
 //! What one object can't show, a reader that walks down from a root checks, with the errors of
 //! [`LayoutError`]:
 //!
@@ -389,6 +408,7 @@
 //! [`FileChangesBuilder`]: crate::changeset::FileChangesBuilder
 
 mod build;
+mod decode;
 mod diff;
 mod read;
 #[cfg(test)]
@@ -402,16 +422,20 @@ use std::fmt;
 use std::future::{self, Future};
 use std::num::NonZeroU8;
 use std::pin::pin;
+use std::sync::LazyLock;
 use std::task::{Context, Poll, Waker};
 
 use crate::Hash;
-use crate::cbor::Value;
+use crate::cbor::{Reader, Value};
 use crate::changeset::ChangesetError;
 use crate::object::{self, ObjectError, ObjectType};
 use crate::path::{MAX_PATH_LEN, PathError};
-use crate::schema::{self, MapBuilder, MapReader};
+use crate::schema::MapBuilder;
 
 pub(crate) use build::{Builder, Built, Kept, Top};
+#[cfg(test)]
+pub(crate) use decode::first_cut;
+pub(crate) use decode::{Decoded, Item, decode};
 pub(crate) use diff::Compare;
 pub(crate) use read::{AsyncWalk, Start, Walk, lookup, lookup_async, read_object};
 pub(crate) use update::update;
@@ -477,7 +501,12 @@ impl MapKind {
 /// The boundary hash `H(level, key)`: the first 8 bytes, read as a little-endian `u64`, of
 /// `blake3::derive_key("urd v1 shard boundary", level ‖ key)`.
 pub fn boundary_hash(level: u8, key: &[u8]) -> u64 {
-    let mut hasher = blake3::Hasher::new_derive_key(BOUNDARY_CONTEXT);
+    // The key derived from the context is the same for every hash: it is derived once, and
+    // the hasher that holds it is copied for each key, which spares a compression of the
+    // context each time. The hash is the one a new hasher gives.
+    static BOUNDARY: LazyLock<blake3::Hasher> =
+        LazyLock::new(|| blake3::Hasher::new_derive_key(BOUNDARY_CONTEXT));
+    let mut hasher = BOUNDARY.clone();
     hasher.update(&[level]);
     hasher.update(key);
     let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hasher.finalize().as_bytes();
@@ -1196,49 +1225,6 @@ pub(crate) fn encoded_len(value: &Value) -> usize {
     object::encode_value(value).len()
 }
 
-/// Reads the fields of a node, and its items as entries or pointers, as its level says.
-///
-/// An item that reads as the other kind is refused as such; one that reads as neither is
-/// malformed.
-pub(crate) fn node_from_value<M: Map>(
-    value: Value,
-    what: &'static str,
-) -> Result<Node<M>, ObjectError> {
-    let mut map = MapReader::new(value, what)?;
-    let items = map.list(ITEMS, what, Ok)?;
-    let level = match map.optional(LEVEL)? {
-        None => None,
-        Some(level) => {
-            let level = schema::unsigned(&level, "node level")?;
-            let written = u8::try_from(level).ok().and_then(NonZeroU8::new);
-            Some(written.ok_or(ShardError::Level(level))?)
-        }
-    };
-    map.finish()?;
-    match level {
-        None => items
-            .into_iter()
-            .map(|item| {
-                if M::looks_like_pointer(&item) && M::pointer_from_value(item.clone()).is_ok() {
-                    return Err(ShardError::PointerAtLevelZero.into());
-                }
-                M::entry_from_value(item)
-            })
-            .collect::<Result<_, _>>()
-            .map(Node::Entries),
-        Some(level) => items
-            .into_iter()
-            .map(|item| {
-                if !M::looks_like_pointer(&item) && M::entry_from_value(item.clone()).is_ok() {
-                    return Err(ShardError::EntryAboveLevelZero.into());
-                }
-                M::pointer_from_value(item)
-            })
-            .collect::<Result<_, _>>()
-            .map(|pointers| Node::Pointers(level, pointers)),
-    }
-}
-
 /// What a node is, for the rules that depend on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
@@ -1254,94 +1240,12 @@ pub(crate) enum Role {
     Node,
 }
 
-/// Checks the rules of one node that need only the keys and sizes of its items, and for a
-/// root the size of the entries below it: not empty, a root not small enough to be flat,
-/// within the limit, and, but for a flat map, no early cut.
-pub(crate) fn check_node(
-    params: Params,
-    role: Role,
-    level: u8,
-    items: &[(&[u8], usize)],
-) -> Result<(), ShardError> {
-    match role {
-        Role::Root { .. } if items.len() < 2 => return Err(ShardError::TooFewPointers),
-        Role::Root { entries_size } if entries_size <= params.limit as u64 => {
-            return Err(ShardError::TooSmall { size: entries_size });
-        }
-        Role::Node if items.is_empty() => return Err(ShardError::Empty),
-        Role::Flat | Role::Root { .. } | Role::Node => {}
-    }
-    let size = items.iter().map(|&(_, size)| size).sum();
-    if size > params.limit {
-        return Err(ShardError::TooLarge { size });
-    }
-    if role != Role::Flat
-        && let Some(index) = first_cut(params, level, items)?
-        && index + 1 < items.len()
-    {
-        return Err(ShardError::EarlyCut { index });
-    }
-    Ok(())
-}
-
-/// The position of the first item at which the cut rule ends a node that starts with
-/// `items`, if any.
-pub(crate) fn first_cut(
-    params: Params,
-    level: u8,
-    items: &[(&[u8], usize)],
-) -> Result<Option<usize>, ShardError> {
-    let mut cutter = Cutter::with_params(params, level);
-    for (index, &(key, size)) in items.iter().enumerate() {
-        if cutter.push(key, size)? {
-            return Ok(Some(index));
-        }
-    }
-    Ok(None)
-}
-
-/// The keys and sizes of entries.
-pub(crate) fn entry_items<'a, M: Map + 'a>(
-    entries: impl IntoIterator<Item = (&'a M::Key, &'a M::Value)>,
-) -> Vec<(&'a [u8], usize)> {
-    entries
-        .into_iter()
-        .map(|(key, value)| (M::key_bytes(key), encoded_len(&M::entry_value(key, value))))
-        .collect()
-}
-
-/// The keys and sizes of pointers.
-pub(crate) fn pointer_items<M: Map>(pointers: &[M::Pointer]) -> Vec<(&[u8], usize)> {
-    pointers
-        .iter()
-        .map(|pointer| {
-            let key = M::key_bytes(M::first(pointer));
-            (key, encoded_len(&M::pointer_value(pointer)))
-        })
-        .collect()
-}
-
 /// The sum of the sizes of the entries below `pointers`, as they carry it: saturating, as all
 /// totals are, since pointers come from untrusted objects.
 pub(crate) fn entries_size<M: Map>(pointers: &[M::Pointer]) -> u64 {
     pointers.iter().fold(0, |sum: u64, pointer| {
         sum.saturating_add(M::entries_size(pointer))
     })
-}
-
-/// Checks what pointers must be alone: sorted by first key, each key once, each counting at
-/// least one entry.
-pub(crate) fn check_pointers<M: Map>(pointers: &[M::Pointer]) -> Result<(), ObjectError> {
-    if !pointers.is_sorted_by(|a, b| M::first(a) < M::first(b)) {
-        return Err(ObjectError::NotCanonical);
-    }
-    if pointers
-        .iter()
-        .any(|pointer| M::count(M::totals(pointer)) == 0)
-    {
-        return Err(ShardError::ZeroCount.into());
-    }
-    Ok(())
 }
 
 /// One of the two sharded maps, as the code they share sees it.
@@ -1353,6 +1257,9 @@ pub(crate) trait Map: Sized {
     /// Whether the object a root id names may be a flat map. If not, the map is always
     /// sharded, and its root has a level and at least two pointers.
     const FLAT_ROOT: bool;
+    /// The fewest bytes an item takes: what bounds the number of items the rest of an input
+    /// can hold, before any is read.
+    const SMALLEST_ITEM: usize;
 
     /// The key of an entry.
     type Key: Ord + Clone + fmt::Display + 'static;
@@ -1367,8 +1274,6 @@ pub(crate) trait Map: Sized {
     fn key_bytes(key: &Self::Key) -> &[u8];
     /// The encoding of an entry.
     fn entry_value(key: &Self::Key, value: &Self::Value) -> Value;
-    /// Decodes an entry.
-    fn entry_from_value(value: Value) -> Result<(Self::Key, Self::Value), ObjectError>;
     /// The totals of one entry.
     fn entry_totals(value: &Self::Value) -> Self::Totals;
     /// The sum of two totals, saturating.
@@ -1388,14 +1293,18 @@ pub(crate) trait Map: Sized {
     fn entries_size(pointer: &Self::Pointer) -> u64;
     /// The encoding of a pointer.
     fn pointer_value(pointer: &Self::Pointer) -> Value;
-    /// Decodes a pointer.
-    fn pointer_from_value(value: Value) -> Result<Self::Pointer, ObjectError>;
-    /// Whether an item has the shape of a pointer rather than of an entry.
-    fn looks_like_pointer(value: &Value) -> bool;
-    /// Decodes the object a root id names, alone.
-    fn decode_root(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError>;
-    /// Decodes a node below the root, alone.
-    fn decode_shard(bytes: &[u8], params: Params) -> Result<Node<Self>, ObjectError>;
+    /// Reads the next item straight from its bytes: an entry or a pointer, as its shape
+    /// says, each element checked.
+    fn read_item(reader: &mut Reader<'_>) -> Result<Item<Self>, ObjectError>;
+    /// Checks what the entries of one node must obey besides the rules of sharded maps.
+    fn check_entries(entries: &[EntryOf<Self>]) -> Result<(), ObjectError> {
+        let _ = entries;
+        Ok(())
+    }
+    /// Decodes the object a root id names, alone (see [`decode`]).
+    fn decode_root(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError>;
+    /// Decodes a node below the root, alone (see [`decode`]).
+    fn decode_shard(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError>;
 }
 
 /// An entry of a map: its key and its value.
@@ -1434,17 +1343,6 @@ impl<M: Map> Node<M> {
         }
     }
 
-    /// The sum of the sizes of the entries in and below the node: of its entries, measured, or
-    /// as its pointers carry it.
-    fn entries_size(&self) -> u64 {
-        match self {
-            Self::Entries(entries) => entries.iter().fold(0, |sum, (key, value)| {
-                sum.saturating_add(encoded_len(&M::entry_value(key, value)) as u64)
-            }),
-            Self::Pointers(_, pointers) => entries_size::<M>(pointers),
-        }
-    }
-
     /// The totals of the entries in and below the node.
     fn totals(&self) -> M::Totals {
         match self {
@@ -1458,16 +1356,6 @@ impl<M: Map> Node<M> {
                     M::add(sum, M::totals(pointer))
                 })
             }
-        }
-    }
-
-    /// The keys and sizes of the items.
-    fn items(&self) -> Vec<(&[u8], usize)> {
-        match self {
-            Self::Entries(entries) => {
-                entry_items::<M>(entries.iter().map(|(key, value)| (key, value)))
-            }
-            Self::Pointers(_, pointers) => pointer_items::<M>(pointers),
         }
     }
 }
