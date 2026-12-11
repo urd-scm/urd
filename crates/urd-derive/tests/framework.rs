@@ -196,10 +196,75 @@ fn derivation_stops_at_the_ancestors_derived_already() {
         assert_eq!(derive::<Depth, _>(&store, d).await.unwrap(), Depth(3));
         assert_eq!(calls(), [c, d]);
         let log = store.take();
-        // `d` and `c` are read to find their parents, then to derive them; `a` is never read.
-        assert_eq!(log.gets.len(), 4);
-        assert!(!log.gets.contains(&a.hash()));
+        // `d` and `c` are read to find their parents, and kept to derive them; `a` is never
+        // read.
+        assert_eq!(log.gets, [d.hash(), c.hash()]);
         assert_eq!(log.set_records, 2);
+    });
+}
+
+/// A line of `n` changesets from nothing, in a store that counts what it is asked.
+fn line(n: usize) -> (Counting<MemObjects>, Vec<ChangesetId>) {
+    run(async {
+        let mut history = History::new(Counting::new(MemObjects::new()));
+        let mut ids = vec![commit(&mut history, &[]).await];
+        for _ in 1..n {
+            let parent = *ids.last().unwrap();
+            ids.push(commit(&mut history, &[parent]).await);
+        }
+        history.store.take();
+        (history.store, ids)
+    })
+}
+
+#[test]
+fn a_line_derived_a_changeset_at_a_time_reads_each_changeset_and_mapping_once() {
+    let (store, ids) = line(20);
+    run(async {
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(derive::<Depth, _>(&store, id).await.unwrap().0, i as u64);
+            let log = store.take();
+            // The changeset, read to find its parents and kept to derive it.
+            assert_eq!(log.gets, [id.hash()], "{i}");
+            // Its own mapping, found missing, then its parent's, found and kept for its
+            // value; its own written.
+            let parents = usize::from(i > 0);
+            assert_eq!(log.records, 1 + parents, "{i}");
+            assert_eq!(log.set_records, 1, "{i}");
+        }
+    });
+}
+
+#[test]
+fn a_line_derived_in_one_call_reads_each_changeset_and_mapping_once() {
+    let (store, ids) = line(64);
+    run(async {
+        let head = *ids.last().unwrap();
+        assert_eq!(derive::<Depth, _>(&store, head).await.unwrap(), Depth(63));
+        let log = store.take();
+        // Each changeset read once, from the head down; each mapping read once, found
+        // missing; each value given to the child derived next, not read again.
+        let read: Vec<Hash> = ids.iter().rev().map(|id| id.hash()).collect();
+        assert_eq!(log.gets, read);
+        assert_eq!(log.records, 64);
+        assert_eq!(log.set_records, 64);
+    });
+}
+
+#[test]
+fn a_walk_keeps_64_changesets_and_reads_the_others_again() {
+    // Past the 64 changesets nearest the head, the walk keeps only ids: those changesets
+    // are read again to be derived, and their parents' mappings, written just before, too.
+    let (store, ids) = line(100);
+    run(async {
+        let head = *ids.last().unwrap();
+        assert_eq!(derive::<Depth, _>(&store, head).await.unwrap(), Depth(99));
+        let log = store.take();
+        assert_eq!(log.gets.len(), 100 + 36);
+        let distinct: BTreeSet<Hash> = log.gets.iter().copied().collect();
+        assert_eq!(distinct.len(), 100);
+        assert_eq!(log.records, 100 + 35);
+        assert_eq!(log.set_records, 100);
     });
 }
 
@@ -443,7 +508,9 @@ fn a_failure_of_the_store_is_a_failure_of_the_store_and_a_retry_ends_the_work() 
         }
         failures += 1;
     }
-    assert!(failures > 10, "{failures}");
+    // Every call failed in turn: the three mappings found missing, the three changesets,
+    // the three mappings written.
+    assert_eq!(failures, 9);
 }
 
 /// Polls `a` and `b` by hand, `a` alone for its first `head` polls, then each in turn,
@@ -541,31 +608,56 @@ impl<B: ObjectBackend> ObjectBackend for Vanishing<B> {
 }
 
 #[test]
-fn the_mapping_of_every_parent_is_read_not_assumed() {
+fn the_mapping_of_a_parent_read_by_the_walk_is_the_one_given() {
     run(async {
         let mut history = History::new(MemObjects::new());
         let first = commit(&mut history, &[]).await;
         let second = commit(&mut history, &[first]).await;
-        // The walk to the ancestors sees a mapping for `first`, which is gone when `second`
-        // is derived.
+        // The walk to the ancestors sees a mapping for `first` once: the value it read is
+        // the one `second` is derived from, not read again.
         let store = Vanishing {
             inner: history.store.clone(),
             key: mapping_key::<Depth>(first),
             shown: Arc::new(AtomicBool::new(false)),
         };
+        assert_eq!(derive::<Depth, _>(&store, second).await.unwrap(), Depth(1));
+        assert_eq!(calls(), [second]);
+    });
+}
 
-        let error = derive::<Depth, _>(&store, second).await.unwrap_err();
+#[test]
+fn the_mapping_of_every_parent_is_read_not_assumed() {
+    run(async {
+        //   b
+        //  / \
+        // a   d
+        //  \ /
+        //   c
+        let mut history = History::new(MemObjects::new());
+        let a = commit(&mut history, &[]).await;
+        let b = commit(&mut history, &[a]).await;
+        let c = commit(&mut history, &[a]).await;
+        let d = commit(&mut history, &[b, c]).await;
+        // The walk sees a mapping for `a` once, below `b`. Below `c`, it has seen `a`
+        // already, and keeps nothing of it: `c` reads the mapping of `a` to be derived, and
+        // finds none.
+        let store = Vanishing {
+            inner: history.store.clone(),
+            key: mapping_key::<Depth>(a),
+            shown: Arc::new(AtomicBool::new(false)),
+        };
+
+        let error = derive::<Depth, _>(&store, d).await.unwrap_err();
         assert!(
             matches!(
                 error,
-                DeriveError::Missing { what: What::Mapping, id } if id == first.hash()
+                DeriveError::Missing { what: What::Mapping, id } if id == a.hash()
             ),
             "{error:?}"
         );
-        assert_eq!(calls(), []);
-        assert_eq!(
-            derived::<Depth, _>(&history.store, second).await.unwrap(),
-            None
-        );
+        assert_eq!(calls(), [b]);
+        for id in [c, d] {
+            assert_eq!(derived::<Depth, _>(&history.store, id).await.unwrap(), None);
+        }
     });
 }

@@ -131,30 +131,30 @@ fn deriving_a_new_changeset_reads_a_few_mappings() {
         let mut costs = Costs::default();
 
         // One parent, anywhere on the line: its own mapping, found missing; the changeset,
-        // read to find its parents, then to derive it; the parent's mapping, read to find
-        // it derived, then to derive; on a line, where the two trees are one, at most one
-        // mapping more, the jump target of the parent; and its own mapping written.
+        // read to find its parents and kept to derive it; the parent's mapping, read to find
+        // it derived and kept for its value; on a line, where the two trees are one, at most
+        // one mapping more, the jump target of the parent; and its own mapping written.
         let mut worst = 0;
         for i in (0..LINE).step_by(997).chain([TIP]) {
             let (_, log) = new_changeset(&store, &mut history, &mut graph, &[id(i)]).await;
-            assert_eq!(log.gets.len(), 2, "the changeset, twice");
+            assert_eq!(log.gets.len(), 1, "the changeset, once");
             assert_eq!((log.set_records, log.puts.len(), log.has), (1, 0, 0));
             worst = worst.max(log.records);
         }
-        costs.check("one parent on the line: mappings read, at worst", worst, 4);
+        costs.check("one parent on the line: mappings read, at worst", worst, 3);
 
-        // A merge of the tip and the branch: the two parents' mappings twice each, and the
+        // A merge of the tip and the branch: the two parents' mappings once each, and the
         // walks to their nearest common ancestor in the skip tree, the fork: the tip brought
         // down to the depth of the branch, at most 3·LOG steps of one read, then both up a
         // few steps of two reads; and the jump target of the fork.
         for parents in [[id(TIP), id(BRANCH_TIP)], [id(BRANCH_TIP), id(TIP)]] {
             let (_, log) = new_changeset(&store, &mut history, &mut graph, &parents).await;
-            assert_eq!(log.gets.len(), 2, "the changeset, twice");
+            assert_eq!(log.gets.len(), 1, "the changeset, once");
             assert_eq!((log.set_records, log.puts.len(), log.has), (1, 0, 0));
             costs.check(
                 "a merge of the tip and the branch: mappings read",
                 log.records,
-                5 + 2 * LOG + 8,
+                3 + 2 * LOG + 8,
             );
         }
 
@@ -166,14 +166,14 @@ fn deriving_a_new_changeset_reads_a_few_mappings() {
         let mut worst = 0;
         for _ in 0..64 {
             let (child, log) = new_changeset(&store, &mut history, &mut graph, &[parent]).await;
-            assert_eq!(log.gets.len(), 2, "the changeset, twice");
+            assert_eq!(log.gets.len(), 1, "the changeset, once");
             worst = worst.max(log.records);
             parent = child;
         }
         costs.check(
             "one parent above a merge: mappings read, at worst",
             worst,
-            5,
+            4,
         );
         costs.print();
     });
@@ -210,11 +210,12 @@ fn deriving_a_history_from_nothing_costs_a_few_calls_a_changeset() {
         derive::<GraphRecord, _>(&store, ids[main]).await.unwrap();
         let log = store.take();
 
-        // Each changeset is read twice, and its mapping written once. Mappings are read:
-        // each changeset's once, to find it missing; each parent's once more, for its
-        // value; and those that the records jump to.
+        // Each changeset is read twice, but the 64 the walk keeps, nearest the head, read
+        // once; its mapping written once. Mappings are read: each changeset's once, to find
+        // it missing; each parent's once more, for its value, but a parent derived on the
+        // way for one of the 64; and those that the records jump to.
         let mut costs = Costs::default();
-        costs.check("changesets read", log.gets.len(), 2 * n as u64);
+        costs.check("changesets read", log.gets.len(), 2 * n as u64 - 64);
         costs.check("mappings written", log.set_records, n as u64);
         costs.check("mappings read", log.records, 4 * n as u64);
         assert_eq!((log.puts.len(), log.has), (0, 0));
