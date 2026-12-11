@@ -226,8 +226,8 @@ pub enum TagReason {
     Commit,
 }
 
-/// What an export held at most, besides one content and one page of history or of file
-/// changes at a time.
+/// What an export held at most, besides its batches of changesets and the contents read
+/// ahead, both bounded (see [Memory](super#memory)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     /// The changesets of the export, in order: their ids and how many children each has

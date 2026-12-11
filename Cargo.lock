@@ -1131,6 +1131,7 @@ dependencies = [
  "proptest",
  "rustix",
  "tokio",
+ "urd-derive",
  "urd-engine",
  "urd-env",
  "urd-git",

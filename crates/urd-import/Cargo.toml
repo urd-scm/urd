@@ -1,6 +1,6 @@
 [package]
 name = "urd-import"
-description = "The import of histories from other version control systems: a git repository read through git itself or held in memory, its commits converted to changesets and back, and the import of a whole history into a repository."
+description = "The import of histories from other version control systems: a git repository read through git itself or held in memory, its commits converted to changesets and back, the import of a whole history into a repository, and its export as a fast-import stream."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,8 @@ publish.workspace = true
 # `macros` for the select of the reading stage, `rt` for the import's tasks, `sync` for the
 # queues between them and the readers' turns, `time` for the time of each stage.
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+# What a changeset imported from git keeps outside Urd's tree, as the export reads it.
+urd-derive = { path = "../urd-derive" }
 # The interface of a repository the import writes to, and the names of refs and sources.
 urd-engine = { path = "../urd-engine" }
 # The blocking threads the readers run on, which the simulation runs inline.

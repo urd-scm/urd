@@ -1,8 +1,98 @@
 //! A history out of a repository, as a stream that `git fast-import` reads.
 //!
-//! (Written in full with the code.)
+//! The stream is the way out of Urd: to git, and to every other system, all of which
+//! read it. [`export`] writes the refs and tags chosen, and every changeset they reach,
+//! over the interface of a repository ([`RepoApi`]), with [`urd_git::stream::Writer`].
+//! A history that came from git should come back with the ids it had: the stream gives
+//! back what it can carry, and [`report`] says **before anything is written** which commits
+//! won't, and why.
+//!
+//! # The stream
+//!
+//! - `feature done` first and `done` last, so that a stream cut short is refused rather
+//!   than imported in part.
+//! - Each changeset once, **parents first**, as a `commit` with a mark, its first parent
+//!   as `from` and the others as `merge`, in their order. Every commit is made on one
+//!   branch, the first ref's (else the first tag's reference), which is set to its own
+//!   commit at the end; a root resets it first, so that git gives it no parent.
+//! - Its people, `encoding`, signatures and message as the keys of an imported changeset
+//!   give them back (see [`convert`](crate::convert)): the lines as they were where the
+//!   stream carries them. A changeset made in Urd is written from its fields: the author
+//!   for a committer it has none of, its times in seconds, its zones.
+//! - Its file changes against its first parent, in the order of paths: `D` for a file
+//!   removed (git removes a directory left empty), `M` for one written. **Each content is
+//!   written once**, inline the first time, then named by its git blob id, which git finds
+//!   among the objects it made. The changes of what an imported changeset keeps outside
+//!   Urd's tree come in among them: a gitlink as `M 160000`, an entry Urd can't hold (a
+//!   whole directory, a file at a path that is not UTF-8) only if the target has its
+//!   object ([`Export::target_has`]); a removal before what is written at the same path.
+//! - The refs, as `reset refs/heads/<branch>` with `from`; the tags, a lightweight one as
+//!   `reset refs/tags/<name>`, an annotated one as `tag` from its bytes kept whole. A tag of
+//!   a tag is written as git writes it: each tag it names in turn under its name, the
+//!   innermost first.
+//!
+//! # What the stream can't carry
+//!
+//! `git fast-import` makes a commit of a tree, the parents, the author and committer lines
+//! as given, then `encoding`, `gpgsig` and `gpgsig-sha256`, an empty line and the message
+//! (see the private module `form`). So a commit comes back with another id when:
+//!
+//! - it was kept whole, being irregular: written in git's form;
+//! - a person's line is not `name <email> seconds zone` with a space before `<`;
+//! - it has a header the stream has no command for (`mergetag`, any other), a second
+//!   signature of a kind, or its headers in another order;
+//! - its tree holds a mode git wrote otherwise (`100664`): the stream writes the canonical
+//!   one;
+//! - its tree holds an entry the stream does not write: an empty directory (git keeps
+//!   none), a mode git does not know, a name `git fast-import` refuses (`.git` as any file
+//!   system sees it), an entry Urd can't hold whose object the target lacks, contents
+//!   without a git blob id;
+//! - a parent comes back with another id: so does every descendant.
+//!
+//! # The report
+//!
+//! For each commit, the id git will make, computed without git: the bytes of the commit
+//! the stream implies are made and hashed. Its tree is the one the repository gives
+//! ([`RepoApi::git_tree`]) when the stream writes it unchanged; otherwise it is computed
+//! from Urd's tree, the git blob ids of its contents and what is kept outside it, each
+//! directory with nothing kept below it kept by its id. A changeset made in Urd has no id
+//! to keep: the report gives the one git will make. For each commit that differs, the first
+//! reason ([`Reason`]); then the counts, the refs and the tags.
+//!
+//! # A target that has part of the history
+//!
+//! Given the changesets the target has, each with its commit's id there ([`Export::has`]),
+//! the export writes nothing of them nor of their ancestors, and names them by those ids.
+//! A parent it does not write must have its id given, or follow from one given: below a
+//! changeset whose commit there has the id it had in git, every commit has the id it had.
+//! The target's tree of such a commit is taken to be the one this export writes of it.
+//!
+//! # Memory
+//!
+//! Each of the two passes, the report then the stream, goes through the changesets in the
+//! order [`RepoApi::history`] gives them, from its end: children come first there. So the
+//! export holds, for the whole of it, **the order**: each changeset's id and its number of
+//! children in the export, 36 bytes each (3.6 MB for 100,000 changesets). Besides, what it
+//! holds is counted in [`Held`]:
+//!
+//! - the changesets whose children are still to come, each with its mark or its id and
+//!   what its tree keeps outside Urd's tree (shared from one changeset to the next);
+//! - the contents written, with their git blob ids, so that each is written once;
+//! - the git ids of up to 65,536 directories, for the trees the stream changes;
+//! - two batches of changesets (the one gone through, and the next, read meanwhile), one
+//!   page of file changes or of a directory;
+//! - the contents read ahead of the stream: up to 64 MiB, or one content if it is larger
+//!   (a content is read whole, as the interface gives it, and is at most 64 MiB).
 
+mod contents;
+mod form;
+mod join;
+mod keys;
+mod order;
+mod predict;
 mod report;
+mod tree;
+mod write;
 
 use std::fmt;
 use std::io::Write;
@@ -243,6 +333,12 @@ impl From<WriteError> for ExportError {
     }
 }
 
+/// The changesets read at once, in each pass.
+const BATCH: usize = 512;
+
+/// The directories whose git ids are kept, to compute the trees the stream changes.
+const TREES: usize = 1 << 16;
+
 /// The report of the export `export` of `api`, without writing it: each commit's to
 /// `each`, in the order the stream writes them, parents first.
 ///
@@ -252,10 +348,12 @@ impl From<WriteError> for ExportError {
 pub async fn report<A: RepoApi>(
     api: &A,
     export: &Export,
-    each: impl FnMut(&CommitReport),
+    mut each: impl FnMut(&CommitReport),
 ) -> Result<Report, ExportError> {
-    let _ = (api, export, each);
-    Ok(Report::default())
+    let scope = order::Scope::make(api, export).await?;
+    Ok(predict::predict(api, export, &scope, &mut each)
+        .await?
+        .report)
 }
 
 /// Exports `export` of `api` to `out`, as a stream `git fast-import` reads; first makes
@@ -263,14 +361,18 @@ pub async fn report<A: RepoApi>(
 ///
 /// # Errors
 ///
-/// An [`ExportError`]. Every error but [`ExportError::Write`] comes before anything is
-/// written.
+/// An [`ExportError`]. Every error but [`ExportError::Write`] and those of the repository
+/// comes before anything is written.
 pub async fn export<A: RepoApi, W: Write>(
     api: &A,
     export: &Export,
     out: W,
-    each: impl FnMut(&CommitReport),
+    mut each: impl FnMut(&CommitReport),
 ) -> Result<(Report, W), ExportError> {
-    let report = report(api, export, each).await?;
+    let scope = order::Scope::make(api, export).await?;
+    let predicted = predict::predict(api, export, &scope, &mut each).await?;
+    let (out, contents) = write::write(api, export, &scope, &predicted, out).await?;
+    let mut report = predicted.report;
+    report.held.contents = contents;
     Ok((report, out))
 }

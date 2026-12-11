@@ -87,7 +87,7 @@ fn changeset(
 async fn a_content_of_the_largest_size_goes_out_once() {
     let api = memory_api().await;
     let size = MAX_PAYLOAD_LEN as usize;
-    let big: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let big: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
     let content = api.put_contents(vec![big]).await.unwrap()[0];
     let (first, first_id) = changeset(&[], "big", content, size as u64, 1);
     // The same content again, at another path: named by its git id, not written again.
@@ -128,7 +128,7 @@ async fn line<A: RepoApi>(api: &A, count: usize) {
             &format!("f{}", i % 16),
             contents[i % 16],
             format!("content {}\n", i % 16).len() as u64,
-            i as i64,
+            i64::try_from(i).unwrap(),
         );
         batch.push(bytes);
         if batch.len() == 1000 {
@@ -185,7 +185,7 @@ async fn a_history_of_a_hundred_thousand_changesets() {
     let api = memory_api().await;
     line(&api, 100_000).await;
     let export_ = Export::new().with_ref(RefName::new("main").unwrap());
-    let start = std::time::Instant::now();
+    let start = tokio::time::Instant::now();
     let (report, out) = export(&api, &export_, Counted::default(), |_| {})
         .await
         .unwrap();

@@ -79,7 +79,7 @@
 
 mod blobs;
 mod finish;
-mod lru;
+pub(crate) mod lru;
 mod make;
 mod ordered;
 mod read;

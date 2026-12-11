@@ -185,6 +185,13 @@ async fn git_makes_the_ids_the_report_predicts() {
                 exact_tags += 1;
             }
         }
+        eprintln!(
+            "seed {seed}: {:?}, {:?}, {} of {} tags exact",
+            report.commits,
+            report.reasons,
+            report.tags.iter().filter(|tag| tag.is_exact()).count(),
+            report.tags.len()
+        );
         exact += report.commits.exact;
         let r = report.reasons;
         reasons.header += r.header;

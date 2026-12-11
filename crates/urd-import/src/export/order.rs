@@ -1,0 +1,173 @@
+//! The changesets an export writes, in the order it writes them, and the refs and tags it
+//! writes: what both of its passes follow.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use urd_engine::{MAX_ITEMS, MAX_PAGE, RefName, RepoApi, Tag};
+use urd_git::oid::Oid;
+use urd_types::changeset::Changeset;
+use urd_types::id::ChangesetId;
+
+use super::{Export, ExportError, RefOut};
+use crate::convert;
+
+/// What an export writes, found before anything is read for its stream.
+pub(crate) struct Scope {
+    /// The refs, each with its changeset.
+    pub(crate) refs: Vec<(RefOut, ChangesetId)>,
+    /// The tags.
+    pub(crate) tags: Vec<(RefName, Tag)>,
+    /// The changesets written: see [`Order`].
+    pub(crate) order: Order,
+    /// The changesets the target has, with their commits' ids there.
+    pub(crate) has: BTreeMap<ChangesetId, Oid>,
+    /// Those of them whose commit there has the id it had in git: below them, every commit
+    /// has the id it had.
+    pub(crate) exact_has: Vec<ChangesetId>,
+    /// The changesets refs and tags name: what is known of them is kept to the end.
+    pub(crate) pinned: BTreeSet<ChangesetId>,
+    /// The branch the commits are made on, reset to its own changeset at the end: the
+    /// first ref's, else the first tag's reference.
+    pub(crate) carrier: Option<urd_git::stream::RefName>,
+}
+
+/// The changesets an export writes: those the refs and tags reach, but those the target
+/// has and their ancestors.
+pub(crate) struct Order {
+    /// Each with the number of its children among them, children first: the export goes
+    /// through them from the end.
+    pub(crate) items: Vec<(ChangesetId, u32)>,
+    /// The changesets not written that those written name as parents, each with the
+    /// number of such children.
+    pub(crate) outside: BTreeMap<ChangesetId, u32>,
+}
+
+impl Scope {
+    /// The scope of `export` of `api`.
+    pub(crate) async fn make<A: RepoApi>(api: &A, export: &Export) -> Result<Self, ExportError> {
+        let mut refs = Vec::with_capacity(export.refs.len());
+        let mut branches: Vec<Vec<u8>> = Vec::with_capacity(export.refs.len());
+        for out in &export.refs {
+            let Some(reference) = api.reference(&out.name).await? else {
+                return Err(ExportError::NoRef(out.name.clone()));
+            };
+            refs.push((out.clone(), reference.head));
+            branches.push([b"refs/heads/".as_slice(), out.branch.as_bytes()].concat());
+        }
+        // No branch twice, and none a directory of another, which git refuses.
+        branches.sort();
+        for pair in branches.windows(2) {
+            let (first, second) = (&pair[0], &pair[1]);
+            if first == second
+                || (second.starts_with(first) && second.get(first.len()) == Some(&b'/'))
+            {
+                return Err(ExportError::Branches {
+                    first: first.clone(),
+                    second: second.clone(),
+                });
+            }
+        }
+        let mut tags = Vec::with_capacity(export.tags.len());
+        for name in &export.tags {
+            let Some(tag) = api.tag(name).await? else {
+                return Err(ExportError::NoTag(name.clone()));
+            };
+            tags.push((name.clone(), tag));
+        }
+        let pinned: BTreeSet<ChangesetId> = refs
+            .iter()
+            .map(|(_, head)| *head)
+            .chain(tags.iter().map(|(_, tag)| tag.changeset))
+            .collect();
+        let has: BTreeMap<ChangesetId, Oid> = export.has.iter().copied().collect();
+        let mut exact_has = Vec::new();
+        let given: Vec<ChangesetId> = has.keys().copied().collect();
+        for chunk in given.chunks(MAX_ITEMS) {
+            for (id, changeset) in chunk.iter().zip(api.changesets(chunk).await?) {
+                let Some(changeset) = changeset else {
+                    return Err(ExportError::Api(urd_engine::Error::Unknown(*id)));
+                };
+                if sha1(*id, &changeset)? == has.get(id).copied() {
+                    exact_has.push(*id);
+                }
+            }
+        }
+        let include: Vec<ChangesetId> = pinned.iter().copied().collect();
+        let order = Order::walk(api, &include, &given).await?;
+        let carrier = match (refs.first(), tags.first()) {
+            (Some((out, _)), _) => {
+                stream_name(&[b"refs/heads/".as_slice(), out.branch.as_bytes()].concat())
+            }
+            (None, Some((name, _))) => {
+                stream_name(&[b"refs/tags/".as_slice(), name.as_str().as_bytes()].concat())
+            }
+            (None, None) => None,
+        };
+        Ok(Self {
+            refs,
+            tags,
+            order,
+            has,
+            exact_has,
+            pinned,
+            carrier,
+        })
+    }
+}
+
+/// A name of a reference of git made of a name of a ref or a tag of Urd, which git always
+/// takes.
+pub(crate) fn stream_name(name: &[u8]) -> Option<urd_git::stream::RefName> {
+    urd_git::stream::RefName::new(name).ok()
+}
+
+impl Order {
+    /// The changesets of `include` and their ancestors, but those of `exclude` and their
+    /// ancestors, as [`RepoApi::history`] gives them in pages: children first.
+    async fn walk<A: RepoApi>(
+        api: &A,
+        include: &[ChangesetId],
+        exclude: &[ChangesetId],
+    ) -> Result<Self, ExportError> {
+        let mut items = Vec::new();
+        // The parents named by changesets given, not given yet: their children so far.
+        let mut pending: BTreeMap<ChangesetId, u32> = BTreeMap::new();
+        if include.is_empty() {
+            return Ok(Self {
+                items,
+                outside: pending,
+            });
+        }
+        let (mut include, mut exclude) = (include.to_vec(), exclude.to_vec());
+        loop {
+            let page = api.history(&include, &exclude, MAX_PAGE).await?;
+            for (id, changeset) in &page.changesets {
+                // Every child of a changeset in the range comes before it.
+                let children = pending.remove(id).unwrap_or(0);
+                items.push((*id, children));
+                for parent in &changeset.parents {
+                    *pending.entry(*parent).or_default() += 1;
+                }
+            }
+            match page.rest {
+                Some(rest) => {
+                    include = rest.include;
+                    exclude = rest.exclude;
+                }
+                None => break,
+            }
+        }
+        Ok(Self {
+            items,
+            outside: pending,
+        })
+    }
+}
+
+/// The id of the commit `changeset`, of id `id`, was imported from, if it was.
+pub(crate) fn sha1(id: ChangesetId, changeset: &Changeset) -> Result<Option<Oid>, ExportError> {
+    convert::git_id(changeset).map_err(|error| ExportError::Damaged {
+        changeset: id,
+        what: error.to_string(),
+    })
+}
