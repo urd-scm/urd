@@ -16,11 +16,13 @@ use urd_engine::{RefName, RepoApi as _, Tag};
 use urd_env::RealEnv;
 use urd_git::oid::{Kind, Oid, oid};
 use urd_import::config::Config;
+use urd_import::convert::{INNER, RAW, SHA1};
 use urd_import::error::Error;
 use urd_import::memory::MemoryRepository;
 use urd_import::names::Named;
 use urd_import::pipeline::{Import, ImportError, Report, TagOutcome, TagRefused, import};
 use urd_import::source::{Head, Reference, Repository};
+use urd_types::cbor::{self, Value};
 use urd_types::changeset::FileKind;
 use urd_types::path::RepoPath;
 
@@ -211,4 +213,41 @@ async fn an_annotated_tag_whose_bytes_have_another_id_fails_the_import_naming_it
     );
     assert_eq!(end.refs, []);
     assert_eq!(end.tags, []);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tags_a_tag_of_a_tag_names_are_kept_in_turn_outermost_first() {
+    let (mut repo, commits) = line(2);
+    let inner = tag_bytes(commits[1], Kind::Commit, "inner", true);
+    let inner_id = repo.insert(Kind::Tag, inner.clone()).unwrap();
+    let middle = tag_bytes(inner_id, Kind::Tag, "middle", true);
+    let middle_id = repo.insert(Kind::Tag, middle.clone()).unwrap();
+    let outer = tag_bytes(middle_id, Kind::Tag, "outer", false);
+    let outer_id = repo.insert(Kind::Tag, outer.clone()).unwrap();
+    repo.set_reference("refs/tags/outer", outer_id);
+    let api = memory_api().await;
+    run(repo.clone(), &api, of_all(&repo)).await.unwrap();
+
+    let tag = tag(&api, "outer").await.unwrap();
+    let mapped = end_state(&api, &source(), &commits).await.map[1].1;
+    assert_eq!(
+        Some(tag.changeset),
+        mapped,
+        "at the commit at the end of the chain"
+    );
+    let annotation = tag.annotation.unwrap();
+    assert_eq!(annotation.tagger, None, "the outer tag has no tagger");
+    assert_eq!(imports::bytes_of(&annotation.extra[RAW]), outer);
+    assert_eq!(
+        imports::bytes_of(&annotation.extra[SHA1]),
+        outer_id.as_bytes()
+    );
+    let Value::Array(kept) = cbor::decode(&annotation.extra[INNER]).unwrap() else {
+        panic!("the inner tags are not an array")
+    };
+    assert_eq!(
+        kept,
+        [Value::Bytes(middle), Value::Bytes(inner)],
+        "the tags the outer one names, in turn"
+    );
 }
