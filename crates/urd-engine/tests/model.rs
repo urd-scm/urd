@@ -17,7 +17,7 @@ use common::history::History;
 use common::rules::check_rules;
 use common::{MemEngine, Repo, build_changes, changeset, content, path, put_all, refused, run};
 use proptest::prelude::*;
-use proptest::test_runner::TestRunner;
+use proptest::test_runner::{TestRng, TestRunner};
 use urd_engine::{
     ChangesPage, ChangesetRefusal, Created, Error, FilesPage, Found, HistoryPage, HistoryRange,
     Listing, MAX_LISTING, MAX_MATCHES, MAX_PAGE, Refusal, RepoApi, Workspace, WorkspaceName,
@@ -1502,19 +1502,25 @@ const KINDS: &[&str] = &[
 
 #[test]
 fn the_engine_answers_as_the_model() {
-    let seen = Seen::default();
     let config = ProptestConfig {
         cases: 64,
         ..ProptestConfig::default()
     };
-    let mut runner = TestRunner::new(config);
     let ops = prop::collection::vec(op(), 1..40);
-    let result = runner.run(&ops, |ops| {
-        run(check(ops, &seen));
-        Ok(())
-    });
-    if let Err(error) = result {
-        panic!("{error}");
+    // Every outcome must come, and a rare one can't be left to chance: the cases that must
+    // show each are drawn from a fixed seed, the same on every machine and every run. Then as
+    // many cases drawn at random check the model further.
+    let fixed = TestRng::deterministic_rng(config.rng_algorithm);
+    let fixed = TestRunner::new_with_rng(config.clone(), fixed);
+    let (seen, others) = (Seen::default(), Seen::default());
+    for (mut runner, seen) in [(fixed, &seen), (TestRunner::new(config), &others)] {
+        let result = runner.run(&ops, |ops| {
+            run(check(ops, seen));
+            Ok(())
+        });
+        if let Err(error) = result {
+            panic!("{error}");
+        }
     }
     let seen = seen.lock().unwrap();
     eprintln!("the outcomes of the creations: {seen:#?}");
@@ -1552,19 +1558,25 @@ const QUESTION_KINDS: &[&str] = &[
 
 #[test]
 fn the_engine_answers_questions_as_the_model() {
-    let seen = Seen::default();
     let config = ProptestConfig {
         cases: 64,
         ..ProptestConfig::default()
     };
-    let mut runner = TestRunner::new(config);
     let ops = prop::collection::vec(question(), 10..60);
-    let result = runner.run(&ops, |ops| {
-        run(check(ops, &seen));
-        Ok(())
-    });
-    if let Err(error) = result {
-        panic!("{error}");
+    // Every outcome must come, and a rare one can't be left to chance: the cases that must
+    // show each are drawn from a fixed seed, the same on every machine and every run. Then as
+    // many cases drawn at random check the model further.
+    let fixed = TestRng::deterministic_rng(config.rng_algorithm);
+    let fixed = TestRunner::new_with_rng(config.clone(), fixed);
+    let (seen, others) = (Seen::default(), Seen::default());
+    for (mut runner, seen) in [(fixed, &seen), (TestRunner::new(config), &others)] {
+        let result = runner.run(&ops, |ops| {
+            run(check(ops, seen));
+            Ok(())
+        });
+        if let Err(error) = result {
+            panic!("{error}");
+        }
     }
     let seen = seen.lock().unwrap();
     eprintln!("the outcomes of the questions: {seen:#?}");

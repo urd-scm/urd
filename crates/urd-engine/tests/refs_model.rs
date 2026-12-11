@@ -15,7 +15,7 @@ use common::history::History;
 use common::rules::check_rules;
 use common::{MemEngine, Repo, changeset, encoded, run};
 use proptest::prelude::*;
-use proptest::test_runner::TestRunner;
+use proptest::test_runner::{TestRng, TestRunner};
 use urd_engine::state::{RefCause, RefMove, ref_log_prefix};
 use urd_engine::{
     Annotation, Error, MAX_PAGE, Moves, Ref, RefName, RefRules, RefsPage, Refusal, RepoApi,
@@ -706,26 +706,24 @@ const KINDS: &[&str] = &[
 
 #[test]
 fn refs_tags_and_maps_answer_as_the_model() {
-    let seen = Seen::default();
     let config = ProptestConfig {
         cases: 96,
         ..ProptestConfig::default()
     };
-    let mut runner = TestRunner::new(config);
     let ops = prop::collection::vec(op(), 10..60);
-    // A rare outcome may not come in one run drawn at random: the cases are drawn again,
-    // a few times at most, until every outcome has come.
-    for _ in 0..4 {
+    // Every outcome must come, and a rare one can't be left to chance: the cases that must
+    // show each are drawn from a fixed seed, the same on every machine and every run. Then as
+    // many cases drawn at random check the model further.
+    let fixed = TestRng::deterministic_rng(config.rng_algorithm);
+    let fixed = TestRunner::new_with_rng(config.clone(), fixed);
+    let (seen, others) = (Seen::default(), Seen::default());
+    for (mut runner, seen) in [(fixed, &seen), (TestRunner::new(config), &others)] {
         let result = runner.run(&ops, |ops| {
-            run(check(ops, &seen));
+            run(check(ops, seen));
             Ok(())
         });
         if let Err(error) = result {
             panic!("{error}");
-        }
-        let seen = seen.lock().unwrap();
-        if KINDS.iter().all(|kind| seen.contains_key(kind)) {
-            break;
         }
     }
     let seen = seen.lock().unwrap();
