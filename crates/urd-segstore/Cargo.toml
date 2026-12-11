@@ -12,6 +12,9 @@ publish.workspace = true
 # Deliberate bugs, for the tests that check that the trial catches them. Only the tests
 # turn it on: never in a real build.
 bugs = []
+# Counts of what a store holds in memory, for the tests that check it stays bounded. Only
+# the tests turn it on: never in a real build.
+counts = []
 
 [dependencies]
 # `rt` for the writer task, `sync` for the channels to it.
@@ -25,8 +28,9 @@ urd-types.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 urd-env = { workspace = true, features = ["sim"] }
-# The tests can always switch on the deliberate bugs, whatever features the build asks for.
-urd-segstore = { path = ".", features = ["bugs"] }
+# The tests can always switch on the deliberate bugs, and count what a store holds in memory,
+# whatever features the build asks for.
+urd-segstore = { path = ".", features = ["bugs", "counts"] }
 
 [lints]
 workspace = true

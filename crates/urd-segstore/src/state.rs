@@ -236,6 +236,10 @@ pub(crate) struct Shared<E: Env> {
     /// The index, if the store has one.
     pub(crate) index: Option<Index>,
     state: Mutex<State<E>>,
+    /// The puts answered once the frame the index names was read and checked (feature
+    /// `counts`, for tests only).
+    #[cfg(feature = "counts")]
+    pub(crate) checked_puts: std::sync::atomic::AtomicU64,
 }
 
 impl<E: Env> Shared<E> {
@@ -246,6 +250,8 @@ impl<E: Env> Shared<E> {
             index: options.index.clone(),
             options,
             state: Mutex::new(state),
+            #[cfg(feature = "counts")]
+            checked_puts: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
