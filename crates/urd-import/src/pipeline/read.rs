@@ -2,17 +2,19 @@
 //! their trees, and read blobs.
 //!
 //! A reader is blocking, and used by one thread at a time. The import opens a number of
-//! them, unchecked (see [Checks](crate::source#checks)), in a [`Pool`]: a job takes one, runs
-//! on [`Env::blocking`], and gives it back. The reading stage gives the readers runs of
-//! consecutive commits, a few at a time, as many runs at once as twice the readers, and
-//! takes the commits back in the order of the walk.
+//! them, unchecked (see [Checks](crate::source#checks)), in a [`Pool`]: a job waits for its
+//! turn on a task of its own, takes a reader, runs on [`Env::blocking`], and gives it back.
+//! The reading stage gives the readers runs of consecutive commits, a few at a time, as many
+//! runs at once as twice the readers, and takes the commits back in the order of the walk.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use urd_engine::MAX_CALL_BYTES;
 use urd_env::Env;
@@ -144,15 +146,44 @@ impl<R: ObjectReader + Send + 'static> Pool<R> {
 
     /// Runs `job` with a reader, on `env`'s blocking threads, once one is idle.
     ///
-    /// The reader is given back as the job ends, on its thread, not when its answer is
-    /// taken: a stage that waits to pass its answers on holds no reader meanwhile, so the
-    /// stages that read can't wait for each other's readers.
-    pub(super) async fn run<E: Env, T: Send + 'static>(
+    /// The job waits for its turn, takes a reader and runs on a task of its own, spawned
+    /// before this returns: a turn is used as soon as the pool hands it over, and given back
+    /// with the reader as the job ends, on its thread, whatever the caller does meanwhile.
+    /// The pool hands a turn freed to the job that waited longest. Were the wait a part of
+    /// the caller's future, a stage that waits to pass its answers on, and so polls none of
+    /// the jobs it gave, would keep a turn handed to one of them, unused: a stage that waits
+    /// for a reader would then wait for it forever, and the first for the second. Here no
+    /// stage holds a turn or a reader while it waits, so the stages that read can't wait
+    /// for each other's readers.
+    ///
+    /// Dropping the future stops the job if it has not taken its reader yet; a job that has
+    /// runs to its end, and gives its reader back.
+    pub(super) fn run<E: Env, T: Send + 'static>(
+        self: Arc<Self>,
+        env: E,
+        job: impl FnOnce(&mut R) -> T + Send + 'static,
+    ) -> impl Future<Output = Result<T, ImportError>> + Send + 'static {
+        let mut task = JoinSet::new();
+        task.spawn(self.take_turn(env, job));
+        async move {
+            match task.join_next().await {
+                Some(Ok(out)) => out,
+                // A job that panicked panics in its caller, as one run in place would.
+                Some(Err(error)) if error.is_panic() => {
+                    std::panic::resume_unwind(error.into_panic())
+                }
+                Some(Err(error)) => Err(ImportError::Stopped(error.to_string())),
+                None => Err(stopped()),
+            }
+        }
+    }
+
+    /// Waits for a turn, takes a reader, and runs `job` with it on `env`'s blocking threads.
+    async fn take_turn<E: Env, T: Send + 'static>(
         self: Arc<Self>,
         env: E,
         job: impl FnOnce(&mut R) -> T + Send + 'static,
     ) -> Result<T, ImportError> {
-        let stopped = || ImportError::Stopped("the readers were given up".to_owned());
         let waits = self.turns.wait();
         let permit = Arc::clone(&self.turns.permits)
             .acquire_owned()
@@ -171,6 +202,11 @@ impl<R: ObjectReader + Send + 'static> Pool<R> {
             })
             .await)
     }
+}
+
+/// The error of a job whose readers are gone.
+fn stopped() -> ImportError {
+    ImportError::Stopped("the readers were given up".to_owned())
 }
 
 /// What a job gives: its output, the error that stopped it if one did, and what it read.
