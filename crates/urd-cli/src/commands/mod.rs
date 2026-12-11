@@ -8,12 +8,15 @@
 pub mod cat;
 pub mod commit;
 pub mod diff;
+pub mod export;
 pub mod help;
+pub mod import;
 pub mod init;
 pub mod log;
 pub mod ls;
 pub mod show;
 pub mod status;
+pub mod verify;
 pub mod version;
 
 /// How many items a listing for a program gives when `--limit` is absent.

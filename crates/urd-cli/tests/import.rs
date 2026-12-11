@@ -22,9 +22,9 @@ use support::{Ran, init, no_vars, on_real, run_on, urd};
 use urd_cli::repo;
 use urd_cli::repository::Location;
 use urd_cli::{Call, Exit};
+use urd_engine::Oid;
 use urd_engine::{RepoApi, SourceId, SourceName};
 use urd_env::RealEnv;
-use urd_engine::Oid;
 use urd_import::config::Config;
 use urd_types::id::ChangesetId;
 
@@ -41,19 +41,14 @@ async fn json(env: &RealEnv, w: &Path, args: &[&str]) -> (Exit, Value) {
     let mut args = args.to_vec();
     args.push("--json");
     let ran = urd(env, w, &no_vars(), &args).await;
-    let document = serde_json::from_str(&ran.out)
-        .unwrap_or_else(|error| panic!("{error}: {ran:?}"));
+    let document =
+        serde_json::from_str(&ran.out).unwrap_or_else(|error| panic!("{error}: {ran:?}"));
     (ran.exit, document)
 }
 
 /// What the repository whose working copy is `w` holds: each ref and each tag at its
 /// changeset, by name, and the changeset each commit of `commits` is mapped to by `source`.
-async fn held(
-    env: &RealEnv,
-    w: &Path,
-    source: &str,
-    commits: &[String],
-) -> State {
+async fn held(env: &RealEnv, w: &Path, source: &str, commits: &[String]) -> State {
     let opened = repo::open(env, &Location::of_top(w.to_path_buf()))
         .await
         .unwrap();
@@ -160,8 +155,13 @@ fn a_history_comes_over_with_its_branches_and_tags() {
             unnamed["hint"].as_str().unwrap().contains("--ref Feature="),
             "{unnamed}"
         );
-        for stage in ["walk", "read", "convert", "put", "verify", "map", "barriers"] {
-            assert!(doc["stages"][stage]["time_ms"].is_number(), "{stage}: {doc}");
+        for stage in [
+            "walk", "read", "convert", "put", "verify", "map", "barriers",
+        ] {
+            assert!(
+                doc["stages"][stage]["time_ms"].is_number(),
+                "{stage}: {doc}"
+            );
         }
 
         // For a person, the same import into another repository.
@@ -175,7 +175,10 @@ fn a_history_comes_over_with_its_branches_and_tags() {
         )
         .await;
         assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
-        assert_eq!(ran.err, "", "no progress when standard error is no terminal");
+        assert_eq!(
+            ran.err, "",
+            "no progress when standard error is no terminal"
+        );
         for line in [
             "imported 4 commits from ",
             "4 walked, 0 skipped, 4 verified",
@@ -296,7 +299,7 @@ fn what_is_not_there_or_has_no_name_is_refused_before_anything_is_written() {
 
         // Not a repository of git.
         let plain = scratch.join("plain");
-        std::fs::create_dir(&plain).unwrap();
+        support::mkdir(&env, &plain).await;
         let (exit, doc) = json(&env, &w, &["import", "git", arg(&plain)]).await;
         assert_eq!(exit, Exit::Error, "{doc}");
         assert_eq!(doc["code"], "not-a-git-repository", "{doc}");
@@ -385,7 +388,10 @@ fn a_source_declared_with_another_configuration_is_refused_before_anything_is_wr
             Config::keep_going().hash().to_string()
         );
         assert!(
-            doc["message"].as_str().unwrap().contains("another configuration"),
+            doc["message"]
+                .as_str()
+                .unwrap()
+                .contains("another configuration"),
             "{doc}"
         );
         let (refs, tags, mapped) = held(&env, &w, "git", &small.commits).await;

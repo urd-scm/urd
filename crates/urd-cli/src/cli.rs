@@ -76,6 +76,12 @@ pub enum Command {
     Cat(CatArgs),
     /// List a directory of a changeset
     Ls(LsArgs),
+    /// Import a history from another system, or check an import again
+    #[command(after_help = IMPORT_EXAMPLE)]
+    Import(ImportArgs),
+    /// Write refs and tags, and their history, as a stream that `git fast-import` reads
+    #[command(after_help = EXPORT_HELP)]
+    Export(ExportArgs),
     /// Print the version of urd
     Version,
     /// Print the help of urd or of a command; with --json, the commands as data
@@ -160,6 +166,174 @@ pub struct LsArgs {
     /// List at most N entries
     #[arg(long, value_name = "N", value_parser = limit)]
     pub limit: Option<usize>,
+}
+
+/// The examples of `urd import`.
+const IMPORT_EXAMPLE: &str = "Examples:
+  urd import git ../project
+  urd import verify git ../project";
+
+/// The arguments of `urd import`.
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// What to import from
+    #[command(subcommand)]
+    pub command: ImportCommand,
+}
+
+/// The commands of `urd import`.
+#[derive(Debug, Subcommand)]
+pub enum ImportCommand {
+    /// Import the branches and tags of a repository of git, and their history
+    #[command(after_help = IMPORT_GIT_HELP)]
+    Git(ImportGitArgs),
+    /// Check an import again
+    #[command(after_help = VERIFY_EXAMPLE)]
+    Verify(VerifyArgs),
+}
+
+/// What the help of `urd import git` says after its options.
+const IMPORT_GIT_HELP: &str = "\
+Each commit becomes a changeset, checked by the id of its tree before it is recorded. A
+branch becomes a ref of the same name (the branch HEAD names becomes `main`), and a tag a
+tag; what has no name Urd can take is listed, with how to name it. Refs move forward only.
+
+A run stopped anywhere, by a signal, a crash or a power cut, says nothing more: the same
+command run again goes on from where it stopped, and run later, imports what is new.
+
+Examples:
+  urd import git ../project
+  urd import git ../project --ref master=main --ref Feature=feature --no-tags";
+
+/// The arguments of `urd import git`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct ImportGitArgs {
+    /// The repository of git: the top of its working directory, or a bare repository
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+    /// Import this branch (its name after `refs/heads/`), as NAME if given; given once or
+    /// more, only the branches given
+    #[arg(long = "ref", value_name = "BRANCH[=NAME]", action = ArgAction::Append)]
+    pub refs: Vec<OsString>,
+    /// Import this tag (its name after `refs/tags/`), as NAME if given; given once or more,
+    /// only the tags given
+    #[arg(long = "tag", value_name = "TAG[=NAME]", action = ArgAction::Append)]
+    pub tags: Vec<OsString>,
+    /// Import no tag
+    #[arg(long, conflicts_with = "tags")]
+    pub no_tags: bool,
+    /// The name of the source, under which the import keeps which commit became which
+    /// changeset
+    #[arg(long, value_name = "NAME", default_value = "git")]
+    pub source: String,
+    /// How many processes of git read the repository at once
+    #[arg(long, value_name = "N", value_parser = readers, default_value_t = urd_import::pipeline::DEFAULT_READERS)]
+    pub readers: usize,
+}
+
+/// The examples of `urd import verify`.
+const VERIFY_EXAMPLE: &str = "Example:
+  urd import verify git ../project --sample 1000";
+
+/// The arguments of `urd import verify`.
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    /// What the import came from
+    #[command(subcommand)]
+    pub command: VerifyCommand,
+}
+
+/// The commands of `urd import verify`.
+#[derive(Debug, Subcommand)]
+pub enum VerifyCommand {
+    /// Check each commit imported from a repository of git by the id of its tree
+    #[command(after_help = VERIFY_GIT_HELP)]
+    Git(VerifyGitArgs),
+}
+
+/// What the help of `urd import verify git` says after its options.
+const VERIFY_GIT_HELP: &str = "\
+For every commit the branches and tags of the repository of git reach that the source's map
+names, git's id of the tree of its changeset must be the commit's tree. Each that is not is
+listed, and the command fails. A sample checks some, drawn from a seed it says.
+
+Examples:
+  urd import verify git ../project
+  urd import verify git ../project --sample 1000 --seed 42";
+
+/// The arguments of `urd import verify git`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct VerifyGitArgs {
+    /// The repository of git the import came from
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+    /// The name of the source of the import
+    #[arg(long, value_name = "NAME", default_value = "git")]
+    pub source: String,
+    /// Check N commits drawn over the whole history, instead of all
+    #[arg(long, value_name = "N", value_parser = sample_size)]
+    pub sample: Option<u64>,
+    /// The seed of the sample's draw: the same seed draws the same commits
+    #[arg(long, value_name = "SEED", requires = "sample")]
+    pub seed: Option<u64>,
+}
+
+/// What the help of `urd export` says after its options.
+const EXPORT_HELP: &str = "\
+The report comes first: which commits, refs and tags imported from git won't come back with
+the ids they had, and why. It goes to standard error, or with --json to standard output, the
+stream then going to a file. A stream is never written to a terminal.
+
+Examples:
+  urd export --output project.stream
+  urd export --ref main=master --exact | git -C ../copy fast-import";
+
+/// The arguments of `urd export`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct ExportArgs {
+    /// Export this ref, as the branch BRANCH of git if given; given once or more, only the
+    /// refs and tags given
+    #[arg(long = "ref", value_name = "NAME[=BRANCH]", action = ArgAction::Append)]
+    pub refs: Vec<String>,
+    /// Export this tag; given once or more, only the refs and tags given
+    #[arg(long = "tag", value_name = "NAME", action = ArgAction::Append)]
+    pub tags: Vec<String>,
+    /// Write the stream to FILE, instead of standard output
+    #[arg(short, long, value_name = "FILE", conflicts_with = "report_only")]
+    pub output: Option<PathBuf>,
+    /// Write no stream, only the report
+    #[arg(long)]
+    pub report_only: bool,
+    /// Fail, before anything is written, if a commit, a ref or a tag would not come back
+    /// with the id it had
+    #[arg(long)]
+    pub exact: bool,
+    /// Write each commit that would come back with another id to FILE, one JSON object a
+    /// line
+    #[arg(long, value_name = "FILE")]
+    pub report_file: Option<PathBuf>,
+    /// The target has this changeset already, as the commit GIT-ID: neither it nor its
+    /// ancestors are written
+    #[arg(long = "has", value_name = "CHANGESET=GIT-ID", action = ArgAction::Append)]
+    pub has: Vec<String>,
+}
+
+/// A number of readers: from 1 to 64.
+fn readers(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>() {
+        Ok(n) if (1..=64).contains(&n) => Ok(n),
+        Ok(_) => Err("from 1 to 64 readers".to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The size of a sample: a number from 1.
+fn sample_size(text: &str) -> Result<u64, String> {
+    match text.parse::<u64>() {
+        Ok(0) => Err("a sample is at least 1 commit".to_owned()),
+        Ok(n) => Ok(n),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// A limit: a number from 1.

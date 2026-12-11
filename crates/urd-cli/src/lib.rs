@@ -118,6 +118,15 @@
 //! | `changed-during-read` | 4 | a file changed while a command read it: run the command again |
 //! | `workspace-moved` | 2 | another command moved the workspace while a commit ran |
 //! | `rejected` | 3 | the repository refused what a command sent it |
+//! | `not-a-git-repository` | 1 | the path given as a repository of git is none, or not its top |
+//! | `git-failed` | 1 | git could not be run, is too old, refuses the repository or can't read it whole, or failed while reading it |
+//! | `other-configuration` | 3 | the source of an import was imported with another configuration: nothing was written |
+//! | `no-such-reference` | 1 | a branch or a tag named with `--ref` or `--tag` is not there |
+//! | `unknown-source` | 1 | nothing was imported from the source named |
+//! | `import-failed` | 1 | a commit or a tag of the history can't be imported as it is; what was imported before it stays |
+//! | `not-verified` | 1 | a commit checked again does not give its tree: the mismatches are listed |
+//! | `not-exact` | 1 | `urd export --exact` found what would come back with another id: nothing was written |
+//! | `export-failed` | 1 | a changeset can't be written in the stream of an export |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -158,6 +167,14 @@
 //!   [`commands::cat`]).
 //! - `urd ls [REVISION[:PATH]] [--recursive]` lists a directory of a changeset (see
 //!   [`commands::ls`]).
+//! - `urd import git PATH` imports the branches and tags of a repository of git, and run
+//!   again, what is new; a run stopped anywhere goes on from where it stopped (see
+//!   [`commands::import`]).
+//! - `urd import verify git PATH` checks each commit imported from it again, by its tree
+//!   (see [`commands::verify`]).
+//! - `urd export` writes refs and tags, and their history, as a stream that `git
+//!   fast-import` reads, and reports first which commits won't come back with the ids they
+//!   had (see [`commands::export`]).
 //!
 //! The commands that read write nothing to the store, which they open for reading only:
 //! only `urd diff` against the disk saves the stat cache, as `urd status` does. Ids are
@@ -229,7 +246,7 @@ pub use context::{Context, System, Vars};
 pub use failure::{Code, Details, Exit, Failure};
 pub use output::{Answer, Document, Parts, Stop};
 
-use cli::{Cli, Command};
+use cli::{Cli, Command, ImportCommand, VerifyCommand};
 use output::{Json, Reply};
 
 /// What the process was given. The library reads nothing else of the process.
@@ -241,9 +258,12 @@ pub struct Call {
     pub cwd: PathBuf,
     /// The environment variables, as given.
     pub vars: BTreeMap<String, OsString>,
-    /// Whether standard output is a terminal. Nothing depends on it yet: no colour, and
-    /// never a pager.
+    /// Whether standard output is a terminal: `urd export` writes no stream to one. No
+    /// colour, and never a pager.
     pub stdout_is_terminal: bool,
+    /// Whether standard error is a terminal: `urd import` shows its progress there only
+    /// then.
+    pub stderr_is_terminal: bool,
     /// Tells the offset of the local time zone from UTC now, in minutes, east positive;
     /// `None` if it can't tell it. Only a commit calls it, to record the offset with its
     /// time: looking the zone up is a large part of the start of the program.
@@ -272,7 +292,8 @@ pub async fn run<E: Env>(
     let vars = Vars::new(call.vars, System::CURRENT);
     let mut context = Context::new(env, call.cwd, vars)
         .with_repository_option(repository)
-        .with_utc_offset(call.utc_offset);
+        .with_utc_offset(call.utc_offset)
+        .with_terminals(call.stdout_is_terminal, call.stderr_is_terminal);
     let outcome = match parsed {
         Ok(line) => dispatch(line, &mut context, out, err).await,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
@@ -302,6 +323,18 @@ pub async fn run<E: Env>(
         Err(Stop::Gone) => Exit::Ok,
         Err(Stop::Failed(failure)) => report(&failure, json, out, err),
     }
+}
+
+/// Whether the command of the arguments `args` runs its work on several threads at once,
+/// as an import and an export do: the program then gives it a runtime of several threads,
+/// and every other command one thread, which starts faster.
+pub fn wants_threads(args: &[OsString]) -> bool {
+    // A command's name is one of its arguments: most lines are told by that alone.
+    args.iter().any(|arg| arg == "import" || arg == "export")
+        && matches!(
+            cli::command_path(args).first().map(String::as_str),
+            Some("import" | "export")
+        )
 }
 
 /// What a command gave.
@@ -351,6 +384,23 @@ async fn dispatch<E: Env>(
         Some(Command::Ls(args)) if json => document(commands::ls::document(&args, context).await),
         Some(Command::Ls(args)) => {
             written(commands::ls::text(&args, context, &mut Parts::new(out)).await)
+        }
+        Some(Command::Import(args)) => match args.command {
+            ImportCommand::Git(args) => reply(commands::import::run(&args, context, err).await),
+            ImportCommand::Verify(args) => match args.command {
+                VerifyCommand::Git(args) if json => {
+                    document(commands::verify::document(&args, context).await)
+                }
+                VerifyCommand::Git(args) => {
+                    written(commands::verify::text(&args, context, &mut Parts::new(out)).await)
+                }
+            },
+        },
+        Some(Command::Export(args)) if json => {
+            document(commands::export::document(&args, context).await)
+        }
+        Some(Command::Export(args)) => {
+            written(commands::export::text(&args, context, out, err).await)
         }
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) => reply(commands::help::run(&command, context).await),

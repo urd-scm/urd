@@ -19,17 +19,17 @@ use urd_cli::Exit;
 use urd_cli::commands::commit::short;
 use urd_cli::repo;
 use urd_cli::repository::Location;
+use urd_engine::Oid;
 use urd_engine::{RepoApi, SourceId, SourceName};
 use urd_env::RealEnv;
-use urd_engine::Oid;
 use urd_types::id::ChangesetId;
 
 async fn json(env: &RealEnv, w: &Path, args: &[&str]) -> (Exit, Value) {
     let mut args = args.to_vec();
     args.push("--json");
     let ran = urd(env, w, &no_vars(), &args).await;
-    let document = serde_json::from_str(&ran.out)
-        .unwrap_or_else(|error| panic!("{error}: {ran:?}"));
+    let document =
+        serde_json::from_str(&ran.out).unwrap_or_else(|error| panic!("{error}: {ran:?}"));
     (ran.exit, document)
 }
 
@@ -150,7 +150,9 @@ fn a_sample_from_a_seed_checks_the_same_commits() {
                 let (exit, doc) = json(
                     env,
                     w,
-                    &["import", "verify", "git", dir, "--sample", "7", "--seed", seed],
+                    &[
+                        "import", "verify", "git", dir, "--sample", "7", "--seed", seed,
+                    ],
                 )
                 .await;
                 assert_eq!(exit, Exit::Ok, "{doc}");
@@ -173,7 +175,9 @@ fn a_sample_from_a_seed_checks_the_same_commits() {
         let again = json(
             &env,
             &w,
-            &["import", "verify", "git", dir, "--sample", "7", "--seed", &seed],
+            &[
+                "import", "verify", "git", dir, "--sample", "7", "--seed", &seed,
+            ],
         )
         .await
         .1;

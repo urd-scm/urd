@@ -28,9 +28,9 @@ use support::{Ran, init, no_vars, urd};
 use urd_cli::repo;
 use urd_cli::repository::Location;
 use urd_cli::{Call, Exit};
+use urd_engine::Oid;
 use urd_engine::{RepoApi, SourceId, SourceName};
 use urd_env::sim::{DiskFaults, SimBuilder, SimEnv};
-use urd_engine::Oid;
 use urd_types::id::ChangesetId;
 
 const HOST: &str = "machine";
@@ -126,11 +126,7 @@ async fn import(env: &SimEnv, w: &Path, repo: &Path, err: &mut Shared) -> Exit {
 
 /// What the repository in `w` holds: its refs and tags by name, and the changeset each of
 /// `commits` is mapped to.
-async fn end_state(
-    env: &SimEnv,
-    w: &Path,
-    commits: &[Oid],
-) -> State {
+async fn end_state(env: &SimEnv, w: &Path, commits: &[Oid]) -> State {
     let opened = repo::open(env, &Location::of_top(w.to_path_buf()))
         .await
         .unwrap();

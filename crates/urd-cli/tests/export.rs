@@ -30,8 +30,8 @@ async fn json(env: &RealEnv, w: &Path, args: &[&str]) -> (Exit, Value) {
     let mut args = args.to_vec();
     args.push("--json");
     let ran = urd(env, w, &no_vars(), &args).await;
-    let document = serde_json::from_str(&ran.out)
-        .unwrap_or_else(|error| panic!("{error}: {ran:?}"));
+    let document =
+        serde_json::from_str(&ran.out).unwrap_or_else(|error| panic!("{error}: {ran:?}"));
     (ran.exit, document)
 }
 
@@ -48,7 +48,14 @@ fn with_odd(scratch: &Path) -> (Small, String) {
          x-odd a header the stream has no command for\n\nodd\n"
     );
     let odd = String::from_utf8(small.repo.run(
-        &["hash-object", "-t", "commit", "-w", "--stdin", "--literally"],
+        &[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            "--stdin",
+            "--literally",
+        ],
         bytes.as_bytes(),
     ))
     .unwrap()
@@ -76,10 +83,7 @@ async fn imported(env: &RealEnv, scratch: &Path, src: &Repo) -> std::path::PathB
 /// `git fast-import` of the stream in `file`, into a new bare repository `name`.
 fn fast_import(scratch: &Path, name: &str, file: &Path) -> Repo {
     let back = git::init_bare(scratch, name);
-    back.run(
-        &["fast-import", "--quiet"],
-        &std::fs::read(file).unwrap(),
-    );
+    back.run(&["fast-import", "--quiet"], &std::fs::read(file).unwrap());
     back
 }
 
@@ -134,12 +138,19 @@ fn the_stream_given_to_git_makes_what_the_report_predicts() {
         let back = fast_import(&scratch, "back.git", &stream);
         let made = back.references();
         for out in report["refs"].as_array().unwrap() {
-            let name = format!("refs/heads/{}", out["branch"].as_str().unwrap());
-            assert_eq!(made.get(&name), out["id"].as_str().map(str::to_owned).as_ref());
+            let name = out["branch"].as_str().unwrap().to_owned();
+            assert!(name.starts_with("refs/heads/"), "{name}");
+            assert_eq!(
+                made.get(&name),
+                out["id"].as_str().map(str::to_owned).as_ref()
+            );
         }
         for tag in report["tags"].as_array().unwrap() {
             let name = format!("refs/tags/{}", tag["name"].as_str().unwrap());
-            assert_eq!(made.get(&name), tag["id"].as_str().map(str::to_owned).as_ref());
+            assert_eq!(
+                made.get(&name),
+                tag["id"].as_str().map(str::to_owned).as_ref()
+            );
         }
         // The commits that come back as they were, and the one that differs.
         for commit in &small.commits {
@@ -196,7 +207,11 @@ fn a_stream_goes_to_standard_output_never_to_a_terminal() {
         let w = imported(&env, &scratch, &small.repo).await;
         let (exit, out, err) = urd_raw(&env, &w, &no_vars(), &["export"]).await;
         assert_eq!(exit, Exit::Ok, "{err}");
-        assert!(out.starts_with(b"feature done\n"), "{}", String::from_utf8_lossy(&out));
+        assert!(
+            out.starts_with(b"feature done\n"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
         assert!(out.ends_with(b"done\n"));
         assert!(err.contains("commits: 4 exported"), "{err}");
         let file = scratch.join("out.stream");
@@ -253,8 +268,18 @@ fn exact_fails_before_anything_is_written_and_passes_where_all_comes_back() {
             &env,
             &w,
             &[
-                "export", "--exact", "--output", path, "--ref", "main=master", "--ref", "topic",
-                "--tag", "v1", "--tag", "v2",
+                "export",
+                "--exact",
+                "--output",
+                path,
+                "--ref",
+                "main=master",
+                "--ref",
+                "topic",
+                "--tag",
+                "v1",
+                "--tag",
+                "v2",
             ],
         )
         .await;
@@ -288,12 +313,7 @@ fn what_the_target_has_is_not_written() {
         assert_eq!(all["commits"]["exported"], 4);
         // The first commit, by its changeset's id, which the target has as it was.
         let changeset = {
-            let (_, doc) = json(
-                &env,
-                &w,
-                &["export", "--report-only", "--tag", "v1"],
-            )
-            .await;
+            let (_, doc) = json(&env, &w, &["export", "--report-only", "--tag", "v1"]).await;
             doc["tags"][0]["changeset"].as_str().unwrap().to_owned()
         };
         let has = format!("{changeset}={}", small.commits[0]);
