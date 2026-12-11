@@ -246,17 +246,16 @@ fn our_report() {
         let start = Instant::now();
         let mut own: BTreeMap<String, usize> = BTreeMap::new();
         let report = report(&engine, &export_, |commit| {
-            if let Some(reason) = &commit.reason
-                && !matches!(reason, Reason::Parent(_))
-            {
-                let name = format!("{reason:?}");
-                let kind = name
-                    .split(['(', ' ', '{'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
-                *own.entry(kind).or_default() += 1;
-            }
+            let kind = match &commit.reason {
+                None | Some(Reason::Parent(_)) => return,
+                Some(Reason::Header(name)) => {
+                    format!("a header `{}`", String::from_utf8_lossy(name))
+                }
+                Some(Reason::Mode { mode, .. }) => format!("a mode {mode}"),
+                Some(Reason::Entry { why, .. }) => format!("an entry: {why}"),
+                Some(other) => other.to_string(),
+            };
+            *own.entry(kind).or_default() += 1;
         })
         .await
         .unwrap();

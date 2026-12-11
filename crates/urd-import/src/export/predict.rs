@@ -377,8 +377,7 @@ async fn tree_of<A: RepoApi>(
             path: state
                 .refused
                 .first()
-                .map(|path| path.as_str().as_bytes().to_vec())
-                .unwrap_or_default(),
+                .map_or_else(Vec::new, |path| path.as_str().as_bytes().to_vec()),
             why: Uncarried::Name,
         },
     };
