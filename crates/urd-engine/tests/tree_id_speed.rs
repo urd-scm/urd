@@ -986,11 +986,12 @@ fn blocking_round_trips_per_changeset_of_a_line() {
             local.close().await.unwrap();
             (questions, puts)
         });
+        let per_changeset = |works: u64| f64::from(u32::try_from(works).unwrap()) / 100.0;
         println!(
             "{what}: {:.2} blocking round trips per question of git's tree, one question per \
              changeset of a line of 100; {:.2} per changeset to make it known",
-            questions as f64 / 100.0,
-            puts as f64 / 100.0,
+            per_changeset(questions),
+            per_changeset(puts),
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
