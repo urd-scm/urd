@@ -8,8 +8,9 @@
 //!   keeps is each implementation's business, and so are a damaged copy (promise 4) and a
 //!   failure half way (promise 8).
 //! - [`agrees_with_model`] draws calls from a seed (puts of new and old objects, wrong
-//!   ids, reads of present and absent ids and keys, records set to the same and to other
-//!   values, keys and values outside the limits, some calls made at once) and applies them
+//!   ids, reads of present and absent ids and keys, one at a time and many at once, records
+//!   set to the same and to other values, keys and values outside the limits, some calls
+//!   made at once) and applies them
 //!   to the store and to a [`MemObjects`]. Every answer must agree, and so must what each
 //!   holds at the end. It counts the kinds of calls and answers it met in a [`Coverage`].
 //!
@@ -61,8 +62,8 @@ use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::object::ObjectType;
 
 use crate::{
-    MAX_KEY_LEN, MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce, StoreError, Stored,
-    check_key,
+    MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce,
+    StoreError, Stored, check_key,
 };
 
 /// A promise of [`ObjectBackend`] that the contract can observe, numbered as in its
@@ -178,6 +179,7 @@ pub async fn check<B: ObjectBackend>(mut make: impl AsyncFnMut() -> B) -> Result
     long_objects_are_refused(&make().await).await?;
     records_are_set_once(&make().await).await?;
     record_limits(&make().await).await?;
+    records_read_together(&make().await).await?;
     objects_and_records_live_apart(&make().await).await?;
     puts_at_once(&make().await).await?;
     sets_at_once(&make().await).await?;
@@ -606,6 +608,108 @@ async fn record_limits<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
     expect_record(store, b"long", None, Promise::SetOnce, when).await
 }
 
+/// Expects `records(keys)` to answer what `record` answers for each key, one after the
+/// other, in the order of the keys.
+async fn expect_records<B: ObjectBackend>(
+    store: &B,
+    keys: &[Vec<u8>],
+    when: &str,
+) -> Result<(), Violation> {
+    let answer = store.records(keys).await;
+    let mut expected = Vec::with_capacity(keys.len());
+    for key in keys {
+        let one = store.record(key).await;
+        let Ok(value) = one else {
+            return Err(Violation::new(
+                Promise::Record,
+                format!(
+                    "{when}: record({}) answered {}",
+                    bytes(key),
+                    result(&one, |value| value_or_nothing(value.as_deref()))
+                ),
+            ));
+        };
+        expected.push(value);
+    }
+    ensure!(
+        matches!(&answer, Ok(values) if *values == expected),
+        Promise::Record,
+        "{when}: records of {} keys ({}) answered {}, and record of each, one after the \
+         other, {}",
+        keys.len(),
+        listed(keys),
+        result(&answer, |values| values_or_nothing(values)),
+        values_or_nothing(&expected)
+    );
+    Ok(())
+}
+
+/// Many records read at once are what a read of each gives, in the order of the keys: for
+/// no key, a key twice, keys never set, an empty value, keys out of order, and the longest
+/// list. A list too long, and a list that holds a key outside the limits, are refused.
+async fn records_read_together<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
+    let set: [(&[u8], &[u8]); 4] = [
+        (b"r/a", b"1"),
+        (b"r/b", b""),
+        (b"r/c", b"3"),
+        (&[0], b"zero"),
+    ];
+    for (key, value) in set {
+        let when = "a record to read with others";
+        expect_set(store, key, value, SetOnce::Stored, when).await?;
+    }
+    let some: [&[u8]; 5] = [b"r/c", b"r/none", b"r/a", b"r/b", &[0]];
+    let lists: [Vec<Vec<u8>>; 5] = [
+        Vec::new(),
+        vec![b"r/b".to_vec()],
+        vec![b"r/x".to_vec()],
+        // Out of order, a key twice, a key never set, a key that holds nothing.
+        vec![
+            b"r/c".to_vec(),
+            b"r/x".to_vec(),
+            b"r/a".to_vec(),
+            b"r/c".to_vec(),
+            vec![0],
+            b"r/b".to_vec(),
+        ],
+        (0..MAX_RECORDS_READ)
+            .map(|i| some[i % some.len()].to_vec())
+            .collect(),
+    ];
+    for keys in &lists {
+        expect_records(store, keys, "records read at once").await?;
+    }
+    let longest = vec![b'k'; MAX_KEY_LEN];
+    expect_set(store, &longest, b"v", SetOnce::Stored, "the longest key").await?;
+    let keys = [longest, b"r/a".to_vec()];
+    expect_records(store, &keys, "the longest key, read with another").await?;
+
+    let too_many = vec![b"r/a".to_vec(); MAX_RECORDS_READ + 1];
+    let answer = store.records(&too_many).await;
+    ensure!(
+        matches!(&answer, Err(error @ StoreError::TooManyKeys { count, max })
+            if *count == MAX_RECORDS_READ + 1 && *max == MAX_RECORDS_READ
+                && error.is_refusal()),
+        Promise::Record,
+        "records of {} keys, one more than the most, answered {}, not too many keys",
+        MAX_RECORDS_READ + 1,
+        result(&answer, |values| values_or_nothing(values))
+    );
+    for bad in [Vec::new(), vec![b'k'; MAX_KEY_LEN + 1]] {
+        let len = bad.len();
+        let keys = vec![b"r/a".to_vec(), bad, b"r/b".to_vec()];
+        let answer = store.records(&keys).await;
+        ensure!(
+            matches!(&answer, Err(error @ StoreError::InvalidKey { len: l })
+                if *l == len && error.is_refusal()),
+            Promise::Record,
+            "records of three keys, one of {len} bytes, answered {}, not an invalid key",
+            result(&answer, |values| values_or_nothing(values))
+        );
+    }
+    Ok(())
+}
+
 /// A record whose key is the bytes of an id says nothing about the object, and the other
 /// way round.
 async fn objects_and_records_live_apart<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
@@ -940,6 +1044,8 @@ pub enum Outcome {
     RecordFound,
     /// A `record` found nothing.
     RecordAbsent,
+    /// A `records` read many records at once.
+    RecordsRead,
     /// A key outside the limits was refused.
     KeyRefused,
     /// A value too long was refused.
@@ -954,7 +1060,7 @@ pub enum Outcome {
 
 impl Outcome {
     /// Every outcome.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::PutStored,
         Self::PutAlreadyThere,
         Self::PutWrongId,
@@ -967,6 +1073,7 @@ impl Outcome {
         Self::SetConflict,
         Self::RecordFound,
         Self::RecordAbsent,
+        Self::RecordsRead,
         Self::KeyRefused,
         Self::ValueRefused,
         Self::AtOnce,
@@ -1126,6 +1233,7 @@ enum Call {
         value: Vec<u8>,
     },
     Record(Vec<u8>),
+    Records(Vec<Vec<u8>>),
 }
 
 /// The answer to a [`Call`].
@@ -1135,6 +1243,7 @@ enum Answer {
     Has(Result<bool, StoreError>),
     Set(Result<SetOnce, StoreError>),
     Record(Result<Option<Vec<u8>>, StoreError>),
+    Records(Result<Vec<Option<Vec<u8>>>, StoreError>),
 }
 
 impl Call {
@@ -1147,16 +1256,17 @@ impl Call {
                 Answer::Set(store.set_record(key.clone(), value.clone()).await)
             }
             Self::Record(key) => Answer::Record(store.record(key).await),
+            Self::Records(keys) => Answer::Records(store.records(keys).await),
         }
     }
 
-    /// The id or the key this call reads or writes, if any thing can be there.
-    fn target(&self) -> Option<Target> {
+    /// The ids and the keys this call reads or writes, where any thing can be.
+    fn targets(&self) -> Vec<Target> {
+        let record = |key: &Vec<u8>| check_key(key).ok().map(|()| Target::Record(key.clone()));
         match self {
-            Self::Put { id, .. } | Self::Get(id) | Self::Has(id) => Some(Target::Object(*id)),
-            Self::Set { key, .. } | Self::Record(key) => {
-                check_key(key).ok().map(|()| Target::Record(key.clone()))
-            }
+            Self::Put { id, .. } | Self::Get(id) | Self::Has(id) => vec![Target::Object(*id)],
+            Self::Set { key, .. } | Self::Record(key) => record(key).into_iter().collect(),
+            Self::Records(keys) => keys.iter().filter_map(record).collect(),
         }
     }
 
@@ -1172,7 +1282,7 @@ impl Call {
             (Self::Get(_), ..) => Promise::Exact,
             (Self::Has(_), ..) => Promise::Has,
             (Self::Set { .. }, ..) => Promise::SetOnce,
-            (Self::Record(_), ..) => Promise::Record,
+            (Self::Record(_) | Self::Records(_), ..) => Promise::Record,
         }
     }
 }
@@ -1196,6 +1306,7 @@ impl fmt::Display for Call {
                 write!(f, "set_record({}, {})", bytes(key), bytes(value))
             }
             Self::Record(key) => write!(f, "record({})", bytes(key)),
+            Self::Records(keys) => write!(f, "records({})", listed(keys)),
         }
     }
 }
@@ -1214,6 +1325,7 @@ impl Answer {
             (Self::Has(a), Self::Has(b)) => same(a, b),
             (Self::Set(a), Self::Set(b)) => same(a, b),
             (Self::Record(a), Self::Record(b)) => same(a, b),
+            (Self::Records(a), Self::Records(b)) => same(a, b),
             _ => false,
         }
     }
@@ -1232,8 +1344,10 @@ impl Answer {
             Self::Set(Err(StoreError::RecordConflict { .. })) => Outcome::SetConflict,
             Self::Record(Ok(Some(_))) => Outcome::RecordFound,
             Self::Record(Ok(None)) => Outcome::RecordAbsent,
+            Self::Records(Ok(_)) => Outcome::RecordsRead,
             Self::Set(Err(StoreError::InvalidKey { .. }))
-            | Self::Record(Err(StoreError::InvalidKey { .. })) => Outcome::KeyRefused,
+            | Self::Record(Err(StoreError::InvalidKey { .. }))
+            | Self::Records(Err(StoreError::InvalidKey { .. })) => Outcome::KeyRefused,
             Self::Set(Err(StoreError::ValueTooLong { .. })) => Outcome::ValueRefused,
             _ => return None,
         })
@@ -1248,6 +1362,7 @@ impl fmt::Display for Answer {
             Self::Has(answer) => result(answer, ToString::to_string),
             Self::Set(answer) => result(answer, |set| format!("{set:?}")),
             Self::Record(answer) => result(answer, |value| value_or_nothing(value.as_deref())),
+            Self::Records(answer) => result(answer, |values| values_or_nothing(values)),
         };
         f.write_str(&text)
     }
@@ -1275,6 +1390,7 @@ enum Refusal<'a> {
     InvalidKey(usize),
     ValueTooLong(&'a [u8], usize),
     RecordConflict(&'a [u8], &'a [u8]),
+    TooManyKeys(usize, usize),
 }
 
 impl<'a> Refusal<'a> {
@@ -1285,6 +1401,7 @@ impl<'a> Refusal<'a> {
             StoreError::InvalidKey { len } => Self::InvalidKey(*len),
             StoreError::ValueTooLong { key, len } => Self::ValueTooLong(key, *len),
             StoreError::RecordConflict { key, existing } => Self::RecordConflict(key, existing),
+            StoreError::TooManyKeys { count, max } => Self::TooManyKeys(*count, *max),
             _ => return None,
         })
     }
@@ -1298,7 +1415,7 @@ struct Before {
 
 impl Before {
     async fn read(model: &MemObjects, calls: &[Call]) -> Self {
-        let targets: BTreeSet<Target> = calls.iter().filter_map(Call::target).collect();
+        let targets: BTreeSet<Target> = calls.iter().flat_map(Call::targets).collect();
         let mut before = Self {
             objects: Vec::new(),
             records: Vec::new(),
@@ -1471,14 +1588,22 @@ impl World {
                 Call::Get(id) | Call::Has(id) => {
                     self.ids.insert(*id);
                 }
-                Call::Set { key, .. } | Call::Record(key) => {
-                    if check_key(key).is_ok() && self.keys.insert(key.clone()) {
-                        self.key_list.push(key.clone());
+                Call::Set { key, .. } | Call::Record(key) => self.note_key(key),
+                Call::Records(keys) => {
+                    for key in keys {
+                        self.note_key(key);
                     }
                 }
             }
         }
         calls
+    }
+
+    /// Notes `key`, named by a call, if a record can have it.
+    fn note_key(&mut self, key: &[u8]) {
+        if check_key(key).is_ok() && self.keys.insert(key.to_vec()) {
+            self.key_list.push(key.to_vec());
+        }
     }
 
     /// An order in which to poll `n` calls made at once.
@@ -1502,7 +1627,8 @@ impl World {
                 key: self.key(),
                 value: self.value(),
             },
-            76..92 => Call::Record(self.key()),
+            76..86 => Call::Record(self.key()),
+            86..92 => self.records(),
             92..96 => {
                 let key = if self.rng.below(2) == 0 {
                     Vec::new()
@@ -1521,6 +1647,17 @@ impl World {
                 value: vec![b'v'; MAX_VALUE_LEN + 1],
             },
         }
+    }
+
+    /// A read of a few records at once, most often of keys drawn before; now and then with
+    /// a key outside the limits among them.
+    fn records(&mut self) -> Call {
+        let mut keys: Vec<Vec<u8>> = (0..self.rng.below(6)).map(|_| self.key()).collect();
+        if self.rng.percent() < 5 {
+            let at = self.rng.below(keys.len() + 1);
+            keys.insert(at, Vec::new());
+        }
+        Call::Records(keys)
     }
 
     /// `n` sets of one key, most often to different values, and maybe a read of it.
@@ -1780,6 +1917,32 @@ fn bytes(bytes: &[u8]) -> String {
 
 fn value_or_nothing(value: Option<&[u8]>) -> String {
     value.map_or_else(|| "nothing".to_owned(), bytes)
+}
+
+/// The values of many records: the first few, and how many in all.
+fn values_or_nothing(values: &[Option<Vec<u8>>]) -> String {
+    let shown: Vec<String> = values
+        .iter()
+        .take(8)
+        .map(|value| value_or_nothing(value.as_deref()))
+        .collect();
+    let more = if values.len() > shown.len() {
+        format!(", … {} in all", values.len())
+    } else {
+        String::new()
+    };
+    format!("[{}{more}]", shown.join(", "))
+}
+
+/// Many keys: the first few, and how many in all.
+fn listed(keys: &[Vec<u8>]) -> String {
+    let shown: Vec<String> = keys.iter().take(8).map(|key| bytes(key)).collect();
+    let more = if keys.len() > shown.len() {
+        format!(", … {} in all", keys.len())
+    } else {
+        String::new()
+    };
+    format!("[{}{more}]", shown.join(", "))
 }
 
 fn found(object: Option<&Stored>) -> String {

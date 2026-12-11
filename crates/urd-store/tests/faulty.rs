@@ -119,6 +119,36 @@ async fn reads_fail_too() {
     assert_eq!(store.record(b"k").await.unwrap(), Some(b"v".to_vec()));
 }
 
+/// A read of many records is a read of each, one after the other: a fault chosen for any
+/// of them fails the whole read, and the reads after it are not made.
+#[tokio::test]
+async fn a_fault_on_one_record_fails_a_read_of_many() {
+    let store = Faulty::new(MemObjects::new());
+    for key in [b"a", b"b", b"c"] {
+        store.set_record(key.to_vec(), key.to_vec()).await.unwrap();
+    }
+    let keys = vec![b"a".to_vec(), b"x".to_vec(), b"b".to_vec(), b"c".to_vec()];
+    for fault in [Fault::Before, Fault::After] {
+        let before = store.calls();
+        store.fail_when(
+            fault,
+            1,
+            |call| matches!(call, Call::Record { key } if *key == b"b"),
+        );
+        let error = store.records(&keys).await.unwrap_err();
+        assert!(injected(&error).is_some(), "{error}");
+        assert_eq!(store.calls() - before, 3, "the read stops at the fault");
+    }
+    let found = store.records(&keys).await.unwrap();
+    let expected = [
+        Some(b"a".to_vec()),
+        None,
+        Some(b"b".to_vec()),
+        Some(b"c".to_vec()),
+    ];
+    assert_eq!(found, expected);
+}
+
 #[tokio::test]
 async fn calls_are_counted_from_now() {
     let store = Faulty::new(MemObjects::new());

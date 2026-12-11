@@ -7,8 +7,8 @@
 use std::error::Error;
 
 use urd_store::{
-    Counts, MAX_KEY_LEN, MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce, StoreError,
-    check_key, check_object, check_record,
+    Counts, MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce,
+    StoreError, check_key, check_keys, check_object, check_record,
 };
 use urd_types::Hash;
 use urd_types::frame::MAX_PAYLOAD_LEN;
@@ -343,6 +343,26 @@ fn the_checks_come_in_a_fixed_order() {
     );
     assert!(check_key(&[0]).is_ok());
     assert!(check_object(ObjectType::Content, ObjectType::Content.hash(b""), b"").is_ok());
+    // Too many keys, one of them wrong: their number first, then the first wrong key.
+    let mut keys = vec![b"k".to_vec(); MAX_RECORDS_READ + 1];
+    keys[3] = Vec::new();
+    let error = check_keys(&keys);
+    assert!(
+        matches!(error, Err(StoreError::TooManyKeys { count, max })
+            if count == MAX_RECORDS_READ + 1 && max == MAX_RECORDS_READ),
+        "{error:?}"
+    );
+    keys.truncate(MAX_RECORDS_READ);
+    keys[7] = vec![0; MAX_KEY_LEN + 1];
+    let error = check_keys(&keys);
+    assert!(
+        matches!(error, Err(StoreError::InvalidKey { len: 0 })),
+        "{error:?}"
+    );
+    keys[3] = b"k".to_vec();
+    keys[7] = b"k".to_vec();
+    assert!(check_keys(&keys).is_ok());
+    assert!(check_keys(&[]).is_ok());
 }
 
 #[test]
@@ -363,6 +383,13 @@ fn errors_say_what_happened() {
         existing: b"v".to_vec(),
     };
     assert!(error.to_string().contains("tree/\\x01"), "{error}");
+
+    let error = StoreError::TooManyKeys {
+        count: 2_000,
+        max: MAX_RECORDS_READ,
+    };
+    assert!(error.is_refusal());
+    assert!(error.to_string().contains("2000"), "{error}");
 
     let cause = std::io::Error::other("the disk is on fire");
     let error = StoreError::failed(cause);
