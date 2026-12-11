@@ -394,7 +394,9 @@ impl Chosen {
         };
         let mut refs = Vec::new();
         for value in &args.refs {
-            let (name, branch) = match value.rsplit_once('=') {
+            // A name of Urd holds no `=`, and a branch of git may: the first `=` ends the
+            // name.
+            let (name, branch) = match value.split_once('=') {
                 Some((name, branch)) => (name, Some(branch)),
                 None => (value.as_str(), None),
             };
