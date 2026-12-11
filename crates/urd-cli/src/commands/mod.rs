@@ -14,8 +14,10 @@ pub mod import;
 pub mod init;
 pub mod log;
 pub mod ls;
+pub mod refs;
 pub mod show;
 pub mod status;
+pub mod tags;
 pub mod verify;
 pub mod version;
 

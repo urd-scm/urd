@@ -5,11 +5,15 @@
 //! object declares them; an optional field is `null` when absent. Ids are whole, in
 //! lowercase hex; a change id is written in its own letters, from `z` to `k`; bytes that are
 //! not text (the values of `extra`, a signature) are lowercase hex. Times are the
-//! milliseconds since the Unix epoch, with the offset the changeset recorded.
+//! milliseconds since the Unix epoch, with the offset the changeset recorded. After them, its
+//! names (see [`names`](crate::names)): the refs and the tags at it, in the order of names,
+//! and the id in git of the commit it was imported from, `null` if it was not.
 //!
-//! For a person: the short id; the parents' short ids when there are several or none; the
-//! author; the time of the author, in the offset it was recorded in, never the reader's; a
-//! blank line; the message, each line indented by four spaces; a blank line.
+//! For a person: the short id, then the refs and tags at it in parentheses (`(main, tag:
+//! v1.0)`); the parents' short ids when there are several or none; when asked, the commit it
+//! was imported from as a revision names it (`git#` and its first 12 digits); the author; the
+//! time of the author, in the offset it was recorded in, never the reader's; a blank line;
+//! the message, each line indented by four spaces; a blank line.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -19,7 +23,8 @@ use serde::Serialize;
 use urd_types::changeset::{Changeset, Person, Provenance, Signature, SignatureScheme, Timestamp};
 use urd_types::id::ChangesetId;
 
-use crate::commands::commit::short;
+use crate::commands::commit::{SHORT_ID_DIGITS, short};
+use crate::names::{self, GIT_SOURCE, Names};
 
 /// A changeset, as a document writes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -48,6 +53,12 @@ pub struct ChangesetEntry {
     pub extra: BTreeMap<String, String>,
     /// Its signature, if it has one.
     pub signature: Option<SignatureEntry>,
+    /// The refs at it, in the order of names.
+    pub refs: Vec<String>,
+    /// The tags at it, in the order of names.
+    pub tags: Vec<String>,
+    /// The id in git of the commit it was imported from, if it was.
+    pub git_commit: Option<String>,
 }
 
 /// A person, as a document writes it.
@@ -95,8 +106,9 @@ pub struct SignatureEntry {
 }
 
 impl ChangesetEntry {
-    /// The entry of the changeset `id`, which is `changeset`.
-    pub fn of(id: ChangesetId, changeset: &Changeset) -> Self {
+    /// The entry of the changeset `id`, which is `changeset`, with the refs and tags of
+    /// `names` at it.
+    pub fn of(id: ChangesetId, changeset: &Changeset, names: &Names) -> Self {
         Self {
             id: id.to_string(),
             parents: changeset.parents.iter().map(ToString::to_string).collect(),
@@ -110,6 +122,9 @@ impl ChangesetEntry {
             snapshot: changeset.snapshot,
             extra: hex_map(&changeset.extra),
             signature: changeset.signature.as_ref().map(signature),
+            refs: names.refs_at(id).iter().map(ToString::to_string).collect(),
+            tags: names.tags_at(id).iter().map(ToString::to_string).collect(),
+            git_commit: names::git_commit(changeset),
         }
     }
 }
@@ -165,8 +180,17 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     text
 }
 
-/// Writes the changeset `id`, which is `changeset`, for a person: see the [module
-/// documentation](self).
+/// What a person is shown of a changeset besides its own fields.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown<'a> {
+    /// The refs and tags of the repository.
+    pub names: &'a Names,
+    /// Whether to show the commit it was imported from.
+    pub imported: bool,
+}
+
+/// Writes the changeset `id`, which is `changeset`, for a person, with what `shown` says:
+/// see the [module documentation](self).
 ///
 /// # Errors
 ///
@@ -174,9 +198,27 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 pub fn write_text(
     id: ChangesetId,
     changeset: &Changeset,
+    shown: Shown<'_>,
     out: &mut dyn io::Write,
 ) -> io::Result<()> {
-    let mut text = format!("changeset {}\n", short(&id));
+    let mut text = format!("changeset {}", short(&id));
+    let names: Vec<String> = shown
+        .names
+        .refs_at(id)
+        .iter()
+        .map(ToString::to_string)
+        .chain(
+            shown
+                .names
+                .tags_at(id)
+                .iter()
+                .map(|tag| format!("tag: {tag}")),
+        )
+        .collect();
+    if !names.is_empty() {
+        let _ = write!(text, " ({})", names.join(", "));
+    }
+    text.push('\n');
     if changeset.parents.len() != 1 {
         let parents: Vec<String> = changeset.parents.iter().map(short).collect();
         let parents = if parents.is_empty() {
@@ -185,6 +227,12 @@ pub fn write_text(
             parents.join(" ")
         };
         let _ = writeln!(text, "parents   {parents}");
+    }
+    if shown.imported
+        && let Some(mut commit) = names::git_commit(changeset)
+    {
+        commit.truncate(SHORT_ID_DIGITS);
+        let _ = writeln!(text, "imported  {GIT_SOURCE}#{commit}");
     }
     let author = &changeset.author;
     let _ = writeln!(text, "author    {} <{}>", author.name, author.email);
