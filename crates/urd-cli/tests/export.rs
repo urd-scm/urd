@@ -22,7 +22,9 @@ use std::path::Path;
 use serde_json::Value;
 use support::git::{self, Repo, Small};
 use support::{Ran, init, no_vars, on_real, run_on, urd, urd_raw};
+use urd_cli::repository::Location;
 use urd_cli::{Call, Exit};
+use urd_engine::{RefName, RefRules, RepoApi as _};
 use urd_env::RealEnv;
 
 /// Runs `urd` with `args` in `w`, and reads its document.
@@ -340,6 +342,55 @@ fn what_the_target_has_is_not_written() {
             let (exit, doc) = json(&env, &w, &line).await;
             assert_eq!(exit, Exit::Error, "{args:?}: {doc}");
             assert_eq!(doc["code"], code, "{args:?}: {doc}");
+        }
+    });
+}
+
+#[test]
+fn a_history_made_here_is_exported_its_trees_derived_on_the_way() {
+    if !git::available() {
+        return;
+    }
+    on_real(|env, scratch| async move {
+        let w = scratch.join("w");
+        init(&env, &w).await;
+        support::write(&env, &w.join("a.txt"), b"a\n").await;
+        let ran = urd(
+            &env,
+            &w,
+            &support::identity(),
+            &["commit", "-m", "made here"],
+        )
+        .await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        let head = support::head(&env, &w).await.unwrap();
+        {
+            let opened = urd_cli::repo::open(&env, &Location::of_top(w.clone()))
+                .await
+                .unwrap();
+            opened
+                .engine
+                .make_ref(&RefName::new("main").unwrap(), head, RefRules::default())
+                .await
+                .unwrap();
+            opened.local.close().await.unwrap();
+        }
+        // Twice: git's tree of the changeset is derived and stored by the first.
+        for _ in 0..2 {
+            let file = scratch.join("made.stream");
+            let (exit, doc) = json(&env, &w, &["export", "--output", file.to_str().unwrap()]).await;
+            assert_eq!(exit, Exit::Ok, "{doc}");
+            assert_eq!(
+                doc["commits"],
+                serde_json::json!({"exported": 1, "exact": 0, "differ": 0, "made": 1})
+            );
+            assert_eq!(doc["refs"][0]["original"], Value::Null);
+            let back = fast_import(&scratch, "made.git", &file);
+            assert_eq!(
+                back.references()["refs/heads/main"],
+                doc["refs"][0]["id"].as_str().unwrap()
+            );
+            std::fs::remove_dir_all(&back.dir).unwrap();
         }
     });
 }
