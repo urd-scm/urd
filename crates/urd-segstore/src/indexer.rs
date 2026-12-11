@@ -42,6 +42,10 @@ pub(crate) struct Indexer<E: Env> {
     opened: Mark,
     /// A state whose mark is yet to be lifted, for a deliberate bug.
     late: Option<State>,
+    /// Whether every entry the store trusts is one this indexer wrote, once known: it
+    /// rebuilds the index, or found it holding no entry. Then the store keeps a filter of
+    /// the ids written (see [`crate::state::OwnIds`]).
+    own: Option<bool>,
     /// Whether the index must be cleared before any entry is written: a rebuild.
     clear: bool,
     /// Whether the state must be written even with no frame waiting: a rebuild.
@@ -75,6 +79,7 @@ impl<E: Env> Indexer<E> {
             written: start.written,
             opened: start.written.mark(),
             late: None,
+            own: None,
             clear: start.rebuild,
             must_write: start.rebuild,
             sealed: start.sealed,
@@ -165,6 +170,17 @@ impl<E: Env> Indexer<E> {
                 self.clear_index().await?;
             }
             self.clear = false;
+            // Cleared: from now on the index holds only what this indexer writes.
+            self.own = Some(true);
+        }
+        if self.own.is_none() {
+            // An index that trusts nothing yet, and holds no entry, holds only what this
+            // indexer will write. An entry left past an empty mark by an earlier session,
+            // whose state never committed, would be trusted once the mark passes it: then
+            // the store asks the index of every id, as before.
+            let own = planted!(self.shared.options, OwnIdsOverOthers)
+                || (self.written.mark() == Mark::NONE && !self.index.holds_entries().await?);
+            self.own = Some(own);
         }
         let items = self.resolve(items).await?;
         if planted!(self.shared.options, LeaveBeforeCommit) {
@@ -208,12 +224,17 @@ impl<E: Env> Indexer<E> {
             && !planted!(options, CountLeftTwice)
             && !planted!(options, LookedUpKept)
         {
-            self.shared.state().committed(items, written);
+            self.shared
+                .state()
+                .committed(items, written, self.own == Some(true));
             return;
         }
         // The deliberate bugs of leaving memory.
         {
             let mut state = self.shared.state();
+            if self.own == Some(true) {
+                state.wrote(items);
+            }
             let before = state.indexed;
             let left = state.leave(items, !planted!(options, LookedUpKept));
             if !late && !planted!(options, MarkNotLifted) {
