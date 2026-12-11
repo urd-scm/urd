@@ -411,9 +411,8 @@ fn an_old_store_keeps_its_entries_and_makes_its_name_durable_at_its_first_openin
             mark(&env, &format!("/opening{round}"))?;
             let meta = open(&env).await.map_err(io_error)?;
             mark(&env, &format!("/opened{round}"))?;
-            record
-                .borrow_mut()
-                .push(everything(&meta).await.map_err(io_error)?);
+            let found = everything(&meta).await.map_err(io_error)?;
+            record.borrow_mut().push(found);
             meta.close().await.map_err(io_error)?;
         }
         Ok(())
