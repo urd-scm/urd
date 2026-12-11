@@ -90,7 +90,8 @@ fn full_entry(id: ChangesetId, parents: &[ChangesetId]) -> String {
          \"on_behalf_of\":{{\"name\":\"Grace\",\"email\":\"grace@example.com\"}},\
          \"transcript\":\"{}\",\"extra\":{{\"note\":\"00ff\"}}}},\
          \"snapshot\":false,\"extra\":{{\"import.git.sha1\":\"abcd\"}},\
-         \"signature\":{{\"scheme\":\"ssh-sig\",\"bytes\":\"010203\"}}}}",
+         \"signature\":{{\"scheme\":\"ssh-sig\",\"bytes\":\"010203\"}},\
+         \"refs\":[],\"tags\":[],\"git_commit\":null}}",
         parents.join(","),
         MILLIS + 1000,
         ChangeId::from_bytes([0x01; 16]),
