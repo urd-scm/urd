@@ -1067,6 +1067,43 @@ fn an_id_held_only_in_a_foreign_frame_leaves_memory_once_indexed() {
 }
 
 #[test]
+fn an_id_held_only_in_a_foreign_frame_is_unsupported_once_a_rebuild_indexed_it() {
+    // A rebuild trusts only the entries it writes, and keeps the filter of their ids: the id
+    // of a foreign frame is among them, so that a get of it asks the index, which says it is
+    // held in a frame this version can't read.
+    let mut machine = Machine::new(40, DiskFaults::default());
+    machine.run(|env| async move {
+        let (a, b) = (Object::numbered(1, 100), Object::numbered(2, 100));
+        let options = Options::default().with_index(Index::new(MemMeta::new(), PREFIX));
+        let (store, _) = open(&env, options).await;
+        b.put(&store).await.unwrap();
+        let end = store.stats().bytes;
+        store.close().await;
+        let (fs, foreign) = (env.fs().clone(), foreign_frame(&a));
+        env.blocking(move || {
+            let file = fs.open(&segment_path(1), &OpenOptions::read_write())?;
+            file.write_all_at(&foreign, end)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+        // An index that holds nothing: the opening rebuilds it.
+        let options = Options::default().with_index(Index::new(MemMeta::new(), PREFIX));
+        let (store, report) = open(&env, options).await;
+        assert_eq!((report.foreign, store.held().foreign), (1, 1));
+        store.sync().await.unwrap();
+        assert_eq!(store.held().foreign, 0);
+        assert!(matches!(
+            store.get(a.id).await,
+            Err(StoreError::Unsupported { id }) if id == a.id
+        ));
+        assert!(!store.contains(a.id).await.unwrap());
+        check(&store, std::slice::from_ref(&b)).await;
+        store.close().await;
+    });
+}
+
+#[test]
 fn a_location_read_while_a_later_copy_left_memory_is_not_kept() {
     let mut machine = Machine::new(39, DiskFaults::default());
     machine.run(|env| async move {
