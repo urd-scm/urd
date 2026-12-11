@@ -2,40 +2,128 @@
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
-use std::task::Poll;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
 
 /// Runs `futures` at the same time, in the task that awaits this, and gives their outputs
 /// in their order once all have ended.
 ///
-/// Each future is polled as soon as this is: a store that starts its work when polled has
-/// every call in hand before any ends, and can serve them side by side. No task is spawned.
-/// On each wake, the futures not yet ended are polled again, in order: a caller gives a few
-/// hundred at most, so that costs little next to the work they do.
+/// Each future is polled as soon as this is, in order: a store that starts its work when
+/// polled has every call in hand before any ends, and can serve them side by side. No task
+/// is spawned. Each future has a waker of its own, and on each wake only the futures woken
+/// since are polled again, in the order they were woken: futures that end one at a time
+/// cost a poll each, not a poll of every one still pending.
 pub(crate) async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
     let mut running: Vec<Option<Pin<Box<F>>>> =
         futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let count = running.len();
     let mut outputs: Vec<Option<F::Output>> = running.iter().map(|_| None).collect();
+    let woken = Arc::new(Woken(Mutex::new(Pending {
+        ready: (0..count).collect(),
+        marked: vec![true; count],
+        task: None,
+    })));
+    let wakers: Vec<Waker> = (0..count)
+        .map(|index| {
+            Waker::from(Arc::new(One {
+                index,
+                woken: woken.clone(),
+            }))
+        })
+        .collect();
+    let mut left = count;
     poll_fn(|cx| {
-        let mut pending = false;
-        for (slot, output) in running.iter_mut().zip(outputs.iter_mut()) {
+        let ready = woken.take(cx.waker());
+        for index in ready {
+            let (Some(slot), Some(output), Some(waker)) = (
+                running.get_mut(index),
+                outputs.get_mut(index),
+                wakers.get(index),
+            ) else {
+                continue;
+            };
             let Some(future) = slot else { continue };
-            match future.as_mut().poll(cx) {
-                Poll::Ready(value) => {
-                    *output = Some(value);
-                    *slot = None;
-                }
-                Poll::Pending => pending = true,
+            if let Poll::Ready(value) = future.as_mut().poll(&mut Context::from_waker(waker)) {
+                *output = Some(value);
+                *slot = None;
+                left -= 1;
             }
         }
-        if pending {
-            Poll::Pending
-        } else {
+        if left == 0 {
             Poll::Ready(())
+        } else {
+            Poll::Pending
         }
     })
     .await;
     // Every slot ended with an output.
     outputs.into_iter().flatten().collect()
+}
+
+/// The futures woken since they were last polled, shared with their wakers.
+struct Woken(Mutex<Pending>);
+
+struct Pending {
+    /// The futures woken, in the order of their wakes, each once.
+    ready: Vec<usize>,
+    /// Whether each future is in `ready`.
+    marked: Vec<bool>,
+    /// The waker of the task that runs them.
+    task: Option<Waker>,
+}
+
+impl Woken {
+    fn lock(&self) -> MutexGuard<'_, Pending> {
+        // Each change is whole before the lock is let go.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The futures to poll now, as the task whose waker is `task` polls them.
+    fn take(&self, task: &Waker) -> Vec<usize> {
+        let mut pending = self.lock();
+        if !pending
+            .task
+            .as_ref()
+            .is_some_and(|known| known.will_wake(task))
+        {
+            pending.task = Some(task.clone());
+        }
+        let ready = std::mem::take(&mut pending.ready);
+        for &index in &ready {
+            if let Some(marked) = pending.marked.get_mut(index) {
+                *marked = false;
+            }
+        }
+        ready
+    }
+}
+
+/// The waker of one future: marks it woken, then wakes the task.
+struct One {
+    index: usize,
+    woken: Arc<Woken>,
+}
+
+impl Wake for One {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let task = {
+            let mut pending = self.woken.lock();
+            if let Some(marked) = pending.marked.get_mut(self.index)
+                && !*marked
+            {
+                *marked = true;
+                pending.ready.push(self.index);
+            }
+            pending.task.clone()
+        };
+        if let Some(task) = task {
+            task.wake();
+        }
+    }
 }
 
 #[cfg(test)]
