@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The interface of a repository the import writes to, and the names of refs and sources.
+urd-engine = { path = "../urd-engine" }
 # Git's ids, kinds and tags: each object read is hashed with it, and tags are peeled.
 urd-git = { path = "../urd-git" }
 # Changesets, their file changes and paths, and canonical CBOR: what a commit becomes.
