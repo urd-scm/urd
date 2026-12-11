@@ -386,6 +386,33 @@ pub enum Bug {
     /// An opening fails, as damage, where the last segment holds a range that does not
     /// verify followed by frames that do: what a write never synced may leave.
     FailOnDamage,
+    /// Objects leave memory once the indexer takes their frames, before the transaction
+    /// that writes their entries commits.
+    LeaveBeforeCommit,
+    /// Objects leave memory once their entries commit, and the mark stays where it was.
+    MarkNotLifted,
+    /// The mark is lifted only after the objects leave memory, with other tasks running in
+    /// between.
+    MarkLiftedLate,
+    /// The count of the objects the index holds grows by every object that leaves memory,
+    /// even one the index counted already.
+    CountLeftTwice,
+    /// A rebuild's objects leave memory, and the mark moves, before the index is cleared.
+    RebuildLeavesEarly,
+    /// A put looks for its object in memory only: one that left memory is written again.
+    RePutWithoutIndex,
+    /// Objects leave memory even when the transaction that would write their entries
+    /// fails.
+    DropOnFailure,
+    /// A put that found its object absent from the index relies on it, though objects left
+    /// memory for the index since.
+    StaleAbsent,
+    /// The indexer looks for earlier copies only before the mark the index had when the
+    /// store opened.
+    IndexerTrustsOpenMark,
+    /// A location the index gave stays in memory when a later copy of the object leaves
+    /// memory for the index.
+    LookedUpKept,
 }
 
 /// What a put did.
@@ -404,6 +431,27 @@ pub struct Stored {
     pub tag: u8,
     /// Its bytes, which hash to its id.
     pub bytes: Vec<u8>,
+}
+
+/// What a store holds in memory, counted: for the tests that check that it stays bounded
+/// (feature `counts`, for tests only).
+#[cfg(feature = "counts")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    /// The objects whose frame's location is held in memory.
+    pub objects: usize,
+    /// The ids held only in foreign frames, in memory.
+    pub foreign: usize,
+    /// The locations the index gave, kept for the session.
+    pub looked_up: usize,
+    /// The frames and ends of segments waiting for the index.
+    pub pending: usize,
+    /// The puts answered [`Put::AlreadyPresent`] once the frame the index names was read and
+    /// checked.
+    pub checked_puts: u64,
+    /// The bytes of all the entries above, each counted at its size, without what the maps
+    /// themselves take around them.
+    pub bytes: usize,
 }
 
 /// The size of a store.
@@ -609,6 +657,10 @@ impl<E: Env> SegStore<E> {
         let prior = match self.lookup(id).await {
             Ok(Lookup::At(location)) => {
                 if self.verifies(id, location).await {
+                    #[cfg(feature = "counts")]
+                    self.shared
+                        .checked_puts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return Ok(Put::AlreadyPresent);
                 }
                 Prior::Replaced
@@ -835,6 +887,27 @@ impl<E: Env> SegStore<E> {
             objects: state.object_count(),
             segments: state.segments.len() as u64,
             bytes: state.bytes,
+        }
+    }
+
+    /// What the store holds in memory, counted (feature `counts`, for tests only).
+    #[cfg(feature = "counts")]
+    pub fn held(&self) -> Held {
+        use std::mem::size_of;
+        let state = self.shared.state();
+        let location = size_of::<(Hash, Location)>();
+        Held {
+            objects: state.objects.len(),
+            foreign: state.foreign.len(),
+            looked_up: state.looked_up.len(),
+            pending: state.pending.len(),
+            checked_puts: self
+                .shared
+                .checked_puts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            bytes: (state.objects.len() + state.looked_up.len()) * location
+                + state.foreign.len() * size_of::<Hash>()
+                + state.pending.len() * size_of::<state::Item>(),
         }
     }
 
