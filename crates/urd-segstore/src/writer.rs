@@ -455,6 +455,7 @@ impl<E: Env> Writer<E> {
         self.dirty = true;
         // The deliberate bug that hands them to the index before their sync.
         let early = planted!(self.shared.options, PendingBeforeSync);
+        let relies = planted!(self.shared.options, StaleAbsent);
         {
             let mut state = self.shared.state();
             for &(id, at, len, prior) in frames {
@@ -462,6 +463,11 @@ impl<E: Env> Writer<E> {
                     segment: number,
                     offset: offset + at,
                     len,
+                };
+                let prior = if relies {
+                    relied_on(prior, &state)
+                } else {
+                    prior
                 };
                 let item = state.take_in(id, location, false, prior);
                 if self.indexer.is_none() {
@@ -489,12 +495,18 @@ impl<E: Env> Writer<E> {
         pending: bool,
     ) {
         let pending = pending && self.indexer.is_some();
+        let relies = planted!(self.shared.options, StaleAbsent);
         let mut state = self.shared.state();
         for &(id, at, len, prior) in frames {
             let location = Location {
                 segment: number,
                 offset: offset + at,
                 len,
+            };
+            let prior = if relies {
+                relied_on(prior, &state)
+            } else {
+                prior
             };
             state.found(id, location, false, pending, prior);
         }
@@ -584,5 +596,14 @@ impl<E: Env> Writer<E> {
             file,
             len: HEADER_LEN as u64,
         })
+    }
+}
+
+/// The deliberate bug that relies on a put's finding its object absent from the index,
+/// though the mark moved since it looked.
+fn relied_on<E: Env>(prior: Prior, state: &state::State<E>) -> Prior {
+    match prior {
+        Prior::Absent(_) => Prior::Absent(state.trusted),
+        prior => prior,
     }
 }

@@ -111,11 +111,22 @@
 //! the store writes no more entries until it is opened again, and the next opening scans
 //! from the mark the index reached.
 //!
-//! Reads look in memory first (the frames past the mark, and this session's puts), then in
-//! the index, and read the frame and check it as before. So an opening no longer scans the
-//! segments before the mark: damage there is found by the get that reads it
-//! ([`StoreError::Corrupt`]), as damage that comes after an opening always was. A scrub that
-//! reads every segment is not part of this crate yet.
+//! Reads look in memory first (the frames past the mark), then in the index, and read the
+//! frame and check it as before. So an opening no longer scans the segments before the
+//! mark: damage there is found by the get that reads it ([`StoreError::Corrupt`]), as damage
+//! that comes after an opening always was. A scrub that reads every segment is not part of
+//! this crate yet.
+//!
+//! **An object stays in memory only until the index holds it.** Once the transaction that
+//! writes its entry, and moves the index's mark past its frame, commits, the object leaves
+//! memory and the store trusts the index up to that new mark, both under one lock: no
+//! reader finds an object gone from memory while the mark still excludes its entry. From
+//! then on a get, a contains or a put finds it through the index, as an object of an
+//! earlier session; a put reads its frame and checks it before it answers that the object
+//! is there. A rebuild's objects leave so too, once the index is cleared and the mark moves
+//! past them. A store that writes no index keeps every object in memory until it is opened
+//! again: one given no metadata store, one whose metadata store failed, and one open for
+//! reading.
 //!
 //! # Opening, and recovery
 //!
@@ -187,9 +198,27 @@
 //!
 //! - A rebuild reads and hashes every segment, and holds one whole segment in memory at a
 //!   time.
-//! - The first get, contains or put of an object before the mark in a session reads the
-//!   index, through its store; the location it gives is kept in memory for the session.
-//! - This session's objects stay in memory until the store is opened again.
+//! - **Memory**, in a store that writes an index, is bounded by what waits for the index,
+//!   whatever a session writes:
+//!   - the frames past the mark: at most the index lag ([`Options::with_index_lag`], 64 MiB
+//!     of frames by default), and those that come while a transaction of the index is under
+//!     way, at about 150 bytes each (its id and location, twice): about 60 MiB for objects
+//!     of 100 bytes at the default lag, 10 MiB for objects of 1 KiB. While a transaction is
+//!     under way, its writes take about as much again;
+//!   - in a store that defers its syncs, the frames written since the last sync too: they
+//!     wait for a sync, or a seal, before they wait for the index;
+//!   - the locations the index gave, at most 65,536 (about 4 MiB);
+//!   - the ids held only in foreign frames, which wait for the index with their frames.
+//!
+//!   A store that writes no index keeps every object of the session in memory until it is
+//!   opened again: one given no metadata store, one whose metadata store failed, and one
+//!   open for reading.
+//! - The first get, contains or put in a session of an object the index holds, of an
+//!   earlier session or of this one, reads the index, through its store; the location it
+//!   gives is kept in memory for the session, within the bound above. A put of such an
+//!   object reads and hashes its frame too.
+//! - Once the index holds anything, a put of a new object reads the index first, to find
+//!   it absent.
 //! - The search after damage may checksum up to a whole frame at each false start of the
 //!   magic. It only runs after damage.
 //! - Every segment stays open, for reads.
@@ -391,8 +420,8 @@ pub enum Bug {
     LeaveBeforeCommit,
     /// Objects leave memory once their entries commit, and the mark stays where it was.
     MarkNotLifted,
-    /// The mark is lifted only after the objects leave memory, with other tasks running in
-    /// between.
+    /// The mark is lifted only after the objects leave memory: when the indexer is next
+    /// asked to write, with other tasks running in between.
     MarkLiftedLate,
     /// The count of the objects the index holds grows by every object that leaves memory,
     /// even one the index counted already.
@@ -588,7 +617,6 @@ impl<E: Env> SegStore<E> {
                 let (indexer, receiver) = mpsc::unbounded_channel();
                 let start = indexer::Start {
                     written: index::State::EMPTY,
-                    trusted: Mark::NONE,
                     rebuild: true,
                     sealed: None,
                 };
@@ -650,12 +678,18 @@ impl<E: Env> SegStore<E> {
             }
         }
         // What the index holds before its mark is durable: a put of it writes nothing, once
-        // its frame is read and checked, as no opening checks it any more. A copy that
-        // fails its checks is replaced: the new frame's entry takes its place. If the index
-        // can't tell, the frame is written all the same, and the indexer looks again before
-        // it writes the entry.
-        let prior = match self.lookup(id).await {
-            Ok(Lookup::At(location)) => {
+        // its frame is read and checked, as no opening checks it any more; so is an object
+        // of this session that left memory for the index. A copy that fails its checks is
+        // replaced: the new frame's entry takes its place. If the index can't tell, the
+        // frame is written all the same, and the indexer looks again before it writes the
+        // entry.
+        let looked = if planted!(self.shared.options, RePutWithoutIndex) {
+            Ok((Lookup::Absent, self.shared.state().trusted))
+        } else {
+            self.lookup(id).await
+        };
+        let prior = match looked {
+            Ok((Lookup::At(location), _)) => {
                 if self.verifies(id, location).await {
                     #[cfg(feature = "counts")]
                     self.shared
@@ -665,7 +699,7 @@ impl<E: Env> SegStore<E> {
                 }
                 Prior::Replaced
             }
-            Ok(Lookup::Foreign | Lookup::Absent) => Prior::Absent,
+            Ok((Lookup::Foreign | Lookup::Absent, below)) => Prior::Absent(below),
             Err(_) => Prior::Unknown,
         };
         let mut encoded = Vec::new();
@@ -711,39 +745,49 @@ impl<E: Env> SegStore<E> {
             .await
     }
 
-    /// What the index says of `id`, trusted only before the mark it had when the store
-    /// opened: every later frame is in memory. Asks nothing of the index when it holds
+    /// What the index says of `id`, trusted only below the mark the store trusts, and that
+    /// mark: every later frame is in memory. Asks nothing of the index when it holds
     /// nothing trusted.
-    async fn lookup(&self, id: Hash) -> Result<Lookup, StoreError> {
+    ///
+    /// The caller looked in memory first: an object that left memory since did so with the
+    /// mark moved past it, under the lock this reads the mark under, so the index answers
+    /// for it.
+    async fn lookup(&self, id: Hash) -> Result<(Lookup, Mark), StoreError> {
         let (trusted, kept) = {
             let state = self.shared.state();
             (state.trusted, state.looked_up.get(&id).copied())
         };
         if let Some(location) = kept {
-            return Ok(Lookup::At(location));
+            return Ok((Lookup::At(location), trusted));
         }
         let trust_any = planted!(self.shared.options, TrustPastMark);
         let Some(index) = &self.shared.index else {
-            return Ok(Lookup::Absent);
+            return Ok((Lookup::Absent, trusted));
         };
         if trusted == Mark::NONE && !trust_any {
-            return Ok(Lookup::Absent);
+            return Ok((Lookup::Absent, trusted));
         }
-        match index.lookup(id).await.map_err(index_failed)? {
+        let found = match index.lookup(id).await.map_err(index_failed)? {
             Some(found) if found.foreign && (found.at.before(trusted) || trust_any) => {
-                Ok(Lookup::Foreign)
+                Lookup::Foreign
             }
             Some(found) if found.at.before(trusted) => {
                 let mut state = self.shared.state();
-                if state.looked_up.len() >= state::LOOKED_UP {
-                    state.looked_up.clear();
+                // Kept only if no transaction committed since the read: one may have
+                // replaced the entry, and its objects left memory, their locations with
+                // them.
+                if state.trusted == trusted {
+                    if state.looked_up.len() >= state::LOOKED_UP {
+                        state.looked_up.clear();
+                    }
+                    state.looked_up.insert(id, found.at);
                 }
-                state.looked_up.insert(id, found.at);
-                Ok(Lookup::At(found.at))
+                Lookup::At(found.at)
             }
-            Some(found) if trust_any => Ok(Lookup::At(found.at)),
-            _ => Ok(Lookup::Absent),
-        }
+            Some(found) if trust_any => Lookup::At(found.at),
+            _ => Lookup::Absent,
+        };
+        Ok((found, trusted))
     }
 
     /// The object `id`, if the store holds it.
@@ -766,7 +810,7 @@ impl<E: Env> SegStore<E> {
         };
         let location = match in_memory {
             Some(location) => location,
-            None => match self.lookup(id).await? {
+            None => match self.lookup(id).await?.0 {
                 Lookup::At(location) => location,
                 Lookup::Foreign => return Err(StoreError::Unsupported { id }),
                 Lookup::Absent if foreign => return Err(StoreError::Unsupported { id }),
@@ -876,11 +920,14 @@ impl<E: Env> SegStore<E> {
         if self.shared.state().objects.contains_key(&id) {
             return Ok(true);
         }
-        Ok(matches!(self.lookup(id).await?, Lookup::At(_)))
+        Ok(matches!(self.lookup(id).await?.0, Lookup::At(_)))
     }
 
-    /// The size of the store. Reads memory only: the objects the index held when the store
-    /// opened, and those found since.
+    /// The size of the store. Reads memory only: the count of the objects the index holds
+    /// below its mark, as its last transaction wrote it (or as the store found it when it
+    /// opened), and the objects in memory. An object that the index holds and that was
+    /// found again past the mark, by an opening after a crash, counts twice until the
+    /// index's next transaction.
     pub fn stats(&self) -> Stats {
         let state = self.shared.state();
         Stats {
