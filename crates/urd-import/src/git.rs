@@ -16,8 +16,8 @@
 //!   read as bytes: a name of a reference need not be UTF-8.
 //! - [`Repository::head`] runs `git symbolic-ref`, and `git rev-parse` if `HEAD` is
 //!   detached.
-//! - [`Repository::reader`] starts `git cat-file --batch-command --buffer`, which runs as
-//!   long as its reader.
+//! - [`Repository::reader`] and [`Repository::unchecked_reader`] start `git cat-file
+//!   --batch-command --buffer`, which runs as long as its reader.
 //! - [`Repository::commits`] runs `git rev-list --topo-order --reverse --parents`, its
 //!   ids on its standard input, and reads its answer as a stream of lines.
 //!
@@ -44,7 +44,9 @@
 //! Each object whose bytes are given is hashed again, with the detection of collision
 //! attacks of `urd-git`, and compared with the id asked for. Git does not check what it
 //! reads from its files: a loose object under the wrong name, or a pack that lies, would
-//! otherwise import quietly.
+//! otherwise import quietly. Only a reader opened with
+//! [`Repository::unchecked_reader`], for a caller that checks in its own way, gives the
+//! bytes without this (see [Checks](crate::source#checks)).
 
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -179,6 +181,19 @@ impl GitRepository {
         process::command(&self.program, Some(&self.git_dir))
     }
 
+    /// Starts a reader of objects, which hashes what it gives if `check`.
+    fn start_reader(&self, check: bool) -> Result<GitReader, Error> {
+        let mut command = self.command();
+        command.args(["cat-file", "--batch-command", "--buffer"]);
+        Ok(GitReader {
+            process: Process::start(command, "cat-file", &self.program)?,
+            asked: VecDeque::with_capacity(WINDOW),
+            stopped: false,
+            check,
+            header: Vec::with_capacity(128),
+        })
+    }
+
     /// Runs a command of git that reads nothing, and gives its output if it succeeded.
     fn run_ok(&self, name: &'static str, args: &[&str]) -> Result<Vec<u8>, Error> {
         let mut command = self.command();
@@ -281,14 +296,11 @@ impl Repository for GitRepository {
     }
 
     fn reader(&self) -> Result<GitReader, Error> {
-        let mut command = self.command();
-        command.args(["cat-file", "--batch-command", "--buffer"]);
-        Ok(GitReader {
-            process: Process::start(command, "cat-file", &self.program)?,
-            asked: VecDeque::with_capacity(WINDOW),
-            stopped: false,
-            header: Vec::with_capacity(128),
-        })
+        self.start_reader(true)
+    }
+
+    fn unchecked_reader(&self) -> Result<GitReader, Error> {
+        self.start_reader(false)
     }
 
     fn commits(&self, reach: &[Oid], leave_out: &[Oid]) -> Result<GitCommits, Error> {
@@ -347,6 +359,8 @@ pub struct GitReader {
     asked: VecDeque<Oid>,
     /// Whether an error left the reader unable to go on.
     stopped: bool,
+    /// Whether it hashes the bytes it gives: see [Checks](crate::source#checks).
+    check: bool,
     /// The header of the answer being read.
     header: Vec<u8>,
 }
@@ -445,7 +459,7 @@ impl GitReader {
         if end != *b"\n" {
             return Err(bad(format!("{id}: no line feed after its {size} bytes")));
         }
-        if let Some(bytes) = &bytes {
+        if let Some(bytes) = bytes.as_ref().filter(|_| self.check) {
             match oid(kind, bytes) {
                 Ok(found) if found == id => {}
                 Ok(found) => return Err(Error::HashMismatch { id, found }),

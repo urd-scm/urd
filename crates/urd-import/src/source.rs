@@ -24,6 +24,21 @@
 //! Each read gives a **limit**: an object larger than that many bytes comes back with its
 //! kind and its size and **without its bytes**, which are not held. Urd refuses a content
 //! larger than it can store; the import reports such an object instead of reading it.
+//!
+//! # Checks
+//!
+//! A repository need not hold what its ids say: git does not check what it reads from its
+//! files, so a loose object under the wrong name, or a pack that lies, gives bytes whose
+//! hash is not their id. A reader opened with [`Repository::reader`] hashes every object
+//! whose bytes it gives, and answers [`Error::HashMismatch`] for one that does not hash to
+//! its id.
+//!
+//! That hashes every byte read once. The import hashes the bytes of blobs anyway, as it
+//! stores them, and checks the id it gets against the id the tree names; and it checks every
+//! tree by the id of the tree of each commit, which it computes again from what it stored.
+//! Hashing what it reads first would hash every byte twice, so it reads blobs and trees
+//! through a reader opened with [`Repository::unchecked_reader`], which gives the bytes as
+//! they are. Nothing else opens one.
 
 use urd_git::oid::{Kind, Oid};
 
@@ -55,12 +70,23 @@ pub trait Repository: Send + Sync {
     /// If it can't be read.
     fn head(&self) -> Result<Head, Error>;
 
-    /// A new reader of objects.
+    /// A new reader of objects. It hashes each object whose bytes it gives, and compares
+    /// the hash with the id asked for (see [Checks](self#checks)).
     ///
     /// # Errors
     ///
     /// If it can't be opened.
     fn reader(&self) -> Result<Self::Reader, Error>;
+
+    /// A new reader of objects that gives their bytes as the repository holds them, **not
+    /// hashed again**: for a caller that checks every object it reads in another way (see
+    /// [Checks](self#checks)). Every other caller opens its readers with
+    /// [`reader`](Self::reader).
+    ///
+    /// # Errors
+    ///
+    /// If it can't be opened.
+    fn unchecked_reader(&self) -> Result<Self::Reader, Error>;
 
     /// The commits reachable from `reach` and not from `leave_out`, each after all of its
     /// parents, each once.

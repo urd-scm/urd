@@ -7,8 +7,10 @@
 //! that what an import does in a test is what it does on a real repository.
 //!
 //! Objects are put by their bytes, and named by the id those bytes have, so that every
-//! object is what its id says. References are set by name. Walks are computed from the
-//! commits themselves.
+//! object is what its id says; or, for the tests of what reads it, under an id they do not
+//! have ([`MemoryRepository::insert_under`]), as a repository on disk that lies. A reader
+//! hashes what it gives as one over git does, unless it is opened unchecked. References are
+//! set by name. Walks are computed from the commits themselves.
 //!
 //! Where the two differ, it is in the words of a failure, not in whether there is one: on
 //! a broken history (a parent missing, a tag of nothing), this one names the object that
@@ -100,6 +102,20 @@ impl MemoryRepository {
             );
         }
         Ok(id)
+    }
+
+    /// Puts the object of kind `kind` whose bytes are `bytes` under the id `id`, which they
+    /// need not have: a repository that lies, as a loose object of git under another name
+    /// or a pack that lies. A reader that checks answers [`Error::HashMismatch`] for it; one
+    /// opened unchecked gives the bytes. It replaces any object of that id.
+    pub fn insert_under(&mut self, id: Oid, kind: Kind, bytes: impl Into<Vec<u8>>) {
+        Arc::make_mut(&mut self.state).objects.insert(
+            id,
+            Stored {
+                kind,
+                bytes: bytes.into().into(),
+            },
+        );
     }
 
     /// Sets the reference `name`, a whole name such as `refs/heads/main`, to the id
@@ -253,6 +269,14 @@ impl Repository for MemoryRepository {
     fn reader(&self) -> Result<MemoryReader, Error> {
         Ok(MemoryReader {
             state: Arc::clone(&self.state),
+            check: true,
+        })
+    }
+
+    fn unchecked_reader(&self) -> Result<MemoryReader, Error> {
+        Ok(MemoryReader {
+            state: Arc::clone(&self.state),
+            check: false,
         })
     }
 
@@ -274,6 +298,8 @@ impl Repository for MemoryRepository {
 #[derive(Clone, Debug)]
 pub struct MemoryReader {
     state: Arc<State>,
+    /// Whether it hashes the bytes it gives, as a reader over git does.
+    check: bool,
 }
 
 impl ObjectReader for MemoryReader {
@@ -286,8 +312,22 @@ impl ObjectReader for MemoryReader {
         I: IntoIterator<Item = Oid>,
         I::IntoIter: 'a,
     {
-        let state = &self.state;
-        ids.into_iter()
-            .map(move |id| Ok((id, state.object(id, limit))))
+        let (state, check) = (&self.state, self.check);
+        ids.into_iter().map(move |id| {
+            let object = state.object(id, limit);
+            if let Some(Object {
+                kind,
+                bytes: Some(bytes),
+                ..
+            }) = object.as_ref().filter(|_| check)
+            {
+                match oid(*kind, bytes) {
+                    Ok(found) if found == id => {}
+                    Ok(found) => return Err(Error::HashMismatch { id, found }),
+                    Err(_) => return Err(Error::CollisionAttack { id }),
+                }
+            }
+            Ok((id, object))
+        })
     }
 }
