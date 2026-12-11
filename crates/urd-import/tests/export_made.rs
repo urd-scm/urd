@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 
 use urd_engine::{Annotation, RefName, RefRules, RepoApi, SourceId, Tag, Tagger};
 use urd_import::config::Config;
-use urd_import::export::{Export, export};
+use urd_import::export::{Export, ExportError, export};
 use urd_types::changeset::{
     Changeset, FileChange, FileChanges, FileKind, Person, Provenance, Timestamp,
 };
@@ -639,4 +639,70 @@ async fn tags_no_ref_reaches_are_written_after_what_the_refs_reach() {
     let target = scratch.path("target.git");
     fast_import(&scratch, &target, &stream);
     check_law(&scratch, &target, &report, &each);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_can_t_be_exported_is_refused_before_anything_is_written() {
+    let api = memory_api().await;
+    let content = api.put_contents(vec![b"x\n".to_vec()]).await.unwrap()[0];
+    let first = put_one(&api, &[], "a", content, 2, 1).await;
+    let second = put_one(&api, &[first], "b", content, 2, 2).await;
+    for (name, at) in [("main", second), ("old", first)] {
+        api.make_ref(&RefName::new(name).unwrap(), at, RefRules::default())
+            .await
+            .unwrap();
+    }
+    let refused = |export_: Export| {
+        let api = &api;
+        async move {
+            let mut out = Vec::new();
+            let error = export(api, &export_, &mut out, |_| {}).await.err();
+            assert!(out.is_empty(), "nothing is written: {error:?}");
+            error
+        }
+    };
+    let name = |text: &str| RefName::new(text).unwrap();
+    let branch = |text: &str| urd_git::stream::RefName::new(text).unwrap();
+    // A ref or a tag that is not there.
+    let error = refused(Export::new().with_ref(name("nowhere"))).await;
+    assert!(matches!(error, Some(ExportError::NoRef(_))), "{error:?}");
+    let error = refused(Export::new().with_tag(name("nowhere"))).await;
+    assert!(matches!(error, Some(ExportError::NoTag(_))), "{error:?}");
+    // Two refs as one branch, and a branch that is a directory of another.
+    let error = refused(
+        Export::new()
+            .with_ref(name("main"))
+            .with_ref_as(name("old"), branch("main")),
+    )
+    .await;
+    assert!(
+        matches!(error, Some(ExportError::Branches { .. })),
+        "{error:?}"
+    );
+    let error = refused(
+        Export::new()
+            .with_ref(name("main"))
+            .with_ref_as(name("old"), branch("main/old")),
+    )
+    .await;
+    assert!(
+        matches!(error, Some(ExportError::Branches { .. })),
+        "{error:?}"
+    );
+    // A parent the target has, below a changeset given at an id that is not the one it
+    // had (it had none: made in Urd), whose own id is not given.
+    let third = put_one(&api, &[first], "c", content, 2, 3).await;
+    api.make_ref(&name("side"), third, RefRules::default())
+        .await
+        .unwrap();
+    let error = refused(
+        Export::new()
+            .with_ref(name("side"))
+            .with_has(second, urd_git::oid::Oid::from_sha1([4; 20])),
+    )
+    .await;
+    assert!(
+        matches!(error, Some(ExportError::Unknown { changeset, parent }) if changeset == third && parent == first),
+        "{error:?}"
+    );
 }
