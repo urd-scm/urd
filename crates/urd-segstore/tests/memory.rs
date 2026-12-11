@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -643,16 +643,16 @@ const RECENT: usize = 8;
 
 /// Gets and contains of the most recent objects acknowledged, by several tasks, while a
 /// task puts and the indexer commits after every few puts; on disks whose operations take
-/// no time (the tasks meet at each) or up to 200 µs, with one to five getters and lags of
+/// no time (the tasks meet at each) or 10 to 200 µs, with one to five getters and lags of
 /// one to eight frames, over the seeds. Says the first object not found.
 fn race(bug: Bug) -> Option<String> {
     let options = Options::default().with_bug(bug);
     (0..12).find_map(|seed| {
         let faults = if seed % 3 == 0 {
             DiskFaults {
-                min_latency: Duration::ZERO,
+                min_latency: Duration::from_micros(10),
                 max_latency: Duration::from_micros(200),
-                min_sync_latency: Duration::ZERO,
+                min_sync_latency: Duration::from_micros(10),
                 max_sync_latency: Duration::from_micros(200),
                 ..DiskFaults::default()
             }
@@ -668,13 +668,19 @@ fn race(bug: Bug) -> Option<String> {
                     .with_index(Index::new(MemMeta::new(), PREFIX))
                     .with_index_lag(lag);
                 let (store, _) = open(&env, options).await;
-                let acknowledged: Arc<Mutex<Vec<Object>>> = Arc::default();
+                // One object first, so that the getters always have one to read: on a disk
+                // whose operations take no time, the simulated time does not pass while the
+                // puts run, and a getter asleep would sleep until they end.
+                let first = Object::numbered(0, 100);
+                first.put(&store).await.unwrap();
+                let acknowledged = Arc::new(Mutex::new(vec![first]));
                 let done = Arc::new(AtomicBool::new(false));
                 let missed: Arc<Mutex<Vec<String>>> = Arc::default();
+                let gets = Arc::new(AtomicU64::new(0));
                 let mut tasks = JoinSet::new();
                 for getter in 0..getters {
                     let (store, acknowledged) = (store.clone(), acknowledged.clone());
-                    let (done, missed) = (done.clone(), missed.clone());
+                    let (done, missed, gets) = (done.clone(), missed.clone(), gets.clone());
                     tasks.spawn(async move {
                         let mut turn = getter;
                         while !done.load(Ordering::SeqCst) {
@@ -682,12 +688,9 @@ fn race(bug: Bug) -> Option<String> {
                                 let all = acknowledged.lock().unwrap();
                                 all.iter().rev().take(RECENT).cloned().collect()
                             };
-                            if recent.is_empty() {
-                                tokio::task::yield_now().await;
-                                continue;
-                            }
                             turn += 1;
                             let object = &recent[turn % recent.len()];
+                            gets.fetch_add(1, Ordering::SeqCst);
                             let got = store.get(object.id).await;
                             if !matches!(&got, Ok(Some(stored)) if *stored == object.stored()) {
                                 missed.lock().unwrap().push(format!(
@@ -695,17 +698,22 @@ fn race(bug: Bug) -> Option<String> {
                                     object.id,
                                     got.map(|found| found.is_some())
                                 ));
+                                return;
                             }
                             if !matches!(store.contains(object.id).await, Ok(true)) {
                                 missed
                                     .lock()
                                     .unwrap()
                                     .push(format!("seed {seed}: contains {}", object.id));
+                                return;
                             }
+                            // A get answered from the index alone waits for nothing: the
+                            // other tasks run here.
+                            tokio::task::yield_now().await;
                         }
                     });
                 }
-                for n in 0..300 {
+                for n in 1..300 {
                     let object = Object::numbered(n, 100);
                     assert_eq!(object.put(&store).await.unwrap(), Put::Stored);
                     acknowledged.lock().unwrap().push(object);
@@ -722,6 +730,8 @@ fn race(bug: Bug) -> Option<String> {
                     missed.len(),
                     missed[0]
                 );
+                let gets = gets.load(Ordering::SeqCst);
+                assert!(gets >= 300, "seed {seed}: only {gets} gets beside the puts");
             });
         })
     })
@@ -983,13 +993,13 @@ fn failed_index_keeps_objects(bug: Bug) -> Option<String> {
     let options = Options::default().with_bug(bug);
     wrong(36, DiskFaults::default(), move |machine| {
         machine.run(move |env| async move {
+            // Every transaction fails: the first is a flush of frames, at the first sync.
             let failing = Meta::over(&MemMeta::new()).failing_after(0);
-            let options = options
-                .with_index(Index::new(failing, PREFIX))
-                .with_index_lag(0);
-            let (store, _) = open(&env, options).await;
+            let (store, _) = open(&env, options.with_index(Index::new(failing, PREFIX))).await;
             let objects: Vec<Object> = (0..30).map(|n| Object::numbered(n, 100)).collect();
-            put_all(&store, &objects).await;
+            put_all(&store, &objects[..15]).await;
+            store.sync().await.unwrap();
+            put_all(&store, &objects[15..]).await;
             store.sync().await.unwrap();
             check(&store, &objects).await;
             assert_eq!(store.held().objects, 30, "every object stays in memory");
