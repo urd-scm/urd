@@ -93,6 +93,8 @@ mod read;
 mod refs;
 mod report;
 mod shared;
+#[cfg(test)]
+mod tests;
 mod walk;
 mod watch;
 
