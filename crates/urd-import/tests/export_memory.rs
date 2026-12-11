@@ -189,8 +189,23 @@ async fn a_history_of_a_hundred_thousand_changesets() {
     let (report, out) = export(&api, &export_, Counted::default(), |_| {})
         .await
         .unwrap();
+    // The peak memory of the process, where the system says it (Linux): the history in
+    // memory is most of it.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a measurement reads what the system says of the process"
+    )]
+    let peak = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
     println!(
-        "100,000 changesets: {:.2} s, {} bytes written; held at most {:?}",
+        "100,000 changesets: {:.2} s, {} bytes written; held at most {:?}; {peak}",
         start.elapsed().as_secs_f64(),
         out.bytes,
         report.held
