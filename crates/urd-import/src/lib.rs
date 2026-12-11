@@ -9,16 +9,32 @@
 //!
 //! 1. **Reading** the repository: its references, its objects by id, and its commits
 //!    parents first: [`source`].
-//! 2. **Converting** each commit: the changes of its tree against its first parent's, read
+//! 2. **Naming** its branches and tags as refs and tags of Urd: [`names`].
+//! 3. **Converting** each commit: the changes of its tree against its first parent's, read
 //!    only where the two trees differ, and the changeset they make: [`changes`],
 //!    [`convert`], under a [`config`].
-//! 3. **Uploading** the contents a changeset needs and the store does not have yet.
-//! 4. **Recording** the changesets, parents first, and the map from each commit to its
-//!    changeset, so that an import interrupted anywhere resumes where it stopped.
-//! 5. **Moving the references** last, once everything they reach is recorded.
+//! 4. **Uploading** the contents a changeset needs and the store does not have yet, each
+//!    checked against the git blob id its tree names.
+//! 5. **Recording** the changesets, parents first, each verified by its tree's id, and the
+//!    map from each commit to its changeset, so that an import interrupted anywhere resumes
+//!    where it stopped.
+//! 6. **Moving the references** last, once everything they reach is recorded.
 //!
 //! Several readers work at once in the first stages, each on a thread of its own: reading
 //! and hashing objects is where an import spends its time.
+//!
+//! # The import
+//!
+//! [`pipeline::import`] runs the stages together, over the interface of a repository of
+//! Urd ([`RepoApi`](urd_engine::RepoApi)), as the one thing a user runs: the walk, the
+//! readers, the contents, the conversion and the finish of each batch run at the same time,
+//! joined by bounded queues, and a batch is made durable by a barrier the caller gives
+//! before the next is put. The rules of an import hold by the order of its writes:
+//! contents, then changesets, then the map, then the references, each naming only what is
+//! durable; a commit mapped is never converted again; a commit is mapped only once its
+//! changeset gives its tree's id; and the same source and configuration give the same ids.
+//! It answers a [report](pipeline::Report) of what it did with each commit and each
+//! reference, and of the time and bytes of each stage.
 //!
 //! # What reads a repository
 //!
@@ -71,5 +87,6 @@ pub mod git;
 pub mod memory;
 pub mod names;
 mod peel;
+pub mod pipeline;
 mod process;
 pub mod source;

@@ -111,8 +111,10 @@ pub const MESSAGE: &str = "import.git.message";
 pub const OUTSIDE: &str = "import.git.outside";
 /// The key of the changes of the modes written otherwise than canonically.
 pub const MODES: &str = "import.git.modes";
-/// The key of the whole commit.
+/// The key of the whole commit; in a tag's annotation, of the whole tag.
 pub const RAW: &str = "import.git.raw";
+/// The key, in a tag's annotation, of the tags a tag of a tag names in turn.
+pub const INNER: &str = "import.git.inner";
 
 /// A commit converted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,13 +138,15 @@ pub struct Parent {
     pub tree: Oid,
 }
 
-/// A person of a commit.
+/// A person of a commit, or of a tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     /// The author.
     Author,
     /// The committer.
     Committer,
+    /// The tagger of a tag.
+    Tagger,
 }
 
 impl fmt::Display for Role {
@@ -150,6 +154,7 @@ impl fmt::Display for Role {
         f.write_str(match self {
             Self::Author => "author",
             Self::Committer => "committer",
+            Self::Tagger => "tagger",
         })
     }
 }
@@ -821,6 +826,102 @@ pub fn git_commit(
     out.push(b'\n');
     out.extend_from_slice(&message);
     Ok(out)
+}
+
+/// Why the annotation of a tag can't be made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TagError {
+    /// No tag was given.
+    Empty,
+    /// A tag does not read as one.
+    Unreadable {
+        /// The tag.
+        tag: Oid,
+    },
+    /// The tagger's time or zone does not fit Urd's fields, by default.
+    Time {
+        /// The tag.
+        tag: Oid,
+        /// The tagger's line, as written.
+        line: Vec<u8>,
+    },
+}
+
+impl fmt::Display for TagError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("no tag was given"),
+            Self::Unreadable { tag } => write!(f, "the tag {tag} does not read as a tag"),
+            Self::Time { tag, line } => write!(
+                f,
+                "tag {tag}: the time of the tagger does not fit: `{}`",
+                line.escape_ascii()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TagError {}
+
+/// The annotation of an annotated tag of git, `chain` holding its id and bytes, then those of
+/// each tag it names in turn when it is a tag of a tag, down to the last tag before an object
+/// that is not one.
+///
+/// - The **tagger**: the first header `tagger`, read as a commit's people are (a name or an
+///   email that is not UTF-8 read lossily; a time that does not fit fails, or with the
+///   configuration that keeps going takes the nearest value); none when the tag has no
+///   such header, as git's oldest tags.
+/// - The **message**: the tag's message read as UTF-8, bytes that are not replaced by
+///   U+FFFD; empty when there is none.
+/// - Its **`extra`**, values canonical CBOR: [`SHA1`], the 20 bytes of the tag's id;
+///   [`RAW`], the tag's bytes whole, always, so that its signature and headers are given
+///   back with no rule to get wrong; and for a tag of a tag only, [`INNER`], an array of the
+///   bytes of the tags it names in turn, outermost first.
+///
+/// # Errors
+///
+/// [`TagError::Empty`] if `chain` is empty; [`TagError::Unreadable`] if the first tag does
+/// not read as one; [`TagError::Time`] by default, for a time that does not fit.
+pub fn annotation(
+    chain: &[(Oid, Vec<u8>)],
+    config: Config,
+) -> Result<urd_engine::Annotation, TagError> {
+    let Some(((id, bytes), inner)) = chain.split_first() else {
+        return Err(TagError::Empty);
+    };
+    let tag = urd_git::tag::Tag::parse(bytes).map_err(|_| TagError::Unreadable { tag: *id })?;
+    let tagger = match tag
+        .headers()
+        .iter()
+        .find(|header| header.name() == b"tagger")
+    {
+        Some(header) => {
+            let line = header.text();
+            let (person, time) =
+                person(line, Role::Tagger, config).map_err(|_| TagError::Time {
+                    tag: *id,
+                    line: line.to_vec(),
+                })?;
+            Some(urd_engine::Tagger { person, time })
+        }
+        None => None,
+    };
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert(SHA1.to_owned(), encode_bytes(id.as_bytes()));
+    extra.insert(RAW.to_owned(), encode_bytes(bytes));
+    if !inner.is_empty() {
+        let tags = inner
+            .iter()
+            .map(|(_, bytes)| Value::Bytes(bytes.clone()))
+            .collect();
+        extra.insert(INNER.to_owned(), encode(&Value::Array(tags)));
+    }
+    Ok(urd_engine::Annotation {
+        tagger,
+        message: String::from_utf8_lossy(tag.message().unwrap_or_default()).into_owned(),
+        extra,
+    })
 }
 
 /// The id of the git commit that `changeset` was imported from: [`SHA1`]; `None` if it was

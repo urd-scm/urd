@@ -72,7 +72,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use urd_git::oid::{Kind, Oid};
 use urd_git::tree::{self, Entry, EntryKind, Irregularity, TreeError};
@@ -116,8 +116,17 @@ pub fn changes<'r, R: ObjectReader>(
 /// child's first parent's. Kept here, it is read, checked and sorted once. What is kept is
 /// at most the number of bytes given: the trees used longest ago go first. Holding nothing
 /// ([`Trees::none`]) changes what is read, never what is found.
-#[derive(Debug, Default)]
+///
+/// A clone shares what is kept with the trees it was cloned from, so that readers on
+/// several threads find the trees any of them read.
+#[derive(Clone, Debug, Default)]
 pub struct Trees {
+    kept: Arc<Mutex<Kept>>,
+}
+
+/// What [`Trees`] keep.
+#[derive(Debug, Default)]
+struct Kept {
     /// The most bytes held.
     limit: usize,
     /// The bytes held.
@@ -135,8 +144,10 @@ impl Trees {
     /// they are sorted again.
     pub fn new(limit: usize) -> Self {
         Self {
-            limit,
-            ..Self::default()
+            kept: Arc::new(Mutex::new(Kept {
+                limit,
+                ..Kept::default()
+            })),
         }
     }
 
@@ -145,32 +156,45 @@ impl Trees {
         Self::new(0)
     }
 
+    /// The bytes held now.
+    pub fn held(&self) -> usize {
+        self.lock().held
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The tree `id`, if it is held; it is then the one used last.
     fn get(&mut self, id: Oid) -> Option<Arc<Listing>> {
-        let (age, listing) = self.listings.get_mut(&id)?;
-        self.ages.remove(age);
-        self.clock += 1;
-        *age = self.clock;
-        self.ages.insert(self.clock, id);
+        let mut kept = self.lock();
+        let kept = &mut *kept;
+        let (age, listing) = kept.listings.get_mut(&id)?;
+        kept.ages.remove(age);
+        kept.clock += 1;
+        *age = kept.clock;
+        kept.ages.insert(kept.clock, id);
         Some(Arc::clone(listing))
     }
 
     /// Keeps the tree `id`, and lets go of those used longest ago until what is held fits.
     fn put(&mut self, id: Oid, listing: &Arc<Listing>) {
+        let mut kept = self.lock();
+        let kept = &mut *kept;
         let size = listing.size();
-        if size > self.limit || self.listings.contains_key(&id) {
+        if size > kept.limit || kept.listings.contains_key(&id) {
             return;
         }
-        self.clock += 1;
-        self.listings.insert(id, (self.clock, Arc::clone(listing)));
-        self.ages.insert(self.clock, id);
-        self.held += size;
-        while self.held > self.limit {
-            let Some((_, oldest)) = self.ages.pop_first() else {
+        kept.clock += 1;
+        kept.listings.insert(id, (kept.clock, Arc::clone(listing)));
+        kept.ages.insert(kept.clock, id);
+        kept.held += size;
+        while kept.held > kept.limit {
+            let Some((_, oldest)) = kept.ages.pop_first() else {
                 break;
             };
-            if let Some((_, gone)) = self.listings.remove(&oldest) {
-                self.held -= gone.size();
+            if let Some((_, gone)) = kept.listings.remove(&oldest) {
+                kept.held -= gone.size();
             }
         }
     }

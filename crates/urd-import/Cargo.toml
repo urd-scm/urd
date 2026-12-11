@@ -1,6 +1,6 @@
 [package]
 name = "urd-import"
-description = "The import of histories from other version control systems: a git repository read through git itself or held in memory, and its commits converted to changesets and back."
+description = "The import of histories from other version control systems: a git repository read through git itself or held in memory, its commits converted to changesets and back, and the import of a whole history into a repository."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# `macros` for the select of the reading stage, `rt` for the import's tasks, `sync` for the
+# queues between them and the readers' turns, `time` for the time of each stage.
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 # The interface of a repository the import writes to, and the names of refs and sources.
 urd-engine = { path = "../urd-engine" }
+# The blocking threads the readers run on, which the simulation runs inline.
+urd-env.workspace = true
 # Git's ids, kinds and tags: each object read is hashed with it, and tags are peeled.
 urd-git = { path = "../urd-git" }
 # Changesets, their file changes and paths, and canonical CBOR: what a commit becomes.
@@ -18,6 +23,13 @@ urd-types.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+# The simulation, for the import cut by power cuts.
+urd-env = { workspace = true, features = ["sim"] }
+# A repository on a disk, real or simulated, and in memory, to import into.
+urd-local = { path = "../urd-local" }
+urd-meta.workspace = true
+urd-store.workspace = true
 
 # To see, from the tests, that a process of git is gone once its reader is dropped.
 [target.'cfg(unix)'.dev-dependencies]
