@@ -1,4 +1,4 @@
-//! The import of a history from git.
+//! The import of a history from git, and its export as a stream.
 //!
 //! An import reads every commit, tree and blob of a git repository once, parents before
 //! children, and records each commit as a changeset of Urd, so that the history comes over
@@ -75,6 +75,12 @@
 //! What can't be made exact (a name that is not UTF-8, a tree git itself calls broken, a time
 //! out of Urd's range) fails the conversion by default, naming the commit; the configuration
 //! may keep going instead, and each case then says what it becomes.
+//!
+//! # The way out
+//!
+//! [`export`] writes a history back out, as the stream that `git fast-import` and every
+//! other system reads, and says before it writes which commits imported from git won't
+//! come back with the ids they had, and why: what the stream can't carry of them.
 //!
 //! The formats of git's objects are known by the crate `urd-git`; this crate gives them a
 //! meaning for Urd and leaves the store of changesets to the engine.

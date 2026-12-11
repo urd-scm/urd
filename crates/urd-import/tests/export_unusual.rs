@@ -29,14 +29,15 @@ mod imports;
 mod support;
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use urd_git::oid::{Kind, Oid, oid};
-use urd_git::tree::{Entry, write};
+use urd_git::tree::{Entry, EntryKind, build, write};
 use urd_import::config::Config;
 use urd_import::convert::Role;
-use urd_import::export::{Reason, TagReason, Uncarried};
+use urd_import::export::{Reason, RefReport, TagReason, Uncarried};
 
 use exports::{check_law, everything_as_in, fast_import, imported, stream_of};
 use support::Scratch;
@@ -75,6 +76,7 @@ const SIGNATURE: &str = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEzBAABCAAdF
 const MERGETAG: &str = "mergetag object 0123456789abcdef0123456789abcdef01234567\n type commit\n tag v1\n tagger A U Thor <a@example.com> 1600000000 +0000\n \n a tag\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines, reason = "one case after another, in order")]
 async fn what_the_stream_cant_carry_is_reported_and_predicted() {
     let Some(scratch) = Scratch::new() else {
         return;
@@ -265,7 +267,7 @@ async fn what_the_stream_cant_carry_is_reported_and_predicted() {
         ("refs/tags/of-last", tags[3]),
         ("refs/tags/light", last),
     ] {
-        updates.push_str(&format!("create {name} {id}\n"));
+        writeln!(updates, "create {name} {id}").unwrap();
     }
     scratch.ok_in(&repo, &["update-ref", "--stdin"], updates.as_bytes());
     scratch.ok_in(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"], b"");
@@ -417,4 +419,152 @@ async fn entries_urd_cant_hold_go_to_a_target_that_has_them() {
     assert_eq!(report.commits.exact, 2, "{each:?}");
     fast_import(&scratch, &having, &stream);
     check_law(&scratch, &having, &report, &each);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines, reason = "one case after another, in order")]
+async fn what_the_stream_carries_comes_back_exact() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.path("carried.git");
+    let output = scratch
+        .git()
+        .args(["init", "-q", "--bare"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let blobs = put(
+        &scratch,
+        &repo,
+        &[
+            (Kind::Blob, b"one\n".to_vec()),
+            (Kind::Blob, b"#!/bin/sh\n".to_vec()),
+            (Kind::Blob, b"one".to_vec()),
+        ],
+    );
+    let link = Oid::from_sha1([7; 20]);
+    let inner = build([
+        (EntryKind::File, b"f".to_vec(), blobs[0]),
+        (EntryKind::Gitlink, b"sub".to_vec(), link),
+    ])
+    .unwrap();
+    let inner = put(&scratch, &repo, &[(Kind::Tree, inner)])[0];
+    let root = build([
+        (EntryKind::File, b"a".to_vec(), blobs[0]),
+        (EntryKind::Executable, b"run".to_vec(), blobs[1]),
+        (EntryKind::Symlink, b"link".to_vec(), blobs[2]),
+        (EntryKind::Directory, b"d".to_vec(), inner),
+    ])
+    .unwrap();
+    let tree = put(&scratch, &repo, &[(Kind::Tree, root)])[0];
+    let ssh = "gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg\n \n -----END SSH SIGNATURE-----\n";
+    let sha256 = "gpgsig-sha256 -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQ\n -----END SSH SIGNATURE-----\n";
+    // People, headers, message: each commit on the last.
+    let cases: Vec<(String, String, Vec<u8>)> = vec![
+        (
+            "author A U Thor <a@example.com> 1500000000 -0000\ncommitter C O Mitter <c@example.com> 1500000100 +0000\n".to_owned(),
+            String::new(),
+            b"an author at -0000\n".to_vec(),
+        ),
+        (
+            "author A U Thor <a@example.com> 1500000200 -0000\ncommitter A U Thor <a@example.com> 1500000200 -0000\n".to_owned(),
+            String::new(),
+            b"both at -0000\n".to_vec(),
+        ),
+        (
+            "author  <nobody@example.com> 1500000300 +0000\ncommitter Odd  Name  <odd@example.com> 1500000300 +1400\n".to_owned(),
+            String::new(),
+            b"no name; a name with spaces in it and after it\n".to_vec(),
+        ),
+        (
+            "author A U Thor <a@example.com> -5 +0000\ncommitter A U Thor <a@example.com> 0 -1200\n".to_owned(),
+            String::new(),
+            b"before 1970".to_vec(),
+        ),
+        (
+            PEOPLE.to_owned(),
+            "encoding ISO-8859-1\n".to_owned(),
+            b"caf\xe9\n".to_vec(),
+        ),
+        (PEOPLE.to_owned(), SIGNATURE.to_owned(), b"signed\n".to_vec()),
+        (
+            PEOPLE.to_owned(),
+            format!("{ssh}{sha256}"),
+            b"signed twice\n".to_vec(),
+        ),
+        (
+            PEOPLE.to_owned(),
+            format!("encoding ISO-8859-1\n{SIGNATURE}"),
+            b"signed, in Latin-1: \xe9\n".to_vec(),
+        ),
+        (PEOPLE.to_owned(), String::new(), Vec::new()),
+    ];
+    let mut parent: Option<Oid> = None;
+    let mut made = Vec::new();
+    for (people, headers, message) in &cases {
+        let parent_line = parent.map_or_else(String::new, |p| format!("parent {p}\n"));
+        let mut bytes = format!("tree {tree}\n{parent_line}{people}{headers}\n").into_bytes();
+        bytes.extend_from_slice(message);
+        let id = put(&scratch, &repo, &[(Kind::Commit, bytes)])[0];
+        made.push(id);
+        parent = Some(id);
+    }
+    // An octopus of three earlier commits.
+    let octopus = format!(
+        "tree {tree}\nparent {}\nparent {}\nparent {}\n{PEOPLE}\nan octopus\n",
+        made[8], made[2], made[5]
+    );
+    let last = put(&scratch, &repo, &[(Kind::Commit, octopus.into_bytes())])[0];
+    let tag_bytes = |name: &str, tagger: &str, message: &str| {
+        format!("object {last}\ntype commit\ntag {name}\n{tagger}\n{message}").into_bytes()
+    };
+    let tags = put(
+        &scratch,
+        &repo,
+        &[
+            (
+                Kind::Tag,
+                tag_bytes(
+                    "v1",
+                    "tagger T Agger <t@example.com> 1600000000 -0000\n",
+                    "a tag\n",
+                ),
+            ),
+            (
+                Kind::Tag,
+                tag_bytes(
+                    "v2",
+                    "tagger T Agger <t@example.com> 1600000000 +0000\n",
+                    "signed\n-----BEGIN PGP SIGNATURE-----\n\niQEz\n-----END PGP SIGNATURE-----\n",
+                ),
+            ),
+            (Kind::Tag, tag_bytes("v0", "", "no tagger\n")),
+        ],
+    );
+    let mut updates = format!(
+        "create refs/heads/main {last}\ncreate refs/tags/light {}\n",
+        made[3]
+    );
+    for (name, id) in ["v1", "v2", "v0"].iter().zip(&tags) {
+        writeln!(updates, "create refs/tags/{name} {id}").unwrap();
+    }
+    scratch.ok_in(&repo, &["update-ref", "--stdin"], updates.as_bytes());
+    scratch.ok_in(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"], b"");
+
+    let api = imported(&repo, Config::default()).await;
+    let export = everything_as_in(&api, &repo).await;
+    let (stream, report, each) = stream_of(&api, &export).await;
+    for commit in &each {
+        assert_eq!(commit.reason, None, "{commit:?}");
+    }
+    assert_eq!(report.commits.exact, cases.len() as u64 + 1);
+    for tag in &report.tags {
+        assert!(tag.is_exact(), "{tag:?}");
+    }
+    assert!(report.refs.iter().all(RefReport::is_exact));
+    let target = scratch.path("target.git");
+    fast_import(&scratch, &target, &stream);
+    check_law(&scratch, &target, &report, &each);
 }

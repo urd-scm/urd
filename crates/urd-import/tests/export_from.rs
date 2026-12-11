@@ -92,10 +92,10 @@ async fn the_rest_of_a_history_gives_the_ids_of_a_whole_export() {
 
         // A whole export.
         let (stream, _, each) = stream_of(&api, &whole).await;
-        assert!(!each.is_empty());
+        assert_ne!(each.len(), 0);
         let all = scratch.path("all.git");
         fast_import(&scratch, &all, &stream);
-        assert!(!references_of(&scratch, &all).is_empty());
+        assert_ne!(references_of(&scratch, &all).len(), 0);
         let ids: BTreeMap<ChangesetId, Oid> = each
             .iter()
             .map(|commit| (commit.changeset, commit.id))
@@ -105,7 +105,7 @@ async fn the_rest_of_a_history_gives_the_ids_of_a_whole_export() {
         let older = older(&api, &whole).await;
         let old = mark_older(&api, &older).await;
         let (stream, _, before) = stream_of(&api, &old).await;
-        assert!(!before.is_empty());
+        assert_ne!(before.len(), 0);
         let target = scratch.path("target.git");
         fast_import(&scratch, &target, &stream);
         let mut rest = whole.clone();

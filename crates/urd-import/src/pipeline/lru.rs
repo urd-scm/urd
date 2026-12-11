@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 /// A map of at most `limit` entries: an insertion past it lets go of the entry used longest
 /// ago. A lookup is a use.
 #[derive(Debug)]
-pub(super) struct Lru<K, V> {
+pub(crate) struct Lru<K, V> {
     limit: usize,
     /// The time of the last use, counted in uses.
     clock: u64,
@@ -15,7 +15,7 @@ pub(super) struct Lru<K, V> {
 }
 
 impl<K: Ord + Clone, V: Copy> Lru<K, V> {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
             clock: 0,
@@ -25,7 +25,7 @@ impl<K: Ord + Clone, V: Copy> Lru<K, V> {
     }
 
     /// The value of `key`, if it is held; it is then the one used last.
-    pub(super) fn get(&mut self, key: &K) -> Option<V> {
+    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
         let (age, value) = self.entries.get_mut(key)?;
         self.ages.remove(age);
         self.clock += 1;
@@ -36,7 +36,7 @@ impl<K: Ord + Clone, V: Copy> Lru<K, V> {
 
     /// Holds `value` under `key`, as the one used last, and lets go of those used longest
     /// ago past the limit.
-    pub(super) fn insert(&mut self, key: K, value: V) {
+    pub(crate) fn insert(&mut self, key: K, value: V) {
         self.clock += 1;
         if let Some((age, _)) = self.entries.insert(key.clone(), (self.clock, value)) {
             self.ages.remove(&age);
@@ -51,7 +51,7 @@ impl<K: Ord + Clone, V: Copy> Lru<K, V> {
     }
 
     /// How many entries are held.
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 }

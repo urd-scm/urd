@@ -61,7 +61,7 @@ fn diff(
     old: &Files,
     new: &Files,
     contents: &BTreeMap<ContentId, u64>,
-    copy: Option<(RepoPath, ChangesetId)>,
+    copy: Option<&(RepoPath, ChangesetId)>,
 ) -> BTreeMap<RepoPath, FileChange> {
     let mut changes = BTreeMap::new();
     for (path, &(kind, content)) in new {
@@ -72,7 +72,7 @@ fn diff(
                     content,
                     size: contents[&content],
                     kind,
-                    copy_from: copy.clone(),
+                    copy_from: copy.cloned(),
                 },
             );
         }
@@ -121,16 +121,22 @@ fn person(rng: &mut Rng) -> Person {
     }
 }
 
-/// A time with milliseconds, and a zone of up to 14 hours either way.
+/// A time with milliseconds, and a zone of up to 14 hours either way; now and then of up
+/// to 20, which git takes only in a stream that says its dates are `raw-permissive`.
 fn time(rng: &mut Rng) -> Timestamp {
     Timestamp {
         millis: 1_000_000_000_000 + i64::try_from(rng.below(1 << 40)).unwrap(),
-        offset_minutes: i16::try_from(rng.below(28 * 60 + 1)).unwrap() - 14 * 60,
+        offset_minutes: if rng.percent(5) {
+            i16::try_from(rng.below(40 * 60 + 1)).unwrap() - 20 * 60
+        } else {
+            i16::try_from(rng.below(28 * 60 + 1)).unwrap() - 14 * 60
+        },
     }
 }
 
 /// A history made in Urd, drawn from `seed`, put in `api`; with the ref `main` at its last
 /// changeset, an annotated tag and a lightweight one. Gives the changesets, in order.
+#[allow(clippy::too_many_lines, reason = "one case after another, in order")]
 async fn made_in_urd<A: RepoApi>(api: &A, seed: u64) -> Vec<(ChangesetId, Changeset)> {
     let mut rng = Rng::new(seed);
     let bytes: Vec<Vec<u8>> = (0..6)
@@ -226,7 +232,7 @@ async fn made_in_urd<A: RepoApi>(api: &A, seed: u64) -> Vec<(ChangesetId, Change
                 .insert("test.note".to_owned(), b"kept in Urd only".to_vec());
         }
         changeset.parents.clone_from(&parents);
-        changeset.file_changes = FileChanges::Inline(diff(&old, &files, &contents, copy));
+        changeset.file_changes = FileChanges::Inline(diff(&old, &files, &contents, copy.as_ref()));
         let (bytes, id) = encoded(&changeset);
         let put = api.put_changesets(vec![bytes]).await.unwrap();
         assert_eq!(put, vec![id]);
@@ -316,7 +322,8 @@ fn without_copies(changes: &FileChanges) -> BTreeMap<RepoPath, FileChange> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn changesets_made_in_urd_come_back_but_for_what_git_cant_hold() {
-    for seed in 0..4 {
+    let mut permissive = 0;
+    for seed in 0..6 {
         let Some(scratch) = Scratch::new() else {
             return;
         };
@@ -324,7 +331,14 @@ async fn changesets_made_in_urd_come_back_but_for_what_git_cant_hold() {
         let made = made_in_urd(&api, seed).await;
         let export = Export::everything(&api).await.unwrap();
         let (stream, report, each) = stream_of(&api, &export).await;
-        assert_eq!(report.commits.made, made.len() as u64);
+        // Every changeset the ref and the tags reach, and only those.
+        assert_eq!(report.commits.made, report.commits.exported);
+        permissive += usize::from(report.date_format == urd_git::stream::DateFormat::RawPermissive);
+        let made: Vec<(ChangesetId, Changeset)> = made
+            .into_iter()
+            .filter(|(id, _)| each.iter().any(|commit| commit.changeset == *id))
+            .collect();
+        assert_eq!(made.len(), each.len());
         let target = scratch.path("target.git");
         fast_import(&scratch, &target, &stream);
         check_law(&scratch, &target, &report, &each);
@@ -388,9 +402,11 @@ async fn changesets_made_in_urd_come_back_but_for_what_git_cant_hold() {
             );
         }
     }
+    assert!(permissive > 0, "no zone needed raw-permissive");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines, reason = "one case after another, in order")]
 async fn the_stream_of_a_small_history_byte_for_byte() {
     let api = memory_api().await;
     let ids = api
