@@ -44,6 +44,8 @@ Commands:
   diff     Show what differs between two changesets, or between one and the files on disk
   cat      Print the bytes of a file of a changeset
   ls       List a directory of a changeset
+  refs     List the refs, each with its changeset
+  tags     List the tags, each with its changeset, and who made an annotated one, when and why
   import   Import a history from another system, or check an import again
   export   Write refs and tags, and their history, as a stream that `git fast-import` reads
   version  Print the version of urd
@@ -54,6 +56,9 @@ Options:
   -R, --repository <DIR>  The top of the working copy, instead of searching up from the working directory
   -h, --help              Print help
       --version           Print the version
+
+Topics:
+  urd help revisions  How a command names a changeset: @, an id, a ref, a tag, git#ID
 ";
 
 const HELP_OF_VERSION: &str = "\
@@ -146,6 +151,20 @@ const LS_NODE: &str = concat!(
     r#""arguments":[{"name":"REVISION[:PATH]","required":false,"repeats":false,"help":"The directory: a revision (@ if none is given), then `:` and its path from the top"}],"commands":[]}"#,
 );
 
+const REFS_NODE: &str = concat!(
+    r#"{"name":"refs","about":"List the refs, each with its changeset","options":["#,
+    r#"{"long":"after","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"List the refs after this name only"},"#,
+    r#"{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"List at most N refs"}],"#,
+    r#""arguments":[],"commands":[]}"#,
+);
+
+const TAGS_NODE: &str = concat!(
+    r#"{"name":"tags","about":"List the tags, each with its changeset, and who made an annotated one, when and why","options":["#,
+    r#"{"long":"after","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"List the tags after this name only"},"#,
+    r#"{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"List at most N tags"}],"#,
+    r#""arguments":[],"commands":[]}"#,
+);
+
 const IMPORT_NODE: &str = concat!(
     r#"{"name":"import","about":"Import a history from another system, or check an import again","options":[],"arguments":[],"commands":["#,
     r#"{"name":"git","about":"Import the branches and tags of a repository of git, and their history","options":["#,
@@ -185,7 +204,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{IMPORT_NODE},{EXPORT_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));
