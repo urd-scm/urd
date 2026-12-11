@@ -91,6 +91,17 @@ impl MemMeta {
         }
     }
 
+    fn read_entries(&self, keys: &[Key]) -> Read<Vec<Option<Entry>>> {
+        let state = self.lock();
+        Read {
+            revision: state.revision,
+            value: keys
+                .iter()
+                .map(|key| state.entries.get(key).cloned())
+                .collect(),
+        }
+    }
+
     fn read_range(&self, range: &KeyRange, limit: usize) -> Read<Vec<(Key, Entry)>> {
         let state = self.lock();
         let value = if range.is_empty() {
@@ -127,6 +138,14 @@ impl MetaBackend for MemMeta {
         key: &[u8],
     ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
         future::ready(Ok(self.read_entry(key)))
+    }
+
+    /// Reads every key at once, when called, under one lock.
+    fn get_many(
+        &self,
+        keys: Vec<Key>,
+    ) -> impl Future<Output = Result<Read<Vec<Option<Entry>>>, MetaError>> + Send {
+        future::ready(Ok(self.read_entries(&keys)))
     }
 
     /// Reads at once, when called.
