@@ -559,3 +559,84 @@ async fn export_bytes<A: RepoApi>(
 ) -> (urd_import::export::Report, Vec<u8>) {
     export(api, export_, Vec::new(), |_| {}).await.unwrap()
 }
+
+/// A changeset of `parents` writing the file `path` with `content`, of `size` bytes, at
+/// `seconds`: put in `api`.
+async fn put_one<A: RepoApi>(
+    api: &A,
+    parents: &[ChangesetId],
+    path: &str,
+    content: ContentId,
+    size: u64,
+    seconds: i64,
+) -> ChangesetId {
+    let mut changeset = Changeset::new(
+        Person {
+            name: "A".to_owned(),
+            email: "a@example.com".to_owned(),
+        },
+        Timestamp {
+            millis: seconds * 1000,
+            offset_minutes: 0,
+        },
+    );
+    changeset.parents = parents.to_vec();
+    changeset.message = format!("{path}\n");
+    changeset.file_changes = FileChanges::Inline(
+        [(
+            RepoPath::new(path).unwrap(),
+            FileChange::Change {
+                content,
+                size,
+                kind: FileKind::Regular,
+                copy_from: None,
+            },
+        )]
+        .into(),
+    );
+    let (bytes, id) = encoded(&changeset);
+    api.put_changesets(vec![bytes]).await.unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::many_single_char_names,
+    reason = "the changesets of a drawing, by letter"
+)]
+async fn tags_no_ref_reaches_are_written_after_what_the_refs_reach() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let api = memory_api().await;
+    let content = api.put_contents(vec![b"x\n".to_vec()]).await.unwrap()[0];
+    // main: a, b, c. A side line from a, d then e, tagged; a root of its own, f, tagged;
+    // and g, a merge of e and b, tagged.
+    let a = put_one(&api, &[], "a", content, 2, 1).await;
+    let b = put_one(&api, &[a], "b", content, 2, 2).await;
+    let c = put_one(&api, &[b], "c", content, 2, 3).await;
+    let d = put_one(&api, &[a], "d", content, 2, 4).await;
+    let e = put_one(&api, &[d], "e", content, 2, 5).await;
+    let f = put_one(&api, &[], "f", content, 2, 6).await;
+    let g = put_one(&api, &[e, b], "g", content, 2, 7).await;
+    api.make_ref(&RefName::new("main").unwrap(), c, RefRules::default())
+        .await
+        .unwrap();
+    for (name, changeset) in [("side", e), ("alone", f), ("merged", g), ("on-main", b)] {
+        api.make_tag(
+            &RefName::new(name).unwrap(),
+            Tag {
+                changeset,
+                annotation: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let export_ = Export::everything(&api).await.unwrap();
+    let (stream, report, each) = stream_of(&api, &export_).await;
+    assert_eq!(each.len(), 7);
+    let target = scratch.path("target.git");
+    fast_import(&scratch, &target, &stream);
+    check_law(&scratch, &target, &report, &each);
+}
