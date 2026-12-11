@@ -7,6 +7,8 @@
     reason = "each test file uses its own part of the support"
 )]
 
+pub mod probe;
+
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt::Write as _;
