@@ -439,13 +439,13 @@ fn kept_parents(
 
 /// The lines of the people of a commit, from its first block of headers, where git reads
 /// them: `None` where the block does not hold one.
-struct People<'c> {
-    author: Option<&'c [u8]>,
-    committer: Option<&'c [u8]>,
+pub(crate) struct People<'c> {
+    pub(crate) author: Option<&'c [u8]>,
+    pub(crate) committer: Option<&'c [u8]>,
 }
 
 impl<'c> People<'c> {
-    fn of(commit: &'c Commit<'_>) -> Self {
+    pub(crate) fn of(commit: &'c Commit<'_>) -> Self {
         let headers = commit.headers();
         let block = usize::from(commit.tree().is_some()) + commit.parents().len();
         let author = commit
@@ -791,25 +791,10 @@ pub fn git_commit(
     if let Some(raw) = key_bytes(changeset, RAW)? {
         return Ok(raw);
     }
-    let author = match key_bytes(changeset, AUTHOR)? {
-        Some(line) => line,
-        None => written(&changeset.author, changeset.author_time)
-            .ok_or(GitCommitError::Person(Role::Author))?,
-    };
-    let committer = match key_bytes(changeset, COMMITTER)? {
-        Some(line) => line,
-        None if changeset.committer.is_none() && changeset.commit_time.is_none() => author.clone(),
-        None => written(
-            changeset.committer.as_ref().unwrap_or(&changeset.author),
-            changeset.commit_time.unwrap_or(changeset.author_time),
-        )
-        .ok_or(GitCommitError::Person(Role::Committer))?,
-    };
+    let author = author_line(changeset)?;
+    let committer = committer_line(changeset, &author)?;
     let headers = key_bytes(changeset, HEADERS)?.unwrap_or_default();
-    let message = match key_bytes(changeset, MESSAGE)? {
-        Some(message) => message,
-        None => changeset.message.as_bytes().to_vec(),
-    };
+    let message = message_bytes(changeset)?;
     let mut out = Vec::with_capacity(
         (1 + parents.len()) * 48 + author.len() + committer.len() + headers.len() + message.len(),
     );
@@ -826,6 +811,56 @@ pub fn git_commit(
     out.push(b'\n');
     out.extend_from_slice(&message);
     Ok(out)
+}
+
+/// The author's line of the commit `changeset` stands for, as [`git_commit`] writes it:
+/// from [`AUTHOR`], else from the fields.
+pub(crate) fn author_line(changeset: &Changeset) -> Result<Vec<u8>, GitCommitError> {
+    match key_bytes(changeset, AUTHOR)? {
+        Some(line) => Ok(line),
+        None => written(&changeset.author, changeset.author_time)
+            .ok_or(GitCommitError::Person(Role::Author)),
+    }
+}
+
+/// The committer's line of the commit `changeset` stands for, as [`git_commit`] writes
+/// it, `author` being the author's: from [`COMMITTER`], else the author's line when the
+/// changeset has no committer, else from the fields.
+pub(crate) fn committer_line(
+    changeset: &Changeset,
+    author: &[u8],
+) -> Result<Vec<u8>, GitCommitError> {
+    match key_bytes(changeset, COMMITTER)? {
+        Some(line) => Ok(line),
+        None if changeset.committer.is_none() && changeset.commit_time.is_none() => {
+            Ok(author.to_vec())
+        }
+        None => written(
+            changeset.committer.as_ref().unwrap_or(&changeset.author),
+            changeset.commit_time.unwrap_or(changeset.author_time),
+        )
+        .ok_or(GitCommitError::Person(Role::Committer)),
+    }
+}
+
+/// The message's bytes of the commit `changeset` stands for: from [`MESSAGE`], else the
+/// field.
+pub(crate) fn message_bytes(changeset: &Changeset) -> Result<Vec<u8>, GitCommitError> {
+    Ok(match key_bytes(changeset, MESSAGE)? {
+        Some(message) => message,
+        None => changeset.message.as_bytes().to_vec(),
+    })
+}
+
+/// The headers after `committer` of the commit `changeset` stands for, as written: from
+/// [`HEADERS`]; empty when there are none.
+pub(crate) fn header_bytes(changeset: &Changeset) -> Result<Vec<u8>, GitCommitError> {
+    Ok(key_bytes(changeset, HEADERS)?.unwrap_or_default())
+}
+
+/// The whole commit [`RAW`] keeps, if it is kept.
+pub(crate) fn raw_bytes(changeset: &Changeset) -> Result<Option<Vec<u8>>, GitCommitError> {
+    key_bytes(changeset, RAW)
 }
 
 /// Why the annotation of a tag can't be made.
