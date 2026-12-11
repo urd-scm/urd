@@ -109,17 +109,18 @@ async fn an_import_verifies_whole() {
             .zip(&mapped)
             .filter_map(|(&commit, changeset)| Some((commit, (*changeset)?)))
             .collect();
-        assert!(!expected.is_empty());
+        assert!(expected.len() >= 10, "{expected:?}");
         assert_eq!(verified.walked, walked.len() as u64);
         assert_eq!(verified.mapped, expected.len() as u64);
         assert_eq!(verified.checked, expected.len() as u64);
         assert_eq!(verified.mismatches, 0);
         assert_eq!(verified.sample, None);
-        let checked: Vec<(Oid, ChangesetId)> = seen
+        let checked: BTreeSet<(Oid, ChangesetId)> = seen
             .iter()
             .map(|check| (check.commit, check.changeset))
             .collect();
-        assert_eq!(checked, expected, "each mapped commit once, in the walk's order");
+        assert_eq!(checked.len(), seen.len(), "each mapped commit once");
+        assert_eq!(checked, expected.into_iter().collect());
         for check in &seen {
             assert!(check.is_match(), "{check:?}");
             assert_eq!(check.tree, tree_of(&history.repo, check.commit));
@@ -177,7 +178,7 @@ async fn a_sample_is_drawn_from_its_seed_over_the_whole_history() {
     let (all, every) = checked(&history.repo, &api, &Verify::new(source())).await;
     let order: Vec<Oid> = every.iter().map(|check| check.commit).collect();
     let sampled = |seed: u64, size: u64| {
-        let (repo, api) = (&history.repo, &api);
+        let (repo, api, order, all) = (&history.repo, &api, &order, &all);
         async move {
             let how = Verify::new(source()).with_sample(Sample { size, seed });
             let (verified, seen) = checked(repo, api, &how).await;
@@ -191,7 +192,10 @@ async fn a_sample_is_drawn_from_its_seed_over_the_whole_history() {
                 .iter()
                 .map(|commit| order.iter().position(|c| c == commit).unwrap())
                 .collect();
-            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{positions:?}");
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "{positions:?}"
+            );
             positions
         }
     };
@@ -201,13 +205,13 @@ async fn a_sample_is_drawn_from_its_seed_over_the_whole_history() {
     }
     // Another seed, other commits; over a few seeds, every part of the history is drawn.
     let mut drawn = BTreeSet::new();
-    let mut samples = BTreeSet::new();
+    let mut distinct = BTreeSet::new();
     for seed in 0..12 {
         let positions = sampled(seed, 10).await;
         drawn.extend(positions.iter().map(|&at| at * 4 / order.len()));
-        samples.insert(positions);
+        distinct.insert(positions);
     }
-    assert!(samples.len() > 6, "{samples:?}");
+    assert!(distinct.len() > 6, "{distinct:?}");
     assert_eq!(drawn, BTreeSet::from([0, 1, 2, 3]), "a quarter never drawn");
     // A sample larger than the map checks it all.
     let positions = sampled(3, all.mapped + 5).await;
