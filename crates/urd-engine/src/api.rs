@@ -13,7 +13,7 @@ use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Change;
 use urd_types::tree::{Entry, File};
 
-use crate::{Error, RefName, SourceId, SourceName, WorkspaceName};
+use crate::{Error, RefName, SourceId, SourceIdPrefix, SourceName, WorkspaceName};
 
 /// The most items one call of [`put_contents`](RepoApi::put_contents),
 /// [`put_change_lists`](RepoApi::put_change_lists), [`has_contents`](RepoApi::has_contents),
@@ -35,7 +35,8 @@ pub const MAX_BATCH: usize = 1024;
 /// The most entries one [`Listing`] holds: a larger limit is cut to it.
 pub const MAX_LISTING: usize = 1000;
 
-/// The most changesets [`Found::Several`] gives.
+/// The most changesets [`Found::Several`] gives, and the most entries
+/// [`FoundMapped::Several`] gives.
 pub const MAX_MATCHES: usize = 10;
 
 /// The most items one page of history or of changes holds: a larger limit is cut to it.
@@ -169,6 +170,23 @@ pub enum Found {
     Several {
         /// The first of them in the order of ids, at most [`MAX_MATCHES`].
         first: Vec<ChangesetId>,
+        /// Whether more follow them.
+        more: bool,
+    },
+}
+
+/// The entries of the map of a source whose ids start with a prefix: each id, with the
+/// changeset it became.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FoundMapped {
+    /// No entry.
+    None,
+    /// Exactly one.
+    One(SourceId, ChangesetId),
+    /// Two or more.
+    Several {
+        /// The first of them in the order of ids, at most [`MAX_MATCHES`].
+        first: Vec<(SourceId, ChangesetId)>,
         /// Whether more follow them.
         more: bool,
     },
@@ -596,6 +614,28 @@ pub trait RepoApi: Send + Sync {
         source: &SourceName,
         ids: &[SourceId],
     ) -> impl Future<Output = Result<Vec<Option<ChangesetId>>, Error>> + Send;
+
+    /// The entries of the map of `source` whose ids start with `prefix`, each with the
+    /// changeset it became: none, one, or the first [`MAX_MATCHES`] of several in the order
+    /// of ids, and whether more follow. What a person names a commit of a source by: the
+    /// first digits of its id there.
+    ///
+    /// The entries of a map lie in the order of their ids, so the answer is **one scan** of
+    /// the map over the ids the prefix names, of at most [`MAX_MATCHES`]` + 1` entries,
+    /// whatever the size of the map; no transaction. A source not declared, or with no
+    /// entry, answers none: [`declaration`](Self::declaration) tells the two apart. A whole
+    /// id answers itself, and the longer ids of the map that start with it, if a source
+    /// gives ids of several lengths: the shortest comes first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if a key of the map holds
+    /// no id ([`Damage::MapKey`](crate::Damage::MapKey)) or an entry does not decode.
+    fn find_mapped_ids(
+        &self,
+        source: &SourceName,
+        prefix: &SourceIdPrefix,
+    ) -> impl Future<Output = Result<FoundMapped, Error>> + Send;
 
     /// The changesets `ids`, decoded, in their order: `None` for one the repository does
     /// not know.

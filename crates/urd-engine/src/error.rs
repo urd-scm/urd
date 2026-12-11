@@ -314,6 +314,12 @@ pub enum Damage {
         /// The key.
         key: Vec<u8>,
     },
+    /// A key of the map of a source whose id is not an id of a source ([`SourceId`]):
+    /// longer than one can be.
+    MapKey {
+        /// The key.
+        key: Vec<u8>,
+    },
     /// A comparison of two trees found a node missing or wrong on one side, or a file whose
     /// path is longer than a path can be.
     Diff {
@@ -634,6 +640,11 @@ impl fmt::Display for Damage {
                 "the key \"{}\" says a name is below a directory, and none is",
                 key.escape_ascii()
             ),
+            Self::MapKey { key } => write!(
+                f,
+                "the key \"{}\" of a map holds no id of a source",
+                key.escape_ascii()
+            ),
             Self::Diff {
                 before,
                 after,
@@ -657,7 +668,10 @@ impl StdError for Damage {
             Self::Tree { error, .. } | Self::ChangeList { error, .. } => Some(error),
             Self::Objects(error) => Some(error),
             Self::Meta(error) => Some(error),
-            Self::IndexKey { .. } | Self::NameKey { .. } | Self::Directory { .. } => None,
+            Self::IndexKey { .. }
+            | Self::NameKey { .. }
+            | Self::Directory { .. }
+            | Self::MapKey { .. } => None,
             Self::Diff { error, .. } => Some(error),
         }
     }
