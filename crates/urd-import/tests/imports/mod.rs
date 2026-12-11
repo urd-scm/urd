@@ -20,7 +20,7 @@ use urd_git::tag::Tag as GitTag;
 use urd_import::convert::{self, INNER, RAW, SHA1};
 use urd_import::memory::MemoryRepository;
 use urd_import::names::Proposal;
-use urd_import::source::{Head, ObjectReader as _, Reference, Repository};
+use urd_import::source::{Head, ObjectReader, Reference, Repository};
 use urd_meta::MemMeta;
 use urd_store::MemObjects;
 use urd_types::cbor::{self, Value};
@@ -185,73 +185,74 @@ pub async fn check_law<R: Repository, A: RepoApi>(
         }
         let tag = tag.unwrap_or_else(|| panic!("the tag {} is not made", named.name));
         assert_eq!(tag.changeset, mapped[&end], "the tag {}", named.name);
-        match reference.peeled {
-            None => assert_eq!(tag.annotation, None, "a lightweight tag: {}", named.name),
-            Some(_) => {
-                let annotation = tag.annotation.as_ref().unwrap();
-                let raw = reader
-                    .read(reference.target, u64::MAX)
-                    .unwrap()
-                    .unwrap()
-                    .bytes
-                    .unwrap();
-                assert_eq!(
-                    bytes_of(&annotation.extra[RAW]),
-                    raw,
-                    "the raw tag {}",
-                    named.name
-                );
-                assert_eq!(
-                    bytes_of(&annotation.extra[SHA1]),
-                    reference.target.as_bytes(),
-                    "the id of the tag {}",
-                    named.name
-                );
-                let parsed = GitTag::parse(&raw).unwrap();
-                assert_eq!(
-                    annotation.tagger.is_some(),
-                    parsed
-                        .headers()
-                        .iter()
-                        .any(|header| header.name() == b"tagger"),
-                    "the tagger of {}",
-                    named.name
-                );
-                assert_eq!(
-                    annotation.message,
-                    String::from_utf8_lossy(parsed.message().unwrap_or_default())
-                );
-                // The tags a tag of a tag names in turn.
-                let mut inner = Vec::new();
-                let mut at = parsed.object().unwrap();
-                loop {
-                    let object = reader.read(at, u64::MAX).unwrap().unwrap();
-                    if object.kind != Kind::Tag {
-                        break;
-                    }
-                    let bytes = object.bytes.unwrap();
-                    at = GitTag::parse(&bytes).unwrap().object().unwrap();
-                    inner.push(bytes);
-                }
-                match annotation.extra.get(INNER) {
-                    None => assert!(inner.is_empty(), "a tag of a tag without its inner tags"),
-                    Some(value) => {
-                        let Value::Array(items) = cbor::decode(value).unwrap() else {
-                            panic!("inner is not an array")
-                        };
-                        let items: Vec<Vec<u8>> = items
-                            .into_iter()
-                            .map(|item| match item {
-                                Value::Bytes(bytes) => bytes,
-                                other => panic!("an inner tag: {other:?}"),
-                            })
-                            .collect();
-                        assert_eq!(items, inner);
-                    }
-                }
-            }
+        if reference.peeled.is_some() {
+            check_annotation(&mut reader, reference, tag);
+        } else {
+            assert_eq!(tag.annotation, None, "a lightweight tag: {}", named.name);
         }
     }
+}
+
+/// Checks the annotation of `tag`, made from the annotated tag `reference` names.
+fn check_annotation<R: ObjectReader>(reader: &mut R, reference: &Reference, tag: &Tag) {
+    let name = String::from_utf8_lossy(&reference.name);
+    let annotation = tag.annotation.as_ref().unwrap();
+    let raw = reader
+        .read(reference.target, u64::MAX)
+        .unwrap()
+        .unwrap()
+        .bytes
+        .unwrap();
+    assert_eq!(bytes_of(&annotation.extra[RAW]), raw, "the raw tag {name}");
+    assert_eq!(
+        bytes_of(&annotation.extra[SHA1]),
+        reference.target.as_bytes(),
+        "the id of the tag {name}"
+    );
+    let parsed = GitTag::parse(&raw).unwrap();
+    assert_eq!(
+        annotation.tagger.is_some(),
+        parsed
+            .headers()
+            .iter()
+            .any(|header| header.name() == b"tagger"),
+        "the tagger of {name}"
+    );
+    assert_eq!(
+        annotation.message,
+        String::from_utf8_lossy(parsed.message().unwrap_or_default())
+    );
+    // The tags a tag of a tag names in turn.
+    let mut inner = Vec::new();
+    let mut at = parsed.object().unwrap();
+    loop {
+        let object = reader.read(at, u64::MAX).unwrap().unwrap();
+        if object.kind != Kind::Tag {
+            break;
+        }
+        let bytes = object.bytes.unwrap();
+        at = GitTag::parse(&bytes).unwrap().object().unwrap();
+        inner.push(bytes);
+    }
+    let Some(value) = annotation.extra.get(INNER) else {
+        assert_eq!(
+            inner,
+            Vec::<Vec<u8>>::new(),
+            "a tag of a tag without its inner tags"
+        );
+        return;
+    };
+    let Value::Array(items) = cbor::decode(value).unwrap() else {
+        panic!("inner is not an array")
+    };
+    let items: Vec<Vec<u8>> = items
+        .into_iter()
+        .map(|item| match item {
+            Value::Bytes(bytes) => bytes,
+            other => panic!("an inner tag: {other:?}"),
+        })
+        .collect();
+    assert_eq!(items, inner);
 }
 
 /// The byte string a value of `extra` holds.
