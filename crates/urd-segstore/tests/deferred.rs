@@ -22,7 +22,9 @@ use support::{DIR, Machine, Object, segment_path};
 use urd_env::sim::{CrashMode, DirSync, DiskFaults, SimEnv};
 use urd_env::{Env, File, Fs, OpenOptions};
 use urd_meta::{LocalMeta, LocalOptions};
-use urd_segstore::{Index, Options, Put, Recovery, SegStore, StoreError, segment};
+use urd_segstore::{
+    Index, IndexerDoing, Options, Put, Recovery, SegStore, StoreError, WriterDoing, segment,
+};
 
 /// The directory of the metadata store that holds the index.
 const META: &str = "/meta";
@@ -126,6 +128,47 @@ fn a_deferred_put_is_answered_with_no_sync_and_a_get_finds_it_at_once() {
         syncs(&between(&machine, "/put", "/answered")),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn the_activity_counts_the_puts_and_syncs_asked_and_answered() {
+    let objects: Vec<Object> = (0..5).map(|n| Object::numbered(n, 300)).collect();
+    let mut machine = Machine::new(3, DiskFaults::default());
+    machine.run(move |env| async move {
+        let meta = local_meta(&env).await;
+        let (store, _) = open(&env, deferred(&meta)).await;
+        let start = store.activity();
+        assert_eq!(start.writer, WriterDoing::Idle, "{start}");
+        assert_eq!(start.indexer, IndexerDoing::Idle, "{start}");
+        for object in &objects {
+            object.put(&store).await.unwrap();
+        }
+        // An object put again is answered from memory: the writer never sees it.
+        objects[0].put(&store).await.unwrap();
+        let written = store.activity();
+        assert_eq!(
+            (written.puts_sent, written.puts_answered),
+            (5, 5),
+            "{written}"
+        );
+        assert_eq!((written.syncs_asked, written.syncs_answered), (0, 0));
+        store.sync().await.unwrap();
+        let synced = store.activity();
+        assert_eq!(
+            (synced.syncs_asked, synced.syncs_answered),
+            (1, 1),
+            "{synced}"
+        );
+        assert!(synced.flushes_asked >= 1, "{synced}");
+        assert_eq!(synced.flushes_done, synced.flushes_asked, "{synced}");
+        assert_eq!(synced.waiting_for_index, 0, "{synced}");
+        assert_eq!(synced.writer, WriterDoing::Idle, "{synced}");
+        store.close().await;
+        let closed = store.activity();
+        assert_eq!(closed.writer, WriterDoing::Stopped, "{closed}");
+        assert_eq!(closed.indexer, IndexerDoing::Stopped, "{closed}");
+        meta.close().await.unwrap();
+    });
 }
 
 #[test]

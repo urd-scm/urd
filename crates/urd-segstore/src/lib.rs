@@ -246,6 +246,7 @@ macro_rules! planted {
     }};
 }
 
+mod activity;
 mod error;
 mod index;
 mod indexer;
@@ -267,10 +268,12 @@ use urd_types::Hash;
 use urd_types::frame::{self, Codec, Frame, MAX_PAYLOAD_LEN};
 use urd_types::object::ObjectType;
 
+pub use activity::{Activity, IndexerDoing, WriterDoing};
 pub use error::{Corruption, StoreError};
 pub use index::{Disagreement, Index, Rebuild};
 pub use recovery::{Damage, IndexOpen, Recovery};
 
+use activity::Counts;
 use indexer::Indexer;
 use recovery::Mode;
 use state::{Flush, Location, Mark, Prior, Shared};
@@ -573,6 +576,7 @@ impl<E: Env> SegStore<E> {
         let indexer = match (index, recovered.indexer) {
             (Some(index), Some(start)) => {
                 let (indexer, receiver) = mpsc::unbounded_channel();
+                shared.counts.indexer(IndexerDoing::Idle);
                 tokio::spawn(Indexer::new(shared.clone(), index, receiver, start).run());
                 Some(indexer)
             }
@@ -580,6 +584,7 @@ impl<E: Env> SegStore<E> {
         };
         let (queue, receiver) = mpsc::unbounded_channel();
         let writer = Writer::new(shared.clone(), receiver, recovered.writer, indexer.clone());
+        shared.counts.writer(WriterDoing::Idle);
         tokio::spawn(writer.run());
         if shared.flush_due() {
             // What the opening scanned passes the bound already.
@@ -629,6 +634,7 @@ impl<E: Env> SegStore<E> {
                     rebuild: true,
                     sealed: None,
                 };
+                shared.counts.indexer(IndexerDoing::Idle);
                 tokio::spawn(Indexer::new(shared.clone(), index, receiver, start).run());
                 Some(indexer)
             }
@@ -727,10 +733,13 @@ impl<E: Env> SegStore<E> {
             prior,
             answer,
         };
+        let counts = &self.shared.counts;
+        Counts::add(&counts.puts_sent);
         if self.queue.send(Msg::Put(request)).is_err() {
             return Err(self.writer_gone());
         }
         let answer = answered.await.unwrap_or_else(|_| Err(self.writer_gone()));
+        Counts::add(&counts.puts_answered);
         if planted!(self.shared.options, PutWaitsForIndex)
             && let Some(indexer) = &self.indexer
         {
@@ -910,6 +919,8 @@ impl<E: Env> SegStore<E> {
         if !self.writable {
             return Ok(());
         }
+        let counts = &self.shared.counts;
+        Counts::add(&counts.syncs_asked);
         let (done, synced) = oneshot::channel();
         if self.queue.send(Msg::Sync(done)).is_err() {
             return Err(self.writer_gone());
@@ -922,7 +933,15 @@ impl<E: Env> SegStore<E> {
                 let _ = wait.await;
             }
         }
+        Counts::add(&counts.syncs_answered);
         Ok(())
+    }
+
+    /// What the writer and the indexer were asked and did, and what each waits on: for a
+    /// caller that wants to say why the store stopped answering. Reads memory only.
+    pub fn activity(&self) -> Activity {
+        let waiting = self.shared.state().pending.len() as u64;
+        self.shared.counts.activity(waiting)
     }
 
     /// Whether the store holds the object `id`, durably, in a frame it can read. Reads
