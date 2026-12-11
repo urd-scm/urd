@@ -5,8 +5,8 @@ use std::fmt;
 use std::time::UNIX_EPOCH;
 
 use urd_derive::{
-    ContentError, ContentInfo, ContentPut, DeriveError, GitTree, GraphRecord, NoGitTree, RootTree,
-    What, blob_content, content_info, derive, derived, heal_info,
+    ContentError, ContentInfo, ContentPut, DeriveError, GitIdCache, GitTree, GraphRecord,
+    NoGitTree, RootTree, What, blob_content, content_info, derive_with, derived, heal_info,
 };
 use urd_env::Env;
 use urd_git::oid::Oid;
@@ -35,16 +35,24 @@ use urd_types::Hash;
 /// The most bytes of an unknown format that [`OpenError::UnknownFormat`] carries.
 const MAX_FOUND: usize = 64;
 
+/// The bound of the cache of git's ids an engine holds unless it is given another
+/// ([`Engine::with_git_cache`]): 64 MiB, a million facts.
+pub const GIT_CACHE_BYTES: usize = 64 << 20;
+
 /// The engine of a repository over a store of objects `O` and a metadata store `M`, with
 /// the clock of `E`: the implementation of [`RepoApi`]. See the [crate
 /// documentation](crate) for what it keeps where, and in which order.
 ///
-/// Cheap to clone: clones share the stores. It keeps nothing of its own between two calls,
-/// so two engines over the same stores, in one process or two, are one repository.
+/// Cheap to clone: clones share the stores, and the cache of git's ids. Between two calls
+/// it keeps only that cache, of facts that never change and that the stores hold too, so
+/// two engines over the same stores, in one process or two, are one repository.
 pub struct Engine<E, O, M> {
     env: E,
     pub(crate) objects: O,
     pub(crate) meta: M,
+    /// Git's ids of contents and of plain directories, shared by every question of git's
+    /// tree of a changeset ([`RepoApi::git_tree`]).
+    git_ids: GitIdCache,
     pub(crate) breaks: Breaks,
 }
 
@@ -75,6 +83,7 @@ impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
             env: self.env.clone(),
             objects: self.objects.clone(),
             meta: self.meta.clone(),
+            git_ids: self.git_ids.clone(),
             breaks: self.breaks,
         }
     }
@@ -92,8 +101,19 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             env,
             objects,
             meta,
+            git_ids: GitIdCache::new(GIT_CACHE_BYTES),
             breaks: Breaks::default(),
         }
+    }
+
+    /// The same engine, with `cache` as its cache of git's ids, in place of one of
+    /// [`GIT_CACHE_BYTES`]: of another bound, or shared with other engines (clones of a
+    /// cache share it). The answers are the same whatever the cache holds; what it holds
+    /// spares reads.
+    #[must_use]
+    pub fn with_git_cache(mut self, cache: GitIdCache) -> Self {
+        self.git_ids = cache;
+        self
     }
 
     /// Makes the state of a repository in `meta`, if it has none, and gives the engine
@@ -614,7 +634,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         }
         // A known changeset has its tree and its ancestors': its git tree derives without a
         // refusal, which would be damage.
-        derive::<GitTree, O>(&self.objects, at)
+        derive_with::<GitTree, O, GitIdCache>(&self.objects, at, &self.git_ids)
             .await
             .map(|value| value.id)
             .map_err(Error::derive)

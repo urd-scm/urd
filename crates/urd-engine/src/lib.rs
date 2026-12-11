@@ -15,8 +15,10 @@
 //! notion of where the stores are: the same engine runs over the stores in memory in its
 //! tests and over a directory of `urd-local`. It reads the clock for the time of a log
 //! entry, and nothing else of the environment: no file, no network, no randomness, no task
-//! spawned. It keeps nothing of its own between two calls: two engines over the same stores
-//! are one repository.
+//! spawned. Between two calls it keeps only facts that never change, in a bounded cache of
+//! git's ids ([`GitIdCache`]): the git blob id of a content, and git's id of a directory
+//! that holds nothing kept outside Urd's tree. They are the facts its records hold, so two
+//! engines over the same stores are one repository.
 //!
 //! The interface holds contents, with what is known of each without reading it (its size
 //! and its git blob id); workspaces, creating changesets and the reads that show what was
@@ -372,7 +374,7 @@ pub use api::{
 };
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
-pub use engine::{Engine, Initialised};
+pub use engine::{Engine, GIT_CACHE_BYTES, Initialised};
 pub use error::{ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal};
 pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceName, InvalidWorkspaceName, RefName, SourceId,
@@ -381,6 +383,9 @@ pub use name::{
 /// The info of a content, as [`RepoApi::content_infos`] gives it: re-exported from
 /// `urd-derive`, so that a caller names it through this crate.
 pub use urd_derive::ContentInfo;
+/// The cache of git's ids an engine holds ([`Engine::with_git_cache`]): re-exported from
+/// `urd-derive`, so that a caller names it through this crate.
+pub use urd_derive::GitIdCache;
 /// Why a changeset's tree has no git id, as [`RepoApi::git_tree`] says it: re-exported from
 /// `urd-derive`, so that a caller names it through this crate.
 pub use urd_derive::NoGitTree;

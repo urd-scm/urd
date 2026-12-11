@@ -664,7 +664,10 @@ pub trait RepoApi: Send + Sync {
     /// It is a derived value: derived on the way if it is not, with that of every
     /// ancestor that lacks it, and stored. A changeset whose first parent's is derived
     /// reads the directories where its tree differs, and those on the way to what is kept
-    /// outside Urd's tree, not the whole tree.
+    /// outside Urd's tree, not the whole tree. Of the entries of those directories, it
+    /// reads the git ids that the engine's cache does not hold
+    /// ([`GitIdCache`](crate::GitIdCache)): asked of each changeset of a line in order, the
+    /// ids of what changed.
     ///
     /// Why a tree has no git id is an answer, not an error ([`NoGitTree`]): a file whose
     /// contents have no git blob id, an entry kept outside where Urd's tree has a file, or
