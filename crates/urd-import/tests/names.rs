@@ -108,7 +108,10 @@ fn the_branch_head_names_becomes_main_and_takes_the_name_from_a_branch_main() {
     let proposal = propose(&references, &head("refs/heads/master"));
     assert_eq!(
         names(&proposal.refs),
-        [pair(MAIN, "refs/heads/master"), pair("main2", "refs/heads/main2")]
+        [
+            pair(MAIN, "refs/heads/master"),
+            pair("main2", "refs/heads/main2")
+        ]
     );
     assert_eq!(
         skipped(&proposal),
@@ -176,10 +179,7 @@ fn a_name_that_is_no_name_of_urd_is_skipped_with_why() {
                 "refs/heads/a..b".to_owned(),
                 Unnamed::Invalid(InvalidRefName::DoubleDot { position: 1 })
             ),
-            (
-                "refs/heads/not-\u{fffd}utf-8".to_owned(),
-                Unnamed::NotUtf8
-            ),
+            ("refs/heads/not-\u{fffd}utf-8".to_owned(), Unnamed::NotUtf8),
             (
                 "refs/heads/x.lock".to_owned(),
                 Unnamed::Invalid(InvalidRefName::Lock { position: 0 })
