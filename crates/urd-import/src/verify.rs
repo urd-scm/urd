@@ -48,13 +48,14 @@ use urd_types::id::ChangesetId;
 
 use crate::error::Error;
 use crate::export::join::join_all;
+use crate::pipeline::DEFAULT_READERS;
 use crate::source::{ObjectReader, Repository};
 
 /// The commits taken from the walk at once, and looked up in the map in one call.
 const CHUNK: usize = MAX_ITEMS;
 
 /// The trees of changesets asked for at once.
-const WINDOW: usize = 64;
+const WINDOW: usize = 256;
 
 /// What to check: the map of which source, and all of it or a sample.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,15 +64,26 @@ pub struct Verify {
     pub source: SourceName,
     /// A sample to check instead of every commit mapped.
     pub sample: Option<Sample>,
+    /// The readers of the repository of git at once: each a process of git. At least 1.
+    pub readers: usize,
 }
 
 impl Verify {
-    /// A check of every commit `source` maps, among those git's references reach.
+    /// A check of every commit `source` maps, among those git's references reach, with
+    /// [`DEFAULT_READERS`] readers.
     pub fn new(source: SourceName) -> Self {
         Self {
             source,
             sample: None,
+            readers: DEFAULT_READERS,
         }
+    }
+
+    /// The same check, with `readers` readers.
+    #[must_use]
+    pub fn with_readers(mut self, readers: usize) -> Self {
+        self.readers = readers;
+        self
     }
 
     /// The same check, of `sample` only.
@@ -230,7 +242,8 @@ where
         return Err(VerifyError::Undeclared(verify.source.clone()));
     }
     let repo = Arc::new(from);
-    let (reach, reader) = {
+    let readers = verify.readers.max(1);
+    let (reach, readers) = {
         let repo = Arc::clone(&repo);
         env.blocking(move || -> Result<_, Error> {
             let mut reach: Vec<Oid> = repo
@@ -240,7 +253,10 @@ where
                 .collect();
             reach.sort_unstable();
             reach.dedup();
-            Ok((reach, repo.reader()?))
+            let readers = (0..readers)
+                .map(|_| repo.reader())
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((reach, Readers { idle: readers }))
         })
         .await?
     };
@@ -261,16 +277,16 @@ where
     };
     match verify.sample {
         None => {
-            let (looked_up, mut to_check) = mpsc::channel(2);
-            tasks.spawn(look_up_and_read(
-                env.clone(),
+            let (looked_up, to_read) = mpsc::channel(2);
+            let (read, mut to_check) = mpsc::channel(2);
+            tasks.spawn(look_up_all(
                 api.clone(),
                 verify.source.clone(),
-                reader,
                 to_look_up,
                 looked_up,
                 Arc::clone(&counts),
             ));
+            tasks.spawn(reading(env.clone(), readers, to_read, read));
             while let Some(chunk) = to_check.recv().await {
                 for checked in compare(api, chunk?).await? {
                     check(&checked);
@@ -279,10 +295,9 @@ where
         }
         Some(sample) => {
             let drawn = draw(api, &verify.source, sample, to_look_up, &counts).await?;
-            let mut reader = Some(reader);
+            let mut readers = readers;
             for chunk in drawn.chunks(CHUNK) {
-                let (back, read) = read_trees(env, reader.take(), chunk.to_vec()).await;
-                reader = back;
+                let read = readers.read(env, chunk.to_vec()).await;
                 for checked in compare(api, read?).await? {
                     check(&checked);
                 }
@@ -360,22 +375,17 @@ async fn look_up<A: RepoApi>(
         .collect())
 }
 
-/// The stage of a whole check: each chunk walked looked up in the map, and the commits
-/// mapped read from git, to `out` with their trees.
-async fn look_up_and_read<E: Env, A: RepoApi, Rd>(
-    env: E,
+/// The look-up of a whole check: each chunk walked looked up in the map, the commits mapped
+/// given to `out` with their changesets.
+async fn look_up_all<A: RepoApi>(
     api: A,
     source: SourceName,
-    reader: Rd,
     mut input: mpsc::Receiver<Staged<Vec<Oid>>>,
-    out: mpsc::Sender<Staged<Vec<(Oid, ChangesetId, Oid)>>>,
+    out: mpsc::Sender<Staged<Vec<(Oid, ChangesetId)>>>,
     counts: Arc<Counts>,
-) where
-    Rd: ObjectReader + Send + 'static,
-{
-    let mut reader = Some(reader);
+) {
     while let Some(chunk) = input.recv().await {
-        let read = async {
+        let mapped = async {
             let chunk = chunk?;
             counts
                 .walked
@@ -384,11 +394,31 @@ async fn look_up_and_read<E: Env, A: RepoApi, Rd>(
             counts
                 .mapped
                 .fetch_add(mapped.len() as u64, Ordering::AcqRel);
-            let (back, read) = read_trees(&env, reader.take(), mapped).await;
-            reader = back;
-            read
+            Ok(mapped)
         }
         .await;
+        let failed = mapped.is_err();
+        if out.send(mapped).await.is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// The reading of a whole check: the commits of each chunk mapped read from git, to `out`
+/// with their trees.
+async fn reading<E: Env, Rd>(
+    env: E,
+    mut readers: Readers<Rd>,
+    mut input: mpsc::Receiver<Staged<Vec<(Oid, ChangesetId)>>>,
+    out: mpsc::Sender<Staged<Vec<(Oid, ChangesetId, Oid)>>>,
+) where
+    Rd: ObjectReader + Send + 'static,
+{
+    while let Some(mapped) = input.recv().await {
+        let read = match mapped {
+            Ok(mapped) => readers.read(&env, mapped).await,
+            Err(error) => Err(error),
+        };
         let failed = read.is_err();
         if out.send(read).await.is_err() || failed {
             return;
@@ -435,27 +465,54 @@ async fn draw<A: RepoApi>(
         .collect())
 }
 
-/// Reads the commits of `mapped` from git through `reader`, on a blocking thread, each
-/// with the tree it names; gives the reader back, unless it was lost.
-async fn read_trees<E: Env, Rd>(
-    env: &E,
-    reader: Option<Rd>,
-    mapped: Vec<(Oid, ChangesetId)>,
-) -> (Option<Rd>, Staged<Vec<(Oid, ChangesetId, Oid)>>)
-where
-    Rd: ObjectReader + Send + 'static,
-{
-    let Some(mut reader) = reader else {
-        return (None, Err(Error::Stopped.into()));
-    };
-    if mapped.is_empty() {
-        return (Some(reader), Ok(Vec::new()));
+/// The readers of a check, each a process of git: a chunk of commits is shared between
+/// them, each part read on a blocking thread of its own.
+struct Readers<Rd> {
+    idle: Vec<Rd>,
+}
+
+impl<Rd: ObjectReader + Send + 'static> Readers<Rd> {
+    /// The commits of `mapped`, read from git, each with the tree it names, in order.
+    async fn read<E: Env>(
+        &mut self,
+        env: &E,
+        mapped: Vec<(Oid, ChangesetId)>,
+    ) -> Staged<Vec<(Oid, ChangesetId, Oid)>> {
+        if mapped.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.idle.is_empty() {
+            return Err(Error::Stopped.into());
+        }
+        let each = mapped.len().div_ceil(self.idle.len());
+        let mut parts: Vec<Vec<(Oid, ChangesetId)>> = Vec::new();
+        let mut rest = mapped.into_iter().peekable();
+        while rest.peek().is_some() {
+            parts.push(rest.by_ref().take(each).collect());
+        }
+        let readers: Vec<Rd> = self.idle.drain(..parts.len()).collect();
+        let jobs = parts.into_iter().zip(readers).map(|(part, mut reader)| {
+            env.blocking(move || {
+                let read = trees_of(&mut reader, part);
+                (reader, read)
+            })
+        });
+        let mut read = Vec::new();
+        let mut failed = None;
+        for (reader, part) in join_all(jobs).await {
+            self.idle.push(reader);
+            match part {
+                Ok(part) => read.extend(part),
+                Err(error) => {
+                    failed.get_or_insert(error);
+                }
+            }
+        }
+        match failed {
+            Some(error) => Err(error.into()),
+            None => Ok(read),
+        }
     }
-    env.blocking(move || {
-        let read = trees_of(&mut reader, mapped);
-        (Some(reader), read.map_err(VerifyError::from))
-    })
-    .await
 }
 
 /// The commits of `mapped`, read through `reader`, each with the tree it names.
