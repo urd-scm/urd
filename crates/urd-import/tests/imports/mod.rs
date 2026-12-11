@@ -150,6 +150,15 @@ pub async fn check_law<R: Repository, A: RepoApi>(
                 .unwrap();
             parents.push(convert::git_id(&parent).unwrap().unwrap());
         }
+        // The changeset's parents are the changesets of the commit's own, in order, a
+        // parent named twice kept once.
+        let mut own: Vec<Oid> = Vec::new();
+        for parent in parsed.parents() {
+            if !own.contains(parent) {
+                own.push(*parent);
+            }
+        }
+        assert_eq!(parents, own, "the parents of {commit}");
         let back = convert::git_commit(&read, tree, &parents).unwrap();
         assert_eq!(back, bytes, "the commit {commit} written back");
         assert_eq!(

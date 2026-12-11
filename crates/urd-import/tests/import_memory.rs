@@ -377,6 +377,37 @@ async fn a_blob_whose_bytes_have_another_id_fails_the_import_naming_the_commit_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_whose_bytes_have_another_id_fails_the_import() {
+    let (mut repo, commits) = line(3);
+    // The second commit, given the bytes of another commit with the same tree and parent.
+    let bytes = repo
+        .reader()
+        .unwrap()
+        .read_many([commits[1]], u64::MAX)
+        .next()
+        .unwrap()
+        .unwrap()
+        .1
+        .unwrap()
+        .bytes
+        .unwrap();
+    let mut other = bytes.clone();
+    other.extend_from_slice(b"and a line more\n");
+    repo.insert_under(commits[1], Kind::Commit, other.clone());
+    let api = memory_api().await;
+    match run(&repo, &api, of_all(&repo)).await {
+        Err(ImportError::Read(urd_import::error::Error::HashMismatch { id, found })) => {
+            assert_eq!(id, commits[1]);
+            assert_eq!(found, oid(Kind::Commit, &other).unwrap());
+        }
+        other => panic!("{other:?}"),
+    }
+    let end = end_state(&api, &source(), &commits).await;
+    assert_eq!(end.map[1].1, None, "a commit that lies is not mapped");
+    assert_eq!(end.refs, []);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tree_that_does_not_verify_fails_the_import_and_no_ref_is_made() {
     for keep_going in [false, true] {
         let (mut repo, commits) = line(4);
