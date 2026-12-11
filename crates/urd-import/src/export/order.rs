@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use urd_engine::{MAX_ITEMS, MAX_PAGE, RefName, RepoApi, Tag};
+use urd_engine::{MAX_ITEMS, MAX_PAGE, MAX_RANGE, RefName, RepoApi, Tag};
 use urd_git::oid::Oid;
 use urd_types::changeset::Changeset;
 use urd_types::id::ChangesetId;
@@ -92,8 +92,13 @@ impl Scope {
                 }
             }
         }
-        let include: Vec<ChangesetId> = pinned.iter().copied().collect();
-        let order = Order::walk(api, &include, &given).await?;
+        let heads: BTreeSet<ChangesetId> = refs.iter().map(|(_, head)| *head).collect();
+        let tagged: BTreeSet<ChangesetId> = tags
+            .iter()
+            .map(|(_, tag)| tag.changeset)
+            .filter(|changeset| !heads.contains(changeset))
+            .collect();
+        let order = Order::of(api, &heads, &tagged, &given).await?;
         let carrier = match (refs.first(), tags.first()) {
             (Some((out, _)), _) => {
                 stream_name(&[b"refs/heads/".as_slice(), out.branch.as_bytes()].concat())
@@ -122,6 +127,65 @@ pub(crate) fn stream_name(name: &[u8]) -> Option<urd_git::stream::RefName> {
 }
 
 impl Order {
+    /// The changesets the refs' heads `heads` and the tags' changesets `tagged` reach, but
+    /// those of `exclude` and their ancestors.
+    ///
+    /// The heads are walked first, then the tags they do not reach. A page of history is
+    /// read from the changesets still to come, all of them, those the walk starts from
+    /// among them: a thousand tags of old releases, waiting there from the first page to
+    /// the last, would be read again for every page. The changesets only the tags reach
+    /// are found first, a few: the walk of them stops at the changesets the first one
+    /// reached that they name, so that it does not go down the whole history again.
+    async fn of<A: RepoApi>(
+        api: &A,
+        heads: &BTreeSet<ChangesetId>,
+        tagged: &BTreeSet<ChangesetId>,
+        exclude: &[ChangesetId],
+    ) -> Result<Self, ExportError> {
+        let all = || heads.union(tagged).copied().collect::<Vec<_>>();
+        let heads_list: Vec<ChangesetId> = heads.iter().copied().collect();
+        if heads_list.is_empty() || tagged.is_empty() {
+            return Self::walk(api, &all(), exclude).await;
+        }
+        let mut first = Self::walk(api, &heads_list, exclude).await?;
+        let mut reached: Vec<ChangesetId> = first.items.iter().map(|(id, _)| *id).collect();
+        reached.sort_unstable();
+        let rest: Vec<ChangesetId> = tagged
+            .iter()
+            .filter(|changeset| reached.binary_search(changeset).is_err())
+            .copied()
+            .collect();
+        if rest.is_empty() {
+            return Ok(first);
+        }
+        let Some(boundary) = boundary(api, &rest, &reached, exclude).await? else {
+            return Self::walk(api, &all(), exclude).await;
+        };
+        let mut below = exclude.to_vec();
+        below.extend(boundary);
+        if below.len() > MAX_RANGE {
+            return Self::walk(api, &all(), exclude).await;
+        }
+        let second = Self::walk(api, &rest, &below).await?;
+        // The changesets of the first walk that those of the second name as parents have
+        // these children too; the second's are written after the first's.
+        for (parent, children) in second.outside {
+            if reached.binary_search(&parent).is_ok() {
+                if let Some((_, count)) = first.items.iter_mut().find(|(id, _)| *id == parent) {
+                    *count += children;
+                }
+            } else {
+                *first.outside.entry(parent).or_default() += children;
+            }
+        }
+        let mut items = second.items;
+        items.append(&mut first.items);
+        Ok(Self {
+            items,
+            outside: first.outside,
+        })
+    }
+
     /// The changesets of `include` and their ancestors, but those of `exclude` and their
     /// ancestors, as [`RepoApi::history`] gives them in pages: children first.
     async fn walk<A: RepoApi>(
@@ -162,6 +226,39 @@ impl Order {
             outside: pending,
         })
     }
+}
+
+/// The changesets of `reached` that the changesets only `rest` reaches name as parents:
+/// found by reading those, from `rest` down, a page at a time; `None` past
+/// [`MAX_RANGE`] of them, or of those found.
+async fn boundary<A: RepoApi>(
+    api: &A,
+    rest: &[ChangesetId],
+    reached: &[ChangesetId],
+    exclude: &[ChangesetId],
+) -> Result<Option<BTreeSet<ChangesetId>>, ExportError> {
+    let mut seen: BTreeSet<ChangesetId> = rest.iter().copied().collect();
+    let mut next: Vec<ChangesetId> = rest.to_vec();
+    let mut boundary = BTreeSet::new();
+    while !next.is_empty() {
+        let page: Vec<ChangesetId> = next.drain(..next.len().min(MAX_ITEMS)).collect();
+        for (id, changeset) in page.iter().zip(api.changesets(&page).await?) {
+            let Some(changeset) = changeset else {
+                return Err(ExportError::Api(urd_engine::Error::Unknown(*id)));
+            };
+            for parent in changeset.parents {
+                if reached.binary_search(&parent).is_ok() {
+                    boundary.insert(parent);
+                } else if !exclude.contains(&parent) && seen.insert(parent) {
+                    next.push(parent);
+                }
+            }
+        }
+        if seen.len() + boundary.len() > MAX_RANGE {
+            return Ok(None);
+        }
+    }
+    Ok(Some(boundary))
 }
 
 /// The id of the commit `changeset`, of id `id`, was imported from, if it was.
