@@ -21,6 +21,67 @@ use crate::{Options, StoreError};
 /// The most locations of the index kept in memory: about 4 MiB.
 pub(crate) const LOOKED_UP: usize = 1 << 16;
 
+/// The ids whose entries this session wrote, as a filter of fixed size (4 MiB): it may say
+/// that it holds an id it was never given, never that it lacks one it was given.
+///
+/// A session that rebuilds the index, or opens one that holds no entry, trusts only entries
+/// it wrote itself. So an id the filter lacks has no entry the store trusts, and a put of a
+/// new object, or a get of a missing one, asks nothing of the index, as before the first
+/// objects left memory. An id the filter holds by chance is looked up, as without it. The
+/// filter fills as the session writes: past some millions of ids it holds most ids by
+/// chance, and saves little, but costs no more memory.
+pub(crate) struct OwnIds {
+    bits: Vec<u64>,
+}
+
+impl OwnIds {
+    /// The bits of the filter.
+    const BITS: usize = 1 << 25;
+    /// The bits each id sets.
+    const PROBES: usize = 3;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            bits: vec![0; Self::BITS / 64],
+        }
+    }
+
+    /// The word and the bit of each probe of `id`: from its bytes, which are uniform, since
+    /// an id is a hash.
+    fn probes(id: &Hash) -> impl Iterator<Item = (usize, u64)> + '_ {
+        id.as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(Self::PROBES)
+            .map(|four| {
+                let bit =
+                    usize::try_from(u32::from_le_bytes(*four)).unwrap_or(0) & (Self::BITS - 1);
+                (bit / 64, 1 << (bit % 64))
+            })
+    }
+
+    pub(crate) fn insert(&mut self, id: &Hash) {
+        for (index, bit) in Self::probes(id) {
+            if let Some(word) = self.bits.get_mut(index) {
+                *word |= bit;
+            }
+        }
+    }
+
+    /// The bytes it takes.
+    #[cfg(feature = "counts")]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bits.len() * 8
+    }
+
+    /// Whether the filter may hold `id`: `false` only if it was never given.
+    pub(crate) fn may_hold(&self, id: &Hash) -> bool {
+        Self::probes(id)
+            .all(|(index, bit)| self.bits.get(index).is_some_and(|word| word & bit != 0))
+    }
+}
+
 /// Where the frame of an object is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Location {
@@ -141,6 +202,10 @@ pub(crate) struct State<E: Env> {
     /// object does, which the index names from then on. At most [`LOOKED_UP`]; emptied when
     /// full.
     pub(crate) looked_up: BTreeMap<Hash, Location>,
+    /// The ids whose entries this session wrote, once its first transaction committed, if
+    /// every entry the store trusts is one of them: a session that rebuilds the index, or
+    /// that opened one holding no entry.
+    pub(crate) own_ids: Option<OwnIds>,
     /// The frames waiting for their entries, in order, if the store writes an index.
     pub(crate) pending: VecDeque<Item>,
     /// The bytes of the frames in `pending`.
@@ -164,6 +229,7 @@ impl<E: Env> State<E> {
             indexed: 0,
             overlap: 0,
             looked_up: BTreeMap::new(),
+            own_ids: None,
             pending: VecDeque::new(),
             pending_bytes: 0,
             segments: BTreeMap::new(),
@@ -254,9 +320,25 @@ impl<E: Env> State<E> {
     /// leave memory, and the mark below which the index is trusted moves to the mark of
     /// `written`, together. The caller holds the lock across both, so that no reader finds
     /// an object gone from memory while the mark still excludes its entry.
-    pub(crate) fn committed(&mut self, items: &[Item], written: &index::State) {
+    /// If `own`, every entry the store trusts is one this session wrote: the ids of `items`
+    /// join the filter of its own ids, made at its first transaction.
+    pub(crate) fn committed(&mut self, items: &[Item], written: &index::State, own: bool) {
+        if own {
+            self.wrote(items);
+        }
         self.leave(items, true);
         self.lift(written);
+    }
+
+    /// The ids of `items`, whose entries this session wrote, or whose earlier copies the
+    /// index holds from this session, join the filter of its own ids, made if need be.
+    pub(crate) fn wrote(&mut self, items: &[Item]) {
+        let own = self.own_ids.get_or_insert_with(OwnIds::new);
+        for item in items {
+            if let Item::Frame { id, .. } = item {
+                own.insert(id);
+            }
+        }
     }
 
     /// The objects and foreign ids of `items` leave memory: the index holds each, below its

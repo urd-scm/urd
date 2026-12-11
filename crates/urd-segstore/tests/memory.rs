@@ -53,6 +53,8 @@ struct Meta {
     /// Whether a read started now answers [`SLOW_READ`] later. It reads at once: what it
     /// answers is what the store held when it started.
     slow_reads: Arc<AtomicBool>,
+    /// The reads of a single key so far.
+    reads: Arc<AtomicU64>,
 }
 
 impl Meta {
@@ -62,6 +64,7 @@ impl Meta {
             late: Duration::ZERO,
             left: Arc::new(AtomicI64::new(i64::MAX)),
             slow_reads: Arc::default(),
+            reads: Arc::default(),
         }
     }
 
@@ -99,6 +102,7 @@ impl MetaBackend for Meta {
     ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
         let read = self.inner.get(key);
         let slow = self.slow_reads.load(Ordering::SeqCst);
+        self.reads.fetch_add(1, Ordering::SeqCst);
         async move {
             let read = read.await;
             if slow {
@@ -1097,6 +1101,65 @@ fn a_location_read_while_a_later_copy_left_memory_is_not_kept() {
     });
 }
 
+// The filter of a session's own ids.
+
+/// Puts of new objects, gets of missing ones, and puts again, in a session that opened its
+/// index holding nothing, or holding an earlier session's objects; the reads of the index
+/// each makes, once objects left memory.
+fn own_ids(bug: Bug) -> Option<String> {
+    let options = Options::default().with_bug(bug);
+    wrong(40, DiskFaults::default(), move |machine| {
+        machine.run(move |env| async move {
+            let meta = Meta::over(&MemMeta::new());
+            let options = options.with_index(Index::new(meta.clone(), PREFIX));
+            let reads = || meta.reads.load(Ordering::SeqCst);
+            let objects: Vec<Object> = (0..300).map(|n| Object::numbered(n, 100)).collect();
+            // A new store: its index holds nothing.
+            let (store, _) = open(&env, options.clone()).await;
+            put_all(&store, &objects[..100]).await;
+            store.sync().await.unwrap();
+            assert_eq!(store.held().objects, 0);
+            let before = reads();
+            put_all(&store, &objects[100..200]).await;
+            check_gone(&store, &objects[200..210]).await;
+            assert_eq!(
+                reads(),
+                before,
+                "new objects, in a session that wrote every entry"
+            );
+            for object in &objects[..100] {
+                assert_eq!(object.put(&store).await.unwrap(), Put::AlreadyPresent);
+            }
+            assert!(
+                reads() >= before + 100,
+                "objects the session wrote are read"
+            );
+            store.close().await;
+            // The next session: the index holds the objects of the first.
+            let (store, _) = open(&env, options).await;
+            put_all(&store, &objects[200..250]).await;
+            store.sync().await.unwrap();
+            let before = reads();
+            put_all(&store, &objects[250..]).await;
+            assert!(
+                reads() >= before + 50,
+                "new objects, beside an earlier session's"
+            );
+            for object in &objects[..200] {
+                assert_eq!(object.put(&store).await.unwrap(), Put::AlreadyPresent);
+            }
+            check(&store, &objects).await;
+            assert_eq!(store.stats().objects, 300);
+            store.close().await;
+        });
+    })
+}
+
+#[test]
+fn a_session_that_wrote_every_entry_reads_no_index_for_a_new_object() {
+    assert_eq!(own_ids(Bug::None), None);
+}
+
 // The deliberate bugs.
 
 /// A check that a deliberate bug breaks: what it found wrong with stores that have this
@@ -1109,7 +1172,7 @@ fn a_few_sessions(bug: Bug) -> Option<String> {
 }
 
 /// Each bug of leaving memory, and the check that catches it.
-const BUGS: [(Bug, BugCheck); 12] = [
+const BUGS: [(Bug, BugCheck); 13] = [
     (Bug::LeaveBeforeCommit, found_while_entries_are_written),
     (Bug::MarkNotLifted, leaving_is_observable),
     (Bug::MarkNotLifted, a_few_sessions),
@@ -1122,6 +1185,7 @@ const BUGS: [(Bug, BugCheck); 12] = [
     (Bug::StaleAbsent, raced_put_counted_once),
     (Bug::IndexerTrustsOpenMark, raced_put_counted_once),
     (Bug::LookedUpKept, damaged_frame_replaced),
+    (Bug::OwnIdsOverOthers, own_ids),
 ];
 
 #[test]

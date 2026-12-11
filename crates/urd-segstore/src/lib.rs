@@ -208,6 +208,7 @@
 //!   - in a store that defers its syncs, the frames written since the last sync too: they
 //!     wait for a sync, or a seal, before they wait for the index;
 //!   - the locations the index gave, at most 65,536 (about 4 MiB);
+//!   - in a session that wrote every entry it trusts, the filter of their ids: 4 MiB;
 //!   - the ids held only in foreign frames, which wait for the index with their frames.
 //!
 //!   A store that writes no index keeps every object of the session in memory until it is
@@ -217,8 +218,12 @@
 //!   earlier session or of this one, reads the index, through its store; the location it
 //!   gives is kept in memory for the session, within the bound above. A put of such an
 //!   object reads and hashes its frame too.
-//! - Once the index holds anything, a put of a new object reads the index first, to find
-//!   it absent.
+//! - A put of a new object reads the index first, to find it absent, once the store
+//!   trusts any entry: in a session that opened with entries in the index, at every put.
+//!   A session that rebuilds the index, or opens it holding none, trusts only entries it
+//!   wrote itself: it keeps a filter of their ids, of fixed size, and reads the index only
+//!   for an id the filter may hold, about one in 30,000 new ids at 300,000 ids written, one
+//!   in 20 at 5,000,000.
 //! - The search after damage may checksum up to a whole frame at each false start of the
 //!   magic. It only runs after damage.
 //! - Every segment stays open, for reads.
@@ -442,6 +447,9 @@ pub enum Bug {
     /// A location the index gave stays in memory when a later copy of the object leaves
     /// memory for the index.
     LookedUpKept,
+    /// The store keeps the filter of the ids it wrote though the index held entries of an
+    /// earlier session, and takes an id the filter lacks for absent.
+    OwnIdsOverOthers,
 }
 
 /// What a put did.
@@ -479,7 +487,8 @@ pub struct Held {
     /// checked.
     pub checked_puts: u64,
     /// The bytes of all the entries above, each counted at its size, without what the maps
-    /// themselves take around them.
+    /// themselves take around them; and of the filter of the ids the session wrote, once
+    /// made (4 MiB).
     pub bytes: usize,
 }
 
@@ -753,9 +762,14 @@ impl<E: Env> SegStore<E> {
     /// mark moved past it, under the lock this reads the mark under, so the index answers
     /// for it.
     async fn lookup(&self, id: Hash) -> Result<(Lookup, Mark), StoreError> {
-        let (trusted, kept) = {
+        let (trusted, kept, not_written) = {
             let state = self.shared.state();
-            (state.trusted, state.looked_up.get(&id).copied())
+            let not_written = state.own_ids.as_ref().is_some_and(|own| !own.may_hold(&id));
+            (
+                state.trusted,
+                state.looked_up.get(&id).copied(),
+                not_written,
+            )
         };
         if let Some(location) = kept {
             return Ok((Lookup::At(location), trusted));
@@ -764,7 +778,8 @@ impl<E: Env> SegStore<E> {
         let Some(index) = &self.shared.index else {
             return Ok((Lookup::Absent, trusted));
         };
-        if trusted == Mark::NONE && !trust_any {
+        // Nothing trusted, or the session wrote every entry it trusts and never this id.
+        if (trusted == Mark::NONE || not_written) && !trust_any {
             return Ok((Lookup::Absent, trusted));
         }
         let found = match index.lookup(id).await.map_err(index_failed)? {
@@ -954,7 +969,8 @@ impl<E: Env> SegStore<E> {
                 .load(std::sync::atomic::Ordering::Relaxed),
             bytes: (state.objects.len() + state.looked_up.len()) * location
                 + state.foreign.len() * size_of::<Hash>()
-                + state.pending.len() * size_of::<state::Item>(),
+                + state.pending.len() * size_of::<state::Item>()
+                + state.own_ids.as_ref().map_or(0, state::OwnIds::bytes),
         }
     }
 
