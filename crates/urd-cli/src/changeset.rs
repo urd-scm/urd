@@ -6,7 +6,7 @@
 //! lowercase hex; a change id is written in its own letters, from `z` to `k`; bytes that are
 //! not text (the values of `extra`, a signature) are lowercase hex. Times are the
 //! milliseconds since the Unix epoch, with the offset the changeset recorded. After them, its
-//! names (see [`names`](crate::names)): the refs and the tags at it, in the order of names,
+//! names (see [`names`]): the refs and the tags at it, in the order of names,
 //! and the id in git of the commit it was imported from, `null` if it was not.
 //!
 //! For a person: the short id, then the refs and tags at it in parentheses (`(main, tag:
