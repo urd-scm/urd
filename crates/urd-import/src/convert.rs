@@ -576,7 +576,7 @@ fn no_one() -> Person {
 /// The person and the time of the line `line`, of `role`, read as git reads it. A time or a
 /// zone that does not fit Urd's fields fails, or with the configuration that keeps going,
 /// takes the nearest value.
-fn person(
+pub(crate) fn person(
     line: &[u8],
     role: Role,
     config: Config,

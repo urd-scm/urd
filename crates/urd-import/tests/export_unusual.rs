@@ -568,3 +568,74 @@ async fn what_the_stream_carries_comes_back_exact() {
     fast_import(&scratch, &target, &stream);
     check_law(&scratch, &target, &report, &each);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_whose_second_parent_differs_and_a_tagger_written_as_the_stream_carries_it() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = scratch.path("merge.git");
+    let output = scratch
+        .git()
+        .args(["init", "-q", "--bare"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let blob = put(&scratch, &repo, &[(Kind::Blob, b"one\n".to_vec())])[0];
+    let tree_id = put(
+        &scratch,
+        &repo,
+        &[(Kind::Tree, tree(&[("100644", b"a", blob)]))],
+    )[0];
+    // A root that comes back exact; a child of it that can't (a merged tag); a merge of
+    // the two, the exact one first.
+    let root = put(
+        &scratch,
+        &repo,
+        &[(Kind::Commit, commit(tree_id, None, PEOPLE, "", "root\n"))],
+    )[0];
+    let side = put(
+        &scratch,
+        &repo,
+        &[(
+            Kind::Commit,
+            commit(tree_id, Some(root), PEOPLE, MERGETAG, "side\n"),
+        )],
+    )[0];
+    let merge = format!("tree {tree_id}\nparent {root}\nparent {side}\n{PEOPLE}\nmerge\n");
+    let merge = put(&scratch, &repo, &[(Kind::Commit, merge.into_bytes())])[0];
+    // A tag whose tagger has no space before its email: the stream writes the closest line
+    // it carries, never none.
+    let tag = format!(
+        "object {root}\ntype commit\ntag v1\ntagger T Agger<t@example.com> 1600000000 +0000\n\na tag\n"
+    );
+    let tag = put(&scratch, &repo, &[(Kind::Tag, tag.into_bytes())])[0];
+    let updates = format!("create refs/heads/main {merge}\ncreate refs/tags/v1 {tag}\n");
+    scratch.ok_in(&repo, &["update-ref", "--stdin"], updates.as_bytes());
+    scratch.ok_in(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"], b"");
+
+    let api = imported(&repo, Config::default()).await;
+    let export = everything_as_in(&api, &repo).await;
+    let (stream, report, each) = stream_of(&api, &export).await;
+    let of = |id: Oid| each.iter().find(|c| c.original == Some(id)).unwrap();
+    assert_eq!(of(root).reason, None);
+    assert_eq!(of(side).reason, Some(Reason::Header(b"mergetag".to_vec())));
+    // The merge differs because of its second parent: that is its reason.
+    assert_eq!(of(merge).reason, Some(Reason::Parent(of(side).changeset)));
+
+    assert_eq!(report.tags.len(), 1);
+    // Such a line makes the tag irregular; it is written all the same, with that tagger.
+    assert_eq!(report.tags[0].reason, Some(TagReason::Irregular));
+    let taggers: Vec<&[u8]> = stream
+        .split(|&b| b == b'\n')
+        .filter(|line| line.starts_with(b"tagger "))
+        .collect();
+    assert_eq!(
+        taggers,
+        [b"tagger T Agger <t@example.com> 1600000000 +0000".as_slice()]
+    );
+    let target = scratch.path("target.git");
+    fast_import(&scratch, &target, &stream);
+    check_law(&scratch, &target, &report, &each);
+}

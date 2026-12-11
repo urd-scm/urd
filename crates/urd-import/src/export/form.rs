@@ -36,6 +36,7 @@ use urd_types::cbor::{self, Value};
 use urd_types::changeset::{Changeset, Person, Timestamp};
 
 use super::report::{Reason, TagReason};
+use crate::config::Config;
 use crate::convert::{self, GitCommitError, INNER, RAW, Role, SHA1};
 
 /// What can't be read of a changeset or a tag to write it.
@@ -515,28 +516,23 @@ fn layer(name: &RefName, bytes: &[u8]) -> Result<TagLayer, FormError> {
     })
 }
 
-/// The closest person the stream carries to a line it does not carry as it is.
+/// The closest person the stream carries to a line it does not carry as it is: the line
+/// read as the import reads a person, as git does (the name before the first `<`, the email
+/// up to the `>` after it, then the time and the zone where they can be read), a time that
+/// does not fit taking the nearest value.
 fn closest(line: &[u8]) -> Ident {
-    let parsed = urd_git::person::Person::parse(line).ok();
-    let (name, email, seconds, minutes) = match &parsed {
-        Some(person) => (
-            String::from_utf8_lossy(person.name()).into_owned(),
-            String::from_utf8_lossy(person.email()).into_owned(),
-            person.seconds(),
-            person.minutes_east(),
-        ),
-        None => (
-            String::from_utf8_lossy(line).into_owned(),
-            String::new(),
-            0,
-            0,
-        ),
-    };
-    from_fields(
-        &Person { name, email },
-        Timestamp {
-            millis: seconds.saturating_mul(1000),
-            offset_minutes: i16::try_from(minutes).unwrap_or(0),
-        },
-    )
+    let (person, time) =
+        convert::person(line, Role::Tagger, Config::keep_going()).unwrap_or_else(|_| {
+            // Keeping going, the reading does not fail; were it to, nothing of the line.
+            let nobody = Person {
+                name: String::new(),
+                email: String::new(),
+            };
+            let epoch = Timestamp {
+                millis: 0,
+                offset_minutes: 0,
+            };
+            (nobody, epoch)
+        });
+    from_fields(&person, time)
 }
