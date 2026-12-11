@@ -6,10 +6,16 @@
 //! ```
 //!
 //! - **Ten files in five directories** of a tree of 10,000 files (100 directories of 100,
-//!   two levels), the first parent's derived: the question, against `git write-tree` after
-//!   `git update-index` of the same ten files in an index whose other trees git keeps.
+//!   two levels), the first parent's derived by another engine: the question, asked of an
+//!   engine that holds nothing yet, against `git write-tree` after `git update-index` of
+//!   the same ten files in an index whose other trees git keeps.
 //! - **A line of 1,000 changesets** of one changed file each, on that tree, derived in one
-//!   call.
+//!   call; and the same line with one question per changeset, in order, beside `git
+//!   fast-import` of the same commits.
+//! - **The shape of git.git**: a root of 563 files, a directory of 1,204 and one of 292; a
+//!   line of 1,000 changesets that each change one file in each of the three, one question
+//!   per changeset, beside `git fast-import` of the same commits; with the time SHA-1 takes
+//!   over git's trees of the three directories.
 //! - **The first changeset of a tree of 70,000 files** (700 directories of 100), nothing
 //!   derived: the question, against `git write-tree` of a new index of the same files.
 //!
@@ -118,6 +124,13 @@ async fn urd_repo(dir: PathBuf) -> (Local<RealEnv>, impl RepoApi + use<>) {
     (local, engine)
 }
 
+/// Another engine over the repository `local`, which holds nothing yet.
+async fn fresh_engine(local: &Local<RealEnv>) -> impl RepoApi + use<> {
+    Engine::open(RealEnv::new(), local.clone(), local.meta().clone())
+        .await
+        .unwrap()
+}
+
 /// A bare repository of git, and git on it with nothing of the machine's configuration.
 struct Git {
     dir: PathBuf,
@@ -208,6 +221,56 @@ impl Git {
         let out = self.run(&["write-tree"], b"");
         let time = start.elapsed();
         (time, Oid::from_hex(out.trim_ascii()).unwrap())
+    }
+
+    /// `git fast-import` of `commits` on the branch `main`, each the files it writes, the
+    /// first on `parent` if one is given: its time, and the tree of each commit.
+    fn import(
+        &self,
+        parent: Option<&str>,
+        commits: &[Vec<(String, Vec<u8>)>],
+    ) -> (Duration, Vec<Oid>) {
+        let mut stream = Vec::new();
+        for (n, files) in commits.iter().enumerate() {
+            stream.extend_from_slice(
+                format!(
+                    "commit refs/heads/main\nmark :{}\ncommitter A <a@b> {} +0000\ndata 0\n",
+                    n + 1,
+                    1_700_000_000 + n
+                )
+                .as_bytes(),
+            );
+            if n == 0
+                && let Some(parent) = parent
+            {
+                stream.extend_from_slice(format!("from {parent}\n").as_bytes());
+            }
+            for (path, bytes) in files {
+                stream.extend_from_slice(format!("M 100644 inline {path}\n").as_bytes());
+                stream.extend_from_slice(format!("data {}\n", bytes.len()).as_bytes());
+                stream.extend_from_slice(bytes);
+                stream.push(b'\n');
+            }
+            stream.push(b'\n');
+        }
+        let start = Instant::now();
+        self.run(&["fast-import", "--quiet", "--force"], &stream);
+        let time = start.elapsed();
+        let range = format!("-{}", commits.len());
+        let out = self.run(&["log", &range, "--format=%T", "main"], b"");
+        let mut trees: Vec<Oid> = out
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| Oid::from_hex(line).unwrap())
+            .collect();
+        trees.reverse();
+        (time, trees)
+    }
+
+    /// The id of the commit at the tip of `main`.
+    fn tip(&self) -> String {
+        let out = self.run(&["rev-parse", "main"], b"");
+        String::from_utf8(out.trim_ascii().to_vec()).unwrap()
     }
 }
 
@@ -322,8 +385,10 @@ fn ten_files_in_five_directories_beside_git_write_tree() {
                 let child =
                     put_changeset(&engine, &[tip], &files, i64::try_from(version).unwrap()).await;
                 local.barrier().await.unwrap();
+                // Asked of an engine that holds nothing: what it needs is read.
+                let cold = fresh_engine(&local).await;
                 let start = Instant::now();
-                let id = engine.git_tree(child).await.unwrap().unwrap();
+                let id = cold.git_tree(child).await.unwrap().unwrap();
                 let derived = start.elapsed();
                 let start = Instant::now();
                 local.barrier().await.unwrap();
@@ -382,19 +447,42 @@ fn ten_files_in_five_directories_beside_git_write_tree() {
 
 /// 1,000 changesets of one file each on a line from `tip`, made known through `engine`,
 /// their git trees not derived; gives the last.
-async fn line<A: RepoApi>(engine: &A, mut tip: ChangesetId, version: u64) -> ChangesetId {
+async fn line<A: RepoApi>(engine: &A, tip: ChangesetId, version: u64) -> ChangesetId {
+    let line = line_of(engine, tip, &one_file_each(version)).await;
+    *line.last().unwrap()
+}
+
+/// The files each changeset of a line of 1,000 writes, on the tree of 10,000 files: one
+/// each.
+fn one_file_each(version: u64) -> Vec<Vec<(String, Vec<u8>)>> {
+    (0..1_000_u64)
+        .map(|i| {
+            let n = (i * 7_919 + version) % 10_000;
+            vec![(file(n), bytes(version * 10_000 + i, n))]
+        })
+        .collect()
+}
+
+/// A line of changesets from `tip`, each writing the files `commits` gives it, made known
+/// through `engine`, their git trees not derived; gives them in order.
+async fn line_of<A: RepoApi>(
+    engine: &A,
+    mut tip: ChangesetId,
+    commits: &[Vec<(String, Vec<u8>)>],
+) -> Vec<ChangesetId> {
     let mut batch = Vec::new();
-    for i in 0..1_000_u64 {
-        let n = (i * 7_919 + version) % 10_000;
-        let contents = bytes(version * 10_000 + i, n);
-        engine.put_contents(vec![contents.clone()]).await.unwrap();
-        let made = changeset(
-            &[tip],
-            [(path(&file(n)), write(&contents))].into(),
-            i64::try_from(version * 10_000 + i).unwrap(),
-        );
+    let mut ids = Vec::new();
+    for files in commits {
+        let contents: Vec<Vec<u8>> = files.iter().map(|(_, bytes)| bytes.clone()).collect();
+        engine.put_contents(contents).await.unwrap();
+        let changes = files
+            .iter()
+            .map(|(text, bytes)| (path(text), write(bytes)))
+            .collect();
+        let made = changeset(&[tip], changes, i64::try_from(ids.len()).unwrap());
         let (bytes, id) = encoded(&made);
         batch.push(bytes);
+        ids.push(id);
         tip = id;
         if batch.len() == 100 {
             engine
@@ -403,7 +491,10 @@ async fn line<A: RepoApi>(engine: &A, mut tip: ChangesetId, version: u64) -> Cha
                 .unwrap();
         }
     }
-    tip
+    if !batch.is_empty() {
+        engine.put_changesets(batch).await.unwrap();
+    }
+    ids
 }
 
 #[test]
@@ -490,6 +581,224 @@ fn a_line_of_1000_changesets_derived_in_one_call() {
     );
     runtime.block_on(local.close()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Asks `engine` git's tree of each of `ids`, one question each, in order, and checks the
+/// last against `last`: the time per question.
+async fn one_call_each<A: RepoApi>(engine: &A, ids: &[ChangesetId], last: Oid) -> Duration {
+    let start = Instant::now();
+    let mut id = None;
+    for &changeset in ids {
+        id = Some(engine.git_tree(changeset).await.unwrap().unwrap());
+    }
+    let time = start.elapsed();
+    assert_eq!(id, Some(last), "the same tree as git's");
+    time / u32::try_from(ids.len()).unwrap()
+}
+
+/// Runs a line of 1,000 changesets on the base `files`, made by `commits(version)`, in Urd
+/// and in git, each run in turns: Urd's time per question of git's tree, one per changeset,
+/// and git's time per commit of `git fast-import`. Prints each run as `what` says, and
+/// returns the medians, with the files of the last tip.
+fn line_beside_git(
+    what: &str,
+    files: &[(String, Vec<u8>)],
+    commits: impl Fn(u64) -> Vec<Vec<(String, Vec<u8>)>>,
+) -> (Duration, Duration, BTreeMap<String, Vec<u8>>) {
+    let dir = folder(&format!("tree-id-{what}"));
+    let runtime = runtime();
+    let (local, engine) = runtime.block_on(urd_repo(dir.join("urd")));
+    let git = Git::new(&dir);
+    let urd_files: Vec<(RepoPath, Vec<u8>)> = files
+        .iter()
+        .map(|(text, bytes)| (path(text), bytes.clone()))
+        .collect();
+    let mut tip = runtime.block_on(async {
+        let first = put_changeset(&engine, &[], &urd_files, 0).await;
+        engine.git_tree(first).await.unwrap().unwrap();
+        local.barrier().await.unwrap();
+        first
+    });
+    git.import(None, &[files.to_vec()]);
+    let mut now: BTreeMap<String, Vec<u8>> = files.iter().cloned().collect();
+    let (mut urd_times, mut git_times) = (Vec::new(), Vec::new());
+    for run in 0..runs() {
+        let version = 1 + run as u64;
+        let line = commits(version);
+        let parent = git.tip();
+        let in_git = || git.import(Some(&parent), &line);
+        let urd = |git_last: Oid| {
+            runtime.block_on(async {
+                let ids = line_of(&engine, tip, &line).await;
+                local.barrier().await.unwrap();
+                let each = one_call_each(&engine, &ids, git_last).await;
+                local.barrier().await.unwrap();
+                (each, *ids.last().unwrap())
+            })
+        };
+        // In turns: Urd first in even runs, git first in odd ones. Urd's answer is checked
+        // against git's, so git's tree is computed first, untimed, when Urd goes first.
+        let ((each, last), git_each) = if run % 2 == 0 {
+            let expected = {
+                let mut files = now.clone();
+                for commit in &line {
+                    files.extend(commit.iter().cloned());
+                }
+                tree_of(&files)
+            };
+            let urd = urd(expected);
+            let (time, _) = in_git();
+            (urd, time / 1_000)
+        } else {
+            let (time, trees) = in_git();
+            (urd(*trees.last().unwrap()), time / 1_000)
+        };
+        for commit in &line {
+            now.extend(commit.iter().cloned());
+        }
+        println!(
+            "run {run}: urd {:.3} ms per changeset, git fast-import {:.3} ms per commit; \
+             load {}",
+            ms(each),
+            ms(git_each),
+            load()
+        );
+        urd_times.push(each);
+        git_times.push(git_each);
+        tip = last;
+    }
+    runtime.block_on(local.close()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (median(urd_times), median(git_times), now)
+}
+
+/// Git's tree of `files`, each a regular file, built here with `urd-git`.
+fn tree_of(files: &BTreeMap<String, Vec<u8>>) -> Oid {
+    trees_of(files)[""]
+}
+
+/// Git's tree of every directory of `files`, by path (`""` for the root), and the bytes of
+/// each.
+fn trees_with_bytes(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, (Oid, Vec<u8>)> {
+    use urd_git::oid::{Kind, oid};
+    use urd_git::tree::{self, Entry};
+
+    let mut dirs: BTreeMap<String, Vec<(Vec<u8>, Vec<u8>, Oid)>> = BTreeMap::new();
+    for (path, bytes) in files {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        dirs.entry(dir.to_owned()).or_default().push((
+            b"100644".to_vec(),
+            name.as_bytes().to_vec(),
+            git_id(bytes),
+        ));
+        // Every directory above, so that each is listed even with no file of its own.
+        let mut above = dir;
+        while !above.is_empty() {
+            let parent = above.rsplit_once('/').map_or("", |(parent, _)| parent);
+            dirs.entry(parent.to_owned()).or_default();
+            above = parent;
+        }
+    }
+    let mut done: BTreeMap<String, (Oid, Vec<u8>)> = BTreeMap::new();
+    // The deepest first: a directory's path is longer than its parent's.
+    let mut order: Vec<String> = dirs.keys().cloned().collect();
+    order.sort_by_key(|dir| {
+        std::cmp::Reverse(dir.matches('/').count() + usize::from(!dir.is_empty()))
+    });
+    for dir in order {
+        let mut listed = dirs[&dir].clone();
+        for (inner, (id, _)) in &done {
+            let parent = inner.rsplit_once('/').map_or("", |(parent, _)| parent);
+            if parent == dir && !inner.is_empty() {
+                let name = inner
+                    .rsplit_once('/')
+                    .map_or(inner.as_str(), |(_, name)| name);
+                listed.push((b"40000".to_vec(), name.as_bytes().to_vec(), *id));
+            }
+        }
+        let mut entries: Vec<Entry<'_>> = listed
+            .iter()
+            .map(|(mode, name, id)| Entry::new(mode, name, *id).unwrap())
+            .collect();
+        entries.sort_by(tree::order);
+        let bytes = tree::write(&entries);
+        let id = oid(Kind::Tree, &bytes).unwrap();
+        done.insert(dir, (id, bytes));
+    }
+    done
+}
+
+/// Git's tree of every directory of `files`, by path.
+fn trees_of(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Oid> {
+    trees_with_bytes(files)
+        .into_iter()
+        .map(|(dir, (id, _))| (dir, id))
+        .collect()
+}
+
+#[test]
+#[ignore = "a measurement on a real disk, run by hand in release"]
+fn a_line_of_1000_changesets_one_call_each_beside_git_fast_import() {
+    let files: Vec<(String, Vec<u8>)> = (0..10_000).map(|n| (file(n), bytes(0, n))).collect();
+    let (urd, git, _) = line_beside_git("line-each", &files, one_file_each);
+    println!(
+        "a line of 1,000 changesets, one question each, medians: urd {:.3} ms per changeset, \
+         git fast-import {:.3} ms per commit",
+        ms(urd),
+        ms(git)
+    );
+}
+
+/// The files of the shape of git.git: 563 at the root, 1,204 in `t` and 292 in
+/// `Documentation`, numbered from 0 in that order.
+fn git_shape(n: u64) -> String {
+    match n {
+        0..563 => format!("r{n:03}"),
+        563..1_767 => format!("t/t{:04}", n - 563),
+        _ => format!("Documentation/d{:03}", n - 1_767),
+    }
+}
+
+/// The files each changeset of a line of 1,000 writes, in the shape of git.git: one in each
+/// of the three directories.
+fn three_files_each(version: u64) -> Vec<Vec<(String, Vec<u8>)>> {
+    (0..1_000_u64)
+        .map(|i| {
+            [i % 563, 563 + (i * 7) % 1_204, 1_767 + (i * 13) % 292]
+                .into_iter()
+                .map(|n| (git_shape(n), bytes(version * 10_000 + i, n)))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "a measurement on a real disk, run by hand in release"]
+fn a_line_of_1000_changesets_in_the_shape_of_git_git_beside_git_fast_import() {
+    let files: Vec<(String, Vec<u8>)> = (0..2_059).map(|n| (git_shape(n), bytes(0, n))).collect();
+    let (urd, git, tip) = line_beside_git("git-shape", &files, three_files_each);
+
+    // SHA-1, with its detection of collision attacks, over git's trees of the three
+    // directories of the last tip: what each changeset can't avoid.
+    let trees = trees_with_bytes(&tip);
+    let total: usize = trees.values().map(|(_, bytes)| bytes.len()).sum();
+    let mut times = Vec::new();
+    for _ in 0..200 {
+        let start = Instant::now();
+        for (_, bytes) in trees.values() {
+            std::hint::black_box(urd_git::oid::oid(urd_git::oid::Kind::Tree, bytes).unwrap());
+        }
+        times.push(start.elapsed());
+    }
+    let sha1 = median(times);
+    println!(
+        "the shape of git.git, medians: urd {:.3} ms per changeset, git fast-import {:.3} ms \
+         per commit; SHA-1 of the three trees ({total} bytes) {:.3} ms, {:.0}% of urd's",
+        ms(urd),
+        ms(git),
+        ms(sha1),
+        100.0 * sha1.as_secs_f64() / urd.as_secs_f64()
+    );
 }
 
 #[test]
