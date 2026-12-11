@@ -13,8 +13,10 @@
 //! - opening never fails, unless the disk had faults meanwhile;
 //! - opening reports no new damage unless, since the last opening, a byte was flipped or
 //!   a crash kept any subset of the writes. Only new damaged ranges count: damage once
-//!   reported is reported again at each opening, as it is, since a damaged segment is
-//!   sealed and never written again;
+//!   reported is reported again at each opening that scans it, within the range first
+//!   reported, since a damaged segment is sealed and never written again (an opening that
+//!   scans from a mark past the first damaged frame, its header read alone, reports the
+//!   header's damage without the frames that followed it);
 //! - opening scans exactly what follows the mark it reports, and nothing before it;
 //! - after a clean close, opening scans nothing;
 //! - opening trusts the index, after any crash, unless the index was lost, a byte was
@@ -312,10 +314,17 @@ impl Log {
         self.index_lost = false;
         self.flipped_since = false;
         self.closed_cleanly = false;
+        let seen = |damage: &Damage| {
+            self.damage_seen.iter().any(|seen| {
+                seen.segment == damage.segment
+                    && seen.offset <= damage.offset
+                    && damage.offset + damage.len <= seen.offset + seen.len
+            })
+        };
         let new: Vec<Damage> = report
             .damaged
             .iter()
-            .filter(|damage| !self.damage_seen.contains(damage))
+            .filter(|damage| !seen(damage))
             .copied()
             .collect();
         if !new.is_empty() && !self.damage_expected && !self.damage_unseen {
