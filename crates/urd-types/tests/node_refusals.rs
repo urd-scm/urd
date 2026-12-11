@@ -5,6 +5,8 @@
 //! - map keys out of order, or a key twice, in a node and in a file change;
 //! - a name or a path twice, names or paths out of order;
 //! - a node too large, a cut that comes before the last item, a root with too few pointers.
+//! - a list inside an item with more elements than its shape, though what follows reads as
+//!   the next item; an entry and a pointer in one node, in either order.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
@@ -410,4 +412,46 @@ fn a_root_with_too_few_pointers_is_refused() {
             Err(ObjectError::Shard(ShardError::TooFewPointers))
         );
     }
+}
+
+// What an item holds is read by its shape: what follows it is never taken for the next item.
+
+#[test]
+fn a_copy_source_of_three_elements_is_refused_though_the_third_reads_as_the_next_change() {
+    // A change of `a`, copied from `c`, then the deletion of `b`.
+    let change = "82 6161 a4 00 5820 {22*32} 01 05 02 00 03";
+    let next = "82 6162 a0";
+    assert!(
+        list(&format!(
+            "11 01 a1 00 82 {change} 82 6163 5820 {{01*32}} {next}"
+        ))
+        .is_ok()
+    );
+    // The source says it has three elements, and the deletion of `b` is its third: read as
+    // its first two, the deletion would be read as the second change, and the bytes, which
+    // are not even one CBOR value, would be a second encoding of the list above.
+    let refused = format!("11 01 a1 00 82 {change} 83 6163 5820 {{01*32}} {next}");
+    assert_eq!(
+        list(&refused).unwrap_err(),
+        ObjectError::Malformed("copy source")
+    );
+}
+
+#[test]
+fn an_entry_and_a_pointer_in_one_node_are_refused_in_either_order() {
+    let entry = "84 6161 00 5820 {22*32} 05";
+    let pointer = "88 6162 04 5820 {33*32} 01 00 05 01 182b";
+    assert!(root(&format!("20 01 a1 00 81 {entry}")).is_ok());
+    // An entry, then a pointer: at level 0, the pointer is refused, never left out.
+    assert_eq!(
+        root(&format!("20 01 a1 00 82 {entry} {pointer}")).unwrap_err(),
+        ObjectError::Shard(ShardError::PointerAtLevelZero)
+    );
+    // A pointer, then an entry, at level 1: the entry is refused.
+    let pointer = "88 6161 04 5820 {33*32} 01 00 05 01 182b";
+    let entry = "84 6162 00 5820 {22*32} 05";
+    assert_eq!(
+        shard(&format!("21 01 a2 00 82 {pointer} {entry} 01 01")).unwrap_err(),
+        ObjectError::Shard(ShardError::EntryAboveLevelZero)
+    );
 }
