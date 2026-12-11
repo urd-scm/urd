@@ -170,8 +170,7 @@ pub fn propose(references: &[Reference], head: &Head) -> Proposal {
                 by: named
                     .iter()
                     .find(|named| named.name == name)
-                    .map(|named| named.reference.name.clone())
-                    .unwrap_or_default(),
+                    .map_or_else(Vec::new, |named| named.reference.name.clone()),
             })
         } else {
             clash(taken, &name).map(|with| Unnamed::Clash { with })
