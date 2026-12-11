@@ -86,8 +86,14 @@ async fn the_walk_end_and_each_durable_batch_are_told() {
         let mut last = Progress::default();
         for (progress, barriers) in &told {
             assert!(progress.commits.walked >= last.commits.walked, "{told:?}");
-            assert!(progress.commits.imported >= last.commits.imported, "{told:?}");
-            assert!(progress.commits.verified >= last.commits.verified, "{told:?}");
+            assert!(
+                progress.commits.imported >= last.commits.imported,
+                "{told:?}"
+            );
+            assert!(
+                progress.commits.verified >= last.commits.verified,
+                "{told:?}"
+            );
             assert!(progress.elapsed >= last.elapsed, "{told:?}");
             assert!(progress.walked_all || !last.walked_all, "{told:?}");
             if progress.batches == last.batches {
@@ -103,7 +109,7 @@ async fn the_walk_end_and_each_durable_batch_are_told() {
                     progress.batches
                 );
                 assert!(
-                    progress.commits.imported >= (progress.batches - 1) * batch as u64 + 1
+                    progress.commits.imported > (progress.batches - 1) * batch as u64
                         && progress.commits.imported <= progress.batches * batch as u64,
                     "{told:?}"
                 );

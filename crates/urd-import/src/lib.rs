@@ -76,6 +76,11 @@
 //! out of Urd's range) fails the conversion by default, naming the commit; the configuration
 //! may keep going instead, and each case then says what it becomes.
 //!
+//! # Checking an import again
+//!
+//! [`verify`] asks again, later, what the import asked of each commit as it recorded it:
+//! whether the changeset the map names for a commit gives git's id of the commit's tree.
+//!
 //! # The way out
 //!
 //! [`export`] writes a history back out, as the stream that `git fast-import` and every
@@ -97,3 +102,4 @@ mod peel;
 pub mod pipeline;
 mod process;
 pub mod source;
+pub mod verify;

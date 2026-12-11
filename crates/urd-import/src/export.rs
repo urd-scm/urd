@@ -88,7 +88,7 @@
 
 mod contents;
 mod form;
-mod join;
+pub(crate) mod join;
 mod keys;
 mod order;
 mod predict;
