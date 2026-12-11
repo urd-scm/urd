@@ -34,6 +34,7 @@ urd-store = { path = "crates/urd-store" }
 urd-types = { path = "crates/urd-types" }
 winapi-util = "0.1.11"
 winreg = "0.56.0"
+zstd = { version = "0.14.5", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -54,4 +55,9 @@ panic = "warn"
 # The tests of urd-meta run redb at every step: unoptimized, one of its commits takes
 # milliseconds. Its debug assertions stay on.
 [profile.dev.package.redb]
+opt-level = 3
+
+# Every put and get of the tests compresses or decompresses: zstd's C library, built
+# unoptimized, would be several times slower.
+[profile.dev.package.zstd-sys]
 opt-level = 3

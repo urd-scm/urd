@@ -8,12 +8,23 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Payloads of frames compressed with zstd: made (`frame::compress`) and read back
+# (`Frame::unpack`). It builds zstd's C library, so the crates that need no compressed
+# frame do without it.
+zstd = ["dep:zstd"]
+
 [dependencies]
 blake3.workspace = true
 crc32c.workspace = true
+zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
+# The tests can always read compressed frames, whatever features the build asks for; and
+# check what they make with zstd itself.
+urd-types = { path = ".", features = ["zstd"] }
+zstd.workspace = true
 
 [lints]
 workspace = true
