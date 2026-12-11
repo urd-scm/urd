@@ -36,33 +36,36 @@
 //!
 //! A repository that defers durability to a barrier answers its writes once applied; the
 //! caller gives the import its [`Barrier`]. A batch is [`Import::batch`] commits, at most
-//! [`MAX_ENTRIES`]: its changesets are put, verified and mapped,
-//! then one barrier makes it durable. So after a crash the repository is as the last barrier
-//! left it: a map entry never names a changeset that is not durable, and a batch done again
-//! writes nothing twice, as every put is idempotent.
+//! [`MAX_ENTRIES`]: its changesets are put, verified and mapped, then one barrier makes it
+//! durable. So after a crash the repository is as the last barrier left it: a map entry
+//! never names a changeset that is not durable, and a batch done again writes nothing
+//! twice, as every put is idempotent.
 //!
 //! The changesets of a batch are put only once the batch before it is durable: at a crash,
 //! at most one batch of changesets is lost, and done again.
 //!
 //! # What runs where
 //!
-//! Five tasks, joined by bounded queues, and the readers on the threads of
-//! [`Env::blocking`]:
+//! Tasks joined by bounded queues, and the readers on the threads of [`Env::blocking`]:
 //!
 //! - the **walk** reads the walk of git a thousand commits at a time and looks them up in
 //!   the map;
-//! - the **reading** gives the commits to the readers in runs of a few, as many runs at once
-//!   as twice the readers, and takes their changes back in order;
-//! - the **contents** take the commits in groups, look their new blobs up, and have the
-//!   readers read those not stored, then store them, as many jobs at once as twice the
-//!   readers;
-//! - the **conversion** makes each changeset, in order, and gathers them in batches;
-//! - the **finish** puts, verifies, maps and makes each batch durable.
+//! - the **reading** gives the commits to the readers in runs of sixteen, as many runs at
+//!   once as twice the readers, and takes their changes back in order; queued after it, at
+//!   most 256 commits;
+//! - the **contents** take the commits in groups of at most 64, look their new blobs up,
+//!   and have jobs read those not stored and store them, as many jobs at once as twice the
+//!   readers, each reading at most 256 blobs or 16 MiB; queued after it, at most 256
+//!   commits;
+//! - the **conversion** makes each changeset, in order, and gathers them in batches; at
+//!   most one batch waits after it;
+//! - the **finish** puts each batch in runs of 64 changesets, while a task of its own
+//!   verifies each run put; then maps the batch and makes it durable.
 //!
 //! So reading runs ahead of the conversion, the contents of the next commits are read and
-//! stored while the current ones are converted, and a batch is put and verified while the
-//! next is converted. Each queue is bounded, so what is held does not grow with the
-//! history: see [`Held`] for what is counted.
+//! stored while the current ones are converted, a batch is put and verified while the next
+//! is converted, and a run is verified while the next is put. Each queue is bounded, so
+//! what is held does not grow with the history: see [`Held`] for what is counted.
 //!
 //! # Memory
 //!
