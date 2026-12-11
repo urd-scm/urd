@@ -449,6 +449,8 @@ pub struct Log {
     pub has: usize,
     /// The records read.
     pub records: usize,
+    /// The calls that read records: a read of one, or a read of many.
+    pub record_calls: usize,
     /// The records written.
     pub set_records: usize,
     /// The keys of the records read, in order.
@@ -617,9 +619,24 @@ impl<B: ObjectBackend> ObjectBackend for Counting<B> {
         {
             let mut log = self.log.lock().unwrap();
             log.records += 1;
+            log.record_calls += 1;
             log.record_keys.push(key.to_vec());
         }
         self.inner.record(key)
+    }
+
+    /// Each key read is logged as `record` logs it; the call is one call.
+    fn records(
+        &self,
+        keys: &[Vec<u8>],
+    ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, StoreError>> + Send {
+        {
+            let mut log = self.log.lock().unwrap();
+            log.records += keys.len();
+            log.record_calls += 1;
+            log.record_keys.extend(keys.iter().cloned());
+        }
+        self.inner.records(keys)
     }
 }
 
