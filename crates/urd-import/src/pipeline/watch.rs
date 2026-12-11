@@ -21,7 +21,13 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-/// What an import does when it stops making progress: see the [module documentation](self).
+/// What an import does when it stops making progress.
+///
+/// Each stage of an import counts what it takes and gives, and says what it waits on; the
+/// readers count the jobs that wait for a turn and those that read. With a watch, a task of
+/// the import looks at the counts a few times per [`Watch::after`]: when none moved for that
+/// long, it gives a [`Stall`] to [`Watch::tell`], once, until something moves again. The
+/// counts cost the stages a few uncontended atomic writes per commit, watched or not.
 #[derive(Clone)]
 pub struct Watch {
     /// How long every count may stay still before the import is said to be stuck.
