@@ -18,6 +18,7 @@ use super::make::{Batch, Batched};
 use super::report::{NotVerifiable, NotVerified};
 use super::shared::{Gauge, Shared};
 use super::walk::source_id;
+use super::watch::{Part, Waiting};
 use super::{Barrier, ImportError, Staged, Stop, repository};
 use crate::changes::Broken;
 use crate::config::Config;
@@ -38,11 +39,23 @@ where
     A: RepoApi + Clone + 'static,
     B: Barrier,
 {
+    shared.counts.set(Part::Finish, Waiting::Working);
     loop {
-        match input.recv().await.ok_or(Stop::Aborted)? {
-            Batched::End => return Ok(()),
+        let batched = shared
+            .waiting(Part::Finish, Waiting::Input, input.recv())
+            .await
+            .ok_or(Stop::Aborted)?;
+        match batched {
+            Batched::End => {
+                shared.counts.set(Part::Finish, Waiting::Ended);
+                return Ok(());
+            }
             Batched::Batch(batch) => {
+                shared.counts.took(Part::Finish, 1);
+                shared.counts.finishing(Some(batch.index));
                 one(&api, &source, config, barrier.as_ref(), batch, &shared).await?;
+                shared.counts.finishing(None);
+                shared.counts.gave(Part::Finish, 1);
             }
         }
     }
@@ -90,14 +103,19 @@ where
         verifier.abort();
         return Err(stop);
     }
-    let found = match verifier.await {
+    let verified = shared
+        .waiting(Part::Finish, Waiting::Verification, verifier)
+        .await;
+    let found = match verified {
         Ok(found) => found?,
         Err(error) => return Err(Stop::Failed(ImportError::Stopped(error.to_string()))),
     };
 
     // Map.
     let start = Instant::now();
-    api.map_ids(source, entries)
+    let mapped = api.map_ids(source, entries);
+    shared
+        .waiting(Part::Finish, Waiting::Repository, mapped)
         .await
         .map_err(repository("writing the map"))?;
     shared.set_mapped(index + 1);
@@ -105,7 +123,12 @@ where
 
     // Durable: only then are its commits counted, and told.
     let start = Instant::now();
-    barrier.barrier().await.map_err(ImportError::Barrier)?;
+    shared.counts.barrier_asked();
+    shared
+        .waiting(Part::Finish, Waiting::Barrier, barrier.barrier())
+        .await
+        .map_err(ImportError::Barrier)?;
+    shared.counts.barrier_answered();
     shared.batch_durable(|report| {
         report.stages.barriers.add(start.elapsed(), 1, 0);
         report.commits.imported += count;
@@ -140,10 +163,11 @@ async fn put<A: RepoApi>(
                 broken: entry.broken,
             });
         }
-        let put = api
-            .put_changesets(bytes)
+        let put = shared
+            .waiting(Part::Finish, Waiting::Repository, api.put_changesets(bytes))
             .await
             .map_err(repository("putting changesets"))?;
+        shared.counts.put(put.len() as u64);
         if !put.iter().eq(checks.iter().map(|check| &check.changeset)) {
             return Err(Stop::Failed(ImportError::Stopped(
                 "the repository gave other ids to the changesets put".to_owned(),
@@ -172,6 +196,7 @@ async fn verify<A: RepoApi>(
         let start = Instant::now();
         let count = run.len() as u64;
         for check in run {
+            shared.counts.verified(1);
             if !check.broken.is_empty() {
                 found.not_verifiable.push(NotVerifiable {
                     commit: check.commit,

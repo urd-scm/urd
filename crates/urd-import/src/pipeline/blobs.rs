@@ -22,6 +22,7 @@ use urd_types::path::RepoPath;
 use super::lru::Lru;
 use super::read::{Counted, Item, Pool, read_blobs};
 use super::shared::{Gauge, Shared};
+use super::watch::{Part, Waiting};
 use super::{BlobProblem, ImportError, Staged, Stop, repository};
 use crate::changes::Change;
 use crate::source::ObjectReader;
@@ -53,8 +54,13 @@ where
 {
     let at_once = 2 * shared.report().readers;
     let mut cache: Lru<Oid, Content> = Lru::new(limit);
+    shared.counts.set(Part::Contents, Waiting::Working);
     loop {
-        let mut group = vec![input.recv().await.ok_or(Stop::Aborted)?];
+        let first = shared
+            .waiting(Part::Contents, Waiting::Input, input.recv())
+            .await
+            .ok_or(Stop::Aborted)?;
+        let mut group = vec![first];
         while group.len() < GROUP && !matches!(group.last(), Some(Item::End)) {
             match input.try_recv() {
                 Ok(item) => group.push(item),
@@ -62,6 +68,11 @@ where
                 Err(TryRecvError::Disconnected) => return Err(Stop::Aborted),
             }
         }
+        let items = group
+            .iter()
+            .filter(|item| !matches!(item, Item::End))
+            .count();
+        shared.counts.took(Part::Contents, items as u64);
         let stage = Store {
             env: &env,
             pool: &pool,
@@ -73,9 +84,17 @@ where
         shared.set(Gauge::Blobs, cache.len() as u64);
         let ended = matches!(group.last(), Some(Item::End));
         for item in group {
-            out.send(item).await.map_err(|_| Stop::Aborted)?;
+            let counted = !matches!(item, Item::End);
+            shared
+                .waiting(Part::Contents, Waiting::Output, out.send(item))
+                .await
+                .map_err(|_| Stop::Aborted)?;
+            if counted {
+                shared.counts.gave(Part::Contents, 1);
+            }
         }
         if ended {
+            shared.counts.set(Part::Contents, Waiting::Ended);
             return Ok(());
         }
     }
@@ -178,9 +197,10 @@ where
         let ids: Vec<Oid> = named.keys().copied().collect();
         let mut missing = Vec::new();
         for chunk in ids.chunks(MAX_ITEMS) {
+            let looked_up = self.api.contents_of_git_blobs(chunk);
             let contents = self
-                .api
-                .contents_of_git_blobs(chunk)
+                .shared
+                .waiting(Part::Contents, Waiting::Repository, looked_up)
                 .await
                 .map_err(repository("looking blobs up among the contents"))?;
             let mut stored: Vec<(Oid, ContentId)> = Vec::new();
@@ -195,8 +215,12 @@ where
             }
             let ids: Vec<ContentId> = stored.iter().map(|(_, content)| *content).collect();
             let infos = self
-                .api
-                .content_infos(&ids)
+                .shared
+                .waiting(
+                    Part::Contents,
+                    Waiting::Repository,
+                    self.api.content_infos(&ids),
+                )
                 .await
                 .map_err(repository("reading the infos of contents"))?;
             for ((blob, content), info) in stored.into_iter().zip(infos) {
@@ -237,7 +261,12 @@ where
                     Arc::clone(self.shared),
                 ));
             }
-            let Some(done) = jobs.join_next().await else {
+            let joined = jobs.join_next();
+            let Some(done) = self
+                .shared
+                .waiting(Part::Contents, Waiting::Readers, joined)
+                .await
+            else {
                 break;
             };
             let stored = match done {

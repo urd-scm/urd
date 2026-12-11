@@ -1,13 +1,15 @@
 //! What the stages of an import share: the report they fill, what each part holds, how far
-//! the map is written, and what is told of the progress.
+//! the map is written, what is told of the progress, and what each stage tells the watchdog.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use super::report::{Report, Stages};
+use super::watch::{Counts, Part, Waiting};
 use super::{OnProgress, Progress};
 
 /// A part of the import whose holding is counted: see [`Held`](super::Held).
@@ -36,6 +38,8 @@ pub(super) struct Shared {
     progress: Option<OnProgress>,
     /// When the import started.
     start: Instant,
+    /// What the stages tell the watchdog.
+    pub(super) counts: Arc<Counts>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -60,6 +64,7 @@ impl Shared {
             telling: Mutex::new(false),
             progress,
             start,
+            counts: Arc::new(Counts::default()),
         }
     }
 
@@ -102,6 +107,20 @@ impl Shared {
     /// The time since the import started.
     fn elapsed(&self) -> Duration {
         self.start.elapsed()
+    }
+
+    /// Awaits `future` as the part `part` of the import, which meanwhile waits on `on`, as
+    /// the watchdog tells; then it works again.
+    pub(super) async fn waiting<T>(
+        &self,
+        part: Part,
+        on: Waiting,
+        future: impl Future<Output = T>,
+    ) -> T {
+        self.counts.set(part, on);
+        let out = future.await;
+        self.counts.set(part, Waiting::Working);
+        out
     }
 
     /// Changes the report.

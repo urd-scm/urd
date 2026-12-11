@@ -13,7 +13,9 @@ use urd_git::tag::Tag as GitTag;
 use urd_types::id::ChangesetId;
 
 use super::report::{RefDone, RefOutcome, RefRefused, TagDone, TagOutcome, TagRefused};
+use super::shared::Shared;
 use super::walk::source_id;
+use super::watch::Part;
 use super::{ImportError, RefChoice, repository};
 use crate::config::Config;
 use crate::convert;
@@ -32,7 +34,11 @@ struct Read {
 }
 
 /// Makes or moves `refs`, then makes `tags`, at the changesets their commits are mapped to
-/// in `source`.
+/// in `source`; tells `shared` of each done.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a part of what the references need"
+)]
 pub(super) async fn references<E, R, A>(
     env: &E,
     repo: &Arc<R>,
@@ -41,6 +47,7 @@ pub(super) async fn references<E, R, A>(
     refs: Vec<RefChoice>,
     tags: Vec<Named>,
     config: Config,
+    shared: &Shared,
 ) -> Result<(Vec<RefDone>, Vec<TagDone>), ImportError>
 where
     E: Env,
@@ -102,6 +109,7 @@ where
             git: choice.reference.name,
             outcome,
         });
+        shared.counts.gave(Part::References, 1);
     }
     let mut tags_done = Vec::with_capacity(tags.len());
     for named in tags {
@@ -132,6 +140,7 @@ where
             git: named.reference.name,
             outcome,
         });
+        shared.counts.gave(Part::References, 1);
     }
     Ok((refs_done, tags_done))
 }

@@ -11,7 +11,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::time::Instant;
@@ -23,6 +22,7 @@ use urd_types::id::{ChangesetId, ContentId};
 
 use super::ordered::Ordered;
 use super::shared::{Gauge, Shared};
+use super::watch::{Part, Turns, Waiting};
 use super::{BlobProblem, ImportError, Staged, Stop};
 use crate::changes::{self, Change, Trees};
 use crate::config::Config;
@@ -120,8 +120,8 @@ impl<R: ObjectReader> ObjectReader for Counted<R> {
 /// The readers of an import, each used by one job at a time.
 pub(super) struct Pool<R> {
     idle: Mutex<Vec<R>>,
-    /// One for each reader idle.
-    permits: Arc<Semaphore>,
+    /// A turn for each reader, and what the watchdog is told of them.
+    turns: Arc<Turns>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,11 +130,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl<R: ObjectReader + Send + 'static> Pool<R> {
     pub(super) fn new(readers: Vec<R>) -> Arc<Self> {
-        let permits = Arc::new(Semaphore::new(readers.len()));
+        let turns = Arc::new(Turns::new(readers.len()));
         Arc::new(Self {
             idle: Mutex::new(readers),
-            permits,
+            turns,
         })
+    }
+
+    /// What the watchdog is told of the readers.
+    pub(super) fn turns(&self) -> &Arc<Turns> {
+        &self.turns
     }
 
     /// Runs `job` with a reader, on `env`'s blocking threads, once one is idle.
@@ -148,15 +153,19 @@ impl<R: ObjectReader + Send + 'static> Pool<R> {
         job: impl FnOnce(&mut R) -> T + Send + 'static,
     ) -> Result<T, ImportError> {
         let stopped = || ImportError::Stopped("the readers were given up".to_owned());
-        let permit = Arc::clone(&self.permits)
+        let waits = self.turns.wait();
+        let permit = Arc::clone(&self.turns.permits)
             .acquire_owned()
             .await
             .map_err(|_| stopped())?;
+        drop(waits);
         let mut reader = lock(&self.idle).pop().ok_or_else(stopped)?;
+        self.turns.took_reader();
         Ok(env
             .blocking(move || {
                 let out = job(&mut reader);
                 lock(&self.idle).push(reader);
+                self.turns.gave_reader();
                 drop(permit);
                 out
             })
@@ -366,11 +375,12 @@ pub(super) async fn reading<E: Env, R: ObjectReader + Send + 'static>(
         pool,
         trees,
         config,
-        shared,
+        shared: Arc::clone(&shared),
         run: Vec::new(),
         running: Ordered::new(),
         ended: false,
     };
+    shared.counts.set(Part::Reading, Waiting::Working);
     loop {
         // What the walk gave already, up to the window.
         while !stage.ended && stage.running.len() < window {
@@ -384,23 +394,38 @@ pub(super) async fn reading<E: Env, R: ObjectReader + Send + 'static>(
         stage.dispatch();
         if stage.running.is_empty() {
             if stage.ended {
-                out.send(Item::End).await.map_err(|_| Stop::Aborted)?;
+                let sent = out.send(Item::End);
+                shared
+                    .waiting(Part::Reading, Waiting::Output, sent)
+                    .await
+                    .map_err(|_| Stop::Aborted)?;
+                shared.counts.set(Part::Reading, Waiting::Ended);
                 return Ok(());
             }
-            let step = steps.recv().await.ok_or(Stop::Aborted)?;
+            let step = shared
+                .waiting(Part::Reading, Waiting::Input, steps.recv())
+                .await
+                .ok_or(Stop::Aborted)?;
             stage.take(step);
             continue;
         }
         let room = !stage.ended && stage.running.len() < window;
+        shared.counts.set(Part::Reading, Waiting::Readers);
         tokio::select! {
             biased;
             items = stage.running.next() => {
+                shared.counts.set(Part::Reading, Waiting::Working);
                 let Some(items) = items else { continue };
                 for item in items? {
-                    out.send(item).await.map_err(|_| Stop::Aborted)?;
+                    shared
+                        .waiting(Part::Reading, Waiting::Output, out.send(item))
+                        .await
+                        .map_err(|_| Stop::Aborted)?;
+                    shared.counts.gave(Part::Reading, 1);
                 }
             }
             step = steps.recv(), if room => {
+                shared.counts.set(Part::Reading, Waiting::Working);
                 stage.take(step.ok_or(Stop::Aborted)?);
             }
         }
@@ -424,6 +449,9 @@ struct Reading<E, R> {
 impl<E: Env, R: ObjectReader + Send + 'static> Reading<E, R> {
     /// Takes a step of the walk.
     fn take(&mut self, step: Step) {
+        if !matches!(step, Step::End) {
+            self.shared.counts.took(Part::Reading, 1);
+        }
         match step {
             Step::Todo(id) => {
                 self.run.push(id);
