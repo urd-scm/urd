@@ -87,11 +87,29 @@ pub enum Code {
     WorkspaceMoved,
     /// The repository refused what a command sent it.
     Rejected,
+    /// The path given as a repository of git is none.
+    NotAGitRepository,
+    /// Git could not be run, or could not read the repository of git, or broke off.
+    GitFailed,
+    /// The source of an import was imported with another configuration.
+    OtherConfiguration,
+    /// A branch or a tag named on the command line is not there.
+    NoSuchReference,
+    /// Nothing was imported from the source named.
+    UnknownSource,
+    /// A commit or a tag of the history can't be imported as it is.
+    ImportFailed,
+    /// A commit checked again does not give its tree.
+    NotVerified,
+    /// An export asked to be exact would give back a commit, a ref or a tag with another id.
+    NotExact,
+    /// A changeset can't be written in the stream of an export.
+    ExportFailed,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 30] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -113,6 +131,15 @@ impl Code {
         Self::ChangedDuringRead,
         Self::WorkspaceMoved,
         Self::Rejected,
+        Self::NotAGitRepository,
+        Self::GitFailed,
+        Self::OtherConfiguration,
+        Self::NoSuchReference,
+        Self::UnknownSource,
+        Self::ImportFailed,
+        Self::NotVerified,
+        Self::NotExact,
+        Self::ExportFailed,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -139,6 +166,15 @@ impl Code {
             Self::ChangedDuringRead => "changed-during-read",
             Self::WorkspaceMoved => "workspace-moved",
             Self::Rejected => "rejected",
+            Self::NotAGitRepository => "not-a-git-repository",
+            Self::GitFailed => "git-failed",
+            Self::OtherConfiguration => "other-configuration",
+            Self::NoSuchReference => "no-such-reference",
+            Self::UnknownSource => "unknown-source",
+            Self::ImportFailed => "import-failed",
+            Self::NotVerified => "not-verified",
+            Self::NotExact => "not-exact",
+            Self::ExportFailed => "export-failed",
         }
     }
 
@@ -161,9 +197,17 @@ impl Code {
             | Self::DamagedRepository
             | Self::EmptyMessage
             | Self::Problems
-            | Self::NothingToCommit => Exit::Error,
+            | Self::NothingToCommit
+            | Self::NotAGitRepository
+            | Self::GitFailed
+            | Self::NoSuchReference
+            | Self::UnknownSource
+            | Self::ImportFailed
+            | Self::NotVerified
+            | Self::NotExact
+            | Self::ExportFailed => Exit::Error,
             Self::WorkspaceMoved => Exit::Conflict,
-            Self::Rejected => Exit::Rejected,
+            Self::Rejected | Self::OtherConfiguration => Exit::Rejected,
             Self::InUse | Self::ChangedDuringRead => Exit::Retry,
         }
     }
@@ -210,7 +254,8 @@ pub enum Details {
     Usage {
         /// What is wrong with the line, as a word: `unknown-command`, `unknown-argument`,
         /// `missing-value`, `invalid-value`, `missing-argument`, `missing-command`,
-        /// `wrong-number-of-values`, `conflict`, `not-utf8` or `other`.
+        /// `wrong-number-of-values`, `conflict`, `not-utf8`, `terminal` (a stream would be
+        /// written to a terminal) or `other`.
         problem: &'static str,
         /// The argument or command at fault, as the parser names it, if it names one.
         argument: Option<String>,
@@ -373,6 +418,100 @@ pub enum Details {
         /// The repository path at fault, if there is one.
         path: Option<String>,
     },
+    /// Of `not-a-git-repository`.
+    NotAGitRepository {
+        /// The path given.
+        #[serde(serialize_with = "path_text")]
+        path: PathBuf,
+    },
+    /// Of `git-failed`.
+    GitFailed {
+        /// The repository of git, as it was given.
+        #[serde(serialize_with = "path_text")]
+        path: PathBuf,
+        /// What went wrong, as a word: `not-found` (no program `git`), `too-old`,
+        /// `refused` (git refuses to read the repository), `unsupported` (a repository
+        /// that can't be read whole: shallow, grafted, or of ids other than SHA-1),
+        /// `missing` (an object is not there), `corrupt` (an object is not what it must
+        /// be, or does not hash to its id), `failed` (a command of git failed or broke
+        /// off), `bad-answer` or `io`.
+        problem: &'static str,
+    },
+    /// Of `other-configuration`.
+    OtherConfiguration {
+        /// The source.
+        source: String,
+        /// The hash of the configuration it was imported with.
+        recorded: String,
+    },
+    /// Of `no-such-reference`.
+    NoSuchReference {
+        /// What was looked for: `branch` or `tag` of a repository of git; `ref` or `tag`
+        /// of this repository.
+        kind: &'static str,
+        /// The name, as it was given.
+        name: String,
+    },
+    /// Of `unknown-source`.
+    UnknownSource {
+        /// The source.
+        source: String,
+    },
+    /// Of `import-failed`.
+    ImportFailed {
+        /// What went wrong, as a word: `convert` (a commit can't be converted as it is),
+        /// `tag` (a tag can't be read), `blob` (a blob can't be stored as its tree names
+        /// it), `not-verified` (a commit's changeset does not give its tree) or `stopped`
+        /// (a task of the import stopped).
+        problem: &'static str,
+        /// The commit at fault, if there is one.
+        commit: Option<String>,
+    },
+    /// Of `not-verified`.
+    NotVerified {
+        /// The source checked.
+        source: String,
+        /// The commits checked.
+        checked: u64,
+        /// Of them, those that do not verify.
+        mismatched: u64,
+        /// The first of them, at most 100, in the order checked.
+        mismatches: Vec<MismatchEntry>,
+    },
+    /// Of `not-exact`.
+    NotExact {
+        /// The commits imported from git that would come back with another id.
+        commits: u64,
+        /// The refs whose branches would hold another id.
+        refs: u64,
+        /// The tags whose references would hold another id.
+        tags: u64,
+    },
+    /// Of `export-failed`.
+    ExportFailed {
+        /// What went wrong, as a word: `no-git-tree` (the changeset's tree has no id of
+        /// git, as a file whose contents SHA-1 refuses), `too-large` (a message or a
+        /// signature longer than the stream holds) or `stream` (the stream refused what was
+        /// written to it).
+        problem: &'static str,
+        /// The changeset at fault, if there is one.
+        changeset: Option<String>,
+    },
+}
+
+/// A commit that does not verify, as a document writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MismatchEntry {
+    /// The commit, in git.
+    pub commit: String,
+    /// The changeset the map names for it.
+    pub changeset: String,
+    /// The commit's tree.
+    pub tree: String,
+    /// Git's id of the tree of the changeset; `None` if it has none.
+    pub found: Option<String>,
+    /// Why the changeset's tree has no git id, when it has none.
+    pub why: Option<String>,
 }
 
 /// A workspace, as a document writes it: its head and its version.
@@ -427,6 +566,15 @@ impl Details {
             Self::ChangedDuringRead { .. } => Code::ChangedDuringRead,
             Self::WorkspaceMoved { .. } => Code::WorkspaceMoved,
             Self::Rejected { .. } => Code::Rejected,
+            Self::NotAGitRepository { .. } => Code::NotAGitRepository,
+            Self::GitFailed { .. } => Code::GitFailed,
+            Self::OtherConfiguration { .. } => Code::OtherConfiguration,
+            Self::NoSuchReference { .. } => Code::NoSuchReference,
+            Self::UnknownSource { .. } => Code::UnknownSource,
+            Self::ImportFailed { .. } => Code::ImportFailed,
+            Self::NotVerified { .. } => Code::NotVerified,
+            Self::NotExact { .. } => Code::NotExact,
+            Self::ExportFailed { .. } => Code::ExportFailed,
         }
     }
 }

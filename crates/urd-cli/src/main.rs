@@ -20,15 +20,23 @@ fn main() -> ExitCode {
     let stdout = io::stdout();
     let stdout_is_terminal = stdout.is_terminal();
     let mut out = io::BufWriter::new(stdout.lock());
-    let mut err = io::stderr().lock();
+    let stderr = io::stderr();
+    let stderr_is_terminal = stderr.is_terminal();
+    let mut err = stderr.lock();
     #[allow(
         clippy::disallowed_methods,
         reason = "the program reads its working directory here, once, for the library"
     )]
     let cwd = std::env::current_dir();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
+    // An import and an export work on several threads at once; every other command on one,
+    // which starts faster.
+    let runtime = if urd_cli::wants_threads(&args) {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    }
+    .enable_all()
+    .build();
     let exit = match (cwd, runtime) {
         (Ok(cwd), Ok(runtime)) => {
             let call = Call {
@@ -36,6 +44,7 @@ fn main() -> ExitCode {
                 cwd,
                 vars,
                 stdout_is_terminal,
+                stderr_is_terminal,
                 utc_offset: utc_offset_minutes,
             };
             runtime.block_on(urd_cli::run(RealEnv::new(), call, &mut out, &mut err))

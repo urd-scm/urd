@@ -90,6 +90,8 @@ pub struct Context<E: Env> {
     config: Option<Config>,
     /// Tells the offset of the local time zone, in minutes, if it can.
     utc_offset: fn() -> Option<i16>,
+    /// Whether standard output and standard error are terminals.
+    terminals: (bool, bool),
 }
 
 impl<E: Env> Context<E> {
@@ -104,7 +106,26 @@ impl<E: Env> Context<E> {
             location: None,
             config: None,
             utc_offset: || None,
+            terminals: (false, false),
         }
+    }
+
+    /// The same, with standard output a terminal if `stdout`, and standard error if
+    /// `stderr`. Without it, neither is.
+    #[must_use]
+    pub fn with_terminals(mut self, stdout: bool, stderr: bool) -> Self {
+        self.terminals = (stdout, stderr);
+        self
+    }
+
+    /// Whether standard output is a terminal.
+    pub fn stdout_is_terminal(&self) -> bool {
+        self.terminals.0
+    }
+
+    /// Whether standard error is a terminal.
+    pub fn stderr_is_terminal(&self) -> bool {
+        self.terminals.1
     }
 
     /// The same, with the directory that `-R` named.

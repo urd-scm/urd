@@ -463,6 +463,27 @@ pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failur
     }
 }
 
+/// Whether `error`, or one of its causes, is a store's refusal to write in a repository
+/// opened for reading only: a command that reads found a derived value that was never
+/// stored, which it must store to answer (git's tree of a changeset made in Urd, for one).
+/// Such a command opens the repository for writing, and asks again.
+pub(crate) fn refused_read_only(error: &(dyn StdError + 'static)) -> bool {
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if matches!(
+            error.downcast_ref::<urd_local::CallError>(),
+            Some(urd_local::CallError::ReadOnly)
+        ) || matches!(
+            error.downcast_ref::<urd_meta::MetaError>(),
+            Some(urd_meta::MetaError::ReadOnly)
+        ) {
+            return true;
+        }
+        next = error.source();
+    }
+    false
+}
+
 /// The hint of a failure that urd itself caused: a commit sends nothing that a repository
 /// refuses.
 pub(crate) const FAULT_HINT: &str =

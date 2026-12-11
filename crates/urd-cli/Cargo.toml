@@ -17,11 +17,17 @@ clap.workspace = true
 jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+# `rt-multi-thread` for the import and the export, `macros` for the select of an import
+# and its progress, `sync` for the channel of its progress, `time` for its clock.
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 toml.workspace = true
 urd-derive = { path = "../urd-derive" }
 urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true
+# The names of git's branches in a stream.
+urd-git = { path = "../urd-git" }
+# The import of a repository of git, its check, and the export as a stream.
+urd-import = { path = "../urd-import" }
 urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
 urd-text = { path = "../urd-text" }

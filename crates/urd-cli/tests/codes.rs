@@ -73,10 +73,19 @@ fn all_holds_every_code() {
             | Code::NothingToCommit
             | Code::ChangedDuringRead
             | Code::WorkspaceMoved
-            | Code::Rejected => {}
+            | Code::Rejected
+            | Code::NotAGitRepository
+            | Code::GitFailed
+            | Code::OtherConfiguration
+            | Code::NoSuchReference
+            | Code::UnknownSource
+            | Code::ImportFailed
+            | Code::NotVerified
+            | Code::NotExact
+            | Code::ExportFailed => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 21);
+    assert_eq!(Code::ALL.len(), 30);
 }
 
 #[test]
