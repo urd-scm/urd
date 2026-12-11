@@ -13,6 +13,7 @@
 )]
 
 pub mod counting;
+pub mod git;
 pub mod history;
 pub mod spy;
 
@@ -50,13 +51,14 @@ pub fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, OsString> {
         .collect()
 }
 
-/// A call of `args` in `cwd`, with `vars`, its output not a terminal.
+/// A call of `args` in `cwd`, with `vars`, its outputs not terminals.
 pub fn call(args: &[&str], cwd: &Path, vars: BTreeMap<String, OsString>) -> Call {
     Call {
         args: args.iter().map(OsString::from).collect(),
         cwd: cwd.to_path_buf(),
         vars,
         stdout_is_terminal: false,
+        stderr_is_terminal: false,
         utc_offset: || Some(0),
     }
 }
