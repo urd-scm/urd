@@ -125,15 +125,26 @@ pub(crate) enum Op {
     /// Transactions submitted together, then awaited.
     Batch(Vec<Txn>),
     Get(Vec<u8>),
+    /// A read of many keys at once: none, a key twice, keys out of order, keys never written.
+    GetMany(Vec<Vec<u8>>),
     Scan(KeyRange, usize),
     /// Closes the store and opens it again.
     Reopen,
+}
+
+/// The keys of a read of many: the keys transactions use, and others no transaction writes.
+fn read_key() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![
+        4 => key(),
+        1 => select(vec![&b"c\0"[..], b"f", b"l/"]).prop_map(<[u8]>::to_vec),
+    ]
 }
 
 pub(crate) fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         6 => vec(txn(), 1..6).prop_map(Op::Batch),
         2 => key().prop_map(Op::Get),
+        2 => vec(read_key(), 0..8).prop_map(Op::GetMany),
         2 => (range(), 0..8_usize).prop_map(|(range, limit)| Op::Scan(range, limit)),
         1 => Just(Op::Reopen),
     ]
@@ -161,7 +172,39 @@ pub(crate) fn answer(result: Result<Outcome, MetaError>) -> Result<Answer, Strin
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Seen {
     Get(Read<Option<Entry>>),
+    GetMany(Read<Vec<Option<Entry>>>),
     Scan(Read<Vec<(Key, Entry)>>),
+}
+
+/// Reads `keys` at once from `store`, and checks the answer against a get of each key, one
+/// after the other, which nothing written meanwhile can tell apart: the same entries, in
+/// the order of the keys, from the same revision.
+pub(crate) async fn get_many_checked<M: MetaBackend>(
+    store: &M,
+    keys: &[Vec<u8>],
+) -> Result<Read<Vec<Option<Entry>>>, String> {
+    let read = store
+        .get_many(keys.to_vec())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut one_by_one = Vec::with_capacity(keys.len());
+    let mut revision = None;
+    for key in keys {
+        let one = store.get(key).await.map_err(|e| e.to_string())?;
+        revision = Some(one.revision);
+        one_by_one.push(one.value);
+    }
+    let revision = match revision {
+        Some(revision) => revision,
+        None => everything(store).await.map_err(|e| e.to_string())?.revision,
+    };
+    if read.value != one_by_one || read.revision != revision {
+        return Err(format!(
+            "get_many({keys:?}) answered {read:?}; one key after another, at revision \
+             {revision}: {one_by_one:?}"
+        ));
+    }
+    Ok(read)
 }
 
 /// Runs the operation on `store` (a reopen is the caller's), and says what it answered.
@@ -180,6 +223,10 @@ pub(crate) async fn run_op<M: MetaBackend>(store: &M, op: &Op) -> Result<Vec<Str
         Op::Get(key) => {
             let read = store.get(key).await.map_err(|e| e.to_string())?;
             vec![format!("{:?}", Seen::Get(read))]
+        }
+        Op::GetMany(keys) => {
+            let read = get_many_checked(store, keys).await?;
+            vec![format!("{:?}", Seen::GetMany(read))]
         }
         Op::Scan(range, limit) => {
             let read = store
