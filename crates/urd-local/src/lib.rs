@@ -176,8 +176,10 @@
 //! A set-once record lives in the metadata store, under the key `once/` followed by the
 //! record's key ([`RECORD_PREFIX`]). Setting it is one transaction, "if the key is absent,
 //! put it"; when the key is taken, its value is read and compared: equal, the answer is
-//! [`SetOnce::Same`], else [`StoreError::RecordConflict`]. The metadata store takes keys
-//! long enough for the prefix and the longest record key. [`Local::meta`] gives it for
+//! [`SetOnce::Same`], else [`StoreError::RecordConflict`]. Many records are read in one read
+//! of the metadata store ([`MetaBackend::get_many`]): one blocking work and one read
+//! transaction for all of them, where a read of each would make one of each. The metadata
+//! store takes keys long enough for the prefix and the longest record key. [`Local::meta`] gives it for
 //! everything else; nothing but the records may write under `once/`, and nothing but the
 //! store of objects under `objects/`.
 //!
@@ -262,7 +264,9 @@ use tokio::sync::{RwLock, mpsc, oneshot};
 use urd_env::{Env, LockKind, LockOf};
 use urd_meta::{Cond, LocalMeta, MetaBackend, Outcome, Txn, Write};
 use urd_segstore::SegStore;
-use urd_store::{ObjectBackend, Put, SetOnce, StoreError, Stored, check_key, check_record};
+use urd_store::{
+    ObjectBackend, Put, SetOnce, StoreError, Stored, check_key, check_keys, check_record,
+};
 use urd_types::Hash;
 use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::object::ObjectType;
@@ -921,5 +925,24 @@ impl<E: Env> ObjectBackend for Local<E> {
             .await
             .map_err(meta_failed)?;
         Ok(read.value.map(|entry| entry.value))
+    }
+
+    /// One read of the metadata store for every key: one blocking work, one read
+    /// transaction.
+    async fn records(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        check_keys(keys)?;
+        self.check_open()?;
+        let read = self
+            .inner
+            .stores
+            .meta
+            .get_many(keys.iter().map(|key| record_key(key)).collect())
+            .await
+            .map_err(meta_failed)?;
+        Ok(read
+            .value
+            .into_iter()
+            .map(|entry| entry.map(|entry| entry.value))
+            .collect())
     }
 }
