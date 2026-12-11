@@ -824,12 +824,22 @@ fn a_repository_with_no_refs_asks_one_empty_page_of_each() {
     });
     assert_eq!(logged.history, 3, "{logged:?}");
     assert_eq!(
-        (logged.refs, logged.tag_changesets, logged.reference, logged.tag),
+        (
+            logged.refs,
+            logged.tag_changesets,
+            logged.reference,
+            logged.tag
+        ),
         (1, 1, 0, 0),
         "{logged:?}"
     );
     assert_eq!(
-        (showed.refs, showed.tag_changesets, showed.reference, showed.tag),
+        (
+            showed.refs,
+            showed.tag_changesets,
+            showed.reference,
+            showed.tag
+        ),
         (1, 1, 0, 0),
         "{showed:?}"
     );

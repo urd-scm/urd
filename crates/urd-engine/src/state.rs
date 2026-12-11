@@ -13,7 +13,7 @@
 //! | `ref/<name>` ([`ref_key`]) | the head of the ref and its rules ([`encode_ref`]) |
 //! | `reflog/<name>`, the byte 0, then 8 bytes ([`ref_log_prefix`]) | one move of the ref ([`RefMove`]) |
 //! | `refdir/<directory>` ([`ref_dir_key`]) | empty ([`DIR_VALUE`]): a ref's name is below it |
-//! | `tag/<name>` ([`tag_key`]) | the tag ([`encode_tag`]) |
+//! | `tag/<name>` ([`tag_key`]) | the tag ([`encode_tag`]), read whole, or only as far as its changeset ([`decode_tag_changeset`]) |
 //! | `tagdir/<directory>` ([`tag_dir_key`]) | empty ([`DIR_VALUE`]): a tag's name is below it |
 //! | `src/<source>` ([`source_key`]) | the declaration of the source ([`encode_declaration`]) |
 //! | `map/<source>/`, then the bytes of an id ([`map_key`]) | the changeset the id became ([`encode_mapped`]) |
@@ -380,6 +380,89 @@ pub fn decode_tag(key: &[u8], bytes: &[u8]) -> Result<Tag, StateError> {
         return Err(fields.error(StateProblem::NotCanonical));
     }
     Ok(tag)
+}
+
+/// The head [`encode_tag`] writes before the 32 bytes of the changeset: a map, the key `0`,
+/// and a byte string of 32 bytes, its length in the one byte that follows its head. The map's
+/// head is `0xa1` for one field, `0xa2` for two.
+const TAG_HEAD: [u8; 3] = [0x00, 0x58, 0x20];
+
+/// Where the changeset ends in the bytes of a tag: the map's head, [`TAG_HEAD`], 32 bytes.
+const TAG_ID_END: usize = 1 + TAG_HEAD.len() + Hash::LEN;
+
+/// The changeset that the tag whose bytes, at `key`, are `bytes` names, read only as far as
+/// it: what a caller that names changesets by their tags needs, without the annotation.
+///
+/// It checks that the bytes up to the changeset, and the first byte after it, are those
+/// [`encode_tag`] writes: the head of a map of one field, the key `0`, a byte string of 32
+/// bytes in its shortest form, the 32 bytes; then, for a map of one field, nothing more; for
+/// a map of two, the key `1` and the head of a map. Canonical CBOR has one encoding of a
+/// value, so a tag's value starts with these bytes and with no others: whatever
+/// [`decode_tag`] reads, this reads the same changeset, from the same 32 bytes.
+///
+/// What it leaves to [`decode_tag`] is the annotation past its first byte: whether it is
+/// whole, canonical, of known fields, and the last item of the value. A value damaged there
+/// gives its changeset here, and is refused by the full read. That is sound for a name: the
+/// changeset is read where the full read reads it, under the same rules, and nothing in an
+/// annotation names a changeset. A value damaged before it is never read as a changeset.
+///
+/// ```
+/// use urd_engine::Tag;
+/// use urd_engine::state::{decode_tag_changeset, encode_tag};
+/// use urd_types::Hash;
+/// use urd_types::id::ChangesetId;
+///
+/// let changeset = ChangesetId::from_hash(Hash::from_bytes([7; 32]));
+/// let bytes = encode_tag(&Tag { changeset, annotation: None });
+/// assert_eq!(decode_tag_changeset(b"tag/v1", &bytes), Ok(changeset));
+/// assert!(decode_tag_changeset(b"tag/v1", &bytes[..20]).is_err());
+/// ```
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if the head is not a tag's: [`StateProblem::NotAMap`] if
+/// the value is not a map; [`StateProblem::MissingField`] if it has no field `0` first;
+/// [`StateProblem::Malformed`] if that field is not 32 bytes, or a second field is not a
+/// map; [`StateProblem::UnknownField`] if the second field is not `1`;
+/// [`StateProblem::NotCanonical`] for a map of a head a tag never has; and
+/// [`StateProblem::Cbor`] if the value ends too soon, or goes on after its one field. Where
+/// [`decode_tag`] names a problem more precisely, this names it in these terms.
+pub fn decode_tag_changeset(key: &[u8], bytes: &[u8]) -> Result<ChangesetId, StateError> {
+    let error = |problem| StateError {
+        key: key.to_vec(),
+        problem,
+    };
+    let cut = || error(StateProblem::Cbor(DecodeError::UnexpectedEnd));
+    let fields = match bytes.first() {
+        None => return Err(cut()),
+        Some(0xa1) => 1,
+        Some(0xa2) => 2,
+        Some(0xa0) => return Err(error(StateProblem::MissingField(0))),
+        Some(head) if head >> 5 == 5 => return Err(error(StateProblem::NotCanonical)),
+        Some(_) => return Err(error(StateProblem::NotAMap)),
+    };
+    let head = bytes.get(1..=TAG_HEAD.len()).ok_or_else(cut)?;
+    if head[0] != TAG_HEAD[0] {
+        return Err(error(StateProblem::MissingField(0)));
+    }
+    if head[1..] != TAG_HEAD[1..] {
+        return Err(error(StateProblem::Malformed(0)));
+    }
+    let id = bytes
+        .get(1 + TAG_HEAD.len()..TAG_ID_END)
+        .and_then(|id| <[u8; Hash::LEN]>::try_from(id).ok())
+        .ok_or_else(cut)?;
+    let rest = &bytes[TAG_ID_END..];
+    match (fields, rest) {
+        (1, []) => {}
+        (1, _) => return Err(error(StateProblem::Cbor(DecodeError::TrailingBytes))),
+        // The annotation, a map: its first byte, of major type 5.
+        (_, [0x01, annotation, ..]) if annotation >> 5 == 5 => {}
+        (_, [0x01, _, ..]) => return Err(error(StateProblem::Malformed(1))),
+        (_, [] | [0x01]) => return Err(cut()),
+        (_, [other, ..]) => return Err(error(StateProblem::UnknownField(u64::from(*other)))),
+    }
+    Ok(ChangesetId::from_hash(Hash::from_bytes(id)))
 }
 
 /// The annotation of a tag, if `value` reads as one.

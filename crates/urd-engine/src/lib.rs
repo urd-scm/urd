@@ -151,7 +151,11 @@
 //! tagger, its person and time together, or none as git's oldest tags; a message; an
 //! `extra` map as a changeset's), made once and never moved: made again with the same value
 //! it succeeds, with another it is refused, naming what is there. Its value is at most the
-//! largest value of the metadata store.
+//! largest value of the metadata store. A caller that only shows the tags at each changeset
+//! asks [`RepoApi::tag_changesets`], which reads each value only as far as its changeset,
+//! checked as the full read checks it ([`state::decode_tag_changeset`]): an import keeps the
+//! whole tag of git in each annotation, and a history that names its changesets needs none
+//! of it.
 //!
 //! Refs and tags are two sets of names. Within each, **no name is the directory of
 //! another** (`a` and `a/b`), as in git, so that the refs and tags of any repository can be
@@ -381,7 +385,8 @@ pub mod state;
 pub use api::{
     Annotation, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage, HistoryRange,
     Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE,
-    MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag, Tagger, TagsPage, Workspace,
+    MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag, TagChangesetsPage, Tagger, TagsPage,
+    Workspace,
 };
 #[cfg(feature = "bugs")]
 pub use bug::Bug;

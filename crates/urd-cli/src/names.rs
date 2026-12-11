@@ -3,9 +3,12 @@
 //!
 //! The refs and tags are read **once per command**, whole, a page of the engine's largest at
 //! a time ([`MAX_PAGE`]), the two at the same time, and beside the first changesets the
-//! command reads; then kept by changeset: a history of any length costs one look per
-//! changeset in memory, and a repository with no ref and no tag costs one empty page of each.
-//! What they hold in memory is in proportion to the number of refs and tags.
+//! command reads; a tag only as far as its changeset
+//! ([`RepoApi::tag_changesets`](urd_engine::RepoApi::tag_changesets)), never its annotation,
+//! which an import fills with the whole tag of git. Then they are kept by changeset: a
+//! history of any length costs one look per changeset in memory, and a repository with no
+//! ref and no tag costs one empty page of each. What they hold in memory is in proportion to
+//! the number of refs and tags.
 //!
 //! The id in git is what an import kept in the changeset itself (`import.git.sha1`): it needs
 //! no read, and the map of the source is not asked. It is given as a revision names it,
@@ -73,17 +76,18 @@ async fn all_refs<A: RepoApi>(
     }
 }
 
-/// Every tag, by the changeset it names: a page at a time.
+/// Every tag, by the changeset it names: a page at a time, each tag read only as far as its
+/// changeset.
 async fn all_tags<A: RepoApi>(
     api: &A,
 ) -> Result<BTreeMap<ChangesetId, Vec<RefName>>, urd_engine::Error> {
     let mut by_changeset: BTreeMap<ChangesetId, Vec<RefName>> = BTreeMap::new();
     let mut after = None;
     loop {
-        let page = api.tags(after.as_ref(), MAX_PAGE).await?;
+        let page = api.tag_changesets(after.as_ref(), MAX_PAGE).await?;
         let last = page.tags.last().map(|(name, _)| name.clone());
-        for (name, found) in page.tags {
-            by_changeset.entry(found.changeset).or_default().push(name);
+        for (name, changeset) in page.tags {
+            by_changeset.entry(changeset).or_default().push(name);
         }
         match last {
             Some(last) if page.more => after = Some(last),
