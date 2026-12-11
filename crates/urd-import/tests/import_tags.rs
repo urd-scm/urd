@@ -14,15 +14,19 @@ use std::collections::BTreeMap;
 
 use urd_engine::{RefName, RepoApi as _, Tag};
 use urd_env::RealEnv;
-use urd_git::oid::{Kind, Oid};
+use urd_git::oid::{Kind, Oid, oid};
 use urd_import::config::Config;
+use urd_import::error::Error;
 use urd_import::memory::MemoryRepository;
+use urd_import::names::Named;
 use urd_import::pipeline::{Import, ImportError, Report, TagOutcome, TagRefused, import};
-use urd_import::source::{Head, Repository};
+use urd_import::source::{Head, Reference, Repository};
 use urd_types::changeset::FileKind;
 use urd_types::path::RepoPath;
 
-use imports::{MemoryApi, commit_bytes, in_memory, memory_api, proposal, source, tag_bytes};
+use imports::{
+    MemoryApi, commit_bytes, end_state, in_memory, memory_api, proposal, source, tag_bytes,
+};
 use support::model::{Model, put_model};
 
 /// A line of `count` commits, each writing the file `f` anew, `main` at the last; gives the
@@ -122,4 +126,89 @@ async fn a_tag_changed_at_the_source_is_reported_and_stays_as_it_was() {
             done.name
         );
     }
+}
+
+/// A repository in memory whose walk peels the tags it starts from by a table it was given,
+/// as a git might from its packed references, without reading them: the walk of a
+/// repository promises no check of the tags it peels, so what an import makes of a tag is
+/// checked where the tag is read for it.
+struct PeeledWalk {
+    inner: MemoryRepository,
+    peeled: BTreeMap<Oid, Oid>,
+}
+
+impl Repository for PeeledWalk {
+    type Reader = <MemoryRepository as Repository>::Reader;
+    type Commits = <MemoryRepository as Repository>::Commits;
+
+    fn references(&self) -> Result<Vec<Reference>, Error> {
+        self.inner.references()
+    }
+
+    fn head(&self) -> Result<Head, Error> {
+        self.inner.head()
+    }
+
+    fn reader(&self) -> Result<Self::Reader, Error> {
+        self.inner.reader()
+    }
+
+    fn unchecked_reader(&self) -> Result<Self::Reader, Error> {
+        self.inner.unchecked_reader()
+    }
+
+    fn commits(&self, reach: &[Oid], leave_out: &[Oid]) -> Result<Self::Commits, Error> {
+        let reach: Vec<Oid> = reach
+            .iter()
+            .map(|id| self.peeled.get(id).copied().unwrap_or(*id))
+            .collect();
+        self.inner.commits(&reach, leave_out)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_annotated_tag_whose_bytes_have_another_id_fails_the_import_naming_it() {
+    let (mut repo, commits) = line(2);
+    // The tag `v2`, given the bytes of the tag `v1` by the repository.
+    let named = oid(Kind::Tag, &tag_bytes(commits[1], Kind::Commit, "v2", true)).unwrap();
+    let bytes = tag_bytes(commits[1], Kind::Commit, "v1", true);
+    repo.insert_under(named, Kind::Tag, bytes.clone());
+    let found = oid(Kind::Tag, &bytes).unwrap();
+    let mut import_ = of_all(&repo);
+    import_.tags = vec![Named {
+        name: RefName::new("v2").unwrap(),
+        reference: Reference {
+            name: b"refs/tags/v2".to_vec(),
+            target: named,
+            peeled: Some(commits[1]),
+            symbolic: None,
+        },
+    }];
+    let lie = |answer: Result<Report, ImportError>| match answer {
+        Err(ImportError::Read(Error::HashMismatch { id, found: hashed })) => {
+            assert_eq!((id, hashed), (named, found));
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // The walk of the repository in memory peels the tag through a reader that checks: it
+    // fails there, naming the tag.
+    let api = memory_api().await;
+    lie(run(repo.clone(), &api, import_.clone()).await);
+
+    // A walk that does not read the tag lets the commits in; the tag is read again for its
+    // annotation, and fails there, naming it, before any ref or tag is made.
+    let api = memory_api().await;
+    let walk = PeeledWalk {
+        inner: repo,
+        peeled: BTreeMap::from([(named, commits[1])]),
+    };
+    lie(run(walk, &api, import_).await);
+    let end = end_state(&api, &source(), &commits).await;
+    assert!(
+        end.map.iter().all(|(_, at)| at.is_some()),
+        "the commits are in"
+    );
+    assert_eq!(end.refs, []);
+    assert_eq!(end.tags, []);
 }
