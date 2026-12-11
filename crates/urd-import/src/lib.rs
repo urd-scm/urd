@@ -83,6 +83,7 @@ pub mod changes;
 pub mod config;
 pub mod convert;
 pub mod error;
+pub mod export;
 pub mod git;
 pub mod memory;
 pub mod names;
