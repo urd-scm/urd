@@ -229,6 +229,37 @@ fn a_put_compresses_an_object_when_that_saves_an_eighth_of_its_bytes() {
 }
 
 #[test]
+fn an_object_that_saves_one_byte_less_than_an_eighth_is_stored_whole() {
+    // A short run of zeros compresses to a few bytes, whatever its length. Find the
+    // shortest whose saving is an eighth of its length rounded down, short of the eighth
+    // rounded up: its frame must be whole. One zero more saves an eighth rounded up.
+    let saved = |len: usize| {
+        let payload = frame::compress(&vec![0; len], Options::DEFAULT_ZSTD_LEVEL, usize::MAX);
+        len.saturating_sub(payload.unwrap().len())
+    };
+    let len = (9..200)
+        .find(|&len| len % 8 != 0 && saved(len) == len / 8)
+        .unwrap();
+    assert!(saved(len + 1) >= (len + 1).div_ceil(8), "{len} zeros");
+    let short = Object::new(ObjectType::Content, &vec![0; len]);
+    let enough = Object::new(ObjectType::Content, &vec![0; len + 1]);
+    let mut machine = Machine::new(10, DiskFaults::default());
+    let all = vec![short.clone(), enough.clone()];
+    machine.run(move |env| async move {
+        let (store, _) = open(&env, Options::default()).await;
+        for object in &all {
+            object.put(&store).await.unwrap();
+        }
+        check_all(&store, &all).await;
+        store.close().await;
+    });
+    let (frames, _) = on_disk(&machine);
+    let codec = |object: &Object| frames.iter().find(|f| f.id == object.id).unwrap().codec;
+    assert_eq!(codec(&short), Codec::None);
+    assert_eq!(codec(&enough), Codec::Zstd);
+}
+
+#[test]
 fn a_put_compresses_at_the_level_of_its_options() {
     let objects = objects();
     for level in [1, 19, -5] {

@@ -33,7 +33,8 @@
 //!   `URD_SEGSTORE_LEVELS`, on one thread: the ratio with the store's rule (compressed only
 //!   if that saves an eighth) and with every object compressed, and the speeds of writing
 //!   and reading, in MB of whole bytes a second;
-//! - `gets_of_contents_of_a_repository`: 10,000 contents spread over the store, got one
+//! - `gets_of_contents_of_a_repository`: 10,000 contents spread over the order of their ids
+//!   (the same in two stores of the same contents, whatever their order), got one
 //!   after the other by a store open for reading, warm; it writes their blob ids (the SHA-1
 //!   of a header and the bytes) to `segstore-speed/gets-of-contents/blobs`, for a reader of
 //!   blobs to time beside;
@@ -604,26 +605,39 @@ fn blob_id(bytes: &[u8]) -> String {
 fn gets_of_contents_of_a_repository() {
     const COUNT: u64 = 10_000;
     let store = repository_store();
-    // Contents spread over the whole store, and their blob ids, for `cat-file`.
-    let mut total = 0;
+    // Contents spread evenly over the order of their ids, so that two stores of the same
+    // contents, written in another order, give the same ones; and their blob ids, for
+    // `cat-file`, in the same order.
+    let mut all = Vec::new();
     each_frame(&store.join("objects"), |frame, _| {
-        total += u64::from(frame.tag == ObjectType::Content.tag());
-    });
-    let every = (total / COUNT).max(1);
-    let (mut ids, mut blob_ids, mut seen, mut bytes) = (Vec::new(), String::new(), 0, 0);
-    each_frame(&store.join("objects"), |frame, _| {
-        if frame.tag != ObjectType::Content.tag() {
-            return;
+        if frame.tag == ObjectType::Content.tag() {
+            all.push(frame.id);
         }
-        if seen % every == 0 && (ids.len() as u64) < COUNT {
+    });
+    all.sort_unstable();
+    all.dedup();
+    let total = all.len();
+    let every = (total / usize::try_from(COUNT).unwrap()).max(1);
+    let ids: Vec<Hash> = all
+        .into_iter()
+        .step_by(every)
+        .take(usize::try_from(COUNT).unwrap())
+        .collect();
+    let wanted: std::collections::BTreeSet<Hash> = ids.iter().copied().collect();
+    let mut found = std::collections::BTreeMap::new();
+    each_frame(&store.join("objects"), |frame, _| {
+        if wanted.contains(&frame.id) {
             let object = frame.unpack().unwrap();
-            ids.push(frame.id);
-            blob_ids.push_str(&blob_id(&object));
-            blob_ids.push('\n');
-            bytes += object.len();
+            found.insert(frame.id, (blob_id(&object), object.len()));
         }
-        seen += 1;
     });
+    let (mut blob_ids, mut bytes) = (String::new(), 0);
+    for id in &ids {
+        let (blob, len) = &found[id];
+        blob_ids.push_str(blob);
+        blob_ids.push('\n');
+        bytes += len;
+    }
     let list = fresh("gets-of-contents").join("blobs");
     std::fs::write(&list, blob_ids).unwrap();
     println!(
