@@ -55,7 +55,25 @@
 //! The store is one file, [`LOCAL_FILE`], in the directory it is given. A new store is made
 //! whole under another name, then renamed into place: a file with the store's name is always
 //! a store. Inside, one `redb` table holds the entries, each value prefixed by its version,
-//! and another the revision and the format of the file.
+//! and another the state: the revision, the format of the file, and `placed`.
+//!
+//! **`placed`** says that the store's name is durable. Before the rename, the making syncs
+//! the entries of the directories above the store's: that of the store's directory in its
+//! parent, whoever made it, and those of the directories it made. Every version of this code
+//! has done so, so a file found under the store's name has them durable. The rename itself
+//! is durable once the store's directory is synced after it; only then is `placed` written,
+//! in a transaction of its own. A store whose name is not yet durable can be found under it
+//! all the same: a power cut may still undo the rename, and with it every transaction
+//! committed in the file. So an opening for writing that finds no `placed` (the sync after
+//! the rename failed, or the process stopped before `placed`, or the store was made before
+//! `placed` existed) syncs the store's directory, writes `placed` durably, and only then
+//! answers anything: once in the life of a store. An opening that finds it syncs no
+//! directory and writes nothing more than before. An opening for reading never writes
+//! `placed`: nothing it answers is a write, so whether a power cut can undo the store is not
+//! its concern, and it leaves the store as it found it, for the next opening for writing.
+//!
+//! `placed` is no change of format: a version that does not know it reads only the keys of
+//! the state it knows, and leaves the others as they are.
 
 #[cfg(test)]
 mod tests;
@@ -93,10 +111,13 @@ const NEW_FILE: &str = "meta.redb.new";
 
 /// The entries: each key, with its version as 8 big-endian bytes followed by its value.
 const ENTRIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("entries");
-/// The revision and the format of the file.
+/// The revision and the format of the file, and whether its name is durable.
 const STATE: TableDefinition<&str, u64> = TableDefinition::new("state");
 const FORMAT_KEY: &str = "format";
 const REVISION_KEY: &str = "revision";
+/// There once the store's name is durable: see the module documentation. Its value, 1, is
+/// never read.
+const PLACED_KEY: &str = "placed";
 /// The format this code writes and reads.
 const FORMAT: u64 = 1;
 
@@ -366,12 +387,18 @@ impl<E: Env> LocalMeta<E> {
     ///
     /// When it makes a store, it first makes durable the entry of `dir` in its parent,
     /// whoever made `dir`, and the entries of the directories it made itself for `dir`; only
-    /// then does the store get its name. So a store found under its name has a durable
-    /// directory, and opening it syncs no directory. A directory above the parent of `dir`
+    /// then does the store get its name, which a sync of `dir` makes durable. So a store
+    /// found under its name has a durable directory. A directory above the parent of `dir`
     /// that an earlier attempt made, and that the attempt failed before making durable, is
     /// not synced by the next: a caller that needs it makes its directories itself. A
     /// relative `dir` whose parent is the working directory, or the root, has no parent to
     /// sync: give an absolute path.
+    ///
+    /// The store records in its file that its name is durable. If it does not say so (the
+    /// sync of `dir` after the rename failed, or the store was made by a version that did
+    /// not record it), the opening syncs `dir` and records it, durably, before it returns:
+    /// so every transaction it answers survives a power cut. Otherwise it syncs no
+    /// directory.
     ///
     /// # Errors
     ///
@@ -407,10 +434,19 @@ impl<E: Env> LocalMeta<E> {
         let (fs, dir) = (env.fs().clone(), dir.to_path_buf());
         let (db, revision) = env
             .blocking(move || {
-                if make_if_missing(&fs, &dir, cache_bytes)? {
+                let made = make_if_missing(&fs, &dir, cache_bytes)?;
+                if made {
                     put_in_place(&fs, &dir)?;
                 }
-                open_db(&fs, &dir.join(LOCAL_FILE), cache_bytes)
+                let (db, state) = open_db(&fs, &dir.join(LOCAL_FILE), cache_bytes)?;
+                if !state.placed {
+                    // A store just made had its directory synced after the rename.
+                    if !made {
+                        fs.sync_dir(&dir).map_err(disk)?;
+                    }
+                    place(db.database.writer()?)?;
+                }
+                Ok::<_, MetaError>((db, state.revision))
             })
             .await?;
         Ok(Self::started(env, db, revision, &options, breaks))
@@ -420,6 +456,11 @@ impl<E: Env> LocalMeta<E> {
     /// writes nothing and syncs nothing, and refuses every transaction with
     /// [`MetaError::ReadOnly`]. `None` if there is no store in `dir`, or if a crash left it
     /// to repair: then [`LocalMeta::open`] makes it, or repairs it.
+    ///
+    /// A store that does not record that its name is durable (see [`LocalMeta::open`]) opens
+    /// and reads as any other: nothing a reader answers is a write, so whether a power cut
+    /// may still undo the store is not its concern. It leaves the store as it found it, and
+    /// the next opening for writing makes the name durable.
     ///
     /// # Errors
     ///
@@ -442,7 +483,7 @@ impl<E: Env> LocalMeta<E> {
                 let Some(db) = Db::start_reading(file, cache_bytes)? else {
                     return Ok(None);
                 };
-                let revision = check_format(&db.database)?;
+                let revision = check_format(&db.database)?.revision;
                 Ok(Some((db, revision)))
             })
             .await?;
@@ -1170,16 +1211,24 @@ fn put_in_place<F: Fs>(fs: &F, dir: &Path) -> Result<(), MetaError> {
     Ok(())
 }
 
-/// Opens the store in the file `path`, and says its revision.
-fn open_db<F: Fs>(fs: &F, path: &Path, cache_bytes: usize) -> Result<(Db, u64), MetaError> {
+/// Opens the store in the file `path` for writing, and says its state.
+fn open_db<F: Fs>(fs: &F, path: &Path, cache_bytes: usize) -> Result<(Db, State), MetaError> {
     let file = fs.open(path, &OpenOptions::read_write()).map_err(disk)?;
     let db = Db::start(file, cache_bytes)?;
-    let revision = check_format(&db.database)?;
-    Ok((db, revision))
+    let state = check_format(&db.database)?;
+    Ok((db, state))
 }
 
-/// Checks that the database is a store of this format, and returns its revision.
-fn check_format(db: &Handle) -> Result<u64, MetaError> {
+/// What an opening reads of the state of a store.
+struct State {
+    revision: u64,
+    /// Whether the store's name is durable: see the module documentation.
+    placed: bool,
+}
+
+/// Checks that the database is a store of this format, and returns its state, read in the
+/// same read transaction.
+fn check_format(db: &Handle) -> Result<State, MetaError> {
     let read = db.begin_read().map_err(engine)?;
     let state = read.open_table(STATE).map_err(engine)?;
     let format = state
@@ -1192,7 +1241,22 @@ fn check_format(db: &Handle) -> Result<u64, MetaError> {
         )));
     }
     read.open_table(ENTRIES).map_err(engine)?;
-    revision(&state)
+    Ok(State {
+        revision: revision(&state)?,
+        placed: state.get(PLACED_KEY).map_err(engine)?.is_some(),
+    })
+}
+
+/// Records that the store's name is durable, in a durable transaction of its own: called
+/// once the sync of the store's directory after the rename has returned.
+fn place(db: &Database) -> Result<(), MetaError> {
+    let write = begin_write(db)?;
+    write
+        .open_table(STATE)
+        .map_err(engine)?
+        .insert(PLACED_KEY, 1)
+        .map_err(engine)?;
+    write.commit().map_err(engine)
 }
 
 fn disk(error: io::Error) -> MetaError {
