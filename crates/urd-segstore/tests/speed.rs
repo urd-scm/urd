@@ -19,7 +19,8 @@
 //! - `puts_of_new_objects_that_defer`: 100,000 puts of 1 KiB in a store that defers its
 //!   syncs, then a sync and a barrier of the index's store, as a repository makes them: one
 //!   after the other and by 16 tasks, in a new store and in one whose index holds objects
-//!   already.
+//!   already; and in a new store with a sync every 10,000 puts, after which the objects
+//!   synced leave memory.
 
 #![allow(
     clippy::unwrap_used,
@@ -307,15 +308,29 @@ fn puts_of_new_objects_that_defer() {
         "100,000 puts of 1 KiB that defer, then a sync; load before {}",
         load()
     );
+    // Each case: its name, whether the index holds objects already, the tasks that put,
+    // and the puts between two syncs (each with a barrier of the index's store).
     let cases = [
-        ("a new store, one task", false, 1),
-        ("a store indexed already, one task", true, 1),
-        ("a new store, 16 tasks", false, 16),
-        ("a store indexed already, 16 tasks", true, 16),
+        ("a new store, one task", false, 1, COUNT),
+        ("a store indexed already, one task", true, 1, COUNT),
+        ("a new store, 16 tasks", false, 16, COUNT),
+        ("a store indexed already, 16 tasks", true, 16, COUNT),
+        (
+            "a new store, one task, a sync every 10,000",
+            false,
+            1,
+            10_000,
+        ),
+        (
+            "a new store, 16 tasks, a sync every 10,000",
+            false,
+            16,
+            10_000,
+        ),
     ];
     let mut times: Vec<Vec<Duration>> = vec![Vec::new(); cases.len()];
     for run in 0..runs() {
-        for (case, &(name, indexed, tasks)) in cases.iter().enumerate() {
+        for (case, &(name, indexed, tasks, every)) in cases.iter().enumerate() {
             let dir = fresh("puts");
             let took = runtime.block_on(async {
                 let env = RealEnv::new();
@@ -327,9 +342,13 @@ fn puts_of_new_objects_that_defer() {
                 }
                 let (store, meta) = open(&env, &dir, true).await;
                 let start = Instant::now();
-                put_range(&store, base, base + COUNT, 1024, tasks).await;
-                store.sync().await.unwrap();
-                meta.barrier().await.unwrap();
+                let mut from = base;
+                while from < base + COUNT {
+                    put_range(&store, from, from + every, 1024, tasks).await;
+                    store.sync().await.unwrap();
+                    meta.barrier().await.unwrap();
+                    from += every;
+                }
                 let took = start.elapsed();
                 close(store, meta).await;
                 took
@@ -343,7 +362,7 @@ fn puts_of_new_objects_that_defer() {
             times[case].push(took);
         }
     }
-    for (&(name, _, _), times) in cases.iter().zip(times) {
+    for (&(name, _, _, _), times) in cases.iter().zip(times) {
         let took = median(times);
         println!(
             "  median, {name}: {:.0} ms, {:.1} µs a put",
