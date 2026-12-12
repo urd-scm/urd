@@ -11,6 +11,7 @@ pub mod diff;
 pub mod export;
 pub mod help;
 pub mod import;
+pub mod import_stream;
 pub mod init;
 pub mod log;
 pub mod ls;

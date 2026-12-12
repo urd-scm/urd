@@ -50,8 +50,8 @@ use urd_import::error::Error as GitError;
 use urd_import::git::GitRepository;
 use urd_import::names::{Named, Proposal, Skipped, Unnamed, propose};
 use urd_import::pipeline::{
-    self, Import, ImportError, Progress, RefChoice, RefOutcome, RefRefused, Report, Stage,
-    TagOutcome, TagRefused,
+    self, Import, ImportError, Progress, RefChoice, RefDone, RefOutcome, RefRefused, Report, Stage,
+    TagDone, TagOutcome, TagRefused,
 };
 use urd_import::source::{Reference, Repository as _};
 
@@ -721,7 +721,7 @@ fn os_bytes(value: &OsStr) -> Option<Vec<u8>> {
 }
 
 /// The entry of a reference not named, with how to name it if it can be.
-fn unnamed_entry(skipped: &Skipped) -> UnnamedEntry {
+pub(crate) fn unnamed_entry(skipped: &Skipped) -> UnnamedEntry {
     let name = &skipped.reference.name;
     let reason = match &skipped.why {
         Unnamed::NotBranchOrTag => "not-branch-or-tag",
@@ -826,60 +826,8 @@ fn answer(
     report: &Report,
     unnamed: Vec<UnnamedEntry>,
 ) -> Imported {
-    let id = |changeset: &urd_types::id::ChangesetId| Some(changeset.to_string());
-    let refs = report
-        .refs
-        .iter()
-        .map(|done| {
-            let git = String::from_utf8_lossy(&done.git).into_owned();
-            let name = done.name.as_str().to_owned();
-            let (outcome, at, from, reason, message) = match &done.outcome {
-                RefOutcome::Made { at } => ("made", id(at), None, None, None),
-                RefOutcome::Moved { from, to } => ("moved", id(to), id(from), None, None),
-                RefOutcome::There { at } => ("there", id(at), None, None, None),
-                RefOutcome::Refused(why) => (
-                    "refused",
-                    None,
-                    None,
-                    Some(ref_reason(why)),
-                    Some(ref_message(why)),
-                ),
-            };
-            RefEntry {
-                name,
-                git,
-                outcome,
-                at,
-                from,
-                reason,
-                message,
-            }
-        })
-        .collect();
-    let tags = report
-        .tags
-        .iter()
-        .map(|done| {
-            let (outcome, at, reason, message) = match &done.outcome {
-                TagOutcome::Made { at } => ("made", id(at), None, None),
-                TagOutcome::There { at } => ("there", id(at), None, None),
-                TagOutcome::Refused(why) => (
-                    "refused",
-                    None,
-                    Some(tag_reason(why)),
-                    Some(tag_message(why)),
-                ),
-            };
-            TagEntry {
-                name: done.name.as_str().to_owned(),
-                git: String::from_utf8_lossy(&done.git).into_owned(),
-                outcome,
-                at,
-                reason,
-                message,
-            }
-        })
-        .collect();
+    let refs = ref_entries(&report.refs);
+    let tags = tag_entries(&report.tags);
     let commits = report.commits;
     Imported {
         source: source.as_str().to_owned(),
@@ -926,6 +874,65 @@ fn answer(
             batch_bytes: report.held.batch_bytes,
         },
     }
+}
+
+/// What became of each ref of `done`, as a document writes it.
+pub(crate) fn ref_entries(done: &[RefDone]) -> Vec<RefEntry> {
+    let id = |changeset: &urd_types::id::ChangesetId| Some(changeset.to_string());
+    done.iter()
+        .map(|done| {
+            let git = String::from_utf8_lossy(&done.git).into_owned();
+            let name = done.name.as_str().to_owned();
+            let (outcome, at, from, reason, message) = match &done.outcome {
+                RefOutcome::Made { at } => ("made", id(at), None, None, None),
+                RefOutcome::Moved { from, to } => ("moved", id(to), id(from), None, None),
+                RefOutcome::There { at } => ("there", id(at), None, None, None),
+                RefOutcome::Refused(why) => (
+                    "refused",
+                    None,
+                    None,
+                    Some(ref_reason(why)),
+                    Some(ref_message(why)),
+                ),
+            };
+            RefEntry {
+                name,
+                git,
+                outcome,
+                at,
+                from,
+                reason,
+                message,
+            }
+        })
+        .collect()
+}
+
+/// What became of each tag of `done`, as a document writes it.
+pub(crate) fn tag_entries(done: &[TagDone]) -> Vec<TagEntry> {
+    let id = |changeset: &urd_types::id::ChangesetId| Some(changeset.to_string());
+    done.iter()
+        .map(|done| {
+            let (outcome, at, reason, message) = match &done.outcome {
+                TagOutcome::Made { at } => ("made", id(at), None, None),
+                TagOutcome::There { at } => ("there", id(at), None, None),
+                TagOutcome::Refused(why) => (
+                    "refused",
+                    None,
+                    Some(tag_reason(why)),
+                    Some(tag_message(why)),
+                ),
+            };
+            TagEntry {
+                name: done.name.as_str().to_owned(),
+                git: String::from_utf8_lossy(&done.git).into_owned(),
+                outcome,
+                at,
+                reason,
+                message,
+            }
+        })
+        .collect()
 }
 
 /// The stages of `report`, as a document writes them.
@@ -1091,7 +1098,10 @@ fn import_failure(error: ImportError, path: &Path, location: &Location) -> Failu
 }
 
 /// The failure of an import whose close, its last barrier, failed: `io`.
-fn durability_failure(error: &(dyn std::error::Error + 'static), location: &Location) -> Failure {
+pub(crate) fn durability_failure(
+    error: &(dyn std::error::Error + 'static),
+    location: &Location,
+) -> Failure {
     let mut failure = Failure::system(
         format!("can't make the import durable: {error}"),
         &repo::store_dir(location),
