@@ -1,9 +1,10 @@
 //! A repository of Urd seen through a probe: each call goes through as it is, and the
 //! probe notes the changesets put, the writes of the map and the references made, and may
 //! hold a call forever once it answered, at a point a test chose, so that a power cut lands
-//! right there.
+//! right there. The calls an import makes run with their names in [`CALL`], so that a
+//! world that counts its blocking works can tell which call made each.
 
-use std::future::pending;
+use std::future::{Future, pending};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use urd_engine::{
@@ -16,6 +17,17 @@ use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::path::{Name, RepoPath};
 use urd_types::tree::Entry;
+
+tokio::task_local! {
+    /// The name of the call of the repository being run through a probe: set only while
+    /// the call's future is polled, so what the call spawns runs without it.
+    pub static CALL: &'static str;
+}
+
+/// `call`, polled with its name `name` in [`CALL`].
+async fn named<T>(name: &'static str, call: impl Future<Output = T>) -> T {
+    CALL.scope(name, call).await
+}
 
 /// Where a probe holds a call forever, once it answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,11 +107,11 @@ impl<A: RepoApi> RepoApi for Probe<A> {
     }
 
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
-        self.inner.put_contents(contents).await
+        named("put_contents", self.inner.put_contents(contents)).await
     }
 
     async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
-        self.inner.put_change_lists(nodes).await
+        named("put_change_lists", self.inner.put_change_lists(nodes)).await
     }
 
     async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
@@ -107,11 +119,15 @@ impl<A: RepoApi> RepoApi for Probe<A> {
     }
 
     async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
-        self.inner.content_infos(ids).await
+        named("content_infos", self.inner.content_infos(ids)).await
     }
 
     async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
-        self.inner.contents_of_git_blobs(blobs).await
+        named(
+            "contents_of_git_blobs",
+            self.inner.contents_of_git_blobs(blobs),
+        )
+        .await
     }
 
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
@@ -130,7 +146,7 @@ impl<A: RepoApi> RepoApi for Probe<A> {
     }
 
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
-        let put = self.inner.put_changesets(changesets).await?;
+        let put = named("put_changesets", self.inner.put_changesets(changesets)).await?;
         let count = {
             let mut seen = self.seen();
             seen.puts.extend(&put);
@@ -194,7 +210,7 @@ impl<A: RepoApi> RepoApi for Probe<A> {
         source: &SourceName,
         entries: Vec<(SourceId, ChangesetId)>,
     ) -> Result<(), Error> {
-        self.inner.map_ids(source, entries).await?;
+        named("map_ids", self.inner.map_ids(source, entries)).await?;
         let n = {
             let mut seen = self.seen();
             seen.maps += 1;
@@ -209,7 +225,7 @@ impl<A: RepoApi> RepoApi for Probe<A> {
         source: &SourceName,
         ids: &[SourceId],
     ) -> Result<Vec<Option<ChangesetId>>, Error> {
-        self.inner.mapped_ids(source, ids).await
+        named("mapped_ids", self.inner.mapped_ids(source, ids)).await
     }
 
     async fn tag_changesets(
@@ -251,7 +267,7 @@ impl<A: RepoApi> RepoApi for Probe<A> {
     }
 
     async fn git_tree(&self, at: ChangesetId) -> Result<Result<Oid, NoGitTree>, Error> {
-        self.inner.git_tree(at).await
+        named("git_tree", self.inner.git_tree(at)).await
     }
 
     async fn list_tree(
