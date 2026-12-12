@@ -18,7 +18,7 @@ use super::shared::{Gauge, Shared};
 use super::{Problem, Refusal, Stop};
 
 /// The most bytes of contents a chunk of the stream holds, but for a content larger alone.
-const CHUNK_BYTES: u64 = 16 << 20;
+const CHUNK_BYTES: u64 = 8 << 20;
 
 /// The most commands a chunk holds.
 const CHUNK_COMMANDS: usize = 4096;

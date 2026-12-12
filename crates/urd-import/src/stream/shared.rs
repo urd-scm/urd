@@ -106,6 +106,11 @@ impl Shared {
         self.put_grew.notify_waiters();
     }
 
+    /// The batches whose changesets are all put.
+    pub(super) fn put(&self) -> u64 {
+        self.put.load(Ordering::Acquire)
+    }
+
     /// Returns once every changeset of the batches below `batches` is put.
     pub(super) async fn wait_put(&self, batches: u64) {
         loop {
