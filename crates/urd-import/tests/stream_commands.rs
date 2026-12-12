@@ -183,15 +183,22 @@ async fn deleteall_empties_the_tree_and_the_changeset_lists_only_what_differs() 
         ),
         // `b` is written again as it was: no change; `d` is new; the rest is gone.
         commit("main", 11, None, "deleteall\nM 100644 :2 b\nM 100644 :1 d"),
+        // Nothing written again: everything goes.
+        commit("main", 12, None, "deleteall\nM 100755 :2 e/f"),
         "done\n".to_owned(),
     ]
     .concat();
     let api = memory_api().await;
     imported(&api, stream.as_bytes()).await;
-    let main = ref_at(&api, "main").await.unwrap();
+    let main = mapped(&api, &original(11)).await.unwrap();
     assert_eq!(
         text_files(&api, main).await,
         want(&[("b", Regular, "two"), ("d", Regular, "one")])
+    );
+    let last = ref_at(&api, "main").await.unwrap();
+    assert_eq!(
+        text_files(&api, last).await,
+        want(&[("e/f", Executable, "two")])
     );
     assert_eq!(
         changes(&api, main).await,
