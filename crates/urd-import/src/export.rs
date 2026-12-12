@@ -89,7 +89,7 @@
 mod contents;
 mod form;
 pub(crate) mod join;
-mod keys;
+pub(crate) mod keys;
 mod order;
 mod predict;
 mod report;

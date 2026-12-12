@@ -1,4 +1,5 @@
-//! The import of a history from git, and its export as a stream.
+//! The import of a history from git or from a `fast-import` stream, and its export as a
+//! stream.
 //!
 //! An import reads every commit, tree and blob of a git repository once, parents before
 //! children, and records each commit as a changeset of Urd, so that the history comes over
@@ -81,6 +82,14 @@
 //! [`verify`] asks again, later, what the import asked of each commit as it recorded it:
 //! whether the changeset the map names for a commit gives git's id of the commit's tree.
 //!
+//! # Any other system
+//!
+//! [`stream`] imports a `fast-import` stream, the format every version control system can
+//! write (Subversion, Mercurial, Perforce, CVS and the others through their exporters, and
+//! git through `git fast-export`): in the same stages and with the same rules, its commits
+//! made changesets as the commits of git are, its `original-oid`s mapped, its marks carried
+//! to the next stream.
+//!
 //! # The way out
 //!
 //! [`export`] writes a history back out, as the stream that `git fast-import` and every
@@ -102,4 +111,5 @@ mod peel;
 pub mod pipeline;
 mod process;
 pub mod source;
+pub mod stream;
 pub mod verify;

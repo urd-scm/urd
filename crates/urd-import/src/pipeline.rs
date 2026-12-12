@@ -90,7 +90,7 @@ pub(crate) mod lru;
 mod make;
 mod ordered;
 mod read;
-mod refs;
+pub(crate) mod refs;
 mod report;
 mod shared;
 #[cfg(test)]
