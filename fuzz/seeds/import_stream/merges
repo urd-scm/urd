@@ -1,0 +1,39 @@
+blob
+mark :1
+data 2
+a
+
+commit refs/heads/a
+mark :2
+committer C <c@x> 1 +0000
+data 0
+M 100644 :1 f
+
+commit refs/heads/b
+mark :3
+committer C <c@x> 2 +0000
+data 0
+M 100644 :1 g
+
+alias
+mark :9
+to :3
+
+commit refs/heads/main
+mark :4
+committer C <c@x> 3 +0000
+encoding ISO-8859-1
+data 2
+m
+from :2
+merge :9
+deleteall
+M 100644 :1 h
+
+reset refs/heads/main
+
+commit refs/heads/main
+committer C <c@x> 4 +0000
+data 0
+M 040000 4b825dc642cb6eb9a060e54bf8d69288fbee4904 h
+
