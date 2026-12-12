@@ -76,8 +76,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn stream_of(seed: u64) -> Option<(Vec<u8>, Vec<Oid>)> {
     let scratch = Scratch::new()?;
     let mut made = Made::default();
-    let (repo, commits) = make(&scratch, seed, &mut made);
-    references(&scratch, &repo, &commits, seed, &mut made);
+    let (repo, all) = make(&scratch, seed, &mut made);
+    references(&scratch, &repo, &all, seed, &mut made);
+    // The commits a stream of every reference holds: those they reach.
+    let commits = support::ids(&scratch.ok_in(&repo, &["rev-list", "--all"], b""));
     let stream = scratch.ok_in(
         &repo,
         &[
@@ -201,6 +203,7 @@ async fn run_host(
 
 /// What a trial gave.
 struct Outcome {
+    trace: urd_env::sim::Trace,
     cuts: usize,
     holds: [usize; 2],
     redone: usize,
@@ -313,7 +316,10 @@ fn trial(seed: u64) -> Option<Outcome> {
     let record = lock(&record);
     assert_eq!(record.violations, Vec::<String>::new(), "seed {seed}");
     let end = record.end.clone().unwrap();
-    assert!(expected.map.iter().all(|(_, at)| at.is_some()), "seed {seed}");
+    assert!(
+        expected.map.iter().all(|(_, at)| at.is_some()),
+        "seed {seed}"
+    );
     assert_eq!(end.map, expected.map, "seed {seed}: the map");
     assert_eq!(end.refs, expected.refs, "seed {seed}: the refs");
     assert_eq!(end.tags, expected.tags, "seed {seed}: the tags");
@@ -330,6 +336,7 @@ fn trial(seed: u64) -> Option<Outcome> {
         put.extend(&run.puts);
     }
     Some(Outcome {
+        trace: sim.trace(),
         cuts,
         holds,
         redone,
@@ -368,6 +375,18 @@ fn an_import_cut_anywhere_and_given_the_stream_again_ends_as_one_never_cut() {
     assert!(holds[1] > 0, "no cut right after a ref or a tag");
 }
 
+#[test]
+fn the_same_seed_twice_gives_the_same_trace() {
+    for seed in [3, 4] {
+        let (Some(a), Some(b)) = (trial(seed), trial(seed)) else {
+            return;
+        };
+        assert!(a.trace == b.trace, "seed {seed}: the traces differ");
+        assert_eq!((a.cuts, a.holds), (b.cuts, b.holds));
+        assert!(a.trace.len() > 100, "a trace of {} events", a.trace.len());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_cut_short_then_given_whole_ends_as_one_stream() {
     let Some((stream, commits)) = stream_of(77) else {
@@ -375,7 +394,9 @@ async fn a_stream_cut_short_then_given_whole_ends_as_one_stream() {
     };
     let expected = {
         let api = memory_api().await;
-        import_bytes(&api, &stream, import_of().with_batch(3)).await.unwrap();
+        import_bytes(&api, &stream, import_of().with_batch(3))
+            .await
+            .unwrap();
         end_state(&api, &source(), &commits).await
     };
     let mut done = 0;
@@ -390,7 +411,11 @@ async fn a_stream_cut_short_then_given_whole_ends_as_one_stream() {
         import_bytes(&api, &stream, import_of().with_batch(3))
             .await
             .unwrap();
-        assert_eq!(end_state(&api, &source(), &commits).await, expected, "cut at {at}");
+        assert_eq!(
+            end_state(&api, &source(), &commits).await,
+            expected,
+            "cut at {at}"
+        );
     }
     assert!(done > 0);
     // With `feature done`, every cut is refused, and no ref or tag is made.
@@ -400,8 +425,13 @@ async fn a_stream_cut_short_then_given_whole_ends_as_one_stream() {
     for _ in 0..12 {
         let at = rng.below(stream_done.len() - 1);
         let api = memory_api().await;
-        assert!(import_bytes(&api, &stream_done[..at], import_of()).await.is_err(), "cut at {at}");
-        assert!(api.refs(None, 10).await.unwrap().refs.is_empty());
-        assert!(api.tags(None, 10).await.unwrap().tags.is_empty());
+        assert!(
+            import_bytes(&api, &stream_done[..at], import_of())
+                .await
+                .is_err(),
+            "cut at {at}"
+        );
+        assert_eq!(api.refs(None, 10).await.unwrap().refs.len(), 0);
+        assert_eq!(api.tags(None, 10).await.unwrap().tags.len(), 0);
     }
 }

@@ -38,7 +38,7 @@ use urd_import::names::propose;
 use urd_import::pipeline::{Import, import};
 use urd_import::source::Repository as _;
 use urd_import::verify::{Verify, verify};
-use urd_types::changeset::FileChange;
+use urd_types::changeset::{FileChange, FileChanges};
 use urd_types::id::ChangesetId;
 use urd_types::path::RepoPath;
 
@@ -104,16 +104,21 @@ async fn map_of<A: RepoApi>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[allow(clippy::too_many_lines, reason = "one history after another, each checked whole")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one history after another, each checked whole"
+)]
 async fn streams_of_git_import_every_commit_with_its_tree() {
     let mut seen = Seen::default();
     let (mut commits_checked, mut same_as_git, mut headers_lost) = (0, 0, 0);
-    for seed in 0..10 {
+    for seed in 0..12 {
         let Some(scratch) = Scratch::new() else {
             return;
         };
-        let (repo, commits) = make(&scratch, seed, &mut seen);
-        references(&scratch, &repo, &commits, seed, &mut seen);
+        let (repo, made) = make(&scratch, seed, &mut seen);
+        references(&scratch, &repo, &made, seed, &mut seen);
+        // The commits a stream of every reference holds: those they reach.
+        let commits = support::ids(&scratch.ok_in(&repo, &["rev-list", "--all"], b""));
         let stream = fast_export(&scratch, &repo);
 
         let api = memory_api().await;
@@ -156,14 +161,38 @@ async fn streams_of_git_import_every_commit_with_its_tree() {
         .await
         .unwrap();
         let ours = map_of(&api, &source(), &commits).await;
-        let theirs = map_of(&git, &imports::source(), &commits).await;
-        let commit_of: BTreeMap<ChangesetId, Oid> =
-            ours.iter().map(|(&commit, &changeset)| (changeset, commit)).collect();
-        let git_commit_of: BTreeMap<ChangesetId, Oid> =
-            theirs.iter().map(|(&commit, &changeset)| (changeset, commit)).collect();
-        for &commit in &commits {
+        // The import of git imports what the references it names reach: not those only a
+        // branch of a name Urd can't take reaches.
+        let named: Vec<Oid> = {
+            let ids: Vec<SourceId> = commits
+                .iter()
+                .map(|id| SourceId::new(id.as_bytes().to_vec()).unwrap())
+                .collect();
+            let mapped = git.mapped_ids(&imports::source(), &ids).await.unwrap();
+            commits
+                .iter()
+                .zip(mapped)
+                .filter_map(|(&commit, at)| at.map(|_| commit))
+                .collect()
+        };
+        assert!(
+            named.len() * 2 > commits.len(),
+            "seed {seed}: {} named",
+            named.len()
+        );
+        let theirs = map_of(&git, &imports::source(), &named).await;
+        let commit_of: BTreeMap<ChangesetId, Oid> = ours
+            .iter()
+            .map(|(&commit, &changeset)| (changeset, commit))
+            .collect();
+        let git_commit_of: BTreeMap<ChangesetId, Oid> = theirs
+            .iter()
+            .map(|(&commit, &changeset)| (changeset, commit))
+            .collect();
+        for &commit in &named {
             let a = streams::changeset(&api, ours[&commit]).await;
             let b = streams::changeset(&git, theirs[&commit]).await;
+            seen.sharded += usize::from(matches!(a.file_changes, FileChanges::Sharded(_)));
             let parents = |of: &BTreeMap<ChangesetId, Oid>, ids: &[ChangesetId]| -> Vec<Oid> {
                 ids.iter().map(|id| of[id]).collect()
             };
@@ -173,8 +202,20 @@ async fn streams_of_git_import_every_commit_with_its_tree() {
                 "seed {seed}: the parents of {commit}"
             );
             assert_eq!(
-                (&a.author, a.author_time, &a.committer, a.commit_time, &a.message),
-                (&b.author, b.author_time, &b.committer, b.commit_time, &b.message),
+                (
+                    &a.author,
+                    a.author_time,
+                    &a.committer,
+                    a.commit_time,
+                    &a.message
+                ),
+                (
+                    &b.author,
+                    b.author_time,
+                    &b.committer,
+                    b.commit_time,
+                    &b.message
+                ),
                 "seed {seed}: {commit}"
             );
             assert_eq!(
@@ -212,14 +253,18 @@ async fn streams_of_git_import_every_commit_with_its_tree() {
                 .iter()
                 .find(|named| named.name.as_str() == "main")
                 .unwrap();
-            let branch = String::from_utf8(head.reference.name["refs/heads/".len()..].to_vec())
-                .unwrap();
+            let branch =
+                String::from_utf8(head.reference.name["refs/heads/".len()..].to_vec()).unwrap();
             if urd_engine::RefName::new(&branch).is_ok() {
                 git_named.insert(branch, main);
             }
         }
         for (name, commit) in &git_named {
-            assert_eq!(ours_named.get(name), Some(commit), "seed {seed}: the ref {name}");
+            assert_eq!(
+                ours_named.get(name),
+                Some(commit),
+                "seed {seed}: the ref {name}"
+            );
         }
         let ours_tags = api.tags(None, 1000).await.unwrap();
         let git_tags = git.tags(None, 1000).await.unwrap();
