@@ -712,7 +712,7 @@ fn number(bytes: &[u8]) -> (i128, &[u8]) {
 }
 
 /// The line git would write for `person` at `time`, if it can write one.
-fn written(person: &Person, time: Timestamp) -> Option<Vec<u8>> {
+pub(crate) fn written(person: &Person, time: Timestamp) -> Option<Vec<u8>> {
     urd_git::person::Person::new(
         person.name.as_bytes(),
         person.email.as_bytes(),
@@ -730,7 +730,7 @@ fn order(a: &[u8], b: &[u8]) -> Ordering {
 }
 
 /// An item of [`OUTSIDE`].
-fn outside_value(path: &[u8], now: Option<Outside>) -> Value {
+pub(crate) fn outside_value(path: &[u8], now: Option<Outside>) -> Value {
     let mut fields = vec![(0, Value::Bytes(path.to_vec()))];
     if let Some(now) = now {
         fields.push((1, Value::Text(now.mode)));
@@ -750,12 +750,12 @@ fn mode_value(path: &RepoPath, now: Option<String>) -> Value {
 
 /// The canonical CBOR of `value`, whose maps have their keys in order and which nests
 /// three deep at most, so that it always encodes.
-fn encode(value: &Value) -> Vec<u8> {
+pub(crate) fn encode(value: &Value) -> Vec<u8> {
     cbor::encode(value).unwrap_or_default()
 }
 
 /// The canonical CBOR of the byte string `bytes`.
-fn encode_bytes(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_bytes(bytes: &[u8]) -> Vec<u8> {
     encode(&Value::Bytes(bytes.to_vec()))
 }
 

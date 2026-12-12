@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use urd_engine::{MAX_ITEMS, Ref, RefName, RefRules, Refusal, RepoApi, SourceName, Tag};
+use urd_engine::{MAX_ITEMS, Moves, Ref, RefName, RefRules, Refusal, RepoApi, SourceName, Tag};
 use urd_env::Env;
 use urd_git::oid::{Kind, Oid};
 use urd_git::tag::Tag as GitTag;
@@ -99,7 +99,7 @@ where
     for choice in refs {
         let at = end(&choice.reference);
         let outcome = match mapped.get(&at) {
-            Some(&changeset) => make_ref(api, &choice, changeset).await?,
+            Some(&changeset) => make_ref(api, &choice.name, choice.moves, changeset).await?,
             None => RefOutcome::Refused(RefRefused::NotACommit {
                 kind: kind(&read, at)?,
             }),
@@ -192,13 +192,14 @@ fn read<R: Repository>(repo: &R, annotated: &[Oid], unmapped: &[Oid]) -> Result<
     Ok(read)
 }
 
-/// Makes the ref of `choice` at `changeset`, or moves it there.
-async fn make_ref<A: RepoApi>(
+/// Makes the ref `name` at `changeset`, moving as `moves` says, or moves it there if it is
+/// there already, as its own rules say.
+pub(crate) async fn make_ref<A: RepoApi>(
     api: &A,
-    choice: &RefChoice,
+    name: &RefName,
+    moves: Moves,
     changeset: ChangesetId,
 ) -> Result<RefOutcome, ImportError> {
-    let name = &choice.name;
     let there = api
         .reference(name)
         .await
@@ -216,13 +217,7 @@ async fn make_ref<A: RepoApi>(
                 })
         }
         None => api
-            .make_ref(
-                name,
-                changeset,
-                RefRules {
-                    moves: choice.moves,
-                },
-            )
+            .make_ref(name, changeset, RefRules { moves })
             .await
             .map(|_| RefOutcome::Made { at: changeset }),
     };
@@ -242,7 +237,7 @@ async fn make_ref<A: RepoApi>(
 }
 
 /// Makes the tag `name`, `tag`.
-async fn make_tag<A: RepoApi>(
+pub(crate) async fn make_tag<A: RepoApi>(
     api: &A,
     name: &RefName,
     tag: Tag,

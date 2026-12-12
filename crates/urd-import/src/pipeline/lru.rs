@@ -14,7 +14,7 @@ pub(crate) struct Lru<K, V> {
     ages: BTreeMap<u64, K>,
 }
 
-impl<K: Ord + Clone, V: Copy> Lru<K, V> {
+impl<K: Ord + Clone, V: Clone> Lru<K, V> {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -31,7 +31,7 @@ impl<K: Ord + Clone, V: Copy> Lru<K, V> {
         self.clock += 1;
         *age = self.clock;
         self.ages.insert(self.clock, key.clone());
-        Some(*value)
+        Some(value.clone())
     }
 
     /// Holds `value` under `key`, as the one used last, and lets go of those used longest
