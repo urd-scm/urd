@@ -58,6 +58,8 @@ pub struct Reader<R> {
     started: bool,
     /// Whether the stream declared `feature done`.
     done_required: bool,
+    /// The line the last command given starts at.
+    start: Option<u64>,
 }
 
 /// Where the reader is, between commands.
@@ -125,6 +127,7 @@ impl<R: BufRead> Reader<R> {
             date_format: DateFormat::Raw,
             started: false,
             done_required: false,
+            start: None,
         }
     }
 
@@ -157,11 +160,13 @@ impl<R: BufRead> Reader<R> {
                     self.state = State::Top;
                     continue;
                 }
+                self.start = Some(self.number);
                 if let Some(change) = self.change()? {
                     return Ok(Some(Command::Change(change)));
                 }
                 self.state = State::Top;
             }
+            self.start = Some(self.number);
             return self.command().map(Some);
         }
     }
@@ -182,6 +187,14 @@ impl<R: BufRead> Reader<R> {
     /// The number of the line the reader is at, from 1, counting the lines of data.
     pub fn line(&self) -> u64 {
         self.feeds + 1
+    }
+
+    /// The number of the line the last command given starts at, from 1, counting the lines
+    /// of data; `None` before the first. A caller that refuses a command for what it means
+    /// names this line: the reader has read past it, to the end of a commit's header or of
+    /// a data.
+    pub fn command_line(&self) -> Option<u64> {
+        self.start
     }
 
     /// The number of bytes the reader holds in buffers of its own: at most a line, whatever
