@@ -393,6 +393,53 @@ fn the_reader_says_its_line_and_date_format() {
     assert_eq!(reader.line(), 10);
 }
 
+/// The line each command starts at, whatever the reader had to read past it: the lines of a
+/// commit's header and of its message, a comment, an empty line, the data that follows a
+/// file given inline.
+#[test]
+fn the_reader_says_where_each_command_starts() {
+    let stream = format!(
+        "blob\nmark :1\ndata 4\na\nb\n\n# a comment\ncommit refs/heads/x\nmark :2\n{C}\
+         data 3\nm\n\nfrom :1\nmerge :1\nM 100644 :1 f\nM 100644 inline g\ndata 2\ng\n\
+         D f\n\nreset refs/heads/y\nfrom :2\n\ntag t\nfrom :2\n\
+         tagger T <t@x> 1700000000 +0000\ndata 0\ndone\n"
+    );
+    let mut reader = Reader::new(stream.as_bytes());
+    assert_eq!(reader.command_line(), None);
+    let mut starts = Vec::new();
+    while let Some(command) = reader.next_command().unwrap() {
+        starts.push((command_name(&command), reader.command_line()));
+    }
+    assert_eq!(
+        starts,
+        [
+            ("blob", Some(1)),
+            ("commit", Some(8)),
+            ("M", Some(16)),
+            ("M", Some(17)),
+            ("D", Some(20)),
+            ("reset", Some(22)),
+            ("tag", Some(25)),
+            ("done", Some(29)),
+        ]
+    );
+}
+
+/// The name of a command, to tell them apart in a test.
+fn command_name(command: &Command) -> &'static str {
+    match command {
+        Command::Blob(_) => "blob",
+        Command::Commit(_) => "commit",
+        Command::Change(Change::Modify(_)) => "M",
+        Command::Change(Change::Delete(_)) => "D",
+        Command::Change(_) => "another change",
+        Command::Tag(_) => "tag",
+        Command::Reset(_) => "reset",
+        Command::Done => "done",
+        _ => "another command",
+    }
+}
+
 #[test]
 fn data_comes_in_both_forms_with_or_without_a_line_feed_after() {
     let blob = || cmd(Command::Blob(Blob::default()));
