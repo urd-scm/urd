@@ -23,8 +23,9 @@
 //! means that nothing is indexed yet. The flags say whether a rebuild is clearing the index
 //! (`1`), and whether the mark's segment was sealed by damage (`2`). **Saved** is what
 //! compression saved in the frames before the mark: the bytes they would take more if every
-//! object were stored whole. An entry's kind says whether the frame can be read (`0`) or is
-//! foreign (`1`).
+//! object were stored whole. An entry's kind says whether the version that wrote it could
+//! read the frame (`0`) or found it foreign (`1`): a later version may read a frame an
+//! earlier one marked foreign, and checks it before it relies on it.
 //!
 //! This is layout `2`. Layout `1` had no saved bytes, and was written by versions that stored
 //! every object whole: its state reads as one that saved nothing, and is written again in

@@ -219,6 +219,18 @@
 //! that recovery never cuts away what a later version wrote, and a get of their id answers
 //! [`StoreError::Unsupported`].
 //!
+//! **An entry the index marks foreign is not taken at its word.** The mark is the verdict of
+//! the version that wrote it, which may read less than this one: a version that stored
+//! every object whole, rebuilding the index of a store that a later version wrote, marks
+//! foreign every frame compressed with zstd. So a get, a contains or a put of an id the
+//! index holds only so reads the frame and checks it as any other: if this version reads
+//! its codec and its bytes hash to the id, the object is there, and its location is kept
+//! for the session. Only a frame this version can't read, or that fails its checks, leaves
+//! the object [`StoreError::Unsupported`]. The entry itself stays as it is, until a rebuild
+//! by a version that reads the frame writes it again. Until then the stats undercount: the
+//! index's count of objects leaves out the objects of such entries, and what compression
+//! saved in their frames was never added.
+//!
 //! # Known costs
 //!
 //! - A rebuild reads and hashes every segment, decompressing every compressed frame, and
@@ -555,7 +567,10 @@ pub struct Stats {
     pub bytes: u64,
     /// The bytes the segments would take with every object stored whole: `bytes`, and what
     /// compression saved in every frame that verifies, later copies of an object included.
-    /// So `whole / bytes` is what compression gains.
+    /// So `whole / bytes` is what compression gains. After an earlier version rebuilt the
+    /// index of a store this one wrote, it leaves out what the frames compressed before
+    /// that index's mark saved, until a rebuild by this version: see
+    /// [Opening, and recovery](crate#opening-and-recovery).
     pub whole: u64,
 }
 
@@ -584,10 +599,14 @@ impl<E: Env> Clone for SegStore<E> {
     }
 }
 
-/// Where the index says an object is, or that it holds it only in a foreign frame.
+/// Where the index says an object is, or that it holds it only in a frame marked foreign,
+/// and where that frame is.
 enum Lookup {
     At(Location),
-    Foreign,
+    /// An entry marked foreign: by this version, or by an earlier one that could read less.
+    /// Its frame is read and checked before anyone relies on it: see
+    /// [`SegStore::readable_foreign`].
+    Foreign(Location),
     Absent,
 }
 
@@ -767,7 +786,17 @@ impl<E: Env> SegStore<E> {
                 }
                 Prior::Replaced
             }
-            Ok((Lookup::Foreign | Lookup::Absent, below)) => Prior::Absent(below),
+            Ok((Lookup::Foreign(at), below)) => {
+                if self.readable_foreign(id, at, below).await {
+                    #[cfg(feature = "counts")]
+                    self.shared
+                        .checked_puts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(Put::AlreadyPresent);
+                }
+                Prior::Absent(below)
+            }
+            Ok((Lookup::Absent, below)) => Prior::Absent(below),
             Err(_) => Prior::Unknown,
         };
         let compressed = self.compress(bytes).await;
@@ -826,6 +855,33 @@ impl<E: Env> SegStore<E> {
             .await
     }
 
+    /// Whether the frame at `at`, which the index marks foreign below the mark `trusted`, is
+    /// the object `id` in a frame this version reads, and verifies. The mark is the
+    /// verdict of the version that wrote the entry: an earlier version that rebuilt the
+    /// index of a store a later one wrote marks foreign every frame compressed with zstd. If
+    /// the frame verifies, its location is kept for the session, as one the index gave, so
+    /// that the next lookup of `id` finds it at once. The entry stays as it is.
+    async fn readable_foreign(&self, id: Hash, at: Location, trusted: Mark) -> bool {
+        if !self.verifies(id, at).await {
+            return false;
+        }
+        self.keep_looked_up(id, at, trusted);
+        true
+    }
+
+    /// Keeps `at`, which the index gave for `id` below the mark `trusted`, for the session:
+    /// only if no transaction committed since the index was read, since one may have
+    /// replaced the entry, and its objects left memory, their locations with them.
+    fn keep_looked_up(&self, id: Hash, at: Location, trusted: Mark) {
+        let mut state = self.shared.state();
+        if state.trusted == trusted {
+            if state.looked_up.len() >= state::LOOKED_UP {
+                state.looked_up.clear();
+            }
+            state.looked_up.insert(id, at);
+        }
+    }
+
     /// Whether the frame at `location` is the object `id`, and it verifies.
     async fn verifies(&self, id: Hash, location: Location) -> bool {
         let file = self.shared.state().segments.get(&location.segment).cloned();
@@ -868,19 +924,10 @@ impl<E: Env> SegStore<E> {
         }
         let found = match index.lookup(id).await.map_err(index_failed)? {
             Some(found) if found.foreign && (found.at.before(trusted) || trust_any) => {
-                Lookup::Foreign
+                Lookup::Foreign(found.at)
             }
             Some(found) if found.at.before(trusted) => {
-                let mut state = self.shared.state();
-                // Kept only if no transaction committed since the read: one may have
-                // replaced the entry, and its objects left memory, their locations with
-                // them.
-                if state.trusted == trusted {
-                    if state.looked_up.len() >= state::LOOKED_UP {
-                        state.looked_up.clear();
-                    }
-                    state.looked_up.insert(id, found.at);
-                }
+                self.keep_looked_up(id, found.at, trusted);
                 Lookup::At(found.at)
             }
             Some(found) if trust_any => Lookup::At(found.at),
@@ -909,11 +956,16 @@ impl<E: Env> SegStore<E> {
         };
         let location = match in_memory {
             Some(location) => location,
-            None => match self.lookup(id).await?.0 {
-                Lookup::At(location) => location,
-                Lookup::Foreign => return Err(StoreError::Unsupported { id }),
-                Lookup::Absent if foreign => return Err(StoreError::Unsupported { id }),
-                Lookup::Absent => return Ok(None),
+            None => match self.lookup(id).await? {
+                (Lookup::At(location), _) => location,
+                (Lookup::Foreign(at), trusted) => {
+                    if !self.readable_foreign(id, at, trusted).await {
+                        return Err(StoreError::Unsupported { id });
+                    }
+                    at
+                }
+                (Lookup::Absent, _) if foreign => return Err(StoreError::Unsupported { id }),
+                (Lookup::Absent, _) => return Ok(None),
             },
         };
         let file = {
@@ -1020,7 +1072,8 @@ impl<E: Env> SegStore<E> {
     }
 
     /// Whether the store holds the object `id`, durably, in a frame it can read. Reads
-    /// memory, then the index.
+    /// memory, then the index; and the frame, if the index marks it foreign (see
+    /// [Opening, and recovery](crate#opening-and-recovery)).
     ///
     /// # Errors
     ///
@@ -1029,14 +1082,20 @@ impl<E: Env> SegStore<E> {
         if self.shared.state().objects.contains_key(&id) {
             return Ok(true);
         }
-        Ok(matches!(self.lookup(id).await?.0, Lookup::At(_)))
+        Ok(match self.lookup(id).await? {
+            (Lookup::At(_), _) => true,
+            (Lookup::Foreign(at), trusted) => self.readable_foreign(id, at, trusted).await,
+            (Lookup::Absent, _) => false,
+        })
     }
 
     /// The size of the store. Reads memory only: the count of the objects the index holds
     /// below its mark, as its last transaction wrote it (or as the store found it when it
     /// opened), and the objects in memory. An object that the index holds and that was
     /// found again past the mark, by an opening after a crash, counts twice until the
-    /// index's next transaction.
+    /// index's next transaction. An object the index marks foreign is not counted, even one
+    /// this version reads in a frame an earlier version marked so; nor is what its frame
+    /// saved.
     pub fn stats(&self) -> Stats {
         let state = self.shared.state();
         Stats {
