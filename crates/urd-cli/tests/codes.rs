@@ -87,7 +87,7 @@ fn all_holds_every_code() {
             | Code::InvalidMarks => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 30);
+    assert_eq!(Code::ALL.len(), 32);
 }
 
 #[test]

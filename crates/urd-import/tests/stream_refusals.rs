@@ -390,9 +390,8 @@ async fn an_original_id_given_to_two_commits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_content_too_large_two_signatures_of_a_kind_and_a_time_out_of_reach() {
     let api = memory_api().await;
-    let refused = refusal(
-        import_bytes(&api, b"blob\nmark :1\ndata 70000000\nshort\n", import_of()).await,
-    );
+    let refused =
+        refusal(import_bytes(&api, b"blob\nmark :1\ndata 70000000\nshort\n", import_of()).await);
     assert_eq!(
         (refused.line, refused.command),
         (1, Some("blob")),
