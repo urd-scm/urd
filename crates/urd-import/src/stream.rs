@@ -75,8 +75,10 @@
 //!
 //! The import holds the marks; the trees of the last commit of each branch and of the
 //! commits used last, up to [`StreamLimits::trees`], which share every directory they did
-//! not change (see [`tree`]); the batches in flight; and a bounded part of the stream read
-//! ahead. A commit whose tree is no longer held is read again from the repository.
+//! not change (a change copies the directories on its path only, each a sorted list of
+//! sixteen-byte entries); the batches in flight; and a bounded part of the stream read
+//! ahead. A commit whose tree is no longer held reads it again from the repository, once
+//! that commit's changeset is put.
 
 mod contents;
 mod finish;
