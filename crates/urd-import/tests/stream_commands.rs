@@ -300,6 +300,16 @@ D e/x",
 M 100644 :1 f/g
 D f",
         ),
+        // Only the first removal after the file became a directory is of the file: a second
+        // removes the directory.
+        commit(
+            "main",
+            13,
+            None,
+            "M 100644 :1 e/y
+D e
+D e",
+        ),
         "done\n".to_owned(),
     ]
     .concat();
@@ -315,6 +325,8 @@ D f",
         text_files(&api, third).await,
         want(&[("e", Regular, "two")])
     );
+    let fourth = mapped(&api, &original(13)).await.unwrap();
+    assert_eq!(text_files(&api, fourth).await, want(&[]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
