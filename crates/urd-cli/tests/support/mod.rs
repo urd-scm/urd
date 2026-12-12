@@ -60,6 +60,7 @@ pub fn call(args: &[&str], cwd: &Path, vars: BTreeMap<String, OsString>) -> Call
         stdout_is_terminal: false,
         stderr_is_terminal: false,
         utc_offset: || Some(0),
+        stdin: urd_cli::Stdin::empty(),
     }
 }
 

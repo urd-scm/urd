@@ -119,6 +119,7 @@ async fn import(env: &SimEnv, w: &Path, repo: &Path, err: &mut Shared) -> Exit {
         stdout_is_terminal: false,
         stderr_is_terminal: true,
         utc_offset: || Some(0),
+        stdin: urd_cli::Stdin::empty(),
     };
     let mut out = Vec::new();
     urd_cli::run(env.clone(), call, &mut out, err).await

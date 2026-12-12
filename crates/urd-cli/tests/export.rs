@@ -195,6 +195,7 @@ async fn on_terminal(env: &RealEnv, w: &Path, args: &[&str], terminal: bool) -> 
         stdout_is_terminal: terminal,
         stderr_is_terminal: false,
         utc_offset: || Some(0),
+        stdin: urd_cli::Stdin::empty(),
     };
     run_on(env.clone(), call).await
 }
