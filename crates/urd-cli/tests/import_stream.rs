@@ -29,7 +29,7 @@ const PEOPLE: &str = "author A U Thor <a@example.com> 1700000000 +0100\n\
 
 /// The 20 bytes the commit marked `mark` gives as its original id, in hex.
 fn original(mark: u64) -> String {
-    format!("{:040x}", mark)
+    format!("{mark:040x}")
 }
 
 /// A commit on `branch` marked `mark`, with an original id, its file commands `body`.

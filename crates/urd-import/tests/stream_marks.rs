@@ -152,7 +152,9 @@ async fn a_later_stream_moves_a_ref_forward_only() {
     // The branch rewritten at the source: back to its first commit, then on elsewhere.
     for second in [
         "reset refs/heads/main\nfrom :2\n\ndone\n".to_owned(),
-        format!("commit refs/heads/main\nmark :4\n{PEOPLE}data 1\nc\nfrom :2\nM 100644 :1 h\n\ndone\n"),
+        format!(
+            "commit refs/heads/main\nmark :4\n{PEOPLE}data 1\nc\nfrom :2\nM 100644 :1 h\n\ndone\n"
+        ),
     ] {
         let report = import_bytes(
             &api,
