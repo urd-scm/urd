@@ -353,3 +353,75 @@ async fn a_tag_or_a_ref_of_a_blob_is_reported_not_refused() {
             )
         )));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_original_id_given_to_two_commits() {
+    let id = Oid::from_sha1([5; 20]);
+    let stream = format!(
+        "blob\nmark :1\ndata 4\none\n\n\
+         commit refs/heads/a\nmark :2\noriginal-oid {id}\n{PEOPLE}data 2\nm\nM 100644 :1 f\n\n\
+         commit refs/heads/b\nmark :3\noriginal-oid {id}\n{PEOPLE}data 2\nm\nM 100644 :1 g\n\n\
+         done\n"
+    );
+    let api = memory_api().await;
+    let refused = refusal(import_bytes(&api, stream.as_bytes(), import_of()).await);
+    assert_eq!(
+        (refused.line, refused.command),
+        (15, Some("commit")),
+        "{refused}"
+    );
+    assert!(
+        matches!(refused.problem, Problem::MapConflict { .. }),
+        "{refused}"
+    );
+    // Twice to the same commit is one commit.
+    let same = format!(
+        "blob\nmark :1\ndata 4\none\n\n\
+         commit refs/heads/a\nmark :2\noriginal-oid {id}\n{PEOPLE}data 2\nm\nM 100644 :1 f\n\n\
+         reset refs/heads/b\n\n\
+         commit refs/heads/b\nmark :3\noriginal-oid {id}\n{PEOPLE}data 2\nm\nM 100644 :1 f\n\n\
+         done\n"
+    );
+    let api = memory_api().await;
+    imported(&api, same.as_bytes()).await;
+    assert!(mapped(&api, id.as_bytes()).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_content_too_large_two_signatures_of_a_kind_and_a_time_out_of_reach() {
+    let api = memory_api().await;
+    let refused = refusal(
+        import_bytes(&api, b"blob\nmark :1\ndata 70000000\nshort\n", import_of()).await,
+    );
+    assert_eq!(
+        (refused.line, refused.command),
+        (1, Some("blob")),
+        "{refused}"
+    );
+    assert!(
+        matches!(refused.problem, Problem::TooLarge { size: 70_000_000 }),
+        "{refused}"
+    );
+    let signed = format!(
+        "commit refs/heads/main\n{PEOPLE}gpgsig sha1 openpgp\ndata 3\none\n\
+         gpgsig sha1 openpgp\ndata 3\ntwo\ndata 2\nm\n\ndone\n"
+    );
+    let refused = refusal(import_bytes(&api, signed.as_bytes(), import_of()).await);
+    assert_eq!(
+        (refused.line, refused.command),
+        (1, Some("commit")),
+        "{refused}"
+    );
+    assert!(
+        matches!(refused.problem, Problem::Signatures(_)),
+        "{refused}"
+    );
+    let far = "commit refs/heads/main\ncommitter C <c@x> 18446744073709551615 +0000\ndata 0\n\n";
+    let refused = refusal(import_bytes(&api, far.as_bytes(), import_of()).await);
+    assert_eq!(
+        (refused.line, refused.command),
+        (1, Some("commit")),
+        "{refused}"
+    );
+    assert!(matches!(refused.problem, Problem::Time { .. }), "{refused}");
+}
