@@ -204,8 +204,12 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
                     self.flush(&out).await?;
                     out.send(Batched::End).await.map_err(|_| Stop::Aborted)?;
                     let refs = self.finals();
-                    self.shared
-                        .report_with(|report| report.held.marks = self.marks.len() as u64);
+                    let (marks, trees) = (self.marks.len() as u64, self.trees.len() as u64);
+                    // Both only grow, to their limits.
+                    self.shared.report_with(|report| {
+                        report.held.marks = marks;
+                        report.held.trees = trees;
+                    });
                     return Ok(Ended {
                         refs,
                         marks: self.marks.export(),
@@ -607,6 +611,23 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
         let id = ChangesetId::of(&bytes);
         let size = bytes.len() as u64;
 
+        // An original id given twice in one stream names one commit, so one changeset.
+        if let Some(original) = &original {
+            self.release();
+            if let Some(&there) = self.pending.get(original)
+                && there != id
+            {
+                return Err(Stop::from(Refusal {
+                    line,
+                    command: Some("commit"),
+                    problem: Problem::MapConflict {
+                        id: original.clone(),
+                        mapped: there,
+                        made: id,
+                    },
+                }));
+            }
+        }
         let state = State { tree, kept };
         if let Some(mark) = commit.mark {
             let marked = Marked::Commit {
@@ -922,9 +943,11 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
             None => Target::Empty,
             Some(CommitIsh::Id(id)) if id.is_null() => Target::Deleted,
             Some(from) => match self.resolve(from, "from", line, "reset").await? {
+                // Its tree is looked for only if a commit goes on from it: a ref or a tag
+                // pins none.
                 Resolved::Commit(changeset, kept) => Target::Commit {
                     changeset,
-                    state: self.trees.get(&changeset),
+                    state: None,
                     kept,
                 },
                 Resolved::Content(..) => Target::Object(Kind::Blob),
