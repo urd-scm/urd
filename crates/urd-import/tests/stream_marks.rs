@@ -138,6 +138,44 @@ async fn a_second_stream_names_the_marks_of_the_first() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_stream_moves_a_ref_forward_only() {
+    let first = format!(
+        "blob\nmark :1\ndata 3\none\ncommit refs/heads/main\nmark :2\n{PEOPLE}data 1\na\n\
+         M 100644 :1 f\n\ncommit refs/heads/main\nmark :3\n{PEOPLE}data 1\nb\n\
+         M 100644 :1 g\n\ndone\n"
+    );
+    let api = memory_api().await;
+    let report = import_bytes(&api, first.as_bytes(), import_of().exporting_marks())
+        .await
+        .unwrap();
+    let head = ref_at(&api, "main").await.unwrap();
+    // The branch rewritten at the source: back to its first commit, then on elsewhere.
+    for second in [
+        "reset refs/heads/main\nfrom :2\n\ndone\n".to_owned(),
+        format!("commit refs/heads/main\nmark :4\n{PEOPLE}data 1\nc\nfrom :2\nM 100644 :1 h\n\ndone\n"),
+    ] {
+        let report = import_bytes(
+            &api,
+            second.as_bytes(),
+            import_of().with_marks(report.marks.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ref_at(&api, "main").await, Some(head), "{second}");
+        assert!(
+            matches!(
+                report.refs[0].outcome,
+                urd_import::pipeline::RefOutcome::Refused(
+                    urd_import::pipeline::RefRefused::NotForward { .. }
+                )
+            ),
+            "{:?}",
+            report.refs
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mark_given_that_names_nothing_held_is_refused_where_it_is_used() {
     let stream = format!("commit refs/heads/main\nmark :3\n{PEOPLE}data 1\nb\nfrom :2\n\ndone\n");
     let api = memory_api().await;
