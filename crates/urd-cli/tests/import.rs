@@ -452,6 +452,7 @@ async fn with_terminals(
         stdout_is_terminal,
         stderr_is_terminal,
         utc_offset: || Some(0),
+        stdin: urd_cli::Stdin::empty(),
     };
     run_on(env.clone(), call).await
 }

@@ -82,7 +82,9 @@ fn all_holds_every_code() {
             | Code::ImportFailed
             | Code::NotVerified
             | Code::NotExact
-            | Code::ExportFailed => {}
+            | Code::ExportFailed
+            | Code::StreamRefused
+            | Code::InvalidMarks => {}
         }
     }
     assert_eq!(Code::ALL.len(), 30);
