@@ -15,7 +15,7 @@ use super::shared::{Gauge, Shared};
 use super::{Stop, StreamError, repository};
 
 /// The chunks stored at once.
-const JOBS: usize = 4;
+const JOBS: usize = 3;
 
 /// The contents stage: stores the contents of each chunk of `input`, and gives the chunk on
 /// to `out`, in order.

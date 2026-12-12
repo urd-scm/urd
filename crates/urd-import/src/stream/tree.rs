@@ -20,8 +20,13 @@
 //! A tree holds files, with their contents, sizes and kinds, and entries kept outside Urd's
 //! tree (a gitlink, `160000`, or what an import of git kept outside), with their mode and
 //! id. A directory holds at least one entry: removing the last removes the directory.
+//!
+//! # Size
+//!
+//! A directory is a sorted list of names and entries, sixteen bytes each, the files and the
+//! entries kept outside behind pointers of their own: a change copies the directories on
+//! its path, so what a copy costs is what the trees held for their children cost.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use urd_git::oid::Oid;
@@ -53,15 +58,54 @@ pub(crate) struct Outside {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Node {
     /// A file.
-    File(File),
+    File(Arc<File>),
     /// An entry kept outside Urd's tree.
-    Outside(Outside),
+    Outside(Arc<Outside>),
     /// A directory, which holds at least one entry.
     Dir(Arc<Dir>),
 }
 
-/// A directory: its entries by name.
-pub(crate) type Dir = BTreeMap<Arc<str>, Node>;
+/// A directory: its entries, sorted by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Dir(Vec<(Arc<str>, Node)>);
+
+impl Dir {
+    /// Where `name` is, or would go.
+    fn find(&self, name: &str) -> Result<usize, usize> {
+        self.0.binary_search_by(|(at, _)| (**at).cmp(name))
+    }
+
+    /// The entry `name`, if there is one.
+    pub(crate) fn get(&self, name: &str) -> Option<&Node> {
+        self.find(name).ok().map(|at| &self.0[at].1)
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut Node> {
+        self.find(name).ok().map(|at| &mut self.0[at].1)
+    }
+
+    /// Puts `node` at `name`, in place of what was there.
+    pub(crate) fn insert(&mut self, name: Arc<str>, node: Node) {
+        match self.find(&name) {
+            Ok(at) => self.0[at].1 = node,
+            Err(at) => self.0.insert(at, (name, node)),
+        }
+    }
+
+    fn remove(&mut self, name: &str) -> Option<Node> {
+        self.find(name).ok().map(|at| self.0.remove(at).1)
+    }
+
+    /// The entries, in the order of names.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Arc<str>, &Node)> + '_ {
+        self.0.iter().map(|(name, node)| (name, node))
+    }
+
+    /// Whether it holds nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 /// A tree: its root directory, which may be empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -259,24 +303,24 @@ fn diff_entry<F: FnMut(FileChange), O: FnMut(OutsideChange)>(
         (Some(node), None) => removed(path, node, out),
         (Some(Node::File(a)), Some(Node::File(b))) => {
             if a != b {
-                out.file(path, Some(*b));
+                out.file(path, Some(**b));
             }
         }
         (Some(Node::Outside(a)), Some(Node::Outside(b))) => {
             if a != b {
-                out.outside(path, Some(b.clone()));
+                out.outside(path, Some((**b).clone()));
             }
         }
         (Some(Node::Dir(a)), Some(Node::Dir(b))) => diff_dirs(Some(&path), a, b, out),
         // A file in the place of a directory replaces it whole: the files below go with it,
         // unsaid; the entries kept outside below it are said to go.
         (Some(Node::Dir(dir)), Some(Node::File(file))) => {
-            out.file(path.clone(), Some(*file));
+            out.file(path.clone(), Some(**file));
             removed_outside(&path, dir, out);
         }
         // An entry kept outside in the place of a directory: every file below goes.
         (Some(Node::Dir(dir)), Some(Node::Outside(entry))) => {
-            out.outside(path.clone(), Some(entry.clone()));
+            out.outside(path.clone(), Some((**entry).clone()));
             removed_dir(&path, dir, out);
         }
         (Some(Node::File(_)), Some(node @ (Node::Dir(_) | Node::Outside(_)))) => {
@@ -297,8 +341,8 @@ fn added<F: FnMut(FileChange), O: FnMut(OutsideChange)>(
     out: &mut Out<'_, F, O>,
 ) {
     match node {
-        Node::File(file) => out.file(path, Some(*file)),
-        Node::Outside(entry) => out.outside(path, Some(entry.clone())),
+        Node::File(file) => out.file(path, Some(**file)),
+        Node::Outside(entry) => out.outside(path, Some((**entry).clone())),
         Node::Dir(dir) => {
             for (name, node) in dir.iter() {
                 if let Some(below) = join(Some(&path), name) {
@@ -328,7 +372,7 @@ fn removed_dir<F: FnMut(FileChange), O: FnMut(OutsideChange)>(
     dir: &Dir,
     out: &mut Out<'_, F, O>,
 ) {
-    for (name, node) in dir {
+    for (name, node) in dir.iter() {
         if let Some(below) = join(Some(path), name) {
             removed(below, node, out);
         }
@@ -341,7 +385,7 @@ fn removed_outside<F: FnMut(FileChange), O: FnMut(OutsideChange)>(
     dir: &Dir,
     out: &mut Out<'_, F, O>,
 ) {
-    for (name, node) in dir {
+    for (name, node) in dir.iter() {
         let Some(below) = join(Some(path), name) else {
             continue;
         };
@@ -367,25 +411,25 @@ mod tests {
     }
 
     fn file(n: u8) -> Node {
-        Node::File(File {
+        Node::File(Arc::new(File {
             content: ContentId::from_hash(Hash::from_bytes([n; 32])),
             size: u64::from(n),
             kind: FileKind::Regular,
-        })
+        }))
     }
 
     fn link(n: u8) -> Node {
-        Node::Outside(Outside {
+        Node::Outside(Arc::new(Outside {
             mode: Arc::from("160000"),
             id: Oid::from_sha1([n; 20]),
-        })
+        }))
     }
 
     /// The leaves of a tree, by path.
     fn leaves(tree: &Tree) -> BTreeMap<String, Node> {
         fn walk(at: &str, dir: &Dir, out: &mut BTreeMap<String, Node>) {
             assert!(!dir.is_empty() || at.is_empty(), "an empty directory {at}");
-            for (name, node) in dir {
+            for (name, node) in dir.iter() {
                 let path = if at.is_empty() {
                     name.to_string()
                 } else {
@@ -537,7 +581,7 @@ mod tests {
                     Some(file) => {
                         let below = format!("{text}/");
                         files_of.retain(|p, _| !p.starts_with(&below));
-                        files_of.insert(text.to_owned(), Node::File(*file));
+                        files_of.insert(text.to_owned(), Node::File(Arc::new(*file)));
                     }
                     None => {
                         prop_assert!(files_of.remove(text).is_some());
@@ -548,7 +592,7 @@ mod tests {
                 let text = path.as_str();
                 match entry {
                     Some(entry) => {
-                        kept_of.insert(text.to_owned(), Node::Outside(entry.clone()));
+                        kept_of.insert(text.to_owned(), Node::Outside(Arc::new(entry.clone())));
                     }
                     None => {
                         prop_assert!(kept_of.remove(text).is_some());

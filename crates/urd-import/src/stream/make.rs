@@ -158,6 +158,9 @@ pub(super) struct Make<A> {
     /// The original ids of the batches whose map is not written, with their changesets.
     pending: BTreeMap<SourceId, ChangesetId>,
     pending_batches: VecDeque<(u64, Vec<SourceId>)>,
+    /// The changesets made and not put yet, with their batches.
+    unput: BTreeMap<ChangesetId, u64>,
+    unput_batches: VecDeque<(u64, Vec<ChangesetId>)>,
     batch: Batch,
     size: usize,
     /// The batches given to the finish.
@@ -181,6 +184,8 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
             blobs: Lru::new(import.limits.blobs),
             pending: BTreeMap::new(),
             pending_batches: VecDeque::new(),
+            unput: BTreeMap::new(),
+            unput_batches: VecDeque::new(),
             batch: Batch {
                 index: 0,
                 entries: Vec::new(),
@@ -413,6 +418,40 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
         }
     }
 
+    /// Notes the changeset `id` of the current batch as not put yet, and as the one its
+    /// original id `original` names until the batch is mapped.
+    fn note_pending(&mut self, id: ChangesetId, original: Option<&SourceId>) {
+        let index = self.batch.index;
+        if let Some(original) = original {
+            self.pending.insert(original.clone(), id);
+            match self.pending_batches.back_mut() {
+                Some((at, ids)) if *at == index => ids.push(original.clone()),
+                _ => self
+                    .pending_batches
+                    .push_back((index, vec![original.clone()])),
+            }
+        }
+        self.unput.insert(id, index);
+        match self.unput_batches.back_mut() {
+            Some((at, ids)) if *at == index => ids.push(id),
+            _ => self.unput_batches.push_back((index, vec![id])),
+        }
+    }
+
+    /// Lets go of the changesets of the batches put.
+    fn release_put(&mut self) {
+        let put = self.shared.put();
+        while let Some((batch, _)) = self.unput_batches.front()
+            && *batch < put
+        {
+            if let Some((_, ids)) = self.unput_batches.pop_front() {
+                for id in ids {
+                    self.unput.remove(&id);
+                }
+            }
+        }
+    }
+
     /// The size of the content `id`, if the repository holds it.
     async fn content_info(&self, id: ContentId) -> Result<Option<u64>, Stop> {
         let infos = self
@@ -437,9 +476,14 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
             return Ok(state);
         }
         let start = Instant::now();
-        // Every changeset made so far is put first: this one may be among them.
-        self.flush(out).await?;
-        self.shared.wait_put(self.sent).await;
+        // A changeset made and not put yet is put first, with its batch.
+        self.release_put();
+        if let Some(&batch) = self.unput.get(&changeset) {
+            if batch == self.batch.index {
+                self.flush(out).await?;
+            }
+            self.shared.wait_put(batch + 1).await;
+        }
         let root = self
             .api
             .root_tree(changeset)
@@ -451,7 +495,7 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
             None => Arc::new(kept_at(&self.api, changeset).await?),
         };
         for (path, entry) in kept.iter() {
-            tree.set(path, Node::Outside(entry.clone()));
+            tree.set(path, Node::Outside(Arc::new(entry.clone())));
         }
         let state = State { tree, kept };
         self.trees.insert(changeset, state.clone());
@@ -577,6 +621,10 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
             changes,
         } = building;
         self.shared.report_with(|report| report.commits.read += 1);
+        // What the finish is done with goes, so that neither table outgrows the batches in
+        // flight.
+        self.release();
+        self.release_put();
         self.blobs_of(&changes).await?;
         let mut tree = start.tree;
         let mut turned = BTreeSet::new();
@@ -645,15 +693,7 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
                 state: Some(state),
             },
         );
-        if let Some(original) = &original {
-            self.pending.insert(original.clone(), id);
-            match self.pending_batches.back_mut() {
-                Some((index, ids)) if *index == self.batch.index => ids.push(original.clone()),
-                _ => self
-                    .pending_batches
-                    .push_back((self.batch.index, vec![original.clone()])),
-            }
-        }
+        self.note_pending(id, original.as_ref());
         self.shared.hold(Gauge::BatchBytes, size);
         self.batch.entries.push(Entry {
             changeset: id,
@@ -813,10 +853,10 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
         };
         let kind = match (modify.mode(), modify.data()) {
             (EntryKind::Gitlink, DataRef::Id(id)) => {
-                return Ok(Some(Node::Outside(Outside {
+                return Ok(Some(Node::Outside(Arc::new(Outside {
                     mode: Arc::from("160000"),
                     id,
-                })));
+                }))));
             }
             (EntryKind::Gitlink, _) => {
                 return Err(refused(
@@ -832,11 +872,11 @@ impl<A: RepoApi + Clone + 'static> Make<A> {
             (EntryKind::File, _) => FileKind::Regular,
         };
         let (content, size) = self.contents_of(modify.data(), contents, line).await?;
-        Ok(Some(Node::File(File {
+        Ok(Some(Node::File(Arc::new(File {
             content,
             size,
             kind,
-        })))
+        }))))
     }
 
     /// The content and size of a file's `data`, given inline as `contents` if it is.
@@ -1217,7 +1257,7 @@ async fn put_nodes<A: RepoApi>(api: &A, nodes: Vec<NewObject>) -> Result<(), Sto
 /// The directory `tree` of the repository, read whole.
 fn load_dir<A: RepoApi>(api: &A, tree: TreeId) -> Loading<'_> {
     Box::pin(async move {
-        let mut dir = Dir::new();
+        let mut dir = Dir::default();
         let mut after = None;
         loop {
             let listing = api
@@ -1230,11 +1270,11 @@ fn load_dir<A: RepoApi>(api: &A, tree: TreeId) -> Loading<'_> {
                         content,
                         size,
                         kind,
-                    } => Node::File(File {
+                    } => Node::File(Arc::new(File {
                         content: *content,
                         size: *size,
                         kind: *kind,
-                    }),
+                    })),
                     TreeEntry::Dir { tree, .. } => Node::Dir(load_dir(api, *tree).await?),
                 };
                 dir.insert(Arc::from(name.as_str()), node);
