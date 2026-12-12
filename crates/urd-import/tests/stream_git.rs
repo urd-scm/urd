@@ -37,13 +37,14 @@ use urd_import::git::GitRepository;
 use urd_import::names::propose;
 use urd_import::pipeline::{Import, import};
 use urd_import::source::Repository as _;
+use urd_import::stream::StreamLimits;
 use urd_import::verify::{Verify, verify};
 use urd_types::changeset::{FileChange, FileChanges};
 use urd_types::id::ChangesetId;
 use urd_types::path::RepoPath;
 
 use imports::{MemoryApi, in_memory, memory_api};
-use streams::{extra_bytes, imported, source};
+use streams::{extra_bytes, import_bytes, import_of, imported, source};
 use support::Scratch;
 use support::maker::{Seen, make, references};
 
@@ -110,7 +111,7 @@ async fn map_of<A: RepoApi>(
 )]
 async fn streams_of_git_import_every_commit_with_its_tree() {
     let mut seen = Seen::default();
-    let (mut commits_checked, mut same_as_git, mut headers_lost) = (0, 0, 0);
+    let (mut commits_checked, mut same_as_git, mut headers_lost, mut reloads) = (0, 0, 0, 0);
     for seed in 0..12 {
         let Some(scratch) = Scratch::new() else {
             return;
@@ -125,6 +126,25 @@ async fn streams_of_git_import_every_commit_with_its_tree() {
         let report = imported(&api, &stream).await;
         assert_eq!(report.commits.read, commits.len() as u64, "seed {seed}");
         assert_eq!(report.commits.mapped, commits.len() as u64, "seed {seed}");
+        // Holding no tree but the branches', it reads every other first parent's again from the
+        // repository, with what it keeps outside Urd's tree: the same changesets.
+        let reread = memory_api().await;
+        let report = import_bytes(
+            &reread,
+            &stream,
+            import_of().with_batch(3).with_limits(StreamLimits {
+                trees: 0,
+                ..StreamLimits::default()
+            }),
+        )
+        .await
+        .unwrap();
+        reloads += report.stages.reload.count;
+        assert_eq!(
+            imports::end_state(&reread, &source(), &commits).await,
+            imports::end_state(&api, &source(), &commits).await,
+            "seed {seed}: holding no tree"
+        );
 
         // Every commit carries its tree, as `urd import verify git` checks it.
         let mut mismatches = Vec::new();
@@ -287,4 +307,5 @@ async fn streams_of_git_import_every_commit_with_its_tree() {
     assert!(seen.merges > 0 && seen.gitlinks_added > 0 && seen.encodings > 0 && seen.signed > 0);
     assert!(seen.sharded > 0, "no commit of many files");
     assert!(headers_lost > 0, "no commit with a mergetag");
+    assert!(reloads > 30, "{reloads} trees read again");
 }
