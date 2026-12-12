@@ -127,6 +127,8 @@
 //! | `not-verified` | 1 | a commit checked again does not give its tree: the mismatches are listed |
 //! | `not-exact` | 1 | `urd export --exact` found what would come back with another id: nothing was written |
 //! | `export-failed` | 1 | a changeset can't be written in the stream of an export |
+//! | `stream-refused` | 1 | a stream says what an import can't take: its line and command are named; what was imported before its batch stays |
+//! | `invalid-marks` | 1 | a file given to `--import-marks` does not read as marks: its line is named |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -172,6 +174,9 @@
 //! - `urd import git PATH` imports the branches and tags of a repository of git, and run
 //!   again, what is new; a run stopped anywhere goes on from where it stopped (see
 //!   [`commands::import`]).
+//! - `urd import stream [FILE]` imports the history a `fast-import` stream holds, from git or
+//!   any other system, read from `FILE` or standard input; given again, it writes nothing
+//!   twice (see [`commands::import_stream`]).
 //! - `urd import verify git PATH` checks each commit imported from it again, by its tree
 //!   (see [`commands::verify`]).
 //! - `urd export` writes refs and tags, and their history, as a stream that `git
@@ -182,7 +187,7 @@
 //! only `urd diff` against the disk saves the stat cache, as `urd status` does; and `urd
 //! export` and `urd import verify`, which need git's id of the tree of each changeset, open
 //! it for writing to store that id where it was never derived (a changeset made in Urd).
-//! `urd import git` holds the repository alone for its whole run. Ids are
+//! `urd import git` and `urd import stream` hold the repository alone for their whole run. Ids are
 //! whole for a program and their first 12 digits for a person; paths are from the top for a
 //! program, and from the working directory for a person, but in a patch, whose paths are
 //! from the top. A path given to a command (`--after`, or after the `:` of a revision) is
@@ -262,7 +267,7 @@ pub mod repository;
 pub mod resolve;
 pub mod revision;
 
-pub use context::{Context, System, Vars};
+pub use context::{Context, Stdin, System, Vars};
 pub use failure::{Code, Details, Exit, Failure};
 pub use output::{Answer, Document, Parts, Stop};
 
@@ -288,6 +293,8 @@ pub struct Call {
     /// `None` if it can't tell it. Only a commit calls it, to record the offset with its
     /// time: looking the zone up is a large part of the start of the program.
     pub utc_offset: fn() -> Option<i16>,
+    /// Standard input: only `urd import stream` reads it, given no file.
+    pub stdin: Stdin,
 }
 
 /// Runs one command: writes its answer to `out`, and what is for a person's eyes only to
@@ -313,7 +320,8 @@ pub async fn run<E: Env>(
     let mut context = Context::new(env, call.cwd, vars)
         .with_repository_option(repository)
         .with_utc_offset(call.utc_offset)
-        .with_terminals(call.stdout_is_terminal, call.stderr_is_terminal);
+        .with_terminals(call.stdout_is_terminal, call.stderr_is_terminal)
+        .with_stdin(call.stdin);
     let outcome = match parsed {
         Ok(line) => dispatch(line, &mut context, out, err).await,
         Err(error) if error.kind() == ErrorKind::DisplayHelp => {
@@ -419,6 +427,9 @@ async fn dispatch<E: Env>(
         }
         Some(Command::Import(args)) => match args.command {
             ImportCommand::Git(args) => reply(commands::import::run(&args, context, err).await),
+            ImportCommand::Stream(args) => {
+                reply(commands::import_stream::run(&args, context, err).await)
+            }
             ImportCommand::Verify(args) => match args.command {
                 VerifyCommand::Git(args) if json => {
                     document(commands::verify::document(&args, context).await)

@@ -3,7 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use urd_env::Env;
 use urd_types::changeset::Person;
@@ -92,6 +95,41 @@ pub struct Context<E: Env> {
     utc_offset: fn() -> Option<i16>,
     /// Whether standard output and standard error are terminals.
     terminals: (bool, bool),
+    /// Standard input.
+    stdin: Stdin,
+}
+
+/// Standard input, as the program gives it: a function that opens it, called by a command
+/// that reads it. The library reads no other input of the process.
+#[derive(Clone)]
+pub struct Stdin(Arc<dyn Fn() -> Box<dyn io::Read + Send> + Send + Sync>);
+
+impl Stdin {
+    /// The input `open` opens, each time it is asked for.
+    pub fn new(open: impl Fn() -> Box<dyn io::Read + Send> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(open))
+    }
+
+    /// An input that holds nothing.
+    pub fn empty() -> Self {
+        Self::new(|| Box::new(io::empty()))
+    }
+
+    /// An input that holds `bytes`.
+    pub fn bytes(bytes: Vec<u8>) -> Self {
+        Self::new(move || Box::new(io::Cursor::new(bytes.clone())))
+    }
+
+    /// Opens it.
+    pub fn open(&self) -> Box<dyn io::Read + Send> {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for Stdin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Stdin(…)")
+    }
 }
 
 impl<E: Env> Context<E> {
@@ -107,7 +145,20 @@ impl<E: Env> Context<E> {
             config: None,
             utc_offset: || None,
             terminals: (false, false),
+            stdin: Stdin::empty(),
         }
+    }
+
+    /// The same, with standard input `stdin`. Without it, standard input holds nothing.
+    #[must_use]
+    pub fn with_stdin(mut self, stdin: Stdin) -> Self {
+        self.stdin = stdin;
+        self
+    }
+
+    /// Standard input, opened.
+    pub fn input(&self) -> Box<dyn io::Read + Send> {
+        self.stdin.open()
     }
 
     /// The same, with standard output a terminal if `stdout`, and standard error if

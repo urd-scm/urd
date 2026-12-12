@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 
-use urd_cli::{Call, Failure, cli};
+use urd_cli::{Call, Failure, Stdin, cli};
 use urd_env::RealEnv;
 
 fn main() -> ExitCode {
@@ -46,6 +46,7 @@ fn main() -> ExitCode {
                 stdout_is_terminal,
                 stderr_is_terminal,
                 utc_offset: utc_offset_minutes,
+                stdin: Stdin::new(|| Box::new(io::stdin())),
             };
             runtime.block_on(urd_cli::run(RealEnv::new(), call, &mut out, &mut err))
         }

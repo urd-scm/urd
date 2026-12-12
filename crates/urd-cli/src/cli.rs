@@ -204,7 +204,8 @@ pub struct TagsArgs {
 /// The examples of `urd import`.
 const IMPORT_EXAMPLE: &str = "Examples:
   urd import git ../project
-  urd import verify git ../project";
+  urd import verify git ../project
+  hg-fast-export | urd import stream --source hg";
 
 /// The arguments of `urd import`.
 #[derive(Debug, Args)]
@@ -220,6 +221,9 @@ pub enum ImportCommand {
     /// Import the branches and tags of a repository of git, and their history
     #[command(after_help = IMPORT_GIT_HELP)]
     Git(ImportGitArgs),
+    /// Import the history a `fast-import` stream holds, from git or any other system
+    #[command(after_help = IMPORT_STREAM_HELP)]
+    Stream(ImportStreamArgs),
     /// Check an import again
     #[command(after_help = VERIFY_EXAMPLE)]
     Verify(VerifyArgs),
@@ -262,6 +266,50 @@ pub struct ImportGitArgs {
     /// How many processes of git read the repository at once
     #[arg(long, value_name = "N", value_parser = readers, default_value_t = urd_import::pipeline::DEFAULT_READERS)]
     pub readers: usize,
+}
+
+/// What the help of `urd import stream` says after its options.
+const IMPORT_STREAM_HELP: &str = "\
+Each commit becomes a changeset, and its `original-oid`, if the stream gives one, is mapped to it
+under the source. A branch becomes a ref of the same name, and a tag a tag; what has no name Urd
+can take is listed, with how to name it. Refs move forward only, and come last.
+
+A stream refused names its line and its command. A run stopped anywhere leaves what it made
+durable, and the same stream given again goes on from there. --export-marks writes the marks the
+stream set, with Urd's ids, for --import-marks of the next stream to continue it.
+
+Examples:
+  git fast-export --all --show-original-ids --signed-tags=verbatim | urd import stream --source git
+  urd import stream --source hg --export-marks hg.marks hg.stream
+  urd import stream --source hg --import-marks hg.marks --export-marks hg.marks more.stream";
+
+/// The arguments of `urd import stream`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct ImportStreamArgs {
+    /// The stream; standard input if none is given
+    #[arg(value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    /// The name of the source, under which the import keeps which commit became which
+    /// changeset
+    #[arg(long, value_name = "NAME", required = true)]
+    pub source: String,
+    /// Import this branch (its name after `refs/heads/`), as NAME if given; given once or
+    /// more, only the branches given
+    #[arg(long = "ref", value_name = "BRANCH[=NAME]", action = ArgAction::Append)]
+    pub refs: Vec<OsString>,
+    /// Import this tag (its name after `refs/tags/`), as NAME if given; given once or more,
+    /// only the tags given
+    #[arg(long = "tag", value_name = "TAG[=NAME]", action = ArgAction::Append)]
+    pub tags: Vec<OsString>,
+    /// Import no tag
+    #[arg(long, conflicts_with = "tags")]
+    pub no_tags: bool,
+    /// Start from the marks of FILE, which --export-marks wrote
+    #[arg(long, value_name = "FILE")]
+    pub import_marks: Option<PathBuf>,
+    /// Write the marks to FILE at the end, for the next stream
+    #[arg(long, value_name = "FILE")]
+    pub export_marks: Option<PathBuf>,
 }
 
 /// The examples of `urd import verify`.

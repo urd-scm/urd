@@ -106,11 +106,15 @@ pub enum Code {
     NotExact,
     /// A changeset can't be written in the stream of an export.
     ExportFailed,
+    /// A stream says what an import can't take.
+    StreamRefused,
+    /// A file of marks does not read as marks.
+    InvalidMarks,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 32] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -141,6 +145,8 @@ impl Code {
         Self::NotVerified,
         Self::NotExact,
         Self::ExportFailed,
+        Self::StreamRefused,
+        Self::InvalidMarks,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -176,6 +182,8 @@ impl Code {
             Self::NotVerified => "not-verified",
             Self::NotExact => "not-exact",
             Self::ExportFailed => "export-failed",
+            Self::StreamRefused => "stream-refused",
+            Self::InvalidMarks => "invalid-marks",
         }
     }
 
@@ -206,7 +214,9 @@ impl Code {
             | Self::ImportFailed
             | Self::NotVerified
             | Self::NotExact
-            | Self::ExportFailed => Exit::Error,
+            | Self::ExportFailed
+            | Self::StreamRefused
+            | Self::InvalidMarks => Exit::Error,
             Self::WorkspaceMoved => Exit::Conflict,
             Self::Rejected | Self::OtherConfiguration => Exit::Rejected,
             Self::InUse | Self::ChangedDuringRead => Exit::Retry,
@@ -507,6 +517,28 @@ pub enum Details {
         /// The changeset at fault, if there is one.
         changeset: Option<String>,
     },
+    /// Of `stream-refused`.
+    StreamRefused {
+        /// The line of the stream the command starts at, from 1.
+        line: u64,
+        /// The command: `commit`, `M`, `feature`…; `None` where the stream does not read
+        /// as commands.
+        command: Option<&'static str>,
+        /// What is wrong, as a word: `unreadable`, `cut-short`, `input`, `feature`,
+        /// `option`, `unknown-mark`, `mark-kind`, `not-held`, `unknown-commit`,
+        /// `unknown-blob`, `mode`, `path`, `no-source`, `notes`, `too-large`,
+        /// `too-many-marks`, `signatures`, `time`, `original-id`, `map-conflict` or
+        /// `other`.
+        problem: &'static str,
+    },
+    /// Of `invalid-marks`.
+    InvalidMarks {
+        /// The file, as given.
+        #[serde(serialize_with = "path_text")]
+        path: PathBuf,
+        /// The line that does not read, from 1.
+        line: u64,
+    },
 }
 
 /// A commit that does not verify, as a document writes it.
@@ -585,6 +617,8 @@ impl Details {
             Self::NotVerified { .. } => Code::NotVerified,
             Self::NotExact { .. } => Code::NotExact,
             Self::ExportFailed { .. } => Code::ExportFailed,
+            Self::StreamRefused { .. } => Code::StreamRefused,
+            Self::InvalidMarks { .. } => Code::InvalidMarks,
         }
     }
 }
