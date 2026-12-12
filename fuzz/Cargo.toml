@@ -1,6 +1,7 @@
 # Coverage-guided fuzz targets for the decoders, the tree update and the tree comparison of
-# `urd-types`, the tree that `urd-derive` makes of changes, the merge of `urd-text`, and the
-# readers of git's objects in `urd-git`, run with `cargo fuzz` (libFuzzer). See README.md.
+# `urd-types`, the tree that `urd-derive` makes of changes, the merge of `urd-text`, the
+# readers of git's objects in `urd-git`, and the import of a stream by `urd-import`, run with
+# `cargo fuzz` (libFuzzer). See README.md.
 #
 # This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
 # `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
@@ -23,8 +24,14 @@ crc32c = "0.6.9"
 # bundles, and is not on the allow-list of the main workspace. That is fine here: this is
 # test tooling, and it is never shipped.
 libfuzzer-sys = "0.4.13"
+# A runtime of one thread for the import of a stream, which spawns its stages.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
 urd-derive = { path = "../crates/urd-derive" }
+urd-engine = { path = "../crates/urd-engine" }
+urd-env = { path = "../crates/urd-env" }
 urd-git = { path = "../crates/urd-git" }
+urd-import = { path = "../crates/urd-import" }
+urd-meta = { path = "../crates/urd-meta" }
 urd-store = { path = "../crates/urd-store" }
 urd-text = { path = "../crates/urd-text" }
 # With the decompression of frames, which the frame target reaches.
@@ -168,6 +175,13 @@ bench = false
 [[bin]]
 name = "git_stream"
 path = "fuzz_targets/git_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "import_stream"
+path = "fuzz_targets/import_stream.rs"
 test = false
 doc = false
 bench = false

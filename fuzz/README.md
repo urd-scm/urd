@@ -9,7 +9,9 @@ file in `fuzz_targets/` says which.
 
 The targets named `git_*` fuzz the readers of `urd-git`: a commit, a tag and a tree, each
 as the bytes `git cat-file` prints, the line of a person, and the stream of
-`git fast-import` (`git_stream`, which also writes back what it reads).
+`git fast-import` (`git_stream`, which also writes back what it reads). `import_stream`
+imports a stream into a repository of `urd-import` in memory: it refuses a stream or takes
+it, never anything else, and the same stream given again changes nothing.
 
 This directory is a cargo workspace of its own, because it builds only with a nightly
 toolchain. The CI job in `.github/workflows/fuzz.yml` pins the nightly it uses.

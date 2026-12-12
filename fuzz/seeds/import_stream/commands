@@ -1,0 +1,40 @@
+feature done
+blob
+mark :1
+data 4
+one
+
+commit refs/heads/main
+mark :2
+original-oid 0000000000000000000000000000000000000002
+author A U Thor <a@example.com> 1700000000 +0100
+committer C O Mitter <c@example.com> 1700000100 -0230
+data 6
+first
+
+M 100644 :1 a/x
+M 100755 :1 b
+M 120000 inline l
+data 6
+target
+
+commit refs/heads/main
+mark :3
+committer C O Mitter <c@example.com> 1700000200 +0000
+data 7
+second
+from :2
+C a c
+R b d/e
+D a/x
+M 160000 0123456789abcdef0123456789abcdef01234567 sub
+
+tag v1
+from :3
+tagger T Agger <t@example.com> 1700000300 +0000
+data 3
+v1
+reset refs/tags/light
+from :2
+
+done

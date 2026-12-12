@@ -1,0 +1,16 @@
+feature date-format=raw-permissive
+option git quiet
+commit refs/heads/x
+mark :1
+author <a@x> -86400 +2500
+committer B <b@x> 5 -0000
+gpgsig sha1 openpgp
+data 32
+-----BEGIN PGP SIGNATURE-----
+ab
+data 1
+m
+M 100644 inline "caf\303\251"
+data 1
+x
+
