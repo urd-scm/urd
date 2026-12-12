@@ -11,6 +11,8 @@ mod imports;
 mod streams;
 mod support;
 
+use std::fmt::Write as _;
+
 use urd_engine::RepoApi as _;
 use urd_git::oid::{Kind, Oid, oid};
 use urd_git::stream::{Mark, ReadErrorKind};
@@ -32,9 +34,7 @@ fn original(mark: u64) -> Vec<u8> {
 /// A commit on `main` marked `mark`, its file commands `body`.
 fn commit(mark: u64, body: &str) -> String {
     let id = Oid::from_sha1(<[u8; 20]>::try_from(original(mark)).unwrap());
-    format!(
-        "commit refs/heads/main\nmark :{mark}\noriginal-oid {id}\n{PEOPLE}data 2\nm\n{body}\n"
-    )
+    format!("commit refs/heads/main\nmark :{mark}\noriginal-oid {id}\n{PEOPLE}data 2\nm\n{body}\n")
 }
 
 /// A blob marked 1, then four commits, the fourth with the file command `bad`; gives the
@@ -61,7 +61,11 @@ async fn refused_at(stream: &str, line: u64, command: &str) -> Refusal {
         (line, Some(command)),
         "{refused}"
     );
-    assert_eq!(mapped(&api, &original(12)).await, None, "the batch is mapped");
+    assert_eq!(
+        mapped(&api, &original(12)).await,
+        None,
+        "the batch is mapped"
+    );
     assert_eq!(mapped(&api, &original(13)).await, None);
     let refs = api.refs(None, 10).await.unwrap();
     assert!(refs.refs.is_empty(), "a ref was made: {refs:?}");
@@ -88,7 +92,10 @@ async fn a_mark_of_another_kind() {
     // A commit's mark as a file's contents.
     let (stream, line) = with_bad_command("M 100644 :10 h");
     let refused = refused_at(&stream, line + 1, "M").await;
-    assert!(matches!(refused.problem, Problem::MarkKind { .. }), "{refused}");
+    assert!(
+        matches!(refused.problem, Problem::MarkKind { .. }),
+        "{refused}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -106,10 +113,12 @@ async fn a_from_to_an_unknown_commit() {
         }
         let line = stream.lines().count() as u64 + 1;
         let id = Oid::from_sha1(<[u8; 20]>::try_from(original(13)).unwrap());
-        stream.push_str(&format!(
+        write!(
+            stream,
             "commit refs/heads/main\nmark :13\noriginal-oid {id}\n{PEOPLE}data 2\nm\n{from}\n\
              M 100644 :1 g\n\ndone\n"
-        ));
+        )
+        .unwrap();
         let refused = refused_at(&stream, line, "commit").await;
         assert!(
             matches!(
@@ -132,7 +141,10 @@ async fn a_mode_urd_cant_hold() {
     ] {
         let (stream, line) = with_bad_command(&bad);
         let refused = refused_at(&stream, line + 1, "M").await;
-        assert!(matches!(refused.problem, Problem::Mode { .. }), "{bad}: {refused}");
+        assert!(
+            matches!(refused.problem, Problem::Mode { .. }),
+            "{bad}: {refused}"
+        );
     }
 }
 
@@ -162,7 +174,10 @@ async fn a_path_that_is_not_one_of_urds() {
         let (stream, line) = with_bad_command(&bad);
         let command = &bad[..1];
         let refused = refused_at(&stream, line + 1, command).await;
-        assert!(matches!(refused.problem, Problem::Path { .. }), "{bad}: {refused}");
+        assert!(
+            matches!(refused.problem, Problem::Path { .. }),
+            "{bad}: {refused}"
+        );
     }
 }
 
@@ -171,7 +186,10 @@ async fn a_copy_or_a_rename_of_nothing() {
     for bad in ["C nowhere x", "R nowhere x"] {
         let (stream, line) = with_bad_command(bad);
         let refused = refused_at(&stream, line + 1, &bad[..1]).await;
-        assert!(matches!(refused.problem, Problem::NoSource(_)), "{bad}: {refused}");
+        assert!(
+            matches!(refused.problem, Problem::NoSource(_)),
+            "{bad}: {refused}"
+        );
     }
 }
 
@@ -197,7 +215,7 @@ async fn a_stream_cut_short() {
         "{refused}"
     );
     assert_eq!(mapped(&api, &original(12)).await, None);
-    assert!(api.refs(None, 10).await.unwrap().refs.is_empty());
+    assert_eq!(api.refs(None, 10).await.unwrap().refs.len(), 0);
     // Cut inside a data, with or without `feature done`.
     for whole in [stream.clone(), format!("feature done\n{stream}")] {
         let at = whole.find("data 4\none").unwrap() + 7;
@@ -227,7 +245,11 @@ async fn a_feature_or_an_option_urd_does_not_honour() {
         let api = memory_api().await;
         let refused =
             refusal(import_bytes(&api, format!("{head}{stream}").as_bytes(), import_of()).await);
-        assert_eq!((refused.line, refused.command), (1, Some(problem)), "{refused}");
+        assert_eq!(
+            (refused.line, refused.command),
+            (1, Some(problem)),
+            "{refused}"
+        );
         match (&refused.problem, problem) {
             (Problem::Option(text), "option") | (Problem::Feature(text), "feature") => {
                 assert_eq!(
@@ -279,7 +301,10 @@ async fn marks_past_the_limit() {
         ..StreamLimits::default()
     });
     let refused = refusal(import_bytes(&api, stream.as_bytes(), import).await);
-    assert!(matches!(refused.problem, Problem::TooManyMarks { limit: 3 }), "{refused}");
+    assert!(
+        matches!(refused.problem, Problem::TooManyMarks { limit: 3 }),
+        "{refused}"
+    );
     assert_eq!(refused.command, Some("commit"));
 }
 
@@ -287,7 +312,10 @@ async fn marks_past_the_limit() {
 async fn a_blob_by_an_id_the_repository_does_not_know() {
     let (stream, line) = with_bad_command(&format!("M 100644 {} h", Oid::from_sha1([9; 20])));
     let refused = refused_at(&stream, line + 1, "M").await;
-    assert!(matches!(refused.problem, Problem::UnknownBlob(_)), "{refused}");
+    assert!(
+        matches!(refused.problem, Problem::UnknownBlob(_)),
+        "{refused}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

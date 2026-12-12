@@ -45,7 +45,12 @@ fn marks_are_written_as_git_writes_them_and_read_back() {
     let text = String::from_utf8(bytes.clone()).unwrap();
     assert_eq!(
         text,
-        format!(":1 {}\n:2 {}\n:40 {}\n", "01".repeat(32), "ab".repeat(32), "00".repeat(32))
+        format!(
+            ":1 {}\n:2 {}\n:40 {}\n",
+            "01".repeat(32),
+            "ab".repeat(32),
+            "00".repeat(32)
+        )
     );
     assert_eq!(read_marks(&bytes[..]).unwrap(), marks);
     assert_eq!(read_marks(&b""[..]).unwrap(), Vec::new());
@@ -89,12 +94,20 @@ async fn a_second_stream_names_the_marks_of_the_first() {
     let mut file = Vec::new();
     write_marks(&mut file, &report.marks).unwrap();
     let marks = read_marks(&file[..]).unwrap();
-    let report = import_bytes(&api, second.as_bytes(), import_of().with_marks(marks).exporting_marks())
-        .await
-        .unwrap();
+    let report = import_bytes(
+        &api,
+        second.as_bytes(),
+        import_of().with_marks(marks).exporting_marks(),
+    )
+    .await
+    .unwrap();
     // The marks of both, the first's given back too.
     assert_eq!(
-        report.marks.iter().map(|(mark, _)| mark.get()).collect::<Vec<_>>(),
+        report
+            .marks
+            .iter()
+            .map(|(mark, _)| mark.get())
+            .collect::<Vec<_>>(),
         [1, 2, 3]
     );
     let main = ref_at(&api, "main").await.unwrap();
@@ -103,26 +116,39 @@ async fn a_second_stream_names_the_marks_of_the_first() {
     assert_eq!(
         text_files(&api, main).await,
         [
-            ("f".to_owned(), urd_types::changeset::FileKind::Regular, "one".to_owned()),
-            ("g".to_owned(), urd_types::changeset::FileKind::Executable, "one".to_owned()),
+            (
+                "f".to_owned(),
+                urd_types::changeset::FileKind::Regular,
+                "one".to_owned()
+            ),
+            (
+                "g".to_owned(),
+                urd_types::changeset::FileKind::Executable,
+                "one".to_owned()
+            ),
         ]
     );
     // Without the marks, the second stream names a mark never set.
     let alone = memory_api().await;
     let refused = refusal(import_bytes(&alone, second.as_bytes(), import_of()).await);
-    assert!(matches!(refused.problem, Problem::UnknownMark(_)), "{refused}");
+    assert!(
+        matches!(refused.problem, Problem::UnknownMark(_)),
+        "{refused}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mark_given_that_names_nothing_held_is_refused_where_it_is_used() {
-    let stream = format!(
-        "commit refs/heads/main\nmark :3\n{PEOPLE}data 1\nb\nfrom :2\n\ndone\n"
-    );
+    let stream = format!("commit refs/heads/main\nmark :3\n{PEOPLE}data 1\nb\nfrom :2\n\ndone\n");
     let api = memory_api().await;
     let marks = vec![(mark(2), Hash::from_bytes([7; 32]))];
-    let refused = refusal(import_bytes(&api, stream.as_bytes(), import_of().with_marks(marks)).await);
+    let refused =
+        refusal(import_bytes(&api, stream.as_bytes(), import_of().with_marks(marks)).await);
     assert_eq!((refused.line, refused.command), (1, Some("commit")));
-    assert!(matches!(refused.problem, Problem::NotHeld { .. }), "{refused}");
+    assert!(
+        matches!(refused.problem, Problem::NotHeld { .. }),
+        "{refused}"
+    );
 }
 
 /// The changesets the refs and tags of `api` reach.
@@ -143,12 +169,21 @@ async fn reached<A: RepoApi>(api: &A) -> usize {
             .into_iter()
             .map(|(_, tag)| tag.changeset),
     );
-    api.history(&heads, &[], 1000).await.unwrap().changesets.len()
+    api.history(&heads, &[], 1000)
+        .await
+        .unwrap()
+        .changesets
+        .len()
 }
 
 /// The stream `git fast-export` writes of `revisions` of `repo`, with the original ids,
 /// reading and writing git's marks with `marks`.
-fn fast_export(scratch: &Scratch, repo: &std::path::Path, marks: &[String], revisions: &[&str]) -> Vec<u8> {
+fn fast_export(
+    scratch: &Scratch,
+    repo: &std::path::Path,
+    marks: &[String],
+    revisions: &[&str],
+) -> Vec<u8> {
     let mut args: Vec<String> = [
         "fast-export",
         "--show-original-ids",
@@ -173,10 +208,16 @@ async fn a_history_split_in_two_streams_gives_the_repository_one_stream_gives() 
             return;
         };
         let mut seen = Seen::default();
-        let (repo, commits) = make(&scratch, seed, &mut seen);
-        references(&scratch, &repo, &commits, seed, &mut seen);
-        let half = commits[commits.len() / 2];
-        scratch.ok_in(&repo, &["update-ref", "refs/heads/half", &half.to_string()], b"");
+        let (repo, made) = make(&scratch, seed, &mut seen);
+        references(&scratch, &repo, &made, seed, &mut seen);
+        let half = made[made.len() / 2];
+        scratch.ok_in(
+            &repo,
+            &["update-ref", "refs/heads/half", &half.to_string()],
+            b"",
+        );
+        // The commits a stream of every reference holds: those they reach.
+        let commits = support::ids(&scratch.ok_in(&repo, &["rev-list", "--all"], b""));
         let whole = fast_export(&scratch, &repo, &[], &["--all"]);
         let git_marks = scratch.path(&format!("git-marks-{seed}"));
         let first = fast_export(
@@ -209,7 +250,10 @@ async fn a_history_split_in_two_streams_gives_the_repository_one_stream_gives() 
         .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
         let expected = end_state(&one, &source(), &commits).await;
         let got = end_state(&two, &source(), &commits).await;
-        assert!(expected.map.iter().all(|(_, at)| at.is_some()), "seed {seed}");
+        assert!(
+            expected.map.iter().all(|(_, at)| at.is_some()),
+            "seed {seed}"
+        );
         assert_eq!(got, expected, "seed {seed}");
         // Not one changeset more than one stream makes.
         assert_eq!(reached(&two).await, reached(&one).await, "seed {seed}");

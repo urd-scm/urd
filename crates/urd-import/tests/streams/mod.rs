@@ -65,10 +65,7 @@ pub fn refusal(result: Result<StreamReport, StreamError>) -> Refusal {
 }
 
 /// The files of the tree of `at`: each path with its kind and its bytes.
-pub async fn files<A: RepoApi>(
-    api: &A,
-    at: ChangesetId,
-) -> BTreeMap<String, (FileKind, Vec<u8>)> {
+pub async fn files<A: RepoApi>(api: &A, at: ChangesetId) -> BTreeMap<String, (FileKind, Vec<u8>)> {
     let mut files = BTreeMap::new();
     let mut dirs: Vec<Option<RepoPath>> = vec![None];
     while let Some(dir) = dirs.pop() {
@@ -168,8 +165,11 @@ pub fn outside(changeset: &Changeset) -> Vec<(String, Option<(String, Oid)>)> {
 
 /// The byte string a key of `extra` holds.
 pub fn extra_bytes(changeset: &Changeset, key: &str) -> Option<Vec<u8>> {
-    changeset.extra.get(key).map(|value| match cbor::decode(value) {
-        Ok(Value::Bytes(bytes)) => bytes,
-        other => panic!("{key}: {other:?}"),
-    })
+    changeset
+        .extra
+        .get(key)
+        .map(|value| match cbor::decode(value) {
+            Ok(Value::Bytes(bytes)) => bytes,
+            other => panic!("{key}: {other:?}"),
+        })
 }

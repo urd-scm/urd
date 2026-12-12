@@ -12,6 +12,7 @@ mod streams;
 mod support;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use urd_engine::{RepoApi as _, Tagger};
 use urd_git::commit::Commit;
@@ -53,7 +54,7 @@ fn commit(branch: &str, mark: u64, from: Option<&str>, body: &str) -> String {
         "commit refs/heads/{branch}\nmark :{mark}\noriginal-oid {id}\n{PEOPLE}data 9\ncommit {mark:02}\n"
     );
     if let Some(from) = from {
-        text.push_str(&format!("from {from}\n"));
+        writeln!(text, "from {from}").unwrap();
     }
     text.push_str(body);
     text.push('\n');
@@ -90,7 +91,12 @@ async fn a_copy_takes_a_file_or_a_directory_and_keeps_its_source() {
     let stream = [
         blob(1, "one"),
         blob(2, "two"),
-        commit("main", 10, None, "M 100644 :1 a/x\nM 100755 :2 a/y\nM 100644 :2 b"),
+        commit(
+            "main",
+            10,
+            None,
+            "M 100644 :1 a/x\nM 100755 :2 a/y\nM 100644 :2 b",
+        ),
         // A directory to a new place, a file into a new directory, a file over a file.
         commit("main", 11, None, "C a c\nC b d/e\nC a/x b"),
         "done\n".to_owned(),
@@ -126,7 +132,12 @@ async fn a_rename_moves_a_file_or_a_directory_and_leaves_nothing_behind() {
     let stream = [
         blob(1, "one"),
         blob(2, "two"),
-        commit("main", 10, None, "M 100644 :1 a/x\nM 100755 :2 a/y\nM 120000 :2 b\nM 100644 :1 k"),
+        commit(
+            "main",
+            10,
+            None,
+            "M 100644 :1 a/x\nM 100755 :2 a/y\nM 120000 :2 b\nM 100644 :1 k",
+        ),
         // A directory into a new place; a link into it; a file over another file.
         commit("main", 11, None, "R a c\nR b c/z\nR k a2"),
         "done\n".to_owned(),
@@ -164,7 +175,12 @@ async fn deleteall_empties_the_tree_and_the_changeset_lists_only_what_differs() 
     let stream = [
         blob(1, "one"),
         blob(2, "two"),
-        commit("main", 10, None, "M 100644 :1 a/x\nM 100644 :2 b\nM 100644 :1 c"),
+        commit(
+            "main",
+            10,
+            None,
+            "M 100644 :1 a/x\nM 100644 :2 b\nM 100644 :1 c",
+        ),
         // `b` is written again as it was: no change; `d` is new; the rest is gone.
         commit("main", 11, None, "deleteall\nM 100644 :2 b\nM 100644 :1 d"),
         "done\n".to_owned(),
@@ -191,7 +207,12 @@ async fn deleteall_empties_the_tree_and_the_changeset_lists_only_what_differs() 
 async fn a_delete_takes_a_file_or_a_directory_and_of_nothing_does_nothing() {
     let stream = [
         blob(1, "one"),
-        commit("main", 10, None, "M 100644 :1 a/x\nM 100644 :1 a/y/z\nM 100644 :1 b"),
+        commit(
+            "main",
+            10,
+            None,
+            "M 100644 :1 a/x\nM 100644 :1 a/y/z\nM 100644 :1 b",
+        ),
         commit("main", 11, None, "D a\nD nothing/there\nD b/below"),
         "done\n".to_owned(),
     ]
@@ -211,7 +232,12 @@ async fn a_file_becomes_a_directory_and_a_directory_a_file() {
     let stream = [
         blob(1, "one"),
         blob(2, "two"),
-        commit("main", 10, None, "M 100644 :1 f\nM 100644 :1 d/x\nM 100644 :1 d/y"),
+        commit(
+            "main",
+            10,
+            None,
+            "M 100644 :1 f\nM 100644 :1 d/x\nM 100644 :1 d/y",
+        ),
         commit("main", 11, None, "M 100644 :2 f/inside\nM 100755 :2 d"),
         "done\n".to_owned(),
     ]
@@ -232,6 +258,55 @@ async fn a_file_becomes_a_directory_and_a_directory_a_file() {
             ("f".to_owned(), None),
             ("f/inside".to_owned(), Some(Regular)),
         ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_becomes_a_directory_as_git_writes_it() {
+    // `git fast-export` writes the files below a path before the removal of the file the
+    // path was: the removal is of the file, which the directory replaced already.
+    let stream = [
+        blob(1, "one"),
+        blob(2, "two"),
+        commit(
+            "main",
+            10,
+            None,
+            "M 100644 :1 d
+M 100644 :1 e/x",
+        ),
+        commit(
+            "main",
+            11,
+            None,
+            "M 100644 :2 d/inside
+D d
+M 100644 :2 e
+D e/x",
+        ),
+        // A removal of a directory made in the commit, but for that one: it goes.
+        commit(
+            "main",
+            12,
+            None,
+            "D d
+M 100644 :1 f/g
+D f",
+        ),
+        "done\n".to_owned(),
+    ]
+    .concat();
+    let api = memory_api().await;
+    imported(&api, stream.as_bytes()).await;
+    let second = mapped(&api, &original(11)).await.unwrap();
+    assert_eq!(
+        text_files(&api, second).await,
+        want(&[("d/inside", Regular, "two"), ("e", Regular, "two")])
+    );
+    let third = mapped(&api, &original(12)).await.unwrap();
+    assert_eq!(
+        text_files(&api, third).await,
+        want(&[("e", Regular, "two")])
     );
 }
 
@@ -284,13 +359,13 @@ async fn a_file_comes_by_mark_by_id_or_inline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merge_keeps_every_parent_in_order() {
     let stream = [
-        blob(1, "one"),
-        commit("a", 1, None, "M 100644 :1 f"),
-        commit("b", 2, None, "M 100644 :1 g"),
-        commit("c", 3, None, "M 100644 :1 h"),
+        blob(101, "one"),
+        commit("a", 1, None, "M 100644 :101 f"),
+        commit("b", 2, None, "M 100644 :101 g"),
+        commit("c", 3, None, "M 100644 :101 h"),
         format!(
             "commit refs/heads/main\nmark :4\n{PEOPLE}data 5\nmerge\nfrom :1\nmerge :2\n\
-             merge :3\nM 100644 :1 g\nM 100644 :1 h\n\n"
+             merge :3\nM 100644 :101 g\nM 100644 :101 h\n\n"
         ),
         "done\n".to_owned(),
     ]
@@ -313,11 +388,11 @@ async fn a_merge_keeps_every_parent_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reset_without_from_starts_a_branch_anew_and_with_from_moves_it() {
     let stream = [
-        blob(1, "one"),
-        commit("main", 1, None, "M 100644 :1 f"),
+        blob(101, "one"),
+        commit("main", 1, None, "M 100644 :101 f"),
         "reset refs/heads/main\n\n".to_owned(),
         // No `from`, on a branch reset: a root.
-        commit("main", 2, None, "M 100644 :1 g"),
+        commit("main", 2, None, "M 100644 :101 g"),
         "reset refs/heads/other\nfrom :1\n\n".to_owned(),
         "done\n".to_owned(),
     ]
@@ -336,9 +411,9 @@ async fn a_reset_without_from_starts_a_branch_anew_and_with_from_moves_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tags_annotated_and_lightweight() {
     let stream = [
-        blob(1, "one"),
-        commit("main", 1, None, "M 100644 :1 f"),
-        commit("main", 2, None, "M 100644 :1 g"),
+        blob(101, "one"),
+        commit("main", 1, None, "M 100644 :101 f"),
+        commit("main", 2, None, "M 100644 :101 g"),
         "tag v1\nfrom :2\ntagger T Agger <t@example.com> 1700000300 +0200\ndata 11\nthe release\n"
             .to_owned(),
         // A tag without a tagger, as git's oldest; and one of a tag, peeled.
@@ -404,11 +479,17 @@ async fn a_gitlink_is_kept_outside_the_tree_and_counts_in_its_git_id() {
         mapped(&api, &original(1)).await.unwrap(),
         mapped(&api, &original(2)).await.unwrap(),
     );
-    assert_eq!(text_files(&api, first).await, want(&[("f", Regular, "one")]));
+    assert_eq!(
+        text_files(&api, first).await,
+        want(&[("f", Regular, "one")])
+    );
     let gitlink = || Some(("160000".to_owned(), link));
     assert_eq!(
         outside(&changeset(&api, first).await),
-        [("d/deep".to_owned(), gitlink()), ("sub".to_owned(), gitlink())]
+        [
+            ("d/deep".to_owned(), gitlink()),
+            ("sub".to_owned(), gitlink())
+        ]
     );
     assert_eq!(
         outside(&changeset(&api, second).await),
@@ -425,9 +506,8 @@ async fn a_gitlink_is_kept_outside_the_tree_and_counts_in_its_git_id() {
         &build([(EntryKind::Gitlink, "deep", link)]).unwrap(),
     )
     .unwrap();
-    let tree = |entries: Vec<(EntryKind, &str, Oid)>| {
-        oid(Kind::Tree, &build(entries).unwrap()).unwrap()
-    };
+    let tree =
+        |entries: Vec<(EntryKind, &str, Oid)>| oid(Kind::Tree, &build(entries).unwrap()).unwrap();
     assert_eq!(
         api.git_tree(first).await.unwrap(),
         Ok(tree(vec![
@@ -510,7 +590,9 @@ async fn people_encodings_and_signatures_are_kept_as_an_import_of_git_keeps_them
         .as_bytes(),
     );
     // No author: the committer is both. A time before 1970.
-    stream.extend_from_slice(b"commit refs/heads/c\nmark :3\ncommitter C <c@x> -86400 +0100\ndata 0\n\n");
+    stream.extend_from_slice(
+        b"commit refs/heads/c\nmark :3\ncommitter C <c@x> -86400 +0100\ndata 0\n\n",
+    );
     stream.extend_from_slice(b"done\n");
     let api = memory_api().await;
     imported(&api, &stream).await;
@@ -573,13 +655,18 @@ async fn an_alias_names_what_its_target_names() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_without_from_continues_its_branch_and_from_names_any_commit() {
     let stream = [
-        blob(1, "one"),
-        blob(2, "two"),
-        commit("main", 1, None, "M 100644 :1 f"),
-        commit("main", 2, None, "M 100644 :2 g"),
+        blob(101, "one"),
+        blob(102, "two"),
+        commit("main", 1, None, "M 100644 :101 f"),
+        commit("main", 2, None, "M 100644 :102 g"),
         // From a branch by its name, and from a commit by the original id it was mapped to.
-        commit("side", 3, Some("refs/heads/main"), "M 100644 :1 h"),
-        commit("third", 4, Some(&Oid::from_sha1(<[u8; 20]>::try_from(original(1)).unwrap()).to_string()), "M 100644 :2 i"),
+        commit("side", 3, Some("refs/heads/main"), "M 100644 :101 h"),
+        commit(
+            "third",
+            4,
+            Some(&Oid::from_sha1(<[u8; 20]>::try_from(original(1)).unwrap()).to_string()),
+            "M 100644 :102 i",
+        ),
         "done\n".to_owned(),
     ]
     .concat();

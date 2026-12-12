@@ -178,7 +178,11 @@ async fn made_in_urd<A: RepoApi>(api: &A, seed: u64, fields: Fields) -> Vec<Chan
         if rng.percent(5) {
             // Many files at once: the changes are sharded.
             for f in 0..1200 {
-                put(&mut files, &format!("many/f{f:04}"), (FileKind::Regular, rng.pick(&ids)));
+                put(
+                    &mut files,
+                    &format!("many/f{f:04}"),
+                    (FileKind::Regular, rng.pick(&ids)),
+                );
             }
         }
         for _ in 0..rng.below(4) {
@@ -268,9 +272,13 @@ async fn made_in_urd<A: RepoApi>(api: &A, seed: u64, fields: Fields) -> Vec<Chan
         .await
         .unwrap();
     let topic = pick(&mut rng);
-    api.make_ref(&RefName::new("topic/x").unwrap(), topic, RefRules::default())
-        .await
-        .unwrap();
+    api.make_ref(
+        &RefName::new("topic/x").unwrap(),
+        topic,
+        RefRules::default(),
+    )
+    .await
+    .unwrap();
     let tagger = if rng.percent(80) {
         Some(Tagger {
             person: person(&mut rng, fields),
@@ -279,11 +287,11 @@ async fn made_in_urd<A: RepoApi>(api: &A, seed: u64, fields: Fields) -> Vec<Chan
     } else {
         None
     };
-    let tagged = pick(&mut rng);
+    let annotated = pick(&mut rng);
     api.make_tag(
         &RefName::new("v1").unwrap(),
         Tag {
-            changeset: tagged,
+            changeset: annotated,
             annotation: Some(Annotation {
                 tagger,
                 message: "a tag made in Urd\n".to_owned(),
@@ -335,23 +343,38 @@ async fn tags_of<A: RepoApi>(api: &A) -> Vec<(String, Tag)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_history_of_fields_the_stream_carries_comes_back_at_the_same_ids() {
+    let mut compared = 0;
     for seed in 0..12 {
         let api = memory_api().await;
         let made = made_in_urd(&api, seed, Fields::Carried).await;
         let stream = stream_of(&api).await;
         let back = memory_api().await;
         imported(&back, &stream).await;
-        assert_eq!(refs_of(&back).await, refs_of(&api).await, "seed {seed}: refs");
-        assert_eq!(tags_of(&back).await, tags_of(&api).await, "seed {seed}: tags");
+        assert_eq!(
+            refs_of(&back).await,
+            refs_of(&api).await,
+            "seed {seed}: refs"
+        );
+        assert_eq!(
+            tags_of(&back).await,
+            tags_of(&api).await,
+            "seed {seed}: tags"
+        );
         // Every changeset the refs and tags reach is there, at its id, as it was.
         let reached: Vec<ChangesetId> = {
-            let mut heads: Vec<ChangesetId> = refs_of(&api).await.into_iter().map(|(_, id)| id).collect();
-            heads.extend(tags_of(&api).await.into_iter().map(|(_, tag)| tag.changeset));
+            let mut heads: Vec<ChangesetId> =
+                refs_of(&api).await.into_iter().map(|(_, id)| id).collect();
+            heads.extend(
+                tags_of(&api)
+                    .await
+                    .into_iter()
+                    .map(|(_, tag)| tag.changeset),
+            );
             let page = api.history(&heads, &[], 1000).await.unwrap();
             assert!(page.rest.is_none());
             page.changesets.into_iter().map(|(id, _)| id).collect()
         };
-        assert!(reached.len() > 10, "seed {seed}: {} reached", reached.len());
+        compared += reached.len();
         for id in &reached {
             assert!(made.contains(id));
             let here = api.changesets(&[*id]).await.unwrap()[0].clone();
@@ -359,8 +382,13 @@ async fn a_history_of_fields_the_stream_carries_comes_back_at_the_same_ids() {
             assert_eq!(there, here, "seed {seed}: the changeset {id}");
         }
         // And the stream of what came back is the stream that went.
-        assert_eq!(stream_of(&back).await, stream, "seed {seed}: the stream again");
+        assert_eq!(
+            stream_of(&back).await,
+            stream,
+            "seed {seed}: the stream again"
+        );
     }
+    assert!(compared > 150, "{compared} changesets compared");
 }
 
 /// What the stream carries of `person`: a line holds no `<`, `>`, line feed or NUL, and its
@@ -386,7 +414,10 @@ fn carried_time(time: Timestamp) -> Timestamp {
 /// author's line, its message, its file changes without the sources of copies; not its
 /// change id, provenance, signature or `extra`.
 fn carried(changeset: &Changeset) -> (Person, Timestamp, Option<(Person, Timestamp)>, String) {
-    let author = (carried_person(&changeset.author), carried_time(changeset.author_time));
+    let author = (
+        carried_person(&changeset.author),
+        carried_time(changeset.author_time),
+    );
     let committer = changeset
         .committer
         .as_ref()
@@ -402,6 +433,7 @@ fn carried(changeset: &Changeset) -> (Person, Timestamp, Option<(Person, Timesta
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_history_of_any_fields_comes_back_but_for_what_the_stream_cant_carry() {
+    let mut compared = 0;
     for seed in 100..110 {
         let api = memory_api().await;
         made_in_urd(&api, seed, Fields::Any).await;
@@ -411,17 +443,23 @@ async fn a_history_of_any_fields_comes_back_but_for_what_the_stream_cant_carry()
         // Each changeset reached from a ref or a tag, with its counterpart, parents first
         // compared as their counterparts.
         let mut pairs: Vec<(ChangesetId, ChangesetId)> = Vec::new();
-        for ((name, here), (name_back, there)) in refs_of(&api).await.into_iter().zip(refs_of(&back).await) {
+        for ((name, here), (name_back, there)) in
+            refs_of(&api).await.into_iter().zip(refs_of(&back).await)
+        {
             assert_eq!(name, name_back);
             pairs.push((here, there));
         }
-        for ((name, here), (name_back, there)) in tags_of(&api).await.into_iter().zip(tags_of(&back).await) {
+        for ((name, here), (name_back, there)) in
+            tags_of(&api).await.into_iter().zip(tags_of(&back).await)
+        {
             assert_eq!(name, name_back);
             assert_eq!(here.annotation.is_some(), there.annotation.is_some());
             if let (Some(a), Some(b)) = (&here.annotation, &there.annotation) {
                 assert_eq!(a.message, b.message);
                 assert_eq!(
-                    a.tagger.as_ref().map(|t| (carried_person(&t.person), carried_time(t.time))),
+                    a.tagger
+                        .as_ref()
+                        .map(|t| (carried_person(&t.person), carried_time(t.time))),
                     b.tagger.as_ref().map(|t| (t.person.clone(), t.time))
                 );
             }
@@ -439,7 +477,11 @@ async fn a_history_of_any_fields_comes_back_but_for_what_the_stream_cant_carry()
             let (author, author_time, committer, message) = carried(&a);
             assert_eq!(b.author, author, "seed {seed}: {here}");
             assert_eq!(b.author_time, author_time);
-            assert_eq!(b.committer.clone().zip(b.commit_time), committer, "seed {seed}: {here}");
+            assert_eq!(
+                b.committer.clone().zip(b.commit_time),
+                committer,
+                "seed {seed}: {here}"
+            );
             assert_eq!(b.message, message);
             assert_eq!(b.change_id, None);
             assert_eq!(b.provenance, None);
@@ -452,6 +494,7 @@ async fn a_history_of_any_fields_comes_back_but_for_what_the_stream_cant_carry()
             );
             pairs.extend(a.parents.iter().copied().zip(b.parents.iter().copied()));
         }
-        assert!(seen.len() > 10, "seed {seed}: {} compared", seen.len());
+        compared += seen.len();
     }
+    assert!(compared > 120, "{compared} changesets compared");
 }
