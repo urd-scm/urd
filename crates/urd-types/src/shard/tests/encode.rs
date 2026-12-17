@@ -91,8 +91,13 @@ fn text_of(len: usize, letters: &[u8]) -> String {
 
 /// A name of any length, often at an edge.
 fn any_name() -> impl Strategy<Value = Name> {
+    name_up_to(MAX_NAME_LEN)
+}
+
+/// A name of any length up to `max`, often at an edge.
+fn name_up_to(max: usize) -> impl Strategy<Value = Name> {
     (
-        length(MAX_NAME_LEN),
+        length(max),
         vec(prop::sample::select(b"ab^z-.".to_vec()), 1..6),
     )
         .prop_map(|(len, letters)| {
@@ -769,9 +774,11 @@ proptest! {
         check_update_bytes(&entries, &edits, TREE);
     }
 
+    // Old names are one byte short of the longest: a batch puts a name one byte longer than
+    // an old one. Puts reach the longest.
     #[test]
     fn every_node_an_update_of_entries_of_every_shape_makes_is_the_reference(
-        entries in btree_map(any_name(), any_entry(), 0..300),
+        entries in btree_map(name_up_to(MAX_NAME_LEN - 1), any_entry(), 0..300),
         batch in batch(),
         puts in btree_map(any_name(), any_entry(), 0..6),
     ) {
@@ -788,7 +795,7 @@ proptest! {
 
     #[test]
     fn every_node_an_update_with_the_real_constants_makes_is_the_reference(
-        entries in btree_map(any_name(), any_entry(), 0..2_500),
+        entries in btree_map(name_up_to(MAX_NAME_LEN - 1), any_entry(), 0..2_500),
         batches in vec(batch(), 1..4),
     ) {
         let entries: Vec<(Name, Entry)> = entries.into_iter().collect();
