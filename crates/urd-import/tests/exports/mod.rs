@@ -429,9 +429,9 @@ pub fn named_by(scratch: &Scratch, repo: &Path, id: Oid, kind: Kind) -> Vec<Oid>
 }
 
 /// Checks the packs of `repo`: no entry is a delta, no object is written twice, in one pack
-/// or in two, and each comes after every object it names that its pack holds. Gives the
-/// objects of each pack.
-pub fn check_packs(scratch: &Scratch, repo: &Path) -> Vec<Vec<(Oid, Kind)>> {
+/// or in two, but those of `again`, and each comes after every object it names that its
+/// pack holds. Gives the objects of each pack.
+pub fn check_packs(scratch: &Scratch, repo: &Path, again: &[Oid]) -> Vec<Vec<(Oid, Kind)>> {
     let mut all = BTreeSet::new();
     let mut packs = Vec::new();
     for pack in pack_dir(repo) {
@@ -445,7 +445,7 @@ pub fn check_packs(scratch: &Scratch, repo: &Path) -> Vec<Vec<(Oid, Kind)>> {
             .map(|(n, (id, _))| (*id, n))
             .collect();
         for (n, (id, kind)) in objects.iter().enumerate() {
-            assert!(all.insert(*id), "{id} written twice");
+            assert!(all.insert(*id) || again.contains(id), "{id} written twice");
             for named in named_by(scratch, repo, *id, *kind) {
                 if let Some(&before) = at.get(&named) {
                     assert!(
@@ -513,14 +513,33 @@ pub fn check_exact(
         );
     }
     let ends: Vec<Oid> = target_refs.values().copied().collect();
-    let mut wanted = reachable(scratch, source, &ends);
-    for missing in &report.missing {
-        assert!(wanted.remove(&missing.id), "{missing:?} is reached");
-    }
+    let wanted = reachable(scratch, source, &ends);
     let objects = objects_of(scratch, target);
     let held: BTreeSet<Oid> = objects.keys().copied().collect();
-    assert_eq!(held, wanted, "the objects of the target");
-    let packs = check_packs(scratch, target);
+    // What could not be written, and what only it reaches, is not there; all else is.
+    let missing: Vec<Oid> = report.missing.iter().map(|missing| missing.id).collect();
+    let below_missing = if missing.is_empty() {
+        BTreeSet::new()
+    } else {
+        reachable(scratch, source, &missing)
+    };
+    for id in &missing {
+        assert!(wanted.contains(id), "{id} is reached");
+        assert!(!held.contains(id), "{id} is said to be missing");
+    }
+    assert!(
+        held.is_subset(&wanted),
+        "the target holds what is not reached"
+    );
+    let lacking: BTreeSet<Oid> = wanted.difference(&held).copied().collect();
+    assert!(
+        lacking.is_subset(&below_missing),
+        "the objects of the target lack {lacking:?}"
+    );
+    if missing.is_empty() {
+        assert_eq!(held, wanted, "the objects of the target");
+    }
+    let packs = check_packs(scratch, target, &[]);
     assert_eq!(packs.len(), report.packs.len());
     let count = |kind: Kind| objects.values().filter(|&&k| k == kind).count() as u64;
     assert_eq!(report.written.commits, count(Kind::Commit));

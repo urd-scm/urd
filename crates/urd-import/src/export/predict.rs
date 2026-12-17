@@ -432,7 +432,7 @@ async fn refused_after<A: RepoApi>(
 
 /// The id, in the target, of `changeset`, which the export does not write, and the id it
 /// had in git: the one given, or the one it had, below a changeset given at the id it had.
-async fn outside_id<A: RepoApi>(
+pub(crate) async fn outside_id<A: RepoApi>(
     api: &A,
     scope: &Scope,
     changeset: ChangesetId,
