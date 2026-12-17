@@ -282,8 +282,17 @@ pub async fn to_git<E: Env, A: RepoApi>(
     target: &GitTarget,
     mut each: impl FnMut(&CommitReport),
 ) -> Result<GitReport, ExportError> {
-    let (repo, created) = open(env, export, target).await?;
-    let references = blocking(env, &repo, Target::references).await?;
+    // A repository that is there is read first; one that is not is made once what to write
+    // is known, so that an export refused at once leaves nothing behind.
+    let existing = if missing(env, &target.path).await? {
+        None
+    } else {
+        Some(open(env, export, target, false).await?)
+    };
+    let references = match &existing {
+        Some(repo) => blocking(env, repo, Target::references).await?,
+        None => Vec::new(),
+    };
     let before = by_name(&references);
     let mut export = export.clone();
     export.target_has = None;
@@ -293,7 +302,13 @@ pub async fn to_git<E: Env, A: RepoApi>(
         }
     }
     let scope = Scope::make(api, &export).await?;
-    let ask = blocking(env, &repo, Target::has_objects).await?;
+    let (repo, created, ask) = match existing {
+        Some(repo) => {
+            let ask = blocking(env, &repo, Target::has_objects).await?;
+            (repo, false, ask)
+        }
+        None => (open(env, &export, target, true).await?, true, false),
+    };
     let mut out = Out {
         env,
         target: repo.clone(),
@@ -328,24 +343,27 @@ pub async fn to_git<E: Env, A: RepoApi>(
     Ok(report)
 }
 
-/// The target of `target`, made if nothing is at its path, its `HEAD` then on the branch of
-/// the ref `main` if `export` has it, else of its first ref; and whether it was made.
+/// Whether nothing is at `path`.
+async fn missing<E: Env>(env: &E, path: &std::path::Path) -> Result<bool, ExportError> {
+    let (fs, at) = (env.fs().clone(), path.to_path_buf());
+    match env.blocking(move || fs.metadata(&at)).await {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(ExportError::File {
+            path: path.to_path_buf(),
+            error,
+        }),
+    }
+}
+
+/// The repository of `target`; made first if `make`, bare, its `HEAD` on the branch of the
+/// ref `main` if `export` has it, else of its first ref.
 async fn open<E: Env>(
     env: &E,
     export: &Export,
     target: &GitTarget,
-) -> Result<(Target, bool), ExportError> {
-    let (fs, path) = (env.fs().clone(), target.path.clone());
-    let missing = match env.blocking(move || fs.metadata(&path)).await {
-        Ok(_) => false,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(error) => {
-            return Err(ExportError::File {
-                path: target.path.clone(),
-                error,
-            });
-        }
-    };
+    make: bool,
+) -> Result<Target, ExportError> {
     let initial = export
         .refs
         .iter()
@@ -354,7 +372,7 @@ async fn open<E: Env>(
         .map(|out| out.branch.as_bytes().to_vec());
     let (program, path) = (target.program.clone(), target.path.clone());
     Ok(env
-        .blocking(move || Target::open_or_make(&program, &path, missing, initial.as_deref()))
+        .blocking(move || Target::open_or_make(&program, &path, make, initial.as_deref()))
         .await?)
 }
 
