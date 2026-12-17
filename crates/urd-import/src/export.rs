@@ -87,6 +87,7 @@
 //!   (a content is read whole, as the interface gives it, and is at most 64 MiB).
 
 mod contents;
+pub mod exact;
 mod form;
 pub(crate) mod join;
 pub(crate) mod keys;
@@ -98,6 +99,7 @@ mod write;
 
 use std::fmt;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use urd_engine::{NoGitTree, RefName, RepoApi};
@@ -282,6 +284,35 @@ pub enum ExportError {
     },
     /// The stream could not be written.
     Write(WriteError),
+    /// The tree written of a changeset is not the tree the repository gives it
+    /// ([`RepoApi::git_tree`]): nothing was given to git.
+    TreeDiffers {
+        /// The changeset.
+        changeset: ChangesetId,
+        /// The id of the tree the repository gives it.
+        expected: Oid,
+        /// The id of the tree written.
+        written: Oid,
+    },
+    /// A process of git, in the repository written to, failed.
+    Git(crate::error::Error),
+    /// A file of the export could not be written or read.
+    File {
+        /// The file.
+        path: PathBuf,
+        /// The system's error.
+        error: std::io::Error,
+    },
+    /// After the export, a reference of the repository written to is not at the id the
+    /// export set it to.
+    Moved {
+        /// The whole name of the reference.
+        reference: Vec<u8>,
+        /// The id set.
+        expected: Oid,
+        /// The id it holds; `None` if it is not there.
+        found: Option<Oid>,
+    },
 }
 
 impl fmt::Display for ExportError {
@@ -309,6 +340,33 @@ impl fmt::Display for ExportError {
                 "{changeset}: a message or a signature longer than the stream holds"
             ),
             Self::Write(error) => write!(f, "the stream: {error}"),
+            Self::TreeDiffers {
+                changeset,
+                expected,
+                written,
+            } => write!(
+                f,
+                "{changeset}: the tree written of it, {written}, is not git's tree the \
+                 repository gives it, {expected}; nothing was given to git"
+            ),
+            Self::Git(error) => write!(f, "{error}"),
+            Self::File { path, error } => write!(f, "{}: {error}", path.display()),
+            Self::Moved {
+                reference,
+                expected,
+                found,
+            } => match found {
+                Some(found) => write!(
+                    f,
+                    "{} holds {found}, not {expected} as it was set to",
+                    reference.escape_ascii()
+                ),
+                None => write!(
+                    f,
+                    "{} is not there, though it was set to {expected}",
+                    reference.escape_ascii()
+                ),
+            },
         }
     }
 }
@@ -318,8 +376,16 @@ impl std::error::Error for ExportError {
         match self {
             Self::Api(error) => Some(error),
             Self::Write(error) => Some(error),
+            Self::Git(error) => Some(error),
+            Self::File { error, .. } => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<crate::error::Error> for ExportError {
+    fn from(error: crate::error::Error) -> Self {
+        Self::Git(error)
     }
 }
 

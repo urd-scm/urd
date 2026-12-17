@@ -29,125 +29,17 @@ mod exports;
 mod imports;
 mod support;
 
-use std::fmt::Write as _;
-use std::path::Path;
-
-use urd_git::oid::Oid;
 use urd_import::config::Config;
 use urd_import::export::Reason;
 
-use exports::{check_law, everything_as_in, fast_import, imported, references_of, stream_of};
+use exports::{
+    by_hand, check_law, everything_as_in, fast_import, imported, references_of, stream_of,
+};
 use support::Scratch;
 use support::maker::{Seen, make, references};
 
 /// How many histories are drawn.
 const SEEDS: u64 = 6;
-
-/// The tree, then the entries of the tree of `commit` in `repo`, recursively: mode, id and
-/// path.
-fn entries_of(scratch: &Scratch, repo: &Path, commit: Oid) -> Vec<(String, Oid, String)> {
-    let out = scratch.ok_in(
-        repo,
-        &["ls-tree", "-r", "--full-tree", &commit.to_string()],
-        b"",
-    );
-    String::from_utf8(out)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let (meta, path) = line.split_once('\t').unwrap();
-            let mut fields = meta.split(' ');
-            let mode = fields.next().unwrap().to_owned();
-            let _kind = fields.next();
-            let id = Oid::from_hex(fields.next().unwrap().as_bytes()).unwrap();
-            (mode, id, path.to_owned())
-        })
-        .collect()
-}
-
-/// A tree of `entries`, made by git from an index.
-fn tree_of(scratch: &Scratch, repo: &Path, entries: &[(String, Oid, String)]) -> Oid {
-    let index = scratch.path("export-index");
-    let _ = std::fs::remove_file(&index);
-    let mut lines = String::new();
-    for (mode, id, path) in entries {
-        writeln!(lines, "{mode} {id}\t{path}").unwrap();
-    }
-    let mut git = scratch.git();
-    git.env("GIT_DIR", repo)
-        .env("GIT_INDEX_FILE", &index)
-        .args(["update-index", "--index-info"])
-        .stdin(std::process::Stdio::piped());
-    let mut child = git.spawn().unwrap();
-    std::io::Write::write_all(&mut child.stdin.take().unwrap(), lines.as_bytes()).unwrap();
-    assert!(child.wait().unwrap().success());
-    let mut git = scratch.git();
-    git.env("GIT_DIR", repo)
-        .env("GIT_INDEX_FILE", &index)
-        .arg("write-tree");
-    let out = git.output().unwrap();
-    assert!(out.status.success());
-    Oid::from_hex(out.stdout.trim_ascii()).unwrap()
-}
-
-/// Writes the commit of `bytes` in `repo`, as it is.
-fn write_commit(scratch: &Scratch, repo: &Path, bytes: &[u8]) -> Oid {
-    let out = scratch.ok_in(
-        repo,
-        &[
-            "hash-object",
-            "-t",
-            "commit",
-            "-w",
-            "--literally",
-            "--stdin",
-        ],
-        bytes,
-    );
-    Oid::from_hex(out.trim_ascii()).unwrap()
-}
-
-/// Commits by hand on top of `last`: an author in the zone `-0000`, then a committer in
-/// it too, then a file renamed; the branch `by-hand` at the last.
-fn by_hand(scratch: &Scratch, repo: &Path, last: Oid) {
-    let entries = entries_of(scratch, repo, last);
-    let tree = tree_of(scratch, repo, &entries);
-    let first = write_commit(
-        scratch,
-        repo,
-        format!(
-            "tree {tree}\nparent {last}\nauthor A U Thor <a@example.com> 1500000000 -0000\ncommitter C O Mitter <c@example.com> 1500000100 +0200\n\nthe zone -0000\n"
-        )
-        .as_bytes(),
-    );
-    let second = write_commit(
-        scratch,
-        repo,
-        format!(
-            "tree {tree}\nparent {first}\nauthor A U Thor <a@example.com> 1500000200 -0000\ncommitter A U Thor <a@example.com> 1500000200 -0000\n\nboth in -0000\n"
-        )
-        .as_bytes(),
-    );
-    // A file renamed: the same blob at a new path.
-    let mut renamed = entries.clone();
-    if let Some(file) = renamed.iter_mut().find(|(mode, _, _)| mode == "100644") {
-        file.2 = format!("renamed/{}", file.2.replace('/', "-"));
-    }
-    let tree = tree_of(scratch, repo, &renamed);
-    let third = write_commit(
-        scratch,
-        repo,
-        format!(
-            "tree {tree}\nparent {second}\nauthor A U Thor <a@example.com> 1500000300 +0000\ncommitter A U Thor <a@example.com> 1500000300 +0000\n\na file renamed\n"
-        )
-        .as_bytes(),
-    );
-    scratch.ok_in(
-        repo,
-        &["update-ref", "refs/heads/by-hand", &third.to_string()],
-        b"",
-    );
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn git_makes_the_ids_the_report_predicts() {
