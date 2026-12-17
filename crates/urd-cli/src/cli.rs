@@ -90,8 +90,9 @@ pub enum Command {
     /// Import a history from another system, or check an import again
     #[command(after_help = IMPORT_EXAMPLE)]
     Import(ImportArgs),
-    /// Write refs and tags, and their history, as a stream that `git fast-import` reads
-    #[command(after_help = EXPORT_HELP)]
+    /// Write refs and tags, and their history, as a stream that `git fast-import` reads, or
+    /// to a repository of git as its own objects
+    #[command(after_help = EXPORT_HELP, args_conflicts_with_subcommands = true)]
     Export(ExportArgs),
     /// Print the version of urd
     Version,
@@ -363,15 +364,20 @@ pub struct VerifyGitArgs {
 const EXPORT_HELP: &str = "\
 The report comes first: which commits, refs and tags imported from git won't come back with
 the ids they had, and why. It goes to standard error, or with --json to standard output, the
-stream then going to a file. A stream is never written to a terminal.
+stream then going to a file. A stream is never written to a terminal. `urd export git PATH`
+writes git's own objects instead, every id as it was.
 
 Examples:
   urd export --output project.stream
-  urd export --ref main=master --exact | git -C ../copy fast-import";
+  urd export --ref main=master --exact | git -C ../copy fast-import
+  urd export git ../copy.git --ref main=master";
 
 /// The arguments of `urd export`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
 pub struct ExportArgs {
+    /// Where to export to, if not to a stream
+    #[command(subcommand)]
+    pub command: Option<ExportCommand>,
     /// Export this ref, as the branch BRANCH of git if given; given once or more, only the
     /// refs and tags given
     #[arg(long = "ref", value_name = "NAME[=BRANCH]", action = ArgAction::Append)]
@@ -397,6 +403,54 @@ pub struct ExportArgs {
     /// ancestors are written
     #[arg(long = "has", value_name = "CHANGESET=GIT-ID", action = ArgAction::Append)]
     pub has: Vec<String>,
+}
+
+/// The commands of `urd export`.
+#[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
+pub enum ExportCommand {
+    /// Write refs and tags, and their history, to a repository of git as its own objects:
+    /// every commit, tree, blob and tag at the id it had
+    #[command(after_help = EXPORT_GIT_HELP)]
+    Git(ExportGitArgs),
+}
+
+/// What the help of `urd export git` says after its options.
+const EXPORT_GIT_HELP: &str = "\
+Each commit, tree, blob and tag is written as git's own object, in a pack that git indexes,
+and each tree is checked first against git's tree of its changeset: a history imported from
+git comes back with every id it had. A changeset made in Urd has no id to keep: it becomes
+the commit its fields make. The refs and tags are set last, all at once, and read again.
+
+The repository is made bare if nothing is at PATH. What it has already is not written again:
+the commits its branches and tags hold that the source's map names, with their history, and
+any object it holds.
+
+Examples:
+  urd export git ../copy.git
+  urd export git ../copy.git --ref main=master --tag v1";
+
+/// The arguments of `urd export git`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct ExportGitArgs {
+    /// The repository of git: the top of its working directory, or a bare repository, made
+    /// bare if nothing is there
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+    /// Export this ref, as the branch BRANCH of git if given; given once or more, only the
+    /// refs and tags given
+    #[arg(long = "ref", value_name = "NAME[=BRANCH]", action = ArgAction::Append)]
+    pub refs: Vec<String>,
+    /// Export this tag; given once or more, only the refs and tags given
+    #[arg(long = "tag", value_name = "NAME", action = ArgAction::Append)]
+    pub tags: Vec<String>,
+    /// The repository has this changeset already, as the commit GIT-ID: neither it nor its
+    /// ancestors are written
+    #[arg(long = "has", value_name = "CHANGESET=GIT-ID", action = ArgAction::Append)]
+    pub has: Vec<String>,
+    /// The source whose map says which changesets the commits of the repository's branches
+    /// and tags are: they and their ancestors are not written
+    #[arg(long, value_name = "NAME", default_value = "git")]
+    pub source: String,
 }
 
 /// A number of readers: from 1 to 64.
