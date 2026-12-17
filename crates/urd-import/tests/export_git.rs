@@ -44,7 +44,7 @@ use urd_git::tree::{Entry, write};
 use urd_import::config::Config;
 use urd_import::convert;
 use urd_import::export::ExportError;
-use urd_import::export::exact::{GitTarget, to_git};
+use urd_import::export::exact::{GitTarget, Objects, PackWritten, to_git};
 use urd_meta::MemMeta;
 use urd_store::{MemObjects, ObjectBackend as _};
 
@@ -191,7 +191,7 @@ async fn what_the_stream_cant_carry_comes_back_exact() {
         &repo,
         &[(
             Kind::Tree,
-            tree(&[("100664", b"x", two), ("160000", b"sub", link)]),
+            tree(&[("160000", b"sub", link), ("100664", b"x", two)]),
         )],
     )[0];
     let trees = put(
@@ -346,6 +346,10 @@ async fn what_the_stream_cant_carry_comes_back_exact() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one target that lacks the objects, then one that has them"
+)]
 async fn entries_urd_cant_hold_are_written_when_urd_has_them_and_said_when_not() {
     let Some(scratch) = Scratch::new() else {
         return;
@@ -438,17 +442,33 @@ async fn entries_urd_cant_hold_are_written_when_urd_has_them_and_said_when_not()
     let (report, each) = to_git_of(&api, &export, &GitTarget::new(&having)).await;
     assert!(!report.created);
     assert!(report.missing.is_empty(), "{:?}", report.missing);
-    assert_eq!(report.found.trees + report.found.blobs, 3);
+    // The directory and the file Urd never had; not the empty tree, which is not asked.
+    assert_eq!(report.found.trees + report.found.blobs, 2);
     for commit in &each {
         assert_eq!(commit.original, Some(commit.id));
     }
     let after = objects_of(&scratch, &having);
-    for pack in check_packs(&scratch, &having) {
+    for pack in check_packs(&scratch, &having, &[]) {
         for (id, _) in pack {
             assert!(!before.contains_key(&id), "{id} was there already");
         }
     }
-    assert_eq!(after.len(), before.len() + 7, "{after:?}");
+    // Git says that it has the empty tree, which it makes of nothing, and `git fsck` wants
+    // it held: it is written.
+    assert_eq!(
+        (
+            report.written.commits,
+            report.written.trees,
+            report.written.blobs
+        ),
+        (2, 2, 1),
+        "{report:?}"
+    );
+    assert_eq!(
+        after.len() as u64,
+        before.len() as u64 + report.written.total(),
+        "{after:?}"
+    );
     assert!(fsck_strict(&scratch, &having) || !fsck_strict(&scratch, &repo));
 }
 
@@ -465,7 +485,7 @@ async fn changesets_made_in_urd_are_the_commits_git_commit_makes() {
         let (report, each) = to_git_of(&api, &export, &GitTarget::new(&target)).await;
         assert_eq!(report.commits.made, report.commits.exported);
         assert!(fsck_strict(&scratch, &target), "git finds nothing wrong");
-        check_packs(&scratch, &target);
+        check_packs(&scratch, &target, &[]);
         // The stream gives the same ids.
         let (_, stream_report, stream_each) = stream_of(&api, &export).await;
         let ids: BTreeMap<_, _> = each.iter().map(|c| (c.changeset, c.id)).collect();
@@ -539,15 +559,21 @@ async fn a_target_that_has_part_is_given_only_what_it_lacks() {
             assert_eq!(commit.original, Some(commit.id));
             assert!(!before.contains_key(&commit.id), "{commit:?} written again");
         }
+        // The empty tree is written by each export that names it: git says it has it,
+        // which it makes of nothing.
+        let empty = oid(Kind::Tree, b"").unwrap();
         for pack in pack_dir(&target) {
             if packs_before.contains(&pack) || pack.extension() != Some(OsStr::new("pack")) {
                 continue;
             }
             for (id, _) in exports::pack_objects(&scratch, &target, &pack) {
-                assert!(!before.contains_key(&id), "{id} written again");
+                assert!(
+                    !before.contains_key(&id) || id == empty,
+                    "{id} written again"
+                );
             }
         }
-        check_packs(&scratch, &target);
+        check_packs(&scratch, &target, &[empty]);
         assert_eq!(objects_of(&scratch, &target), objects_of(&scratch, &all));
         let mut target_refs = references_of(&scratch, &target);
         target_refs.retain(|name, _| !name.starts_with(b"refs/heads/old/"));
@@ -559,8 +585,8 @@ async fn a_target_that_has_part_is_given_only_what_it_lacks() {
 
         // Once more: nothing is written.
         let (again, _) = to_git_of(&api, &whole, &rest).await;
-        assert_eq!(again.written, Default::default(), "{again:?}");
-        assert!(again.packs.is_empty());
+        assert_eq!(again.written, Objects::default(), "{again:?}");
+        assert_eq!(again.packs, Vec::<PackWritten>::new());
         assert_eq!(objects_of(&scratch, &target), objects_of(&scratch, &all));
     }
 }
@@ -578,7 +604,7 @@ async fn packs_of_a_bounded_number_of_objects_hold_each_object_once() {
         let export = everything_as_in(&api, &repo).await;
         let target = scratch.path("target.git");
         let (report, each) =
-            to_git_of(&api, &export, &GitTarget::new(&target).with_pack_limit(40)).await;
+            to_git_of(&api, &export, &GitTarget::new(&target).with_pack_limit(20)).await;
         assert!(report.packs.len() > 2, "{:?}", report.packs);
         check_exact(&scratch, &repo, &target, &report, &each);
     }
