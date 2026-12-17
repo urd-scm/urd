@@ -47,7 +47,7 @@ Commands:
   refs     List the refs, each with its changeset
   tags     List the tags, each with its changeset, and who made an annotated one, when and why
   import   Import a history from another system, or check an import again
-  export   Write refs and tags, and their history, as a stream that `git fast-import` reads
+  export   Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects
   version  Print the version of urd
   help     Print the help of urd or of a command; with --json, the commands as data
 
@@ -191,7 +191,7 @@ const IMPORT_NODE: &str = concat!(
 );
 
 const EXPORT_NODE: &str = concat!(
-    r#"{"name":"export","about":"Write refs and tags, and their history, as a stream that `git fast-import` reads","options":["#,
+    r#"{"name":"export","about":"Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects","options":["#,
     r#"{"long":"ref","short":null,"value":"NAME[=BRANCH]","required":false,"repeats":true,"global":false,"help":"Export this ref, as the branch BRANCH of git if given; given once or more, only the refs and tags given"},"#,
     r#"{"long":"tag","short":null,"value":"NAME","required":false,"repeats":true,"global":false,"help":"Export this tag; given once or more, only the refs and tags given"},"#,
     r#"{"long":"output","short":"o","value":"FILE","required":false,"repeats":false,"global":false,"help":"Write the stream to FILE, instead of standard output"},"#,
@@ -199,7 +199,13 @@ const EXPORT_NODE: &str = concat!(
     r#"{"long":"exact","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Fail, before anything is written, if a commit, a ref or a tag would not come back with the id it had"},"#,
     r#"{"long":"report-file","short":null,"value":"FILE","required":false,"repeats":false,"global":false,"help":"Write each commit that would come back with another id to FILE, one JSON object a line"},"#,
     r#"{"long":"has","short":null,"value":"CHANGESET=GIT-ID","required":false,"repeats":true,"global":false,"help":"The target has this changeset already, as the commit GIT-ID: neither it nor its ancestors are written"}],"#,
-    r#""arguments":[],"commands":[]}"#,
+    r#""arguments":[],"commands":["#,
+    r#"{"name":"git","about":"Write refs and tags, and their history, to a repository of git as its own objects: every commit, tree, blob and tag at the id it had","options":["#,
+    r#"{"long":"ref","short":null,"value":"NAME[=BRANCH]","required":false,"repeats":true,"global":false,"help":"Export this ref, as the branch BRANCH of git if given; given once or more, only the refs and tags given"},"#,
+    r#"{"long":"tag","short":null,"value":"NAME","required":false,"repeats":true,"global":false,"help":"Export this tag; given once or more, only the refs and tags given"},"#,
+    r#"{"long":"has","short":null,"value":"CHANGESET=GIT-ID","required":false,"repeats":true,"global":false,"help":"The repository has this changeset already, as the commit GIT-ID: neither it nor its ancestors are written"},"#,
+    r#"{"long":"source","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The source whose map says which changesets the commits of the repository's branches and tags are: they and their ancestors are not written"}],"#,
+    r#""arguments":[{"name":"PATH","required":true,"repeats":false,"help":"The repository of git: the top of its working directory, or a bare repository, made bare if nothing is there"}],"commands":[]}]}"#,
 );
 
 const VERSION_NODE: &str = r#"{"name":"version","about":"Print the version of urd","options":[],"arguments":[],"commands":[]}"#;

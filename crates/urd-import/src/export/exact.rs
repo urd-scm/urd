@@ -5,10 +5,10 @@
 //! The stream ([`export`](super::export)) can't give back every id: it has no command for
 //! some headers, and writes some modes otherwise. [`to_git`] writes the objects themselves:
 //!
-//! - **commits** as [`convert::git_commit`](crate::convert::git_commit) writes them back,
-//!   with their tree and their parents' ids, from the bytes kept whole when they were; a
-//!   changeset made in Urd as `git_commit` makes it of its fields, or, where it holds a
-//!   person no line of git can (a `<` in a name), as the stream writes it;
+//! - **commits** as [`convert::git_commit`] writes them back, with their tree and their
+//!   parents' ids, from the bytes kept whole when they were; a changeset made in Urd as
+//!   `git_commit` makes it of its fields, or, where it holds a person no line of git can (a
+//!   `<` in a name), as the stream writes it;
 //! - **trees** from Urd's trees with what each changeset keeps outside them (entries Urd
 //!   can't hold, gitlinks, modes as git wrote them), as `git-tree-id` hashes them: the tree
 //!   of each changeset is checked against the id the repository gives
