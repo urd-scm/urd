@@ -303,7 +303,7 @@ async fn run<E: Env>(
     context: &mut Context<E>,
     mut target: Target<'_>,
 ) -> Result<Outcome, Stop> {
-    let chosen = Chosen::of(args)?;
+    let chosen = Chosen::of(&args.refs, &args.tags, &args.has)?;
     let location = context.repository().await?;
     let env = context.env().clone();
     let report_file = args
@@ -355,7 +355,7 @@ async fn run<E: Env>(
 }
 
 /// Why an attempt stopped.
-enum Attempt {
+pub(crate) enum Attempt {
     /// The repository, open for reading only, refused to store a value derived on the way,
     /// before any byte was written: open it for writing, and attempt again.
     ReadOnly,
@@ -370,19 +370,20 @@ impl From<Failure> for Attempt {
 }
 
 /// What the command line chose, read and checked before the repository is opened.
-struct Chosen {
+pub(crate) struct Chosen {
     refs: Vec<(RefName, Option<urd_git::stream::RefName>)>,
     tags: Vec<RefName>,
     has: Vec<(String, Oid)>,
 }
 
 impl Chosen {
-    /// What `args` choose.
+    /// What the options `--ref`, `--tag` and `--has` given `refs`, `tags` and `has`
+    /// choose.
     ///
     /// # Errors
     ///
     /// `usage` for a name that is no name, and a `--has` that does not read.
-    fn of(args: &ExportArgs) -> Result<Self, Failure> {
+    pub(crate) fn of(refs: &[String], tags: &[String], has: &[String]) -> Result<Self, Failure> {
         let ref_name = |text: &str, option: &str, value: &str| {
             RefName::new(text).map_err(|error| {
                 usage(
@@ -392,8 +393,8 @@ impl Chosen {
                 )
             })
         };
-        let mut refs = Vec::new();
-        for value in &args.refs {
+        let mut chosen_refs = Vec::new();
+        for value in refs {
             // A name of Urd holds no `=`, and a branch of git may: the first `=` ends the
             // name.
             let (name, branch) = match value.split_once('=') {
@@ -411,15 +412,14 @@ impl Chosen {
                     })
                 })
                 .transpose()?;
-            refs.push((ref_name(name, "--ref", value)?, branch));
+            chosen_refs.push((ref_name(name, "--ref", value)?, branch));
         }
-        let tags = args
-            .tags
+        let tags = tags
             .iter()
             .map(|tag| ref_name(tag, "--tag", tag))
             .collect::<Result<_, _>>()?;
-        let mut has = Vec::new();
-        for value in &args.has {
+        let mut chosen_has = Vec::new();
+        for value in has {
             let Some((revision, id)) = value.rsplit_once('=') else {
                 return Err(usage(
                     format!("`{value}` is not CHANGESET=GIT-ID"),
@@ -434,13 +434,21 @@ impl Chosen {
                     value,
                 )
             })?;
-            has.push((revision.to_owned(), id));
+            chosen_has.push((revision.to_owned(), id));
         }
-        Ok(Self { refs, tags, has })
+        Ok(Self {
+            refs: chosen_refs,
+            tags,
+            has: chosen_has,
+        })
     }
 
     /// The export chosen: every ref and tag of `api` if none was named.
-    async fn export<A: RepoApi>(&self, api: &A, location: &Location) -> Result<Export, Attempt> {
+    pub(crate) async fn export<A: RepoApi>(
+        &self,
+        api: &A,
+        location: &Location,
+    ) -> Result<Export, Attempt> {
         let mut export = if self.refs.is_empty() && self.tags.is_empty() {
             Export::everything(api)
                 .await
@@ -792,7 +800,7 @@ fn document_of(exported: &Exported, output: Option<PathBuf>) -> ExportDocument {
 
 /// What a failure of a call of the repository at `location` is: a refusal to write in a
 /// repository opened for reading is a sign to attempt again for writing.
-fn api_failure(error: &urd_engine::Error, location: &Location) -> Attempt {
+pub(crate) fn api_failure(error: &urd_engine::Error, location: &Location) -> Attempt {
     if refused_read_only(error) {
         Attempt::ReadOnly
     } else {
@@ -801,7 +809,7 @@ fn api_failure(error: &urd_engine::Error, location: &Location) -> Attempt {
 }
 
 /// What a failure of the export from the repository at `location` is.
-fn export_failure(error: ExportError, location: &Location) -> Attempt {
+pub(crate) fn export_failure(error: ExportError, location: &Location) -> Attempt {
     let export_failed = |message: String, problem: &'static str, changeset: Option<String>| {
         Failure::new(message, None, Details::ExportFailed { problem, changeset })
     };
@@ -856,7 +864,7 @@ fn export_failure(error: ExportError, location: &Location) -> Attempt {
 }
 
 /// The failure of a ref or a tag, `kind`, that is not there.
-fn no_such(name: &RefName, kind: &'static str) -> Failure {
+pub(crate) fn no_such(name: &RefName, kind: &'static str) -> Failure {
     Failure::new(
         format!("there is no {kind} {name}"),
         None,
