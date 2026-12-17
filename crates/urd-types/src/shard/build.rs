@@ -29,8 +29,16 @@ use std::mem;
 use super::{BuildError, Cutter, EntryOf, Map, NewObject, Params, write_node};
 use crate::object::ObjectType;
 
-/// An item that comes to a level.
-enum Item<'a, M: Map> {
+/// An item that comes to a level, and what the hash test of the cut rule says of its key at
+/// that level, if a run of the rule over the same key at the same level found it before: an
+/// update gives the items of the nodes it read with what decoding them found.
+struct Item<'a, M: Map> {
+    what: What<'a, M>,
+    tested: Option<bool>,
+}
+
+/// What an item is.
+enum What<'a, M: Map> {
     /// An entry, with its size, and its encoding when it was written before.
     Entry {
         key: &'a M::Key,
@@ -44,54 +52,65 @@ enum Item<'a, M: Map> {
 
 impl<'a, M: Map> Item<'a, M> {
     /// An entry of `size` bytes, not written yet.
-    fn entry(key: &'a M::Key, value: &'a M::Value, size: usize) -> Self {
-        Self::Entry {
-            key,
-            value,
-            size,
-            written: None,
+    fn entry(key: &'a M::Key, value: &'a M::Value, size: usize, tested: Option<bool>) -> Self {
+        Self {
+            what: What::Entry {
+                key,
+                value,
+                size,
+                written: None,
+            },
+            tested,
+        }
+    }
+
+    /// A pointer.
+    fn pointer(pointer: &'a M::Pointer, tested: Option<bool>) -> Self {
+        Self {
+            what: What::Pointer(pointer),
+            tested,
         }
     }
 
     /// The key of the item.
     fn key(&self) -> &M::Key {
-        match self {
-            Self::Entry { key, .. } => key,
-            Self::Pointer(pointer) => M::first(pointer),
+        match self.what {
+            What::Entry { key, .. } => key,
+            What::Pointer(pointer) => M::first(pointer),
         }
     }
 
     /// The size of the item: the length of its encoding.
     fn size(&self) -> usize {
-        match self {
-            Self::Entry { size, .. } => *size,
-            Self::Pointer(pointer) => M::pointer_size(pointer),
+        match self.what {
+            What::Entry { size, .. } => size,
+            What::Pointer(pointer) => M::pointer_size(pointer),
         }
     }
 
     /// The totals of the entries below the item, or of the entry, and the sum of their
     /// sizes, or the size of the entry.
     fn totals(&self) -> (M::Totals, u64) {
-        match self {
-            Self::Entry { value, size, .. } => (M::entry_totals(value), *size as u64),
-            Self::Pointer(pointer) => (M::totals(pointer), M::entries_size(pointer)),
+        match self.what {
+            What::Entry { value, size, .. } => (M::entry_totals(value), size as u64),
+            What::Pointer(pointer) => (M::totals(pointer), M::entries_size(pointer)),
         }
     }
 
     /// Writes the encoding of the item after what `out` holds.
     fn write(&self, out: &mut Vec<u8>) {
-        match self {
-            Self::Entry {
+        match self.what {
+            What::Entry {
                 written: Some(bytes),
                 ..
             } => out.extend_from_slice(bytes),
-            Self::Entry {
+            What::Entry {
                 key,
                 value,
                 written: None,
                 ..
             } => M::write_entry(out, key, value),
-            Self::Pointer(pointer) => M::write_pointer(out, pointer),
+            What::Pointer(pointer) => M::write_pointer(out, pointer),
         }
     }
 }
@@ -151,11 +170,19 @@ impl<M: Map> Made<M> {
 pub(crate) trait Kept<M: Map> {
     /// The pointer to the node.
     fn pointer(&self) -> &M::Pointer;
+
+    /// What the hash test of the cut rule says of the pointer's key at the level of the
+    /// pointer, if reading the old node that holds it found it.
+    fn tested(&self) -> Option<bool>;
 }
 
 /// A fresh build keeps no node.
 impl<M: Map> Kept<M> for Infallible {
     fn pointer(&self) -> &M::Pointer {
+        match *self {}
+    }
+
+    fn tested(&self) -> Option<bool> {
         match *self {}
     }
 }
@@ -273,6 +300,17 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
 
     /// Adds the next entry.
     pub(crate) fn push(&mut self, key: M::Key, value: M::Value) -> Result<(), BuildError> {
+        self.push_tested(key, value, None)
+    }
+
+    /// Adds the next entry, with what the hash test of the cut rule says of its key at level
+    /// 0 if that is known.
+    pub(crate) fn push_tested(
+        &mut self,
+        key: M::Key,
+        value: M::Value,
+        tested: Option<bool>,
+    ) -> Result<(), BuildError> {
         let size = self.admit(&key, &value)?;
         match &mut self.flat {
             Some(flat) => {
@@ -280,7 +318,7 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
                 flat.entries.push((key, value));
                 self.overflow()
             }
-            None => self.push_item(0, &Item::entry(&key, &value, size)),
+            None => self.push_item(0, &Item::entry(&key, &value, size, tested)),
         }
     }
 
@@ -295,7 +333,7 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
                 flat.entries.push((key.clone(), value.clone()));
                 self.overflow()
             }
-            None => self.push_item(0, &Item::entry(key, value, size)),
+            None => self.push_item(0, &Item::entry(key, value, size, None)),
         }
     }
 
@@ -332,15 +370,13 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
             let size = M::entry_size(key, value);
             let written = bytes.get(at..at + size);
             at += size;
-            self.push_item(
-                0,
-                &Item::Entry {
-                    key,
-                    value,
-                    size,
-                    written,
-                },
-            )?;
+            let what = What::Entry {
+                key,
+                value,
+                size,
+                written,
+            };
+            self.push_item(0, &Item { what, tested: None })?;
         }
         Ok(())
     }
@@ -368,9 +404,9 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
             self.close(level, node)?;
         }
         let current = &mut self.levels[level];
-        let ends = current
+        let (ends, _) = current
             .cutter
-            .push(M::key_bytes(item.key()), item.size())
+            .push_known(M::key_bytes(item.key()), item.size(), item.tested)
             .map_err(BuildError::Item)?;
         match &mut current.open {
             Some(open) => open.add(item),
@@ -447,11 +483,11 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
         match node {
             Closed::Made(made) => {
                 let pointer = self.store(level, made);
-                self.push_item(level + 1, &Item::Pointer(&pointer))
+                self.push_item(level + 1, &Item::pointer(&pointer, None))
             }
             Closed::Kept(node) => {
                 self.levels[level].stored = true;
-                self.push_item(level + 1, &Item::Pointer(node.pointer()))
+                self.push_item(level + 1, &Item::pointer(node.pointer(), node.tested()))
             }
         }
     }

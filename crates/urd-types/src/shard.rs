@@ -586,18 +586,34 @@ impl Cutter {
     /// `size` is over the [largest item](MapKind::largest_item), [`ShardError::KeyTooLong`]
     /// if the key is longer than [`MAX_KEY_LEN`]. The item is then not counted.
     pub fn push(&mut self, key: &[u8], size: usize) -> Result<bool, ShardError> {
+        self.push_known(key, size, None).map(|(ends, _)| ends)
+    }
+
+    /// [`push`](Self::push), given what the hash test says of `key` at this level if it is
+    /// known: an earlier run of the rule over the same key at the same level, with the same
+    /// constants, ran it. Gives also what the test said, if the rule needed it here, so that a
+    /// later run need not run it again.
+    pub(crate) fn push_known(
+        &mut self,
+        key: &[u8],
+        size: usize,
+        known: Option<bool>,
+    ) -> Result<(bool, Option<bool>), ShardError> {
         let threshold = self.params.check_item(key, size)?;
         self.size += size;
         self.count += 1;
         let forced = self.size > self.params.limit - self.params.largest_item;
+        let mut tested = None;
         let ends = forced
-            || (self.size >= self.params.minimum
-                && (self.level == 0 || self.count >= 2)
-                && boundary_hash(self.level, key) < threshold);
+            || (self.size >= self.params.minimum && (self.level == 0 || self.count >= 2) && {
+                let passes = known.unwrap_or_else(|| boundary_hash(self.level, key) < threshold);
+                tested = Some(passes);
+                passes
+            });
         if ends {
             self.restart();
         }
-        Ok(ends)
+        Ok((ends, tested))
     }
 
     /// Starts again at the start of a node.

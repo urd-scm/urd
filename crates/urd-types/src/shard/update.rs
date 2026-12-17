@@ -16,17 +16,28 @@
 //! is flat, and an edit that removes a key the map does not have fails the whole update; so
 //! nothing reaches the sink of a failed update.
 //!
-//! The entries of the nodes read go to the builder as they were decoded, owned: none is
-//! copied, and their names or paths, checked when they were read, are not checked again.
-//! The edits go to it by reference. The size of each entry an edit replaces, removes or puts
-//! is computed from its parts, never measured by encoding it.
+//! **What is not done again.** Of the items of the nodes it reads, the update reuses what is
+//! known of them:
+//!
+//! - a flat map that stays flat is not built again: its object is the old one's bytes with
+//!   the edits applied, each run of old entries between two edits copied as it is, so no old
+//!   entry is written or measured again;
+//! - otherwise the entries of the nodes read go to the builder as they were decoded, owned:
+//!   none is copied, and their names or paths, checked when they were read, are not checked
+//!   again. The edits go to it by reference;
+//! - what the hash test of the cut rule said of each item of a node read, where decoding ran
+//!   it, goes with the item to the builder, which does not run it again: the test depends on
+//!   the key, its level and the constants alone, the same in the old layout and the new;
+//! - the size of each entry an edit replaces, removes or puts is computed from its parts,
+//!   never measured by encoding it.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 
-use super::read::{AsyncWalk, Place, descend, load_root};
+use super::read::{AsyncWalk, Place, descend, descend_decoded, load_root_decoded};
 use super::{
-    BuildError, Builder, Built, EntryOf, Fetch, Kept, Map, NewObject, Node, Params, ReadError, Top,
-    UpdateError, entries_size, pointers_node, write_node,
+    BuildError, Builder, Built, Decoded, EntryOf, Fetch, Kept, Map, NewObject, Node, Params,
+    ReadError, Top, UpdateError, entries_size, pointers_node, write_node,
 };
 use crate::Hash;
 use crate::shard::LayoutError;
@@ -52,7 +63,7 @@ pub(crate) async fn update<M: Map, F: Fetch>(
     fetch: &mut F,
 ) -> Result<Updated, UpdateError<F::Error>> {
     check_edits::<M, F::Error>(params, &edits)?;
-    let node = load_root::<M, F>(params, root, fetch).await?;
+    let (bytes, decoded) = load_root_decoded::<M, F>(params, root, fetch).await?;
     if edits.is_empty() {
         return Ok(Updated {
             root,
@@ -68,10 +79,19 @@ pub(crate) async fn update<M: Map, F: Fetch>(
         removed: 0,
         added: 0,
     };
+    let Decoded {
+        node,
+        sizes,
+        items,
+        tested,
+        ..
+    } = decoded;
     match node {
-        // A flat map is one object, read already: build the new one from all its entries.
-        Node::Entries(entries) => update.build(entries),
-        Node::Pointers(level, pointers) => update.sharded(root, level.get(), pointers).await,
+        // A flat map is one object, read already: the new one is made from its bytes.
+        Node::Entries(entries) => update.splice(entries, &bytes, &sizes, items),
+        Node::Pointers(level, pointers) => {
+            update.sharded(root, level.get(), pointers, tested).await
+        }
     }
 }
 
@@ -116,11 +136,18 @@ struct Whole<M: Map> {
     last: bool,
     /// The first key of the next node of its level in the old layout, if any.
     upper: Option<M::Key>,
+    /// What the hash test of the cut rule said of the pointer's key, at the level of the node
+    /// that holds it, if decoding that node ran it.
+    tested: Option<bool>,
 }
 
 impl<M: Map> Kept<M> for Whole<M> {
     fn pointer(&self) -> &M::Pointer {
         &self.pointer
+    }
+
+    fn tested(&self) -> Option<bool> {
+        self.tested
     }
 }
 
@@ -128,6 +155,8 @@ impl<M: Map> Kept<M> for Whole<M> {
 struct Frame<M: Map> {
     level: u8,
     pointers: Vec<M::Pointer>,
+    /// What the hash test said of each pointer, where decoding the node ran it.
+    tested: Vec<Option<bool>>,
     /// The next pointer to follow.
     next: usize,
     /// Whether the node is the last of its level.
@@ -163,10 +192,12 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
     }
 
     /// Gives `builder` the entries of an old node of level 0, with the edits that come
-    /// before `upper` applied, in order.
+    /// before `upper` applied, in order. `tested` says what the hash test said of each old
+    /// entry, where decoding its node ran it.
     fn merge<S: FnMut(NewObject), K: Kept<M>>(
         &mut self,
         entries: Vec<EntryOf<M>>,
+        tested: &[Option<bool>],
         upper: Option<&M::Key>,
         builder: &mut Builder<M, S, K>,
     ) -> Result<(), UpdateError<F::Error>> {
@@ -177,23 +208,28 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
             added,
             ..
         } = self;
-        let mut old = entries.into_iter().peekable();
+        let mut old = entries
+            .into_iter()
+            .enumerate()
+            .map(|(i, entry)| (entry, tested.get(i).copied().flatten()))
+            .peekable();
         loop {
             let edit = edits
                 .get(*next)
                 .filter(|(key, _)| upper.is_none_or(|upper| key < upper));
             // An old entry before the next edit goes as it is.
-            if let Some((key, value)) =
-                old.next_if(|(old_key, _)| edit.is_none_or(|(key, _)| old_key < key))
+            if let Some(((key, value), test)) =
+                old.next_if(|((old_key, _), _)| edit.is_none_or(|(key, _)| old_key < key))
             {
-                builder.push(key, value).map_err(rebuild)?;
+                builder.push_tested(key, value, test).map_err(rebuild)?;
                 continue;
             }
             let Some((key, value)) = edit else {
                 return Ok(());
             };
             *next += 1;
-            if let Some((old_key, old_value)) = old.next_if(|(old_key, _)| old_key == key) {
+            if let Some(((old_key, old_value), _)) = old.next_if(|((old_key, _), _)| old_key == key)
+            {
                 *removed = removed.saturating_add(entry_size::<M>(&old_key, &old_value));
             } else if value.is_none() {
                 return Err(UpdateError::Absent {
@@ -207,13 +243,97 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
         }
     }
 
+    /// Updates a flat map, read whole: `entries`, read from the object `bytes`, where they
+    /// are written one after the other in `items`, each of the size `sizes` gives.
+    ///
+    /// If the new map is flat too, its object is the old one with the edits applied: each run
+    /// of old entries between two edits is copied as its bytes are, and only the entries the
+    /// edits put are written. The new map is flat exactly when the sizes of its entries sum to
+    /// at most the limit, which the sizes of the old entries and of the edits tell. Else it is
+    /// built from all its entries.
+    fn splice(
+        &mut self,
+        entries: Vec<EntryOf<M>>,
+        bytes: &[u8],
+        sizes: &[usize],
+        items: Range<usize>,
+    ) -> Result<Updated, UpdateError<F::Error>> {
+        // Where each edit falls: the old entry it replaces or removes, or before which it
+        // puts one. The edits come in order, so each search starts where the last ended.
+        let mut places = Vec::with_capacity(self.edits.len());
+        let (mut size, mut count) = (items.len(), entries.len());
+        let mut at = 0;
+        for (key, value) in &self.edits {
+            at += entries[at..].partition_point(|(old, _)| old < key);
+            let replaces = entries.get(at).is_some_and(|(old, _)| old == key);
+            if replaces {
+                size = size.saturating_sub(sizes.get(at).copied().unwrap_or(0));
+                count -= 1;
+            } else if value.is_none() {
+                return Err(UpdateError::Absent {
+                    key: key.to_string(),
+                });
+            }
+            if let Some(value) = value {
+                size = size.saturating_add(M::entry_size(key, value));
+                count += 1;
+            }
+            places.push((at, replaces));
+        }
+        if size > self.params.limit {
+            return self.build(entries);
+        }
+        // The runs of old entries kept between the edits, as their bytes are.
+        let mut runs = Vec::with_capacity(places.len() + 1);
+        let (mut from, mut start) = (0, items.start);
+        for &(at, replaces) in &places {
+            let end = start + sizes.get(from..at).map_or(0, |run| run.iter().sum());
+            runs.push(bytes.get(start..end).ok_or_else(|| self.lost())?);
+            (from, start) = if replaces {
+                (at + 1, end + sizes.get(at).copied().unwrap_or(0))
+            } else {
+                (at, end)
+            };
+        }
+        runs.push(bytes.get(start..items.end).ok_or_else(|| self.lost())?);
+        let root = write_node(M::ROOT_TYPE, 0, count, size, |out| {
+            let mut runs = runs.iter();
+            for (key, value) in &self.edits {
+                if let Some(run) = runs.next() {
+                    out.extend_from_slice(run);
+                }
+                if let Some(value) = value {
+                    M::write_entry(out, key, value);
+                }
+            }
+            for run in runs {
+                out.extend_from_slice(run);
+            }
+        });
+        Ok(self.updated(Vec::new(), root))
+    }
+
+    /// The error of a flat map whose sizes, as decoding measured them, are not where its
+    /// entries are: decoding can't give one.
+    fn lost(&self) -> UpdateError<F::Error> {
+        let root = self
+            .read
+            .first()
+            .copied()
+            .unwrap_or(Hash::from_bytes([0; 32]));
+        UpdateError::Read(ReadError::Layout {
+            hash: root,
+            error: LayoutError::Totals,
+        })
+    }
+
     /// Builds the new map from scratch, from all the old entries: for a map small enough to
     /// read whole.
     fn build(&mut self, entries: Vec<EntryOf<M>>) -> Result<Updated, UpdateError<F::Error>> {
         self.next = 0;
         let mut made = Vec::new();
         let mut builder = Builder::<M, _>::new(self.params, |object| made.push(object));
-        self.merge(entries, None, &mut builder)?;
+        self.merge(entries, &[], None, &mut builder)?;
         let (built, _) = builder.finish().map_err(rebuild)?;
         let root = match built {
             Built::Flat { entries, bytes } => {
@@ -226,12 +346,14 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
         Ok(self.updated(made, root))
     }
 
-    /// Updates a sharded map whose root, of level `level`, holds `pointers`.
+    /// Updates a sharded map whose root, of level `level`, holds `pointers`, of which
+    /// `tested` says what the hash test said where decoding the root ran it.
     async fn sharded(
         &mut self,
         root: Hash,
         level: u8,
         pointers: Vec<M::Pointer>,
+        tested: Vec<Option<bool>>,
     ) -> Result<Updated, UpdateError<F::Error>> {
         let old_size = entries_size::<M>(&pointers);
         let mut made = Vec::new();
@@ -240,6 +362,7 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
         let mut stack = vec![Frame::<M> {
             level,
             pointers,
+            tested,
             next: 0,
             last: true,
             upper: None,
@@ -249,6 +372,7 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
                 stack.pop();
                 continue;
             };
+            let tested = frame.tested.get(frame.next).copied().flatten();
             frame.next += 1;
             let parent_level = frame.level;
             let last = frame.last && frame.next == frame.pointers.len();
@@ -263,6 +387,7 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
                 parent_level,
                 last,
                 upper,
+                tested,
             };
             // A node no edit falls in, offered whole; read if refused.
             let whole = if self.edit_before(whole.upper.as_ref()) {
@@ -278,15 +403,17 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
                 last,
                 upper: whole.upper.as_ref(),
             };
-            let node = descend::<M, F>(self.params, self.fetch, &whole.pointer, &place).await?;
+            let Decoded { node, tested, .. } =
+                descend_decoded::<M, F>(self.params, self.fetch, &whole.pointer, &place).await?;
             self.read.insert(M::id(&whole.pointer));
             match node {
                 Node::Entries(entries) => {
-                    self.merge(entries, whole.upper.as_ref(), &mut builder)?;
+                    self.merge(entries, &tested, whole.upper.as_ref(), &mut builder)?;
                 }
                 Node::Pointers(level, pointers) => stack.push(Frame {
                     level: level.get(),
                     pointers,
+                    tested,
                     next: 0,
                     last,
                     upper: whole.upper,
@@ -339,6 +466,7 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
             mut parent_level,
             last,
             upper,
+            ..
         } = whole;
         loop {
             let place = Place {
