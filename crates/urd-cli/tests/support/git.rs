@@ -172,6 +172,17 @@ pub fn init(scratch: &Path, name: &str) -> Repo {
     Repo { dir, ..repo }
 }
 
+/// The repository of git at `dir`, made by another than these helpers, git run on it with
+/// the configuration of `scratch`.
+pub fn at(scratch: &Path, dir: &Path) -> Repo {
+    std::fs::write(scratch.join("gitconfig"), b"").unwrap();
+    Repo {
+        scratch: scratch.to_path_buf(),
+        dir: dir.to_path_buf(),
+        time: Cell::new(1_600_000_000),
+    }
+}
+
 /// A new bare repository of git, `name` under `scratch`.
 pub fn init_bare(scratch: &Path, name: &str) -> Repo {
     std::fs::write(scratch.join("gitconfig"), b"").unwrap();
