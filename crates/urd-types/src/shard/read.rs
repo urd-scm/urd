@@ -62,6 +62,15 @@ pub(crate) async fn load_root<M: Map, F: Fetch>(
     root: Hash,
     fetch: &mut F,
 ) -> Result<Node<M>, FetchError<F::Error>> {
+    Ok(load_root_decoded(params, root, fetch).await?.1.node)
+}
+
+/// [`load_root`], giving the bytes of the root and all that decoding them showed.
+pub(crate) async fn load_root_decoded<M: Map, F: Fetch>(
+    params: Params,
+    root: Hash,
+    fetch: &mut F,
+) -> Result<(Vec<u8>, Decoded<M>), FetchError<F::Error>> {
     let bytes = fetch_object(fetch, root, M::ROOT_TYPE).await?;
     let decoded =
         M::decode_root(&bytes, params).map_err(|error| ReadError::Object { hash: root, error })?;
@@ -74,7 +83,7 @@ pub(crate) async fn load_root<M: Map, F: Fetch>(
         Node::Pointers(..) if !M::FLAT_ROOT && decoded.entries_size <= params.limit as u64 => {
             wrong(LayoutError::Flat)
         }
-        Node::Entries(_) | Node::Pointers(..) => Ok(decoded.node),
+        Node::Entries(_) | Node::Pointers(..) => Ok((bytes, decoded)),
     }
 }
 
@@ -95,13 +104,27 @@ pub(crate) async fn descend<M: Map, F: Fetch>(
     pointer: &M::Pointer,
     place: &Place<'_, M::Key>,
 ) -> Result<Node<M>, FetchError<F::Error>> {
+    Ok(descend_decoded(params, fetch, pointer, place).await?.node)
+}
+
+/// [`descend`], giving all that decoding the node showed.
+pub(crate) async fn descend_decoded<M: Map, F: Fetch>(
+    params: Params,
+    fetch: &mut F,
+    pointer: &M::Pointer,
+    place: &Place<'_, M::Key>,
+) -> Result<Decoded<M>, FetchError<F::Error>> {
     let hash = M::id(pointer);
     let bytes = fetch_object(fetch, hash, M::SHARD_TYPE).await?;
+    let decoded =
+        M::decode_shard(&bytes, params).map_err(|error| ReadError::Object { hash, error })?;
     let Decoded {
         node,
         entries_size,
         closed,
-    } = M::decode_shard(&bytes, params).map_err(|error| ReadError::Object { hash, error })?;
+        ..
+    } = &decoded;
+    let (entries_size, closed) = (*entries_size, *closed);
     let wrong = |error| Err(ReadError::Layout { hash, error }.into());
 
     // A node with pointers has a level of at least 1.
@@ -128,7 +151,7 @@ pub(crate) async fn descend<M: Map, F: Fetch>(
     {
         return wrong(LayoutError::OutOfOrder);
     }
-    Ok(node)
+    Ok(decoded)
 }
 
 /// Finds the entry `key` of the map whose root is `root`, reading one node per level and

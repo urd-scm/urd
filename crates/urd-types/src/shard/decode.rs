@@ -14,6 +14,11 @@
 //! canonical item is the bytes it was read from: the decoder measures each by how far the
 //! reader moved. The cut rule, the limit, and the size of the entries a node holds use those.
 //!
+//! **What an update reuses.** The decoder gives, besides the node, the size of each item,
+//! where the items lie in the bytes, and what the hash test of the cut rule said of each item
+//! where checking the cuts ran it: an update that makes a node again from the items it read
+//! copies their bytes or reuses those tests instead of doing the work again.
+//!
 //! **The level comes last.** A node is the map `{0: [items], 1: level}`: its items are read
 //! before its level. So an item is read by its own shape, as an entry or a pointer, which
 //! each map tells apart by its first elements; the first item says which the node holds.
@@ -22,6 +27,7 @@
 //! runs over the keys and sizes once the items are read.
 
 use std::num::NonZeroU8;
+use std::ops::Range;
 
 use super::{Cutter, EntryOf, ITEMS, LEVEL, Map, Node, Params, Role, ShardError, entries_size};
 use crate::cbor::{DecodeError, Reader};
@@ -46,6 +52,16 @@ pub(crate) struct Decoded<M: Map> {
     /// Whether the cut rule ends the node at its last item, as it ends every node but the
     /// last of its level. A flat map is not cut: for it, `false`.
     pub(crate) closed: bool,
+    /// The size of each item, in order: the length of the bytes it was read from.
+    pub(crate) sizes: Vec<usize>,
+    /// Where the items are in the object's bytes, one after the other: from the first byte
+    /// of the first to the last byte of the last. Empty for a node with no item.
+    pub(crate) items: Range<usize>,
+    /// What the hash test of the cut rule said of each item, in order, where checking the
+    /// node's cuts ran it; `None` where the rule ended the node or not without it, and for
+    /// every item of a flat map, which is not cut. An update that makes the node again from
+    /// the same items need not run it again.
+    pub(crate) tested: Vec<Option<bool>>,
 }
 
 /// Decodes the node of type `ty` whose bytes are `bytes`, alone, and checks the rules of one
@@ -61,7 +77,10 @@ pub(crate) fn decode<M: Map>(
     params: Params,
     flat_root: bool,
 ) -> Result<Decoded<M>, ObjectError> {
-    let mut reader = Reader::new(object::payload(bytes, ty)?);
+    let payload = object::payload(bytes, ty)?;
+    // Where the payload starts in the bytes: the place of an item there is its place in them.
+    let envelope = bytes.len() - payload.len();
+    let mut reader = Reader::new(payload);
     let mut items = Items::<M>::default();
     let mut level = None;
     let fields = schema::read_map(&mut reader, what)?;
@@ -70,7 +89,7 @@ pub(crate) fn decode<M: Map>(
         let key = schema::read_key(&mut reader, previous)?;
         previous = Some(key);
         match key {
-            ITEMS => items.read(&mut reader, what)?,
+            ITEMS => items.read(&mut reader, payload.len(), what)?,
             LEVEL => level = Some(read_level(&mut reader)?),
             _ => return Err(ObjectError::UnknownField { what, key }),
         }
@@ -85,7 +104,9 @@ pub(crate) fn decode<M: Map>(
         sizes,
         size,
         mixed,
+        place,
     } = items;
+    let items = place.start + envelope..place.end + envelope;
     let node = match level {
         None if mixed || !pointers.is_empty() => {
             return Err(ShardError::PointerAtLevelZero.into());
@@ -117,17 +138,25 @@ pub(crate) fn decode<M: Map>(
     if size > params.limit {
         return Err(ShardError::TooLarge { size }.into());
     }
+    let mut tested = Vec::new();
     let closed = role != Role::Flat && {
+        tested.reserve_exact(count);
         let cut = match &node {
             Node::Entries(entries) => {
                 let keys = entries.iter().map(|(key, _)| M::key_bytes(key));
-                first_cut(params, 0, keys.zip(sizes.iter().copied()))?
+                cuts(
+                    params,
+                    0,
+                    keys.zip(sizes.iter().copied()),
+                    Some(&mut tested),
+                )?
             }
             Node::Pointers(level, pointers) => {
                 let keys = pointers
                     .iter()
                     .map(|pointer| M::key_bytes(M::first(pointer)));
-                first_cut(params, level.get(), keys.zip(sizes.iter().copied()))?
+                let items = keys.zip(sizes.iter().copied());
+                cuts(params, level.get(), items, Some(&mut tested))?
             }
         };
         match cut {
@@ -144,6 +173,9 @@ pub(crate) fn decode<M: Map>(
         node,
         entries_size,
         closed,
+        sizes,
+        items,
+        tested,
     })
 }
 
@@ -153,14 +185,30 @@ pub(crate) fn decode<M: Map>(
 /// # Errors
 ///
 /// An item the rule does not bound (see [`Cutter::push`]), among the items up to the cut.
+#[cfg(test)]
 pub(crate) fn first_cut<'a>(
     params: Params,
     level: u8,
     items: impl IntoIterator<Item = (&'a [u8], usize)>,
 ) -> Result<Option<usize>, ShardError> {
+    cuts(params, level, items, None)
+}
+
+/// [`first_cut`], noting in `tested`, if given, what the hash test said of each item up to
+/// the cut, where the rule ran it.
+fn cuts<'a>(
+    params: Params,
+    level: u8,
+    items: impl IntoIterator<Item = (&'a [u8], usize)>,
+    mut tested: Option<&mut Vec<Option<bool>>>,
+) -> Result<Option<usize>, ShardError> {
     let mut cutter = Cutter::with_params(params, level);
     for (index, (key, size)) in items.into_iter().enumerate() {
-        if cutter.push(key, size)? {
+        let (ends, test) = cutter.push_known(key, size, None)?;
+        if let Some(tested) = &mut tested {
+            tested.push(test);
+        }
+        if ends {
             return Ok(Some(index));
         }
     }
@@ -187,6 +235,8 @@ struct Items<M: Map> {
     /// Whether an item of the other kind than the first came: the node is refused once its
     /// level says which kind is wrong.
     mixed: bool,
+    /// Where the items are in the payload.
+    place: Range<usize>,
 }
 
 impl<M: Map> Default for Items<M> {
@@ -197,13 +247,19 @@ impl<M: Map> Default for Items<M> {
             sizes: Vec::new(),
             size: 0,
             mixed: false,
+            place: 0..0,
         }
     }
 }
 
 impl<M: Map> Items<M> {
-    /// Reads the list of items.
-    fn read(&mut self, reader: &mut Reader<'_>, what: &'static str) -> Result<(), ObjectError> {
+    /// Reads the list of items of a payload of `len` bytes.
+    fn read(
+        &mut self,
+        reader: &mut Reader<'_>,
+        len: usize,
+        what: &'static str,
+    ) -> Result<(), ObjectError> {
         let count = schema::read_array(reader, what)?;
         if count == 0 {
             // An empty list is written as no list.
@@ -215,12 +271,14 @@ impl<M: Map> Items<M> {
             .unwrap_or(usize::MAX)
             .min(reader.remaining() / M::SMALLEST_ITEM);
         self.sizes.reserve(room);
+        let first = len - reader.remaining();
         for _ in 0..count {
             let start = reader.remaining();
             let item = M::read_item(reader)?;
             let size = start - reader.remaining();
             self.push(item, size, room)?;
         }
+        self.place = first..len - reader.remaining();
         Ok(())
     }
 
