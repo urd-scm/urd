@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The three systems on demand, for a branch before a step's gate.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -46,7 +48,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # A pull request is tested on Linux, for quick turns; main and a run on demand on the
+        # three systems. A failure on main is fixed by the next commit.
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
