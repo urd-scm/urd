@@ -9,6 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# zlib, which every entry of a pack is compressed with.
+miniz_oxide.workspace = true
 # SHA-1 with the detection of the known collision attacks, as git computes it.
 sha1-checked.workspace = true
 
