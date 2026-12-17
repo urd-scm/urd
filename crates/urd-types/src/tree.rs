@@ -66,7 +66,9 @@ use std::future::Future;
 use std::num::NonZeroU8;
 
 use crate::Hash;
-use crate::cbor::{Reader, Value};
+#[cfg(test)]
+use crate::cbor::Value;
+use crate::cbor::{self, Reader};
 use crate::changeset::FileKind;
 use crate::id::{ContentId, TreeId, TreeKind, TreeShardId, TreeShardKind};
 use crate::object::{Object, ObjectError, ObjectType};
@@ -75,7 +77,7 @@ use crate::schema;
 use crate::shard::{
     self, AsyncWalk, BuildError, Builder, Built, Change, Compare, Decoded, DiffError, Fetch,
     FetchError, Item, LayoutError, Map, MapKind, NewObject, Node, Params, ReadError, Ready, Start,
-    UpdateError, Walk,
+    Top, UpdateError, Walk,
 };
 
 /// The contents of a directory, by name. See the [module documentation](self).
@@ -182,19 +184,7 @@ impl Tree {
     /// Builds this tree: gives every object it is made of to `sink`, the root last, and
     /// returns its identifier.
     pub fn build(&self, sink: impl FnMut(NewObject)) -> TreeId {
-        let mut builder = TreeBuilder::new(sink);
-        for (name, entry) in &self.entries {
-            // The entries of a map come in order, and a valid name gives an entry the rule
-            // bounds.
-            if let Err(error) = builder.push(name.clone(), *entry) {
-                unreachable!("the builder refused an entry of a tree: {error}");
-            }
-        }
-        match builder.finish() {
-            Ok(id) => id,
-            // Only a map with more than 2^254 entries would need 256 levels.
-            Err(error) => unreachable!("the builder refused a tree: {error}"),
-        }
+        build_with(Params::of(MapKind::Tree), &self.entries, sink)
     }
 
     /// Reads the whole tree whose id is `root`, with `read`, which gives the bytes of an
@@ -287,9 +277,9 @@ impl Object for TreeRoot {
 
     fn to_bytes(&self) -> Vec<u8> {
         match self {
-            Self::Flat(tree) => shard::encode_node(Self::TYPE, 0, entry_values(&tree.entries)),
+            Self::Flat(tree) => shard::entries_node::<TreeMap>(Self::TYPE, tree.entries.iter()),
             Self::Sharded { level, pointers } => {
-                shard::encode_node(Self::TYPE, level.get(), pointer_values(pointers))
+                shard::pointers_node::<TreeMap>(Self::TYPE, level.get(), pointers)
             }
         }
     }
@@ -338,9 +328,9 @@ impl Object for TreeShard {
 
     fn to_bytes(&self) -> Vec<u8> {
         match self {
-            Self::Entries(entries) => shard::encode_node(Self::TYPE, 0, entry_values(entries)),
+            Self::Entries(entries) => shard::entries_node::<TreeMap>(Self::TYPE, entries.iter()),
             Self::Pointers { level, pointers } => {
-                shard::encode_node(Self::TYPE, level.get(), pointer_values(pointers))
+                shard::pointers_node::<TreeMap>(Self::TYPE, level.get(), pointers)
             }
         }
     }
@@ -369,13 +359,62 @@ pub struct TreePointer {
 impl TreePointer {
     /// The size of the pointer as an item: the length of its encoding.
     pub fn size(&self) -> usize {
-        shard::encoded_len(&pointer_value(self))
+        pointer_size(self)
     }
 }
 
 /// The size of an entry as an item: the length of its encoding.
 pub fn entry_size(name: &Name, entry: &Entry) -> usize {
-    shard::encoded_len(&entry_value(name, entry))
+    TreeMap::entry_size(name, entry)
+}
+
+/// Builds the tree whose entries are `entries` with the constants `params`: gives every
+/// object it is made of to `sink`, the root last, and returns its identifier.
+///
+/// The entries are not copied: a flat tree is written whole from them, and a builder of a
+/// sharded one takes them by reference, and keeps the first name of each node only.
+pub(crate) fn build_with(
+    params: Params,
+    entries: &BTreeMap<Name, Entry>,
+    mut sink: impl FnMut(NewObject),
+) -> TreeId {
+    let size: usize = entries
+        .iter()
+        .map(|(name, entry)| entry_size(name, entry))
+        .sum();
+    let bytes = if size <= params.limit {
+        shard::write_node(ObjectType::Tree, 0, entries.len(), size, |out| {
+            for (name, entry) in entries {
+                write_entry(out, name, entry);
+            }
+        })
+    } else {
+        // Too large to be flat: the builder cuts from the first entry, as it does once past
+        // the limit.
+        let mut builder = Builder::<TreeMap, _>::sharded(params, &mut sink);
+        for (name, entry) in entries {
+            // The entries of a map come in order, and a valid name gives an entry the rule
+            // bounds.
+            if let Err(error) = builder.push_ref(name, entry) {
+                unreachable!("the builder refused an entry of a tree: {error}");
+            }
+        }
+        match builder.finish_top() {
+            Ok((Some(Top::Made(root)), _)) => root,
+            Ok((Some(Top::Kept(never)), _)) => match never {},
+            // Past the limit, the entries fill two nodes of level 0 at least.
+            Ok((None, _)) => unreachable!("the builder made no root of a large tree"),
+            // Only a map with more than 2^254 entries would need 256 levels.
+            Err(error) => unreachable!("the builder refused a tree: {error}"),
+        }
+    };
+    let hash = ObjectType::Tree.hash(&bytes);
+    sink(NewObject {
+        ty: ObjectType::Tree,
+        hash,
+        bytes,
+    });
+    TreeId::from_hash(hash)
 }
 
 /// Builds a tree from its entries, given in order, and gives the objects it makes to a sink.
@@ -452,12 +491,10 @@ impl<S: FnMut(NewObject)> TreeBuilder<S> {
     pub fn finish(self) -> Result<TreeId, BuildError> {
         let (built, mut sink) = self.inner.finish()?;
         let bytes = match built {
-            Built::Flat(entries) => {
-                let entries = entries
-                    .iter()
-                    .map(|(name, entry)| entry_value(name, entry))
-                    .collect();
-                shard::encode_node(ObjectType::Tree, 0, entries)
+            Built::Flat { entries, bytes } => {
+                shard::write_node(ObjectType::Tree, 0, entries.len(), bytes.len(), |out| {
+                    out.extend_from_slice(&bytes);
+                })
             }
             Built::Sharded(root) => root,
         };
@@ -1183,6 +1220,26 @@ impl Map for TreeMap {
         key.as_str().as_bytes()
     }
 
+    fn write_entry(out: &mut Vec<u8>, key: &Name, value: &Entry) {
+        write_entry(out, key, value);
+    }
+
+    fn entry_size(key: &Name, value: &Entry) -> usize {
+        let name_and_id = cbor::text_len(key.as_str().len()) + schema::HASH_LEN;
+        match *value {
+            Entry::File { size, kind, .. } => {
+                cbor::head_len(4)
+                    + name_and_id
+                    + cbor::unsigned_len(kind.code())
+                    + cbor::unsigned_len(size)
+            }
+            Entry::Dir { rollup, .. } => {
+                cbor::head_len(6) + name_and_id + cbor::unsigned_len(DIR) + rollup_len(rollup)
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn entry_value(key: &Name, value: &Entry) -> Value {
         entry_value(key, value)
     }
@@ -1234,6 +1291,21 @@ impl Map for TreeMap {
         pointer.entries_size
     }
 
+    fn write_pointer(out: &mut Vec<u8>, pointer: &TreePointer) {
+        cbor::write_array(out, 8);
+        cbor::write_text(out, pointer.first.as_str());
+        cbor::write_unsigned(out, POINTER);
+        schema::write_hash(out, &pointer.shard.hash());
+        write_rollup(out, pointer.rollup);
+        cbor::write_unsigned(out, pointer.count);
+        cbor::write_unsigned(out, pointer.entries_size);
+    }
+
+    fn pointer_size(pointer: &TreePointer) -> usize {
+        pointer_size(pointer)
+    }
+
+    #[cfg(test)]
     fn pointer_value(pointer: &TreePointer) -> Value {
         pointer_value(pointer)
     }
@@ -1257,17 +1329,57 @@ const DIR: u64 = 3;
 /// The entry type of a pointer to a shard.
 const POINTER: u64 = 4;
 
-fn entry_values(entries: &BTreeMap<Name, Entry>) -> Vec<Value> {
-    entries
-        .iter()
-        .map(|(name, entry)| entry_value(name, entry))
-        .collect()
+/// Writes an entry: `[name, kind, content id, size]` for a file, `[name, 3, tree id, files,
+/// dirs, bytes]` for a directory.
+fn write_entry(out: &mut Vec<u8>, name: &Name, entry: &Entry) {
+    match *entry {
+        Entry::File {
+            content,
+            size,
+            kind,
+        } => {
+            cbor::write_array(out, 4);
+            cbor::write_text(out, name.as_str());
+            cbor::write_unsigned(out, kind.code());
+            schema::write_hash(out, &content.hash());
+            cbor::write_unsigned(out, size);
+        }
+        Entry::Dir { tree, rollup } => {
+            cbor::write_array(out, 6);
+            cbor::write_text(out, name.as_str());
+            cbor::write_unsigned(out, DIR);
+            schema::write_hash(out, &tree.hash());
+            write_rollup(out, rollup);
+        }
+    }
 }
 
-fn pointer_values(pointers: &[TreePointer]) -> Vec<Value> {
-    pointers.iter().map(pointer_value).collect()
+/// Writes the totals of a directory: `files, dirs, bytes`.
+fn write_rollup(out: &mut Vec<u8>, rollup: Rollup) {
+    cbor::write_unsigned(out, rollup.files);
+    cbor::write_unsigned(out, rollup.dirs);
+    cbor::write_unsigned(out, rollup.bytes);
 }
 
+/// The length of the totals of a directory, written.
+fn rollup_len(rollup: Rollup) -> usize {
+    cbor::unsigned_len(rollup.files)
+        + cbor::unsigned_len(rollup.dirs)
+        + cbor::unsigned_len(rollup.bytes)
+}
+
+/// The size of a pointer: `[first name, 4, shard id, files, dirs, bytes, count, size]`.
+fn pointer_size(pointer: &TreePointer) -> usize {
+    cbor::head_len(8)
+        + cbor::text_len(pointer.first.as_str().len())
+        + cbor::unsigned_len(POINTER)
+        + schema::HASH_LEN
+        + rollup_len(pointer.rollup)
+        + cbor::unsigned_len(pointer.count)
+        + cbor::unsigned_len(pointer.entries_size)
+}
+
+#[cfg(test)]
 fn entry_value(name: &Name, entry: &Entry) -> Value {
     let name = Value::Text(name.as_str().to_owned());
     match *entry {
@@ -1292,6 +1404,7 @@ fn entry_value(name: &Name, entry: &Entry) -> Value {
     }
 }
 
+#[cfg(test)]
 fn pointer_value(pointer: &TreePointer) -> Value {
     Value::Array(vec![
         Value::Text(pointer.first.as_str().to_owned()),

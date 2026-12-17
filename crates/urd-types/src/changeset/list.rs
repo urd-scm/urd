@@ -2,15 +2,20 @@
 //! one, reading one back, and the rules of changesets on a stream of changes. See the
 //! [module documentation](super).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 
-use super::{ChangesetError, FileChange, file_change_value, path_value, read_path};
+use super::{ChangesetError, FileChange, file_change_len, read_path, write_file_change};
+#[cfg(test)]
+use super::{file_change_value, path_value};
 use crate::Hash;
-use crate::cbor::{Reader, Value};
+#[cfg(test)]
+use crate::cbor::Value;
+use crate::cbor::{self, Reader};
 use crate::id::{ChangesetId, FileChangeListId, FileChangeListKind, PatchId};
-use crate::object::{self, Object, ObjectError, ObjectType};
-use crate::path::RepoPath;
+use crate::object::{Object, ObjectError, ObjectType};
+use crate::path::{self, RepoPath};
 use crate::schema;
 use crate::shard::{
     self, AsyncWalk, BuildError, Builder, Built, Decoded, Fetch, FetchError, Item, LayoutError,
@@ -128,10 +133,25 @@ impl FileChanges {
 
 /// The patch id of an inline list: the hash of its encoding.
 pub(super) fn inline_patch_id(changes: &BTreeMap<RepoPath, FileChange>) -> PatchId {
-    let changes = changes
+    let size = changes
         .iter()
-        .map(|(path, change)| file_change_value(path, change));
-    PatchId::of(&object::encode_value(&Value::Array(changes.collect())))
+        .map(|(path, change)| file_change_len(path, change))
+        .sum();
+    list_patch_id(changes.len(), size, |out| {
+        for (path, change) in changes {
+            write_file_change(out, path, change);
+        }
+    })
+}
+
+/// The patch id of an inline list of `count` changes, which take `size` bytes and which
+/// `items` writes: the hash of the list.
+fn list_patch_id(count: usize, size: usize, items: impl FnOnce(&mut Vec<u8>)) -> PatchId {
+    let count = count as u64;
+    let mut list = Vec::with_capacity(cbor::head_len(count) + size);
+    cbor::write_array(&mut list, count);
+    items(&mut list);
+    PatchId::of(&list)
 }
 
 /// A node of a sharded list of file changes (tag `0x11`), the top one or one below it. Each
@@ -175,15 +195,10 @@ impl Object for FileChangeList {
     fn to_bytes(&self) -> Vec<u8> {
         match self {
             Self::Changes(changes) => {
-                let items = changes
-                    .iter()
-                    .map(|(path, change)| file_change_value(path, change))
-                    .collect();
-                shard::encode_node(Self::TYPE, 0, items)
+                shard::entries_node::<FileChangeMap>(Self::TYPE, changes.iter())
             }
             Self::Pointers { level, pointers } => {
-                let items = pointers.iter().map(pointer_value).collect();
-                shard::encode_node(Self::TYPE, level.get(), items)
+                shard::pointers_node::<FileChangeMap>(Self::TYPE, level.get(), pointers)
             }
         }
     }
@@ -210,13 +225,17 @@ pub struct FileChangePointer {
 impl FileChangePointer {
     /// The size of the pointer as an item: the length of its encoding.
     pub fn size(&self) -> usize {
-        shard::encoded_len(&pointer_value(self))
+        cbor::head_len(4)
+            + cbor::text_len(self.first.as_str().len())
+            + schema::HASH_LEN
+            + cbor::unsigned_len(self.count)
+            + cbor::unsigned_len(self.entries_size)
     }
 }
 
 /// The size of a file change as an item: the length of the encoding of `[path, change]`.
 pub fn file_change_size(path: &RepoPath, change: &FileChange) -> usize {
-    shard::encoded_len(&file_change_value(path, change))
+    file_change_len(path, change)
 }
 
 /// The rules of changesets on their file changes, checked on a stream of changes in order:
@@ -359,11 +378,15 @@ impl<S: FnMut(NewObject)> FileChangesBuilder<S> {
     pub fn finish(self) -> Result<BuiltFileChanges, BuildError> {
         let (built, mut sink) = self.inner.finish()?;
         Ok(match built {
-            Built::Flat(changes) => {
-                let changes: BTreeMap<RepoPath, FileChange> = changes.into_iter().collect();
+            Built::Flat { entries, bytes } => {
+                // The changes were written as they came: their list is the bytes of an
+                // inline list.
+                let patch_id = list_patch_id(entries.len(), bytes.len(), |out| {
+                    out.extend_from_slice(&bytes);
+                });
                 BuiltFileChanges {
-                    patch_id: inline_patch_id(&changes),
-                    file_changes: FileChanges::Inline(changes),
+                    patch_id,
+                    file_changes: FileChanges::Inline(entries.into_iter().collect()),
                 }
             }
             Built::Sharded(bytes) => {
@@ -620,6 +643,20 @@ impl Map for FileChangeMap {
         key.as_str().as_bytes()
     }
 
+    /// Paths sort component by component, not as their texts.
+    fn compare_key_bytes(a: &[u8], b: &[u8]) -> Ordering {
+        path::compare_paths(a, b)
+    }
+
+    fn write_entry(out: &mut Vec<u8>, key: &RepoPath, value: &FileChange) {
+        write_file_change(out, key, value);
+    }
+
+    fn entry_size(key: &RepoPath, value: &FileChange) -> usize {
+        file_change_len(key, value)
+    }
+
+    #[cfg(test)]
     fn entry_value(key: &RepoPath, value: &FileChange) -> Value {
         file_change_value(key, value)
     }
@@ -661,6 +698,19 @@ impl Map for FileChangeMap {
         pointer.entries_size
     }
 
+    fn write_pointer(out: &mut Vec<u8>, pointer: &FileChangePointer) {
+        cbor::write_array(out, 4);
+        cbor::write_text(out, pointer.first.as_str());
+        schema::write_hash(out, &pointer.node.hash());
+        cbor::write_unsigned(out, pointer.count);
+        cbor::write_unsigned(out, pointer.entries_size);
+    }
+
+    fn pointer_size(pointer: &FileChangePointer) -> usize {
+        pointer.size()
+    }
+
+    #[cfg(test)]
     fn pointer_value(pointer: &FileChangePointer) -> Value {
         pointer_value(pointer)
     }
@@ -706,6 +756,7 @@ impl Map for FileChangeMap {
     }
 }
 
+#[cfg(test)]
 fn pointer_value(pointer: &FileChangePointer) -> Value {
     Value::Array(vec![
         path_value(&pointer.first),

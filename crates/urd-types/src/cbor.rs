@@ -33,6 +33,11 @@
 //! canonical bytes. Together: `decode(encode(v)) == v`, and whenever `decode(b)` succeeds,
 //! `encode(decode(b)) == b`.
 //!
+//! The nodes of sharded maps, which every build and update of a tree writes, are written
+//! without a [`Value`]: one head or string at a time, each in shortest form, the bytes
+//! `encode` gives for the same value. The length of each head is known from its argument
+//! alone, so the size of an item is computed from its parts without writing it.
+//!
 //! # Robustness
 //!
 //! [`decode`] reads untrusted input. It must never panic, never allocate based on a length
@@ -150,24 +155,88 @@ fn encode_into(out: &mut Vec<u8>, value: &Value, depth: usize) -> Result<(), Enc
 }
 
 /// Writes an item head, the major type and its argument `n`, in the shortest form.
-fn write_head(out: &mut Vec<u8>, major: u8, n: u64) {
+pub(crate) fn write_head(out: &mut Vec<u8>, major: u8, n: u64) {
     let major = major << 5;
     if let Ok(n) = u8::try_from(n) {
         if n < FOLLOWING_1 {
             out.push(major | n);
         } else {
-            out.extend([major | FOLLOWING_1, n]);
+            out.extend_from_slice(&[major | FOLLOWING_1, n]);
         }
     } else if let Ok(n) = u16::try_from(n) {
-        out.push(major | FOLLOWING_2);
-        out.extend(n.to_be_bytes());
+        let [b0, b1] = n.to_be_bytes();
+        out.extend_from_slice(&[major | FOLLOWING_2, b0, b1]);
     } else if let Ok(n) = u32::try_from(n) {
-        out.push(major | FOLLOWING_4);
-        out.extend(n.to_be_bytes());
+        let [b0, b1, b2, b3] = n.to_be_bytes();
+        out.extend_from_slice(&[major | FOLLOWING_4, b0, b1, b2, b3]);
     } else {
-        out.push(major | FOLLOWING_8);
-        out.extend(n.to_be_bytes());
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = n.to_be_bytes();
+        out.extend_from_slice(&[major | FOLLOWING_8, b0, b1, b2, b3, b4, b5, b6, b7]);
     }
+}
+
+/// The length of a head whose argument is `n`, in the shortest form: what [`write_head`]
+/// writes, whatever the major type.
+pub(crate) const fn head_len(n: u64) -> usize {
+    // Below 24 the argument is in the initial byte; then 1, 2, 4 or 8 bytes follow it.
+    if n < 24 {
+        1
+    } else if n <= 0xff {
+        2
+    } else if n <= 0xffff {
+        3
+    } else if n <= 0xffff_ffff {
+        5
+    } else {
+        9
+    }
+}
+
+// Writing items straight to bytes, for the encoders that build no `Value`: the nodes of
+// sharded maps. Each writes what `encode` writes for the same value.
+
+/// Writes an unsigned integer.
+#[inline]
+pub(crate) fn write_unsigned(out: &mut Vec<u8>, n: u64) {
+    write_head(out, UNSIGNED, n);
+}
+
+/// The length of an unsigned integer.
+#[inline]
+pub(crate) const fn unsigned_len(n: u64) -> usize {
+    head_len(n)
+}
+
+/// Writes a text string.
+#[inline]
+pub(crate) fn write_text(out: &mut Vec<u8>, text: &str) {
+    write_head(out, TEXT, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// The length of a text string of `len` bytes.
+#[inline]
+pub(crate) const fn text_len(len: usize) -> usize {
+    head_len(len as u64) + len
+}
+
+/// Writes a byte string.
+#[inline]
+pub(crate) fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    write_head(out, BYTES, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// Writes the head of an array of `len` items.
+#[inline]
+pub(crate) fn write_array(out: &mut Vec<u8>, len: u64) {
+    write_head(out, ARRAY, len);
+}
+
+/// Writes the head of a map of `len` fields.
+#[inline]
+pub(crate) fn write_map(out: &mut Vec<u8>, len: u64) {
+    write_head(out, MAP, len);
 }
 
 /// Decodes exactly one canonical item from `bytes`.
