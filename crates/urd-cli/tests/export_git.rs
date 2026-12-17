@@ -326,6 +326,8 @@ fn what_is_not_a_repository_and_what_does_not_read_are_refused() {
             assert_eq!(exit, Exit::Error, "{args:?}: {doc}");
             assert_eq!(doc["code"], code, "{args:?}: {doc}");
         }
+        // Refused before it knew what to write, the export made no repository.
+        assert!(!target.exists());
         // The options of the stream are not those of `export git`.
         let (exit, doc) = json(&env, &w, &["export", "git", path, "--report-only"]).await;
         assert_eq!(exit, Exit::Error, "{doc}");

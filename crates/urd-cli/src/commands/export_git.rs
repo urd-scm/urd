@@ -383,7 +383,7 @@ pub async fn run<E: Env>(
         Err(Attempt::Stop(stop)) => return Err(stopped(stop)),
         Ok(done) => done,
     };
-    Ok(answer(&path, &args.path, !existed, report, first))
+    Ok(answer(&path, &args.path, !existed, &report, first))
 }
 
 /// The failure of an attempt that stopped: nothing is written to standard output here, so
@@ -461,7 +461,7 @@ fn answer(
     path: &Path,
     given: &Path,
     created: bool,
-    report: GitReport,
+    report: &GitReport,
     first: Vec<CommitReport>,
 ) -> ExportedToGit {
     let id = |id: Option<urd_engine::Oid>| id.map(|id| id.to_string());

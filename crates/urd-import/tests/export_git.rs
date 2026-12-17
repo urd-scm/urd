@@ -36,7 +36,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use urd_derive::{Derived as _, GitTree, KeptValue, mapping_key};
+use urd_derive::{ContentInfo, Derived as _, GitTree, KeptValue, info_key, mapping_key};
 use urd_engine::{Engine, RefName, RepoApi, SourceName};
 use urd_env::RealEnv;
 use urd_git::oid::{Kind, Oid, oid};
@@ -47,6 +47,9 @@ use urd_import::export::ExportError;
 use urd_import::export::exact::{GitTarget, Objects, PackWritten, to_git};
 use urd_meta::MemMeta;
 use urd_store::{MemObjects, ObjectBackend as _};
+use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
+use urd_types::object::ObjectType;
+use urd_types::path::RepoPath;
 
 use exports::made::made_in_urd;
 use exports::{
@@ -135,10 +138,7 @@ async fn every_object_and_reference_comes_back_at_its_id() {
             let changeset = api.changesets(&[commit.changeset]).await.unwrap()[0]
                 .clone()
                 .unwrap();
-            sharded += usize::from(matches!(
-                changeset.file_changes,
-                urd_types::changeset::FileChanges::Sharded(_)
-            ));
+            sharded += usize::from(matches!(changeset.file_changes, FileChanges::Sharded(_)));
         }
         eprintln!(
             "seed {seed}: {:?}, written {:?}, {} refs, {} tags",
@@ -660,6 +660,82 @@ async fn a_tree_that_is_not_the_repository_s_stops_the_export_before_git_has_any
     assert_eq!(pack_dir(&target), Vec::<std::path::PathBuf>::new());
     assert!(objects_of(&scratch, &target).is_empty());
     assert!(references_of(&scratch, &target).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contents_that_are_not_their_git_blob_stop_the_export_before_git_has_anything() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let objects = MemObjects::new();
+    let api = Engine::init(RealEnv::new(), objects.clone(), MemMeta::new())
+        .await
+        .unwrap()
+        .0;
+    // The info of a content says another git blob id than its bytes': git's tree of the
+    // changeset, made from the info, names that id, and the tree written agrees with it.
+    let bytes = b"what the info does not say\n".to_vec();
+    let (content, info) = ContentInfo::of(&bytes);
+    let lie = Oid::from_sha1([5; 20]);
+    objects
+        .set_record(
+            info_key(content),
+            ContentInfo {
+                size: info.size,
+                git: Some(lie),
+            }
+            .to_bytes(),
+        )
+        .await
+        .unwrap();
+    objects
+        .put(ObjectType::Content, content.hash(), bytes.clone())
+        .await
+        .unwrap();
+    let mut changeset = Changeset::new(
+        Person {
+            name: "A U Thor".to_owned(),
+            email: "a@example.com".to_owned(),
+        },
+        Timestamp {
+            millis: 1_500_000_000_000,
+            offset_minutes: 0,
+        },
+    );
+    changeset.file_changes = FileChanges::Inline(
+        [(
+            RepoPath::new("a.txt").unwrap(),
+            FileChange::Change {
+                content,
+                size: info.size,
+                kind: FileKind::Regular,
+                copy_from: None,
+            },
+        )]
+        .into(),
+    );
+    let (encoded, id) = exports::made::encoded(&changeset);
+    api.put_changesets(vec![encoded]).await.unwrap();
+    api.make_ref(
+        &RefName::new("main").unwrap(),
+        id,
+        urd_engine::RefRules::default(),
+    )
+    .await
+    .unwrap();
+    let export = urd_import::export::Export::everything(&api).await.unwrap();
+    let target = init(&scratch, "target.git");
+    let env = RealEnv::new();
+    match to_git(&env, &api, &export, &GitTarget::new(&target), |_| {}).await {
+        Err(ExportError::Damaged { changeset, what }) => {
+            assert_eq!(changeset, id);
+            assert!(what.contains(&lie.to_string()), "{what}");
+        }
+        Err(error) => panic!("{error}"),
+        Ok(report) => panic!("{report:?}"),
+    }
+    assert_eq!(pack_dir(&target), Vec::<std::path::PathBuf>::new());
+    assert!(objects_of(&scratch, &target).is_empty());
 }
 
 /// The message of the error of a tree written as `written`, where the repository gives

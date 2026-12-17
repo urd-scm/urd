@@ -36,15 +36,15 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// The repository at `path`, made bare if nothing is there, with `initial` as the branch
-    /// its `HEAD` names when it is made; and whether it was made.
+    /// The repository at `path`, made bare first if `make`, with `initial` as the branch its
+    /// `HEAD` names.
     pub(crate) fn open_or_make(
         program: &OsString,
         path: &Path,
-        missing: bool,
+        make: bool,
         initial: Option<&[u8]>,
-    ) -> Result<(Self, bool), Error> {
-        if missing {
+    ) -> Result<Self, Error> {
+        if make {
             let mut command = process::command(program, None);
             command.args(["init", "-q", "--bare"]);
             if let Some(branch) = initial {
@@ -56,13 +56,10 @@ impl Target {
             run_ok(command, "init", program)?;
         }
         let repo = GitRepository::open_with(program.clone(), path)?;
-        Ok((
-            Self {
-                program: program.clone(),
-                repo,
-            },
-            missing,
-        ))
+        Ok(Self {
+            program: program.clone(),
+            repo,
+        })
     }
 
     /// The directory of the repository.
