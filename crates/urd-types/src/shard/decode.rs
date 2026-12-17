@@ -194,8 +194,13 @@ pub(crate) fn first_cut<'a>(
     cuts(params, level, items, None)
 }
 
-/// [`first_cut`], noting in `tested`, if given, what the hash test said of each item up to
-/// the cut, where the rule ran it.
+/// The position of the first item at which the cut rule ends a node of `level` that starts
+/// with `items`, if any, noting in `tested`, if given, what the hash test said of each item
+/// up to the cut, where the rule ran it.
+///
+/// # Errors
+///
+/// An item the rule does not bound (see [`Cutter::push`]), among the items up to the cut.
 fn cuts<'a>(
     params: Params,
     level: u8,
