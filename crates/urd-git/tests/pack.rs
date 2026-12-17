@@ -77,8 +77,8 @@ fn an_entry_s_header_at_the_edges_of_each_byte() {
         (Kind::Commit, 1 << 18, &[0x90, 0x80, 0x80, 0x01]),
         (Kind::Tree, (1 << 25) - 1, &[0xaf, 0xff, 0xff, 0x7f]),
         (Kind::Blob, 1 << 25, &[0xb0, 0x80, 0x80, 0x80, 0x01]),
-        (Kind::Blob, (1 << 32) - 1, &[0xbf, 0xff, 0xff, 0xff, 0x0f]),
-        (Kind::Blob, 1 << 32, &[0xb0, 0x80, 0x80, 0x80, 0x10]),
+        (Kind::Blob, (1 << 32) - 1, &[0xbf, 0xff, 0xff, 0xff, 0x7f]),
+        (Kind::Blob, 1 << 32, &[0xb0, 0x80, 0x80, 0x80, 0x80, 0x01]),
         (
             Kind::Blob,
             u64::MAX,
@@ -88,11 +88,14 @@ fn an_entry_s_header_at_the_edges_of_each_byte() {
     for (kind, size, expected) in cases {
         let header = EntryHeader::new(kind, size);
         assert_eq!(header.as_bytes(), expected, "{kind} of {size} bytes");
-        assert_eq!(read_header(expected), (type_code(kind), size, expected.len()));
+        assert_eq!(
+            read_header(expected),
+            (type_code(kind), size, expected.len())
+        );
     }
     // Each edge: the last size of n bytes, and the first of n + 1.
     for bytes in 1..10_u32 {
-        let first_beyond = 1_u64 << (4 + 7 * bytes);
+        let first_beyond = 1_u64 << (4 + 7 * (bytes - 1));
         for kind in KINDS {
             assert_eq!(
                 EntryHeader::new(kind, first_beyond - 1).as_bytes().len(),

@@ -3,9 +3,9 @@
 //! A repository of git is a set of objects named by the SHA-1 of their bytes. To read a
 //! history of git and to give one back, the objects must be known exactly: reading must lose
 //! nothing an object says, and writing must give the same bytes, so the same ids. This
-//! crate is that knowledge and nothing else. It reads no repository and no file, starts no
-//! process and compresses nothing: it takes the bytes of an object, as `git cat-file
-//! <kind>` prints them, and gives them back.
+//! crate is that knowledge and nothing else. It reads no repository and no file and starts
+//! no process: it takes the bytes of an object, as `git cat-file <kind>` prints them, and
+//! gives them back; and it writes objects into a pack, the one place it compresses.
 //!
 //! - [`oid`]: the id of an object, the SHA-1 of its kind, its length and its bytes, with the
 //!   detection of collision attacks that git uses.
@@ -16,6 +16,8 @@
 //!   or warns of in them, and trees built as git builds them.
 //! - [`stream`]: the stream that `git fast-export` writes and `git fast-import` reads, as
 //!   commands, read and written in bounded memory.
+//! - [`pack`]: objects written one after the other into a pack, each whole and compressed
+//!   with zlib, as `git index-pack` reads it.
 //!
 //! # The law
 //!
