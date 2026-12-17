@@ -38,6 +38,7 @@
 pub mod commit;
 pub mod headed;
 pub mod oid;
+pub mod pack;
 pub mod person;
 pub mod stream;
 pub mod tag;
