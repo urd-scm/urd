@@ -7,14 +7,15 @@
 //! the object is re-encoded.
 //!
 //! The nodes of sharded maps are read without a `Value`, straight from their bytes: the
-//! `read_*` functions read one value each from a [`Reader`].
+//! `read_*` functions read one value each from a [`Reader`]. They are written the same way,
+//! with the `write_*` functions here and of [`cbor`].
 
 use std::collections::BTreeMap;
 use std::iter::Peekable;
 use std::vec;
 
 use crate::Hash;
-use crate::cbor::{DecodeError, Reader, Value, major};
+use crate::cbor::{self, DecodeError, Reader, Value, major};
 use crate::object::ObjectError;
 
 /// Builds a map, field by field, in increasing key order.
@@ -282,6 +283,18 @@ pub(crate) fn read_key(reader: &mut Reader<'_>, previous: Option<u64>) -> Result
 
 pub(crate) fn hash_value(hash: Hash) -> Value {
     Value::Bytes(hash.as_bytes().to_vec())
+}
+
+// Writing single values straight to bytes, for the encoders that build no `Value`: each
+// writes what encoding the value above writes.
+
+/// The length of a hash written: a head of two bytes, then the 32 bytes.
+pub(crate) const HASH_LEN: usize = 2 + Hash::LEN;
+
+/// Writes a hash, as a byte string.
+#[inline]
+pub(crate) fn write_hash(out: &mut Vec<u8>, hash: &Hash) {
+    cbor::write_bytes(out, hash.as_bytes());
 }
 
 // String-keyed maps, such as `extra`. CBOR map keys are unsigned integers in Urd's subset,

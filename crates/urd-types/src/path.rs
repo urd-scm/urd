@@ -225,17 +225,22 @@ impl PartialOrd for RepoPath {
 /// Component by component, each compared bytewise.
 impl Ord for RepoPath {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Comparing the bytes with `/` read as 0 is the same as comparing component by
-        // component: no component contains `/` or NUL, so the separator sorts below every
-        // byte a component can continue with. And it is a single pass, with no splitting.
-        // Read so, a path maps to its bytes one to one: the first byte where two paths
-        // differ decides, else the shorter comes first.
-        let key = |b: u8| if b == b'/' { 0 } else { b };
-        let (a, b) = (self.0.as_bytes(), other.0.as_bytes());
-        match a.iter().zip(b).position(|(x, y)| x != y) {
-            Some(at) => key(a[at]).cmp(&key(b[at])),
-            None => a.len().cmp(&b.len()),
-        }
+        compare_paths(self.0.as_bytes(), other.0.as_bytes())
+    }
+}
+
+/// How the paths whose texts are `a` and `b` compare, in the order of [`RepoPath`]:
+/// component by component, each compared bytewise.
+pub(crate) fn compare_paths(a: &[u8], b: &[u8]) -> Ordering {
+    // Comparing the bytes with `/` read as 0 is the same as comparing component by
+    // component: no component contains `/` or NUL, so the separator sorts below every byte a
+    // component can continue with. And it is a single pass, with no splitting. Read so, a
+    // path maps to its bytes one to one: the first byte where two paths differ decides, else
+    // the shorter comes first.
+    let key = |b: u8| if b == b'/' { 0 } else { b };
+    match a.iter().zip(b).position(|(x, y)| x != y) {
+        Some(at) => key(a[at]).cmp(&key(b[at])),
+        None => a.len().cmp(&b.len()),
     }
 }
 

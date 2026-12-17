@@ -15,13 +15,18 @@
 //! What the builder makes is held until the end. Only then is it known whether the new map
 //! is flat, and an edit that removes a key the map does not have fails the whole update; so
 //! nothing reaches the sink of a failed update.
+//!
+//! The entries of the nodes read go to the builder as they were decoded, owned: none is
+//! copied, and their names or paths, checked when they were read, are not checked again.
+//! The edits go to it by reference. The size of each entry an edit replaces, removes or puts
+//! is computed from its parts, never measured by encoding it.
 
 use std::collections::BTreeSet;
 
 use super::read::{AsyncWalk, Place, descend, load_root};
 use super::{
     BuildError, Builder, Built, EntryOf, Fetch, Kept, Map, NewObject, Node, Params, ReadError, Top,
-    UpdateError, encode_node, encoded_len, entries_size,
+    UpdateError, entries_size, pointers_node, write_node,
 };
 use crate::Hash;
 use crate::shard::LayoutError;
@@ -86,7 +91,7 @@ fn check_edits<M: Map, E>(params: Params, edits: &[Edit<M>]) -> Result<(), Updat
         previous = Some(key);
         if let Some(value) = value {
             params
-                .check_item(M::key_bytes(key), encoded_len(&M::entry_value(key, value)))
+                .check_item(M::key_bytes(key), M::entry_size(key, value))
                 .map_err(|error| UpdateError::Item {
                     key: key.to_string(),
                     error,
@@ -96,9 +101,9 @@ fn check_edits<M: Map, E>(params: Params, edits: &[Edit<M>]) -> Result<(), Updat
     Ok(())
 }
 
-/// The size of an entry.
+/// The size of an entry, as the totals of a pointer count it.
 fn entry_size<M: Map>(key: &M::Key, value: &M::Value) -> u64 {
-    encoded_len(&M::entry_value(key, value)) as u64
+    M::entry_size(key, value) as u64
 }
 
 /// A node of the old layout that the update keeps whole, and where it sits: what reading it
@@ -157,39 +162,47 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
             .is_some_and(|(key, _)| upper.is_none_or(|upper| key < upper))
     }
 
-    /// Gives `push` the entries of an old node of level 0, with the edits that come before
-    /// `upper` applied, in order.
-    fn merge(
+    /// Gives `builder` the entries of an old node of level 0, with the edits that come
+    /// before `upper` applied, in order.
+    fn merge<S: FnMut(NewObject), K: Kept<M>>(
         &mut self,
         entries: Vec<EntryOf<M>>,
         upper: Option<&M::Key>,
-        mut push: impl FnMut(M::Key, M::Value) -> Result<(), BuildError>,
+        builder: &mut Builder<M, S, K>,
     ) -> Result<(), UpdateError<F::Error>> {
+        let Self {
+            edits,
+            next,
+            removed,
+            added,
+            ..
+        } = self;
         let mut old = entries.into_iter().peekable();
         loop {
-            let edit = self.edit_before(upper).then(|| &self.edits[self.next]);
+            let edit = edits
+                .get(*next)
+                .filter(|(key, _)| upper.is_none_or(|upper| key < upper));
             // An old entry before the next edit goes as it is.
             if let Some((key, value)) =
                 old.next_if(|(old_key, _)| edit.is_none_or(|(key, _)| old_key < key))
             {
-                push(key, value).map_err(rebuild)?;
+                builder.push(key, value).map_err(rebuild)?;
                 continue;
             }
-            let Some((key, value)) = edit.cloned() else {
+            let Some((key, value)) = edit else {
                 return Ok(());
             };
-            self.next += 1;
-            if let Some((old_key, old_value)) = old.next_if(|(old_key, _)| *old_key == key) {
-                let size = entry_size::<M>(&old_key, &old_value);
-                self.removed = self.removed.saturating_add(size);
+            *next += 1;
+            if let Some((old_key, old_value)) = old.next_if(|(old_key, _)| old_key == key) {
+                *removed = removed.saturating_add(entry_size::<M>(&old_key, &old_value));
             } else if value.is_none() {
                 return Err(UpdateError::Absent {
                     key: key.to_string(),
                 });
             }
             if let Some(value) = value {
-                self.added = self.added.saturating_add(entry_size::<M>(&key, &value));
-                push(key, value).map_err(rebuild)?;
+                *added = added.saturating_add(entry_size::<M>(key, value));
+                builder.push_ref(key, value).map_err(rebuild)?;
             }
         }
     }
@@ -200,15 +213,13 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
         self.next = 0;
         let mut made = Vec::new();
         let mut builder = Builder::<M, _>::new(self.params, |object| made.push(object));
-        self.merge(entries, None, |key, value| builder.push(key, value))?;
+        self.merge(entries, None, &mut builder)?;
         let (built, _) = builder.finish().map_err(rebuild)?;
         let root = match built {
-            Built::Flat(entries) => {
-                let values = entries
-                    .iter()
-                    .map(|(key, value)| M::entry_value(key, value))
-                    .collect();
-                encode_node(M::ROOT_TYPE, 0, values)
+            Built::Flat { entries, bytes } => {
+                write_node(M::ROOT_TYPE, 0, entries.len(), bytes.len(), |out| {
+                    out.extend_from_slice(&bytes);
+                })
             }
             Built::Sharded(root) => root,
         };
@@ -271,9 +282,7 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
             self.read.insert(M::id(&whole.pointer));
             match node {
                 Node::Entries(entries) => {
-                    self.merge(entries, whole.upper.as_ref(), |key, value| {
-                        builder.push(key, value)
-                    })?;
+                    self.merge(entries, whole.upper.as_ref(), &mut builder)?;
                 }
                 Node::Pointers(level, pointers) => stack.push(Frame {
                     level: level.get(),
@@ -347,8 +356,7 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
                         parent_level = level.get();
                     }
                     Err(pointers) => {
-                        let values = pointers.iter().map(M::pointer_value).collect();
-                        return Ok(encode_node(M::ROOT_TYPE, level.get(), values));
+                        return Ok(pointers_node::<M>(M::ROOT_TYPE, level.get(), &pointers));
                     }
                 },
                 // A single node of entries holds at most the limit: the map would be flat,

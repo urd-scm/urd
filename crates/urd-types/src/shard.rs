@@ -208,6 +208,13 @@
 //! each finished object to a sink, as a [`NewObject`]; it keeps at most two nodes per level in
 //! memory.
 //!
+//! **Writing.** A node is written straight to its bytes, as decoding reads it: each item is
+//! written once, as it comes to its level, into the buffer of its node, and the object is
+//! written around those bytes when the node ends. The size of an item, which the cut rule
+//! and the limit need, is computed from the lengths of its parts (a head's length follows
+//! from its argument), never by encoding the item. The bytes are those of the canonical
+//! encoding of the node, so the ids are the encoding's.
+//!
 //! A reader takes a root and a store. A store does not answer at once: it reads a disk, or a
 //! network. So each reader is `async`, and takes a [`Fetch`], which returns the bytes of an
 //! object from its hash when it has them; an error of the store passes through untouched, apart
@@ -417,6 +424,7 @@ mod reference;
 mod tests;
 mod update;
 
+use std::cmp::Ordering;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{self, Future};
@@ -426,10 +434,13 @@ use std::sync::LazyLock;
 use std::task::{Context, Poll, Waker};
 
 use crate::Hash;
-use crate::cbor::{Reader, Value};
+#[cfg(test)]
+use crate::cbor::Value;
+use crate::cbor::{self, Reader};
 use crate::changeset::ChangesetError;
 use crate::object::{self, ObjectError, ObjectType};
 use crate::path::{MAX_PATH_LEN, PathError};
+#[cfg(test)]
 use crate::schema::MapBuilder;
 
 pub(crate) use build::{Builder, Built, Kept, Top};
@@ -1209,8 +1220,78 @@ const ITEMS: u64 = 0;
 /// The field of a node's level.
 const LEVEL: u64 = 1;
 
-/// The bytes of a node of type `ty`: `{0: items, 1: level}`, the level omitted at 0, the list
-/// when it is empty.
+/// The bytes of a node of type `ty`: `{0: [items], 1: level}`, the level omitted at 0, the
+/// list when it has no item. Its `count` items take `size` bytes, which `items` writes after
+/// the head of the list.
+///
+/// The object is written once, into a buffer of its exact length: the lengths of its heads
+/// are known from `count` and `level`.
+pub(crate) fn write_node(
+    ty: ObjectType,
+    level: u8,
+    count: usize,
+    size: usize,
+    items: impl FnOnce(&mut Vec<u8>),
+) -> Vec<u8> {
+    let count = count as u64;
+    let fields = u64::from(count > 0) + u64::from(level > 0);
+    let list = if count > 0 {
+        cbor::unsigned_len(ITEMS) + cbor::head_len(count) + size
+    } else {
+        0
+    };
+    let level_len = if level > 0 {
+        cbor::unsigned_len(LEVEL) + cbor::unsigned_len(level.into())
+    } else {
+        0
+    };
+    let len = 2 + cbor::head_len(fields) + list + level_len;
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(&[ty.tag(), object::FORMAT_VERSION]);
+    cbor::write_map(&mut out, fields);
+    if count > 0 {
+        cbor::write_unsigned(&mut out, ITEMS);
+        cbor::write_array(&mut out, count);
+        items(&mut out);
+    }
+    if level > 0 {
+        cbor::write_unsigned(&mut out, LEVEL);
+        cbor::write_unsigned(&mut out, level.into());
+    }
+    debug_assert_eq!(out.len(), len, "the items are not of the size given");
+    out
+}
+
+/// The bytes of a node of level 0 of type `ty`, whose entries are `entries`, in order.
+pub(crate) fn entries_node<'a, M: Map>(
+    ty: ObjectType,
+    entries: impl ExactSizeIterator<Item = (&'a M::Key, &'a M::Value)> + Clone,
+) -> Vec<u8> {
+    let size = entries
+        .clone()
+        .map(|(key, value)| M::entry_size(key, value))
+        .sum();
+    write_node(ty, 0, entries.len(), size, |out| {
+        for (key, value) in entries {
+            M::write_entry(out, key, value);
+        }
+    })
+}
+
+/// The bytes of a node of type `ty` and level `level` above 0, whose pointers are
+/// `pointers`, in order.
+pub(crate) fn pointers_node<M: Map>(ty: ObjectType, level: u8, pointers: &[M::Pointer]) -> Vec<u8> {
+    let size = pointers.iter().map(M::pointer_size).sum();
+    write_node(ty, level, pointers.len(), size, |out| {
+        for pointer in pointers {
+            M::write_pointer(out, pointer);
+        }
+    })
+}
+
+/// The bytes of a node of type `ty`, through a generic value: `{0: items, 1: level}`, the
+/// level omitted at 0, the list when it is empty. The reference [`write_node`] is held to.
+#[cfg(test)]
 pub(crate) fn encode_node(ty: ObjectType, level: u8, items: Vec<Value>) -> Vec<u8> {
     let level = (level > 0).then(|| Value::Unsigned(level.into()));
     let value = MapBuilder::new()
@@ -1220,7 +1301,9 @@ pub(crate) fn encode_node(ty: ObjectType, level: u8, items: Vec<Value>) -> Vec<u
     object::encode(ty, &value)
 }
 
-/// The size of an item: the length of its encoding.
+/// The size of an item, measured by encoding it: the reference the sizes computed are held
+/// to.
+#[cfg(test)]
 pub(crate) fn encoded_len(value: &Value) -> usize {
     object::encode_value(value).len()
 }
@@ -1272,7 +1355,16 @@ pub(crate) trait Map: Sized {
 
     /// The key as bytes, for the hash test.
     fn key_bytes(key: &Self::Key) -> &[u8];
-    /// The encoding of an entry.
+    /// How the keys whose bytes are `a` and `b` compare, in the order of keys.
+    fn compare_key_bytes(a: &[u8], b: &[u8]) -> Ordering {
+        a.cmp(b)
+    }
+    /// Writes the encoding of an entry after what `out` holds.
+    fn write_entry(out: &mut Vec<u8>, key: &Self::Key, value: &Self::Value);
+    /// The size of an entry: the length of its encoding, computed from its parts.
+    fn entry_size(key: &Self::Key, value: &Self::Value) -> usize;
+    /// The encoding of an entry, as a generic value: the reference.
+    #[cfg(test)]
     fn entry_value(key: &Self::Key, value: &Self::Value) -> Value;
     /// The totals of one entry.
     fn entry_totals(value: &Self::Value) -> Self::Totals;
@@ -1291,7 +1383,12 @@ pub(crate) trait Map: Sized {
     fn totals(pointer: &Self::Pointer) -> Self::Totals;
     /// The sum of the sizes of the entries below a pointer.
     fn entries_size(pointer: &Self::Pointer) -> u64;
-    /// The encoding of a pointer.
+    /// Writes the encoding of a pointer after what `out` holds.
+    fn write_pointer(out: &mut Vec<u8>, pointer: &Self::Pointer);
+    /// The size of a pointer: the length of its encoding, computed from its parts.
+    fn pointer_size(pointer: &Self::Pointer) -> usize;
+    /// The encoding of a pointer, as a generic value: the reference.
+    #[cfg(test)]
     fn pointer_value(pointer: &Self::Pointer) -> Value;
     /// Reads the next item straight from its bytes: an entry or a pointer, as its shape
     /// says, each element checked.

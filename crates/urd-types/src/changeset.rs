@@ -80,7 +80,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::Hash;
-use crate::cbor::{Reader, Value};
+use crate::cbor::{self, Reader, Value};
 use crate::id::{ChangeId, ChangesetId, ChangesetKind, ContentId, FileChangeListId, PatchId};
 use crate::object::{self, Object, ObjectError, ObjectType};
 use crate::path::RepoPath;
@@ -509,6 +509,19 @@ fn file_change_value(path: &RepoPath, change: &FileChange) -> Value {
     Value::Array(vec![path_value(path), change.value()])
 }
 
+/// Writes one file change, `[path, change]`, straight to bytes: what encoding
+/// [`file_change_value`] writes.
+fn write_file_change(out: &mut Vec<u8>, path: &RepoPath, change: &FileChange) {
+    cbor::write_array(out, 2);
+    cbor::write_text(out, path.as_str());
+    change.write(out);
+}
+
+/// The length of one file change written: its size as an item, computed from its parts.
+fn file_change_len(path: &RepoPath, change: &FileChange) -> usize {
+    cbor::head_len(2) + cbor::text_len(path.as_str().len()) + change.written_len()
+}
+
 pub(crate) fn file_change_entry(value: Value) -> Result<(RepoPath, FileChange), ObjectError> {
     let [path, change] = schema::tuple(value, "file change entry")?;
     Ok((
@@ -587,6 +600,63 @@ impl FileChange {
                     }),
                 )
                 .build(),
+        }
+    }
+
+    /// Writes the change straight to bytes, as [`value`](Self::value) encodes: the empty
+    /// map for a deletion, else the fields 0 to 2, and 3 for a copy.
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Delete => cbor::write_map(out, 0),
+            Self::Change {
+                content,
+                size,
+                kind,
+                copy_from,
+            } => {
+                cbor::write_map(out, if copy_from.is_some() { 4 } else { 3 });
+                cbor::write_unsigned(out, 0);
+                schema::write_hash(out, &content.hash());
+                cbor::write_unsigned(out, 1);
+                cbor::write_unsigned(out, *size);
+                cbor::write_unsigned(out, 2);
+                cbor::write_unsigned(out, kind.code());
+                if let Some((path, source)) = copy_from {
+                    cbor::write_unsigned(out, 3);
+                    cbor::write_array(out, 2);
+                    cbor::write_text(out, path.as_str());
+                    schema::write_hash(out, &source.hash());
+                }
+            }
+        }
+    }
+
+    /// The length of the change written, computed from its parts.
+    fn written_len(&self) -> usize {
+        match self {
+            Self::Delete => cbor::head_len(0),
+            Self::Change {
+                size,
+                kind,
+                copy_from,
+                ..
+            } => {
+                let copy = copy_from.as_ref().map_or(0, |(path, _)| {
+                    cbor::unsigned_len(3)
+                        + cbor::head_len(2)
+                        + cbor::text_len(path.as_str().len())
+                        + schema::HASH_LEN
+                });
+                let fields = if copy_from.is_some() { 4 } else { 3 };
+                cbor::head_len(fields)
+                    + cbor::unsigned_len(0)
+                    + schema::HASH_LEN
+                    + cbor::unsigned_len(1)
+                    + cbor::unsigned_len(*size)
+                    + cbor::unsigned_len(2)
+                    + cbor::unsigned_len(kind.code())
+                    + copy
+            }
         }
     }
 
