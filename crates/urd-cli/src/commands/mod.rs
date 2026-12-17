@@ -9,6 +9,7 @@ pub mod cat;
 pub mod commit;
 pub mod diff;
 pub mod export;
+pub mod export_git;
 pub mod help;
 pub mod import;
 pub mod import_stream;

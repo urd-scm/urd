@@ -126,7 +126,7 @@
 //! | `import-failed` | 1 | a commit or a tag of the history can't be imported as it is; what was imported before it stays |
 //! | `not-verified` | 1 | a commit checked again does not give its tree: the mismatches are listed |
 //! | `not-exact` | 1 | `urd export --exact` found what would come back with another id: nothing was written |
-//! | `export-failed` | 1 | a changeset can't be written in the stream of an export |
+//! | `export-failed` | 1 | a changeset can't be written in the stream of an export, or to a repository of git: a tree written is not its changeset's, or a reference set is moved before it is read again |
 //! | `stream-refused` | 1 | a stream says what an import can't take: its line and command are named; what was imported before its batch stays |
 //! | `invalid-marks` | 1 | a file given to `--import-marks` does not read as marks: its line is named |
 //!
@@ -182,11 +182,15 @@
 //! - `urd export` writes refs and tags, and their history, as a stream that `git
 //!   fast-import` reads, and reports first which commits won't come back with the ids they
 //!   had (see [`commands::export`]).
+//! - `urd export git PATH` writes them to a repository of git as git's own objects, every
+//!   commit, tree, blob and tag of an imported history at the id it had (see
+//!   [`commands::export_git`]).
 //!
 //! The commands that read write nothing to the store, which they open for reading only:
 //! only `urd diff` against the disk saves the stat cache, as `urd status` does; and `urd
-//! export` and `urd import verify`, which need git's id of the tree of each changeset, open
-//! it for writing to store that id where it was never derived (a changeset made in Urd).
+//! export`, `urd export git` and `urd import verify`, which need git's id of the tree of each
+//! changeset, open it for writing to store that id where it was never derived (a changeset
+//! made in Urd).
 //! `urd import git` and `urd import stream` hold the repository alone for their whole run. Ids are
 //! whole for a program and their first 12 digits for a person; paths are from the top for a
 //! program, and from the working directory for a person, but in a patch, whose paths are
@@ -271,7 +275,7 @@ pub use context::{Context, Stdin, System, Vars};
 pub use failure::{Code, Details, Exit, Failure};
 pub use output::{Answer, Document, Parts, Stop};
 
-use cli::{Cli, Command, ImportCommand, VerifyCommand};
+use cli::{Cli, Command, ExportArgs, ExportCommand, ImportCommand, VerifyCommand};
 use output::{Json, Reply};
 
 /// What the process was given. The library reads nothing else of the process.
@@ -439,6 +443,10 @@ async fn dispatch<E: Env>(
                 }
             },
         },
+        Some(Command::Export(ExportArgs {
+            command: Some(ExportCommand::Git(args)),
+            ..
+        })) => reply(commands::export_git::run(&args, context).await),
         Some(Command::Export(args)) if json => {
             document(commands::export::document(&args, context).await)
         }
