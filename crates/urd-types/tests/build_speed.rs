@@ -169,7 +169,8 @@ fn update(
 
 /// Times `work(i)`, `per_run` times a run, `i` counting up: the median time of one, printed
 /// whole and divided by `entries`.
-fn time(what: &str, per_run: usize, entries: usize, mut work: impl FnMut(usize)) -> Duration {
+fn time(what: &str, per_run: usize, entries: u32, mut work: impl FnMut(usize)) -> Duration {
+    let entries = f64::from(entries);
     // One untimed, so that the first run is not the one that warms up.
     work(0);
     let mut each = Vec::new();
@@ -184,7 +185,7 @@ fn time(what: &str, per_run: usize, entries: usize, mut work: impl FnMut(usize))
         println!(
             "{what}, run {run}: {:.1} µs, {:.3} µs an entry; load {}",
             one.as_secs_f64() * 1e6,
-            one.as_secs_f64() * 1e6 / entries as f64,
+            one.as_secs_f64() * 1e6 / entries,
             load()
         );
         each.push(one);
@@ -194,7 +195,7 @@ fn time(what: &str, per_run: usize, entries: usize, mut work: impl FnMut(usize))
     println!(
         "{what}, median: {:.1} µs, {:.3} µs an entry",
         median.as_secs_f64() * 1e6,
-        median.as_secs_f64() * 1e6 / entries as f64
+        median.as_secs_f64() * 1e6 / entries
     );
     median
 }
@@ -264,14 +265,14 @@ fn a_sharded_directory_of_50000_entries_updated_at_one_entry() {
     let (root, objects) = built(&tree);
     let mut store = Store::default();
     store.put(objects);
-    // The entries of the nodes the update reads and makes again: about one node per level.
+    // Per update: it reads and makes about one node per level.
     time(
         "a sharded directory of 50,000 entries, one updated",
         200,
         1,
         |i| {
             let (id, made) = update(&store, root, vec![edit_of("", 50_000, i)]);
-            assert!(!made.is_empty());
+            assert_ne!(made.len(), 0);
             black_box((id, made));
         },
     );
