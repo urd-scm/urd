@@ -1,6 +1,6 @@
 [package]
 name = "urd-git"
-description = "Git's objects to the byte: ids, commits, trees and tags read from their bytes and written back to the same bytes."
+description = "Git's objects to the byte: ids, commits, trees and tags read from their bytes and written back to the same bytes, and written into packs."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

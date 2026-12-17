@@ -19,9 +19,10 @@
 )]
 
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -43,8 +44,7 @@ impl Git {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = loop {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir =
-                std::env::temp_dir().join(format!("urd-git-pack-{}-{n}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("urd-git-pack-{}-{n}", std::process::id()));
             match fs::create_dir(&dir) {
                 Ok(()) => break dir,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -156,8 +156,15 @@ struct Listed {
 }
 
 /// The objects `git verify-pack -v` lists of `pack`, in the order of their offsets.
-fn verify_pack(git: &Git, pack: &PathBuf) -> Vec<Listed> {
-    let out = git.ok(&[OsStr::new("verify-pack"), OsStr::new("-v"), pack.as_os_str()], b"");
+fn verify_pack(git: &Git, pack: &Path) -> Vec<Listed> {
+    let out = git.ok(
+        &[
+            OsStr::new("verify-pack"),
+            OsStr::new("-v"),
+            pack.as_os_str(),
+        ],
+        b"",
+    );
     let mut listed: Vec<Listed> = String::from_utf8(out)
         .unwrap()
         .lines()
@@ -182,7 +189,9 @@ fn verify_pack(git: &Git, pack: &PathBuf) -> Vec<Listed> {
 fn objects() -> Vec<(Kind, Vec<u8>)> {
     let mut objects = Vec::new();
     for size in [0_usize, 1, 15, 16, 2047, 2048, (1 << 18) - 1, 1 << 18] {
-        let bytes: Vec<u8> = (0..size).map(|n| (n * 7 % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..size)
+            .map(|n| u8::try_from(n * 7 % 251).unwrap())
+            .collect();
         objects.push((Kind::Blob, bytes));
     }
     objects.push((Kind::Blob, b"the same line again\n".repeat(5000)));
@@ -205,7 +214,8 @@ fn objects() -> Vec<(Kind, Vec<u8>)> {
 
 /// The pack of `objects`, at `level`.
 fn pack_of(objects: &[(Kind, Vec<u8>)], level: Level) -> Vec<u8> {
-    let mut writer = Writer::new(Vec::new(), objects.len() as u32, level).unwrap();
+    let count = u32::try_from(objects.len()).unwrap();
+    let mut writer = Writer::new(Vec::new(), count, level).unwrap();
     for (kind, bytes) in objects {
         writer.object(*kind, bytes).unwrap();
     }
@@ -222,14 +232,23 @@ fn git_indexes_a_pack_and_lists_what_was_written() {
         let pack = pack_of(&objects, level);
         let out = git.ok(&["index-pack", "--stdin", "--fix-thin"], &pack);
         // `pack\t<checksum>`: the checksum is the pack's trailer.
-        let trailer: String = pack[pack.len() - TRAILER_LEN..]
+        let trailer = pack[pack.len() - TRAILER_LEN..]
             .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(String::from_utf8(out).unwrap(), format!("pack\t{trailer}\n"));
+            .fold(String::new(), |mut text, b| {
+                write!(text, "{b:02x}").unwrap();
+                text
+            });
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("pack\t{trailer}\n")
+        );
         let packs = git.packs();
         assert_eq!(packs.len(), 1);
-        assert_eq!(fs::read(&packs[0]).unwrap(), pack, "git kept the pack as it is");
+        assert_eq!(
+            fs::read(&packs[0]).unwrap(),
+            pack,
+            "git kept the pack as it is"
+        );
         let listed = verify_pack(&git, &packs[0]);
         assert_eq!(listed.len(), objects.len());
         for ((kind, bytes), listed) in objects.iter().zip(&listed) {
@@ -259,7 +278,8 @@ fn git_refuses_a_pack_whose_trailer_or_count_is_wrong() {
     assert!(!git.run(&["index-pack", "--stdin"], &wrong).status.success());
     // A header that says one object more than the pack holds.
     let mut more = pack.clone();
-    more[..HEADER_LEN].copy_from_slice(&header(objects.len() as u32 + 1));
+    let count = u32::try_from(objects.len()).unwrap();
+    more[..HEADER_LEN].copy_from_slice(&header(count + 1));
     assert!(!git.run(&["index-pack", "--stdin"], &more).status.success());
     assert!(git.packs().is_empty(), "nothing was kept");
     assert!(git.run(&["index-pack", "--stdin"], &pack).status.success());
