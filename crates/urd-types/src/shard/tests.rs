@@ -25,6 +25,7 @@ use crate::path::{Name, RepoPath};
 use crate::tree::{self, Entry, Rollup, Tree, TreeBuilder, TreeMap};
 
 mod decode;
+mod encode;
 
 /// Small constants for trees: the largest generated entry is 72 bytes, the largest pointer
 /// 90. A pointer alone may reach the minimum, so that the rule that a node above level 0 holds
@@ -207,7 +208,15 @@ fn cut_by_definition(params: Params, level: u8, items: &[(Vec<u8>, usize)]) -> V
 
 /// The objects of the layout of `entries` and its root, by definition.
 fn build_by_definition<M: Subject>(entries: &[(M::Key, M::Value)]) -> (Option<Hash>, Store) {
-    let params = M::PARAMS;
+    build_by_definition_with::<M>(M::PARAMS, entries)
+}
+
+/// The objects of the layout of `entries` and its root, by definition, with the constants
+/// `params`.
+fn build_by_definition_with<M: Subject>(
+    params: Params,
+    entries: &[(M::Key, M::Value)],
+) -> (Option<Hash>, Store) {
     let mut store = Store::new();
     let mut put = |ty: ObjectType, bytes: Vec<u8>| {
         let hash = ty.hash(&bytes);
