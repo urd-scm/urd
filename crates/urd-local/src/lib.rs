@@ -173,6 +173,13 @@
 //! ([`StoreError::ObjectTooLong`], [`StoreError::WrongId`]). On a closed repository, or a
 //! store of objects stopped by the disk, the failure comes before the check of the id.
 //!
+//! The store of objects compresses each object with zstd when that saves enough, at a level
+//! per type ([`urd_segstore::Options::with_compression_of`]): the nodes of trees, roots and
+//! shards, at a fast level ([`TREE_LEVEL`]), since their bytes are mostly ids, which are
+//! random, and a slower level gains little on them for much more time; contents, chunks,
+//! changesets and lists of file changes at zstd's default level. Reading does not depend on
+//! the levels: a repository written at any of them reads the same.
+//!
 //! A set-once record lives in the metadata store, under the key `once/` followed by the
 //! record's key ([`RECORD_PREFIX`]). Setting it is one transaction, "if the key is absent,
 //! put it"; when the key is taken, its value is read and compared: equal, the answer is
@@ -280,7 +287,7 @@ pub use layout::{
 pub use lock::LOCK_RETRY;
 #[cfg(feature = "bugs")]
 pub use options::Bug;
-pub use options::Options;
+pub use options::{Options, TREE_LEVEL};
 
 use layout::MAX_FOUND;
 use lock::Refused;
