@@ -475,7 +475,7 @@ fn a_cut_while_a_barrier_runs_and_the_next_batch_is_put_writes_at_most_two_batch
             .with_batch(batch)
             .with_readers(1);
         let commits = walked(&history.repo, &import_);
-        assert!(commits.len() > 6 * batch, "{} commits", commits.len());
+        assert!(commits.len() > 4 * batch, "{} commits", commits.len());
         let expected = reference(&history.repo, &import_, &commits);
         let (mut sim, record) = simulation(seed, &history, &import_, &commits);
 

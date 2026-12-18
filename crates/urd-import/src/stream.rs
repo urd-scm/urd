@@ -5,7 +5,8 @@
 //! git. [`import_stream`] reads one ([`urd_git::stream::Reader`]) and records its history in
 //! a repository of Urd, over its interface ([`RepoApi`]), as the import of a git repository
 //! ([`pipeline`](crate::pipeline)) records one: in bounded memory, in batches each made
-//! durable by one barrier, the map written after its changesets, refs and tags last.
+//! durable by one barrier while the next is put, the map written once its changesets are
+//! durable, refs and tags last.
 //!
 //! # What each command becomes
 //!
@@ -67,9 +68,15 @@
 //! Contents and changesets are named by the hash of their bytes, and the map is set once:
 //! a stream given again writes nothing twice. A commit whose original id is mapped already
 //! is not put again. An import stopped anywhere (a crash, a stream cut short, a refusal)
-//! leaves what its last barrier made durable: its contents, its changesets and their map,
-//! never a ref. The next run of the whole stream reads it again from its start, makes the
-//! same changesets, finds those it mapped, and puts the rest, then the refs and the tags.
+//! leaves what its last barrier made durable: its contents, its changesets, and the map of
+//! the batches before the last it made durable, never a ref. The next run of the whole
+//! stream reads it again from its start, makes the same changesets, finds those it mapped,
+//! and puts the rest, then the refs and the tags.
+//!
+//! As in the import of a repository of git, a batch is put while the barrier of the batch
+//! before it runs, and a batch's map is written once its barrier has returned, and made
+//! durable by the next: at most two batches are in flight, and their changesets are what a
+//! crash may make the next run write again.
 //!
 //! # Memory
 //!
@@ -244,8 +251,9 @@ impl StreamImport {
         self
     }
 
-    /// The same import, telling `tell` how far it has got after each batch, once its
-    /// barrier has returned: what it says is imported is durable.
+    /// The same import, telling `tell` how far it has got after each batch, once the barrier
+    /// that makes its map durable has returned (the next batch's, or for the last batch the
+    /// one after the references): what it says is imported is durable.
     #[must_use]
     pub fn with_progress(mut self, tell: impl Fn(&StreamProgress) + Send + Sync + 'static) -> Self {
         self.progress = Some(OnStreamProgress(Arc::new(tell)));
@@ -738,6 +746,8 @@ where
     let (refs, tags, unnamed) = refs::references(api, &import, ended.refs).await?;
     let barrier_start = Instant::now();
     barrier.barrier().await.map_err(StreamError::Barrier)?;
+    // It made the last batch's map durable.
+    shared.end_durable();
     let mut report = shared.report();
     report.stages.barriers.add(barrier_start.elapsed(), 1, 0);
     report.stages.refs.add(

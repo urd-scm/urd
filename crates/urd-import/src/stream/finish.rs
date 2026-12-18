@@ -1,7 +1,18 @@
 //! The finish of each batch: the commits whose original ids are mapped already found, the
-//! others put, then the map of the new ones written, then one barrier. A batch starts only
-//! once the one before it is durable.
+//! others put, then one barrier, and once it has returned, the map of the new ones. The next
+//! batch is put while a batch's barrier runs: at most two batches are in flight, the one
+//! whose barrier runs and the one being put.
+//!
+//! A batch's barrier runs beside the put of the next batch, in the finish's own task, so
+//! that a failure of either stops both. A batch's barrier starts only once the barrier
+//! before it has returned and that batch's map is written: so each barrier makes durable
+//! the changesets of its batch and the map of the batch before. A batch is counted, and
+//! told, once its map is durable: after the barrier that follows its own, or for the last
+//! batch, after the barrier after the references.
 
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::sync::mpsc::Receiver;
@@ -10,11 +21,15 @@ use urd_engine::{MAX_BATCH, MAX_ITEMS, RepoApi, SourceId, SourceName};
 use urd_types::id::ChangesetId;
 
 use super::make::{Batch, Batched, Entry};
-use super::shared::{Gauge, Shared};
+use super::shared::{Gauge, Settled, Shared};
 use super::{Problem, Refusal, Stop, StreamError, repository};
 use crate::pipeline::Barrier;
 
-/// The finish stage: puts, maps and makes durable each batch, in order.
+/// A batch being made durable, then mapped: what to count once its map is durable.
+type Making = Pin<Box<dyn Future<Output = Result<Settled, Stop>> + Send>>;
+
+/// The finish stage: puts each batch, in order, then makes it durable and maps it while the
+/// next batch is put.
 pub(super) async fn finish<A, B>(
     api: A,
     source: SourceName,
@@ -26,22 +41,79 @@ where
     A: RepoApi + Clone + 'static,
     B: Barrier,
 {
+    // The barrier of the batch put last, then its map: under way while the next is put,
+    // with the entries that map will write.
+    let mut durable: Option<Making> = None;
+    let mut in_flight: BTreeMap<SourceId, ChangesetId> = BTreeMap::new();
+    // The batch whose map was written last: counted once a barrier makes the map durable.
+    let mut mapped: Option<Settled> = None;
     loop {
-        match input.recv().await.ok_or(Stop::Aborted)? {
-            Batched::End => return Ok(()),
-            Batched::Batch(batch) => one(&api, &source, barrier.as_ref(), batch, &shared).await?,
+        let previous = durable.take();
+        let next = next_batch(&api, &source, &mut input, &in_flight, &shared);
+        let previous = async move {
+            match previous {
+                Some(made) => made.await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let (next, made) = tokio::try_join!(next, previous)?;
+        if let Some(made) = made {
+            // Its barrier made the map of the batch before it durable.
+            if let Some(before) = mapped.replace(made) {
+                shared.batch_durable(before);
+            }
         }
+        let Some(put) = next else {
+            // The barrier after the references makes the last map durable.
+            if let Some(last) = mapped {
+                shared.durable_at_the_end(last);
+            }
+            return Ok(());
+        };
+        in_flight = put.to_map.iter().cloned().collect();
+        let made = made_durable(
+            api.clone(),
+            source.clone(),
+            Arc::clone(&barrier),
+            put,
+            Arc::clone(&shared),
+        );
+        durable = Some(Box::pin(made));
     }
 }
 
-/// Finishes `batch`.
-async fn one<A: RepoApi, B: Barrier>(
+/// A batch put, to make durable, then to map.
+struct Put {
+    index: u64,
+    imported: u64,
+    skipped: u64,
+    to_map: Vec<(SourceId, ChangesetId)>,
+}
+
+/// Takes the next batch and puts it; `None` at the end. The original ids the batch in
+/// flight will map are `in_flight`.
+async fn next_batch<A: RepoApi>(
     api: &A,
     source: &SourceName,
-    barrier: &B,
-    batch: Batch,
+    input: &mut Receiver<Batched>,
+    in_flight: &BTreeMap<SourceId, ChangesetId>,
     shared: &Shared,
-) -> Result<(), Stop> {
+) -> Result<Option<Put>, Stop> {
+    match input.recv().await.ok_or(Stop::Aborted)? {
+        Batched::End => Ok(None),
+        Batched::Batch(batch) => put(api, source, batch, in_flight, shared).await.map(Some),
+    }
+}
+
+/// Puts `batch`: the commits whose original ids are mapped already, by an earlier import or
+/// by the batch in flight (`in_flight`), are not put again.
+async fn put<A: RepoApi>(
+    api: &A,
+    source: &SourceName,
+    batch: Batch,
+    in_flight: &BTreeMap<SourceId, ChangesetId>,
+    shared: &Shared,
+) -> Result<Put, Stop> {
     let index = batch.index;
     let total: u64 = batch
         .entries
@@ -50,7 +122,8 @@ async fn one<A: RepoApi, B: Barrier>(
         .sum();
 
     // The commits mapped already, by an earlier import of the same stream, are durable: they
-    // are not put again.
+    // are not put again. Nor are those the batch in flight maps: its barrier makes them
+    // durable.
     let start = Instant::now();
     let originals: Vec<SourceId> = batch
         .entries
@@ -65,7 +138,10 @@ async fn one<A: RepoApi, B: Barrier>(
                 .map_err(repository("looking commits up in the map"))?,
         );
     }
-    let mut mapped = mapped.into_iter();
+    let mut mapped = originals
+        .iter()
+        .zip(mapped)
+        .map(|(original, there)| there.or_else(|| in_flight.get(original).copied()));
     let mut to_put: Vec<Entry> = Vec::with_capacity(batch.entries.len());
     let mut to_map: Vec<(SourceId, ChangesetId)> = Vec::new();
     let mut skipped = 0;
@@ -116,27 +192,49 @@ async fn one<A: RepoApi, B: Barrier>(
     shared.set_put(index + 1);
     shared.release(Gauge::BatchBytes, total);
     shared.stages(|stages| stages.put.add(start.elapsed(), imported, total));
+    Ok(Put {
+        index,
+        imported,
+        skipped,
+        to_map,
+    })
+}
 
-    // Map, then make durable: only then are its commits counted, and told.
-    let start = Instant::now();
-    let new = to_map.len() as u64;
-    if !to_map.is_empty() {
-        api.map_ids(source, to_map)
-            .await
-            .map_err(repository("writing the map"))?;
-    }
-    shared.set_mapped(index + 1);
-    shared.stages(|stages| stages.map.add(start.elapsed(), new, 0));
+/// Makes the batch `put` durable by a barrier, then writes the map of its new commits: only
+/// then, so that the map never names a changeset that is not durable. What to count once
+/// its map is durable.
+async fn made_durable<A: RepoApi, B: Barrier>(
+    api: A,
+    source: SourceName,
+    barrier: Arc<B>,
+    put: Put,
+    shared: Arc<Shared>,
+) -> Result<Settled, Stop> {
+    let Put {
+        index,
+        imported,
+        skipped,
+        to_map,
+    } = put;
     let start = Instant::now();
     barrier
         .barrier()
         .await
         .map_err(|error| Stop::Failed(StreamError::Barrier(error)))?;
-    shared.batch_durable(|report| {
-        report.stages.barriers.add(start.elapsed(), 1, 0);
-        report.commits.imported += imported;
-        report.commits.skipped += skipped;
-        report.commits.mapped += new + skipped;
-    });
-    Ok(())
+    shared.stages(|stages| stages.barriers.add(start.elapsed(), 1, 0));
+
+    let start = Instant::now();
+    let new = to_map.len() as u64;
+    if !to_map.is_empty() {
+        api.map_ids(&source, to_map)
+            .await
+            .map_err(repository("writing the map"))?;
+    }
+    shared.set_mapped(index + 1);
+    shared.stages(|stages| stages.map.add(start.elapsed(), new, 0));
+    Ok(Settled {
+        imported,
+        skipped,
+        mapped: new + skipped,
+    })
 }

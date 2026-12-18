@@ -439,7 +439,7 @@ fn a_cut_while_a_barrier_runs_and_the_next_batch_is_put_writes_at_most_two_batch
         };
         let batch = 2;
         let import = import_of().with_batch(batch);
-        assert!(commits.len() > 5 * batch, "{} commits", commits.len());
+        assert!(commits.len() > 4 * batch, "{} commits", commits.len());
         let expected = reference(&stream, import.clone(), &commits);
         let (mut sim, record) = simulation(seed, &Arc::new(stream), &import, &commits);
 

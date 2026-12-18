@@ -28,28 +28,34 @@
 //!   mismatch failing the import with the commit and the path.
 //! - **Convert** each commit in order ([`convert`](crate::convert)).
 //! - **Put** the changesets of a batch, parents first; **verify** each commit: git's id of
-//!   the tree of its changeset is the commit's tree's; **map** the batch; then one
-//!   **barrier**, which makes it durable.
+//!   the tree of its changeset is the commit's tree's; then one **barrier**, which makes them
+//!   durable, and only then **map** the batch. The next batch is put while the barrier runs.
 //! - **References**: each ref made, or moved forward; each tag made; then one barrier.
 //!
 //! # Batches and durability
 //!
 //! A repository that defers durability to a barrier answers its writes once applied; the
 //! caller gives the import its [`Barrier`]. A batch is [`Import::batch`] commits, at most
-//! [`MAX_ENTRIES`]: its changesets are put, verified and mapped, then one barrier makes it
-//! durable. So after a crash the repository is as the last barrier left it: a map entry
+//! [`MAX_ENTRIES`]: its changesets are put and verified, then one barrier makes them durable,
+//! and only once it has returned is the batch's map written. The next barrier makes that map
+//! durable, with the next batch's changesets; the last batch's map, the barrier after the
+//! references. So after a crash the repository is as the last barrier left it: a map entry
 //! never names a changeset that is not durable, and a batch done again writes nothing
 //! twice, as every put is idempotent.
 //!
-//! The changesets of a batch are put only once the batch before it is durable: at a crash,
-//! at most one batch of changesets is lost, and done again.
+//! A batch's barrier would leave the import idle for as long as it runs, so the next batch is
+//! put and verified meanwhile. At most two batches are in flight: the one whose barrier runs,
+//! and the one being put; a batch's barrier starts only once the barrier before it has
+//! returned and that batch's map is written. At a crash, the changesets of those two
+//! batches may be lost, and are written again; the batch before them, whose changesets are
+//! durable and whose map may not be, is put again too, which writes nothing.
 //!
 //! # Progress
 //!
 //! An import of a long history runs for a long time. Its caller may be told how far it has
 //! got ([`Import::with_progress`]): once when the walk ends, which gives the number of
-//! commits to come, and after each batch once its barrier has returned, so that what it is
-//! told is imported stays imported, whatever happens next.
+//! commits to come, and after each batch once the barrier that makes its map durable has
+//! returned, so that what it is told is imported stays imported, whatever happens next.
 //!
 //! # What runs where
 //!
@@ -67,12 +73,14 @@
 //! - the **conversion** makes each changeset, in order, and gathers them in batches; at
 //!   most one batch waits after it;
 //! - the **finish** puts each batch in runs of 64 changesets, while a task of its own
-//!   verifies each run put; then maps the batch and makes it durable.
+//!   verifies each run put; then makes the batch durable, and maps it, while it puts the
+//!   next.
 //!
 //! So reading runs ahead of the conversion, the contents of the next commits are read and
 //! stored while the current ones are converted, a batch is put and verified while the next
-//! is converted, and a run is verified while the next is put. Each queue is bounded, so
-//! what is held does not grow with the history: see [`Held`] for what is counted.
+//! is converted, a run is verified while the next is put, and a batch is made durable while
+//! the next is put. Each queue is bounded, so what is held does not grow with the history:
+//! see [`Held`] for what is counted.
 //!
 //! # Memory
 //!
@@ -286,8 +294,10 @@ impl Import {
     }
 
     /// The same import, telling `tell` how far it has got: once when the walk ends, with
-    /// every commit walked, and after each batch, once its barrier has returned, so that
-    /// what it says is imported is durable. Each time, the counts include every count told
+    /// every commit walked, and after each batch, once the barrier that makes its map
+    /// durable has returned (the next batch's, or for the last batch the one after the
+    /// references), so that what it says is imported is durable, and a run after a crash
+    /// skips it. Each time, the counts include every count told
     /// before; the last time, they are those of the [`Report`]. An import that finds nothing
     /// new tells the walk's end alone.
     #[must_use]
@@ -736,6 +746,8 @@ where
         .await
         .map_err(ImportError::Barrier)?;
     shared.counts.barrier_answered();
+    // It made the last batch's map durable.
+    shared.end_durable();
     shared.counts.set(Part::References, Waiting::Ended);
     // The readers are kept until here, so that the watchdog follows the import to its end.
     drop(pool);

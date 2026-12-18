@@ -10,6 +10,17 @@ use tokio::time::Instant;
 
 use super::{OnStreamProgress, StreamProgress, StreamReport, StreamStages};
 
+/// What a batch adds to the report once its changesets and its map are durable.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Settled {
+    /// Its commits put.
+    pub(super) imported: u64,
+    /// Its commits whose original ids were mapped already: not put again.
+    pub(super) skipped: u64,
+    /// Its commits with an original id, mapped now or before.
+    pub(super) mapped: u64,
+}
+
 /// A part of the import whose holding is counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Gauge {
@@ -30,6 +41,8 @@ pub(super) struct Shared {
     put_grew: Notify,
     /// The batches whose map is written.
     mapped: AtomicU64,
+    /// The last batch, whose map the barrier after the references makes durable.
+    last: Mutex<Option<Settled>>,
     /// The bytes of the stream read.
     read: AtomicU64,
     progress: Option<OnStreamProgress>,
@@ -51,6 +64,7 @@ impl Shared {
             put: AtomicU64::new(0),
             put_grew: Notify::new(),
             mapped: AtomicU64::new(0),
+            last: Mutex::new(None),
             read: AtomicU64::new(0),
             progress,
             start,
@@ -135,11 +149,28 @@ impl Shared {
         self.mapped.store(batches, Ordering::Release);
     }
 
-    /// Counts a batch made durable, as `change` does, and tells it.
-    pub(super) fn batch_durable(&self, change: impl FnOnce(&mut StreamReport)) {
+    /// Keeps the last batch, whose map the barrier after the references makes durable, to
+    /// count once it has returned ([`Shared::end_durable`]).
+    pub(super) fn durable_at_the_end(&self, settled: Settled) {
+        *lock(&self.last) = Some(settled);
+    }
+
+    /// Counts the last batch, if one is kept, and tells it: the barrier after the
+    /// references has made its map durable.
+    pub(super) fn end_durable(&self) {
+        let last = lock(&self.last).take();
+        if let Some(settled) = last {
+            self.batch_durable(settled);
+        }
+    }
+
+    /// Counts a batch whose changesets and map are durable, and tells it.
+    pub(super) fn batch_durable(&self, settled: Settled) {
         let (commits, batches) = {
             let mut report = lock(&self.report);
-            change(&mut report);
+            report.commits.imported += settled.imported;
+            report.commits.skipped += settled.skipped;
+            report.commits.mapped += settled.mapped;
             report.batches += 1;
             (report.commits, report.batches)
         };

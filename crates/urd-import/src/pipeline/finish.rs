@@ -1,22 +1,32 @@
-//! The finish of each batch: its changesets put, each verified by its tree's id, its map
-//! written, then one barrier. A batch starts only once the one before it is durable.
+//! The finish of each batch: its changesets put, each verified by its tree's id, then one
+//! barrier, and once it has returned, its map. The next batch is put and verified while a
+//! batch's barrier runs: at most two batches are in flight, the one whose barrier runs and
+//! the one being put.
 //!
 //! A batch is put in runs of [`RUN`] changesets, parents first, and a task of its own
 //! verifies each run once it is known, while the next is put: putting and verifying are
-//! the costliest steps of an import, and each runs on its own thread so. The map is written
-//! once every changeset of the batch is verified.
+//! the costliest steps of an import, and each runs on its own thread so.
+//!
+//! A batch's barrier runs beside the put of the next batch, in the finish's own task, so
+//! that a failure of either stops both, as a failure of another stage stops the finish. A
+//! batch's barrier starts only once the barrier before it has returned and that batch's map
+//! is written: so each barrier makes durable the changesets of its batch and the map of the
+//! batch before. A batch is counted, and told, once its map is durable: after the barrier
+//! that follows its own, or for the last batch, after the barrier after the references.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 use tokio::time::Instant;
-use urd_engine::{MAX_BATCH, RepoApi, SourceName};
+use urd_engine::{MAX_BATCH, RepoApi, SourceId, SourceName};
 use urd_git::oid::Oid;
 use urd_types::id::ChangesetId;
 
 use super::make::{Batch, Batched};
 use super::report::{NotVerifiable, NotVerified};
-use super::shared::{Gauge, Shared};
+use super::shared::{Gauge, Settled, Shared};
 use super::walk::source_id;
 use super::watch::{Part, Waiting};
 use super::{Barrier, ImportError, Staged, Stop, repository};
@@ -26,7 +36,11 @@ use crate::config::Config;
 /// The changesets put at once, and verified together.
 const RUN: usize = 64;
 
-/// The finish stage: puts, verifies, maps and makes durable each batch, in order.
+/// A batch being made durable, then mapped: what to count once its map is durable.
+type Making = Pin<Box<dyn Future<Output = Result<Settled, Stop>> + Send>>;
+
+/// The finish stage: puts and verifies each batch, in order, then makes it durable and maps
+/// it while the next batch is put.
 pub(super) async fn finish<A, B>(
     api: A,
     source: SourceName,
@@ -40,24 +54,46 @@ where
     B: Barrier,
 {
     shared.counts.set(Part::Finish, Waiting::Working);
+    // The barrier of the batch put last, then its map: under way while the next is put.
+    let mut durable: Option<(u64, Making)> = None;
+    // The batch whose map was written last: counted once a barrier makes the map durable.
+    let mut mapped: Option<Settled> = None;
     loop {
-        let batched = shared
-            .waiting(Part::Finish, Waiting::Input, input.recv())
-            .await
-            .ok_or(Stop::Aborted)?;
-        match batched {
-            Batched::End => {
-                shared.counts.set(Part::Finish, Waiting::Ended);
-                return Ok(());
+        let previous = durable.take();
+        let waits_for = previous.as_ref().map(|(index, _)| *index);
+        let next = next_batch(&api, config, &mut input, &shared, waits_for);
+        let previous = async move {
+            match previous {
+                Some((_, made)) => made.await.map(Some),
+                None => Ok(None),
             }
-            Batched::Batch(batch) => {
-                shared.counts.took(Part::Finish, 1);
-                shared.counts.finishing(Some(batch.index));
-                one(&api, &source, config, barrier.as_ref(), batch, &shared).await?;
-                shared.counts.finishing(None);
-                shared.counts.gave(Part::Finish, 1);
+        };
+        let (next, made) = tokio::try_join!(next, previous)?;
+        shared.counts.set(Part::Finish, Waiting::Working);
+        if let Some(made) = made {
+            // Its barrier made the map of the batch before it durable.
+            if let Some(before) = mapped.replace(made) {
+                shared.batch_durable(before);
             }
         }
+        let Some(put) = next else {
+            // The barrier after the references makes the last map durable.
+            if let Some(last) = mapped {
+                shared.durable_at_the_end(last);
+            }
+            shared.counts.finishing(None);
+            shared.counts.set(Part::Finish, Waiting::Ended);
+            return Ok(());
+        };
+        let index = put.index;
+        let made = made_durable(
+            api.clone(),
+            source.clone(),
+            Arc::clone(&barrier),
+            put,
+            Arc::clone(&shared),
+        );
+        durable = Some((index, Box::pin(made)));
     }
 }
 
@@ -77,19 +113,55 @@ struct Found {
     not_verified: Vec<NotVerified>,
 }
 
-async fn one<A, B>(
+/// A batch put and verified, to make durable, then to map.
+struct Put {
+    index: u64,
+    entries: Vec<(SourceId, ChangesetId)>,
+    found: Found,
+}
+
+/// Takes the next batch, then puts and verifies it; `None` at the end. With the barrier of
+/// the batch `waits_for` under way, it then says it waits for that barrier.
+async fn next_batch<A>(
     api: &A,
-    source: &SourceName,
     config: Config,
-    barrier: &B,
-    batch: Batch,
+    input: &mut mpsc::Receiver<Batched>,
     shared: &Arc<Shared>,
-) -> Result<(), Stop>
+    waits_for: Option<u64>,
+) -> Result<Option<Put>, Stop>
 where
     A: RepoApi + Clone + 'static,
-    B: Barrier,
 {
-    let (count, index) = (batch.entries.len() as u64, batch.index);
+    let batched = shared
+        .waiting(Part::Finish, Waiting::Input, input.recv())
+        .await
+        .ok_or(Stop::Aborted)?;
+    let put = match batched {
+        Batched::End => None,
+        Batched::Batch(batch) => {
+            shared.counts.took(Part::Finish, 1);
+            shared.counts.finishing(Some(batch.index));
+            Some(put_and_verify(api, config, batch, shared).await?)
+        }
+    };
+    if let Some(index) = waits_for {
+        shared.counts.finishing(Some(index));
+        shared.counts.set(Part::Finish, Waiting::Barrier);
+    }
+    Ok(put)
+}
+
+/// Puts the changesets of `batch` and verifies them.
+async fn put_and_verify<A>(
+    api: &A,
+    config: Config,
+    batch: Batch,
+    shared: &Arc<Shared>,
+) -> Result<Put, Stop>
+where
+    A: RepoApi + Clone + 'static,
+{
+    let index = batch.index;
     let entries = batch
         .entries
         .iter()
@@ -110,33 +182,51 @@ where
         Ok(found) => found?,
         Err(error) => return Err(Stop::Failed(ImportError::Stopped(error.to_string()))),
     };
+    Ok(Put {
+        index,
+        entries,
+        found,
+    })
+}
 
-    // Map.
+/// Makes the batch `put` durable by a barrier, then writes its map: only then, so that the
+/// map never names a changeset that is not durable. What to count once its map is durable.
+async fn made_durable<A, B>(
+    api: A,
+    source: SourceName,
+    barrier: Arc<B>,
+    put: Put,
+    shared: Arc<Shared>,
+) -> Result<Settled, Stop>
+where
+    A: RepoApi,
+    B: Barrier,
+{
+    let Put {
+        index,
+        entries,
+        found,
+    } = put;
+    let count = entries.len() as u64;
     let start = Instant::now();
-    let mapped = api.map_ids(source, entries);
-    shared
-        .waiting(Part::Finish, Waiting::Repository, mapped)
+    shared.counts.barrier_asked();
+    barrier.barrier().await.map_err(ImportError::Barrier)?;
+    shared.counts.barrier_answered();
+    shared.counts.gave(Part::Finish, 1);
+    shared.stages(|stages| stages.barriers.add(start.elapsed(), 1, 0));
+
+    let start = Instant::now();
+    api.map_ids(&source, entries)
         .await
         .map_err(repository("writing the map"))?;
     shared.set_mapped(index + 1);
     shared.stages(|stages| stages.map.add(start.elapsed(), count, 0));
-
-    // Durable: only then are its commits counted, and told.
-    let start = Instant::now();
-    shared.counts.barrier_asked();
-    shared
-        .waiting(Part::Finish, Waiting::Barrier, barrier.barrier())
-        .await
-        .map_err(ImportError::Barrier)?;
-    shared.counts.barrier_answered();
-    shared.batch_durable(|report| {
-        report.stages.barriers.add(start.elapsed(), 1, 0);
-        report.commits.imported += count;
-        report.commits.verified += found.verified;
-        report.not_verifiable.extend(found.not_verifiable);
-        report.not_verified.extend(found.not_verified);
-    });
-    Ok(())
+    Ok(Settled {
+        imported: count,
+        verified: found.verified,
+        not_verifiable: found.not_verifiable,
+        not_verified: found.not_verified,
+    })
 }
 
 /// Puts the changesets of `batch` in runs, parents first, and gives each run to the

@@ -8,9 +8,22 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::report::{Report, Stages};
+use super::report::{NotVerifiable, NotVerified, Report, Stages};
 use super::watch::{Counts, Part, Waiting};
 use super::{OnProgress, Progress};
+
+/// What a batch adds to the report once its changesets and its map are durable.
+#[derive(Debug, Default)]
+pub(super) struct Settled {
+    /// Its commits imported.
+    pub(super) imported: u64,
+    /// Those of them verified.
+    pub(super) verified: u64,
+    /// Those that could not be verified.
+    pub(super) not_verifiable: Vec<NotVerifiable>,
+    /// Those that did not verify, with the configuration that keeps going.
+    pub(super) not_verified: Vec<NotVerified>,
+}
 
 /// A part of the import whose holding is counted: see [`Held`](super::Held).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +44,8 @@ pub(super) struct Shared {
     now: Mutex<[u64; 6]>,
     /// The batches whose map is written: every commit of a batch below this is mapped.
     mapped: AtomicU64,
+    /// The last batch, whose map the barrier after the references makes durable.
+    last: Mutex<Option<Settled>>,
     /// What is told of the progress, and whether the walk has ended. Held while a progress
     /// is told, and while what it tells changes, so that each progress told holds every
     /// count told before it.
@@ -61,6 +76,7 @@ impl Shared {
             }),
             now: Mutex::new([0; 6]),
             mapped: AtomicU64::new(0),
+            last: Mutex::new(None),
             telling: Mutex::new(false),
             progress,
             start,
@@ -75,16 +91,34 @@ impl Shared {
         self.tell(*walked_all);
     }
 
-    /// Counts a batch made durable, what it imported and what its verification found, as
-    /// `change` does, and tells it.
-    pub(super) fn batch_durable(&self, change: impl FnOnce(&mut Report)) {
+    /// Counts a batch whose changesets and map are durable, what it imported and what its
+    /// verification found, and tells it.
+    pub(super) fn batch_durable(&self, settled: Settled) {
         let walked_all = lock(&self.telling);
         {
             let mut report = lock(&self.report);
-            change(&mut report);
+            report.commits.imported += settled.imported;
+            report.commits.verified += settled.verified;
+            report.not_verifiable.extend(settled.not_verifiable);
+            report.not_verified.extend(settled.not_verified);
             report.batches += 1;
         }
         self.tell(*walked_all);
+    }
+
+    /// Keeps the last batch, whose map the barrier after the references makes durable, to
+    /// count once it has returned ([`Shared::end_durable`]).
+    pub(super) fn durable_at_the_end(&self, settled: Settled) {
+        *lock(&self.last) = Some(settled);
+    }
+
+    /// Counts the last batch, if one is kept, and tells it: the barrier after the
+    /// references has made its map durable.
+    pub(super) fn end_durable(&self) {
+        let last = lock(&self.last).take();
+        if let Some(settled) = last {
+            self.batch_durable(settled);
+        }
     }
 
     /// Tells the progress as the report holds it, if anything is told; under `telling`.

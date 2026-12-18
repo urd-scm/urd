@@ -100,9 +100,10 @@ async fn held(count: usize) -> Held {
 /// Checks that `held` is within what the limits and the queues allow, whatever the length
 /// of the history.
 fn check(held: &Held) {
-    // Three batches not mapped yet at most, and the most used beyond them.
+    // Four batches not mapped yet at most, and the most used beyond them: the batch whose
+    // barrier runs, the one being put meanwhile, the one waiting, and the one converted.
     assert!(
-        held.commits <= (LIMITS.commits + 3 * BATCH) as u64,
+        held.commits <= (LIMITS.commits + 4 * BATCH) as u64,
         "{held:?}"
     );
     assert!(held.blobs <= LIMITS.blobs as u64, "{held:?}");
