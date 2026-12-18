@@ -1,5 +1,5 @@
 //! The level of zstd each type of object is stored at in a repository: the nodes of trees,
-//! roots and shards, at zstd's fastest level, since their ids make them compress little;
+//! roots and shards, at zstd's fast level `-1`, since their ids make them compress little;
 //! contents, chunks, changesets and lists of file changes at zstd's default level.
 
 #![allow(
@@ -22,8 +22,8 @@ const LEVELS: [(ObjectType, i32); 6] = [
     (ObjectType::Chunk, 3),
     (ObjectType::Changeset, 3),
     (ObjectType::FileChangeList, 3),
-    (ObjectType::Tree, 1),
-    (ObjectType::TreeShard, 1),
+    (ObjectType::Tree, -1),
+    (ObjectType::TreeShard, -1),
 ];
 
 /// Lines of text, `len` bytes of them, that differ with `seed`: bytes that compress well,
@@ -42,7 +42,7 @@ fn text(seed: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn tree_nodes_are_stored_at_the_fastest_level_and_the_rest_at_the_default_level() {
+fn tree_nodes_are_stored_at_a_fast_level_and_the_rest_at_the_default_level() {
     let objects: Vec<(ObjectType, i32, Vec<u8>)> = LEVELS
         .iter()
         .enumerate()
@@ -51,7 +51,7 @@ fn tree_nodes_are_stored_at_the_fastest_level_and_the_rest_at_the_default_level(
     // The two levels give other bytes for each object: the frame tells which one it was.
     for (ty, _, bytes) in &objects {
         assert_ne!(
-            frame::compress(bytes, 1, usize::MAX),
+            frame::compress(bytes, -1, usize::MAX),
             frame::compress(bytes, 3, usize::MAX),
             "{ty:?}"
         );
