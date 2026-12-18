@@ -562,7 +562,7 @@ pub struct Cutter {
 
 impl Cutter {
     /// A cutter for the items of `level` of a map of `kind`, at the start of a node.
-    pub const fn new(kind: MapKind, level: u8) -> Self {
+    pub fn new(kind: MapKind, level: u8) -> Self {
         Self::with_params(Params::of(kind), level)
     }
 
@@ -644,6 +644,8 @@ impl Cutter {
 pub(crate) struct Params {
     /// [`LIMIT`].
     pub(crate) limit: usize,
+    /// The flat limit: a map whose entries fit in it is flat. At most `limit`.
+    pub(crate) flat: usize,
     /// [`MINIMUM`].
     pub(crate) minimum: usize,
     /// [`THRESHOLD_UNIT`].
@@ -653,13 +655,12 @@ pub(crate) struct Params {
 }
 
 impl Params {
-    /// The real constants for maps of `kind`.
-    pub(crate) const fn of(kind: MapKind) -> Self {
-        Self {
-            limit: LIMIT,
-            minimum: MINIMUM,
-            unit: THRESHOLD_UNIT,
-            largest_item: kind.largest_item(),
+    /// The real constants for maps of `kind`: for trees, those of the variant `URD_CUT`
+    /// names (see [`Cut`]); lists of file changes keep the format's.
+    pub(crate) fn of(kind: MapKind) -> Self {
+        match kind {
+            MapKind::Tree => Cut::chosen().params(kind),
+            MapKind::FileChanges => Cut::FORMAT.params(kind),
         }
     }
 
@@ -677,6 +678,109 @@ impl Params {
         self.unit
             .checked_mul((len + ENTRY_ESTIMATE) as u64)
             .ok_or(ShardError::KeyTooLong { len })
+    }
+}
+
+/// A variant of the constants of the cut rule, for measuring what other constants would
+/// give: a flat limit apart from [`LIMIT`], and another [`TARGET`] and [`MINIMUM`].
+///
+/// The variant is read once, from the environment variable `URD_CUT`: words
+/// `flat=<bytes>`, `target=<bytes>` and `minimum=<bytes>`, separated by commas, each
+/// optional. Without it, or for what it leaves out, the constants are the format's. It
+/// changes the cut of trees only: lists of file changes are written once per changeset, and
+/// share no node with another.
+///
+/// A variant other than the format's changes the id of every tree it shards differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cut {
+    /// The flat limit: a map is flat when its entries fit in it, or when the cut rule makes
+    /// one node of them at level 0.
+    pub(crate) flat: usize,
+    /// [`TARGET`].
+    pub(crate) target: usize,
+    /// [`MINIMUM`].
+    pub(crate) minimum: usize,
+}
+
+impl Cut {
+    /// The constants of the format.
+    pub(crate) const FORMAT: Self = Self {
+        flat: LIMIT,
+        target: TARGET,
+        minimum: MINIMUM,
+    };
+
+    /// The smallest target a variant may have: below it, the hash test of a long name could
+    /// pass the range of a `u64`.
+    const SMALLEST_TARGET: usize = 512;
+
+    /// The variant `URD_CUT` names, read once; the format's without it.
+    ///
+    /// A variant that does not parse is not one: the format's constants are used, and the
+    /// reason is printed once to standard error, so that a measurement can't run with
+    /// constants it did not ask for unnoticed.
+    pub(crate) fn chosen() -> Self {
+        static CHOSEN: LazyLock<Cut> = LazyLock::new(|| {
+            let Some(text) = std::env::var_os("URD_CUT") else {
+                return Cut::FORMAT;
+            };
+            match text.to_str().map(Cut::parse) {
+                Some(Ok(cut)) => cut,
+                Some(Err(error)) => {
+                    eprintln!("URD_CUT: {error}; the format's constants are used");
+                    Cut::FORMAT
+                }
+                None => {
+                    eprintln!("URD_CUT is not UTF-8; the format's constants are used");
+                    Cut::FORMAT
+                }
+            }
+        });
+        *CHOSEN
+    }
+
+    /// Parses a variant: see [`Cut`].
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let mut cut = Self::FORMAT;
+        for word in text.split(',').filter(|word| !word.is_empty()) {
+            let (name, value) = word
+                .split_once('=')
+                .ok_or_else(|| format!("`{word}` is not `name=bytes`"))?;
+            let value: usize = value
+                .parse()
+                .map_err(|_| format!("`{value}` is not a number of bytes"))?;
+            match name {
+                "flat" => cut.flat = value,
+                "target" => cut.target = value,
+                "minimum" => cut.minimum = value,
+                _ => return Err(format!("`{name}` is not flat, target or minimum")),
+            }
+        }
+        if cut.flat > LIMIT {
+            return Err(format!("a flat limit of {} is past the limit", cut.flat));
+        }
+        if cut.target < Self::SMALLEST_TARGET {
+            return Err(format!(
+                "a target of {} is below {}",
+                cut.target,
+                Self::SMALLEST_TARGET
+            ));
+        }
+        if cut.minimum == 0 || cut.minimum > LIMIT {
+            return Err(format!("a minimum of {} is not 1 to the limit", cut.minimum));
+        }
+        Ok(cut)
+    }
+
+    /// The constants of the rule for maps of `kind` with this variant.
+    pub(crate) fn params(self, kind: MapKind) -> Params {
+        Params {
+            limit: LIMIT,
+            flat: self.flat,
+            minimum: self.minimum,
+            unit: u64::MAX / self.target as u64,
+            largest_item: kind.largest_item(),
+        }
     }
 }
 

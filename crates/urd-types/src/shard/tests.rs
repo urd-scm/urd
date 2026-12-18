@@ -26,21 +26,36 @@ use crate::tree::{self, Entry, Rollup, Tree, TreeBuilder, TreeMap};
 
 mod decode;
 mod encode;
+mod flat;
 
 /// Small constants for trees: the largest generated entry is 72 bytes, the largest pointer
 /// 90. A pointer alone may reach the minimum, so that the rule that a node above level 0 holds
 /// two pointers before a natural cut matters.
+///
+/// The flat limit is the limit, unless the build of the tests sets `URD_CUT_TEST_FLAT`: then
+/// every property of this module runs with that smaller one.
 const TREE: Params = Params {
     limit: 400,
+    flat: TREE_FLAT,
     minimum: 60,
     unit: u64::MAX / 150,
     largest_item: 100,
+};
+
+/// The flat limit of [`TREE`]: `URD_CUT_TEST_FLAT` when the tests were built with it.
+const TREE_FLAT: usize = match option_env!("URD_CUT_TEST_FLAT") {
+    Some(text) => match usize::from_str_radix(text, 10) {
+        Ok(flat) => flat,
+        Err(_) => panic!("URD_CUT_TEST_FLAT is not a number of bytes"),
+    },
+    None => 400,
 };
 
 /// Small constants for file changes: the largest generated change takes 64 bytes, the
 /// largest pointer 68. As for trees, a pointer alone may reach the minimum.
 const FILE_CHANGES: Params = Params {
     limit: 600,
+    flat: 600,
     minimum: 45,
     unit: u64::MAX / 200,
     largest_item: 150,
@@ -170,12 +185,20 @@ fn entry_size<M: Map>(key: &M::Key, value: &M::Value) -> usize {
     encoded_len(&M::entry_value(key, value))
 }
 
+/// Whether a map is flat, by definition: its entries fit in the flat limit, or the cut rule
+/// makes one node of them at level 0.
 fn is_flat<M: Map>(params: Params, entries: &[(M::Key, M::Value)]) -> bool {
-    entries
+    let size: usize = entries
         .iter()
         .map(|(key, value)| entry_size::<M>(key, value))
-        .sum::<usize>()
-        <= params.limit
+        .sum();
+    size <= params.flat || {
+        let items: Vec<(Vec<u8>, usize)> = entries
+            .iter()
+            .map(|(key, value)| (M::key_bytes(key).to_vec(), entry_size::<M>(key, value)))
+            .collect();
+        cut_by_definition(params, 0, &items).len() <= 1
+    }
 }
 
 // The layout written out from its definition: each level cut with a plain loop over a
@@ -807,9 +830,18 @@ fn edited(entries: &[(Name, Entry)], edits: &[(Name, Option<Entry>)]) -> Vec<(Na
 /// for the first node of its level) to the first key of the next node of its level (none for
 /// the last).
 fn ranges(root: Hash, store: &Store) -> BTreeMap<Hash, (Option<Name>, Option<Name>)> {
+    ranges_with(TREE, root, store)
+}
+
+/// [`ranges`], with the constants `params`.
+fn ranges_with(
+    params: Params,
+    root: Hash,
+    store: &Store,
+) -> BTreeMap<Hash, (Option<Name>, Option<Name>)> {
     let mut ranges = BTreeMap::new();
     let mut level: Vec<TreePointerOf> =
-        match TreeMap::decode_root(&store[&root], TREE).unwrap().node {
+        match TreeMap::decode_root(&store[&root], params).unwrap().node {
             Node::Entries(_) => return ranges,
             Node::Pointers(_, pointers) => pointers,
         };
@@ -820,7 +852,7 @@ fn ranges(root: Hash, store: &Store) -> BTreeMap<Hash, (Option<Name>, Option<Nam
             let upper = level.get(i + 1).map(|next| next.first.clone());
             ranges.insert(pointer.shard.hash(), (lower, upper));
             if let Node::Pointers(_, pointers) =
-                TreeMap::decode_shard(&store[&pointer.shard.hash()], TREE)
+                TreeMap::decode_shard(&store[&pointer.shard.hash()], params)
                     .unwrap()
                     .node
             {
@@ -842,8 +874,33 @@ fn check_update(
     entries: &[(Name, Entry)],
     edits: &[(Name, Option<Entry>)],
 ) -> (Store, Hash, Vec<(Name, Entry)>) {
+    check_update_with(TREE, root, store, entries, edits)
+}
+
+/// Builds a tree with the builder and the constants `params`.
+fn build_tree(params: Params, entries: &[(Name, Entry)]) -> Built {
+    let mut objects = Vec::new();
+    let mut builder = TreeBuilder::with_params(params, |object| objects.push(object));
+    for (name, entry) in entries {
+        builder.push(name.clone(), *entry).unwrap();
+    }
+    let root = builder.finish().unwrap();
+    Built {
+        root: Some(root.hash()),
+        objects,
+    }
+}
+
+/// [`check_update`], with the constants `params`.
+fn check_update_with(
+    params: Params,
+    root: Hash,
+    store: &Store,
+    entries: &[(Name, Entry)],
+    edits: &[(Name, Option<Entry>)],
+) -> (Store, Hash, Vec<(Name, Entry)>) {
     let new = edited(entries, edits);
-    let fresh = TreeMap::build(&new);
+    let fresh = build_tree(params, &new);
     let fresh_root = fresh.root.unwrap();
     let fresh_store = store_of(&fresh.objects);
 
@@ -853,7 +910,7 @@ fn check_update(
     };
     let mut sink = Vec::new();
     let id = now(tree::update_with(
-        TREE,
+        params,
         TreeId::from_hash(root),
         edits.to_vec(),
         &mut fetch,
@@ -865,7 +922,7 @@ fn check_update(
     assert_eq!(id.hash(), fresh_root, "another id than a fresh build's");
     // Only objects of the fresh build reach the sink, each once, none of the old layout, the
     // root last. (The store may hold objects of earlier layouts: an update can't know.)
-    let ranges = ranges(root, store);
+    let ranges = ranges_with(params, root, store);
     let old_layout: BTreeSet<Hash> = ranges.keys().copied().chain([root]).collect();
     for object in &sink {
         assert_eq!(
@@ -891,12 +948,14 @@ fn check_update(
             "an object of the new layout is nowhere"
         );
     }
-    assert!(TreeMap::check(fresh_root, &all));
+    assert!(
+        tree::check_layout_with(params, TreeId::from_hash(fresh_root), reader(&all)).is_ok()
+    );
     // No object is read twice. With no edit, only the root is read. A node of the old layout
     // kept whole in the new one is read only if an edit falls in its range, unless the new
     // tree is flat: then the update may read it all.
     let asked: BTreeSet<Hash> = fetch.asked.iter().copied().collect();
-    let flat = is_flat::<TreeMap>(TREE, &new);
+    let flat = is_flat::<TreeMap>(params, &new);
     if !flat {
         assert_eq!(asked.len(), fetch.asked.len(), "an object read twice");
     }

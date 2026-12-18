@@ -504,6 +504,7 @@ proptest! {
 /// hundred several levels deep.
 const WIDE: Params = Params {
     limit: 3_000,
+    flat: 3_000,
     minimum: 400,
     unit: u64::MAX / 1_200,
     largest_item: 340,
@@ -513,6 +514,7 @@ const WIDE: Params = Params {
 /// with long paths is several levels deep.
 const WIDE_CHANGES: Params = Params {
     limit: 40_000,
+    flat: 40_000,
     minimum: 9_000,
     unit: u64::MAX / 12_000,
     largest_item: 8_320,

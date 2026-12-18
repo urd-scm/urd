@@ -389,10 +389,17 @@ fn node_value() -> impl Strategy<Value = Value> {
 /// nodes are decoded with, besides the real ones.
 const FEW: Params = Params {
     limit: 300,
+    flat: 300,
     minimum: 60,
     unit: u64::MAX / 100,
     largest_item: 120,
 };
+
+/// [`FEW`] with a flat limit below the limit: a flat map past it must make one node.
+const FEW_FLAT: Params = Params { flat: 100, ..FEW };
+
+/// The small constants of trees with a flat limit below the limit.
+const SMALL_FLAT: Params = Params { flat: 120, ..TREE };
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
@@ -400,6 +407,7 @@ proptest! {
     #[test]
     fn every_node_of_a_tree_decodes_the_same_both_ways(entries in tree_entries(400)) {
         agree_on_built(&tree_objects(&entries, TREE), TREE);
+        agree_on_built(&tree_objects(&entries, SMALL_FLAT), SMALL_FLAT);
     }
 
     #[test]
@@ -430,6 +438,8 @@ proptest! {
             let bytes = edit.apply(&object.bytes);
             agree_on_any(&bytes, params);
             agree_on_any(&bytes, FEW);
+            agree_on_any(&bytes, FEW_FLAT);
+            agree_on_any(&bytes, SMALL_FLAT);
         }
     }
 
@@ -441,7 +451,8 @@ proptest! {
     ) {
         let mut bytes = vec![tag, version];
         bytes.extend(cbor::encode(&value).unwrap());
-        for params in [FEW, Params::of(MapKind::Tree), Params::of(MapKind::FileChanges)] {
+        let real = [Params::of(MapKind::Tree), Params::of(MapKind::FileChanges)];
+        for params in [FEW, FEW_FLAT].into_iter().chain(real) {
             agree_on_any(&bytes, params);
         }
     }
@@ -454,6 +465,7 @@ proptest! {
         let mut bytes = vec![tag, 1];
         bytes.extend(payload);
         agree_on_any(&bytes, FEW);
+        agree_on_any(&bytes, FEW_FLAT);
         agree_on_any(&bytes, Params::of(MapKind::Tree));
     }
 }
