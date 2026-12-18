@@ -382,15 +382,15 @@ pub(crate) fn build_with(
         .iter()
         .map(|(name, entry)| entry_size(name, entry))
         .sum();
-    let bytes = if size <= params.limit {
+    let bytes = if size <= params.flat {
         shard::write_node(ObjectType::Tree, 0, entries.len(), size, |out| {
             for (name, entry) in entries {
                 write_entry(out, name, entry);
             }
         })
     } else {
-        // Too large to be flat: the builder cuts from the first entry, as it does once past
-        // the limit.
+        // Past the flat limit: the builder cuts from the first entry, as it does once past
+        // it, and gives a flat root if it makes one node.
         let mut builder = Builder::<TreeMap, _>::sharded(params, &mut sink);
         for (name, entry) in entries {
             // The entries of a map come in order, and a valid name gives an entry the rule

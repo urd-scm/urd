@@ -34,10 +34,10 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use super::read::{AsyncWalk, Place, descend, descend_decoded, load_root_decoded};
+use super::read::{AsyncWalk, Place, descend_decoded, load_root_decoded};
 use super::{
     BuildError, Builder, Built, Decoded, EntryOf, Fetch, Kept, Map, NewObject, Node, Params,
-    ReadError, Top, UpdateError, entries_size, pointers_node, write_node,
+    ReadError, Top, UpdateError, entries_node, entries_size, pointers_node, write_node,
 };
 use crate::Hash;
 use crate::shard::LayoutError;
@@ -280,7 +280,7 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
             }
             places.push((at, replaces));
         }
-        if size > self.params.limit {
+        if size > self.params.flat {
             return self.build(entries);
         }
         // The runs of old entries kept between the edits, as their bytes are.
@@ -426,14 +426,14 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
         let new_size = old_size
             .saturating_sub(self.removed)
             .saturating_add(self.added);
-        if new_size <= self.params.limit as u64 {
+        if new_size <= self.params.flat as u64 {
             drop(builder);
             return self.flat(root).await;
         }
         let (top, _) = builder.finish_top().map_err(rebuild)?;
         let root_bytes = match top {
             Some(Top::Made(bytes)) => bytes,
-            Some(Top::Kept(whole)) => self.kept_root(whole).await?,
+            Some(Top::Kept(whole)) => self.kept_root(whole, new_size).await?,
             // Entries that fill more than one object, and no node: the sizes the old root
             // carries are not the ones below it.
             None => {
@@ -459,8 +459,14 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
 
     /// The root, when it is a node of the old layout kept whole: it alone is on its level.
     /// Reads it, and gives its bytes as a root. A node of one pointer is not a root: the
-    /// root is then the first node below it with more.
-    async fn kept_root(&mut self, whole: Whole<M>) -> Result<Vec<u8>, UpdateError<F::Error>> {
+    /// root is then the first node below it with more. If that is a node of level 0, the
+    /// map is flat, and the root is that node's entries, as a flat map: they are the new
+    /// map's, `new_size` bytes of them.
+    async fn kept_root(
+        &mut self,
+        whole: Whole<M>,
+        new_size: u64,
+    ) -> Result<Vec<u8>, UpdateError<F::Error>> {
         let Whole {
             mut pointer,
             mut parent_level,
@@ -474,10 +480,11 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
                 last,
                 upper: upper.as_ref(),
             };
-            let node = descend::<M, F>(self.params, self.fetch, &pointer, &place).await?;
+            let decoded =
+                descend_decoded::<M, F>(self.params, self.fetch, &pointer, &place).await?;
             let hash = M::id(&pointer);
             self.read.insert(hash);
-            match node {
+            match decoded.node {
                 Node::Pointers(level, pointers) => match <[_; 1]>::try_from(pointers) {
                     Ok([only]) => {
                         pointer = only;
@@ -487,8 +494,14 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
                         return Ok(pointers_node::<M>(M::ROOT_TYPE, level.get(), &pointers));
                     }
                 },
-                // A single node of entries holds at most the limit: the map would be flat,
-                // which the sizes the old layout carries deny.
+                // One node of entries is a flat map, of the size the old layout's pointers
+                // carry once edited; else they lie.
+                Node::Entries(entries) if M::FLAT_ROOT && decoded.entries_size == new_size => {
+                    return Ok(entries_node::<M>(
+                        M::ROOT_TYPE,
+                        entries.iter().map(|(key, value)| (key, value)),
+                    ));
+                }
                 Node::Entries(_) => {
                     return Err(ReadError::Layout {
                         hash,

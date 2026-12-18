@@ -80,7 +80,7 @@ pub(crate) async fn load_root_decoded<M: Map, F: Fetch>(
         Node::Pointers(_, pointers) if !M::FLAT_ROOT && pointers.len() < 2 => {
             wrong(LayoutError::TooFewPointers)
         }
-        Node::Pointers(..) if !M::FLAT_ROOT && decoded.entries_size <= params.limit as u64 => {
+        Node::Pointers(..) if !M::FLAT_ROOT && decoded.entries_size <= params.flat as u64 => {
             wrong(LayoutError::Flat)
         }
         Node::Entries(_) | Node::Pointers(..) => Ok((bytes, decoded)),

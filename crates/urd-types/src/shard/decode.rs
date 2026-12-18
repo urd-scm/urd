@@ -129,10 +129,11 @@ pub(crate) fn decode<M: Map>(
     let count = sizes.len();
     match role {
         Role::Root { .. } if count < 2 => return Err(ShardError::TooFewPointers.into()),
-        Role::Root { entries_size } if entries_size <= params.limit as u64 => {
+        Role::Root { entries_size } if entries_size <= params.flat as u64 => {
             return Err(ShardError::TooSmall { size: entries_size }.into());
         }
         Role::Node if count == 0 => return Err(ShardError::Empty.into()),
+        Role::Flat if size > params.flat => check_one_node(params, &node, &sizes)?,
         Role::Flat | Role::Root { .. } | Role::Node => {}
     }
     if size > params.limit {
@@ -177,6 +178,27 @@ pub(crate) fn decode<M: Map>(
         items,
         tested,
     })
+}
+
+/// Checks that the cut rule makes one node of the entries of a flat map `node`, of the sizes
+/// `sizes`: no cut before the last. What a flat map past the flat limit must be.
+///
+/// # Errors
+///
+/// [`ShardError::EarlyCut`], or an entry the rule does not bound.
+fn check_one_node<M: Map>(
+    params: Params,
+    node: &Node<M>,
+    sizes: &[usize],
+) -> Result<(), ShardError> {
+    let Node::Entries(entries) = node else {
+        return Ok(());
+    };
+    let keys = entries.iter().map(|(key, _)| M::key_bytes(key));
+    match cuts(params, 0, keys.zip(sizes.iter().copied()), None)? {
+        Some(index) if index + 1 < entries.len() => Err(ShardError::EarlyCut { index }),
+        _ => Ok(()),
+    }
 }
 
 /// The position of the first item at which the cut rule ends a node of `level` that starts

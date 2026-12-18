@@ -46,6 +46,15 @@
 //! one list, in one object, exactly as small maps have always been encoded. Otherwise it is
 //! **sharded**, by the rule below.
 //!
+//! **A flat limit apart from the limit** (a variant for measuring, which the environment
+//! variable `URD_CUT` chooses, with other targets and minimums; trees only): a map is
+//! flat when its entries sum to at most the flat limit, or when the cut rule makes one node
+//! of them at level 0 (no cut before the last entry). Otherwise it is sharded: its level 0
+//! holds two nodes or more, and its root carries more than the flat limit. With the flat
+//! limit at [`LIMIT`], as the format has it, the second case never arises, since entries past
+//! the limit always hold a forced cut. A flat map past the flat limit is checked for an early
+//! cut as a shard is, and a sharded root against the flat limit.
+//!
 //! # The cut rule
 //!
 //! The items of a level are scanned in order, from the first. Let `s` be the sum of the sizes
@@ -767,7 +776,10 @@ impl Cut {
             ));
         }
         if cut.minimum == 0 || cut.minimum > LIMIT {
-            return Err(format!("a minimum of {} is not 1 to the limit", cut.minimum));
+            return Err(format!(
+                "a minimum of {} is not 1 to the limit",
+                cut.minimum
+            ));
         }
         Ok(cut)
     }

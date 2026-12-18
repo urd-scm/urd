@@ -948,9 +948,7 @@ fn check_update_with(
             "an object of the new layout is nowhere"
         );
     }
-    assert!(
-        tree::check_layout_with(params, TreeId::from_hash(fresh_root), reader(&all)).is_ok()
-    );
+    assert!(tree::check_layout_with(params, TreeId::from_hash(fresh_root), reader(&all)).is_ok());
     // No object is read twice. With no edit, only the root is read. A node of the old layout
     // kept whole in the new one is read only if an edit falls in its range, unless the new
     // tree is flat: then the update may read it all.

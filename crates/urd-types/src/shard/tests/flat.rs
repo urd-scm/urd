@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use proptest::prelude::*;
 
 use super::{
-    Store, TREE, batch, build_by_definition_with, build_tree, check_update_with,
-    cut_by_definition, entry_size, is_flat, reader, store_of, tree_entries,
+    Store, TREE, batch, build_by_definition_with, build_tree, check_update_with, cut_by_definition,
+    entry_size, is_flat, reader, store_of, tree_entries,
 };
 use crate::Hash;
 use crate::cbor::Value;
@@ -21,8 +21,8 @@ use crate::id::{ContentId, TreeId};
 use crate::object::{ObjectError, ObjectType};
 use crate::path::Name;
 use crate::shard::{
-    Cut, LIMIT, MINIMUM, Map, MapKind, Node, Params, ShardError, THRESHOLD_UNIT, Walk,
-    encode_node, lookup, reference,
+    Cut, LIMIT, MINIMUM, Map, MapKind, Node, Params, ShardError, THRESHOLD_UNIT, Walk, encode_node,
+    lookup, reference,
 };
 use crate::tree::{self, Entry, TreeMap};
 
@@ -199,7 +199,10 @@ fn a_tree_past_the_flat_limit_is_flat_exactly_when_it_makes_one_node() {
             assert!(flat, "{count} files fit in the flat limit");
         }
     }
-    assert!(one_node > 0 && sharded > 0, "{one_node} flat, {sharded} sharded");
+    assert!(
+        one_node > 0 && sharded > 0,
+        "{one_node} flat, {sharded} sharded"
+    );
 }
 
 #[test]
@@ -253,7 +256,9 @@ fn a_sharded_root_whose_entries_fit_in_the_flat_limit_is_refused() {
             TreeMap::decode_root(root, SMALL_FLAT).unwrap().node,
             Node::Pointers(..)
         ));
-        let expected = Some(ObjectError::Shard(ShardError::TooSmall { size: size as u64 }));
+        let expected = Some(ObjectError::Shard(ShardError::TooSmall {
+            size: size as u64,
+        }));
         assert_eq!(TreeMap::decode_root(root, TREE_LIMIT).err(), expected);
         assert_eq!(reference::tree_root(root, TREE_LIMIT).err(), expected);
         refused += 1;
@@ -316,9 +321,15 @@ fn a_variant_of_the_constants_is_parsed() {
         (65_472, 8_192, 2_048)
     );
     let small = Cut::parse("flat=2048,target=4096,minimum=1024").unwrap();
-    assert_eq!((small.flat, small.target, small.minimum), (2_048, 4_096, 1_024));
+    assert_eq!(
+        (small.flat, small.target, small.minimum),
+        (2_048, 4_096, 1_024)
+    );
     let flat = Cut::parse("flat=16384").unwrap();
-    assert_eq!((flat.flat, flat.target, flat.minimum), (16_384, 8_192, 2_048));
+    assert_eq!(
+        (flat.flat, flat.target, flat.minimum),
+        (16_384, 8_192, 2_048)
+    );
     let params = small.params(MapKind::Tree);
     assert_eq!(params.unit, u64::MAX / 4_096);
     assert_eq!(params.limit, LIMIT);

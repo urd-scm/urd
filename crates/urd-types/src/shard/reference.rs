@@ -276,7 +276,7 @@ fn check_node(
 ) -> Result<(), ShardError> {
     match role {
         Role::Root { .. } if items.len() < 2 => return Err(ShardError::TooFewPointers),
-        Role::Root { entries_size } if entries_size <= params.limit as u64 => {
+        Role::Root { entries_size } if entries_size <= params.flat as u64 => {
             return Err(ShardError::TooSmall { size: entries_size });
         }
         Role::Node if items.is_empty() => return Err(ShardError::Empty),
@@ -286,7 +286,7 @@ fn check_node(
     if size > params.limit {
         return Err(ShardError::TooLarge { size });
     }
-    if role != Role::Flat
+    if (role != Role::Flat || size > params.flat)
         && let Some(index) = first_cut(params, level, items)?
         && index + 1 < items.len()
     {

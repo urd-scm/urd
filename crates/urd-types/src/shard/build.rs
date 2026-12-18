@@ -352,12 +352,14 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
         Ok(size)
     }
 
-    /// If the entries kept flat are too large for one object, cuts them from the first.
+    /// If the entries kept flat pass the flat limit, cuts them from the first. (A map of
+    /// trees past it that the rule makes one node of is flat all the same: the root is then
+    /// that node, see [`top`](Self::top).)
     fn overflow(&mut self) -> Result<(), BuildError> {
         if self
             .flat
             .as_ref()
-            .is_none_or(|flat| flat.bytes.len() <= self.params.limit)
+            .is_none_or(|flat| flat.bytes.len() <= self.params.flat)
         {
             return Ok(());
         }
@@ -514,12 +516,20 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
         // Each level above 0 has fewer nodes than the one below (see the rule), so this ends,
         // at the latest when `push_item` refuses a level past 255.
         let mut level = 0;
+        // A map of trees whose level 0 is one node, with nothing above it, is flat: that
+        // node, written as a root of level 0, is the flat tree.
+        let alone = M::FLAT_ROOT
+            && self
+                .levels
+                .iter()
+                .skip(1)
+                .all(|above| !above.stored && above.closed.is_none() && above.open.is_none());
         while let Some(current) = self.levels.get_mut(level) {
             // A level holds an item not yet stored, or a node closed and held back, unless
             // all its nodes are below kept ones.
             let closed = current.closed.take();
             let open = current.open.take().map(Closed::Made);
-            let single = level > 0 && !current.stored;
+            let single = (level > 0 || alone) && !current.stored;
             match (closed, open) {
                 (Some(node), None) | (None, Some(node)) if single => {
                     let number = current.cutter.level();
