@@ -240,6 +240,21 @@ fn a_flat_tree_past_the_flat_limit_with_an_early_cut_is_refused() {
 }
 
 #[test]
+fn a_flat_tree_past_the_limit_is_too_large_whatever_the_flat_limit() {
+    // Past the limit, a flat tree is refused as too large, as it is with the flat limit at
+    // the limit, not for the cut it holds.
+    let entries = files(12);
+    let size = size_of(&entries);
+    assert!(size > SMALL_FLAT.limit);
+    let bytes = flat_bytes(&entries);
+    let expected = Some(ObjectError::Shard(ShardError::TooLarge { size }));
+    for params in [SMALL_FLAT, TREE_LIMIT] {
+        assert_eq!(TreeMap::decode_root(&bytes, params).err(), expected);
+        assert_eq!(reference::tree_root(&bytes, params).err(), expected);
+    }
+}
+
+#[test]
 fn a_sharded_root_whose_entries_fit_in_the_flat_limit_is_refused() {
     // Trees sharded with the small flat limit whose entries fit in the limit: read with the
     // flat limit at the limit, a map that small is flat.

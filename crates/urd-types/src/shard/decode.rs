@@ -181,7 +181,8 @@ pub(crate) fn decode<M: Map>(
 }
 
 /// Checks that the cut rule makes one node of the entries of a flat map `node`, of the sizes
-/// `sizes`: no cut before the last. What a flat map past the flat limit must be.
+/// `sizes`: no cut before the last. What a flat map past the flat limit must be. (Past the
+/// limit, it is too large, which the caller says.)
 ///
 /// # Errors
 ///
@@ -194,6 +195,9 @@ fn check_one_node<M: Map>(
     let Node::Entries(entries) = node else {
         return Ok(());
     };
+    if sizes.iter().sum::<usize>() > params.limit {
+        return Ok(());
+    }
     let keys = entries.iter().map(|(key, _)| M::key_bytes(key));
     match cuts(params, 0, keys.zip(sizes.iter().copied()), None)? {
         Some(index) if index + 1 < entries.len() => Err(ShardError::EarlyCut { index }),
