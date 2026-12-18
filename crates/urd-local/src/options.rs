@@ -5,8 +5,17 @@ use std::time::Duration;
 use urd_meta::{Limits, LocalOptions, MetaBackend};
 use urd_segstore::Index;
 use urd_store::{MAX_KEY_LEN, MAX_VALUE_LEN};
+use urd_types::object::ObjectType;
 
 use crate::{OBJECT_INDEX_PREFIX, RECORD_PREFIX};
+
+/// The level of zstd the store of objects compresses the nodes of trees with, roots and
+/// shards: `-1`, the first of zstd's fast levels. Their bytes are mostly ids, which are
+/// random: on the trees of a long history, level `-1` makes them as small as level `1`
+/// does, and 2% larger than zstd's default level `3`, in half the time of level `3`;
+/// faster levels lose more (9% at `-3`). Every other type is compressed at zstd's default
+/// level.
+pub const TREE_LEVEL: i32 = -1;
 
 /// The options of [`Local::init`](crate::Local::init), [`Local::open`](crate::Local::open)
 /// and [`Local::open_reading`](crate::Local::open_reading).
@@ -94,12 +103,15 @@ impl Options {
         self
     }
 
-    /// The options of the store of objects, whose index is kept in `meta`.
+    /// The options of the store of objects, whose index is kept in `meta`: the nodes of
+    /// trees compressed at [`TREE_LEVEL`], the rest at the store's default level.
     pub(crate) fn objects(&self, meta: &impl MetaBackend) -> urd_segstore::Options {
         let index = Index::new(meta.clone(), OBJECT_INDEX_PREFIX);
         let options = urd_segstore::Options::default()
             .with_segment_size(self.segment_size)
-            .with_index(index);
+            .with_index(index)
+            .with_compression_of(ObjectType::Tree, Some(TREE_LEVEL))
+            .with_compression_of(ObjectType::TreeShard, Some(TREE_LEVEL));
         #[cfg(feature = "bugs")]
         if planted!(self, ObjectBeforeSync) {
             return options.with_bug(urd_segstore::Bug::AnswerBeforeSync);
