@@ -1,0 +1,4 @@
+# Settings of cargo-mutants, which the gate workflow runs (.github/workflows/gate.yml).
+
+# What `Debug` prints is no contract, so no test pins it: its mutants are left out.
+exclude_re = ["impl .*Debug for"]

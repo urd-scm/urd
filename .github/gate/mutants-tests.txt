@@ -1,0 +1,7 @@
+# The tests that cover a file, for the gate's mutation testing: a glob of paths, a space, then
+# the arguments given to cargo to build and run them for each mutant of that file (the first
+# line that matches wins). A file no line names runs every test of its package: correct, but
+# slow where a package has many test programs, since each mutant builds them all.
+crates/urd-import/src/export.rs --lib --test=export_git --test=export_law --test=export_made --test=export_unusual --test=export_from
+crates/urd-import/src/export/* --lib --test=export_git --test=export_law --test=export_made --test=export_unusual --test=export_from
+crates/urd-cli/src/commands/export* --test=export_git --test=export --test=output
