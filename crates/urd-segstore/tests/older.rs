@@ -172,6 +172,27 @@ fn a_store_written_whole_opens_from_its_mark_and_reads_the_same() {
 }
 
 #[test]
+fn a_store_written_whole_reads_the_same_with_a_level_per_type() {
+    let mut machine = Machine::new(6, DiskFaults::default());
+    let report = machine.run(|env| async move {
+        write_segments(&env).await;
+        let meta = fixture_index().await;
+        let options = indexed(&meta)
+            .with_compression_of(ObjectType::Tree, Some(1))
+            .with_compression_of(ObjectType::TreeShard, Some(1))
+            .with_compression_of(ObjectType::Content, None);
+        let (store, report) = SegStore::open(env.clone(), Path::new(DIR), options)
+            .await
+            .unwrap();
+        check(&store).await;
+        store.close().await;
+        report
+    });
+    assert_eq!(report.index, end());
+    assert_eq!((report.scanned, report.damaged.len()), (0, 0));
+}
+
+#[test]
 fn a_store_written_whole_reads_the_same_when_opened_for_reading() {
     let mut machine = Machine::new(2, DiskFaults::default());
     let report = machine.run(|env| async move {
