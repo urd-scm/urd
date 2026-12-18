@@ -28,11 +28,12 @@
 //!
 //! - `the_store_of_a_repository_by_type`: per type of object, the frames, how many are
 //!   compressed, the bytes they take and the bytes they would take whole;
-//! - `the_levels_of_zstd_on_the_contents_of_a_repository`: one content in
-//!   `URD_SEGSTORE_SAMPLE` (8 by default), compressed one by one at each level of
-//!   `URD_SEGSTORE_LEVELS`, on one thread: the ratio with the store's rule (compressed only
-//!   if that saves an eighth) and with every object compressed, and the speeds of writing
-//!   and reading, in MB of whole bytes a second;
+//! - `the_levels_of_zstd_on_the_objects_of_a_repository`: one object in
+//!   `URD_SEGSTORE_SAMPLE` (8 by default) of the types `URD_SEGSTORE_TYPES` names
+//!   (`Content` by default; `Tree,TreeShard` for the nodes of trees), compressed one by one
+//!   at each level of `URD_SEGSTORE_LEVELS`, on one thread: the ratio with the store's rule
+//!   (compressed only if that saves an eighth) and with every object compressed, and the
+//!   speeds of writing and reading, in MB of whole bytes a second;
 //! - `gets_of_contents_of_a_repository`: 10,000 contents spread over the order of their ids
 //!   (the same in two stores of the same contents, whatever their order), got one
 //!   after the other by a store open for reading, warm; it writes their blob ids (the SHA-1
@@ -496,11 +497,12 @@ fn the_store_of_a_repository_by_type() {
     );
 }
 
-/// The contents of the repository's store: every `sample`-th, whole, and the count of all.
-fn contents(sample: u64) -> (Vec<Vec<u8>>, u64) {
+/// The objects of the types `types` in the repository's store: every `sample`-th, whole,
+/// and the count of all.
+fn objects_of(types: &[ObjectType], sample: u64) -> (Vec<Vec<u8>>, u64) {
     let (mut picked, mut seen) = (Vec::new(), 0);
     each_frame(&repository_store().join("objects"), |frame, _| {
-        if frame.tag != ObjectType::Content.tag() {
+        if !types.iter().any(|ty| ty.tag() == frame.tag) {
             return;
         }
         if seen % sample == 0 {
@@ -511,9 +513,31 @@ fn contents(sample: u64) -> (Vec<Vec<u8>>, u64) {
     (picked, seen)
 }
 
+/// The types `URD_SEGSTORE_TYPES` names, separated by commas, by the names of
+/// [`type_name`]; the contents alone by default.
+fn chosen_types() -> Vec<ObjectType> {
+    let all = [
+        ObjectType::Content,
+        ObjectType::Chunk,
+        ObjectType::Changeset,
+        ObjectType::FileChangeList,
+        ObjectType::Tree,
+        ObjectType::TreeShard,
+    ];
+    std::env::var("URD_SEGSTORE_TYPES")
+        .unwrap_or_else(|_| "Content".to_owned())
+        .split(',')
+        .map(|name| {
+            *all.iter()
+                .find(|ty| type_name(ty.tag()) == name)
+                .unwrap_or_else(|| panic!("URD_SEGSTORE_TYPES: no type {name}"))
+        })
+        .collect()
+}
+
 #[test]
-#[ignore = "a measurement of a repository's contents, run by hand in release"]
-fn the_levels_of_zstd_on_the_contents_of_a_repository() {
+#[ignore = "a measurement of a repository's objects, run by hand in release"]
+fn the_levels_of_zstd_on_the_objects_of_a_repository() {
     let sample: u64 = std::env::var("URD_SEGSTORE_SAMPLE")
         .ok()
         .and_then(|sample| sample.parse().ok())
@@ -523,10 +547,12 @@ fn the_levels_of_zstd_on_the_contents_of_a_repository() {
         .split(',')
         .map(|level| level.parse().unwrap())
         .collect();
-    let (objects, all) = contents(sample);
+    let types = chosen_types();
+    let (objects, all) = objects_of(&types, sample);
     let whole: usize = objects.iter().map(Vec::len).sum();
     println!(
-        "{} of {all} contents (one in {sample}), {:.1} MiB whole; one thread; load {}",
+        "{} of {all} objects of {types:?} (one in {sample}), {:.1} MiB whole; one thread; \
+         load {}",
         objects.len(),
         mib(whole),
         load()
@@ -693,7 +719,7 @@ fn gets_of_contents_of_a_repository() {
 fn recovery_scans_frames_written_compressed_and_whole() {
     // About 1 GiB of the repository's contents, whole.
     const WHOLE: usize = 1 << 30;
-    let (all, _) = contents(1);
+    let (all, _) = objects_of(&[ObjectType::Content], 1);
     let mut objects = Vec::new();
     let mut whole = 0;
     for bytes in all {

@@ -55,13 +55,19 @@
 //!
 //! # Compression
 //!
-//! A put compresses the object with zstd, at the level of the options
-//! ([`Options::with_compression`], zstd's default level `3` unless told otherwise), and
-//! writes the frame compressed ([`Codec::Zstd`]) if that saves at least an eighth of the
+//! A put compresses the object with zstd, at the level of its type
+//! ([`Options::with_compression_of`]), or for a type without a level of its own at the
+//! store's ([`Options::with_compression`], zstd's default level `3` unless told otherwise),
+//! and writes the frame compressed ([`Codec::Zstd`]) if that saves at least an eighth of the
 //! object's bytes, else whole, as earlier versions wrote every frame. So objects that don't
 //! compress, already compressed or random, cost no decompression when they are read. The
 //! object's id is the hash of its bytes whole, whatever its frame holds, and the frame's
 //! checksum covers what is written.
+//!
+//! A level per type is there because types compress differently: the nodes of a tree are
+//! mostly ids, which are random, and gain little at any level, while contents and
+//! changesets gain much more. A store may then spend less time on the ones and keep the
+//! level of the others.
 //!
 //! Each object is compressed alone: the likeness between objects, versions of one file say,
 //! is not used. A small object is compressed on the caller's task, as its hash is; one larger
@@ -296,6 +302,7 @@ pub mod segment;
 mod state;
 mod writer;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::Path;
@@ -327,6 +334,8 @@ pub struct Options {
     index_lag: u64,
     defer: bool,
     compression: Option<i32>,
+    /// The levels of the types that have their own, by tag.
+    levels: BTreeMap<u8, Option<i32>>,
     #[cfg(feature = "bugs")]
     bug: Bug,
 }
@@ -399,8 +408,9 @@ impl Options {
     }
 
     /// The level of zstd a put compresses an object with, from `-131072` (fastest) to `22`
-    /// (smallest), or `None` to store every object whole. An object is stored compressed
-    /// only if that saves at least an eighth of its bytes: see [Compression](crate#compression).
+    /// (smallest), or `None` to store every object whole; for the types without a level of
+    /// their own ([`Options::with_compression_of`]). An object is stored compressed only if
+    /// that saves at least an eighth of its bytes: see [Compression](crate#compression).
     /// [`Options::DEFAULT_ZSTD_LEVEL`] by default. Reads don't depend on it: a store reads
     /// frames of both kinds, whatever level wrote them.
     #[must_use]
@@ -409,9 +419,29 @@ impl Options {
         self
     }
 
-    /// The level of zstd puts compress with, if they compress.
+    /// The level of zstd puts compress with, if they compress, for the types without a
+    /// level of their own.
     pub fn compression(&self) -> Option<i32> {
         self.compression
+    }
+
+    /// The level of zstd a put compresses an object of type `ty` with, or `None` to store
+    /// every object of that type whole, whatever the level of the other types
+    /// ([`Options::with_compression`]). The last level given for a type holds. Reads don't
+    /// depend on it.
+    #[must_use]
+    pub fn with_compression_of(mut self, ty: ObjectType, level: Option<i32>) -> Self {
+        self.levels.insert(ty.tag(), level);
+        self
+    }
+
+    /// The level of zstd puts compress an object of type `ty` with, if they compress it:
+    /// the level of its type if it has one, else the store's.
+    pub fn compression_of(&self, ty: ObjectType) -> Option<i32> {
+        self.levels
+            .get(&ty.tag())
+            .copied()
+            .unwrap_or(self.compression)
     }
 
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
@@ -425,7 +455,8 @@ impl Options {
 
 impl Default for Options {
     /// Segments of 1 GiB, no index, a bound of 64 MiB for one, every put answered once
-    /// durable, and objects compressed at zstd's default level when that saves enough.
+    /// durable, and objects of every type compressed at zstd's default level when that
+    /// saves enough.
     fn default() -> Self {
         Self {
             segment_size: Self::DEFAULT_SEGMENT_SIZE,
@@ -433,6 +464,7 @@ impl Default for Options {
             index_lag: Self::DEFAULT_INDEX_LAG,
             defer: false,
             compression: Some(Self::DEFAULT_ZSTD_LEVEL),
+            levels: BTreeMap::new(),
             #[cfg(feature = "bugs")]
             bug: Bug::None,
         }
@@ -799,7 +831,7 @@ impl<E: Env> SegStore<E> {
             Ok((Lookup::Absent, below)) => Prior::Absent(below),
             Err(_) => Prior::Unknown,
         };
-        let compressed = self.compress(bytes).await;
+        let compressed = self.compress(ty, bytes).await;
         let (codec, payload) = match &compressed {
             Some(payload) => (Codec::Zstd, payload.as_slice()),
             None => (Codec::None, bytes),
@@ -839,11 +871,12 @@ impl<E: Env> SegStore<E> {
         answer
     }
 
-    /// The payload of `bytes` compressed at the level of the options, if they compress and
-    /// that saves at least an eighth of them. On the caller's task, as the hash; in the
-    /// blocking pool for an object larger than [`COMPRESSED_HERE`].
-    async fn compress(&self, bytes: &[u8]) -> Option<Vec<u8>> {
-        let level = self.shared.options.compression?;
+    /// The payload of `bytes`, an object of type `ty`, compressed at the level the options
+    /// give its type, if they compress it and that saves at least an eighth of them. On the
+    /// caller's task, as the hash; in the blocking pool for an object larger than
+    /// [`COMPRESSED_HERE`].
+    async fn compress(&self, ty: ObjectType, bytes: &[u8]) -> Option<Vec<u8>> {
+        let level = self.shared.options.compression_of(ty)?;
         let limit = bytes.len() - bytes.len().div_ceil(MIN_SAVING);
         if bytes.len() <= COMPRESSED_HERE {
             return frame::compress(bytes, level, limit);
