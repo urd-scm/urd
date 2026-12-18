@@ -494,6 +494,11 @@ pub async fn run<E: Env>(
             }
         }
     };
+    // What the import told as it ended: its last batch, which the barrier after the
+    // references made durable.
+    while let Ok(progress) = progress.try_recv() {
+        shown.show(&progress);
+    }
     shown.end();
     // Durable before it answers: the close is a barrier.
     let closed = opened.local.close().await;
