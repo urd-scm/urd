@@ -152,11 +152,23 @@ fn expected_stats(frames: &[OnDisk], bytes: u64, objects: u64, segments: u64) ->
 /// only if that saves an eighth, or whole without a level, and that the id is the hash of
 /// its bytes whole.
 fn check_frames(frames: &[OnDisk], objects: &[Object], level: Option<i32>) {
+    check_frames_by_type(frames, objects, |_| level);
+}
+
+/// Checks that every object of `objects` has one frame on disk, compressed at the level
+/// `level_of` gives its type if and only if that saves an eighth, or whole where it gives
+/// none, and that the id is the hash of its bytes whole.
+fn check_frames_by_type(
+    frames: &[OnDisk],
+    objects: &[Object],
+    level_of: impl Fn(ObjectType) -> Option<i32>,
+) {
     assert_eq!(frames.len(), objects.len());
     for object in objects {
         let frame = frames.iter().find(|frame| frame.id == object.id).unwrap();
         assert_eq!(frame.tag, object.ty.tag());
         assert_eq!(frame.raw_len as usize, object.bytes.len());
+        let level = level_of(object.ty);
         if let Some(payload) = level.and_then(|level| worth(&object.bytes, level)) {
             assert_eq!(frame.codec, Codec::Zstd, "{} bytes", object.bytes.len());
             assert_eq!(frame.payload, payload);
@@ -276,6 +288,209 @@ fn a_put_compresses_at_the_level_of_its_options() {
         });
         let (frames, _) = on_disk(&machine);
         check_frames(&frames, &objects, Some(level));
+    }
+}
+
+/// Every type of object.
+const TYPES: [ObjectType; 6] = [
+    ObjectType::Content,
+    ObjectType::Chunk,
+    ObjectType::Changeset,
+    ObjectType::FileChangeList,
+    ObjectType::Tree,
+    ObjectType::TreeShard,
+];
+
+/// The levels of a store whose types differ: tree nodes at zstd's fastest positive level,
+/// shards at a negative one, chunks whole, lists of file changes at a slow level, and the
+/// rest at the default.
+fn level_by_type(ty: ObjectType) -> Option<i32> {
+    match ty {
+        ObjectType::Tree => Some(1),
+        ObjectType::TreeShard => Some(-5),
+        ObjectType::Chunk => None,
+        ObjectType::FileChangeList => Some(19),
+        _ => Some(Options::DEFAULT_ZSTD_LEVEL),
+    }
+}
+
+/// The options that give each type the level of [`level_by_type`].
+fn by_type(options: Options) -> Options {
+    options
+        .with_compression_of(ObjectType::Tree, Some(1))
+        .with_compression_of(ObjectType::TreeShard, Some(-5))
+        .with_compression_of(ObjectType::Chunk, None)
+        .with_compression_of(ObjectType::FileChangeList, Some(19))
+}
+
+#[test]
+fn a_type_without_a_level_of_its_own_is_compressed_at_the_default_level() {
+    for ty in TYPES {
+        assert_eq!(
+            Options::default().compression_of(ty),
+            Some(Options::DEFAULT_ZSTD_LEVEL)
+        );
+        assert_eq!(
+            Options::default().with_compression(None).compression_of(ty),
+            None
+        );
+        assert_eq!(
+            by_type(Options::default()).compression_of(ty),
+            level_by_type(ty)
+        );
+    }
+    // The default level changes the types without a level of their own, and only them,
+    // whichever is given first.
+    let options = Options::default().with_compression_of(ObjectType::Tree, Some(1));
+    for options in [
+        options.clone().with_compression(Some(7)),
+        Options::default()
+            .with_compression(Some(7))
+            .with_compression_of(ObjectType::Tree, Some(1)),
+    ] {
+        assert_eq!(options.compression(), Some(7));
+        assert_eq!(options.compression_of(ObjectType::Tree), Some(1));
+        assert_eq!(options.compression_of(ObjectType::TreeShard), Some(7));
+        assert_eq!(options.compression_of(ObjectType::Content), Some(7));
+    }
+    // One type compressed in a store that stores the others whole, and one stored whole in
+    // a store that compresses the others.
+    let options = Options::default()
+        .with_compression(None)
+        .with_compression_of(ObjectType::Tree, Some(1));
+    assert_eq!(options.compression_of(ObjectType::Tree), Some(1));
+    assert_eq!(options.compression_of(ObjectType::Content), None);
+    let options = Options::default().with_compression_of(ObjectType::Content, None);
+    assert_eq!(options.compression_of(ObjectType::Content), None);
+    assert_eq!(options.compression_of(ObjectType::Tree), Some(3));
+    // The last level given for a type is its level.
+    let options = options.with_compression_of(ObjectType::Content, Some(5));
+    assert_eq!(options.compression_of(ObjectType::Content), Some(5));
+}
+
+#[test]
+fn a_put_compresses_each_type_at_the_level_of_its_type() {
+    let objects = objects();
+    // The levels differ enough to tell apart: for each type with a level of its own, some
+    // object compressed at it is not what the default level gives.
+    for ty in TYPES {
+        let level = level_by_type(ty);
+        if level == Some(Options::DEFAULT_ZSTD_LEVEL) {
+            continue;
+        }
+        let differs = objects
+            .iter()
+            .filter(|object| object.ty == ty)
+            .any(|object| {
+                level.and_then(|level| worth(&object.bytes, level))
+                    != worth(&object.bytes, Options::DEFAULT_ZSTD_LEVEL)
+            });
+        assert!(
+            differs,
+            "{ty:?}: no object tells its level from the default"
+        );
+    }
+    let mut machine = Machine::new(11, DiskFaults::default());
+    let all = objects.clone();
+    let stats = machine.run(move |env| async move {
+        let (store, _) = open(&env, by_type(Options::default())).await;
+        for object in &all {
+            object.put(&store).await.unwrap();
+        }
+        check_all(&store, &all).await;
+        let stats = store.stats();
+        store.close().await;
+        stats
+    });
+    let (frames, bytes) = on_disk(&machine);
+    check_frames_by_type(&frames, &objects, level_by_type);
+    assert_eq!(
+        stats,
+        expected_stats(&frames, bytes, objects.len() as u64, 1)
+    );
+}
+
+#[test]
+fn a_store_written_at_a_level_per_type_reads_every_object_however_it_is_opened() {
+    let objects = objects();
+    let meta = MemMeta::new();
+    let mut machine = Machine::new(12, DiskFaults::default());
+    let (all, index) = (objects.clone(), meta.clone());
+    let first = machine.run(move |env| async move {
+        let options = by_type(indexed(&index).with_segment_size(64 << 10));
+        let (store, _) = open(&env, options).await;
+        for object in &all {
+            object.put(&store).await.unwrap();
+        }
+        let stats = store.stats();
+        store.close().await;
+        stats
+    });
+    let (frames, bytes) = on_disk(&machine);
+    check_frames_by_type(&frames, &objects, level_by_type);
+    let segments = frames.last().unwrap().segment;
+    assert!(segments > 2, "{segments} segments");
+    assert_eq!(
+        first,
+        expected_stats(&frames, bytes, objects.len() as u64, segments)
+    );
+    // Opened with the default options, whose one level is not the level of any of them.
+    for how in [
+        How::Indexed,
+        How::Reading,
+        How::Unindexed,
+        How::IndexRemoved,
+        How::Indexed,
+    ] {
+        let (stats, _) = reopen(&mut machine, &objects, &meta, how);
+        assert_eq!(stats, first, "{how:?}");
+    }
+}
+
+#[test]
+fn a_store_written_at_one_level_reads_the_same_with_a_level_per_type() {
+    let objects = objects();
+    let (before, after) = objects.split_at(objects.len() / 2);
+    let meta = MemMeta::new();
+    let mut machine = Machine::new(13, DiskFaults::default());
+    // Written as the earlier versions write: every type at the default level.
+    let (first, index) = (before.to_vec(), meta.clone());
+    machine.run(move |env| async move {
+        let (store, _) = open(&env, indexed(&index)).await;
+        for object in &first {
+            object.put(&store).await.unwrap();
+        }
+        store.close().await;
+    });
+    let (frames, _) = on_disk(&machine);
+    check_frames(&frames, before, Some(Options::DEFAULT_ZSTD_LEVEL));
+    // Opened with a level per type: what is there reads, and is found there; what comes
+    // next is written at the level of its type, beside it.
+    let (first, second, index) = (before.to_vec(), after.to_vec(), meta.clone());
+    machine.run(move |env| async move {
+        let (store, _) = open(&env, by_type(indexed(&index))).await;
+        check_all(&store, &first).await;
+        for object in &first {
+            assert_eq!(
+                object.put(&store).await.unwrap(),
+                urd_segstore::Put::AlreadyPresent
+            );
+        }
+        for object in &second {
+            object.put(&store).await.unwrap();
+        }
+        check_all(&store, &first).await;
+        check_all(&store, &second).await;
+        store.close().await;
+    });
+    let (frames, bytes) = on_disk(&machine);
+    let (old, new) = frames.split_at(before.len());
+    check_frames(old, before, Some(Options::DEFAULT_ZSTD_LEVEL));
+    check_frames_by_type(new, after, level_by_type);
+    let expected = expected_stats(&frames, bytes, objects.len() as u64, 1);
+    for how in [How::Indexed, How::Unindexed, How::IndexRemoved] {
+        let (stats, _) = reopen(&mut machine, &objects, &meta, how);
+        assert_eq!(stats, expected, "{how:?}");
     }
 }
 
