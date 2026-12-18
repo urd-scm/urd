@@ -107,6 +107,34 @@ pub async fn end_state<A: RepoApi>(api: &A, source: &SourceName, commits: &[Oid]
     End { map, refs, tags }
 }
 
+/// What `api` holds of an import of `commits` from `source`, and the commits whose
+/// changesets its map names that don't read.
+pub async fn mapped_unreadable<A: RepoApi>(
+    api: &A,
+    source: &SourceName,
+    commits: &[Oid],
+) -> (End, Vec<Oid>) {
+    let end = end_state(api, source, commits).await;
+    let mapped: Vec<(Oid, ChangesetId)> = end
+        .map
+        .iter()
+        .filter_map(|(commit, at)| Some((*commit, (*at)?)))
+        .collect();
+    let mut unreadable = Vec::new();
+    for chunk in mapped.chunks(1000) {
+        let ids: Vec<ChangesetId> = chunk.iter().map(|(_, at)| *at).collect();
+        let read = api.changesets(&ids).await.unwrap();
+        unreadable.extend(
+            chunk
+                .iter()
+                .zip(read)
+                .filter(|(_, read)| read.is_none())
+                .map(|((commit, _), _)| *commit),
+        );
+    }
+    (end, unreadable)
+}
+
 /// Checks the law of an import of `commits` from `repo` into `api`, as `proposal` named its
 /// references: every commit is mapped, its changeset gives its bytes back and its tree's
 /// id; every ref and every tag of a commit is at its changeset, an annotated tag keeps its

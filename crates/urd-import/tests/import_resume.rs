@@ -1,15 +1,21 @@
 //! The import cut by power cuts, in the simulation: an import stopped anywhere, run again,
-//! ends as an import never stopped, and does at most one batch again.
+//! ends as an import never stopped; at no moment does the map name a changeset that is not
+//! durable; and a run writes again at most the two batches an import has in flight.
 //!
 //! A host imports a history held in memory into a repository of `urd-local` on its
 //! simulated disk, which defers durability to the barriers the import makes. A seeded
-//! nemesis cuts the power at random moments, in both of the disk's crash modes, and at two
-//! points chosen on purpose: right after a batch's map is written and before its barrier,
-//! and right after a ref or a tag is made. After each cut the host boots and runs the same
-//! import again. Once one finishes, the power is cut one last time, and the host reads what
-//! the repository holds: each commit's changeset, every ref and every tag. It must be what
-//! an import never cut gives, in memory; and no run may put again more than one batch of
-//! changesets that an earlier run put.
+//! nemesis cuts the power at random moments, in both of the disk's crash modes, and at
+//! three points chosen on purpose: right after a batch's map is written, while a barrier
+//! runs (held before it starts, as the next batch is put), and right after a ref or a tag
+//! is made. After each cut the host boots, checks that every changeset the map names reads,
+//! and runs the same import again. Once one finishes, the power is cut one last time, and
+//! the host reads what the repository holds: each commit's changeset, every ref and every
+//! tag. It must be what an import never cut gives, in memory.
+//!
+//! A batch's map is written once its barrier has made its changesets durable, and is made
+//! durable by the next barrier. So a run puts again at most three batches of what earlier
+//! runs put: the two in flight at the cut, lost, and the one before them, durable but not
+//! yet mapped, whose put writes nothing.
 //!
 //! `URD_IMPORT_SEEDS` sets the number of seeds (12 by default); `URD_IMPORT_DIR_SYNC` what a
 //! sync of a directory makes durable, `journal` (the default) or `own`.
@@ -23,21 +29,22 @@
 mod imports;
 mod support;
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use urd_engine::{Engine, RepoApi as _};
+use urd_engine::Engine;
 use urd_env::RealEnv;
-use urd_env::sim::{CrashMode, DirSync, DiskFaults, SimBuilder, SimEnv, Trace};
+use urd_env::sim::{CrashMode, DirSync, DiskFaults, Sim, SimBuilder, SimEnv, Trace};
 use urd_import::config::Config;
 use urd_import::memory::MemoryRepository;
 use urd_import::pipeline::{Import, Limits, import};
 use urd_local::{Local, OpenError, Options};
-use urd_types::id::ChangesetId;
 
-use imports::probe::{Hold, Probe, Seen};
-use imports::{End, end_state, in_memory, memory_api, memory_history, proposal, source};
+use imports::probe::{Hold, Probe, Seen, redone};
+use imports::{
+    End, MemoryHistory, end_state, in_memory, mapped_unreadable, memory_api, memory_history,
+    proposal, source,
+};
 
 /// The host that runs the repository.
 const HOST: &str = "repo";
@@ -77,8 +84,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Outcome {
     trace: Trace,
     cuts: usize,
-    /// The cuts between a map and its barrier, and right after a ref or a tag.
-    holds: [usize; 2],
+    /// The cuts right after a map is written, while a barrier runs, and right after a ref
+    /// or a tag.
+    holds: [usize; 3],
     /// The most changesets a run put again.
     redone: usize,
     batch: usize,
@@ -185,8 +193,9 @@ async fn open_or_make(env: &SimEnv, record: &Shared) -> Option<Local<SimEnv>> {
     }
 }
 
-/// The software of the host, at each boot: the import, again, until one finishes; then,
-/// once asked, a reading of what the repository holds.
+/// The software of the host, at each boot: a check that every changeset the map names
+/// reads, then the import, again, until one finishes; then, once asked, a reading of what
+/// the repository holds.
 async fn run_host(
     env: SimEnv,
     repo: MemoryRepository,
@@ -210,17 +219,17 @@ async fn run_host(
         let record = lock(&record);
         (record.finished, record.checking)
     };
+    let (end, unreadable) = mapped_unreadable(&engine, &source(), &commits).await;
     if checking {
-        let end = end_state(&engine, &source(), &commits).await;
-        let mapped: Vec<ChangesetId> = end.map.iter().filter_map(|(_, at)| *at).collect();
-        let mut readable = true;
-        for chunk in mapped.chunks(1000) {
-            let read = engine.changesets(chunk).await.unwrap();
-            readable &= read.iter().all(Option::is_some);
-        }
         let mut record = lock(&record);
         record.end = Some(end);
-        record.readable = readable;
+        record.readable = unreadable.is_empty();
+        return Ok(());
+    }
+    if !unreadable.is_empty() {
+        lock(&record).violations.push(format!(
+            "after a cut, the map names changesets that are not there, of {unreadable:?}"
+        ));
         return Ok(());
     }
     if finished {
@@ -228,12 +237,12 @@ async fn run_host(
     }
     let seen = Arc::new(Mutex::new(Seen::default()));
     lock(&record).runs.push(Arc::clone(&seen));
-    let api = Probe::new(engine, seen);
+    let api = Probe::new(engine, seen).looking_before_put();
     let barrier = {
-        let local = local.clone();
+        let (local, api) = (local.clone(), api.clone());
         move || {
-            let local = local.clone();
-            async move { local.barrier().await }
+            let (local, api) = (local.clone(), api.clone());
+            async move { api.barrier(local.barrier()).await }
         }
     };
     match import(&env, repo, &api, barrier, import_).await {
@@ -251,15 +260,14 @@ async fn run_host(
     Ok(())
 }
 
-/// Runs the trial of `seed`.
-#[allow(clippy::too_many_lines, reason = "one trial, step by step")]
-fn trial(seed: u64) -> Outcome {
-    let history = memory_history(seed, 15 + usize::try_from(seed % 25).unwrap());
-    let import_ = import_of(&history.repo, seed);
-    let commits = walked(&history.repo, &import_);
-    let expected = reference(&history.repo, &import_, &commits);
-    let batch = import_.batch;
-
+/// A simulation of `seed` whose host imports `history` as `import_` says, the commits it
+/// walks being `commits`, its disk healthy; and what the test keeps of it.
+fn simulation(
+    seed: u64,
+    history: &MemoryHistory,
+    import_: &Import,
+    commits: &[urd_git::oid::Oid],
+) -> (Sim<'static>, Shared) {
     let mut sim = SimBuilder::new(seed)
         .duration(Duration::from_hours(1))
         .tick(Duration::from_millis(1))
@@ -270,7 +278,7 @@ fn trial(seed: u64) -> Outcome {
         let (repo, import_, commits, record) = (
             history.repo.clone(),
             import_.clone(),
-            commits.clone(),
+            commits.to_vec(),
             Arc::clone(&record),
         );
         sim.host(HOST, move |env| {
@@ -284,10 +292,56 @@ fn trial(seed: u64) -> Outcome {
         })
         .unwrap();
     }
+    sim.set_disk_faults(HOST, healthy()).unwrap();
+    (sim, record)
+}
+
+/// Runs the host of `sim` until an import finishes, then cuts the power once more and has
+/// the host read what the repository holds: checks that it is `expected`.
+fn finish_and_check(seed: u64, sim: &mut Sim<'static>, record: &Shared, expected: &End) {
+    let deadline = sim.elapsed() + Duration::from_secs(600);
+    while !lock(record).finished {
+        assert!(
+            sim.elapsed() < deadline && lock(record).violations.is_empty(),
+            "seed {seed}: no import finished: {:?}",
+            lock(record).violations
+        );
+        sim.step().unwrap();
+    }
+    // A last cut, so that what is read is what is durable.
+    lock(record).checking = true;
+    sim.crash(HOST).unwrap();
+    sim.restart(HOST).unwrap();
+    let deadline = sim.elapsed() + Duration::from_secs(60);
+    while lock(record).end.is_none() {
+        assert!(sim.elapsed() < deadline, "seed {seed}: never read");
+        sim.step().unwrap();
+    }
+    let record = lock(record);
+    assert_eq!(record.violations, Vec::<String>::new(), "seed {seed}");
+    let end = record.end.clone().unwrap();
+    assert_eq!(end.map, expected.map, "seed {seed}: the map");
+    assert_eq!(end.refs, expected.refs, "seed {seed}: the refs");
+    assert_eq!(end.tags, expected.tags, "seed {seed}: the tags");
+    assert!(
+        record.readable,
+        "seed {seed}: a changeset mapped does not read"
+    );
+}
+
+/// Runs the trial of `seed`.
+#[allow(clippy::too_many_lines, reason = "one trial, step by step")]
+fn trial(seed: u64) -> Outcome {
+    let history = memory_history(seed, 15 + usize::try_from(seed % 25).unwrap());
+    let import_ = import_of(&history.repo, seed);
+    let commits = walked(&history.repo, &import_);
+    let expected = reference(&history.repo, &import_, &commits);
+    let batch = import_.batch;
+
+    let (mut sim, record) = simulation(seed, &history, &import_, &commits);
     let mut rng = sim.rng("nemesis");
     let mut faults = healthy();
-    sim.set_disk_faults(HOST, faults.clone()).unwrap();
-    let (mut cuts, mut holds) = (0, [0, 0]);
+    let (mut cuts, mut holds) = (0, [0, 0, 0]);
     // The runs started before the last cut, all of them cut.
     let mut cut_runs = 0;
     let most = 2 + rng.index(4);
@@ -304,10 +358,10 @@ fn trial(seed: u64) -> Outcome {
             };
             let point = {
                 let probed = lock(&run);
-                if rng.below(3) == 0 {
-                    Hold::AfterRef(probed.refs + 1 + rng.index(3))
-                } else {
-                    Hold::AfterMap(probed.maps + 1 + rng.index(3))
+                match rng.below(4) {
+                    0 => Hold::AfterRef(probed.refs + 1 + rng.index(3)),
+                    1 => Hold::InBarrier(probed.barriers + 1 + rng.index(3)),
+                    _ => Hold::AfterMap(probed.maps + 1 + rng.index(3)),
                 }
             };
             lock(&run).hold = Some(point);
@@ -319,7 +373,16 @@ fn trial(seed: u64) -> Outcome {
                 lock(&run).hold = None;
                 continue;
             }
-            holds[usize::from(matches!(point, Hold::AfterRef(_)))] += 1;
+            holds[match point {
+                Hold::AfterMap(_) => 0,
+                Hold::InBarrier(_) => 1,
+                Hold::AfterRef(_) => 2,
+            }] += 1;
+            // While a barrier is held, the next batch is put: the cut comes during it.
+            if matches!(point, Hold::InBarrier(_)) {
+                sim.run_for(Duration::from_micros(rng.below(20_000)))
+                    .unwrap();
+            }
         } else {
             let pause = Duration::from_micros(500 + rng.below(60_000));
             sim.run_for(pause).unwrap();
@@ -336,53 +399,28 @@ fn trial(seed: u64) -> Outcome {
         cuts += 1;
     }
     // Then the import runs to its end.
-    let deadline = sim.elapsed() + Duration::from_secs(600);
-    while !lock(&record).finished {
+    finish_and_check(seed, &mut sim, &record, &expected);
+    // No run wrote again more than the two batches in flight at a cut, nor put again more
+    // than three batches of what earlier runs put.
+    let mut most = 0;
+    for (n, (again, written)) in redone(&lock(&record).runs).into_iter().enumerate() {
         assert!(
-            sim.elapsed() < deadline && lock(&record).violations.is_empty(),
-            "seed {seed}: no import finished: {:?}",
-            lock(&record).violations
+            written <= 2 * batch,
+            "seed {seed}: run {n} wrote {written} changesets again, more than two batches of \
+             {batch}"
         );
-        sim.step().unwrap();
-    }
-    // A last cut, so that what is read is what is durable.
-    lock(&record).checking = true;
-    sim.crash(HOST).unwrap();
-    sim.restart(HOST).unwrap();
-    let deadline = sim.elapsed() + Duration::from_secs(60);
-    while lock(&record).end.is_none() {
-        assert!(sim.elapsed() < deadline, "seed {seed}: never read");
-        sim.step().unwrap();
-    }
-
-    let record = lock(&record);
-    assert_eq!(record.violations, Vec::<String>::new(), "seed {seed}");
-    let end = record.end.clone().unwrap();
-    assert_eq!(end.map, expected.map, "seed {seed}: the map");
-    assert_eq!(end.refs, expected.refs, "seed {seed}: the refs");
-    assert_eq!(end.tags, expected.tags, "seed {seed}: the tags");
-    assert!(
-        record.readable,
-        "seed {seed}: a changeset mapped does not read"
-    );
-    // No run put again more than one batch of what earlier runs put.
-    let mut put: BTreeSet<ChangesetId> = BTreeSet::new();
-    let mut redone = 0;
-    for (n, run) in record.runs.iter().enumerate() {
-        let run = lock(run);
-        let again = run.puts.iter().filter(|id| put.contains(*id)).count();
         assert!(
-            again <= batch,
-            "seed {seed}: run {n} put {again} changesets again, more than a batch of {batch}"
+            again <= 3 * batch,
+            "seed {seed}: run {n} put {again} changesets again, more than three batches of \
+             {batch}"
         );
-        redone = redone.max(again);
-        put.extend(&run.puts);
+        most = most.max(again);
     }
     Outcome {
         trace: sim.trace(),
         cuts,
         holds,
-        redone,
+        redone: most,
         batch,
     }
 }
@@ -397,27 +435,121 @@ fn seeds() -> u64 {
 
 #[test]
 fn an_import_cut_anywhere_and_run_again_ends_as_one_never_cut() {
-    let (mut cuts, mut holds, mut redone, mut most) = (0, [0, 0], 0, 0);
+    let (mut cuts, mut holds, mut redone, mut most) = (0, [0, 0, 0], 0, 0);
     for seed in 0..seeds() {
         let outcome = trial(seed);
         assert!(outcome.batch >= 2);
         cuts += outcome.cuts;
-        holds[0] += outcome.holds[0];
-        holds[1] += outcome.holds[1];
+        for (all, held) in holds.iter_mut().zip(outcome.holds) {
+            *all += held;
+        }
         redone += outcome.redone;
         most = most.max(outcome.redone);
     }
     println!(
-        "{} seeds: {cuts} power cuts, {} between a map and its barrier, {} right after a ref \
-         or a tag; at most {most} changesets put again by a run ({redone} over the seeds' \
-         worst runs)",
+        "{} seeds: {cuts} power cuts, {} right after a map, {} while a barrier runs, {} right \
+         after a ref or a tag; at most {most} changesets put again by a run ({redone} over \
+         the seeds' worst runs)",
         seeds(),
         holds[0],
-        holds[1]
+        holds[1],
+        holds[2]
     );
     assert!(cuts > 0, "no cut");
-    assert!(holds[0] > 0, "no cut between a map and its barrier");
-    assert!(holds[1] > 0, "no cut right after a ref or a tag");
+    assert!(holds[0] > 0, "no cut right after a map");
+    assert!(holds[1] > 0, "no cut while a barrier runs");
+    assert!(holds[2] > 0, "no cut right after a ref or a tag");
+}
+
+/// A power cut while a batch's barrier runs, held before it starts, and the next batch is
+/// put meanwhile: no batch after that one is put while the barrier waits, only the maps of
+/// durable batches are written, and the next run writes again at most those two batches;
+/// it puts again the batch before them too, durable but not yet mapped, writing nothing.
+#[test]
+fn a_cut_while_a_barrier_runs_and_the_next_batch_is_put_writes_at_most_two_batches_again() {
+    for (seed, mode) in [(1, CrashMode::Prefix), (2, CrashMode::AnySubset)] {
+        let history = memory_history(seed, 40);
+        let batch = 4;
+        let import_ = Import::new(source(), Config::default())
+            .with_proposal(&proposal(&history.repo))
+            .with_batch(batch)
+            .with_readers(1);
+        let commits = walked(&history.repo, &import_);
+        assert!(commits.len() > 6 * batch, "{} commits", commits.len());
+        let expected = reference(&history.repo, &import_, &commits);
+        let (mut sim, record) = simulation(seed, &history, &import_, &commits);
+
+        // The first run: the barriers of the first two batches answer, that of the third is
+        // held.
+        let deadline = sim.elapsed() + Duration::from_secs(10);
+        while lock(&record).runs.is_empty() {
+            assert!(sim.elapsed() < deadline, "seed {seed}: no run started");
+            sim.step().unwrap();
+        }
+        let run = Arc::clone(&lock(&record).runs[0]);
+        lock(&run).hold = Some(Hold::InBarrier(3));
+        let deadline = sim.elapsed() + Duration::from_secs(10);
+        while !lock(&run).held {
+            assert!(
+                sim.elapsed() < deadline,
+                "seed {seed}: the barrier was never asked"
+            );
+            sim.step().unwrap();
+        }
+        // The fourth batch is put while it waits, and no batch after it.
+        let deadline = sim.elapsed() + Duration::from_secs(10);
+        while lock(&run).puts.len() <= 3 * batch {
+            assert!(
+                sim.elapsed() < deadline,
+                "seed {seed}: the next batch was not put while the barrier ran: {} put",
+                lock(&run).puts.len()
+            );
+            sim.step().unwrap();
+        }
+        sim.run_for(Duration::from_secs(2)).unwrap();
+        let put = lock(&run).puts.len();
+        assert!(
+            put <= 4 * batch,
+            "seed {seed}: {put} changesets put while the third batch's barrier waits: more \
+             than two batches in flight"
+        );
+        assert_eq!(
+            lock(&run).maps,
+            2,
+            "seed {seed}: the maps of the durable batches only"
+        );
+
+        // The cut, then a run to the end.
+        let mut faults = healthy();
+        faults.crash_mode = mode;
+        sim.set_disk_faults(HOST, faults).unwrap();
+        sim.crash(HOST).unwrap();
+        sim.restart(HOST).unwrap();
+        finish_and_check(seed, &mut sim, &record, &expected);
+        let redone = redone(&lock(&record).runs);
+        assert_eq!(redone.len(), 2, "seed {seed}: one run after the cut");
+        let (again, written) = redone[1];
+        assert!(
+            written <= 2 * batch,
+            "seed {seed}: {written} changesets written again"
+        );
+        assert!(
+            again <= 3 * batch,
+            "seed {seed}: {again} changesets put again"
+        );
+        if mode == CrashMode::Prefix {
+            // The third batch and what was put of the fourth were lost; the second's
+            // changesets were durable, its map not.
+            assert!(
+                written > batch,
+                "seed {seed}: {written} changesets written again"
+            );
+            assert!(
+                again >= written + batch,
+                "seed {seed}: {again} changesets put again, {written} written"
+            );
+        }
+    }
 }
 
 #[test]

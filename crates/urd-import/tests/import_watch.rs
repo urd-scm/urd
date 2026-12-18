@@ -112,8 +112,9 @@ async fn a_barrier_that_never_answers_is_reported_at_the_finish() {
             .await
         }
     });
-    // The stop: the finish waits for the barrier, and the conversion, ahead of it, to send
-    // it the third batch.
+    // The stop: the finish, the second batch put and verified while the first one's barrier
+    // runs, waits for that barrier; and the conversion, ahead of it, to send it the end, the
+    // third batch waiting.
     let stall = &told(&stalls, |stall| {
         stall.stage("finish").map(|finish| finish.waiting) == Some(Waiting::Barrier)
             && stall
@@ -127,13 +128,16 @@ async fn a_barrier_that_never_answers_is_reported_at_the_finish() {
     let finish = stall.stage("finish").unwrap();
     assert!(stall.barrier, "{stall}");
     assert_eq!(stall.batch, Some(0), "{stall}");
-    assert_eq!(stall.put, 10, "{stall}");
-    assert_eq!(stall.verified, 10, "{stall}");
-    assert_eq!(finish.taken, 1, "{stall}");
+    assert_eq!(stall.put, 20, "{stall}");
+    assert_eq!(stall.verified, 20, "{stall}");
+    assert_eq!(finish.taken, 2, "{stall}");
     assert_eq!(finish.given, 0, "{stall}");
     // The stages before it ran ahead as far as their queues let them, and wait for it.
     let conversion = stall.stage("conversion").unwrap();
-    assert_eq!(conversion.given, 2, "a batch taken, one waiting: {stall}");
+    assert_eq!(
+        conversion.given, 3,
+        "two batches taken, one waiting: {stall}"
+    );
     assert_eq!(finish.queued, Some(1), "{stall}");
     let references = stall.stage("references").unwrap();
     assert_eq!(references.waiting, Waiting::NotStarted, "{stall}");

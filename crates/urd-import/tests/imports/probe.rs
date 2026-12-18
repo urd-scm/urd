@@ -1,9 +1,11 @@
 //! A repository of Urd seen through a probe: each call goes through as it is, and the
-//! probe notes the changesets put, the writes of the map and the references made, and may
-//! hold a call forever once it answered, at a point a test chose, so that a power cut lands
-//! right there. The calls an import makes run with their names in [`CALL`], so that a
-//! world that counts its blocking works can tell which call made each.
+//! probe notes the changesets put (and, if asked, those the repository held already), the
+//! writes of the map, the references made and the barriers, and may hold a call forever
+//! once it answered, or a barrier before it runs, at a point a test chose, so that a power
+//! cut lands right there. The calls an import makes run with their names in [`CALL`], so
+//! that a world that counts its blocking works can tell which call made each.
 
+use std::collections::BTreeSet;
 use std::future::{Future, pending};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -29,14 +31,17 @@ async fn named<T>(name: &'static str, call: impl Future<Output = T>) -> T {
     CALL.scope(name, call).await
 }
 
-/// Where a probe holds a call forever, once it answered.
+/// Where a probe holds a call forever, once it answered, or a barrier before it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
-    /// After the `n`-th write of the map, counted from 1: between a batch's map and its
-    /// barrier.
+    /// After the `n`-th write of the map, counted from 1: a batch's map written, and not
+    /// yet durable.
     AfterMap(usize),
     /// After the `n`-th ref or tag made or moved, counted from 1.
     AfterRef(usize),
+    /// At the `n`-th barrier, counted from 1, before it runs: what was answered before it
+    /// is not durable, and it never answers.
+    InBarrier(usize),
 }
 
 /// What a probe saw.
@@ -48,10 +53,31 @@ pub struct Seen {
     pub maps: usize,
     /// The refs and tags made or moved.
     pub refs: usize,
+    /// The barriers asked.
+    pub barriers: usize,
+    /// The changesets put that the repository held already, if the probe looks.
+    pub present: Vec<ChangesetId>,
     /// Where to hold.
     pub hold: Option<Hold>,
     /// Whether a call is held.
     pub held: bool,
+}
+
+/// For each of `runs`, in order, what it did again: how many of the changesets it put an
+/// earlier run had put, and how many of those the repository did not hold when it put
+/// them, which it wrote again (as far as its probe looked before each put).
+pub fn redone(runs: &[Arc<Mutex<Seen>>]) -> Vec<(usize, usize)> {
+    let mut put: BTreeSet<ChangesetId> = BTreeSet::new();
+    let mut redone = Vec::new();
+    for run in runs {
+        let run = run.lock().unwrap_or_else(PoisonError::into_inner);
+        let present: BTreeSet<&ChangesetId> = run.present.iter().collect();
+        let again: Vec<&ChangesetId> = run.puts.iter().filter(|id| put.contains(*id)).collect();
+        let written = again.iter().filter(|id| !present.contains(**id)).count();
+        redone.push((again.len(), written));
+        put.extend(&run.puts);
+    }
+    redone
 }
 
 /// A repository seen through a probe.
@@ -61,6 +87,9 @@ pub struct Probe<A> {
     pub seen: Arc<Mutex<Seen>>,
     /// Called with the number of changesets put so far, after each put.
     pub on_put: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    /// Whether each put first reads which of its changesets the repository holds already,
+    /// into [`Seen::present`].
+    pub look_before_put: bool,
 }
 
 impl<A> Probe<A> {
@@ -69,7 +98,16 @@ impl<A> Probe<A> {
             inner,
             seen,
             on_put: None,
+            look_before_put: false,
         }
+    }
+
+    /// The same probe, each put first reading which of its changesets the repository holds
+    /// already.
+    #[must_use]
+    pub fn looking_before_put(mut self) -> Self {
+        self.look_before_put = true;
+        self
     }
 
     pub fn seen(&self) -> MutexGuard<'_, Seen> {
@@ -89,6 +127,17 @@ impl<A> Probe<A> {
         if hold {
             pending::<()>().await;
         }
+    }
+
+    /// Runs `barrier`, counted; holds forever before it, if it is where to hold.
+    pub async fn barrier<T>(&self, barrier: impl Future<Output = T>) -> T {
+        let n = {
+            let mut seen = self.seen();
+            seen.barriers += 1;
+            seen.barriers
+        };
+        self.hold_at(Hold::InBarrier(n)).await;
+        barrier.await
     }
 
     async fn made_ref(&self) {
@@ -146,6 +195,18 @@ impl<A: RepoApi> RepoApi for Probe<A> {
     }
 
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
+        if self.look_before_put {
+            let ids: Vec<ChangesetId> = changesets
+                .iter()
+                .map(|bytes| ChangesetId::of(bytes))
+                .collect();
+            let held = self.inner.changesets(&ids).await?;
+            let present = ids
+                .into_iter()
+                .zip(held)
+                .filter_map(|(id, held)| held.map(|_| id));
+            self.seen().present.extend(present);
+        }
         let put = named("put_changesets", self.inner.put_changesets(changesets)).await?;
         let count = {
             let mut seen = self.seen();

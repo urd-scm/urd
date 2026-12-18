@@ -80,7 +80,8 @@ async fn the_walk_end_and_each_durable_batch_are_told() {
         // Once when the walk ends, once after each batch.
         assert_eq!(told.len() as u64, report.batches + 1, "{told:?}");
 
-        // Each batch is told once it is durable: after its barrier, with its commits. The
+        // Each batch is told once it is durable, with its commits: after its barrier, which
+        // makes its changesets durable, and after the next, which makes its map durable. The
         // one told besides is the walk's end, with every commit walked.
         let (mut batches_told, mut walk_ends) = (0, 0);
         let mut last = Progress::default();
@@ -104,8 +105,8 @@ async fn the_walk_end_and_each_durable_batch_are_told() {
                 batches_told += 1;
                 assert_eq!(progress.batches, last.batches + 1, "{told:?}");
                 assert!(
-                    *barriers >= progress.batches,
-                    "batch {} told before its barrier: {told:?}",
+                    *barriers > progress.batches,
+                    "batch {} told before the barrier that makes its map durable: {told:?}",
                     progress.batches
                 );
                 assert!(
