@@ -1,0 +1,258 @@
+name: Gate
+
+# The long checks of a step, started by hand on a commit, each job on a runner of its own:
+# - mutation testing of what changed in `crates/` since BASE, in slices (.github/gate/);
+# - every fuzz target for a while;
+# - the crash trials with many seeds;
+# - git.git imported, its every commit checked, then exported as a stream and as git's own
+#   objects, beside git's own round trip.
+# Nothing waits on it: what it finds is fixed afterwards.
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: The commit of the last gate (mutation testing covers what changed since)
+        type: string
+        required: true
+      fuzz_seconds:
+        description: Seconds to fuzz each target
+        type: number
+        default: 1800
+      seeds:
+        description: Seeds of each crash trial
+        type: number
+        default: 200
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_MUTANTS_VERSION: 27.1.0
+
+jobs:
+  slices:
+    name: slices
+    runs-on: ubuntu-latest
+    outputs:
+      mutants: ${{ steps.slices.outputs.mutants }}
+      fuzz: ${{ steps.slices.outputs.fuzz }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
+      - id: slices
+        run: python3 .github/gate/slices.py "${{ inputs.base }}" "$GITHUB_OUTPUT"
+
+  mutants:
+    name: mutants (${{ matrix.slice.name }})
+    needs: slices
+    if: needs.slices.outputs.mutants != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: ${{ fromJSON(needs.slices.outputs.mutants) }}
+    env:
+      # Tests run several times faster with a little optimization, for a little more to build.
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mutants-${{ matrix.slice.package }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
+      - name: Build the tests once
+        env:
+          PACKAGE: ${{ matrix.slice.package }}
+          ARGS: ${{ matrix.slice.args }}
+        run: |
+          git diff "${{ inputs.base }}" HEAD -- crates/ > gate.diff
+          # shellcheck disable=SC2086
+          cargo test --no-run --package "$PACKAGE" $ARGS
+      - name: Mutate
+        env:
+          FILES: ${{ matrix.slice.files }}
+          ARGS: ${{ matrix.slice.args }}
+          SHARD: ${{ matrix.slice.shard }}
+        run: |
+          files=(); for f in $FILES; do files+=(--file "$f"); done
+          args=(); for a in $ARGS; do args+=(-C "$a"); done
+          cargo mutants --in-diff gate.diff --in-place --test-workspace=false --baseline=skip \
+            --timeout 600 --shard "$SHARD" --sharding round-robin "${files[@]}" "${args[@]}"
+      - name: Summary
+        if: always()
+        run: |
+          out=mutants.out
+          {
+            echo "### ${{ matrix.slice.name }}"
+            for kind in caught missed timeout unviable; do
+              echo "- $kind: $(wc -l < "$out/$kind.txt" 2>/dev/null || echo 0)"
+            done
+            for kind in missed timeout; do
+              if [ -s "$out/$kind.txt" ]; then
+                echo; echo "$kind:"; echo '```'; cat "$out/$kind.txt"; echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-${{ strategy.job-index }}
+          path: mutants.out
+          if-no-files-found: ignore
+
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    needs: slices
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.slices.outputs.fuzz) }}
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      # The nightly and cargo-fuzz of fuzz.yml, checked to build and run every target.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-04
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: ${{ matrix.target }}
+      - name: Install cargo-fuzz
+        env:
+          VERSION: 0.13.2
+          SHA256: b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c
+        run: |
+          archive="$RUNNER_TEMP/cargo-fuzz.tar.gz"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            --output "$archive" \
+            "https://github.com/rust-fuzz/cargo-fuzz/releases/download/$VERSION/cargo-fuzz-$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$CARGO_HOME/bin"
+      - run: cargo fuzz build --target "$TARGET" "${{ matrix.target }}"
+      - name: Fuzz
+        env:
+          NAME: ${{ matrix.target }}
+          SECONDS_PER_TARGET: ${{ inputs.fuzz_seconds }}
+        run: |
+          mkdir -p "fuzz/corpus/$NAME"
+          cargo fuzz run --target "$TARGET" "$NAME" "fuzz/corpus/$NAME" "fuzz/seeds/$NAME" -- \
+            -max_total_time="$SECONDS_PER_TARGET" -timeout=10 -print_final_stats=1 2>&1 | tee fuzz.log
+          echo "### $NAME: $(grep -E 'stat::number_of_executed_units' fuzz.log | tail -1)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
+  trials:
+    name: trial (${{ matrix.package }} ${{ matrix.test }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: urd-env, test: trial, seeds: URD_ENV_SEEDS }
+          - { package: urd-segstore, test: trial, seeds: URD_SEGSTORE_SEEDS }
+          - { package: urd-meta, test: trial, seeds: URD_META_SEEDS }
+          - { package: urd-engine, test: trial, seeds: URD_ENGINE_SEEDS }
+          - { package: urd-local, test: trial, seeds: URD_LOCAL_SEEDS }
+          - { package: urd-wc, test: trial, seeds: URD_WC_SEEDS }
+          - { package: urd-import, test: import_resume, seeds: URD_IMPORT_SEEDS }
+          - { package: urd-import, test: stream_resume, seeds: URD_STREAM_SEEDS }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: trial-${{ matrix.package }}
+      - name: Trial
+        run: |
+          env "${{ matrix.seeds }}=${{ inputs.seeds }}" \
+            cargo test --release --all-features --package "${{ matrix.package }}" --test "${{ matrix.test }}"
+
+  git-git:
+    name: git.git
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --package urd-cli
+      - name: Room on the larger disk
+        run: |
+          sudo mkdir -p /mnt/gate
+          sudo chown "$USER" /mnt/gate
+          df -h / /mnt
+      - name: Clone git.git
+        run: |
+          [ -x /usr/bin/time ] || { sudo apt-get update -q && sudo apt-get install -y -q time; }
+          git clone --bare --quiet https://github.com/git/git.git /mnt/gate/git.git
+      - name: Measure
+        run: |
+          set -o pipefail
+          urd="$PWD/target/release/urd"
+          d=/mnt/gate
+          timed() { # name, then the command: its wall time, CPU and peak memory
+            local name=$1; shift
+            /usr/bin/time -f "%e %U %S %M" -o "$d/$name.time" "$@"
+            read -r wall user sys kib < "$d/$name.time"
+            awk -v n="$name" -v w="$wall" -v u="$user" -v s="$sys" -v k="$kib" \
+              'BEGIN { printf "| %s | %s s | %.0f s | %d MiB |\n", n, w, u + s, k / 1024 }' >> "$d/table.md"
+          }
+          echo "| Run | Wall | CPU | Peak memory |" > "$d/table.md"
+          echo "|---|---|---|---|" >> "$d/table.md"
+          commits=$(git -C "$d/git.git" rev-list --all | wc -l)
+
+          timed "git fast-export | git fast-import" sh -c \
+            "git init -q --bare $d/rt.git && git -C $d/git.git fast-export --all --signed-tags=verbatim --reencode=no --tag-of-filtered-object=drop | git -C $d/rt.git fast-import --quiet"
+          rm -rf "$d/rt.git"
+
+          "$urd" init "$d/u" > /dev/null
+          timed "urd import git" "$urd" -R "$d/u" import git "$d/git.git"
+          timed "urd import git, again" "$urd" -R "$d/u" import git "$d/git.git"
+          timed "urd export (stream)" "$urd" -R "$d/u" export --output "$d/s.stream"
+          rm -f "$d/s.stream"
+          timed "urd export git" "$urd" -R "$d/u" export git "$d/out.git"
+          store=$(du -sh "$d/u/.urd" | cut -f1)
+          pack=$(du -sh "$d/out.git" | cut -f1)
+
+          git -C "$d/git.git" for-each-ref --format='%(objectname) %(refname)' | sort > "$d/src.refs"
+          git -C "$d/out.git" for-each-ref --format='%(objectname) %(refname)' | sort > "$d/out.refs"
+          # Known: HEAD's branch becomes main, and a tag of a blob is refused.
+          differ=$(diff "$d/src.refs" "$d/out.refs" | grep -c '^[<>]' || true)
+          timed "git fsck of the export" git -C "$d/out.git" fsck --no-progress
+
+          {
+            echo "### git.git: $commits commits"
+            cat "$d/table.md"
+            echo
+            echo "- Urd's store: $store; the exported repository: $pack (a pack with no deltas)"
+            echo "- Refs and tags the export doesn't hold as the source does: $differ lines of diff"
+            echo '```'
+            diff "$d/src.refs" "$d/out.refs" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
