@@ -83,6 +83,15 @@
 //! # }).unwrap();
 //! ```
 //!
+//! # Frames
+//!
+//! A reader that sends objects on without reading them, such as a server, asks for an
+//! object's frame ([`ObjectBackend::frame`]): the bytes of
+//! [`urd_types::frame`], with the object's id, its type and its payload, whole or
+//! compressed. A store that keeps frames gives them as they are, never encoded again;
+//! others give one of the object whole. A frame's payload is not hashed on the way:
+//! whoever reads the object last checks it against its id.
+//!
 //! # Reading stored trees
 //!
 //! The readers of stored trees and of long lists of file changes in [`urd_types`] take a

@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use urd_types::Hash;
-use urd_types::frame::MAX_PAYLOAD_LEN;
+use urd_types::frame::{self, Codec, Frame, MAX_PAYLOAD_LEN};
 use urd_types::object::ObjectType;
 
 use crate::StoreError;
@@ -108,6 +108,28 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
     /// [`StoreError::Failed`] if the store fails, or finds its copy damaged.
     fn get(&self, id: Hash) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send;
 
+    /// The frame of the object named `id` (see [`urd_types::frame`]), as the store holds
+    /// it, or `None` if the store doesn't hold the object: for a reader that sends objects
+    /// on as they are stored, and leaves their decompression to whoever reads them last.
+    ///
+    /// A store that keeps its objects in frames gives them as they are, compressed or not.
+    /// It may check no more than their checksum: whoever reads the object checks that the
+    /// frame names `id`, and that its bytes hash to it. The default reads the object with
+    /// [`get`](Self::get), and gives it in a frame of its own, whole.
+    ///
+    /// # Errors
+    ///
+    /// What [`get`](Self::get) returns.
+    fn frame(&self, id: Hash) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
+        let get = self.get(id);
+        async move {
+            let Some(stored) = get.await? else {
+                return Ok(None);
+            };
+            whole_frame(id, &stored).map(Some)
+        }
+    }
+
     /// Whether the store holds the object named `id`: exactly when [`get`](Self::get)
     /// would return it (promise 5).
     ///
@@ -201,6 +223,31 @@ impl std::fmt::Debug for Stored {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Stored({:?}, {} bytes)", self.ty, self.bytes.len())
     }
+}
+
+/// The frame of `stored`, the object `id`, whole.
+///
+/// # Errors
+///
+/// [`StoreError::ObjectTooLong`] if its bytes are longer than a frame holds, which no store
+/// takes.
+fn whole_frame(id: Hash, stored: &Stored) -> Result<Vec<u8>, StoreError> {
+    let too_long = || StoreError::ObjectTooLong {
+        ty: stored.ty,
+        id,
+        len: stored.bytes.len(),
+    };
+    let raw_len = u32::try_from(stored.bytes.len()).map_err(|_| too_long())?;
+    let frame = Frame {
+        id,
+        tag: stored.ty.tag(),
+        codec: Codec::None,
+        raw_len,
+        payload: &stored.bytes,
+    };
+    let mut bytes = Vec::new();
+    frame::encode(&frame, &mut bytes).map_err(|_| too_long())?;
+    Ok(bytes)
 }
 
 /// Checks an object given to [`put`](ObjectBackend::put) as promise 2 says: its length

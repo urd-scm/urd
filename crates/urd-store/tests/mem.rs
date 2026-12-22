@@ -401,3 +401,22 @@ fn errors_say_what_happened() {
     let copy = error.clone();
     assert!(matches!(copy, StoreError::Failed(_)));
 }
+
+#[tokio::test]
+async fn an_object_has_a_frame_of_its_bytes_whole() {
+    let store = MemObjects::new();
+    let bytes = b"tree bytes".to_vec();
+    let id = ObjectType::Tree.hash(&bytes);
+    assert_eq!(store.frame(id).await.unwrap(), None);
+    store
+        .put(ObjectType::Tree, id, bytes.clone())
+        .await
+        .unwrap();
+    let got = store.frame(id).await.unwrap().unwrap();
+    let (frame, used) = urd_types::frame::decode(&got).unwrap();
+    assert_eq!(used, got.len());
+    assert_eq!(frame.id, id);
+    assert_eq!(frame.object_type(), Some(ObjectType::Tree));
+    assert_eq!(frame.codec, urd_types::frame::Codec::None);
+    assert_eq!(frame.payload, &bytes[..]);
+}
