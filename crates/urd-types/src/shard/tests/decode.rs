@@ -43,9 +43,10 @@ fn same<T: PartialEq + Debug>(
 /// Decodes `bytes` both ways as an object of type `ty`, with the constants `params`, and
 /// checks that they agree. Says whether they were accepted.
 ///
-/// Of a node accepted, what decoding found besides the node, which the readers use, is also
-/// what the reference measures by encoding the node: the size of its entries, and whether
-/// the cut rule ends it at its last item.
+/// Of a node accepted, what decoding found besides the node, which the readers and updates
+/// use, is also what the reference measures by encoding the node: the size of its entries,
+/// whether the cut rule ends it at its last item, the size of each item and where the items
+/// are, and what the hash test said of each item.
 fn agree(ty: ObjectType, bytes: &[u8], params: Params) -> bool {
     match ty {
         ObjectType::Tree => {
@@ -54,7 +55,7 @@ fn agree(ty: ObjectType, bytes: &[u8], params: Params) -> bool {
             if accepted {
                 let decoded = TreeMap::decode_root(bytes, params).unwrap();
                 let flat = decoded.node.level() == 0;
-                check_facts(&decoded, params, flat);
+                check_facts(&decoded, bytes, params, flat);
             }
             accepted
         }
@@ -64,6 +65,7 @@ fn agree(ty: ObjectType, bytes: &[u8], params: Params) -> bool {
             if accepted {
                 check_facts(
                     &TreeMap::decode_shard(bytes, params).unwrap(),
+                    bytes,
                     params,
                     false,
                 );
@@ -75,7 +77,7 @@ fn agree(ty: ObjectType, bytes: &[u8], params: Params) -> bool {
             let accepted = same(new, reference::file_change_list(bytes, params), bytes);
             if accepted {
                 let decoded = FileChangeMap::decode_shard(bytes, params).unwrap();
-                check_facts(&decoded, params, false);
+                check_facts(&decoded, bytes, params, false);
                 let root = FileChangeMap::decode_root(bytes, params).unwrap();
                 assert_eq!(root.entries_size, decoded.entries_size);
             }
@@ -85,9 +87,9 @@ fn agree(ty: ObjectType, bytes: &[u8], params: Params) -> bool {
     }
 }
 
-/// Checks what decoding found of a node besides its items against what the reference
-/// measures: a flat map is not cut.
-fn check_facts<M: Map>(decoded: &Decoded<M>, params: Params, flat: bool) {
+/// Checks what decoding found of a node of `bytes` besides its items against what the
+/// reference measures: a flat map is not cut.
+fn check_facts<M: Map>(decoded: &Decoded<M>, bytes: &[u8], params: Params, flat: bool) {
     assert_eq!(
         decoded.entries_size,
         reference::entries_size(&decoded.node),
@@ -95,6 +97,23 @@ fn check_facts<M: Map>(decoded: &Decoded<M>, params: Params, flat: bool) {
     );
     let closed = !flat && reference::closed(&decoded.node, params);
     assert_eq!(decoded.closed, closed, "whether the node ends at a cut");
+    let encodings = reference::item_encodings(&decoded.node);
+    let sizes: Vec<usize> = encodings.iter().map(Vec::len).collect();
+    assert_eq!(decoded.sizes, sizes, "the size of each item");
+    assert_eq!(
+        bytes.get(decoded.items.clone()),
+        Some(encodings.concat().as_slice()),
+        "where the items are"
+    );
+    let tested = if flat {
+        Vec::new()
+    } else {
+        reference::tested(&decoded.node, params)
+    };
+    assert_eq!(
+        decoded.tested, tested,
+        "what the hash test said of each item"
+    );
 }
 
 /// The three types of nodes.
