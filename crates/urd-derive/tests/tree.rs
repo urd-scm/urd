@@ -26,8 +26,8 @@ use urd_types::changeset::{
 use urd_types::id::FileChangeListId;
 use urd_types::object::Object;
 use urd_types::path::{Name, RepoPath};
-use urd_types::shard::{Cutter, LIMIT, MINIMUM, MapKind};
-use urd_types::tree::{self, Tree, TreeRoot};
+use urd_types::shard::{Cutter, LIMIT, MapKind};
+use urd_types::tree::{self, Tree, TreeRoot, TreeShard};
 
 /// Stores `base` as the tree of a first changeset, then `changes` as a changeset on it, and
 /// derives the tree of the second: the files it holds, or the refusal. Checks the law on
@@ -241,7 +241,7 @@ fn nested_changes_on_both_sides_of_a_cut_of_a_sharded_list_are_refused() {
     // Fill the first node up to just below the minimum: no cut yet.
     for n in 0.. {
         let path = path(&format!("a{n:05}"));
-        if cutter.size() + size(&path) >= MINIMUM {
+        if cutter.size() + size(&path) >= MapKind::FileChanges.minimum() {
             break;
         }
         assert!(!cutter.push(path.as_str().as_bytes(), size(&path)).unwrap());
@@ -421,26 +421,48 @@ fn big(n: u64) -> Files {
     files
 }
 
-/// Whether the directory `big` of the stored tree of `files` is sharded.
-fn sharded(files: &Files) -> bool {
+/// The root of the directory `big` of the stored tree of `files`, and a reader of its objects.
+fn big_root(files: &Files) -> (TreeRoot, impl Fn(Hash) -> Option<Vec<u8>>) {
     let (id, objects) = common::build(files);
-    let read = |hash: Hash| {
+    let read = move |hash: Hash| {
         objects
             .iter()
             .find(|object| object.hash == hash)
             .map(|object| object.bytes.clone())
     };
-    let Some(tree::Entry::Dir { tree, .. }) = tree::lookup(id, "big", read).unwrap() else {
+    let Some(tree::Entry::Dir { tree, .. }) = tree::lookup(id, "big", &read).unwrap() else {
         panic!("no directory `big`");
     };
-    let bytes = read(tree.hash()).unwrap();
-    matches!(TreeRoot::from_bytes(&bytes), Ok(TreeRoot::Sharded { .. }))
+    let root = TreeRoot::from_bytes(&read(tree.hash()).unwrap()).unwrap();
+    (root, read)
+}
+
+/// Whether the directory `big` of the stored tree of `files` is sharded.
+fn sharded(files: &Files) -> bool {
+    matches!(big_root(files).0, TreeRoot::Sharded { .. })
+}
+
+/// The path of the file the first node of the sharded directory `big` ends at.
+fn first_node_end(files: &Files) -> RepoPath {
+    let (TreeRoot::Sharded { pointers, .. }, read) = big_root(files) else {
+        panic!("`big` is flat");
+    };
+    let mut shard = pointers[0].shard;
+    loop {
+        match TreeShard::from_bytes(&read(shard.hash()).unwrap()).unwrap() {
+            TreeShard::Entries(entries) => {
+                let (name, _) = entries.last_key_value().unwrap();
+                return path(&format!("big/{name}"));
+            }
+            TreeShard::Pointers { pointers, .. } => shard = pointers[0].shard,
+        }
+    }
 }
 
 #[test]
 fn a_directory_crosses_into_a_sharded_layout_by_one_file_and_back() {
-    // The most files `big` holds in one object: past it, it is sharded.
-    let sizes: Vec<u64> = (1_000..3_000).collect();
+    // The most files `big` holds flat: past it, it is sharded.
+    let sizes: Vec<u64> = (1..3_000).collect();
     let flat = sizes[sizes.partition_point(|&n| !sharded(&big(n + 1)))];
     assert!(!sharded(&big(flat)));
     assert!(sharded(&big(flat + 1)));
@@ -454,12 +476,14 @@ fn a_directory_crosses_into_a_sharded_layout_by_one_file_and_back() {
     assert_eq!(back, big(flat));
     assert!(!sharded(&back));
 
-    // Down by one deletion of an old file, and up by its return.
-    let gone = changes([("big/f00000", FileChange::Delete)]);
+    // Down by one deletion of an old file, the one its first node ends at, which leaves one
+    // node of the rule, and up by its return.
+    let end = first_node_end(&big(flat + 1));
+    let gone: Changes = [(end.clone(), FileChange::Delete)].into();
     assert!(!sharded(&check(&big(flat + 1), &gone).unwrap()));
-    let again = changes([("big/f00000", put(file(0)))]);
     let mut fewer = big(flat + 1);
-    fewer.remove(&path("big/f00000"));
+    let file = fewer.remove(&end).unwrap();
+    let again: Changes = [(end, put(file))].into();
     assert_eq!(check(&fewer, &again).unwrap(), big(flat + 1));
 }
 
@@ -576,11 +600,11 @@ fn the_mapping_of_one_changeset_is_frozen() {
             id.to_string(),
             "1db3f4b55a31232d80ce551cc1c9f1ca0b32a7eb718c9f82429d640acbeaba1b"
         );
-        // The ASCII bytes `derived/tree/1/`, then the changeset's id.
+        // The ASCII bytes `derived/tree/2/`, then the changeset's id.
         assert_eq!(
             hex(&key),
             concat!(
-                "646572697665642f747265652f312f",
+                "646572697665642f747265652f322f",
                 "93fc1988a0bd166e9202d5706e90c77bece907f840f49ab5f360c061d7acb176"
             )
         );

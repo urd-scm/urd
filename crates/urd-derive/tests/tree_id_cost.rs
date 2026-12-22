@@ -27,8 +27,10 @@ use urd_store::{MemObjects, ObjectBackend, StoreFetch};
 use urd_types::Hash;
 use urd_types::changeset::{FileChange, FileKind};
 use urd_types::id::{ChangesetId, ContentId, TreeId};
+use urd_types::object::Object;
 use urd_types::path::RepoPath;
-use urd_types::tree::{Entry, Tree};
+use urd_types::shard::Fetch;
+use urd_types::tree::{Entry, Tree, TreeRoot, TreeShard};
 
 const SUBMODULE: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -50,8 +52,31 @@ async fn contents<B: ObjectBackend>(store: &B, n: u64) -> (FileChange, ContentId
     (change, content)
 }
 
-/// Every directory of the stored tree `root`, by the hash of its one node (each directory
-/// here is small enough to be one).
+/// Every node of the stored tree `id`: its root, and the shards below it.
+async fn nodes<B: ObjectBackend>(store: &B, id: TreeId) -> Vec<Hash> {
+    let mut fetch = StoreFetch::new(store);
+    let mut nodes = vec![id.hash()];
+    let root = fetch.fetch(id.hash()).await.unwrap().unwrap();
+    let mut pointers = match TreeRoot::from_bytes(&root).unwrap() {
+        TreeRoot::Flat(_) => Vec::new(),
+        TreeRoot::Sharded { pointers, .. } => pointers,
+    };
+    while let Some(pointer) = pointers.pop() {
+        let hash = pointer.shard.hash();
+        nodes.push(hash);
+        let bytes = fetch.fetch(hash).await.unwrap().unwrap();
+        if let TreeShard::Pointers {
+            pointers: below, ..
+        } = TreeShard::from_bytes(&bytes).unwrap()
+        {
+            pointers.extend(below);
+        }
+    }
+    nodes
+}
+
+/// Every directory of the stored tree `root`, by the hash of each of its nodes: a directory
+/// of 100 files is sharded.
 async fn directories<B: ObjectBackend>(store: &B, root: TreeId) -> BTreeMap<Hash, String> {
     let mut found = BTreeMap::new();
     let mut stack = vec![(String::new(), root)];
@@ -67,7 +92,9 @@ async fn directories<B: ObjectBackend>(store: &B, root: TreeId) -> BTreeMap<Hash
                 stack.push((below, *tree));
             }
         }
-        found.insert(id.hash(), dir);
+        for node in nodes(store, id).await {
+            found.insert(node, dir.clone());
+        }
     }
     found
 }
@@ -123,7 +150,18 @@ impl Base {
     }
 }
 
-/// The directories whose nodes `log` read, by path.
+/// The directories `paths`, once for each of their nodes, sorted.
+fn nodes_of(dirs: &BTreeMap<Hash, String>, paths: &[&str]) -> Vec<String> {
+    let mut nodes: Vec<String> = dirs
+        .values()
+        .filter(|dir| paths.contains(&dir.as_str()))
+        .cloned()
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+/// The directories whose nodes `log` read, by path, once for each node read.
 fn read_dirs(log: &common::Log, dirs: &BTreeMap<Hash, String>, skip: ChangesetId) -> Vec<String> {
     let mut read: Vec<String> = log
         .gets
@@ -157,12 +195,17 @@ fn ten_files_in_five_directories_read_those_directories_and_the_ones_above() {
 
         // The nodes of the five directories, of those above them and of the root, each once.
         let read = read_dirs(&log, &dirs, child);
-        let mut expected: Vec<String> = touched
+        let paths: Vec<String> = touched
             .iter()
             .flat_map(|(t, s)| [format!("t{t}"), format!("t{t}/s{s}")])
             .chain([String::new()])
             .collect();
-        expected.sort();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let expected = nodes_of(&dirs, &paths);
+        assert!(
+            expected.len() > paths.len(),
+            "the directories of files are sharded"
+        );
         assert_eq!(read, expected);
 
         // The info of each file in the five directories, and of no other.
@@ -226,7 +269,7 @@ fn a_directory_on_the_way_to_a_submodule_is_read_again_and_its_neighbours_are_no
         let (child, log, dirs) = base.count(first, &changes).await;
         assert_eq!(
             read_dirs(&log, &dirs, child),
-            ["", "t3", "t3/s4", "t7", "t7/s1"]
+            nodes_of(&dirs, &["", "t3", "t3/s4", "t7", "t7/s1"])
         );
         // Its files' infos are read again too: 100 there, 100 in the directory touched.
         assert_eq!(log.read_under(INFO_PREFIX).len(), 200);
@@ -237,7 +280,10 @@ fn a_directory_on_the_way_to_a_submodule_is_read_again_and_its_neighbours_are_no
 
         // No change at all: the way to the submodule, and nothing else.
         let (grandchild, log, dirs) = base.count(child, &Changes::new()).await;
-        assert_eq!(read_dirs(&log, &dirs, grandchild), ["", "t3", "t3/s4"]);
+        assert_eq!(
+            read_dirs(&log, &dirs, grandchild),
+            nodes_of(&dirs, &["", "t3", "t3/s4"])
+        );
         assert_eq!(log.read_under(INFO_PREFIX).len(), 100);
         assert_eq!(log.read_under(GIT_TREE_PREFIX).len(), 9 + 9);
         assert_eq!(log.written_under(GIT_TREE_PREFIX).len(), 0);
