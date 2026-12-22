@@ -1143,6 +1143,46 @@ proptest! {
     }
 }
 
+/// An update that leaves one node of entries past the flat limit gives a flat tree, also when
+/// it offered a node above level 0 whole and had to go down into it: the level of that node
+/// holds nothing after it, and the node of entries is alone, as in a fresh build.
+#[test]
+fn an_update_to_one_node_past_the_flat_limit_is_flat_after_a_node_refused_above_level_0() {
+    let entry = Entry::File {
+        content: ContentId::of(&[1]),
+        size: 1,
+        kind: FileKind::Regular,
+    };
+    let entries: Vec<(Name, Entry)> = (0..41)
+        .map(|i| (Name::new(format!("e{i:03}")).unwrap(), entry))
+        .collect();
+    let built = TreeMap::build(&entries);
+    let (root, store) = (built.root.unwrap(), store_of(&built.objects));
+    // Three levels. The last node of level 1 holds one pointer, to the last node of level 0,
+    // which holds the last three entries.
+    let levels = levels::<TreeMap>(root, &store);
+    assert_eq!(levels.len(), 3);
+    assert_eq!(levels[1].last().unwrap().items.len(), 1);
+    assert_eq!(levels[2].last().unwrap().items.len(), 3);
+
+    // Every entry removed but the last four. No edit falls in the last node of level 1, which
+    // the update offers whole, after the entry before it: the builder holds that entry, open,
+    // and refuses the node. The four entries make one node.
+    let edits: Vec<(Name, Option<Entry>)> = entries[..37]
+        .iter()
+        .map(|(name, _)| (name.clone(), None))
+        .collect();
+    let (store, root, new) = check_update(root, &store, &entries, &edits);
+    let size: usize = new
+        .iter()
+        .map(|(name, entry)| entry_size::<TreeMap>(name, entry))
+        .sum();
+    assert!(size > TREE.flat, "{size} bytes of entries");
+    assert!(is_flat::<TreeMap>(TREE, &new));
+    let decoded = TreeMap::decode_root(&store[&root], TREE).unwrap();
+    assert_eq!(decoded.node.level(), 0);
+}
+
 // Comparisons of stored directories, against a comparison of their lists of entries.
 
 /// What comparing two lists of entries gives: one item per name whose entry differs.
