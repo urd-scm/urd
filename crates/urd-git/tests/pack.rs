@@ -1,6 +1,6 @@
 //! Specification of `urd_git::pack`: the header of a pack, the header of an entry for each
 //! kind and for sizes at the edges of each byte of its length, an entry's bytes compressed
-//! with zlib, and the trailer over every byte before it.
+//! with zlib, the trailer over every byte before it, and an output that fails.
 
 #![allow(
     clippy::unwrap_used,
@@ -169,7 +169,7 @@ fn repetitive_bytes_are_compressed() {
 #[test]
 fn levels_are_those_of_zlib() {
     for level in 0..=9 {
-        assert!(Level::new(level).is_some());
+        assert_eq!(Level::new(level).map(Level::get), Some(level));
     }
     assert!(Level::new(10).is_none());
     assert_eq!(Level::FAST, Level::new(1).unwrap());
@@ -228,6 +228,44 @@ fn a_pack_holds_as_many_entries_as_its_header_says() {
         .finish()
         .unwrap();
     assert_eq!(pack.len(), HEADER_LEN + TRAILER_LEN);
+}
+
+/// An output that takes `left` bytes more, then fails.
+struct Full {
+    left: usize,
+}
+
+impl std::io::Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Err(std::io::Error::other("the disk is full"));
+        }
+        let taken = bytes.len().min(self.left);
+        self.left -= taken;
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_output_that_fails_is_said_and_is_the_error_s_source() {
+    let mut writer = Writer::new(Full { left: HEADER_LEN }, 1, Level::FAST).unwrap();
+    let error = writer.object(Kind::Blob, b"one").unwrap_err();
+    assert!(matches!(error, PackError::Io(_)), "{error:?}");
+    assert!(error.to_string().contains("the disk is full"), "{error}");
+    let source = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .unwrap();
+    assert_eq!(source.to_string(), "the disk is full");
+    // A pack that would not hold what its header says has no source but itself.
+    let count = PackError::Count {
+        expected: 1,
+        written: 2,
+    };
+    assert!(std::error::Error::source(&count).is_none());
 }
 
 #[test]
