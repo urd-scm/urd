@@ -542,3 +542,249 @@ fn answer(
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use urd_engine::Oid;
+    use urd_import::export::Reason;
+    use urd_types::Hash;
+    use urd_types::id::ChangesetId;
+
+    use super::*;
+
+    /// An export that wrote one commit, as it was, in one pack of `bytes` bytes that git
+    /// indexed in 2.5 seconds; and found, set, missed and moved nothing.
+    fn exported(bytes: u64) -> ExportedToGit {
+        ExportedToGit {
+            target: PathBuf::from("/there/t.git"),
+            given: PathBuf::from("t.git"),
+            created: false,
+            commits: CommitsEntry {
+                exported: 1,
+                exact: 1,
+                differ: 0,
+                made: 0,
+            },
+            written: ObjectsEntry {
+                commits: 1,
+                trees: 1,
+                blobs: 1,
+                tags: 0,
+            },
+            found: ObjectsEntry::from(Objects::default()),
+            refs: Vec::new(),
+            tags: Vec::new(),
+            missing: Vec::new(),
+            missing_count: 0,
+            packs: vec![PackEntry {
+                objects: 3,
+                bytes,
+                checksum: "c".repeat(40),
+            }],
+            index_pack_ms: 2500,
+            moved: Vec::new(),
+            held: HeldEntry {
+                order: 1,
+                waiting: 0,
+                objects: 3,
+                trees: 1,
+            },
+            first: Vec::new(),
+        }
+    }
+
+    /// What `exported` says to a person.
+    fn text(exported: &ExportedToGit) -> String {
+        let mut out = Vec::new();
+        exported.write_text(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    fn id(byte: u8) -> String {
+        Oid::from_sha1([byte; 20]).to_string()
+    }
+
+    fn changeset(byte: u8) -> ChangesetId {
+        ChangesetId::from_hash(Hash::from_bytes([byte; 32]))
+    }
+
+    /// A ref named `name`, imported if `original`, at the commit it had if `exact`.
+    fn ref_entry(name: &str, original: bool, exact: bool) -> RefEntry {
+        RefEntry {
+            name: name.to_owned(),
+            branch: format!("refs/heads/{name}"),
+            changeset: changeset(1).to_string(),
+            original: original.then(|| id(1)),
+            id: if exact { id(1) } else { id(2) },
+            exact,
+        }
+    }
+
+    /// A tag named `name`, as [`ref_entry`] makes a ref.
+    fn tag_entry(name: &str, original: bool, exact: bool) -> TagEntry {
+        TagEntry {
+            name: name.to_owned(),
+            changeset: changeset(1).to_string(),
+            annotated: true,
+            original: original.then(|| id(3)),
+            id: if exact { id(3) } else { id(4) },
+            exact,
+            reason: (original && !exact).then(|| "its commit differs".to_owned()),
+        }
+    }
+
+    /// The commit of changeset `byte` that differs, its parent being written at another id.
+    fn differs(byte: u8) -> CommitReport {
+        CommitReport {
+            changeset: changeset(byte),
+            original: Some(Oid::from_sha1([byte; 20])),
+            id: Oid::from_sha1([byte.wrapping_add(100); 20]),
+            reason: Some(Reason::Parent(changeset(0))),
+        }
+    }
+
+    #[test]
+    fn what_there_is_none_of_is_not_said() {
+        assert_eq!(
+            text(&exported(1000)),
+            "exported to t.git\n\
+             commits: 1 exported: 1 exact, 0 differ, 0 made in Urd\n\
+             written: 1 commits, 1 trees, 1 blobs, 0 tags in 1 pack of 1000 bytes \
+             (git index-pack: 2.5 s)\n\
+             refs: 0 set, 0 exact\n\
+             tags: 0 set, 0 exact\n"
+        );
+    }
+
+    #[test]
+    fn what_there_is_is_said_and_only_the_refs_and_tags_that_differ() {
+        let mut exported = exported(0);
+        exported.created = true;
+        exported.commits = CommitsEntry {
+            exported: 5,
+            exact: 1,
+            differ: 2,
+            made: 2,
+        };
+        exported.found = ObjectsEntry {
+            commits: 0,
+            trees: 2,
+            blobs: 3,
+            tags: 0,
+        };
+        // Two packs of a mebibyte together.
+        exported.packs = vec![
+            PackEntry {
+                objects: 2,
+                bytes: (1 << 20) - 100,
+                checksum: "a".repeat(40),
+            },
+            PackEntry {
+                objects: 1,
+                bytes: 100,
+                checksum: "b".repeat(40),
+            },
+        ];
+        // Of each kind, one as it was, one made in Urd, one that differs: only the last
+        // is said.
+        exported.refs = vec![
+            ref_entry("kept", true, true),
+            ref_entry("made", false, false),
+            ref_entry("moved", true, false),
+        ];
+        exported.tags = vec![
+            tag_entry("v1", true, true),
+            tag_entry("v2", false, false),
+            tag_entry("v3", true, false),
+        ];
+        exported.missing_count = 3;
+        exported.missing = vec![
+            MissingEntry {
+                changeset: changeset(5).to_string(),
+                path: "a\u{fffd}".to_owned(),
+                mode: "100644".to_owned(),
+                id: id(5),
+            },
+            MissingEntry {
+                changeset: changeset(6).to_string(),
+                path: "d".to_owned(),
+                mode: "40000".to_owned(),
+                id: id(6),
+            },
+        ];
+        exported.moved = vec![MovedEntry {
+            reference: "refs/heads/moved".to_owned(),
+            from: id(9),
+        }];
+        exported.first = vec![differs(7), differs(8)];
+        let (c5, c6) = (changeset(5).to_string(), changeset(6).to_string());
+        let (c7, c8) = (short(&changeset(7)), short(&changeset(8)));
+        let reason = Reason::Parent(changeset(0));
+        assert_eq!(
+            text(&exported),
+            format!(
+                "exported to t.git, made bare\n\
+                 commits: 5 exported: 1 exact, 2 differ, 2 made in Urd\n  \
+                 each of the 2 made in Urd has no id to keep: it is the commit its fields \
+                 make, as git writes one\n\
+                 written: 1 commits, 1 trees, 1 blobs, 0 tags in 2 packs of 1.0 MiB \
+                 (git index-pack: 2.5 s)\n\
+                 found in the repository: 0 commits, 2 trees, 3 blobs, 0 tags\n\
+                 refs: 3 set, 1 exact\n  \
+                 differs: ref moved (refs/heads/moved): {} is now {}\n\
+                 tags: 3 set, 1 exact\n  \
+                 differs: tag v3: its commit differs\n\
+                 moved: refs/heads/moved, from {}\n\
+                 not written: 3 objects that Urd never had, which the trees name:\n  \
+                 100644 {} `a\u{fffd}` (first in {})\n  \
+                 40000 {} `d` (first in {})\n\
+                 commits that differ:\n  \
+                 {} -> {} ({c7}): {reason}\n  \
+                 {} -> {} ({c8}): {reason}\n",
+                id(1),
+                id(2),
+                id(9),
+                id(5),
+                &c5[..12],
+                id(6),
+                &c6[..12],
+                id(7),
+                id(107),
+                id(8),
+                id(108),
+            )
+        );
+
+        // More commits differ than are listed: it says so.
+        exported.commits.differ = 25;
+        let said = text(&exported);
+        assert!(
+            said.contains("\ncommits that differ, the first 2:\n"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_time_git_took_is_in_whole_milliseconds() {
+        let report = GitReport {
+            index_pack: Duration::from_micros(2_500_700),
+            ..GitReport::default()
+        };
+        let path = Path::new("t.git");
+        let exported = answer(path, path, false, &report, Vec::new());
+        assert_eq!(exported.index_pack_ms, 2500);
+        assert!(
+            text(&exported).contains("(git index-pack: 2.5 s)"),
+            "{}",
+            text(&exported)
+        );
+        let report = GitReport {
+            index_pack: Duration::MAX,
+            ..GitReport::default()
+        };
+        assert_eq!(
+            answer(path, path, false, &report, Vec::new()).index_pack_ms,
+            u64::MAX
+        );
+    }
+}
