@@ -5,9 +5,10 @@
 //! cargo test --release -p urd-types --test build_speed -- --ignored --nocapture --test-threads 1
 //! ```
 //!
-//! - **A flat tree of 1,024 entries**, files and directories with names of 8 to 30 bytes:
-//!   built from its entries, and updated at one entry (the old tree read, decoded and made
-//!   again).
+//! - **A flat tree of 1,024 entries**, files and directories with names of 8 to 30 bytes
+//!   that pass no hash test, so that the cut rule makes one node of them: built from its
+//!   entries, and updated at one entry (the old tree read, decoded and built again, as a
+//!   flat tree past the flat limit is).
 //! - **A sharded directory of 50,000 entries**, three levels deep: built, and updated at one
 //!   entry.
 //! - **The tree of a changeset in the shape of git.git**: one file changed in each of the
@@ -43,7 +44,7 @@ use urd_types::changeset::FileKind;
 use urd_types::id::{ContentId, TreeId};
 use urd_types::object::Object;
 use urd_types::path::Name;
-use urd_types::shard::{Fetch, NewObject};
+use urd_types::shard::{Fetch, MapKind, NewObject, boundary_hash};
 use urd_types::tree::{self, Entry, Rollup, Tree, TreeRoot};
 
 /// The number of runs: `URD_BUILD_RUNS`, 9 by default.
@@ -142,6 +143,21 @@ fn entry(i: usize) -> Entry {
     }
 }
 
+/// A flat directory of `count` entries whose names pass no hash test, so that the rule makes
+/// one node of them; and its names, in order.
+fn flat_directory(count: usize) -> (Tree, Vec<Name>) {
+    let threshold = |name: &Name| MapKind::Tree.threshold(name.as_str().len()).unwrap();
+    let tree = Tree {
+        entries: (0..)
+            .map(|i| (name("", i), entry(i)))
+            .filter(|(name, _)| boundary_hash(0, name.as_str().as_bytes()) >= threshold(name))
+            .take(count)
+            .collect(),
+    };
+    let names = tree.entries.keys().cloned().collect();
+    (tree, names)
+}
+
 /// A directory of `count` entries.
 fn directory(prefix: &str, count: usize) -> Tree {
     Tree {
@@ -211,7 +227,7 @@ fn edit_of(prefix: &str, count: usize, i: usize) -> (Name, Option<Entry>) {
 #[test]
 #[ignore = "a measurement, run by hand in release"]
 fn a_flat_tree_of_1024_entries_built() {
-    let tree = directory("", 1_024);
+    let (tree, _) = flat_directory(1_024);
     let (_, objects) = built(&tree);
     assert_eq!(objects.len(), 1, "the tree is flat");
     time("a flat tree of 1,024 entries, built", 200, 1_024, |_| {
@@ -224,8 +240,9 @@ fn a_flat_tree_of_1024_entries_built() {
 #[test]
 #[ignore = "a measurement, run by hand in release"]
 fn a_flat_tree_of_1024_entries_updated_at_one_entry() {
-    let tree = directory("", 1_024);
+    let (tree, names) = flat_directory(1_024);
     let (root, objects) = built(&tree);
+    assert_eq!(objects.len(), 1, "the tree is flat");
     let mut store = Store::default();
     store.put(objects);
     time(
@@ -233,7 +250,11 @@ fn a_flat_tree_of_1024_entries_updated_at_one_entry() {
         200,
         1_024,
         |i| {
-            let (id, made) = update(&store, root, vec![edit_of("", 1_024, i)]);
+            // Spread over the directory, never the same entry twice in a row.
+            let at = i.wrapping_mul(7_919) % names.len();
+            let version = u64::try_from(i).unwrap() + 1;
+            let edit = (names[at].clone(), Some(file(at, version)));
+            let (id, made) = update(&store, root, vec![edit]);
             assert_eq!(made.len(), 1);
             black_box((id, made));
         },
