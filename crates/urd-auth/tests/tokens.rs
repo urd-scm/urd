@@ -362,6 +362,49 @@ fn a_mint_refuses_what_a_token_cannot_hold() {
 }
 
 #[test]
+fn an_answer_kept_holds_within_its_second_and_no_longer() {
+    let env = RealEnv::new();
+    let (key, verifier, token) = setup(&grant("ada", Repos::All, Op::Write));
+    let until = now() + Duration::from_secs(60);
+    let short = token.narrow(&env, &[Narrowing::Until(until)]).unwrap();
+    // Asked again and again in its last second, each call its own answer.
+    for _ in 0..3 {
+        for (repo, op, allowed) in [
+            ("mono", Op::Read, true),
+            ("web", Op::Write, true),
+            ("mono", Op::Admin, false),
+        ] {
+            let checked = verifier.check(short.as_str(), &call(repo, op), until);
+            assert_eq!(checked.is_ok(), allowed, "{repo} {op}: {checked:?}");
+            if let Ok(caller) = checked {
+                assert_eq!(caller.user, "ada");
+                assert_eq!(caller.token, token.ids().unwrap()[0]);
+            }
+        }
+        let checked = verifier.check(short.as_str(), &server(Op::Admin), until);
+        assert!(is_denied(&checked), "{checked:?}");
+    }
+    // Within the same second, later or earlier: the same answers.
+    let within = until + Duration::from_millis(999);
+    verifier
+        .check(short.as_str(), &call("mono", Op::Read), within)
+        .unwrap();
+    // The next second: expired, though allowed a moment before.
+    let late = until + Duration::from_secs(1);
+    let checked = verifier.check(short.as_str(), &call("mono", Op::Read), late);
+    assert!(is_unauthenticated(&checked), "{checked:?}");
+    // A clock set back finds its second again, and answers for it.
+    verifier
+        .check(short.as_str(), &call("mono", Op::Read), until)
+        .unwrap();
+    // Revoked: refused at once, whatever was answered within the second.
+    verifier.revoke(Revoked::none().with(&token.ids().unwrap()[0]).unwrap());
+    let checked = verifier.check(short.as_str(), &call("mono", Op::Read), until);
+    assert!(is_unauthenticated(&checked), "{checked:?}");
+    drop(key);
+}
+
+#[test]
 fn the_verified_tokens_kept_are_bounded() {
     let env = RealEnv::new();
     let key = RootKey::generate(&env).unwrap();
