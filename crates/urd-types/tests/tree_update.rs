@@ -21,7 +21,7 @@ use urd_types::id::{ContentId, TreeId, TreeShardId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::Name;
 use urd_types::shard::{
-    Fetch, LIMIT, LayoutError, NewObject, ReadError, UpdateError, boundary_hash, threshold,
+    Cutter, Fetch, LayoutError, MapKind, NewObject, ReadError, UpdateError, boundary_hash,
 };
 use urd_types::tree::{self, Entry, Rollup, Tree, TreePointer, TreeRoot, TreeShard};
 
@@ -366,9 +366,10 @@ fn sorted(mut edits: Vec<Edit>) -> Vec<Edit> {
 
 // The law, case by case.
 
-/// A tree of two levels, the root above the leaves, with a few leaves.
+/// A tree of two levels, the root above the leaves, with a few leaves: 2,000 files, in 40
+/// leaves.
 fn two_levels() -> Stored {
-    let old = stored(generated(5_000));
+    let old = stored(generated(2_000));
     assert_eq!(
         root_level(&old),
         1,
@@ -406,19 +407,19 @@ fn an_edit_anywhere_gives_the_layout_of_a_fresh_build() {
         // The first name of the first node.
         vec![remove(old.tree.entries.keys().next().unwrap().as_str())],
         // One edit of each kind in the middle.
-        vec![put("f2500!", 7)],
-        vec![remove("f2500")],
-        vec![change(&old.tree, "f2500")],
+        vec![put("f1000!", 7)],
+        vec![remove("f1000")],
+        vec![change(&old.tree, "f1000")],
         // An edit in every node.
         sorted(
-            (0..5_000)
-                .step_by(50)
+            (0..2_000)
+                .step_by(20)
                 .map(|i| change(&old.tree, &format!("f{i}")))
                 .collect(),
         ),
         // Every other name removed: the tree shrinks, and every node changes.
         sorted(
-            (0..5_000)
+            (0..2_000)
                 .step_by(2)
                 .map(|i| remove(&format!("f{i}")))
                 .collect(),
@@ -448,17 +449,22 @@ fn entries_added_to_the_empty_tree_give_a_fresh_build() {
     }
 }
 
-/// The smallest generated directory too large to be flat.
+/// The smallest generated directory too large to be flat: the first names of 100 files, in
+/// order, until they pass the flat limit with a cut of the rule before the last. (The first
+/// cut, at `f45`, comes before the flat limit: so one entry less, anywhere, is flat.)
 fn just_sharded() -> Stored {
-    let tree = generated(5_000);
-    let mut size = 0;
+    let tree = generated(100);
+    let mut cutter = Cutter::new(MapKind::Tree, 0);
+    let (mut size, mut cut) = (0, false);
     let mut entries = BTreeMap::new();
     for (name, entry) in tree.entries {
-        size += tree::entry_size(&name, &entry);
-        entries.insert(name, entry);
-        if size > LIMIT {
+        let entry_size = tree::entry_size(&name, &entry);
+        size += entry_size;
+        entries.insert(name.clone(), entry);
+        if size > MapKind::Tree.flat_limit() && cut {
             break;
         }
+        cut |= cutter.push(name.as_str().as_bytes(), entry_size).unwrap();
     }
     let old = stored(Tree { entries });
     assert_eq!(root_level(&old), 1);
@@ -492,7 +498,7 @@ fn one_entry_turns_a_tree_flat_or_sharded() {
 #[test]
 fn edits_that_change_nothing_give_the_old_tree_and_no_object() {
     for old in [
-        stored(generated(100)),
+        stored(generated(49)),
         two_levels(),
         stored(generated(20_000)),
     ] {
@@ -518,11 +524,11 @@ fn edits_that_change_nothing_give_the_old_tree_and_no_object() {
 #[test]
 fn a_tree_grows_and_shrinks_by_levels() {
     let small = two_levels();
-    let edits: Vec<_> = sorted((5_000..20_000).map(|i| put(&format!("f{i}"), i)).collect());
+    let edits: Vec<_> = sorted((2_000..20_000).map(|i| put(&format!("f{i}"), i)).collect());
     let large = update(&small, &edits).stored;
     assert_eq!(root_level(&large), 2);
     assert_eq!(large.id, stored(generated(20_000)).id);
-    let edits: Vec<_> = sorted((5_000..20_000).map(|i| remove(&format!("f{i}"))).collect());
+    let edits: Vec<_> = sorted((2_000..20_000).map(|i| remove(&format!("f{i}"))).collect());
     let back = update(&large, &edits).stored;
     assert_eq!(back.id, small.id);
 }
@@ -591,9 +597,20 @@ fn leaves(stored: &Stored) -> Vec<Vec<Name>> {
 fn passing_after(after: &Name) -> Name {
     (0..u32::MAX)
         .map(|i| format!("{after}!{i}"))
-        .find(|name| boundary_hash(0, name.as_bytes()) < threshold(name.len()).unwrap())
+        .find(|name| {
+            boundary_hash(0, name.as_bytes()) < MapKind::Tree.threshold(name.len()).unwrap()
+        })
         .map(|name| Name::new(name).unwrap())
         .unwrap()
+}
+
+/// The position of the first of `items`, names with the sizes of their entries, at which the
+/// cut rule ends a node of level 0.
+fn first_cut<'a>(items: impl IntoIterator<Item = (&'a Name, usize)>) -> Option<usize> {
+    let mut cutter = Cutter::new(MapKind::Tree, 0);
+    items
+        .into_iter()
+        .position(|(name, size)| cutter.push(name.as_str().as_bytes(), size).unwrap())
 }
 
 #[test]
@@ -601,9 +618,44 @@ fn an_update_reads_and_makes_about_one_object_per_level_and_edit() {
     let old = large();
     let depth = usize::from(root_level(&old)) + 1;
     let leaves = leaves(&old);
-    let middle = &leaves[leaves.len() / 2];
-    let cut = middle.last().unwrap();
-    let split = passing_after(&middle[middle.len() / 2]);
+    let sized = |names: &'_ [Name]| -> Vec<(Name, usize)> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    tree::entry_size(name, &old.tree.entries[name]),
+                )
+            })
+            .collect()
+    };
+    let ends = |items: &[(Name, usize)]| {
+        first_cut(items.iter().map(|(name, size)| (name, *size))) == Some(items.len() - 1)
+    };
+    // From the middle, the first node whose last name, removed, joins it to the next: the
+    // rule makes one node of the rest of it and the next, which ends at a cut.
+    let joined = (leaves.len() / 2..leaves.len() - 2)
+        .find(|&i| {
+            let mut items = sized(&leaves[i][..leaves[i].len() - 1]);
+            items.extend(sized(&leaves[i + 1]));
+            ends(&items)
+        })
+        .unwrap();
+    let cut = leaves[joined].last().unwrap();
+    // From the middle, the first name after which a name that passes the hash test cuts its
+    // node in two: what comes before it ends there, and the rest of the node still ends at
+    // its last name.
+    let split = leaves[leaves.len() / 2..leaves.len() - 1]
+        .iter()
+        .find_map(|node| {
+            (0..node.len() - 1).find_map(|k| {
+                let split = passing_after(&node[k]);
+                let mut before = sized(&node[..=k]);
+                before.push((split.clone(), tree::entry_size(&split, &nth_entry(1))));
+                (ends(&before) && ends(&sized(&node[k + 1..]))).then_some(split)
+            })
+        })
+        .unwrap();
     let spread =
         |edit: &dyn Fn(u32) -> Edit| sorted((0..10).map(|i| edit(i * 10_000 + 5_000)).collect());
     let cases: Vec<(&str, Vec<Edit>)> = vec![
@@ -654,7 +706,7 @@ fn leaves_of(stored: &Stored) -> usize {
 
 /// `n` names of eight bytes, from a counter, that pass the hash test of level 0 or don't.
 fn names_that(pass: bool, n: usize) -> Vec<Name> {
-    let threshold = threshold(8).unwrap();
+    let threshold = MapKind::Tree.threshold(8).unwrap();
     (0..u32::MAX)
         .map(|i| format!("p{i:07}"))
         .filter(|name| (boundary_hash(0, name.as_bytes()) < threshold) == pass)
@@ -783,7 +835,7 @@ fn a_store_that_fails_at_any_fetch_gives_its_error_and_nothing_else() {
 #[test]
 fn an_update_waits_as_long_as_the_store_makes_it() {
     let old = two_levels();
-    let edits = vec![change(&old.tree, "f2500")];
+    let edits = vec![change(&old.tree, "f1000")];
     let expected = update(&old, &edits);
     let mut store = Store {
         wait: true,
