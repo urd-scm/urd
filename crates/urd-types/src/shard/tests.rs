@@ -11,8 +11,8 @@ use proptest::collection::btree_map;
 use proptest::prelude::*;
 
 use super::{
-    AsyncWalk, Change, EntryOf, Fetch, Map, NewObject, Node, Params, Start, Walk, encode_node,
-    encoded_len, first_cut, lookup, now,
+    AsyncWalk, Change, Cutter, ENTRY_ESTIMATE, EntryOf, Fetch, Map, NewObject, Node, Params, Start,
+    Walk, boundary_hash, encode_node, encoded_len, first_cut, lookup, now,
 };
 use crate::Hash;
 use crate::cbor::Value;
@@ -785,6 +785,26 @@ fn the_small_constants_bound_the_generated_items() {
     let built = TreeMap::build(&entries);
     let depth = hashes::<TreeMap>(&built).unwrap().len();
     assert!(depth >= 3, "{depth} levels");
+}
+
+#[test]
+fn a_hash_equal_to_its_threshold_fails_the_hash_test() {
+    // The test is strict: a hash below the threshold passes it, one equal to it does not. No
+    // key is known whose hash is its threshold with the real constants, so the unit here is
+    // made for one: the first key whose hash its estimated size divides.
+    let estimate = |key: &[u8]| (key.len() + ENTRY_ESTIMATE) as u64;
+    let key = (0u32..)
+        .map(|i| format!("k{i}").into_bytes())
+        .find(|key| boundary_hash(0, key) % estimate(key) == 0)
+        .unwrap();
+    let unit = boundary_hash(0, &key) / estimate(&key);
+    let push = |unit| {
+        let params = Params { unit, ..TREE };
+        Cutter::with_params(params, 0).push(&key, TREE.minimum)
+    };
+    // The hash is the threshold: no cut. With one unit more, it is below: a cut.
+    assert_eq!(push(unit), Ok(false));
+    assert_eq!(push(unit + 1), Ok(true));
 }
 
 // Updates of stored trees, against a fresh build of the new entries.
