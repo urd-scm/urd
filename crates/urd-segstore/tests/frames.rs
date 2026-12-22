@@ -2,6 +2,11 @@
 //! for a server that sends objects as they are stored. A frame read is checked as far as
 //! its checksum goes, and must be the frame of the id asked; its bytes are not hashed,
 //! which is the reader's part.
+//!
+//! And the other way: an object put with a frame of it, as another store holds it, for a
+//! client that keeps what it fetched without compressing it again. A compressed frame of
+//! the object that saves bytes is kept as it came; any other is not, and the object is
+//! stored as a put stores it.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,7 +22,7 @@ use support::{DIR, Machine, Object, segment_path};
 use urd_env::sim::{DiskFaults, SimEnv};
 use urd_env::{Env, File, Fs, OpenOptions};
 use urd_meta::MemMeta;
-use urd_segstore::{Corruption, Index, Options, SegStore, StoreError, segment};
+use urd_segstore::{Corruption, Index, Options, Put, SegStore, StoreError, segment};
 use urd_types::Hash;
 use urd_types::frame::{self, Codec, Frame, FrameError};
 use urd_types::object::ObjectType;
@@ -240,4 +245,235 @@ fn a_frame_is_not_hashed_by_the_store() {
         "{got:?}"
     );
     assert_eq!(read.unwrap(), Some(forged));
+}
+
+/// The frame of `object`, its payload compressed at `level`.
+fn compressed(object: &Object, level: i32) -> Vec<u8> {
+    let payload = frame::compress(&object.bytes, level, usize::MAX).unwrap();
+    framed(
+        object.id,
+        object.ty.tag(),
+        Codec::Zstd,
+        &object.bytes,
+        &payload,
+    )
+}
+
+/// A frame of `id` and `tag` whose payload is `payload`, which gives back `raw`.
+fn framed(id: Hash, tag: u8, codec: Codec, raw: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    frame::encode(
+        &Frame {
+            id,
+            tag,
+            codec,
+            raw_len: u32::try_from(raw.len()).unwrap(),
+            payload,
+        },
+        &mut bytes,
+    )
+    .unwrap();
+    bytes
+}
+
+#[test]
+fn a_compressed_frame_put_with_its_object_is_kept_as_it_came() {
+    // At a level the store doesn't use, so that the frames kept are not the store's own.
+    let objects = objects();
+    let given: Vec<Vec<u8>> = objects
+        .iter()
+        .map(|object| compressed(object, 19))
+        .collect();
+    let mut machine = Machine::new(4, DiskFaults::default());
+    let meta = MemMeta::new();
+    let (all, frames, index) = (objects.clone(), given.clone(), meta.clone());
+    let (puts, again, read, got) = machine.run(move |env| async move {
+        let store = open(&env, Options::default().with_index(Index::new(index, "o/"))).await;
+        let mut puts = Vec::new();
+        for (object, frame) in all.iter().zip(&frames) {
+            let put = store.put_frame(object.id, object.ty.tag(), &object.bytes, frame.clone());
+            puts.push(put.await.unwrap());
+        }
+        let mut again = Vec::new();
+        for (object, frame) in all.iter().zip(&frames) {
+            let put = store.put_frame(object.id, object.ty.tag(), &object.bytes, frame.clone());
+            again.push(put.await.unwrap());
+        }
+        let (mut read, mut got) = (Vec::new(), Vec::new());
+        for object in &all {
+            read.push(store.frame(object.id).await.unwrap().unwrap());
+            got.push(store.get(object.id).await.unwrap().unwrap());
+        }
+        store.close().await;
+        (puts, again, read, got)
+    });
+    // Each object stored once: two of them are the empty content.
+    let mut seen = std::collections::BTreeSet::new();
+    for (put, object) in puts.iter().zip(&objects) {
+        let first = seen.insert(object.id);
+        let expected = if first {
+            Put::Stored
+        } else {
+            Put::AlreadyPresent
+        };
+        assert_eq!(*put, expected, "{puts:?}");
+    }
+    assert!(
+        again.iter().all(|put| *put == Put::AlreadyPresent),
+        "{again:?}"
+    );
+    // Kept as it came if it saves bytes; else the store's own frame, which gives back the
+    // object.
+    let segment = segment_file(&machine, 1);
+    let mut kept = 0;
+    for (((frame, object), stored), read) in given.iter().zip(&objects).zip(&got).zip(&read) {
+        let saves = frame.len() < object.bytes.len() + frame::HEADER_LEN + frame::TRAILER_LEN;
+        if saves {
+            assert_eq!(read, frame);
+            kept += 1;
+        } else {
+            assert_ne!(read, frame);
+        }
+        check_frame(read, object, &segment);
+        assert_eq!(*stored, object.stored());
+    }
+    assert!(kept >= 4 && kept < objects.len(), "{kept} kept");
+
+    // Opened again, the store finds the frames it was given through its index.
+    machine.restart();
+    let all = objects.clone();
+    let reopened = machine.run(move |env| async move {
+        let store = open(&env, Options::default().with_index(Index::new(meta, "o/"))).await;
+        let mut frames = Vec::new();
+        for object in &all {
+            frames.push(store.frame(object.id).await.unwrap().unwrap());
+        }
+        store.close().await;
+        frames
+    });
+    assert_eq!(reopened, read);
+}
+
+/// Puts `object` with `frame` into a new store opened with `options`, and gives the
+/// answer, the frame the store then holds, and what a get gives.
+fn put_with(
+    seed: u64,
+    options: Options,
+    object: &Object,
+    frame: Vec<u8>,
+) -> (
+    Result<Put, StoreError>,
+    Option<Vec<u8>>,
+    Option<urd_segstore::Stored>,
+) {
+    let mut machine = Machine::new(seed, DiskFaults::default());
+    let object = object.clone();
+    machine.run(move |env| async move {
+        let store = open(&env, options).await;
+        let put = store
+            .put_frame(object.id, object.ty.tag(), &object.bytes, frame)
+            .await;
+        let read = store.frame(object.id).await.unwrap();
+        let got = store.get(object.id).await.unwrap();
+        store.close().await;
+        (put, read, got)
+    })
+}
+
+#[test]
+fn an_uncompressed_frame_is_stored_as_a_put_stores_the_object() {
+    let object = Object::new(ObjectType::Content, &text(5, 20_000));
+    let plain = object.frame();
+    // A store that compresses: the object is compressed, as a put would.
+    let (put, read, got) = put_with(5, Options::default(), &object, plain.clone());
+    assert_eq!(put.unwrap(), Put::Stored);
+    let read = read.unwrap();
+    let (decoded, _) = frame::decode(&read).unwrap();
+    assert_eq!(decoded.codec, Codec::Zstd);
+    assert_eq!(&*decoded.unpack().unwrap(), &object.bytes[..]);
+    assert_eq!(got.unwrap(), object.stored());
+    // A store that doesn't: the frame, as it is.
+    let options = Options::default().with_compression(None);
+    let (put, read, _) = put_with(6, options, &object, plain.clone());
+    assert_eq!(put.unwrap(), Put::Stored);
+    assert_eq!(read.unwrap(), plain);
+}
+
+#[test]
+fn a_frame_that_is_not_of_the_object_is_not_kept() {
+    let object = Object::new(ObjectType::Content, &text(6, 5_000));
+    let other = Object::new(ObjectType::Content, &text(7, 5_000));
+    let good = compressed(&object, 19);
+    let mut flipped = good.clone();
+    flipped[frame::HEADER_LEN + 5] ^= 0x10;
+    let mut longer = good.clone();
+    longer.push(0);
+    // The object's id and length, the payload of another object.
+    let payload = frame::compress(&other.bytes, 19, usize::MAX).unwrap();
+    let forged = framed(
+        object.id,
+        object.ty.tag(),
+        Codec::Zstd,
+        &object.bytes,
+        &payload,
+    );
+    // The object's id and payload, under another type.
+    let payload = frame::compress(&object.bytes, 19, usize::MAX).unwrap();
+    let retyped = framed(
+        object.id,
+        ObjectType::Chunk.tag(),
+        Codec::Zstd,
+        &object.bytes,
+        &payload,
+    );
+    let cases = [
+        ("another object's frame", compressed(&other, 19)),
+        ("a checksum that fails", flipped),
+        ("a byte after the frame", longer),
+        ("the payload of another object", forged),
+        ("another type", retyped),
+        ("no bytes", Vec::new()),
+        ("bytes that are no frame", b"not a frame at all".to_vec()),
+    ];
+    for (seed, (case, frame)) in (10..).zip(cases) {
+        let (put, read, got) = put_with(seed, Options::default(), &object, frame.clone());
+        assert_eq!(put.unwrap(), Put::Stored, "{case}");
+        let read = read.unwrap();
+        assert_ne!(read, frame, "{case}: kept");
+        let (decoded, used) = frame::decode(&read).unwrap();
+        assert_eq!(used, read.len(), "{case}");
+        assert_eq!(decoded.id, object.id, "{case}");
+        assert_eq!(&*decoded.unpack().unwrap(), &object.bytes[..], "{case}");
+        assert_eq!(got.unwrap(), object.stored(), "{case}");
+    }
+}
+
+#[test]
+fn a_put_with_a_frame_checks_the_object_as_a_put_does() {
+    let object = Object::new(ObjectType::Content, &text(8, 3_000));
+    let frame = compressed(&object, 19);
+    let mut machine = Machine::new(20, DiskFaults::default());
+    let (wrong, unknown, read) = machine.run(move |env| async move {
+        let store = open(&env, Options::default()).await;
+        let mut other_bytes = object.bytes.clone();
+        other_bytes[0] ^= 1;
+        let wrong = store
+            .put_frame(object.id, object.ty.tag(), &other_bytes, frame.clone())
+            .await;
+        let unknown = store
+            .put_frame(object.id, 0xEE, &object.bytes, frame.clone())
+            .await;
+        let read = store.frame(object.id).await.unwrap();
+        store.close().await;
+        (wrong, unknown, read)
+    });
+    assert!(
+        matches!(wrong, Err(StoreError::IdMismatch { .. })),
+        "{wrong:?}"
+    );
+    assert!(
+        matches!(unknown, Err(StoreError::UnknownTag(0xEE))),
+        "{unknown:?}"
+    );
+    assert_eq!(read, None);
 }
