@@ -38,8 +38,18 @@
 //! with the environment's network. So the same code runs over the real network and in the
 //! simulation.
 //!
-//! There are no retries here, and no authentication: a server adds its layers to the
-//! [`router`], and a client adds its headers with [`RemoteClient::with_headers`].
+//! # Tokens
+//!
+//! A server that takes calls from others checks a token on every call, before its body is
+//! read: a [`Guard`] among the interceptors of [`router_with`], with what each method needs
+//! from one table, [`CLASSES`]. A client sends its token with [`RemoteClient::with_token`].
+//! A call refused for its token fails with
+//! [`TransportKind::Unauthenticated`](urd_engine::TransportKind::Unauthenticated) when it
+//! has no good token, and [`TransportKind::Denied`](urd_engine::TransportKind::Denied) when
+//! its token does not allow it. The tokens themselves are `urd-auth`'s.
+//!
+//! There are no retries here: a server adds its own layers to the [`router`], and a client
+//! adds its headers with [`RemoteClient::with_headers`].
 
 mod auth;
 mod client;

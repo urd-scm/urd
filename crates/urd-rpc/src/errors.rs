@@ -144,6 +144,8 @@ fn without_detail(error: &ConnectError) -> Error {
     let kind = match error.code {
         ErrorCode::NotFound => TransportKind::NoRepository,
         ErrorCode::DeadlineExceeded => TransportKind::TimedOut,
+        ErrorCode::Unauthenticated => TransportKind::Unauthenticated,
+        ErrorCode::PermissionDenied => TransportKind::Denied,
         // The client's own transport failed, and kept why.
         ErrorCode::Unavailable | ErrorCode::Internal if StdError::source(error).is_some() => {
             failed_io(error)

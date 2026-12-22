@@ -302,9 +302,9 @@ fn declared_methods() -> BTreeSet<(String, String)> {
             let mut service = String::new();
             for line in text.lines().map(str::trim) {
                 if let Some(rest) = line.strip_prefix("package ") {
-                    package = rest.trim_end_matches(';').trim().to_owned();
+                    rest.trim_end_matches(';').trim().clone_into(&mut package);
                 } else if let Some(rest) = line.strip_prefix("service ") {
-                    service = rest.trim_end_matches('{').trim().to_owned();
+                    rest.trim_end_matches('{').trim().clone_into(&mut service);
                 } else if let Some(rest) = line.strip_prefix("rpc ") {
                     let method = rest.split('(').next().unwrap().trim().to_owned();
                     methods.insert((format!("{package}.{service}"), method));
@@ -337,6 +337,20 @@ fn every_method_of_every_service_has_a_class() {
     assert_eq!(repo, 35);
     for (service, method, op) in CLASSES {
         assert_eq!(urd_rpc::class(service, method), Some(*op));
+        // The writes are the methods whose names begin with a verb that writes: a table
+        // edited by mistake, or a write named as one and classed a read, shows here.
+        let verb: String = method
+            .chars()
+            .enumerate()
+            .take_while(|(i, c)| *i == 0 || c.is_lowercase())
+            .map(|(_, c)| c)
+            .collect();
+        let writes = ["Put", "Create", "Make", "Move", "Declare", "Map"].contains(&verb.as_str());
+        assert_eq!(
+            *op,
+            if writes { Op::Write } else { Op::Read },
+            "{service}/{method}"
+        );
     }
     assert_eq!(urd_rpc::class(urd_proto::SERVICE, "Unknown"), None);
 }

@@ -7,6 +7,10 @@
 //! [`Resolve`] finds each repository by that name; a name it does not know is answered
 //! with Connect's `not_found`, without the detail a repository's error carries.
 //!
+//! A server that takes calls from others checks a token on each, with a
+//! [`Guard`](crate::Guard) among the interceptors of its [`ServiceOptions`], before the call's
+//! body is read.
+//!
 //! The server trusts nothing a client sends. Every value is read as the interface's types
 //! read it ([`crate::wire`]), and a request that does not read is refused with
 //! `invalid_argument` before any repository sees it. What reads is handed to the
@@ -188,7 +192,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
 
 /// The name of the repository a call is for, as the path of its URL gives it.
 #[derive(Clone, Debug)]
-struct RepoName(String);
+pub(crate) struct RepoName(pub(crate) String);
 
 /// Takes the name of the repository out of the path of each request, into the request's
 /// extensions, and hands the request on with the path the service knows.

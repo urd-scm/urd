@@ -1,38 +1,181 @@
-//! The check of a token on every call.
+//! The check of a token on every call: an interceptor, [`Guard`], that a server puts among
+//! the interceptors of its service.
+//!
+//! A call carries its token in its header `Authorization: Bearer <token>`. The guard reads
+//! it from the head of the call, before a byte of its body is read, so a call without a good
+//! token costs the server the check alone, whatever body it says is coming. It checks the
+//! token against the call's repository and what the call needs, at the time of the
+//! environment, with a [`Verifier`]:
+//!
+//! - no token, or one that is not good, is refused with Connect's `unauthenticated`;
+//! - a good token that does not allow the call, with `permission_denied`.
+//!
+//! What each method needs is one table, [`CLASSES`], which a test holds to the definitions
+//! of the services: every method has a class there. A method the table does not class is
+//! refused to every token.
+//!
+//! The caller a token names goes into the extensions of the call, as a
+//! [`Caller`](urd_auth::Caller), for the handlers and the logs.
 
 use std::sync::Arc;
 
 use connectrpc::{ConnectError, Interceptor, RequestHead};
-use urd_auth::{Op, Verifier};
+use http::header::AUTHORIZATION;
+use urd_auth::{Call, Op, Refusal, Target, Verifier};
 use urd_env::Env;
 
-/// Every method of every service, with what it needs.
-pub const CLASSES: &[(&str, &str, Op)] = &[];
+use crate::server::RepoName;
 
-/// What the method `method` of the service `service` needs.
-pub fn class(_service: &str, _method: &str) -> Option<Op> {
-    None
+/// The service of a repository's interface.
+const REPO: &str = urd_proto::SERVICE;
+
+/// Every method of every service of a repository, with what it needs: `(service, method,
+/// operation)`. A read gives what the repository holds; a write adds to it or moves what
+/// names it (a workspace, a ref, a tag, the map of an import).
+pub const CLASSES: &[(&str, &str, Op)] = &[
+    (REPO, "HasContents", Op::Read),
+    (REPO, "PutContents", Op::Write),
+    (REPO, "PutChangeLists", Op::Write),
+    (REPO, "ReadContent", Op::Read),
+    (REPO, "ContentInfos", Op::Read),
+    (REPO, "ContentsOfGitBlobs", Op::Read),
+    (REPO, "Workspace", Op::Read),
+    (REPO, "CreateChangesets", Op::Write),
+    (REPO, "PutChangesets", Op::Write),
+    (REPO, "Reference", Op::Read),
+    (REPO, "Refs", Op::Read),
+    (REPO, "MakeRef", Op::Write),
+    (REPO, "MoveRef", Op::Write),
+    (REPO, "Tag", Op::Read),
+    (REPO, "Tags", Op::Read),
+    (REPO, "TagChangesets", Op::Read),
+    (REPO, "MakeTag", Op::Write),
+    (REPO, "DeclareSource", Op::Write),
+    (REPO, "Declaration", Op::Read),
+    (REPO, "MapIds", Op::Write),
+    (REPO, "MappedIds", Op::Read),
+    (REPO, "FindMappedIds", Op::Read),
+    (REPO, "Changesets", Op::Read),
+    (REPO, "Entry", Op::Read),
+    (REPO, "ListDir", Op::Read),
+    (REPO, "RootTree", Op::Read),
+    (REPO, "GitTree", Op::Read),
+    (REPO, "ListTree", Op::Read),
+    (REPO, "FindChangesets", Op::Read),
+    (REPO, "History", Op::Read),
+    (REPO, "IsAncestor", Op::Read),
+    (REPO, "MergeBases", Op::Read),
+    (REPO, "FirstParentAncestor", Op::Read),
+    (REPO, "FileChanges", Op::Read),
+    (REPO, "ChangedFiles", Op::Read),
+];
+
+/// What the method `method` of the service `service` needs, as [`CLASSES`] says; `None`
+/// for a method it does not class.
+pub fn class(service: &str, method: &str) -> Option<Op> {
+    CLASSES
+        .iter()
+        .find(|(s, m, _)| *s == service && *m == method)
+        .map(|(_, _, op)| *op)
 }
 
-/// The interceptor that checks the token of each call.
+/// What a guard checks each call against.
+#[derive(Clone, Copy, Debug)]
+enum Scope {
+    /// The repository the call names, and what its method needs as [`CLASSES`] says.
+    Repositories,
+    /// The server itself, and this operation, for every method.
+    Server(Op),
+}
+
+/// The interceptor that checks the token of each call, before its body is read.
 pub struct Guard<E: Env> {
-    _env: E,
-    _verifier: Arc<Verifier>,
+    env: E,
+    verifier: Arc<Verifier>,
+    scope: Scope,
+}
+
+impl<E: Env> std::fmt::Debug for Guard<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Guard")
+            .field("verifier", &self.verifier)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<E: Env> Guard<E> {
-    /// The check of the calls of the repositories.
+    /// The guard of the service of repositories: each call is checked against the
+    /// repository its URL names, and what its method needs as [`CLASSES`] says. The time
+    /// comes from `env`.
     pub fn repositories(env: E, verifier: Arc<Verifier>) -> Self {
         Self {
-            _env: env,
-            _verifier: verifier,
+            env,
+            verifier,
+            scope: Scope::Repositories,
+        }
+    }
+
+    /// The guard of a service of the server itself, such as one that makes repositories:
+    /// each of its calls needs `op` of every repository.
+    pub fn server(env: E, verifier: Arc<Verifier>, op: Op) -> Self {
+        Self {
+            env,
+            verifier,
+            scope: Scope::Server(op),
         }
     }
 }
 
 #[connectrpc::async_trait]
 impl<E: Env> Interceptor for Guard<E> {
-    async fn intercept_head(&self, _head: &mut RequestHead<'_>) -> Result<(), ConnectError> {
-        Ok(())
+    async fn intercept_head(&self, head: &mut RequestHead<'_>) -> Result<(), ConnectError> {
+        let Some(token) = bearer(head) else {
+            return Err(ConnectError::unauthenticated(
+                "the call carries no token: send one in a header `Authorization: Bearer <token>`",
+            ));
+        };
+        let call = match self.scope {
+            Scope::Repositories => {
+                let (service, method) = head
+                    .path()
+                    .trim_start_matches('/')
+                    .split_once('/')
+                    .unwrap_or_default();
+                let op = class(service, method).ok_or_else(|| {
+                    ConnectError::permission_denied(format!(
+                        "no token allows {service}/{method}, which has no class"
+                    ))
+                })?;
+                let repo = head
+                    .extensions()
+                    .get::<RepoName>()
+                    .map_or("", |name| name.0.as_str());
+                Call {
+                    target: Target::Repo(repo),
+                    op,
+                }
+            }
+            Scope::Server(op) => Call {
+                target: Target::Server,
+                op,
+            },
+        };
+        match self.verifier.check(token, &call, self.env.now()) {
+            Ok(caller) => {
+                head.extensions_mut().insert(caller);
+                Ok(())
+            }
+            Err(Refusal::Unauthenticated(why)) => Err(ConnectError::unauthenticated(why)),
+            Err(Refusal::Denied(why)) => Err(ConnectError::permission_denied(why)),
+        }
     }
+}
+
+/// The token of the header `Authorization: Bearer <token>` of `head`, if it has one.
+fn bearer<'a>(head: &RequestHead<'a>) -> Option<&'a str> {
+    let value = head.header(AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = value.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
