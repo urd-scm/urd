@@ -5,14 +5,14 @@
 //! its bytes are the only encoding of its value. Its rollup, summed from untrusted sizes and
 //! counts, must saturate rather than overflow. A flat tree it accepts fits in one object, so
 //! building it gives these very bytes; a sharded root it accepts has pointers that carry more
-//! than the limit of entries, summed without overflow.
+//! than the flat limit of trees in entries, summed without overflow.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use urd_types::id::TreeId;
 use urd_types::object::Object;
-use urd_types::shard::LIMIT;
+use urd_types::shard::MapKind;
 use urd_types::tree::{Entry, Rollup, Tree, TreeRoot};
 
 fuzz_target!(|bytes: &[u8]| {
@@ -55,7 +55,7 @@ fuzz_target!(|bytes: &[u8]| {
             assert_eq!(root.rollup(), expected);
             let size: u128 = pointers.iter().map(|p| u128::from(p.entries_size)).sum();
             assert!(
-                size > LIMIT as u128,
+                size > MapKind::Tree.flat_limit() as u128,
                 "accepted a sharded root that could be flat"
             );
         }
