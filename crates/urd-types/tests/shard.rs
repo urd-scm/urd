@@ -274,6 +274,54 @@ fn the_cutter_refuses_items_the_rule_does_not_bound() {
     }
 }
 
+#[test]
+fn the_errors_of_the_rule_say_what_is_wrong() {
+    let cases = [
+        (
+            ShardError::Level(256),
+            "level 256 is written, but must be 1 to 255",
+        ),
+        (
+            ShardError::PointerAtLevelZero,
+            "a pointer at level 0, where items are entries",
+        ),
+        (
+            ShardError::EntryAboveLevelZero,
+            "an entry above level 0, where items are pointers",
+        ),
+        (ShardError::ZeroCount, "a pointer that counts no entry"),
+        (ShardError::Empty, "a node with no item"),
+        (
+            ShardError::TooFewPointers,
+            "the root of a sharded tree has one pointer or none",
+        ),
+        (
+            ShardError::TooLarge { size: 65_473 },
+            "items of 65473 bytes in all, more than 65472: a map this large is sharded",
+        ),
+        (
+            ShardError::TooSmall { size: 2_048 },
+            "a sharded root over entries of 2048 bytes in all, within the flat limit: a map \
+             this small is flat",
+        ),
+        (
+            ShardError::EarlyCut { index: 3 },
+            "the cut rule ends the node at item 3, before its last",
+        ),
+        (
+            ShardError::ItemTooLarge { size: 341 },
+            "an item of 341 bytes, larger than any item of its map",
+        ),
+        (
+            ShardError::KeyTooLong { len: 2_009 },
+            "a key of 2009 bytes, longer than any key of its map",
+        ),
+    ];
+    for (error, text) in cases {
+        assert_eq!(error.to_string(), text);
+    }
+}
+
 // The objects of sharded maps.
 
 #[test]
