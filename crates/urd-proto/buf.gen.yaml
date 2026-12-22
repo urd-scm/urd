@@ -1,0 +1,19 @@
+# The TypeScript code of the protocol, for a client in a browser or in Node with
+# Connect-ES: the messages, and the services `urd.repo.v1.Repo` and `urd.view.v1.View`
+# that `createClient` of `@connectrpc/connect` takes.
+#
+#   buf generate
+#
+# The plugin is the one of the project that generates: `protoc-gen-es` from
+# `@bufbuild/protoc-gen-es`, version 2, installed with its `@bufbuild/protobuf`. The code
+# is written to `gen/ts`, which is not kept in the repository.
+version: v2
+inputs:
+  - directory: proto
+plugins:
+  - local: protoc-gen-es
+    out: gen/ts
+    opt:
+      - target=ts
+      - import_extension=js
+clean: true

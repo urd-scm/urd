@@ -23,22 +23,33 @@ use std::path::{Path, PathBuf};
 /// names under `proto`.
 const SERVICE: &[&str] = &["urd/repo/v1/types.proto", "urd/repo/v1/repo.proto"];
 
+/// The definitions of the readable views: a service of its own, in a package of its own,
+/// which shares no message with the repository's.
+const VIEW: &[&str] = &["urd/view/v1/view.proto"];
+
 /// The definitions of the errors. They are never a call's message, so they are generated
 /// without the borrowed views and the JSON encoding the service needs: a Connect error
 /// carries its detail as protobuf bytes, whatever the encoding of the call. Their code goes
 /// in a module of its own, beside the service's.
 const ERRORS: &[&str] = &["urd/repo/v1/error.proto"];
 
-/// The file each generation writes: one for the package.
+/// The file each generation of the repository's package writes: one for the package.
 const PACKAGE_FILE: &str = "urd.repo.v1.rs";
 
+/// The file the generation of the views' package writes.
+const VIEW_FILE: &str = "urd.view.v1.rs";
+
 /// The generated files kept in the source tree, and the definitions each is generated from.
-const KEPT: &[(&str, &[&str])] = &[("repo.rs", SERVICE), ("error.rs", ERRORS)];
+const KEPT: &[(&str, &[&str])] = &[
+    ("repo.rs", SERVICE),
+    ("error.rs", ERRORS),
+    ("view.rs", VIEW),
+];
 
 /// The descriptors of every definition, written into `out`.
 fn descriptors(out: &Path) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let all: Vec<&str> = SERVICE.iter().chain(ERRORS).copied().collect();
+    let all: Vec<&str> = SERVICE.iter().chain(ERRORS).chain(VIEW).copied().collect();
     let descriptors = protox::Compiler::new([root.join("proto")])
         .expect("the compiler starts")
         .include_imports(true)
@@ -52,11 +63,11 @@ fn descriptors(out: &Path) -> PathBuf {
     set
 }
 
-/// The code of the service, generated into `out`.
-fn generate_service(set: &Path, out: &Path) -> String {
+/// The code of the service of `files`, generated into `out`, which writes it to `file`.
+fn generate_service(set: &Path, files: &[&str], out: &Path, file: &str) -> String {
     connectrpc_build::Config::new()
         .descriptor_set(set)
-        .files(SERVICE)
+        .files(files)
         .file_per_package(true)
         .gate_client_feature(true)
         .emit_register_fn(false)
@@ -64,7 +75,7 @@ fn generate_service(set: &Path, out: &Path) -> String {
         .out_dir(out)
         .compile()
         .expect("the code of the service generates");
-    std::fs::read_to_string(out.join(PACKAGE_FILE)).unwrap()
+    std::fs::read_to_string(out.join(file)).unwrap()
 }
 
 /// The values the errors share with the service, which the code of the errors names where
@@ -106,8 +117,9 @@ fn the_generated_code_is_that_of_the_definitions() {
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("urd-proto-generated");
     let set = descriptors(&out);
     let fresh = [
-        generate_service(&set, &out.join("service")),
+        generate_service(&set, SERVICE, &out.join("service"), PACKAGE_FILE),
         generate_errors(&set, &out.join("errors")),
+        generate_service(&set, VIEW, &out.join("view"), VIEW_FILE),
     ];
     let generated = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
