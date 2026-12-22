@@ -7,7 +7,8 @@
 //! once.
 //!
 //! - **Two changesets**: the files that differ between their trees, as the engine compares
-//!   them, reading only where they differ.
+//!   them, reading only where they differ ([`urd_view::diff`], which the server's diff
+//!   shares).
 //! - **A changeset and the disk**: the status that `urd status` takes, with the tree of
 //!   `--from` as its base; the stat cache is saved as `urd status` saves it, and records
 //!   which directories are level with the base only if `--from` is the head. The status
@@ -31,12 +32,13 @@
 use std::path::Path;
 
 use serde::Serialize;
-use urd_engine::{Error as EngineError, RepoApi};
+use urd_engine::RepoApi;
 use urd_env::Env;
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::path::RepoPath;
 use urd_types::shard::Change;
 use urd_types::tree::File;
+use urd_view::diff::{ContentError, changed};
 use urd_wc::{Change as WcChange, FileState, read_verified};
 
 use crate::cli::DiffArgs;
@@ -382,11 +384,7 @@ pub(crate) async fn tree_page<A: RepoApi>(
     after: Option<&RepoPath>,
     limit: usize,
 ) -> Result<(Vec<ChangeEntry>, bool), Failure> {
-    if from == Some(to) {
-        return Ok((Vec::new(), false));
-    }
-    let page = api
-        .changed_files(from, Some(to), after, limit)
+    let page = changed(api, from, to, after, limit)
         .await
         .map_err(|error| engine_failure(&error, location))?;
     let entries = page
@@ -412,14 +410,10 @@ pub(crate) async fn write_trees<A: RepoApi>(
     parts: &mut Parts<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<(), Stop> {
-    if from == Some(to) {
-        return Ok(());
-    }
     let mut after = asked.after.cloned();
     let mut left = asked.limit;
     loop {
-        let page = api
-            .changed_files(from, Some(to), after.as_ref(), person_page(left))
+        let page = changed(api, from, to, after.as_ref(), person_page(left))
             .await
             .map_err(|error| engine_failure(&error, location))?;
         for (path, change) in &page.files {
@@ -475,17 +469,17 @@ pub(crate) async fn content<A: RepoApi>(
     path: &RepoPath,
     id: ContentId,
 ) -> Result<Vec<u8>, Failure> {
-    api.read_content(id)
+    urd_view::diff::content(api, id)
         .await
-        .map_err(|error: EngineError| engine_failure(&error, location))?
-        .ok_or_else(|| {
-            Failure::new(
+        .map_err(|error| match error {
+            ContentError::Failed(error) => engine_failure(&error, location),
+            ContentError::Missing => Failure::new(
                 format!("the repository is damaged: the contents {id} of `{path}` are missing"),
                 None,
                 Details::DamagedRepository {
                     path: store_dir(location),
                 },
-            )
+            ),
         })
 }
 

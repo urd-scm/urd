@@ -23,9 +23,9 @@
 //!   becomes a link, or a link that becomes a file, is a removal followed by an addition, as
 //!   `git` writes it.
 //! - `--- /dev/null` for a file added, `+++ /dev/null` for a file removed.
-//! - The hunks are those of [`urd_text::unified`], with three unchanged lines around each
-//!   change unless the command is told otherwise. A link's content is its target, as
-//!   stored.
+//! - The hunks are those of [`urd_view::diff::text`], shared with the server's diff: the
+//!   line diff of [`urd_text::unified`], with three unchanged lines around each change unless
+//!   the command is told otherwise. A link's content is its target, as stored.
 //! - **Not text**: a side that [`urd_text::is_text`] refuses, or that has more lines than
 //!   [`urd_text::Lines`] takes, gives no `---`, no `+++` and no hunk, but the line
 //!   `Binary files a/<path> and b/<path> differ`, with `/dev/null` for a side that is
@@ -46,18 +46,10 @@
 use std::fmt::Write as _;
 use std::io;
 
-use urd_text::{Lines, is_text, unified};
 use urd_types::changeset::FileKind;
 use urd_types::path::RepoPath;
-
-/// One side of a file that differs: its kind and its bytes (a link's target, for a link).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Side<'a> {
-    /// What kind of file it is.
-    pub kind: FileKind,
-    /// What it holds.
-    pub bytes: &'a [u8],
-}
+pub use urd_view::diff::Side;
+use urd_view::diff::{Text, text};
 
 /// The mode `git` gives a file of `kind`.
 pub const fn mode(kind: FileKind) -> &'static str {
@@ -125,30 +117,20 @@ fn write_one(
         }
         _ => {}
     }
-    let old = was.map_or(&[][..], |side| side.bytes);
-    let new = now.map_or(&[][..], |side| side.bytes);
-    if old == new {
+    match text(was, now, context) {
         // Only the kind changed, or an empty file came or went: no hunk.
-        return out.write_all(head.as_bytes());
+        Text::Same => out.write_all(head.as_bytes()),
+        Text::Binary => {
+            let _ = writeln!(head, "Binary files {old_name} and {new_name} differ");
+            out.write_all(head.as_bytes())
+        }
+        Text::Hunks(hunks) => {
+            let _ = writeln!(head, "--- {old_name}{}", tab(&old_name));
+            let _ = writeln!(head, "+++ {new_name}{}", tab(&new_name));
+            out.write_all(head.as_bytes())?;
+            hunks.write_to(out)
+        }
     }
-    let (Some(old_lines), Some(new_lines)) = (text(was), text(now)) else {
-        let _ = writeln!(head, "Binary files {old_name} and {new_name} differ");
-        return out.write_all(head.as_bytes());
-    };
-    let _ = writeln!(head, "--- {old_name}{}", tab(&old_name));
-    let _ = writeln!(head, "+++ {new_name}{}", tab(&new_name));
-    out.write_all(head.as_bytes())?;
-    unified(&old_lines, &new_lines, context).write_to(out)
-}
-
-/// The lines of `side`, if it is text: none for a side that is absent; `None` for a side
-/// that is binary, or has more lines than [`Lines`] takes.
-fn text(side: Option<Side<'_>>) -> Option<Lines<'_>> {
-    let bytes = side.map_or(&[][..], |side| side.bytes);
-    if !is_text(bytes) {
-        return None;
-    }
-    Lines::new(bytes).ok()
 }
 
 /// A tab after a name that holds a space, so that `patch` finds where it ends.
