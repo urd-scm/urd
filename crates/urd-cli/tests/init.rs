@@ -452,6 +452,56 @@ fn a_store_held_by_another_is_in_use() {
 }
 
 #[test]
+fn a_store_a_server_holds_is_in_use_by_the_server() {
+    let (served, left) = in_sim(|env| async move {
+        let w = Path::new("/w");
+        mkdir(&env, w).await;
+        assert_eq!(urd(&env, w, &no_vars(), &["init"]).await.exit, Exit::Ok);
+        let location = Location::of_top(w.to_path_buf());
+        let held = Local::open(env.clone(), &repo::store_dir(&location), Options::default())
+            .await
+            .unwrap();
+        // The server's lock beside the store, held as long as the server holds the store.
+        let served = location.dir.join(repo::SERVED_FILE);
+        let lock = env
+            .fs()
+            .try_lock(&served, urd_env::LockKind::Exclusive)
+            .unwrap()
+            .unwrap();
+        let by_server = urd(&env, w, &no_vars(), &["init", "--json"]).await;
+        // A server gone leaves the file, unlocked: the store busy is another command's.
+        drop(lock);
+        let by_other = urd(&env, w, &no_vars(), &["log"]).await;
+        held.close().await.unwrap();
+        (by_server, by_other)
+    });
+    let lock = top(Path::new("/"), "w")
+        .join(".urd")
+        .join("store")
+        .join("lock");
+    let message = format!(
+        "the repository is served by urdd, which holds it open: its lock is {}",
+        lock.display()
+    );
+    let hint = "reach it through the server, or stop the server to use it here";
+    let document = format!(
+        "{{\"schema\":\"urd.error.v1\",\"code\":\"in-use\",\"exit\":4,\"message\":{},\
+         \"hint\":\"{hint}\",\"details\":{{\"lock\":{}}}}}",
+        serde_json::to_string(&message).unwrap(),
+        json(&lock)
+    );
+    let err = format!("urd: {message}\nhint: {hint}\n");
+    assert_eq!(served, failed_json(Exit::Retry, &document, &err));
+    assert_eq!(left.exit, Exit::Retry);
+    assert!(
+        left.err
+            .starts_with("urd: the repository is in use: another command holds its lock"),
+        "{}",
+        left.err
+    );
+}
+
+#[test]
 fn a_store_of_a_later_version_is_an_unknown_format() {
     let ran = in_sim(|env| async move {
         let format = Path::new("/w").join(".urd").join("store").join("format");
