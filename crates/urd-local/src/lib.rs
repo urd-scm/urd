@@ -913,6 +913,18 @@ impl<E: Env> ObjectBackend for Local<E> {
         }
     }
 
+    /// The frame the store of objects holds the object in, compressed or not, checked as
+    /// far as its checksum goes: see [`SegStore::frame`].
+    async fn frame(&self, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        self.check_open()?;
+        self.inner
+            .stores
+            .objects
+            .frame(id)
+            .await
+            .map_err(objects_failed)
+    }
+
     /// Reads the index of the store of objects: in memory, then in the metadata store.
     async fn has(&self, id: Hash) -> Result<bool, StoreError> {
         self.check_open()?;
