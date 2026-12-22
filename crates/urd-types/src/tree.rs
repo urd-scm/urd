@@ -11,10 +11,12 @@
 //!
 //! # Large directories
 //!
-//! A directory whose entries take more than [`LIMIT`](crate::shard::LIMIT) bytes is cut into
-//! shards by the rule of [`shard`]. A [`TreeId`] always names the object at the
-//! top, a [`TreeRoot`]: the whole directory when it is small ([`TreeRoot::Flat`]), its root
-//! when it is large ([`TreeRoot::Sharded`]). The nodes below the root are [`TreeShard`]s.
+//! A directory whose entries take more than the
+//! [flat limit](crate::shard::MapKind::flat_limit) of trees, 2,048 bytes, is cut into shards by
+//! the rule of [`shard`], unless the rule makes one node of them. A [`TreeId`] always names the
+//! object at the top, a [`TreeRoot`]: the whole directory when it is small, or one node
+//! ([`TreeRoot::Flat`]), its root when it is large ([`TreeRoot::Sharded`]). The nodes below the
+//! root are [`TreeShard`]s.
 //!
 //! [`Tree`] is a whole directory in memory, of any size. [`Tree::id`] and [`Tree::build`] give
 //! its id and its objects through a [`TreeBuilder`], which also builds directories too large
@@ -41,7 +43,7 @@
 //! | Object | Tag | Level | Items |
 //! |---|---|---|---|
 //! | [`TreeRoot::Flat`] | `0x20` | 0 | entries, sorted by name |
-//! | [`TreeRoot::Sharded`] | `0x20` | 1 and up | at least two pointers, sorted by first name, which carry more than [`LIMIT`](crate::shard::LIMIT) bytes of entries |
+//! | [`TreeRoot::Sharded`] | `0x20` | 1 and up | at least two pointers, sorted by first name, which carry more than the [flat limit](crate::shard::MapKind::flat_limit) of entries |
 //! | [`TreeShard::Entries`] | `0x21` | 0 | entries, sorted by name |
 //! | [`TreeShard::Pointers`] | `0x21` | 1 and up | pointers, sorted by first name |
 //!
@@ -226,15 +228,16 @@ impl Tree {
 /// large one. See the [module documentation](self).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TreeRoot {
-    /// A directory whose entries fit in one object: its encoding is the one trees have
-    /// always had.
+    /// A directory whose entries fit in the flat limit, or that the cut rule makes one node
+    /// of: its encoding is the one trees have always had.
     Flat(Tree),
     /// The root of a sharded directory: pointers to the shards of the level below.
     Sharded {
         /// The level of the root: 1 above the shards it points to.
         level: NonZeroU8,
-        /// At least two pointers, sorted by first name, which carry more than
-        /// [`LIMIT`](crate::shard::LIMIT) bytes of entries: a smaller directory is flat.
+        /// At least two pointers, sorted by first name, which carry more than the
+        /// [flat limit](crate::shard::MapKind::flat_limit) of entries: a smaller directory is
+        /// flat.
         pointers: Vec<TreePointer>,
     },
 }
@@ -382,15 +385,15 @@ pub(crate) fn build_with(
         .iter()
         .map(|(name, entry)| entry_size(name, entry))
         .sum();
-    let bytes = if size <= params.limit {
+    let bytes = if size <= params.flat {
         shard::write_node(ObjectType::Tree, 0, entries.len(), size, |out| {
             for (name, entry) in entries {
                 write_entry(out, name, entry);
             }
         })
     } else {
-        // Too large to be flat: the builder cuts from the first entry, as it does once past
-        // the limit.
+        // Past the flat limit: the builder cuts from the first entry, as it does once past it,
+        // and gives the flat root if the rule makes one node of them.
         let mut builder = Builder::<TreeMap, _>::sharded(params, &mut sink);
         for (name, entry) in entries {
             // The entries of a map come in order, and a valid name gives an entry the rule
@@ -402,7 +405,7 @@ pub(crate) fn build_with(
         match builder.finish_top() {
             Ok((Some(Top::Made(root)), _)) => root,
             Ok((Some(Top::Kept(never)), _)) => match never {},
-            // Past the limit, the entries fill two nodes of level 0 at least.
+            // Past the flat limit, the entries fill one node of level 0 at least.
             Ok((None, _)) => unreachable!("the builder made no root of a large tree"),
             // Only a map with more than 2^254 entries would need 256 levels.
             Err(error) => unreachable!("the builder refused a tree: {error}"),

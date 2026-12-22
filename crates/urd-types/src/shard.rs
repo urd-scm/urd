@@ -13,7 +13,7 @@
 //! tree id mean "these contents". So the rule below is part of the format, as fixed as the
 //! encodings: changing any number in it changes the identifier of every large map.
 //!
-//! A map small enough for one object stays one object, encoded as it always was.
+//! A map small enough stays one object, encoded as it always was.
 //!
 //! # Terms
 //!
@@ -31,36 +31,48 @@
 //!
 //! # Constants
 //!
-//! | Name | Value | Meaning |
-//! |---|---|---|
-//! | [`LIMIT`] | 65,472 | the most bytes of items in one object |
-//! | [`MINIMUM`] | 2,048 | no natural cut before a node holds this much |
-//! | [`TARGET`] | 8,192 | natural cuts come about this far apart |
-//! | [largest item](MapKind::largest_item) | 340 for trees, 8,320 for file changes | an upper bound on the size of one item |
-//! | [`THRESHOLD_UNIT`] | ⌊(2⁶⁴ − 1) / 8,192⌋ = 2,251,799,813,685,247 | |
-//! | [`ENTRY_ESTIMATE`] | 40 | |
+//! Each kind of map has its own ([`MapKind`]). Trees are read and written a node at a time,
+//! and made again at each commit that changes them, so their nodes are small; lists of file
+//! changes are written once and read whole, with paths for keys, so theirs are larger.
+//!
+//! | Name | Trees | File changes | Meaning |
+//! |---|---|---|---|
+//! | [`LIMIT`] | 65,472 | 65,472 | the most bytes of items in one object |
+//! | [flat limit](MapKind::flat_limit) | 2,048 | 65,472 | a map whose entries fit in it is flat |
+//! | [minimum](MapKind::minimum) | 512 | 2,048 | no natural cut before a node holds this much |
+//! | [target](MapKind::target) | 2,048 | 8,192 | natural cuts come about this far apart |
+//! | [largest item](MapKind::largest_item) | 340 | 8,320 | an upper bound on the size of one item |
+//! | [threshold unit](MapKind::threshold_unit) | ⌊(2⁶⁴ − 1) / 2,048⌋ = 9,007,199,254,740,991 | ⌊(2⁶⁴ − 1) / 8,192⌋ = 2,251,799,813,685,247 | ⌊(2⁶⁴ − 1) / target⌋ |
+//! | [longest key](MapKind::max_key_len) | 2,008 | 4,096 | target − 40, and at most a path |
+//! | [`ENTRY_ESTIMATE`] | 40 | 40 | |
 //!
 //! # Flat or sharded
 //!
-//! If the sizes of all the entries of a map sum to at most [`LIMIT`], the map is **flat**:
-//! one list, in one object, exactly as small maps have always been encoded. Otherwise it is
-//! **sharded**, by the rule below.
+//! A map is **flat** when the sizes of all its entries sum to at most its flat limit, or when
+//! the cut rule below makes **one node** of them at level 0: no cut before the last entry.
+//! It is then one list, in one object, exactly as small maps have always been encoded.
+//! Otherwise it is **sharded**, by the rule below: its level 0 holds two nodes or more.
+//!
+//! A flat map is never past [`LIMIT`]: entries past it always hold a forced cut. So for
+//! lists of file changes, whose flat limit is [`LIMIT`], the second case never arises. For
+//! trees, a directory of up to 2,048 bytes of entries is flat whatever its names, and a larger
+//! one is flat when its names make no cut: one node, which needs no root above it.
 //!
 //! # The cut rule
 //!
 //! The items of a level are scanned in order, from the first. Let `s` be the sum of the sizes
 //! of the items of the current node and `n` their number, both counted **after** adding the
-//! item `x`. The node ends at `x` if either holds:
+//! item `x`. With the constants of the map's kind, the node ends at `x` if either holds:
 //!
 //! - **forced:** `s > LIMIT − largest item`;
 //! - **natural:** all of
-//!   - `s ≥ MINIMUM`,
+//!   - `s ≥ minimum`,
 //!   - `level = 0` or `n ≥ 2`,
-//!   - `H(level, key(x)) < THRESHOLD_UNIT × (len(key(x)) + ENTRY_ESTIMATE)`.
+//!   - `H(level, key(x)) < threshold unit × (len(key(x)) + ENTRY_ESTIMATE)`.
 //!
 //! The next node starts at the next item, and the last node of a level ends where the level
-//! ends. Keys are at most [`MAX_KEY_LEN`] bytes, so the product fits in a `u64`
-//! ([`threshold`]). [`Cutter`] applies the rule.
+//! ends. Keys are at most the [longest key](MapKind::max_key_len) of their kind, so the
+//! product fits in a `u64` ([`MapKind::threshold`]). [`Cutter`] applies the rule.
 //!
 //! **The boundary hash** `H(level, key)` is the first 8 bytes, read as a little-endian `u64`,
 //! of `blake3::derive_key("urd v1 shard boundary", level ‖ key)`, where `level` is one byte:
@@ -75,7 +87,7 @@
 //! - The hash covers the key, not the value: changing a file's contents never moves a cut.
 //!   Only a change of an entry's encoded length can, and only through `s`.
 //! - `len(key) + 40` estimates the size of an entry from its key, so natural cuts come about
-//!   every [`TARGET`] bytes past the minimum, whatever the lengths of the names.
+//!   every target bytes past the minimum, whatever the lengths of the names.
 //! - The forced cut bounds every node; the minimum keeps nodes from being tiny; and the
 //!   level in the hash makes each level cut differently, though a pointer's key is also a key
 //!   of the level below.
@@ -93,9 +105,8 @@
 //! - no object holds more than [`LIMIT`] bytes of items: before its last item a node held at
 //!   most `LIMIT − largest item` bytes. With its envelope and the heads of its map and list,
 //!   no object passes 65,536 bytes;
-//! - a sharded map has at least two nodes at level 0, since its entries pass the limit that
-//!   bounds one node, and so its root has at least two pointers, which carry more than
-//!   [`LIMIT`] bytes of entries;
+//! - a sharded map has at least two nodes at level 0, by the definition of a flat map, and so
+//!   its root has at least two pointers, which carry more than the flat limit of entries;
 //! - every node but the last of its level ends at a cut (it is **closed**), and no node
 //!   contains a cut before its last item;
 //! - above level 0, a closed node holds at least two pointers (a forced cut needs more bytes
@@ -148,13 +159,16 @@
 //!   counts at least one entry ([`ShardError::ZeroCount`]);
 //! - a shard or a file-change node is never empty ([`ShardError::Empty`]), and the root of a
 //!   sharded tree has at least two pointers ([`ShardError::TooFewPointers`]), which carry more
-//!   than [`LIMIT`] bytes of entries ([`ShardError::TooSmall`]): a smaller map must be flat;
+//!   than the flat limit of entries ([`ShardError::TooSmall`]): a smaller map must be flat;
 //! - the sizes of the items sum to at most [`LIMIT`], in a flat map too
 //!   ([`ShardError::TooLarge`], and for inline file changes
 //!   [`ChangesetError::InlineTooLarge`]): a
 //!   larger map must be sharded;
-//! - **no early cut**: in every object but a flat map, scanning the items with the cut rule
-//!   from the first, no item before the last ends the node ([`ShardError::EarlyCut`]).
+//! - **no early cut**: in every object but a flat map within its flat limit, scanning the
+//!   items with the cut rule from the first, no item before the last ends the node
+//!   ([`ShardError::EarlyCut`]). A flat tree past its flat limit is one node of the rule, so
+//!   it is checked as a node of level 0 is: one with a cut before its last entry must be
+//!   sharded.
 //!
 //! **Decoding.** A node is decoded straight from its bytes, in one reading, into the entries
 //! or pointers it holds, with every check above made from what that reading sees:
@@ -190,10 +204,11 @@
 //!   pointers, at least two, which carry more than [`LIMIT`] bytes of changes. Its type can't
 //!   say it, since a node below the top may hold one pointer and few changes.
 //!
-//! The root alone shows that a sharded map is too large to be flat, so a lookup, which reads
-//! one node per level, refuses a map that should be flat as a whole read does. A whole read
-//! has checked, besides, that the root's pointers carry the size of the entries: each
-//! pointer carries the size of its node.
+//! The root alone shows that a sharded map is past the flat limit, so a lookup, which reads
+//! one node per level, refuses a map within it as a whole read does. A whole read has
+//! checked, besides, that the root's pointers carry the size of the entries: each pointer
+//! carries the size of its node. And it has seen that the map holds two nodes of the rule at
+//! level 0, as a sharded map must: the first node of level 0 is closed, and not the last.
 //!
 //! So reading a whole map checks its whole layout. But the definition is simpler: **a layout
 //! is right exactly when building it again from its entries gives the same root**.
@@ -283,11 +298,12 @@
 //! The update gives the sink no object it read, and a node made again with the bytes of an
 //! old node is always one it read: its first item was reached through it. The root's
 //! pointers carry the size of the old entries, and the update measures the entries it
-//! replaces, removes and puts, so it knows at the end whether the new map is flat: if it is,
-//! the update builds it from all the entries of the old map, which holds at most [`LIMIT`]
-//! bytes more than the entries the edits remove. Else the root is a node made, or a node of
-//! the old layout kept whole that ends alone on its level: if it holds one pointer, the root
-//! is the first node below it with more.
+//! replaces, removes and puts, so it knows at the end whether the new map fits in the flat
+//! limit: if it does, the update builds it from all the entries of the old map, which holds
+//! at most the flat limit more than the entries the edits remove. Else the root is a node
+//! made, or a node of the old layout kept whole that ends alone on its level: if it holds one
+//! pointer, the root is the first node below it with more. A node of level 0 alone on its
+//! level is the whole map, one node of the rule: the root is then its entries, as a flat map.
 //!
 //! **Cost.** With no edits, an update reads the root and nothing else. An edit reads the nodes
 //! on its path, one per level, and makes as many again. After an edited node, the cuts of the
@@ -439,7 +455,7 @@ use crate::cbor::Value;
 use crate::cbor::{self, Reader};
 use crate::changeset::ChangesetError;
 use crate::object::{self, ObjectError, ObjectType};
-use crate::path::{MAX_PATH_LEN, PathError};
+use crate::path::{MAX_NAME_LEN, MAX_PATH_LEN, PathError};
 #[cfg(test)]
 use crate::schema::MapBuilder;
 
@@ -452,21 +468,11 @@ pub(crate) use read::{AsyncWalk, Start, Walk, lookup, lookup_async, read_object}
 pub(crate) use update::update;
 
 /// The most bytes of items in one object: the sum of the sizes of a node's items, and of the
-/// entries of a flat map.
+/// entries of a flat map. The same for both kinds of map.
 ///
 /// With the envelope and the heads of the map and of the list, an object of this many bytes
 /// of items stays under 64 KiB.
 pub const LIMIT: usize = 65_472;
-
-/// No natural cut falls before a node holds this many bytes of items.
-pub const MINIMUM: usize = 2_048;
-
-/// Natural cuts come about this many bytes of items apart, past the [`MINIMUM`].
-pub const TARGET: usize = 8_192;
-
-/// `⌊(2⁶⁴ − 1) / TARGET⌋`: the threshold of the hash test is this times the estimated size of
-/// an entry (see [`threshold`]).
-pub const THRESHOLD_UNIT: u64 = u64::MAX / TARGET as u64;
 
 /// What the hash test adds to the length of a key to estimate the size of its entry.
 pub const ENTRY_ESTIMATE: usize = 40;
@@ -474,18 +480,14 @@ pub const ENTRY_ESTIMATE: usize = 40;
 /// The context string of the [boundary hash](boundary_hash).
 pub const BOUNDARY_CONTEXT: &str = "urd v1 shard boundary";
 
-/// The longest key: a path's longest text. Names are shorter.
-pub const MAX_KEY_LEN: usize = MAX_PATH_LEN;
-
-// The product in the hash test fits in a `u64` for every key.
-const _: () = assert!(
-    THRESHOLD_UNIT
-        .checked_mul((MAX_KEY_LEN + ENTRY_ESTIMATE) as u64)
-        .is_some()
-);
-
-/// The two kinds of sharded map. They follow the same rule, with their own bound on the size
-/// of an item.
+/// The two kinds of sharded map. They follow the same rule, each with its own constants: its
+/// flat limit, its target, its minimum, and its bounds on the size of an item and the length
+/// of a key.
+///
+/// A directory is read and written one node at a time, by every lookup, update and
+/// comparison, and made again at each commit that changes it: its nodes are small. The file
+/// changes of a changeset are written once and read whole, and share no node with another
+/// changeset: their nodes are larger, and their keys are paths, up to 4,096 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MapKind {
     /// The entries of a directory, keyed by name.
@@ -495,6 +497,52 @@ pub enum MapKind {
 }
 
 impl MapKind {
+    /// The flat limit: a map whose entries' sizes sum to at most this many bytes is flat, one
+    /// object. 2,048 for trees, [`LIMIT`] for file changes. A larger tree is flat too when the
+    /// cut rule makes one node of its entries (see the [module documentation](self)).
+    pub const fn flat_limit(self) -> usize {
+        match self {
+            Self::Tree => 2_048,
+            Self::FileChanges => LIMIT,
+        }
+    }
+
+    /// Natural cuts come about this many bytes of items apart, past the
+    /// [minimum](Self::minimum): 2,048 for trees, 8,192 for file changes.
+    pub const fn target(self) -> usize {
+        match self {
+            Self::Tree => 2_048,
+            Self::FileChanges => 8_192,
+        }
+    }
+
+    /// No natural cut falls before a node holds this many bytes of items: 512 for trees,
+    /// 2,048 for file changes.
+    pub const fn minimum(self) -> usize {
+        match self {
+            Self::Tree => 512,
+            Self::FileChanges => 2_048,
+        }
+    }
+
+    /// `⌊(2⁶⁴ − 1) / target⌋`: the threshold of the hash test is this times the estimated size
+    /// of an entry (see [`threshold`](Self::threshold)).
+    pub const fn threshold_unit(self) -> u64 {
+        u64::MAX / self.target() as u64
+    }
+
+    /// The longest key: the longest whose threshold fits in a `u64`, `target − 40` bytes, and
+    /// no longer than a path. 2,008 for trees, whose keys are names of at most 255 bytes;
+    /// 4,096 for file changes, a path's longest text.
+    pub const fn max_key_len(self) -> usize {
+        let fits = self.target() - ENTRY_ESTIMATE;
+        if fits < MAX_PATH_LEN {
+            fits
+        } else {
+            MAX_PATH_LEN
+        }
+    }
+
     /// An upper bound on the size of one item of this map, entry or pointer.
     ///
     /// The largest tree entry is a directory with a 255-byte name and three rollup totals of
@@ -507,7 +555,44 @@ impl MapKind {
             Self::FileChanges => 8_320,
         }
     }
+
+    /// The threshold of the hash test for a key of `key_len` bytes:
+    /// `threshold_unit × (key_len + ENTRY_ESTIMATE)`, or `None` if the key is longer than
+    /// [`max_key_len`](Self::max_key_len).
+    ///
+    /// An item whose key `k` has `boundary_hash(level, k) < threshold(k.len())` passes the
+    /// hash test of a natural cut at `level`: the chance is about `(len + 40) / target`.
+    pub const fn threshold(self, key_len: usize) -> Option<u64> {
+        if key_len > self.max_key_len() {
+            return None;
+        }
+        self.threshold_unit()
+            .checked_mul((key_len + ENTRY_ESTIMATE) as u64)
+    }
+
+    /// Whether the constants of this kind keep the rule's promises (checked when compiling).
+    const fn is_sound(self) -> bool {
+        let largest = self.largest_item();
+        // The product in the hash test fits in a `u64` for every key.
+        let fits = self
+            .threshold_unit()
+            .checked_mul((self.max_key_len() + ENTRY_ESTIMATE) as u64)
+            .is_some();
+        fits
+            // A flat map fits in one object.
+            && self.flat_limit() <= LIMIT
+            // Before the forced cut, a node may hold two of the largest items: so above level
+            // 0, a closed node holds two pointers at least.
+            && 2 * largest <= LIMIT - largest
+            // A node passes the minimum before a cut is forced.
+            && self.minimum() <= LIMIT - largest
+            && self.minimum() > 0
+            // The longest name is a key of a tree.
+            && MAX_NAME_LEN <= self.max_key_len()
+    }
 }
+
+const _: () = assert!(MapKind::Tree.is_sound() && MapKind::FileChanges.is_sound());
 
 /// The boundary hash `H(level, key)`: the first 8 bytes, read as a little-endian `u64`, of
 /// `blake3::derive_key("urd v1 shard boundary", level ‖ key)`.
@@ -522,19 +607,6 @@ pub fn boundary_hash(level: u8, key: &[u8]) -> u64 {
     hasher.update(key);
     let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hasher.finalize().as_bytes();
     u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
-}
-
-/// The threshold of the hash test for a key of `key_len` bytes:
-/// `THRESHOLD_UNIT × (key_len + ENTRY_ESTIMATE)`, or `None` if the key is longer than
-/// [`MAX_KEY_LEN`].
-///
-/// An item whose key `k` has `boundary_hash(level, k) < threshold(k.len())` passes the hash
-/// test of a natural cut at `level`: the chance is about `(len + 40) / 8,192`.
-pub const fn threshold(key_len: usize) -> Option<u64> {
-    if key_len > MAX_KEY_LEN {
-        return None;
-    }
-    THRESHOLD_UNIT.checked_mul((key_len + ENTRY_ESTIMATE) as u64)
 }
 
 /// The cut rule, applied to one level of one map, item by item. See the
@@ -584,7 +656,8 @@ impl Cutter {
     ///
     /// An item the rule does not bound, which no map has: [`ShardError::ItemTooLarge`] if
     /// `size` is over the [largest item](MapKind::largest_item), [`ShardError::KeyTooLong`]
-    /// if the key is longer than [`MAX_KEY_LEN`]. The item is then not counted.
+    /// if the key is longer than the [longest key](MapKind::max_key_len). The item is then
+    /// not counted.
     pub fn push(&mut self, key: &[u8], size: usize) -> Result<bool, ShardError> {
         self.push_known(key, size, None).map(|(ends, _)| ends)
     }
@@ -638,15 +711,17 @@ impl Cutter {
     }
 }
 
-/// The constants of the rule. Always the real ones, except in this crate's tests, which use
-/// small ones to make maps of a few dozen entries several levels deep.
+/// The constants of the rule. Always the real ones of a kind of map, except in this crate's
+/// tests, which use small ones to make maps of a few dozen entries several levels deep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Params {
     /// [`LIMIT`].
     pub(crate) limit: usize,
-    /// [`MINIMUM`].
+    /// [`MapKind::flat_limit`]: at most `limit`.
+    pub(crate) flat: usize,
+    /// [`MapKind::minimum`].
     pub(crate) minimum: usize,
-    /// [`THRESHOLD_UNIT`].
+    /// [`MapKind::threshold_unit`].
     pub(crate) unit: u64,
     /// [`MapKind::largest_item`].
     pub(crate) largest_item: usize,
@@ -657,23 +732,26 @@ impl Params {
     pub(crate) const fn of(kind: MapKind) -> Self {
         Self {
             limit: LIMIT,
-            minimum: MINIMUM,
-            unit: THRESHOLD_UNIT,
+            flat: kind.flat_limit(),
+            minimum: kind.minimum(),
+            unit: kind.threshold_unit(),
             largest_item: kind.largest_item(),
         }
     }
 
     /// Checks that the rule bounds an item, and gives the threshold of its hash test.
+    ///
+    /// A key is refused when it is longer than a path, or when its threshold does not fit in
+    /// a `u64`: with the real constants, exactly when it is longer than the
+    /// [longest key](MapKind::max_key_len) of its kind.
     pub(crate) fn check_item(self, key: &[u8], size: usize) -> Result<u64, ShardError> {
         if size > self.largest_item {
             return Err(ShardError::ItemTooLarge { size });
         }
         let len = key.len();
-        if len > MAX_KEY_LEN {
+        if len > MAX_PATH_LEN {
             return Err(ShardError::KeyTooLong { len });
         }
-        // The real constants can't overflow (see `threshold`); the small ones of tests could,
-        // with keys longer than any they use.
         self.unit
             .checked_mul((len + ENTRY_ESTIMATE) as u64)
             .ok_or(ShardError::KeyTooLong { len })
@@ -837,8 +915,8 @@ pub enum ShardError {
         /// The sum of the sizes of the items.
         size: usize,
     },
-    /// The root of a sharded tree whose pointers carry at most [`LIMIT`] bytes of entries: a
-    /// map this small is flat.
+    /// The root of a sharded tree whose pointers carry at most the
+    /// [flat limit](MapKind::flat_limit) of entries: a map this small is flat.
     TooSmall {
         /// The sum of the sizes of the entries the pointers carry, saturating.
         size: u64,
@@ -853,7 +931,7 @@ pub enum ShardError {
         /// Its size in bytes.
         size: usize,
     },
-    /// A key longer than [`MAX_KEY_LEN`].
+    /// A key longer than the [longest key](MapKind::max_key_len) of its map.
     KeyTooLong {
         /// Its length in bytes.
         len: usize,
@@ -881,8 +959,8 @@ impl fmt::Display for ShardError {
             ),
             Self::TooSmall { size } => write!(
                 f,
-                "a sharded root over entries of {size} bytes in all, at most {LIMIT}: a map \
-                 this small is flat"
+                "a sharded root over entries of {size} bytes in all, within the flat limit: a \
+                 map this small is flat"
             ),
             Self::EarlyCut { index } => {
                 write!(
@@ -897,7 +975,7 @@ impl fmt::Display for ShardError {
                 )
             }
             Self::KeyTooLong { len } => {
-                write!(f, "a key of {len} bytes, more than {MAX_KEY_LEN}")
+                write!(f, "a key of {len} bytes, longer than any key of its map")
             }
         }
     }
@@ -1190,8 +1268,8 @@ pub enum LayoutError {
     /// A key of the node comes at or after the first key of the next pointer.
     OutOfOrder,
     /// The top node of a list of file changes that holds changes (level 0), or pointers that
-    /// carry at most [`LIMIT`] bytes of changes: a list this small must be inline. A tree's
-    /// root shows it alone ([`ShardError::TooSmall`]).
+    /// carry at most their flat limit, [`LIMIT`] bytes, of changes: a list this small must be
+    /// inline. A tree's root shows it alone ([`ShardError::TooSmall`]).
     Flat,
     /// The top node of a list of file changes with one pointer: the node it names is the
     /// top.
@@ -1330,7 +1408,7 @@ pub(crate) enum Role {
     /// A whole map in one list: a flat tree, or the inline file changes of a changeset.
     Flat,
     /// The root of a sharded tree: it has a level, and at least two pointers, which carry
-    /// more than [`LIMIT`] bytes of entries.
+    /// more than the flat limit of entries.
     Root {
         /// The sum of the sizes of the entries the pointers carry.
         entries_size: u64,
