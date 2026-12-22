@@ -42,6 +42,12 @@ const HISTORY: usize = 10_000;
 const DIRS: usize = 200;
 const FILES_PER_DIR: usize = 50;
 
+/// The nodes of the large tree: its top, of two levels, is a root over 5 shards; each of its
+/// directories, whose 50 files take 2,050 bytes, past the flat limit, a root over 2.
+const TOP_LEVELS: u64 = 2;
+const TOP_NODES: u64 = 6;
+const DIR_NODES: u64 = 3;
+
 /// The large tree: `DIRS` directories of `FILES_PER_DIR` files, each with its own content.
 fn large() -> Files {
     let mut files = Files::new();
@@ -309,16 +315,18 @@ fn diff_and_ls_read_what_differs_and_what_they_give() {
     println!("ls --recursive of a directory of 50 files: {ls_calls:?}");
     // The contents of each side of the ten files, and nothing else.
     assert_eq!(diff_calls.got(ObjectType::Content), 20, "{diff_calls:?}");
-    // The nodes where the trees differ: the two tops, and the directory of each file on
-    // each side. Measured: 22.
-    assert!(diff_calls.tree_nodes() <= 2 + 2 * 10 + 4, "{diff_calls:?}");
+    // The nodes where the trees differ: those of the two tops, and in the directory of each
+    // file, on each side, its root and the shard of the file. Measured: 50.
+    let differ = 2 * TOP_NODES + 2 * 10 * 2;
+    assert!(diff_calls.tree_nodes() <= differ, "{diff_calls:?}");
     assert_eq!(json_calls.got(ObjectType::Content), 0, "{json_calls:?}");
-    assert!(json_calls.tree_nodes() <= 2 + 2 * 10 + 4, "{json_calls:?}");
+    assert!(json_calls.tree_nodes() <= differ, "{json_calls:?}");
     assert_eq!(ls_entries, FILES_PER_DIR);
-    // The top and the directory, to find it and its total of files; then the top again
-    // and the directory, to read its files, and no further than one file past it.
-    // Measured: 4.
-    assert!(ls_calls.tree_nodes() <= 5, "{ls_calls:?}");
+    // The top's path to the directory and the directory's root, to find it and its total of
+    // files; then the top's path again and the directory, to read its files, and no further
+    // than one file past it, in the next node of the top. Measured: 9.
+    let listed = TOP_LEVELS + 1 + TOP_LEVELS + DIR_NODES + 1;
+    assert!(ls_calls.tree_nodes() <= listed, "{ls_calls:?}");
     assert_eq!(ls_calls.got(ObjectType::Content), 0, "{ls_calls:?}");
 }
 
@@ -364,8 +372,11 @@ fn a_status_reads_each_node_of_its_base_once() {
     assert_eq!(removed, DIRS * FILES_PER_DIR);
     // The top by its changeset, every directory by its id.
     assert_eq!((listings.list_dir, listings.list_tree), (1, DIRS as u64));
-    // Each node once: the top's few, and one or two of each directory.
-    assert!(calls.tree_nodes() <= 2 * DIRS as u64 + 10, "{calls:?}");
+    // Each node once: the top's, and those of each directory. Measured: 606.
+    assert!(
+        calls.tree_nodes() <= TOP_NODES + DIR_NODES * DIRS as u64,
+        "{calls:?}"
+    );
 }
 
 /// Writes `count` small files in `w`, `FILES_PER_DIR` to a directory, each with its own
