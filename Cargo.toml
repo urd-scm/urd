@@ -50,6 +50,7 @@ urd-proto = { path = "crates/urd-proto" }
 urd-segstore = { path = "crates/urd-segstore" }
 urd-store = { path = "crates/urd-store" }
 urd-types = { path = "crates/urd-types" }
+urd-view = { path = "crates/urd-view" }
 winapi-util = "0.1.11"
 winreg = "0.56.0"
 zstd = { version = "0.14.5", default-features = false }
