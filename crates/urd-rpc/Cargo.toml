@@ -23,6 +23,10 @@ futures-util.workspace = true
 http.workspace = true
 # The adapter from a stream of the environment to what the client's HTTP/2 reads.
 hyper-util = { workspace = true, features = ["tokio"] }
+# TLS for an https URL, with the system's roots of trust, unless a caller gives others.
+rustls.workspace = true
+rustls-native-certs.workspace = true
+tokio-rustls.workspace = true
 # Timeouts on every call, and the tasks of the connections.
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 # The connector the client opens its connections with.

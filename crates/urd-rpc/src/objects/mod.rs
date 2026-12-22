@@ -44,7 +44,7 @@ use urd_types::object::{Object as _, ObjectType};
 use urd_types::tree::{Entry, TreeRoot, TreeShard};
 
 pub use client::{Answer, BadAnswer, Object, ObjectsClient, ObjectsError, Part, Wrong};
-pub use fetch::{Fetched, Trees};
+pub use fetch::{FetchProgress, Fetched, Trees};
 
 /// The most ids a call of `Get` or `Has` names.
 pub const MAX_OBJECT_IDS: usize = 4096;

@@ -20,6 +20,8 @@
 //! whole.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::future;
 use futures_util::stream::{self, StreamExt};
@@ -98,12 +100,31 @@ impl ObjectsClient {
         store: &B,
         trees: Trees,
     ) -> Result<Fetched, ObjectsError> {
+        self.fetch_with_progress(root, store, trees, &FetchProgress::default())
+            .await
+    }
+
+    /// Fetches as [`fetch`](Self::fetch) does, and counts in `progress` the objects and
+    /// their bytes as each part of an answer is written, for a caller that shows how far
+    /// the fetch has come while it runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`fetch`](Self::fetch).
+    pub async fn fetch_with_progress<B: ObjectBackend>(
+        &self,
+        root: TreeId,
+        store: &B,
+        trees: Trees,
+        progress: &FetchProgress,
+    ) -> Result<Fetched, ObjectsError> {
         let mut fetch = Fetch {
             client: self.clone(),
             store: store.clone(),
             fetched: Fetched::default(),
             contents: BTreeMap::new(),
             missing: Vec::new(),
+            progress: progress.clone(),
         };
         let expand = match trees {
             Trees::Expand => true,
@@ -138,6 +159,32 @@ struct Fetch<B> {
     contents: BTreeMap<Hash, u64>,
     /// The objects the repository lacks.
     missing: Vec<Hash>,
+    /// What it counts as it writes.
+    progress: FetchProgress,
+}
+
+/// How far a fetch has come: the objects it wrote, and their bytes, counted as each part of
+/// an answer is written. Clones share the counts, so that a caller reads them while the
+/// fetch runs.
+#[derive(Clone, Debug, Default)]
+pub struct FetchProgress(Arc<(AtomicU64, AtomicU64)>);
+
+impl FetchProgress {
+    /// The objects written so far.
+    pub fn objects(&self) -> u64 {
+        self.0.0.load(Ordering::Relaxed)
+    }
+
+    /// The bytes of the objects written so far.
+    pub fn bytes(&self) -> u64 {
+        self.0.1.load(Ordering::Relaxed)
+    }
+
+    /// Counts `objects` more objects, of `bytes` bytes.
+    fn add(&self, objects: u64, bytes: u64) {
+        self.0.0.fetch_add(objects, Ordering::Relaxed);
+        self.0.1.fetch_add(bytes, Ordering::Relaxed);
+    }
 }
 
 impl<B: ObjectBackend> Fetch<B> {
@@ -149,7 +196,7 @@ impl<B: ObjectBackend> Fetch<B> {
         loop {
             match answer.next().await {
                 Ok(Some(part)) => {
-                    let written = write(&self.store, part).await?;
+                    let written = write(&self.store, part, &self.progress).await?;
                     for object in &written.objects {
                         self.contents.extend(read_node(object)?.files);
                     }
@@ -266,7 +313,8 @@ impl<B: ObjectBackend> Fetch<B> {
                 && let Some(batch) = batches.next()
             {
                 let (client, store) = (self.client.clone(), self.store.clone());
-                running.spawn(async move { call(&client, &store, &batch).await });
+                let progress = self.progress.clone();
+                running.spawn(async move { call(&client, &store, &batch, &progress).await });
             }
             let Some(ended) = running.join_next().await else {
                 return Ok(done);
@@ -313,12 +361,13 @@ async fn call<B: ObjectBackend>(
     client: &ObjectsClient,
     store: &B,
     ids: &[Hash],
+    progress: &FetchProgress,
 ) -> Result<Written, ObjectsError> {
     let mut answer = client.get(ids).await?;
     let mut all = Written::default();
     let mut part = answer.next().await?;
     while let Some(current) = part {
-        let (written, next) = future::join(write(store, current), answer.next()).await;
+        let (written, next) = future::join(write(store, current, progress), answer.next()).await;
         let written = written?;
         all.objects.extend(written.objects);
         all.nodes += written.nodes;
@@ -330,9 +379,13 @@ async fn call<B: ObjectBackend>(
     Ok(all)
 }
 
-/// Writes the objects of `part` into `store`, each with its frame, all at once; keeps the
-/// nodes of trees, without their frames.
-async fn write<B: ObjectBackend>(store: &B, part: Part) -> Result<Written, ObjectsError> {
+/// Writes the objects of `part` into `store`, each with its frame, all at once, and counts
+/// them in `progress`; keeps the nodes of trees, without their frames.
+async fn write<B: ObjectBackend>(
+    store: &B,
+    part: Part,
+    progress: &FetchProgress,
+) -> Result<Written, ObjectsError> {
     let mut written = Written {
         missing: part.missing,
         ..Written::default()
@@ -363,6 +416,7 @@ async fn write<B: ObjectBackend>(store: &B, part: Part) -> Result<Written, Objec
     for put in future::join_all(puts).await {
         put.map_err(ObjectsError::Store)?;
     }
+    progress.add(written.nodes + written.others, written.bytes);
     Ok(written)
 }
 
