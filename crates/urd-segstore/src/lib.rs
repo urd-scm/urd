@@ -41,6 +41,10 @@
 //!   is compressed, to exactly the length its header gives, checks that the bytes hash to
 //!   the id, and only then returns them. A frame that fails any check is an error
 //!   ([`StoreError::Corrupt`]), never data.
+//! - [`SegStore::frame`] finds a frame as a get does and gives its bytes as the segment
+//!   holds them, compressed or not, for a reader that sends objects on as they are stored:
+//!   it checks the frame's checksum, type and codec, and that it is the frame of the id
+//!   asked, but neither decompresses nor hashes its payload, which is its reader's part.
 //! - [`SegStore::get`] and [`SegStore::contains`] look in memory first, then in the index;
 //!   [`SegStore::stats`] reads memory only. Many tasks may call at once, and reads never
 //!   wait for appends, nor for the index's writes.
@@ -309,7 +313,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
-use urd_env::{Env, File};
+use urd_env::{Env, File, FileOf};
 use urd_meta::MetaError;
 use urd_types::Hash;
 use urd_types::frame::{self, Codec, Frame, MAX_PAYLOAD_LEN};
@@ -980,6 +984,32 @@ impl<E: Env> SegStore<E> {
     /// - [`StoreError::Io`] if the disk fails, or the index's store. The store is not
     ///   poisoned.
     pub async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        self.read(id, read_object).await
+    }
+
+    /// The frame of the object `id`, as its segment holds it, compressed or not, if the
+    /// store holds the object: for a reader that sends objects on as they are stored, and
+    /// leaves their decompression to whoever reads them last.
+    ///
+    /// The frame is found as [`SegStore::get`] finds it, and checked as far as a store can
+    /// without reading the object: it decodes whole, with a good checksum, a known type and
+    /// a payload this version reads, and it is the frame of `id`. Its payload is neither
+    /// decompressed nor hashed: whoever reads the object checks that its bytes hash to
+    /// `id`.
+    ///
+    /// # Errors
+    ///
+    /// As [`SegStore::get`]: [`StoreError::Corrupt`] if the frame fails the checks above.
+    pub async fn frame(&self, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        self.read(id, read_frame).await
+    }
+
+    /// What `read` gives of the frame of `id`, found in memory or in the index.
+    async fn read<T: Send + 'static>(
+        &self,
+        id: Hash,
+        read: fn(&FileOf<E>, Hash, Location) -> Result<T, ReadError>,
+    ) -> Result<Option<T>, StoreError> {
         let (in_memory, foreign) = {
             let state = self.shared.state();
             if let Some(stopped) = state.stopped() {
@@ -1019,10 +1049,10 @@ impl<E: Env> SegStore<E> {
         let read = self
             .shared
             .env
-            .blocking(move || read_object(&*file, id, location))
+            .blocking(move || read(&*file, id, location))
             .await;
         match read {
-            Ok(stored) => Ok(Some(stored)),
+            Ok(read) => Ok(Some(read)),
             Err(ReadError::Io(error)) => Err(StoreError::io(error)),
             Err(ReadError::Corrupt(why)) => Err(corrupt(why)),
         }
@@ -1190,29 +1220,53 @@ enum ReadError {
     Corrupt(Corruption),
 }
 
-/// Reads and checks the frame of `id` at `location` of `file`.
+/// The bytes at `location` of `file`: a segment that ends before them is corrupt.
+fn read_at<F: File + ?Sized>(file: &F, location: Location) -> Result<Vec<u8>, ReadError> {
+    let len =
+        usize::try_from(location.len).map_err(|_| ReadError::Corrupt(Corruption::OtherFrame))?;
+    let mut bytes = vec![0; len];
+    match file.read_exact_at(&mut bytes, location.offset) {
+        Ok(()) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(ReadError::Corrupt(Corruption::Truncated))
+        }
+        Err(error) => Err(ReadError::Io(error)),
+    }
+}
+
+/// `bytes`, the frame of `id` as read, decoded and checked without its payload: it decodes
+/// whole, with a good checksum, a known type and a codec this version reads, and it names
+/// `id`.
+fn checked(bytes: &[u8], id: Hash) -> Result<(Frame<'_>, ObjectType), ReadError> {
+    let (frame, used) =
+        frame::decode(bytes).map_err(|error| ReadError::Corrupt(Corruption::Frame(error)))?;
+    let ty = ObjectType::from_tag(frame.tag);
+    match ty.filter(|_| used == bytes.len() && frame.id == id && scan::readable(frame.codec)) {
+        Some(ty) => Ok((frame, ty)),
+        None => Err(ReadError::Corrupt(Corruption::OtherFrame)),
+    }
+}
+
+/// Reads the frame of `id` at `location` of `file`, and checks it without its payload: see
+/// [`checked`].
+fn read_frame<F: File + ?Sized>(
+    file: &F,
+    id: Hash,
+    location: Location,
+) -> Result<Vec<u8>, ReadError> {
+    let bytes = read_at(file, location)?;
+    checked(&bytes, id)?;
+    Ok(bytes)
+}
+
+/// Reads and checks the frame of `id` at `location` of `file`, and gives its object.
 fn read_object<F: File + ?Sized>(
     file: &F,
     id: Hash,
     location: Location,
 ) -> Result<Stored, ReadError> {
-    let len =
-        usize::try_from(location.len).map_err(|_| ReadError::Corrupt(Corruption::OtherFrame))?;
-    let mut bytes = vec![0; len];
-    match file.read_exact_at(&mut bytes, location.offset) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
-            return Err(ReadError::Corrupt(Corruption::Truncated));
-        }
-        Err(error) => return Err(ReadError::Io(error)),
-    }
-    let (frame, used) =
-        frame::decode(&bytes).map_err(|error| ReadError::Corrupt(Corruption::Frame(error)))?;
-    let ty = ObjectType::from_tag(frame.tag);
-    let Some(ty) = ty.filter(|_| used == len && frame.id == id && scan::readable(frame.codec))
-    else {
-        return Err(ReadError::Corrupt(Corruption::OtherFrame));
-    };
+    let bytes = read_at(file, location)?;
+    let (frame, ty) = checked(&bytes, id)?;
     let object = frame
         .unpack()
         .map_err(|error| ReadError::Corrupt(Corruption::Payload(error)))?;
