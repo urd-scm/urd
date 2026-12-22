@@ -73,6 +73,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urdd/**"
 
+"area: view":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-view/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
