@@ -1,0 +1,43 @@
+// The administration of a server: the repositories it serves.
+//
+// It is served on a loopback address of its own, apart from the repositories, so that only
+// the server's own machine reaches it: `POST http://127.0.0.1:<port>/urd.admin.v1.Admin/<Method>`.
+//
+// A repository's name follows the rule of a ref's name: 1 to 255 bytes of components
+// separated by `/`, each of lowercase ASCII letters, digits, `.`, `_` and `-`, starting with
+// a letter or a digit, none ending in `.lock`. No name is the directory of another.
+
+syntax = "proto3";
+
+package urd.admin.v1;
+
+// The administration of a server.
+service Admin {
+  // Makes an empty repository, served from now on. Fails with `already_exists` if there is
+  // one of that name, `invalid_argument` if the name is not one, and `failed_precondition`
+  // if it is the directory of another repository's name, or below one.
+  rpc CreateRepository(CreateRepositoryRequest) returns (CreateRepositoryResponse);
+  // A page of the repositories' names, in order.
+  rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
+}
+
+message CreateRepositoryRequest {
+  // The name of the repository to make.
+  string name = 1;
+}
+
+message CreateRepositoryResponse {}
+
+message ListRepositoriesRequest {
+  // The names after this one; from the first if absent.
+  optional string after = 1;
+  // The most names to give, from 1 to 1,000; 0 gives 1,000.
+  uint32 limit = 2;
+}
+
+message ListRepositoriesResponse {
+  // The names, in the order of their bytes.
+  repeated string names = 1;
+  // Whether there are names after the last one given.
+  bool more = 2;
+}

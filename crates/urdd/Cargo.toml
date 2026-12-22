@@ -1,0 +1,61 @@
+[package]
+name = "urdd"
+description = "The server: every repository of a data folder, served over Connect, gRPC and gRPC-Web, with its limits, its logs and a clean stop."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "urdd"
+path = "src/main.rs"
+
+[dependencies]
+# The router the services and the health check are mounted on.
+axum.workspace = true
+# The messages of the admin service.
+buffa.workspace = true
+# The bodies of requests and answers, which the log counts.
+bytes.workspace = true
+# The program's arguments.
+clap.workspace = true
+# The admin service and its client, the limits of calls, and the serving of a connection.
+connectrpc = { workspace = true, features = ["client", "server"] }
+http.workspace = true
+http-body.workspace = true
+# The adapter from a stream of the environment to what the admin client's HTTP/2 reads.
+hyper-util = { workspace = true, features = ["tokio"] }
+# TLS, from a certificate and a key in PEM.
+rustls.workspace = true
+# The JSON encoding of the admin service's messages, which the generated code derives.
+serde.workspace = true
+# `signal` for the stop on SIGTERM and Ctrl-C, `rt-multi-thread` for the program's runtime.
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls.workspace = true
+# The data folder's configuration.
+toml.workspace = true
+tower = { workspace = true, features = ["util"] }
+# The log: one line per call, and what the server does.
+tracing.workspace = true
+tracing-subscriber.workspace = true
+urd-engine = { path = "../urd-engine" }
+urd-env.workspace = true
+urd-local = { path = "../urd-local" }
+urd-meta.workspace = true
+urd-rpc = { path = "../urd-rpc" }
+urd-types.workspace = true
+
+[dev-dependencies]
+# The check that the generated code is that of the definitions (see `urd-proto`).
+buffa-build.workspace = true
+connectrpc-build.workspace = true
+protox.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+# A local command on a repository a server holds.
+urd-cli = { path = "../urd-cli" }
+urd-env = { workspace = true, features = ["sim"] }
+
+[lints]
+workspace = true
