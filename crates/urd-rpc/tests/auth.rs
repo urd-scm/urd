@@ -335,6 +335,13 @@ fn every_method_of_every_service_has_a_class() {
         .filter(|(service, _, _)| *service == urd_proto::SERVICE)
         .count();
     assert_eq!(repo, 35);
+    // The views read, and only read.
+    let views: Vec<Op> = CLASSES
+        .iter()
+        .filter(|(service, _, _)| *service == urd_proto::VIEW_SERVICE)
+        .map(|(_, _, op)| *op)
+        .collect();
+    assert_eq!(views, [Op::Read; 4]);
     for (service, method, op) in CLASSES {
         assert_eq!(urd_rpc::class(service, method), Some(*op));
         // The writes are the methods whose names begin with a verb that writes: a table
