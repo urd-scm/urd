@@ -1,0 +1,22 @@
+[package]
+name = "urd-auth"
+description = "Tokens of a server: signed by its root key, narrowed by their holders, checked against each call."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The tokens: signed blocks of Datalog facts and checks, verified with a public key alone,
+# and narrowed by their holders with no key.
+biscuit-auth.workspace = true
+# The clock and the randomness every key and token is made with.
+urd-env.workspace = true
+
+[dev-dependencies]
+urd-env = { workspace = true, features = ["sim"] }
+
+[lints]
+workspace = true

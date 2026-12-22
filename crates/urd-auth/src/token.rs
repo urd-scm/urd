@@ -1,0 +1,386 @@
+//! Tokens: what a server's key grants in one, and what its holder takes away.
+
+use std::fmt;
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use biscuit_auth::builder::{
+    Binary, Check, CheckKind, Expression, Op as Ops, Rule, Term, fact, pred, string,
+};
+use biscuit_auth::{Biscuit, BlockBuilder, UnverifiedBiscuit};
+use urd_env::Env;
+
+use crate::key::{RootKey, private_key};
+
+/// What a call does to a repository, and so the most a token allows: each allows what those
+/// before it allow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Op {
+    /// Reads: contents, changesets, refs, trees, history.
+    Read,
+    /// Writes: contents, changesets, workspaces, refs, tags, the maps of imports.
+    Write,
+    /// Runs the server or a repository: makes repositories, and every call.
+    Admin,
+}
+
+impl Op {
+    /// Every operation, from the least to the most.
+    pub const ALL: [Self; 3] = [Self::Read, Self::Write, Self::Admin];
+
+    /// Its name in a token's facts: `read`, `write` or `admin`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Whether a token that allows `self` allows a call that needs `needed`.
+    pub fn allows(self, needed: Self) -> bool {
+        self >= needed
+    }
+}
+
+impl fmt::Display for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Op {
+    type Err = TokenError;
+
+    fn from_str(text: &str) -> Result<Self, TokenError> {
+        Self::ALL
+            .into_iter()
+            .find(|op| op.as_str() == text)
+            .ok_or_else(|| TokenError::Invalid {
+                why: format!("{text:?} is not an operation: read, write or admin"),
+            })
+    }
+}
+
+/// The repositories a token is for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Repos {
+    /// Every repository of the server, written `*`.
+    All,
+    /// One repository, by its name.
+    One(String),
+}
+
+impl Repos {
+    /// Its value in the fact `repo`: the name, or `*`.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::All => ALL_REPOS,
+            Self::One(name) => name,
+        }
+    }
+}
+
+impl fmt::Display for Repos {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Repos {
+    type Err = TokenError;
+
+    /// `*` for every repository, or a repository's name.
+    fn from_str(text: &str) -> Result<Self, TokenError> {
+        match text {
+            "" => Err(TokenError::Invalid {
+                why: "an empty name of a repository".to_owned(),
+            }),
+            ALL_REPOS => Ok(Self::All),
+            name => Ok(Self::One(name.to_owned())),
+        }
+    }
+}
+
+/// The value of the facts `repo` and `resource` that stands for every repository.
+pub(crate) const ALL_REPOS: &str = "*";
+
+/// What a token grants: the facts of its first block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    /// Who it is for: a name for the logs.
+    pub user: String,
+    /// The repositories it is for.
+    pub repos: Repos,
+    /// The most it allows.
+    pub op: Op,
+    /// When it expires, to the second: a token is good up to that second, and refused past
+    /// it.
+    pub expires: SystemTime,
+}
+
+/// A narrowing a holder adds to a token: each is a check every call must pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Narrowing {
+    /// Calls that need at most this operation: [`Op::Read`] makes a token that only reads.
+    AtMost(Op),
+    /// Calls of this repository only.
+    Repo(String),
+    /// Calls until this time, to the second, at the latest.
+    Until(SystemTime),
+}
+
+/// A token, as it travels: the URL-safe base64 of its bytes, which an HTTP header carries as
+/// it is.
+///
+/// A token is a credential: its `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Token(String);
+
+impl Token {
+    /// The token as text, for the header of a call.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The same token, narrowed by `narrowings`, in a block of its own: the result allows
+    /// what this one allows and passes every one of them. No key is needed, and the server
+    /// needs no change.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Malformed`] if this token does not read, or is sealed;
+    /// [`TokenError::Invalid`] for a time before 1970 or an empty name;
+    /// [`TokenError::Random`] if `env` has no randomness to give.
+    pub fn narrow<E: Env>(&self, env: &E, narrowings: &[Narrowing]) -> Result<Self, TokenError> {
+        let token = UnverifiedBiscuit::from_base64(&self.0).map_err(|error| malformed(&error))?;
+        let mut block = BlockBuilder::new();
+        for narrowing in narrowings {
+            let check = match narrowing {
+                Narrowing::AtMost(most) => at_most(*most),
+                Narrowing::Repo(name) => {
+                    if name.is_empty() {
+                        return Err(TokenError::Invalid {
+                            why: "an empty name of a repository".to_owned(),
+                        });
+                    }
+                    Some(one_query(
+                        vec![pred("resource", &[string(name)])],
+                        Vec::new(),
+                    ))
+                }
+                Narrowing::Until(until) => Some(expiry_check(*until)?),
+            };
+            if let Some(check) = check {
+                block = block.check(check).map_err(|error| invalid(&error))?;
+            }
+        }
+        let next = private_key(env).map_err(|error| TokenError::Random(error.to_string()))?;
+        let narrowed = token
+            .append_with_key(&next, block)
+            .map_err(|error| malformed(&error))?;
+        Ok(Self(
+            narrowed.to_base64().map_err(|error| malformed(&error))?,
+        ))
+    }
+
+    /// The ids of its blocks, the first block's first, in hexadecimal: what a list of
+    /// revoked tokens names. The token's signatures are not checked.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Malformed`] if the token does not read.
+    pub fn ids(&self) -> Result<Vec<String>, TokenError> {
+        let token = UnverifiedBiscuit::from_base64(&self.0).map_err(|error| malformed(&error))?;
+        Ok(token
+            .revocation_identifiers()
+            .iter()
+            .take(token.block_count())
+            .map(|id| hex(id))
+            .collect())
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
+impl FromStr for Token {
+    type Err = TokenError;
+
+    /// The token that `text` writes, space around it ignored. Only its letters are checked,
+    /// so that it can go in a header: whether it reads is for its checker to say.
+    fn from_str(text: &str) -> Result<Self, TokenError> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(TokenError::Malformed {
+                why: "an empty token".to_owned(),
+            });
+        }
+        if let Some(c) = text
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=')))
+        {
+            return Err(TokenError::Malformed {
+                why: format!("{c:?} is not a letter of URL-safe base64"),
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+}
+
+impl RootKey {
+    /// A token that grants `grant`, signed by this key.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenError::Invalid`] for an empty user or repository name, a repository named
+    /// `*`, or an expiry before 1970; [`TokenError::Random`] if `env` has no randomness to
+    /// give.
+    pub fn mint<E: Env>(&self, env: &E, grant: &Grant) -> Result<Token, TokenError> {
+        if grant.user.is_empty() {
+            return Err(TokenError::Invalid {
+                why: "an empty user".to_owned(),
+            });
+        }
+        if let Repos::One(name) = &grant.repos
+            && (name.is_empty() || name == ALL_REPOS)
+        {
+            return Err(TokenError::Invalid {
+                why: format!("{name:?} is not the name of a repository"),
+            });
+        }
+        let expires = date(grant.expires)?;
+        let expiry = expiry_check(grant.expires)?;
+        let builder = Biscuit::builder()
+            .fact(fact("user", &[string(&grant.user)]))
+            .and_then(|builder| builder.fact(fact("repo", &[string(grant.repos.as_str())])))
+            .and_then(|builder| builder.fact(fact("op", &[string(grant.op.as_str())])))
+            .and_then(|builder| builder.fact(fact("expires", &[expires])))
+            .and_then(|builder| builder.check(expiry))
+            .map_err(|error| invalid(&error))?;
+        let next = private_key(env).map_err(|error| TokenError::Random(error.to_string()))?;
+        let token = builder
+            .build_with_key_pair(
+                self.private(),
+                biscuit_auth::datalog::SymbolTable::new(),
+                &next,
+            )
+            .map_err(|error| invalid(&error))?;
+        Ok(Token(token.to_base64().map_err(|error| invalid(&error))?))
+    }
+}
+
+/// Why a token could not be made, narrowed or read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TokenError {
+    /// The token does not read.
+    Malformed {
+        /// What is wrong with it.
+        why: String,
+    },
+    /// A value a token can't hold.
+    Invalid {
+        /// Which, and why.
+        why: String,
+    },
+    /// The environment had no randomness to give, for the key of the token's next block.
+    Random(String),
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Malformed { why } => write!(f, "the token does not read: {why}"),
+            Self::Invalid { why } => write!(f, "{why}"),
+            Self::Random(why) => write!(f, "no randomness for a token: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for TokenError {}
+
+/// A token that does not read, for the reason `error`.
+fn malformed(error: &biscuit_auth::error::Token) -> TokenError {
+    TokenError::Malformed {
+        why: error.to_string(),
+    }
+}
+
+/// A token that could not be built, for the reason `error`.
+fn invalid(error: &biscuit_auth::error::Token) -> TokenError {
+    TokenError::Invalid {
+        why: error.to_string(),
+    }
+}
+
+/// The Datalog date of `time`, to the second.
+pub(crate) fn date(time: SystemTime) -> Result<Term, TokenError> {
+    let since = time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| TokenError::Invalid {
+            why: "a time before 1970".to_owned(),
+        })?;
+    Ok(Term::Date(since.as_secs()))
+}
+
+/// `check if time($time), $time <= until`.
+fn expiry_check(until: SystemTime) -> Result<Check, TokenError> {
+    let until = date(until)?;
+    Ok(one_query(
+        vec![pred("time", &[Term::Variable("time".to_owned())])],
+        vec![Expression {
+            ops: vec![
+                Ops::Value(Term::Variable("time".to_owned())),
+                Ops::Value(until),
+                Ops::Binary(Binary::LessOrEqual),
+            ],
+        }],
+    ))
+}
+
+/// The check that a call needs at most `most`: none for [`Op::Admin`], which allows every
+/// call.
+fn at_most(most: Op) -> Option<Check> {
+    if most == Op::Admin {
+        return None;
+    }
+    Some(Check {
+        queries: Op::ALL
+            .into_iter()
+            .filter(|op| most.allows(*op))
+            .map(|op| query(vec![pred("operation", &[string(op.as_str())])], Vec::new()))
+            .collect(),
+        kind: CheckKind::One,
+    })
+}
+
+/// A check of one query: `check if <predicates>, <expressions>`.
+fn one_query(
+    predicates: Vec<biscuit_auth::builder::Predicate>,
+    expressions: Vec<Expression>,
+) -> Check {
+    Check {
+        queries: vec![query(predicates, expressions)],
+        kind: CheckKind::One,
+    }
+}
+
+/// The query of a check: a rule whose head is not used.
+fn query(predicates: Vec<biscuit_auth::builder::Predicate>, expressions: Vec<Expression>) -> Rule {
+    let head: &[Term] = &[];
+    Rule::new(pred("query", head), predicates, expressions, Vec::new())
+}
+
+/// `bytes` in lowercase hexadecimal.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use fmt::Write as _;
+    let mut text = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
