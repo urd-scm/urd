@@ -1044,6 +1044,170 @@ impl ::buffa::Enumeration for FileKind {
         &[Self::FILE_KIND_REGULAR, Self::FILE_KIND_EXECUTABLE, Self::FILE_KIND_SYMLINK]
     }
 }
+/// What an entry of a tree is.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum EntryKind {
+    /// A regular file.
+    ENTRY_KIND_REGULAR = 0i32,
+    /// A regular file with the executable bit.
+    ENTRY_KIND_EXECUTABLE = 1i32,
+    /// A symbolic link; the contents are its target.
+    ENTRY_KIND_SYMLINK = 2i32,
+    /// A directory.
+    ENTRY_KIND_DIR = 3i32,
+}
+impl EntryKind {
+    ///Idiomatic alias for [`Self::ENTRY_KIND_REGULAR`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Regular: Self = Self::ENTRY_KIND_REGULAR;
+    ///Idiomatic alias for [`Self::ENTRY_KIND_EXECUTABLE`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Executable: Self = Self::ENTRY_KIND_EXECUTABLE;
+    ///Idiomatic alias for [`Self::ENTRY_KIND_SYMLINK`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Symlink: Self = Self::ENTRY_KIND_SYMLINK;
+    ///Idiomatic alias for [`Self::ENTRY_KIND_DIR`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Dir: Self = Self::ENTRY_KIND_DIR;
+}
+impl ::core::default::Default for EntryKind {
+    fn default() -> Self {
+        Self::ENTRY_KIND_REGULAR
+    }
+}
+impl ::serde::Serialize for EntryKind {
+    fn serialize<S: ::serde::Serializer>(
+        &self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        s.serialize_str(::buffa::Enumeration::proto_name(self))
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for EntryKind {
+    fn deserialize<D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        struct _V;
+        impl ::serde::de::Visitor<'_> for _V {
+            type Value = EntryKind;
+            fn expecting(
+                &self,
+                f: &mut ::core::fmt::Formatter<'_>,
+            ) -> ::core::fmt::Result {
+                f.write_str(
+                    concat!("a string, integer, or null for ", stringify!(EntryKind)),
+                )
+            }
+            fn visit_str<E: ::serde::de::Error>(
+                self,
+                v: &str,
+            ) -> ::core::result::Result<EntryKind, E> {
+                <EntryKind as ::buffa::Enumeration>::from_proto_name(v)
+                    .ok_or_else(|| { ::serde::de::Error::unknown_variant(v, &[]) })
+            }
+            fn visit_i64<E: ::serde::de::Error>(
+                self,
+                v: i64,
+            ) -> ::core::result::Result<EntryKind, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <EntryKind as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_u64<E: ::serde::de::Error>(
+                self,
+                v: u64,
+            ) -> ::core::result::Result<EntryKind, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <EntryKind as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_unit<E: ::serde::de::Error>(
+                self,
+            ) -> ::core::result::Result<EntryKind, E> {
+                ::core::result::Result::Ok(::core::default::Default::default())
+            }
+        }
+        d.deserialize_any(_V)
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for EntryKind {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+impl ::buffa::Enumeration for EntryKind {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::ENTRY_KIND_REGULAR),
+            1i32 => ::core::option::Option::Some(Self::ENTRY_KIND_EXECUTABLE),
+            2i32 => ::core::option::Option::Some(Self::ENTRY_KIND_SYMLINK),
+            3i32 => ::core::option::Option::Some(Self::ENTRY_KIND_DIR),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::ENTRY_KIND_REGULAR => "ENTRY_KIND_REGULAR",
+            Self::ENTRY_KIND_EXECUTABLE => "ENTRY_KIND_EXECUTABLE",
+            Self::ENTRY_KIND_SYMLINK => "ENTRY_KIND_SYMLINK",
+            Self::ENTRY_KIND_DIR => "ENTRY_KIND_DIR",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "ENTRY_KIND_REGULAR" => {
+                ::core::option::Option::Some(Self::ENTRY_KIND_REGULAR)
+            }
+            "ENTRY_KIND_EXECUTABLE" => {
+                ::core::option::Option::Some(Self::ENTRY_KIND_EXECUTABLE)
+            }
+            "ENTRY_KIND_SYMLINK" => {
+                ::core::option::Option::Some(Self::ENTRY_KIND_SYMLINK)
+            }
+            "ENTRY_KIND_DIR" => ::core::option::Option::Some(Self::ENTRY_KIND_DIR),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::ENTRY_KIND_REGULAR,
+            Self::ENTRY_KIND_EXECUTABLE,
+            Self::ENTRY_KIND_SYMLINK,
+            Self::ENTRY_KIND_DIR,
+        ]
+    }
+}
 /// Which key of a changeset's extra data says what it keeps outside the tree.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -2567,363 +2731,83 @@ pub const __FILE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_
     from_json: ::buffa::type_registry::any_from_json::<File>,
     is_wkt: false,
 };
-/// Totals over everything inside a directory, at any depth.
+/// An entry of a tree: a file or a directory, with its name. Its fields are all on one
+/// level, with no message inside: a page of a directory holds up to a thousand entries,
+/// and each message inside one would cost each of them an allocation to read.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
 #[serde(default)]
-pub struct Rollup {
-    /// The number of files.
+pub struct Entry {
+    /// Its name: the last component of its path.
     ///
-    /// Field 1: `files`
+    /// Field 1: `name`
+    #[serde(
+        rename = "name",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub name: ::buffa::alloc::string::String,
+    /// What it is.
+    ///
+    /// Field 2: `kind`
+    #[serde(
+        rename = "kind",
+        with = "::buffa::json_helpers::proto_enum",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_default_enum_value"
+    )]
+    pub kind: ::buffa::EnumValue<EntryKind>,
+    /// A file's contents, or a directory's tree.
+    ///
+    /// Field 3: `id`
+    #[serde(
+        rename = "id",
+        with = "::buffa::json_helpers::bytes",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
+    )]
+    pub id: ::buffa::alloc::vec::Vec<u8>,
+    /// The size of a file's contents; for a directory, the total size of the files inside
+    /// it, at any depth. In bytes.
+    ///
+    /// Field 4: `size`
+    #[serde(
+        rename = "size",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub size: u64,
+    /// For a directory, the number of files inside it, at any depth; 0 for a file.
+    ///
+    /// Field 5: `files`
     #[serde(
         rename = "files",
         with = "::buffa::json_helpers::uint64",
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
     )]
     pub files: u64,
-    /// The number of directories, not counting the directory itself.
+    /// For a directory, the number of directories inside it, at any depth, not counting
+    /// itself; 0 for a file.
     ///
-    /// Field 2: `dirs`
+    /// Field 6: `dirs`
     #[serde(
         rename = "dirs",
         with = "::buffa::json_helpers::uint64",
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
     )]
     pub dirs: u64,
-    /// The total size of the files, in bytes.
-    ///
-    /// Field 3: `bytes`
-    #[serde(
-        rename = "bytes",
-        with = "::buffa::json_helpers::uint64",
-        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
-    )]
-    pub bytes: u64,
-    #[serde(skip)]
-    #[doc(hidden)]
-    pub __buffa_unknown_fields: ::buffa::UnknownFields,
-}
-impl ::core::fmt::Debug for Rollup {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("Rollup")
-            .field("files", &self.files)
-            .field("dirs", &self.dirs)
-            .field("bytes", &self.bytes)
-            .finish()
-    }
-}
-impl Rollup {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
-    ///
-    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Rollup";
-}
-::buffa::impl_default_instance!(Rollup);
-impl ::buffa::MessageName for Rollup {
-    const PACKAGE: &'static str = "urd.repo.v1";
-    const NAME: &'static str = "Rollup";
-    const FULL_NAME: &'static str = "urd.repo.v1.Rollup";
-    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Rollup";
-}
-impl ::buffa::Message for Rollup {
-    /// Returns the total encoded size in bytes.
-    ///
-    /// Accumulates in `u64` (which cannot overflow for in-memory
-    /// data) and saturates to `u32` at return, so a message whose
-    /// encoded size exceeds the 2 GiB protobuf limit yields a value
-    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
-    /// points reject, never a silently wrapped size.
-    #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        let mut size = 0u64;
-        if self.files != 0u64 {
-            size += 1u64 + ::buffa::types::uint64_encoded_len(self.files) as u64;
-        }
-        if self.dirs != 0u64 {
-            size += 1u64 + ::buffa::types::uint64_encoded_len(self.dirs) as u64;
-        }
-        if self.bytes != 0u64 {
-            size += 1u64 + ::buffa::types::uint64_encoded_len(self.bytes) as u64;
-        }
-        size += self.__buffa_unknown_fields.encoded_len() as u64;
-        ::buffa::saturate_size(size)
-    }
-    fn write_to(
-        &self,
-        _cache: &mut ::buffa::SizeCache,
-        buf: &mut impl ::buffa::EncodeSink,
-    ) {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        if self.files != 0u64 {
-            ::buffa::types::put_uint64_field(1u32, self.files, buf);
-        }
-        if self.dirs != 0u64 {
-            ::buffa::types::put_uint64_field(2u32, self.dirs, buf);
-        }
-        if self.bytes != 0u64 {
-            ::buffa::types::put_uint64_field(3u32, self.bytes, buf);
-        }
-        self.__buffa_unknown_fields.write_to(buf);
-    }
-    fn merge_field(
-        &mut self,
-        tag: ::buffa::encoding::Tag,
-        buf: &mut impl ::buffa::bytes::Buf,
-        ctx: ::buffa::DecodeContext<'_>,
-    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
-        #[allow(unused_imports)]
-        use ::buffa::bytes::Buf as _;
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
-                self.files = ::buffa::types::decode_uint64(buf)?;
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
-                self.dirs = ::buffa::types::decode_uint64(buf)?;
-            }
-            3u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::Varint,
-                )?;
-                self.bytes = ::buffa::types::decode_uint64(buf)?;
-            }
-            _ => {
-                self.__buffa_unknown_fields
-                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
-            }
-        }
-        ::core::result::Result::Ok(())
-    }
-    fn clear(&mut self) {
-        self.files = 0u64;
-        self.dirs = 0u64;
-        self.bytes = 0u64;
-        self.__buffa_unknown_fields.clear();
-    }
-}
-impl ::buffa::ExtensionSet for Rollup {
-    const PROTO_FQN: &'static str = "urd.repo.v1.Rollup";
-    fn unknown_fields(&self) -> &::buffa::UnknownFields {
-        &self.__buffa_unknown_fields
-    }
-    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
-        &mut self.__buffa_unknown_fields
-    }
-}
-impl ::buffa::json_helpers::ProtoElemJson for Rollup {
-    fn serialize_proto_json<S: ::serde::Serializer>(
-        v: &Self,
-        s: S,
-    ) -> ::core::result::Result<S::Ok, S::Error> {
-        ::serde::Serialize::serialize(v, s)
-    }
-    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
-        d: D,
-    ) -> ::core::result::Result<Self, D::Error> {
-        <Self as ::serde::Deserialize>::deserialize(d)
-    }
-}
-#[doc(hidden)]
-pub const __ROLLUP_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
-    type_url: "type.googleapis.com/urd.repo.v1.Rollup",
-    to_json: ::buffa::type_registry::any_to_json::<Rollup>,
-    from_json: ::buffa::type_registry::any_from_json::<Rollup>,
-    is_wkt: false,
-};
-/// A subdirectory of a tree.
-#[derive(Clone, PartialEq, Default)]
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-#[serde(default)]
-pub struct Dir {
-    /// Its tree.
-    ///
-    /// Field 1: `tree`
-    #[serde(
-        rename = "tree",
-        with = "::buffa::json_helpers::bytes",
-        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
-    )]
-    pub tree: ::buffa::alloc::vec::Vec<u8>,
-    /// Totals over everything inside it.
-    ///
-    /// Field 2: `rollup`
-    #[serde(
-        rename = "rollup",
-        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
-    )]
-    pub rollup: ::buffa::MessageField<Rollup, ::buffa::Inline<Rollup>>,
-    #[serde(skip)]
-    #[doc(hidden)]
-    pub __buffa_unknown_fields: ::buffa::UnknownFields,
-}
-impl ::core::fmt::Debug for Dir {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("Dir")
-            .field("tree", &self.tree)
-            .field("rollup", &self.rollup)
-            .finish()
-    }
-}
-impl Dir {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
-    ///
-    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Dir";
-}
-::buffa::impl_default_instance!(Dir);
-impl ::buffa::MessageName for Dir {
-    const PACKAGE: &'static str = "urd.repo.v1";
-    const NAME: &'static str = "Dir";
-    const FULL_NAME: &'static str = "urd.repo.v1.Dir";
-    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Dir";
-}
-impl ::buffa::Message for Dir {
-    /// Returns the total encoded size in bytes.
-    ///
-    /// Accumulates in `u64` (which cannot overflow for in-memory
-    /// data) and saturates to `u32` at return, so a message whose
-    /// encoded size exceeds the 2 GiB protobuf limit yields a value
-    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
-    /// points reject, never a silently wrapped size.
-    #[allow(clippy::let_and_return)]
-    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        let mut size = 0u64;
-        if !self.tree.is_empty() {
-            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.tree) as u64;
-        }
-        if self.rollup.is_set() {
-            let __slot = __cache.reserve();
-            let inner_size = self.rollup.compute_size(__cache);
-            __cache.set(__slot, inner_size);
-            size
-                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
-                    + inner_size as u64;
-        }
-        size += self.__buffa_unknown_fields.encoded_len() as u64;
-        ::buffa::saturate_size(size)
-    }
-    fn write_to(
-        &self,
-        __cache: &mut ::buffa::SizeCache,
-        buf: &mut impl ::buffa::EncodeSink,
-    ) {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        if !self.tree.is_empty() {
-            ::buffa::types::put_shared_bytes_field(1u32, &self.tree, buf);
-        }
-        if self.rollup.is_set() {
-            ::buffa::types::put_len_delimited_header(
-                2u32,
-                u64::from(__cache.consume_next()),
-                buf,
-            );
-            self.rollup.write_to(__cache, buf);
-        }
-        self.__buffa_unknown_fields.write_to(buf);
-    }
-    fn merge_field(
-        &mut self,
-        tag: ::buffa::encoding::Tag,
-        buf: &mut impl ::buffa::bytes::Buf,
-        ctx: ::buffa::DecodeContext<'_>,
-    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
-        #[allow(unused_imports)]
-        use ::buffa::bytes::Buf as _;
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                ::buffa::types::merge_bytes(&mut self.tree, buf)?;
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                ::buffa::Message::merge_length_delimited(
-                    self.rollup.get_or_insert_default(),
-                    buf,
-                    ctx,
-                )?;
-            }
-            _ => {
-                self.__buffa_unknown_fields
-                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
-            }
-        }
-        ::core::result::Result::Ok(())
-    }
-    fn clear(&mut self) {
-        self.tree.clear();
-        self.rollup = ::buffa::MessageField::none();
-        self.__buffa_unknown_fields.clear();
-    }
-}
-impl ::buffa::ExtensionSet for Dir {
-    const PROTO_FQN: &'static str = "urd.repo.v1.Dir";
-    fn unknown_fields(&self) -> &::buffa::UnknownFields {
-        &self.__buffa_unknown_fields
-    }
-    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
-        &mut self.__buffa_unknown_fields
-    }
-}
-impl ::buffa::json_helpers::ProtoElemJson for Dir {
-    fn serialize_proto_json<S: ::serde::Serializer>(
-        v: &Self,
-        s: S,
-    ) -> ::core::result::Result<S::Ok, S::Error> {
-        ::serde::Serialize::serialize(v, s)
-    }
-    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
-        d: D,
-    ) -> ::core::result::Result<Self, D::Error> {
-        <Self as ::serde::Deserialize>::deserialize(d)
-    }
-}
-#[doc(hidden)]
-pub const __DIR_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
-    type_url: "type.googleapis.com/urd.repo.v1.Dir",
-    to_json: ::buffa::type_registry::any_to_json::<Dir>,
-    from_json: ::buffa::type_registry::any_from_json::<Dir>,
-    is_wkt: false,
-};
-/// An entry of a tree: a file or a directory.
-#[derive(Clone, PartialEq, Default)]
-#[derive(::serde::Serialize)]
-#[serde(default)]
-pub struct Entry {
-    #[serde(flatten)]
-    pub entry: ::core::option::Option<__buffa::oneof::entry::Entry>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for Entry {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("Entry").field("entry", &self.entry).finish()
+        f.debug_struct("Entry")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .field("size", &self.size)
+            .field("files", &self.files)
+            .field("dirs", &self.dirs)
+            .finish()
     }
 }
 impl Entry {
@@ -2949,320 +2833,37 @@ impl ::buffa::Message for Entry {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        let mut size = 0u64;
-        if let ::core::option::Option::Some(ref v) = self.entry {
-            match v {
-                __buffa::oneof::entry::Entry::File(x) => {
-                    let __slot = __cache.reserve();
-                    let inner = x.compute_size(__cache);
-                    __cache.set(__slot, inner);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                            + inner as u64;
-                }
-                __buffa::oneof::entry::Entry::Dir(x) => {
-                    let __slot = __cache.reserve();
-                    let inner = x.compute_size(__cache);
-                    __cache.set(__slot, inner);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                            + inner as u64;
-                }
-            }
-        }
-        size += self.__buffa_unknown_fields.encoded_len() as u64;
-        ::buffa::saturate_size(size)
-    }
-    fn write_to(
-        &self,
-        __cache: &mut ::buffa::SizeCache,
-        buf: &mut impl ::buffa::EncodeSink,
-    ) {
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        if let ::core::option::Option::Some(ref v) = self.entry {
-            match v {
-                __buffa::oneof::entry::Entry::File(x) => {
-                    ::buffa::types::put_len_delimited_header(
-                        1u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    x.write_to(__cache, buf);
-                }
-                __buffa::oneof::entry::Entry::Dir(x) => {
-                    ::buffa::types::put_len_delimited_header(
-                        2u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    x.write_to(__cache, buf);
-                }
-            }
-        }
-        self.__buffa_unknown_fields.write_to(buf);
-    }
-    fn merge_field(
-        &mut self,
-        tag: ::buffa::encoding::Tag,
-        buf: &mut impl ::buffa::bytes::Buf,
-        ctx: ::buffa::DecodeContext<'_>,
-    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
-        #[allow(unused_imports)]
-        use ::buffa::bytes::Buf as _;
-        #[allow(unused_imports)]
-        use ::buffa::Enumeration as _;
-        match tag.field_number() {
-            1u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                if let ::core::option::Option::Some(
-                    __buffa::oneof::entry::Entry::File(ref mut existing),
-                ) = self.entry
-                {
-                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
-                } else {
-                    let mut val = ::core::default::Default::default();
-                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
-                    self.entry = ::core::option::Option::Some(
-                        __buffa::oneof::entry::Entry::File(
-                            ::buffa::alloc::boxed::Box::new(val),
-                        ),
-                    );
-                }
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                if let ::core::option::Option::Some(
-                    __buffa::oneof::entry::Entry::Dir(ref mut existing),
-                ) = self.entry
-                {
-                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
-                } else {
-                    let mut val = ::core::default::Default::default();
-                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
-                    self.entry = ::core::option::Option::Some(
-                        __buffa::oneof::entry::Entry::Dir(
-                            ::buffa::alloc::boxed::Box::new(val),
-                        ),
-                    );
-                }
-            }
-            _ => {
-                self.__buffa_unknown_fields
-                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
-            }
-        }
-        ::core::result::Result::Ok(())
-    }
-    fn clear(&mut self) {
-        self.entry = ::core::option::Option::None;
-        self.__buffa_unknown_fields.clear();
-    }
-}
-impl ::buffa::ExtensionSet for Entry {
-    const PROTO_FQN: &'static str = "urd.repo.v1.Entry";
-    fn unknown_fields(&self) -> &::buffa::UnknownFields {
-        &self.__buffa_unknown_fields
-    }
-    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
-        &mut self.__buffa_unknown_fields
-    }
-}
-impl<'de> ::serde::Deserialize<'de> for Entry {
-    fn deserialize<D: ::serde::Deserializer<'de>>(
-        d: D,
-    ) -> ::core::result::Result<Self, D::Error> {
-        struct _V;
-        impl<'de> ::serde::de::Visitor<'de> for _V {
-            type Value = Entry;
-            fn expecting(
-                &self,
-                f: &mut ::core::fmt::Formatter<'_>,
-            ) -> ::core::fmt::Result {
-                f.write_str("struct Entry")
-            }
-            #[allow(clippy::field_reassign_with_default)]
-            fn visit_map<A: ::serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> ::core::result::Result<Entry, A::Error> {
-                let mut __oneof_entry: ::core::option::Option<
-                    __buffa::oneof::entry::Entry,
-                > = None;
-                while let Some(key) = map.next_key::<::buffa::alloc::string::String>()? {
-                    match key.as_str() {
-                        "file" => {
-                            let v: ::core::option::Option<File> = map
-                                .next_value_seed(
-                                    ::buffa::json_helpers::NullableDeserializeSeed(
-                                        ::buffa::json_helpers::DefaultDeserializeSeed::<File>::new(),
-                                    ),
-                                )?;
-                            if let Some(v) = v {
-                                if __oneof_entry.is_some() {
-                                    return Err(
-                                        ::serde::de::Error::custom(
-                                            "multiple oneof fields set for 'entry'",
-                                        ),
-                                    );
-                                }
-                                __oneof_entry = Some(
-                                    __buffa::oneof::entry::Entry::File(
-                                        ::buffa::alloc::boxed::Box::new(v),
-                                    ),
-                                );
-                            }
-                        }
-                        "dir" => {
-                            let v: ::core::option::Option<Dir> = map
-                                .next_value_seed(
-                                    ::buffa::json_helpers::NullableDeserializeSeed(
-                                        ::buffa::json_helpers::DefaultDeserializeSeed::<Dir>::new(),
-                                    ),
-                                )?;
-                            if let Some(v) = v {
-                                if __oneof_entry.is_some() {
-                                    return Err(
-                                        ::serde::de::Error::custom(
-                                            "multiple oneof fields set for 'entry'",
-                                        ),
-                                    );
-                                }
-                                __oneof_entry = Some(
-                                    __buffa::oneof::entry::Entry::Dir(
-                                        ::buffa::alloc::boxed::Box::new(v),
-                                    ),
-                                );
-                            }
-                        }
-                        _ => {
-                            map.next_value::<::serde::de::IgnoredAny>()?;
-                        }
-                    }
-                }
-                let mut __r = <Entry as ::core::default::Default>::default();
-                __r.entry = __oneof_entry;
-                Ok(__r)
-            }
-        }
-        d.deserialize_map(_V)
-    }
-}
-impl ::buffa::json_helpers::ProtoElemJson for Entry {
-    fn serialize_proto_json<S: ::serde::Serializer>(
-        v: &Self,
-        s: S,
-    ) -> ::core::result::Result<S::Ok, S::Error> {
-        ::serde::Serialize::serialize(v, s)
-    }
-    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
-        d: D,
-    ) -> ::core::result::Result<Self, D::Error> {
-        <Self as ::serde::Deserialize>::deserialize(d)
-    }
-}
-#[doc(hidden)]
-pub const __ENTRY_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
-    type_url: "type.googleapis.com/urd.repo.v1.Entry",
-    to_json: ::buffa::type_registry::any_to_json::<Entry>,
-    from_json: ::buffa::type_registry::any_from_json::<Entry>,
-    is_wkt: false,
-};
-pub mod entry {
-    #[allow(unused_imports)]
-    use super::*;
-    #[doc(inline)]
-    pub use super::__buffa::oneof::entry::Entry;
-    #[doc(inline)]
-    pub use super::__buffa::view::oneof::entry::Entry as EntryView;
-}
-/// An entry with its name.
-#[derive(Clone, PartialEq, Default)]
-#[derive(::serde::Serialize, ::serde::Deserialize)]
-#[serde(default)]
-pub struct NamedEntry {
-    /// The name.
-    ///
-    /// Field 1: `name`
-    #[serde(
-        rename = "name",
-        with = "::buffa::json_helpers::proto_string",
-        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
-    )]
-    pub name: ::buffa::alloc::string::String,
-    /// The entry.
-    ///
-    /// Field 2: `entry`
-    #[serde(
-        rename = "entry",
-        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
-    )]
-    pub entry: ::buffa::MessageField<Entry, ::buffa::Inline<Entry>>,
-    #[serde(skip)]
-    #[doc(hidden)]
-    pub __buffa_unknown_fields: ::buffa::UnknownFields,
-}
-impl ::core::fmt::Debug for NamedEntry {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("NamedEntry")
-            .field("name", &self.name)
-            .field("entry", &self.entry)
-            .finish()
-    }
-}
-impl NamedEntry {
-    /// Protobuf type URL for this message, for use with `Any::pack` and
-    /// `Any::unpack_if`.
-    ///
-    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
-    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.NamedEntry";
-}
-::buffa::impl_default_instance!(NamedEntry);
-impl ::buffa::MessageName for NamedEntry {
-    const PACKAGE: &'static str = "urd.repo.v1";
-    const NAME: &'static str = "NamedEntry";
-    const FULL_NAME: &'static str = "urd.repo.v1.NamedEntry";
-    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.NamedEntry";
-}
-impl ::buffa::Message for NamedEntry {
-    /// Returns the total encoded size in bytes.
-    ///
-    /// Accumulates in `u64` (which cannot overflow for in-memory
-    /// data) and saturates to `u32` at return, so a message whose
-    /// encoded size exceeds the 2 GiB protobuf limit yields a value
-    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
-    /// points reject, never a silently wrapped size.
-    #[allow(clippy::let_and_return)]
-    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
         if !self.name.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
         }
-        if self.entry.is_set() {
-            let __slot = __cache.reserve();
-            let inner_size = self.entry.compute_size(__cache);
-            __cache.set(__slot, inner_size);
-            size
-                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
-                    + inner_size as u64;
+        {
+            let val = self.kind.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if !self.id.is_empty() {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.id) as u64;
+        }
+        if self.size != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.size) as u64;
+        }
+        if self.files != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.files) as u64;
+        }
+        if self.dirs != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.dirs) as u64;
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        __cache: &mut ::buffa::SizeCache,
+        _cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -3270,13 +2871,23 @@ impl ::buffa::Message for NamedEntry {
         if !self.name.is_empty() {
             ::buffa::types::put_string_field(1u32, &self.name, buf);
         }
-        if self.entry.is_set() {
-            ::buffa::types::put_len_delimited_header(
-                2u32,
-                u64::from(__cache.consume_next()),
-                buf,
-            );
-            self.entry.write_to(__cache, buf);
+        {
+            let val = self.kind.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(2u32, val, buf);
+            }
+        }
+        if !self.id.is_empty() {
+            ::buffa::types::put_shared_bytes_field(3u32, &self.id, buf);
+        }
+        if self.size != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.size, buf);
+        }
+        if self.files != 0u64 {
+            ::buffa::types::put_uint64_field(5u32, self.files, buf);
+        }
+        if self.dirs != 0u64 {
+            ::buffa::types::put_uint64_field(6u32, self.dirs, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -3301,13 +2912,37 @@ impl ::buffa::Message for NamedEntry {
             2u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.kind = ::buffa::EnumValue::from(::buffa::types::decode_int32(buf)?);
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
-                ::buffa::Message::merge_length_delimited(
-                    self.entry.get_or_insert_default(),
-                    buf,
-                    ctx,
+                ::buffa::types::merge_bytes(&mut self.id, buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
                 )?;
+                self.size = ::buffa::types::decode_uint64(buf)?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.files = ::buffa::types::decode_uint64(buf)?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.dirs = ::buffa::types::decode_uint64(buf)?;
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -3318,12 +2953,16 @@ impl ::buffa::Message for NamedEntry {
     }
     fn clear(&mut self) {
         self.name.clear();
-        self.entry = ::buffa::MessageField::none();
+        self.kind = ::buffa::EnumValue::from(0);
+        self.id.clear();
+        self.size = 0u64;
+        self.files = 0u64;
+        self.dirs = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }
-impl ::buffa::ExtensionSet for NamedEntry {
-    const PROTO_FQN: &'static str = "urd.repo.v1.NamedEntry";
+impl ::buffa::ExtensionSet for Entry {
+    const PROTO_FQN: &'static str = "urd.repo.v1.Entry";
     fn unknown_fields(&self) -> &::buffa::UnknownFields {
         &self.__buffa_unknown_fields
     }
@@ -3331,7 +2970,7 @@ impl ::buffa::ExtensionSet for NamedEntry {
         &mut self.__buffa_unknown_fields
     }
 }
-impl ::buffa::json_helpers::ProtoElemJson for NamedEntry {
+impl ::buffa::json_helpers::ProtoElemJson for Entry {
     fn serialize_proto_json<S: ::serde::Serializer>(
         v: &Self,
         s: S,
@@ -3345,10 +2984,10 @@ impl ::buffa::json_helpers::ProtoElemJson for NamedEntry {
     }
 }
 #[doc(hidden)]
-pub const __NAMED_ENTRY_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
-    type_url: "type.googleapis.com/urd.repo.v1.NamedEntry",
-    to_json: ::buffa::type_registry::any_to_json::<NamedEntry>,
-    from_json: ::buffa::type_registry::any_from_json::<NamedEntry>,
+pub const __ENTRY_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.repo.v1.Entry",
+    to_json: ::buffa::type_registry::any_to_json::<Entry>,
+    from_json: ::buffa::type_registry::any_from_json::<Entry>,
     is_wkt: false,
 };
 /// A page of the entries of a directory.
@@ -3364,7 +3003,7 @@ pub struct Listing {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
-    pub entries: ::buffa::alloc::vec::Vec<NamedEntry>,
+    pub entries: ::buffa::alloc::vec::Vec<Entry>,
     /// Whether more entries follow the last one.
     ///
     /// Field 2: `more`
@@ -21783,671 +21422,37 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// Totals over everything inside a directory, at any depth.
-        #[derive(Clone, Debug, Default)]
-        pub struct RollupView<'a> {
-            /// The number of files.
-            ///
-            /// Field 1: `files`
-            pub files: u64,
-            /// The number of directories, not counting the directory itself.
-            ///
-            /// Field 2: `dirs`
-            pub dirs: u64,
-            /// The total size of the files, in bytes.
-            ///
-            /// Field 3: `bytes`
-            pub bytes: u64,
-            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
-        }
-        impl<'a> ::buffa::MessageView<'a> for RollupView<'a> {
-            type Owned = super::super::Rollup;
-            fn decode_view(
-                buf: &'a [u8],
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                let __limit = ::core::cell::Cell::new(
-                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
-                );
-                let __elem = ::core::cell::Cell::new(
-                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
-                );
-                <Self as ::buffa::MessageView>::decode_view_ctx(
-                    buf,
-                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
-                        .with_element_memory(&__elem),
-                )
-            }
-            fn decode_view_with_ctx(
-                buf: &'a [u8],
-                ctx: ::buffa::DecodeContext<'_>,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
-            }
-            #[inline]
-            fn merge_view_field(
-                &mut self,
-                tag: ::buffa::encoding::Tag,
-                cur: &'a [u8],
-                before_tag: &'a [u8],
-                ctx: ::buffa::DecodeContext<'_>,
-            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
-                let _ = ctx;
-                #[allow(unused_variables)]
-                let view = self;
-                let mut cur = cur;
-                match tag.field_number() {
-                    1u32 => {
-                        ::buffa::encoding::check_wire_type(
-                            tag,
-                            ::buffa::encoding::WireType::Varint,
-                        )?;
-                        view.files = ::buffa::types::decode_uint64(&mut cur)?;
-                    }
-                    2u32 => {
-                        ::buffa::encoding::check_wire_type(
-                            tag,
-                            ::buffa::encoding::WireType::Varint,
-                        )?;
-                        view.dirs = ::buffa::types::decode_uint64(&mut cur)?;
-                    }
-                    3u32 => {
-                        ::buffa::encoding::check_wire_type(
-                            tag,
-                            ::buffa::encoding::WireType::Varint,
-                        )?;
-                        view.bytes = ::buffa::types::decode_uint64(&mut cur)?;
-                    }
-                    _ => {
-                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
-                        let span_len = before_tag.len() - cur.len();
-                        view.__buffa_unknown_fields
-                            .push_record(before_tag, span_len, ctx)?;
-                    }
-                }
-                ::core::result::Result::Ok(cur)
-            }
-            fn to_owned_message(
-                &self,
-            ) -> ::core::result::Result<super::super::Rollup, ::buffa::DecodeError> {
-                self.to_owned_from_source(None)
-            }
-            #[allow(clippy::useless_conversion, clippy::needless_update)]
-            fn to_owned_from_source(
-                &self,
-                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
-            ) -> ::core::result::Result<super::super::Rollup, ::buffa::DecodeError> {
-                #[allow(unused_imports)]
-                use ::buffa::alloc::string::ToString as _;
-                let _ = __buffa_src;
-                ::core::result::Result::Ok(super::super::Rollup {
-                    files: self.files,
-                    dirs: self.dirs,
-                    bytes: self.bytes,
-                    __buffa_unknown_fields: self
-                        .__buffa_unknown_fields
-                        .to_owned()?
-                        .into(),
-                    ..::core::default::Default::default()
-                })
-            }
-        }
-        impl<'a> ::buffa::ViewEncode<'a> for RollupView<'a> {
-            #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
-                #[allow(unused_imports)]
-                use ::buffa::Enumeration as _;
-                let mut size = 0u64;
-                if self.files != 0u64 {
-                    size += 1u64 + ::buffa::types::uint64_encoded_len(self.files) as u64;
-                }
-                if self.dirs != 0u64 {
-                    size += 1u64 + ::buffa::types::uint64_encoded_len(self.dirs) as u64;
-                }
-                if self.bytes != 0u64 {
-                    size += 1u64 + ::buffa::types::uint64_encoded_len(self.bytes) as u64;
-                }
-                size += self.__buffa_unknown_fields.encoded_len() as u64;
-                ::buffa::saturate_size(size)
-            }
-            #[allow(clippy::needless_borrow)]
-            fn write_to(
-                &self,
-                _cache: &mut ::buffa::SizeCache,
-                buf: &mut impl ::buffa::EncodeSink,
-            ) {
-                #[allow(unused_imports)]
-                use ::buffa::Enumeration as _;
-                if self.files != 0u64 {
-                    ::buffa::types::put_uint64_field(1u32, self.files, buf);
-                }
-                if self.dirs != 0u64 {
-                    ::buffa::types::put_uint64_field(2u32, self.dirs, buf);
-                }
-                if self.bytes != 0u64 {
-                    ::buffa::types::put_uint64_field(3u32, self.bytes, buf);
-                }
-                self.__buffa_unknown_fields.write_to(buf);
-            }
-        }
-        /// Serializes this view as protobuf JSON.
-        ///
-        /// Implicit-presence fields with default values are omitted, `required`
-        /// fields are always emitted, explicit-presence (`optional`) fields are
-        /// emitted only when set, bytes fields are base64-encoded, and enum
-        /// values are their proto name strings.
-        ///
-        /// This impl uses `serialize_map(None)` because the number of emitted
-        /// fields depends on default-omission rules; serializers that require
-        /// known map lengths (e.g. `bincode`) will return a runtime error.
-        /// Use the owned message type for those formats.
-        impl<'__a> ::serde::Serialize for RollupView<'__a> {
-            fn serialize<__S: ::serde::Serializer>(
-                &self,
-                __s: __S,
-            ) -> ::core::result::Result<__S::Ok, __S::Error> {
-                use ::serde::ser::SerializeMap as _;
-                let mut __map = __s.serialize_map(::core::option::Option::None)?;
-                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.files) {
-                    __map
-                        .serialize_entry(
-                            "files",
-                            &::buffa::json_helpers::ProtoJson(&self.files),
-                        )?;
-                }
-                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.dirs) {
-                    __map
-                        .serialize_entry(
-                            "dirs",
-                            &::buffa::json_helpers::ProtoJson(&self.dirs),
-                        )?;
-                }
-                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.bytes) {
-                    __map
-                        .serialize_entry(
-                            "bytes",
-                            &::buffa::json_helpers::ProtoJson(&self.bytes),
-                        )?;
-                }
-                __map.end()
-            }
-        }
-        impl<'a> ::buffa::MessageName for RollupView<'a> {
-            const PACKAGE: &'static str = "urd.repo.v1";
-            const NAME: &'static str = "Rollup";
-            const FULL_NAME: &'static str = "urd.repo.v1.Rollup";
-            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Rollup";
-        }
-        ::buffa::impl_default_view_instance!(RollupView);
-        ::buffa::impl_view_reborrow!(RollupView);
-        /** Self-contained, `'static` owned view of a `Rollup` message.
-
- Wraps [`::buffa::OwnedView`]`<`[`RollupView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
-
- Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`RollupView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
-        #[derive(Clone, Debug)]
-        pub struct RollupOwnedView(::buffa::OwnedView<RollupView<'static>>);
-        impl RollupOwnedView {
-            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
-            ///
-            /// The view borrows directly from the buffer's data; the buffer is
-            /// retained inside the returned handle.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
-            /// protobuf data.
-            pub fn decode(
-                bytes: ::buffa::bytes::Bytes,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                ::core::result::Result::Ok(
-                    RollupOwnedView(::buffa::OwnedView::decode(bytes)?),
-                )
-            }
-            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
-            /// max message size).
-            ///
-            /// # Errors
-            ///
-            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
-            /// exceeds the configured limits.
-            pub fn decode_with_options(
-                bytes: ::buffa::bytes::Bytes,
-                opts: &::buffa::DecodeOptions,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                ::core::result::Result::Ok(
-                    RollupOwnedView(
-                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
-                    ),
-                )
-            }
-            /// Build from an owned message via an encode → decode round-trip.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
-            /// message's encoded size exceeds the 2 GiB protobuf limit, or
-            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
-            /// somehow invalid (should not happen for well-formed messages).
-            pub fn from_owned(
-                msg: &super::super::Rollup,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                ::core::result::Result::Ok(
-                    RollupOwnedView(::buffa::OwnedView::from_owned(msg)?),
-                )
-            }
-            /// Borrow the full [`RollupView`] with its lifetime tied to `&self`.
-            #[must_use]
-            pub fn view(&self) -> &RollupView<'_> {
-                self.0.reborrow()
-            }
-            /// Convert to the owned message type.
-            ///
-            /// Infallible: this type's constructors wire-decode their
-            /// buffer, and a view produced by wire decoding always
-            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
-            /// whose contract also governs handles converted from a raw
-            /// [`::buffa::OwnedView`].
-            #[must_use]
-            pub fn to_owned_message(&self) -> super::super::Rollup {
-                self.0.to_owned_message()
-            }
-            /// The underlying bytes buffer.
-            #[must_use]
-            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
-                self.0.bytes()
-            }
-            /// Consume the handle, returning the underlying bytes buffer.
-            #[must_use]
-            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
-                self.0.into_bytes()
-            }
-            /// The number of files.
-            ///
-            /// Field 1: `files`
-            #[must_use]
-            pub fn files(&self) -> u64 {
-                self.0.reborrow().files
-            }
-            /// The number of directories, not counting the directory itself.
-            ///
-            /// Field 2: `dirs`
-            #[must_use]
-            pub fn dirs(&self) -> u64 {
-                self.0.reborrow().dirs
-            }
-        }
-        impl ::core::convert::From<::buffa::OwnedView<RollupView<'static>>>
-        for RollupOwnedView {
-            fn from(inner: ::buffa::OwnedView<RollupView<'static>>) -> Self {
-                RollupOwnedView(inner)
-            }
-        }
-        impl ::core::convert::From<RollupOwnedView>
-        for ::buffa::OwnedView<RollupView<'static>> {
-            fn from(wrapper: RollupOwnedView) -> Self {
-                wrapper.0
-            }
-        }
-        impl ::core::convert::AsRef<::buffa::OwnedView<RollupView<'static>>>
-        for RollupOwnedView {
-            fn as_ref(&self) -> &::buffa::OwnedView<RollupView<'static>> {
-                &self.0
-            }
-        }
-        impl ::buffa::HasMessageView for super::super::Rollup {
-            type View<'a> = RollupView<'a>;
-            type ViewHandle = RollupOwnedView;
-        }
-        impl ::serde::Serialize for RollupOwnedView {
-            fn serialize<__S: ::serde::Serializer>(
-                &self,
-                __s: __S,
-            ) -> ::core::result::Result<__S::Ok, __S::Error> {
-                ::serde::Serialize::serialize(&self.0, __s)
-            }
-        }
-        /// A subdirectory of a tree.
-        #[derive(Clone, Debug, Default)]
-        pub struct DirView<'a> {
-            /// Its tree.
-            ///
-            /// Field 1: `tree`
-            pub tree: &'a [u8],
-            /// Totals over everything inside it.
-            ///
-            /// Field 2: `rollup`
-            pub rollup: ::buffa::MessageFieldView<
-                super::super::__buffa::view::RollupView<'a>,
-            >,
-            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
-        }
-        impl<'a> ::buffa::MessageView<'a> for DirView<'a> {
-            type Owned = super::super::Dir;
-            fn decode_view(
-                buf: &'a [u8],
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                let __limit = ::core::cell::Cell::new(
-                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
-                );
-                let __elem = ::core::cell::Cell::new(
-                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
-                );
-                <Self as ::buffa::MessageView>::decode_view_ctx(
-                    buf,
-                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
-                        .with_element_memory(&__elem),
-                )
-            }
-            fn decode_view_with_ctx(
-                buf: &'a [u8],
-                ctx: ::buffa::DecodeContext<'_>,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
-            }
-            #[inline]
-            fn merge_view_field(
-                &mut self,
-                tag: ::buffa::encoding::Tag,
-                cur: &'a [u8],
-                before_tag: &'a [u8],
-                ctx: ::buffa::DecodeContext<'_>,
-            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
-                let _ = ctx;
-                #[allow(unused_variables)]
-                let view = self;
-                let mut cur = cur;
-                match tag.field_number() {
-                    1u32 => {
-                        ::buffa::encoding::check_wire_type(
-                            tag,
-                            ::buffa::encoding::WireType::LengthDelimited,
-                        )?;
-                        view.tree = ::buffa::types::borrow_bytes(&mut cur)?;
-                    }
-                    2u32 => {
-                        ::buffa::encoding::check_wire_type(
-                            tag,
-                            ::buffa::encoding::WireType::LengthDelimited,
-                        )?;
-                        let __sub_ctx = ctx.descend()?;
-                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
-                        match view.rollup.as_mut() {
-                            Some(existing) => {
-                                ::buffa::MessageView::merge_into_view(
-                                    existing,
-                                    sub,
-                                    __sub_ctx,
-                                )?
-                            }
-                            None => {
-                                view.rollup = ::buffa::MessageFieldView::set(
-                                    <super::super::__buffa::view::RollupView as ::buffa::MessageView>::decode_view_ctx(
-                                        sub,
-                                        __sub_ctx,
-                                    )?,
-                                );
-                            }
-                        }
-                    }
-                    _ => {
-                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
-                        let span_len = before_tag.len() - cur.len();
-                        view.__buffa_unknown_fields
-                            .push_record(before_tag, span_len, ctx)?;
-                    }
-                }
-                ::core::result::Result::Ok(cur)
-            }
-            fn to_owned_message(
-                &self,
-            ) -> ::core::result::Result<super::super::Dir, ::buffa::DecodeError> {
-                self.to_owned_from_source(None)
-            }
-            #[allow(clippy::useless_conversion, clippy::needless_update)]
-            fn to_owned_from_source(
-                &self,
-                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
-            ) -> ::core::result::Result<super::super::Dir, ::buffa::DecodeError> {
-                #[allow(unused_imports)]
-                use ::buffa::alloc::string::ToString as _;
-                let _ = __buffa_src;
-                ::core::result::Result::Ok(super::super::Dir {
-                    tree: (self.tree).to_vec(),
-                    rollup: match self.rollup.as_option() {
-                        Some(v) => {
-                            ::buffa::MessageField::<
-                                super::super::Rollup,
-                                ::buffa::Inline<super::super::Rollup>,
-                            >::some(v.to_owned_from_source(__buffa_src)?)
-                        }
-                        None => ::buffa::MessageField::none(),
-                    },
-                    __buffa_unknown_fields: self
-                        .__buffa_unknown_fields
-                        .to_owned()?
-                        .into(),
-                    ..::core::default::Default::default()
-                })
-            }
-        }
-        impl<'a> ::buffa::ViewEncode<'a> for DirView<'a> {
-            #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
-                #[allow(unused_imports)]
-                use ::buffa::Enumeration as _;
-                let mut size = 0u64;
-                if !self.tree.is_empty() {
-                    size += 1u64 + ::buffa::types::bytes_encoded_len(&self.tree) as u64;
-                }
-                if self.rollup.is_set() {
-                    let __slot = __cache.reserve();
-                    let inner_size = self.rollup.compute_size(__cache);
-                    __cache.set(__slot, inner_size);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
-                            + inner_size as u64;
-                }
-                size += self.__buffa_unknown_fields.encoded_len() as u64;
-                ::buffa::saturate_size(size)
-            }
-            #[allow(clippy::needless_borrow)]
-            fn write_to(
-                &self,
-                __cache: &mut ::buffa::SizeCache,
-                buf: &mut impl ::buffa::EncodeSink,
-            ) {
-                #[allow(unused_imports)]
-                use ::buffa::Enumeration as _;
-                if !self.tree.is_empty() {
-                    ::buffa::types::put_shared_bytes_field(1u32, &self.tree, buf);
-                }
-                if self.rollup.is_set() {
-                    ::buffa::types::put_len_delimited_header(
-                        2u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    self.rollup.write_to(__cache, buf);
-                }
-                self.__buffa_unknown_fields.write_to(buf);
-            }
-        }
-        /// Serializes this view as protobuf JSON.
-        ///
-        /// Implicit-presence fields with default values are omitted, `required`
-        /// fields are always emitted, explicit-presence (`optional`) fields are
-        /// emitted only when set, bytes fields are base64-encoded, and enum
-        /// values are their proto name strings.
-        ///
-        /// This impl uses `serialize_map(None)` because the number of emitted
-        /// fields depends on default-omission rules; serializers that require
-        /// known map lengths (e.g. `bincode`) will return a runtime error.
-        /// Use the owned message type for those formats.
-        impl<'__a> ::serde::Serialize for DirView<'__a> {
-            fn serialize<__S: ::serde::Serializer>(
-                &self,
-                __s: __S,
-            ) -> ::core::result::Result<__S::Ok, __S::Error> {
-                use ::serde::ser::SerializeMap as _;
-                let mut __map = __s.serialize_map(::core::option::Option::None)?;
-                if !::buffa::json_helpers::skip_if::is_empty_bytes(self.tree) {
-                    __map
-                        .serialize_entry(
-                            "tree",
-                            &::buffa::json_helpers::BytesJson(self.tree),
-                        )?;
-                }
-                {
-                    if let ::core::option::Option::Some(__v) = self.rollup.as_option() {
-                        __map.serialize_entry("rollup", __v)?;
-                    }
-                }
-                __map.end()
-            }
-        }
-        impl<'a> ::buffa::MessageName for DirView<'a> {
-            const PACKAGE: &'static str = "urd.repo.v1";
-            const NAME: &'static str = "Dir";
-            const FULL_NAME: &'static str = "urd.repo.v1.Dir";
-            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.Dir";
-        }
-        ::buffa::impl_default_view_instance!(DirView);
-        ::buffa::impl_view_reborrow!(DirView);
-        /** Self-contained, `'static` owned view of a `Dir` message.
-
- Wraps [`::buffa::OwnedView`]`<`[`DirView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
-
- Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`DirView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
-        #[derive(Clone, Debug)]
-        pub struct DirOwnedView(::buffa::OwnedView<DirView<'static>>);
-        impl DirOwnedView {
-            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
-            ///
-            /// The view borrows directly from the buffer's data; the buffer is
-            /// retained inside the returned handle.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
-            /// protobuf data.
-            pub fn decode(
-                bytes: ::buffa::bytes::Bytes,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                ::core::result::Result::Ok(
-                    DirOwnedView(::buffa::OwnedView::decode(bytes)?),
-                )
-            }
-            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
-            /// max message size).
-            ///
-            /// # Errors
-            ///
-            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
-            /// exceeds the configured limits.
-            pub fn decode_with_options(
-                bytes: ::buffa::bytes::Bytes,
-                opts: &::buffa::DecodeOptions,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                ::core::result::Result::Ok(
-                    DirOwnedView(::buffa::OwnedView::decode_with_options(bytes, opts)?),
-                )
-            }
-            /// Build from an owned message via an encode → decode round-trip.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
-            /// message's encoded size exceeds the 2 GiB protobuf limit, or
-            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
-            /// somehow invalid (should not happen for well-formed messages).
-            pub fn from_owned(
-                msg: &super::super::Dir,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                ::core::result::Result::Ok(
-                    DirOwnedView(::buffa::OwnedView::from_owned(msg)?),
-                )
-            }
-            /// Borrow the full [`DirView`] with its lifetime tied to `&self`.
-            #[must_use]
-            pub fn view(&self) -> &DirView<'_> {
-                self.0.reborrow()
-            }
-            /// Convert to the owned message type.
-            ///
-            /// Infallible: this type's constructors wire-decode their
-            /// buffer, and a view produced by wire decoding always
-            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
-            /// whose contract also governs handles converted from a raw
-            /// [`::buffa::OwnedView`].
-            #[must_use]
-            pub fn to_owned_message(&self) -> super::super::Dir {
-                self.0.to_owned_message()
-            }
-            /// The underlying bytes buffer.
-            #[must_use]
-            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
-                self.0.bytes()
-            }
-            /// Consume the handle, returning the underlying bytes buffer.
-            #[must_use]
-            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
-                self.0.into_bytes()
-            }
-            /// Its tree.
-            ///
-            /// Field 1: `tree`
-            #[must_use]
-            pub fn tree(&self) -> &'_ [u8] {
-                self.0.reborrow().tree
-            }
-            /// Totals over everything inside it.
-            ///
-            /// Field 2: `rollup`
-            #[must_use]
-            pub fn rollup(
-                &self,
-            ) -> &::buffa::MessageFieldView<
-                super::super::__buffa::view::RollupView<'_>,
-            > {
-                &self.0.reborrow().rollup
-            }
-        }
-        impl ::core::convert::From<::buffa::OwnedView<DirView<'static>>>
-        for DirOwnedView {
-            fn from(inner: ::buffa::OwnedView<DirView<'static>>) -> Self {
-                DirOwnedView(inner)
-            }
-        }
-        impl ::core::convert::From<DirOwnedView>
-        for ::buffa::OwnedView<DirView<'static>> {
-            fn from(wrapper: DirOwnedView) -> Self {
-                wrapper.0
-            }
-        }
-        impl ::core::convert::AsRef<::buffa::OwnedView<DirView<'static>>>
-        for DirOwnedView {
-            fn as_ref(&self) -> &::buffa::OwnedView<DirView<'static>> {
-                &self.0
-            }
-        }
-        impl ::buffa::HasMessageView for super::super::Dir {
-            type View<'a> = DirView<'a>;
-            type ViewHandle = DirOwnedView;
-        }
-        impl ::serde::Serialize for DirOwnedView {
-            fn serialize<__S: ::serde::Serializer>(
-                &self,
-                __s: __S,
-            ) -> ::core::result::Result<__S::Ok, __S::Error> {
-                ::serde::Serialize::serialize(&self.0, __s)
-            }
-        }
-        /// An entry of a tree: a file or a directory.
+        /// An entry of a tree: a file or a directory, with its name. Its fields are all on one
+        /// level, with no message inside: a page of a directory holds up to a thousand entries,
+        /// and each message inside one would cost each of them an allocation to read.
         #[derive(Clone, Debug, Default)]
         pub struct EntryView<'a> {
-            pub entry: ::core::option::Option<
-                super::super::__buffa::view::oneof::entry::Entry<'a>,
-            >,
+            /// Its name: the last component of its path.
+            ///
+            /// Field 1: `name`
+            pub name: &'a str,
+            /// What it is.
+            ///
+            /// Field 2: `kind`
+            pub kind: ::buffa::EnumValue<super::super::EntryKind>,
+            /// A file's contents, or a directory's tree.
+            ///
+            /// Field 3: `id`
+            pub id: &'a [u8],
+            /// The size of a file's contents; for a directory, the total size of the files inside
+            /// it, at any depth. In bytes.
+            ///
+            /// Field 4: `size`
+            pub size: u64,
+            /// For a directory, the number of files inside it, at any depth; 0 for a file.
+            ///
+            /// Field 5: `files`
+            pub files: u64,
+            /// For a directory, the number of directories inside it, at any depth, not counting
+            /// itself; 0 for a file.
+            ///
+            /// Field 6: `dirs`
+            pub dirs: u64,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for EntryView<'a> {
@@ -22491,62 +21496,44 @@ pub mod __buffa {
                             tag,
                             ::buffa::encoding::WireType::LengthDelimited,
                         )?;
-                        let __sub_ctx = ctx.descend()?;
-                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
-                        if let Some(
-                            super::super::__buffa::view::oneof::entry::Entry::File(
-                                ref mut existing,
-                            ),
-                        ) = view.entry
-                        {
-                            ::buffa::MessageView::merge_into_view(
-                                &mut **existing,
-                                sub,
-                                __sub_ctx,
-                            )?;
-                        } else {
-                            view.entry = Some(
-                                super::super::__buffa::view::oneof::entry::Entry::File(
-                                    ::buffa::alloc::boxed::Box::new(
-                                        <super::super::__buffa::view::FileView as ::buffa::MessageView>::decode_view_ctx(
-                                            sub,
-                                            __sub_ctx,
-                                        )?,
-                                    ),
-                                ),
-                            );
-                        }
+                        view.name = ::buffa::types::borrow_str(&mut cur)?;
                     }
                     2u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.kind = ::buffa::EnumValue::from(
+                            ::buffa::types::decode_int32(&mut cur)?,
+                        );
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
                             ::buffa::encoding::WireType::LengthDelimited,
                         )?;
-                        let __sub_ctx = ctx.descend()?;
-                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
-                        if let Some(
-                            super::super::__buffa::view::oneof::entry::Entry::Dir(
-                                ref mut existing,
-                            ),
-                        ) = view.entry
-                        {
-                            ::buffa::MessageView::merge_into_view(
-                                &mut **existing,
-                                sub,
-                                __sub_ctx,
-                            )?;
-                        } else {
-                            view.entry = Some(
-                                super::super::__buffa::view::oneof::entry::Entry::Dir(
-                                    ::buffa::alloc::boxed::Box::new(
-                                        <super::super::__buffa::view::DirView as ::buffa::MessageView>::decode_view_ctx(
-                                            sub,
-                                            __sub_ctx,
-                                        )?,
-                                    ),
-                                ),
-                            );
-                        }
+                        view.id = ::buffa::types::borrow_bytes(&mut cur)?;
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.size = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.files = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.dirs = ::buffa::types::decode_uint64(&mut cur)?;
                     }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
@@ -22571,31 +21558,12 @@ pub mod __buffa {
                 use ::buffa::alloc::string::ToString as _;
                 let _ = __buffa_src;
                 ::core::result::Result::Ok(super::super::Entry {
-                    entry: match self.entry.as_ref() {
-                        ::core::option::Option::Some(v) => {
-                            ::core::option::Option::Some(
-                                match v {
-                                    super::super::__buffa::view::oneof::entry::Entry::File(
-                                        v,
-                                    ) => {
-                                        super::super::__buffa::oneof::entry::Entry::File(
-                                            ::buffa::alloc::boxed::Box::new(
-                                                v.to_owned_from_source(__buffa_src)?,
-                                            ),
-                                        )
-                                    }
-                                    super::super::__buffa::view::oneof::entry::Entry::Dir(v) => {
-                                        super::super::__buffa::oneof::entry::Entry::Dir(
-                                            ::buffa::alloc::boxed::Box::new(
-                                                v.to_owned_from_source(__buffa_src)?,
-                                            ),
-                                        )
-                                    }
-                                },
-                            )
-                        }
-                        ::core::option::Option::None => ::core::option::Option::None,
-                    },
+                    name: self.name.to_string(),
+                    kind: self.kind,
+                    id: (self.id).to_vec(),
+                    size: self.size,
+                    files: self.files,
+                    dirs: self.dirs,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -22606,29 +21574,30 @@ pub mod __buffa {
         }
         impl<'a> ::buffa::ViewEncode<'a> for EntryView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
                 use ::buffa::Enumeration as _;
                 let mut size = 0u64;
-                if let ::core::option::Option::Some(ref v) = self.entry {
-                    match v {
-                        super::super::__buffa::view::oneof::entry::Entry::File(x) => {
-                            let __slot = __cache.reserve();
-                            let inner = x.compute_size(__cache);
-                            __cache.set(__slot, inner);
-                            size
-                                += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                                    + inner as u64;
-                        }
-                        super::super::__buffa::view::oneof::entry::Entry::Dir(x) => {
-                            let __slot = __cache.reserve();
-                            let inner = x.compute_size(__cache);
-                            __cache.set(__slot, inner);
-                            size
-                                += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
-                                    + inner as u64;
-                        }
+                if !self.name.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
+                }
+                {
+                    let val = self.kind.to_i32();
+                    if val != 0 {
+                        size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
                     }
+                }
+                if !self.id.is_empty() {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(&self.id) as u64;
+                }
+                if self.size != 0u64 {
+                    size += 1u64 + ::buffa::types::uint64_encoded_len(self.size) as u64;
+                }
+                if self.files != 0u64 {
+                    size += 1u64 + ::buffa::types::uint64_encoded_len(self.files) as u64;
+                }
+                if self.dirs != 0u64 {
+                    size += 1u64 + ::buffa::types::uint64_encoded_len(self.dirs) as u64;
                 }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
@@ -22636,30 +21605,31 @@ pub mod __buffa {
             #[allow(clippy::needless_borrow)]
             fn write_to(
                 &self,
-                __cache: &mut ::buffa::SizeCache,
+                _cache: &mut ::buffa::SizeCache,
                 buf: &mut impl ::buffa::EncodeSink,
             ) {
                 #[allow(unused_imports)]
                 use ::buffa::Enumeration as _;
-                if let ::core::option::Option::Some(ref v) = self.entry {
-                    match v {
-                        super::super::__buffa::view::oneof::entry::Entry::File(x) => {
-                            ::buffa::types::put_len_delimited_header(
-                                1u32,
-                                u64::from(__cache.consume_next()),
-                                buf,
-                            );
-                            x.write_to(__cache, buf);
-                        }
-                        super::super::__buffa::view::oneof::entry::Entry::Dir(x) => {
-                            ::buffa::types::put_len_delimited_header(
-                                2u32,
-                                u64::from(__cache.consume_next()),
-                                buf,
-                            );
-                            x.write_to(__cache, buf);
-                        }
+                if !self.name.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.name, buf);
+                }
+                {
+                    let val = self.kind.to_i32();
+                    if val != 0 {
+                        ::buffa::types::put_int32_field(2u32, val, buf);
                     }
+                }
+                if !self.id.is_empty() {
+                    ::buffa::types::put_shared_bytes_field(3u32, &self.id, buf);
+                }
+                if self.size != 0u64 {
+                    ::buffa::types::put_uint64_field(4u32, self.size, buf);
+                }
+                if self.files != 0u64 {
+                    ::buffa::types::put_uint64_field(5u32, self.files, buf);
+                }
+                if self.dirs != 0u64 {
+                    ::buffa::types::put_uint64_field(6u32, self.dirs, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -22682,15 +21652,39 @@ pub mod __buffa {
             ) -> ::core::result::Result<__S::Ok, __S::Error> {
                 use ::serde::ser::SerializeMap as _;
                 let mut __map = __s.serialize_map(::core::option::Option::None)?;
-                if let ::core::option::Option::Some(ref __ov) = self.entry {
-                    match __ov {
-                        super::super::__buffa::view::oneof::entry::Entry::File(v) => {
-                            __map.serialize_entry("file", v)?;
-                        }
-                        super::super::__buffa::view::oneof::entry::Entry::Dir(v) => {
-                            __map.serialize_entry("dir", v)?;
-                        }
-                    }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.name) {
+                    __map.serialize_entry("name", self.name)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_default_enum_value(&self.kind) {
+                    __map.serialize_entry("kind", &self.kind)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_bytes(self.id) {
+                    __map
+                        .serialize_entry(
+                            "id",
+                            &::buffa::json_helpers::BytesJson(self.id),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.size) {
+                    __map
+                        .serialize_entry(
+                            "size",
+                            &::buffa::json_helpers::ProtoJson(&self.size),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.files) {
+                    __map
+                        .serialize_entry(
+                            "files",
+                            &::buffa::json_helpers::ProtoJson(&self.files),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.dirs) {
+                    __map
+                        .serialize_entry(
+                            "dirs",
+                            &::buffa::json_helpers::ProtoJson(&self.dirs),
+                        )?;
                 }
                 __map.end()
             }
@@ -22783,14 +21777,49 @@ pub mod __buffa {
             pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
                 self.0.into_bytes()
             }
-            /// Oneof `entry`.
+            /// Its name: the last component of its path.
+            ///
+            /// Field 1: `name`
             #[must_use]
-            pub fn entry(
-                &self,
-            ) -> ::core::option::Option<
-                &super::super::__buffa::view::oneof::entry::Entry<'_>,
-            > {
-                self.0.reborrow().entry.as_ref()
+            pub fn name(&self) -> &'_ str {
+                self.0.reborrow().name
+            }
+            /// What it is.
+            ///
+            /// Field 2: `kind`
+            #[must_use]
+            pub fn kind(&self) -> ::buffa::EnumValue<super::super::EntryKind> {
+                self.0.reborrow().kind
+            }
+            /// A file's contents, or a directory's tree.
+            ///
+            /// Field 3: `id`
+            #[must_use]
+            pub fn id(&self) -> &'_ [u8] {
+                self.0.reborrow().id
+            }
+            /// The size of a file's contents; for a directory, the total size of the files inside
+            /// it, at any depth. In bytes.
+            ///
+            /// Field 4: `size`
+            #[must_use]
+            pub fn size(&self) -> u64 {
+                self.0.reborrow().size
+            }
+            /// For a directory, the number of files inside it, at any depth; 0 for a file.
+            ///
+            /// Field 5: `files`
+            #[must_use]
+            pub fn files(&self) -> u64 {
+                self.0.reborrow().files
+            }
+            /// For a directory, the number of directories inside it, at any depth, not counting
+            /// itself; 0 for a file.
+            ///
+            /// Field 6: `dirs`
+            #[must_use]
+            pub fn dirs(&self) -> u64 {
+                self.0.reborrow().dirs
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<EntryView<'static>>>
@@ -22823,338 +21852,6 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
-        /// An entry with its name.
-        #[derive(Clone, Debug, Default)]
-        pub struct NamedEntryView<'a> {
-            /// The name.
-            ///
-            /// Field 1: `name`
-            pub name: &'a str,
-            /// The entry.
-            ///
-            /// Field 2: `entry`
-            pub entry: ::buffa::MessageFieldView<
-                super::super::__buffa::view::EntryView<'a>,
-            >,
-            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
-        }
-        impl<'a> ::buffa::MessageView<'a> for NamedEntryView<'a> {
-            type Owned = super::super::NamedEntry;
-            fn decode_view(
-                buf: &'a [u8],
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                let __limit = ::core::cell::Cell::new(
-                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
-                );
-                let __elem = ::core::cell::Cell::new(
-                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
-                );
-                <Self as ::buffa::MessageView>::decode_view_ctx(
-                    buf,
-                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
-                        .with_element_memory(&__elem),
-                )
-            }
-            fn decode_view_with_ctx(
-                buf: &'a [u8],
-                ctx: ::buffa::DecodeContext<'_>,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
-            }
-            #[inline]
-            fn merge_view_field(
-                &mut self,
-                tag: ::buffa::encoding::Tag,
-                cur: &'a [u8],
-                before_tag: &'a [u8],
-                ctx: ::buffa::DecodeContext<'_>,
-            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
-                let _ = ctx;
-                #[allow(unused_variables)]
-                let view = self;
-                let mut cur = cur;
-                match tag.field_number() {
-                    1u32 => {
-                        ::buffa::encoding::check_wire_type(
-                            tag,
-                            ::buffa::encoding::WireType::LengthDelimited,
-                        )?;
-                        view.name = ::buffa::types::borrow_str(&mut cur)?;
-                    }
-                    2u32 => {
-                        ::buffa::encoding::check_wire_type(
-                            tag,
-                            ::buffa::encoding::WireType::LengthDelimited,
-                        )?;
-                        let __sub_ctx = ctx.descend()?;
-                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
-                        match view.entry.as_mut() {
-                            Some(existing) => {
-                                ::buffa::MessageView::merge_into_view(
-                                    existing,
-                                    sub,
-                                    __sub_ctx,
-                                )?
-                            }
-                            None => {
-                                view.entry = ::buffa::MessageFieldView::set(
-                                    <super::super::__buffa::view::EntryView as ::buffa::MessageView>::decode_view_ctx(
-                                        sub,
-                                        __sub_ctx,
-                                    )?,
-                                );
-                            }
-                        }
-                    }
-                    _ => {
-                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
-                        let span_len = before_tag.len() - cur.len();
-                        view.__buffa_unknown_fields
-                            .push_record(before_tag, span_len, ctx)?;
-                    }
-                }
-                ::core::result::Result::Ok(cur)
-            }
-            fn to_owned_message(
-                &self,
-            ) -> ::core::result::Result<super::super::NamedEntry, ::buffa::DecodeError> {
-                self.to_owned_from_source(None)
-            }
-            #[allow(clippy::useless_conversion, clippy::needless_update)]
-            fn to_owned_from_source(
-                &self,
-                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
-            ) -> ::core::result::Result<super::super::NamedEntry, ::buffa::DecodeError> {
-                #[allow(unused_imports)]
-                use ::buffa::alloc::string::ToString as _;
-                let _ = __buffa_src;
-                ::core::result::Result::Ok(super::super::NamedEntry {
-                    name: self.name.to_string(),
-                    entry: match self.entry.as_option() {
-                        Some(v) => {
-                            ::buffa::MessageField::<
-                                super::super::Entry,
-                                ::buffa::Inline<super::super::Entry>,
-                            >::some(v.to_owned_from_source(__buffa_src)?)
-                        }
-                        None => ::buffa::MessageField::none(),
-                    },
-                    __buffa_unknown_fields: self
-                        .__buffa_unknown_fields
-                        .to_owned()?
-                        .into(),
-                    ..::core::default::Default::default()
-                })
-            }
-        }
-        impl<'a> ::buffa::ViewEncode<'a> for NamedEntryView<'a> {
-            #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
-                #[allow(unused_imports)]
-                use ::buffa::Enumeration as _;
-                let mut size = 0u64;
-                if !self.name.is_empty() {
-                    size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
-                }
-                if self.entry.is_set() {
-                    let __slot = __cache.reserve();
-                    let inner_size = self.entry.compute_size(__cache);
-                    __cache.set(__slot, inner_size);
-                    size
-                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
-                            + inner_size as u64;
-                }
-                size += self.__buffa_unknown_fields.encoded_len() as u64;
-                ::buffa::saturate_size(size)
-            }
-            #[allow(clippy::needless_borrow)]
-            fn write_to(
-                &self,
-                __cache: &mut ::buffa::SizeCache,
-                buf: &mut impl ::buffa::EncodeSink,
-            ) {
-                #[allow(unused_imports)]
-                use ::buffa::Enumeration as _;
-                if !self.name.is_empty() {
-                    ::buffa::types::put_string_field(1u32, &self.name, buf);
-                }
-                if self.entry.is_set() {
-                    ::buffa::types::put_len_delimited_header(
-                        2u32,
-                        u64::from(__cache.consume_next()),
-                        buf,
-                    );
-                    self.entry.write_to(__cache, buf);
-                }
-                self.__buffa_unknown_fields.write_to(buf);
-            }
-        }
-        /// Serializes this view as protobuf JSON.
-        ///
-        /// Implicit-presence fields with default values are omitted, `required`
-        /// fields are always emitted, explicit-presence (`optional`) fields are
-        /// emitted only when set, bytes fields are base64-encoded, and enum
-        /// values are their proto name strings.
-        ///
-        /// This impl uses `serialize_map(None)` because the number of emitted
-        /// fields depends on default-omission rules; serializers that require
-        /// known map lengths (e.g. `bincode`) will return a runtime error.
-        /// Use the owned message type for those formats.
-        impl<'__a> ::serde::Serialize for NamedEntryView<'__a> {
-            fn serialize<__S: ::serde::Serializer>(
-                &self,
-                __s: __S,
-            ) -> ::core::result::Result<__S::Ok, __S::Error> {
-                use ::serde::ser::SerializeMap as _;
-                let mut __map = __s.serialize_map(::core::option::Option::None)?;
-                if !::buffa::json_helpers::skip_if::is_empty_str(self.name) {
-                    __map.serialize_entry("name", self.name)?;
-                }
-                {
-                    if let ::core::option::Option::Some(__v) = self.entry.as_option() {
-                        __map.serialize_entry("entry", __v)?;
-                    }
-                }
-                __map.end()
-            }
-        }
-        impl<'a> ::buffa::MessageName for NamedEntryView<'a> {
-            const PACKAGE: &'static str = "urd.repo.v1";
-            const NAME: &'static str = "NamedEntry";
-            const FULL_NAME: &'static str = "urd.repo.v1.NamedEntry";
-            const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.NamedEntry";
-        }
-        ::buffa::impl_default_view_instance!(NamedEntryView);
-        ::buffa::impl_view_reborrow!(NamedEntryView);
-        /** Self-contained, `'static` owned view of a `NamedEntry` message.
-
- Wraps [`::buffa::OwnedView`]`<`[`NamedEntryView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
-
- Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`NamedEntryView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
-        #[derive(Clone, Debug)]
-        pub struct NamedEntryOwnedView(::buffa::OwnedView<NamedEntryView<'static>>);
-        impl NamedEntryOwnedView {
-            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
-            ///
-            /// The view borrows directly from the buffer's data; the buffer is
-            /// retained inside the returned handle.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
-            /// protobuf data.
-            pub fn decode(
-                bytes: ::buffa::bytes::Bytes,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                ::core::result::Result::Ok(
-                    NamedEntryOwnedView(::buffa::OwnedView::decode(bytes)?),
-                )
-            }
-            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
-            /// max message size).
-            ///
-            /// # Errors
-            ///
-            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
-            /// exceeds the configured limits.
-            pub fn decode_with_options(
-                bytes: ::buffa::bytes::Bytes,
-                opts: &::buffa::DecodeOptions,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                ::core::result::Result::Ok(
-                    NamedEntryOwnedView(
-                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
-                    ),
-                )
-            }
-            /// Build from an owned message via an encode → decode round-trip.
-            ///
-            /// # Errors
-            ///
-            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
-            /// message's encoded size exceeds the 2 GiB protobuf limit, or
-            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
-            /// somehow invalid (should not happen for well-formed messages).
-            pub fn from_owned(
-                msg: &super::super::NamedEntry,
-            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
-                ::core::result::Result::Ok(
-                    NamedEntryOwnedView(::buffa::OwnedView::from_owned(msg)?),
-                )
-            }
-            /// Borrow the full [`NamedEntryView`] with its lifetime tied to `&self`.
-            #[must_use]
-            pub fn view(&self) -> &NamedEntryView<'_> {
-                self.0.reborrow()
-            }
-            /// Convert to the owned message type.
-            ///
-            /// Infallible: this type's constructors wire-decode their
-            /// buffer, and a view produced by wire decoding always
-            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
-            /// whose contract also governs handles converted from a raw
-            /// [`::buffa::OwnedView`].
-            #[must_use]
-            pub fn to_owned_message(&self) -> super::super::NamedEntry {
-                self.0.to_owned_message()
-            }
-            /// The underlying bytes buffer.
-            #[must_use]
-            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
-                self.0.bytes()
-            }
-            /// Consume the handle, returning the underlying bytes buffer.
-            #[must_use]
-            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
-                self.0.into_bytes()
-            }
-            /// The name.
-            ///
-            /// Field 1: `name`
-            #[must_use]
-            pub fn name(&self) -> &'_ str {
-                self.0.reborrow().name
-            }
-            /// The entry.
-            ///
-            /// Field 2: `entry`
-            #[must_use]
-            pub fn entry(
-                &self,
-            ) -> &::buffa::MessageFieldView<super::super::__buffa::view::EntryView<'_>> {
-                &self.0.reborrow().entry
-            }
-        }
-        impl ::core::convert::From<::buffa::OwnedView<NamedEntryView<'static>>>
-        for NamedEntryOwnedView {
-            fn from(inner: ::buffa::OwnedView<NamedEntryView<'static>>) -> Self {
-                NamedEntryOwnedView(inner)
-            }
-        }
-        impl ::core::convert::From<NamedEntryOwnedView>
-        for ::buffa::OwnedView<NamedEntryView<'static>> {
-            fn from(wrapper: NamedEntryOwnedView) -> Self {
-                wrapper.0
-            }
-        }
-        impl ::core::convert::AsRef<::buffa::OwnedView<NamedEntryView<'static>>>
-        for NamedEntryOwnedView {
-            fn as_ref(&self) -> &::buffa::OwnedView<NamedEntryView<'static>> {
-                &self.0
-            }
-        }
-        impl ::buffa::HasMessageView for super::super::NamedEntry {
-            type View<'a> = NamedEntryView<'a>;
-            type ViewHandle = NamedEntryOwnedView;
-        }
-        impl ::serde::Serialize for NamedEntryOwnedView {
-            fn serialize<__S: ::serde::Serializer>(
-                &self,
-                __s: __S,
-            ) -> ::core::result::Result<__S::Ok, __S::Error> {
-                ::serde::Serialize::serialize(&self.0, __s)
-            }
-        }
         /// A page of the entries of a directory.
         #[derive(Clone, Debug, Default)]
         pub struct ListingView<'a> {
@@ -23163,7 +21860,7 @@ pub mod __buffa {
             /// Field 1: `entries`
             pub entries: ::buffa::RepeatedView<
                 'a,
-                super::super::__buffa::view::NamedEntryView<'a>,
+                super::super::__buffa::view::EntryView<'a>,
             >,
             /// Whether more entries follow the last one.
             ///
@@ -23223,12 +21920,12 @@ pub mod __buffa {
                         let sub = ::buffa::types::borrow_bytes(&mut cur)?;
                         ctx.register_element_memory(
                             ::core::mem::size_of::<
-                                super::super::__buffa::view::NamedEntryView,
+                                super::super::__buffa::view::EntryView,
                             >(),
                         )?;
                         view.entries
                             .push(
-                                <super::super::__buffa::view::NamedEntryView as ::buffa::MessageView>::decode_view_ctx(
+                                <super::super::__buffa::view::EntryView as ::buffa::MessageView>::decode_view_ctx(
                                     sub,
                                     __sub_ctx,
                                 )?,
@@ -23436,10 +22133,7 @@ pub mod __buffa {
             #[must_use]
             pub fn entries(
                 &self,
-            ) -> &::buffa::RepeatedView<
-                '_,
-                super::super::__buffa::view::NamedEntryView<'_>,
-            > {
+            ) -> &::buffa::RepeatedView<'_, super::super::__buffa::view::EntryView<'_>> {
                 &self.0.reborrow().entries
             }
             /// Whether more entries follow the last one.
@@ -50218,23 +48912,6 @@ pub mod __buffa {
         pub mod oneof {
             #[allow(unused_imports)]
             use super::*;
-            pub mod entry {
-                #[allow(unused_imports)]
-                use super::*;
-                #[derive(Clone, Debug)]
-                pub enum Entry<'a> {
-                    File(
-                        ::buffa::alloc::boxed::Box<
-                            super::super::super::super::__buffa::view::FileView<'a>,
-                        >,
-                    ),
-                    Dir(
-                        ::buffa::alloc::boxed::Box<
-                            super::super::super::super::__buffa::view::DirView<'a>,
-                        >,
-                    ),
-                }
-            }
             pub mod file_change {
                 #[allow(unused_imports)]
                 use super::*;
@@ -50379,55 +49056,6 @@ pub mod __buffa {
     pub mod oneof {
         #[allow(unused_imports)]
         use super::*;
-        pub mod entry {
-            #[allow(unused_imports)]
-            use super::*;
-            /// Which.
-            #[derive(Clone, PartialEq, Debug)]
-            pub enum Entry {
-                File(::buffa::alloc::boxed::Box<super::super::super::File>),
-                Dir(::buffa::alloc::boxed::Box<super::super::super::Dir>),
-            }
-            impl ::buffa::Oneof for Entry {}
-            impl From<super::super::super::File> for Entry {
-                fn from(v: super::super::super::File) -> Self {
-                    Self::File(::buffa::alloc::boxed::Box::new(v))
-                }
-            }
-            impl From<super::super::super::File> for ::core::option::Option<Entry> {
-                fn from(v: super::super::super::File) -> Self {
-                    Self::Some(Entry::from(v))
-                }
-            }
-            impl From<super::super::super::Dir> for Entry {
-                fn from(v: super::super::super::Dir) -> Self {
-                    Self::Dir(::buffa::alloc::boxed::Box::new(v))
-                }
-            }
-            impl From<super::super::super::Dir> for ::core::option::Option<Entry> {
-                fn from(v: super::super::super::Dir) -> Self {
-                    Self::Some(Entry::from(v))
-                }
-            }
-            impl ::serde::Serialize for Entry {
-                fn serialize<S: ::serde::Serializer>(
-                    &self,
-                    s: S,
-                ) -> ::core::result::Result<S::Ok, S::Error> {
-                    use ::serde::ser::SerializeMap;
-                    let mut map = s.serialize_map(Some(1))?;
-                    match self {
-                        Self::File(v) => {
-                            map.serialize_entry("file", &**v)?;
-                        }
-                        Self::Dir(v) => {
-                            map.serialize_entry("dir", &**v)?;
-                        }
-                    }
-                    map.end()
-                }
-            }
-        }
         pub mod file_change {
             #[allow(unused_imports)]
             use super::*;
@@ -50879,21 +49507,9 @@ pub use self::__buffa::view::FileView;
 #[doc(inline)]
 pub use self::__buffa::view::FileOwnedView;
 #[doc(inline)]
-pub use self::__buffa::view::RollupView;
-#[doc(inline)]
-pub use self::__buffa::view::RollupOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::DirView;
-#[doc(inline)]
-pub use self::__buffa::view::DirOwnedView;
-#[doc(inline)]
 pub use self::__buffa::view::EntryView;
 #[doc(inline)]
 pub use self::__buffa::view::EntryOwnedView;
-#[doc(inline)]
-pub use self::__buffa::view::NamedEntryView;
-#[doc(inline)]
-pub use self::__buffa::view::NamedEntryOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::ListingView;
 #[doc(inline)]

@@ -177,47 +177,42 @@ message File {
   FileKind kind = 3;
 }
 
-// Totals over everything inside a directory, at any depth.
-message Rollup {
-  // The number of files.
-  uint64 files = 1;
-  // The number of directories, not counting the directory itself.
-  uint64 dirs = 2;
-  // The total size of the files, in bytes.
-  uint64 bytes = 3;
+// What an entry of a tree is.
+enum EntryKind {
+  // A regular file.
+  ENTRY_KIND_REGULAR = 0;
+  // A regular file with the executable bit.
+  ENTRY_KIND_EXECUTABLE = 1;
+  // A symbolic link; the contents are its target.
+  ENTRY_KIND_SYMLINK = 2;
+  // A directory.
+  ENTRY_KIND_DIR = 3;
 }
 
-// A subdirectory of a tree.
-message Dir {
-  // Its tree.
-  bytes tree = 1;
-  // Totals over everything inside it.
-  Rollup rollup = 2;
-}
-
-// An entry of a tree: a file or a directory.
+// An entry of a tree: a file or a directory, with its name. Its fields are all on one
+// level, with no message inside: a page of a directory holds up to a thousand entries,
+// and each message inside one would cost each of them an allocation to read.
 message Entry {
-  // Which.
-  oneof entry {
-    // A file.
-    File file = 1;
-    // A directory.
-    Dir dir = 2;
-  }
-}
-
-// An entry with its name.
-message NamedEntry {
-  // The name.
+  // Its name: the last component of its path.
   string name = 1;
-  // The entry.
-  Entry entry = 2;
+  // What it is.
+  EntryKind kind = 2;
+  // A file's contents, or a directory's tree.
+  bytes id = 3;
+  // The size of a file's contents; for a directory, the total size of the files inside
+  // it, at any depth. In bytes.
+  uint64 size = 4;
+  // For a directory, the number of files inside it, at any depth; 0 for a file.
+  uint64 files = 5;
+  // For a directory, the number of directories inside it, at any depth, not counting
+  // itself; 0 for a file.
+  uint64 dirs = 6;
 }
 
 // A page of the entries of a directory.
 message Listing {
   // The entries, in the order of names.
-  repeated NamedEntry entries = 1;
+  repeated Entry entries = 1;
   // Whether more entries follow the last one.
   bool more = 2;
 }
