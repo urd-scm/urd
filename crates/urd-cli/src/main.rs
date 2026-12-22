@@ -11,11 +11,6 @@ use std::process::ExitCode;
 use urd_cli::{Call, Failure, Stdin, cli};
 use urd_env::RealEnv;
 
-/// mimalloc in place of the system's allocator, when built with the feature `mimalloc`.
-#[cfg(feature = "mimalloc")]
-#[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // A name that is not Unicode can't be one that urd reads.
