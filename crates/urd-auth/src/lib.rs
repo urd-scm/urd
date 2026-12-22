@@ -1,0 +1,86 @@
+//! Tokens of a server: signed by its root key, narrowed by their holders, checked against
+//! each call.
+//!
+//! A server has a root key pair. Its private half signs tokens ([`RootKey::mint`]); its
+//! public half is all a checker needs ([`Verifier`]): no list of tokens, no call to anyone.
+//! A token says who holds it, which repositories it is for, what it allows and until when.
+//! Its holder can narrow it, alone and with no key ([`Token::narrow`]): a token that only
+//! reads, or only one repository, or for a shorter time, to hand to a program it runs. The
+//! server honours a narrowed token with no change, since the narrowing travels inside it.
+//!
+//! The tokens are [Biscuit](https://www.biscuitsec.org) tokens: blocks of Datalog facts and
+//! checks, each block signed, the first by the root key. A block a holder adds can only add
+//! checks, which every call must then pass: it can take rights away, never add one.
+//!
+//! # The facts of a token
+//!
+//! The first block, signed by the root key, holds these facts. Their names are part of the
+//! format: a server, and every program that narrows tokens, reads them by these names.
+//!
+//! | Fact | What it says |
+//! |---|---|
+//! | `user($name)` | who the token was made for: a name for the logs, never checked against anything else |
+//! | `repo($name)` | the repository it is for; `repo("*")` for every repository of the server |
+//! | `op($op)` | the most it allows, `"read"`, `"write"` or `"admin"`: each allows what those before it allow |
+//! | `expires($date)` | when it expires; the block also checks it itself, with `check if time($time), $time <= $date` |
+//! | `path($prefix)` | kept for folder access: a token limited to the folders under these prefixes. None is written yet, and a token without one covers every path |
+//!
+//! A token has one of each, but `path`: the rights it gives are those of its `repo` facts
+//! with its `op` facts, so a token with two of either gives every pair.
+//!
+//! # The facts of a call
+//!
+//! A server checks a token against each call. It gives the token these facts, which the
+//! checks a holder adds may name:
+//!
+//! | Fact | What it says |
+//! |---|---|
+//! | `time($date)` | the server's time, from its environment |
+//! | `resource($name)` | the repository the call is for; `resource("*")` for a service of the server itself, such as the one that makes repositories |
+//! | `operation($op)` | what the call needs: `"read"`, `"write"` or `"admin"` |
+//!
+//! And one policy, which the facts of the token's first block alone can meet: the call is
+//! allowed if the token names a user, if its `op` allows the call's `operation`, and if its
+//! `repo` is the call's `resource` or `"*"`. Then every check of every block must pass.
+//! So a holder narrows a token with checks such as `check if operation("read")`, `check if
+//! resource("mono")` or `check if time($time), $time <= 2026-12-23T00:00:00Z`.
+//!
+//! # Two failures
+//!
+//! A check fails one of two ways, kept apart ([`Refusal`]), because a client acts on each in
+//! its own way:
+//!
+//! - **unauthenticated**: no token, one that does not read, one not signed by this
+//!   server's key, one changed after it was signed, an expired one, a revoked one: the
+//!   caller needs another token;
+//! - **denied**: a good token that does not allow this call: another token may, or none.
+//!
+//! A token that would allow the call at an earlier time has expired: it is refused as
+//! unauthenticated, whether the first block's expiry or one its holder added ran out.
+//!
+//! # Revocation
+//!
+//! Each block of a token has an id, which no other token shares ([`Token::ids`]). A
+//! [`Verifier`] is given the ids it must refuse ([`Revoked`]): an id of a first block
+//! revokes the token and every token narrowed from it, the id of a later block only the
+//! tokens narrowed from that one. The list is short, as tokens are short-lived: an expired
+//! token needs no revocation.
+//!
+//! # The cost of a check
+//!
+//! Verifying a token's signatures is the dearest step. A [`Verifier`] keeps the tokens it
+//! verified, by their bytes, up to a bound, so that a client's calls after its first cost
+//! only the Datalog of each call.
+//!
+//! Left to others: where a server keeps its key and the revoked ids, how a client keeps its
+//! tokens, and which operation each call of a service needs.
+
+mod key;
+mod revoked;
+mod token;
+mod verify;
+
+pub use key::{KeyError, PublicKey, RootKey};
+pub use revoked::{Revoked, RevokedError};
+pub use token::{Grant, Narrowing, Op, Repos, Token, TokenError};
+pub use verify::{CACHED, Call, Caller, Refusal, Target, Verifier};

@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.22.1"
+biscuit-auth = { version = "7.1.0", default-features = false }
 blake3 = "1.8.7"
 buffa = { version = "0.9.2", default-features = false, features = ["std", "json"] }
 buffa-build = "0.9.2"
@@ -84,4 +85,19 @@ opt-level = 3
 # The tests of packs compress every object they write: miniz_oxide, unoptimized, is many
 # times slower.
 [profile.dev.package.miniz_oxide]
+opt-level = 3
+
+# Every call to a server checks a token, and every test that makes one signs it: the
+# signatures of Ed25519, unoptimized, take milliseconds each, and the Datalog of a check
+# many times what it takes optimized.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.biscuit-auth]
 opt-level = 3

@@ -1,0 +1,310 @@
+//! The check of a token against a call: its signatures, its revocation, its expiry, then
+//! the policy and its checks.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use biscuit_auth::builder::{Policy, Term, fact, string};
+use biscuit_auth::{AuthorizerBuilder, AuthorizerLimits, Biscuit, DeserializationLimits};
+
+use crate::key::PublicKey;
+use crate::revoked::Revoked;
+use crate::token::{ALL_REPOS, Op, hex};
+
+/// The most verified tokens a [`Verifier`] keeps: past it, it forgets the oldest.
+pub const CACHED: usize = 4096;
+
+/// The most bytes of a token a [`Verifier`] reads: a token of a few narrowings is a few
+/// hundred.
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
+
+/// The most blocks of a token: its first, and the narrowings of its holders.
+const MAX_BLOCKS: usize = 32;
+
+/// The policy every call must meet, from the facts of a token's first block alone (see the
+/// crate's documentation).
+const POLICY: &str = r#"allow if user($user), op($have), operation($need), repo($repo), resource($resource), $repo == "*" || $repo == $resource, $have == "admin" || $have == $need || ($have == "write" && $need == "read")"#;
+
+/// What a call is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target<'a> {
+    /// A repository, by its name.
+    Repo(&'a str),
+    /// The server itself, as a service that makes repositories is: only a token for every
+    /// repository reaches it.
+    Server,
+}
+
+/// A call, as a token is checked against it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Call<'a> {
+    /// What it is for.
+    pub target: Target<'a>,
+    /// What it needs.
+    pub op: Op,
+}
+
+/// Who made a call a token allowed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caller {
+    /// The user the token was made for.
+    pub user: String,
+    /// The id of the token's first block, in hexadecimal: what revokes it.
+    pub token: String,
+}
+
+/// Why a token was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// No good token: none, one that does not read, one not signed by this server's key or
+    /// changed since, an expired one, a revoked one. The caller needs another.
+    Unauthenticated(String),
+    /// A good token, which does not allow the call.
+    Denied(String),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthenticated(why) | Self::Denied(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// What a check found out of a token once: kept by the token's bytes.
+struct Verified {
+    token: Biscuit,
+    /// The ids of its blocks.
+    ids: Vec<Vec<u8>>,
+    user: String,
+    /// The expiry of its first block, in seconds since 1970.
+    expires: u64,
+}
+
+/// The tokens verified, by their text, the oldest first out.
+#[derive(Default)]
+struct Cache {
+    tokens: BTreeMap<Box<str>, Arc<Verified>>,
+    order: VecDeque<Box<str>>,
+}
+
+/// The checker of a server's tokens: its public key, the tokens it revoked, and the tokens
+/// it verified.
+pub struct Verifier {
+    key: biscuit_auth::PublicKey,
+    limits: DeserializationLimits,
+    run: AuthorizerLimits,
+    /// The policy, read: an error, which refuses every token, if it did not read.
+    policy: Result<Policy, String>,
+    revoked: RwLock<Arc<Revoked>>,
+    cache: Mutex<Cache>,
+    /// The most tokens `cache` keeps.
+    keep: usize,
+}
+
+impl fmt::Debug for Verifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Verifier")
+            .field("key", &PublicKey(self.key).to_string())
+            .field("revoked", &self.revoked().len())
+            .field("cached", &self.cached())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Verifier {
+    /// The checker of the tokens `key` signs, none revoked.
+    pub fn new(key: PublicKey) -> Self {
+        let mut limits = DeserializationLimits::allow_everything();
+        limits.max_token_size = MAX_TOKEN_BYTES;
+        limits.max_blocks = MAX_BLOCKS;
+        // Blocks signed by a third party prove facts this server does not read.
+        limits.allow_attenuations_with_external_signatures = false;
+        // The steps, facts and iterations bound the work of a check; the time limit of the
+        // engine reads a clock, and a busy machine must not turn a good token away.
+        let run = AuthorizerLimits {
+            max_time: Duration::from_secs(1),
+            ..AuthorizerLimits::default()
+        };
+        // A constant, which every test reads; were it not to read, no token would pass.
+        let policy = Policy::try_from(POLICY).map_err(|error| error.to_string());
+        Self {
+            key: key.0,
+            limits,
+            run,
+            policy,
+            revoked: RwLock::new(Arc::new(Revoked::none())),
+            cache: Mutex::default(),
+            keep: CACHED,
+        }
+    }
+
+    /// The same checker, keeping at most `most` verified tokens, at least one, rather than
+    /// [`CACHED`].
+    #[must_use]
+    pub fn keeping(mut self, most: usize) -> Self {
+        self.keep = most.max(1);
+        self
+    }
+
+    /// Refuses, from now on, the tokens `revoked` names, and no other: the list replaces
+    /// the one before.
+    pub fn revoke(&self, revoked: Revoked) {
+        *self.revoked.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(revoked);
+    }
+
+    /// The list of revoked tokens.
+    pub fn revoked(&self) -> Arc<Revoked> {
+        Arc::clone(&self.revoked.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// How many verified tokens it keeps: at most [`CACHED`], or what
+    /// [`Verifier::keeping`] says.
+    pub fn cached(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tokens
+            .len()
+    }
+
+    /// Checks the token `token`, the text of a header, against `call` at the time `now`.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Unauthenticated`] if the token does not read, is not signed by this key,
+    /// was changed, is revoked or expired; [`Refusal::Denied`] if it does not allow `call`.
+    pub fn check(&self, token: &str, call: &Call<'_>, now: SystemTime) -> Result<Caller, Refusal> {
+        let verified = self.verified(token)?;
+        let revoked = self.revoked();
+        if verified.ids.iter().any(|id| revoked.contains(id)) {
+            return Err(Refusal::Unauthenticated("the token is revoked".to_owned()));
+        }
+        let now = seconds(now);
+        if now > verified.expires {
+            return Err(Refusal::Unauthenticated("the token has expired".to_owned()));
+        }
+        match self.authorize(&verified.token, call, now) {
+            Ok(()) => Ok(Caller {
+                user: verified.user.clone(),
+                token: verified.ids.first().map_or_else(String::new, |id| hex(id)),
+            }),
+            Err(Failed::Limit(why)) => Err(Refusal::Unauthenticated(format!(
+                "the token's checks are past what this server runs: {why}"
+            ))),
+            // Allowed earlier, refused now: a time its holder set has passed.
+            Err(Failed::Denied) if self.authorize(&verified.token, call, 0).is_ok() => {
+                Err(Refusal::Unauthenticated("the token has expired".to_owned()))
+            }
+            Err(Failed::Denied) => Err(Refusal::Denied(match call.target {
+                Target::Repo(repo) => {
+                    format!("the token does not allow a call that {}s {repo:?}", call.op)
+                }
+                Target::Server => format!(
+                    "the token does not allow a call that needs {} of the server",
+                    call.op
+                ),
+            })),
+        }
+    }
+
+    /// The token `text`, verified: from the cache, or read, its signatures checked, and
+    /// kept.
+    fn verified(&self, text: &str) -> Result<Arc<Verified>, Refusal> {
+        if let Some(verified) = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .tokens
+            .get(text)
+        {
+            return Ok(Arc::clone(verified));
+        }
+        let unauthenticated =
+            |why: String| Refusal::Unauthenticated(format!("the token is not good: {why}"));
+        let token = Biscuit::from_base64_with_limits(text, self.key, &self.limits)
+            .map_err(|error| unauthenticated(error.to_string()))?;
+        let mut authorizer = token
+            .authorizer()
+            .map_err(|error| unauthenticated(error.to_string()))?;
+        let users: Vec<(String,)> = authorizer
+            .query_with_limits(
+                "found($user) <- user($user) trusting authority",
+                self.run.clone(),
+            )
+            .map_err(|error| unauthenticated(error.to_string()))?;
+        let dates: Vec<(SystemTime,)> = authorizer
+            .query_with_limits(
+                "found($date) <- expires($date) trusting authority",
+                self.run.clone(),
+            )
+            .map_err(|error| unauthenticated(error.to_string()))?;
+        let (Some((user,)), Some((expiry,))) = (users.into_iter().next(), dates.into_iter().min())
+        else {
+            return Err(unauthenticated(
+                "it names no user, or no expiry, in its first block".to_owned(),
+            ));
+        };
+        let ids = token.revocation_identifiers();
+        let verified = Arc::new(Verified {
+            ids: ids.into_iter().take(token.block_count()).collect(),
+            token,
+            user,
+            expires: seconds(expiry),
+        });
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if !cache.tokens.contains_key(text) {
+            if cache.tokens.len() >= self.keep
+                && let Some(oldest) = cache.order.pop_front()
+            {
+                cache.tokens.remove(&oldest);
+            }
+            cache.order.push_back(text.into());
+            cache.tokens.insert(text.into(), Arc::clone(&verified));
+        }
+        Ok(verified)
+    }
+
+    /// Whether `token` allows `call` at `now`, in seconds since 1970.
+    fn authorize(&self, token: &Biscuit, call: &Call<'_>, now: u64) -> Result<(), Failed> {
+        let resource = match call.target {
+            Target::Repo(repo) => repo,
+            Target::Server => ALL_REPOS,
+        };
+        let policy = self.policy.clone().map_err(Failed::Limit)?;
+        let built = AuthorizerBuilder::new()
+            .set_limits(self.run.clone())
+            .fact(fact("time", &[Term::Date(now)]))
+            .and_then(|builder| builder.fact(fact("resource", &[string(resource)])))
+            .and_then(|builder| builder.fact(fact("operation", &[string(call.op.as_str())])))
+            .and_then(|builder| builder.policy(policy))
+            .and_then(|builder| builder.build(token));
+        let mut authorizer = match built {
+            Ok(authorizer) => authorizer,
+            Err(error) => return Err(Failed::Limit(error.to_string())),
+        };
+        match authorizer.authorize() {
+            Ok(_) => Ok(()),
+            Err(biscuit_auth::error::Token::FailedLogic(_)) => Err(Failed::Denied),
+            Err(error) => Err(Failed::Limit(error.to_string())),
+        }
+    }
+}
+
+/// Why the Datalog of a call refused a token.
+enum Failed {
+    /// The policy was not met, or a check failed.
+    Denied,
+    /// The engine stopped: past a limit, or on an expression that fails.
+    Limit(String),
+}
+
+/// `time` in whole seconds since 1970; 0 before.
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
