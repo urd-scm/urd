@@ -1912,6 +1912,8 @@ dependencies = [
 name = "urd-cli"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "base64",
  "clap",
  "jiff",
  "proptest",
@@ -1919,6 +1921,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "tower",
  "urd-derive",
  "urd-engine",
  "urd-env",
@@ -1927,9 +1930,11 @@ dependencies = [
  "urd-import",
  "urd-local",
  "urd-meta",
+ "urd-rpc",
  "urd-store",
  "urd-text",
  "urd-types",
+ "urd-view",
  "urd-wc",
 ]
 
@@ -2062,6 +2067,7 @@ dependencies = [
  "http",
  "hyper-util",
  "proptest",
+ "serde_json",
  "tokio",
  "tower",
  "urd-derive",
@@ -2072,6 +2078,7 @@ dependencies = [
  "urd-proto",
  "urd-store",
  "urd-types",
+ "urd-view",
 ]
 
 [[package]]
@@ -2114,6 +2121,20 @@ dependencies = [
  "proptest",
  "urd-types",
  "zstd",
+]
+
+[[package]]
+name = "urd-view"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "tokio",
+ "urd-engine",
+ "urd-env",
+ "urd-meta",
+ "urd-store",
+ "urd-text",
+ "urd-types",
 ]
 
 [[package]]
