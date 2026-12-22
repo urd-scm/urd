@@ -32,6 +32,8 @@ urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
 urd-text = { path = "../urd-text" }
 urd-types.workspace = true
+# Revisions resolved and diffs, as the server shows them too.
+urd-view.workspace = true
 urd-wc = { path = "../urd-wc" }
 
 [dev-dependencies]

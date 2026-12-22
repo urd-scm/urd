@@ -1,7 +1,8 @@
 //! Revisions resolved to changesets: what a revision names in a repository.
 //!
-//! The grammar is [`revision`](crate::revision)'s; this module asks the engine what a
-//! revision names:
+//! The grammar is [`revision`](crate::revision)'s, and what a revision names is asked of the
+//! engine by [`urd_view::resolve`], shared with the server; this module says each failure as
+//! the command line does:
 //!
 //! - `@` is the head of the workspace `default`. In a repository without history it names
 //!   nothing: `unknown-revision`, reason `no-history`. A command whose revision has a
@@ -30,74 +31,30 @@
 //! or one scan of the metadata store: a ref, a tag, the ids a prefix starts, or the entries
 //! of a map; the ref and the tag of a name are read at the same time.
 
-use urd_engine::{
-    Found, FoundMapped, RefName, RepoApi, SourceId, SourceIdPrefix, SourceName, WorkspaceName,
-};
+use urd_engine::{RefName, RepoApi, SourceId, SourceIdPrefix, SourceName};
 use urd_types::id::{ChangesetId, IdPrefix};
+use urd_view::resolve::{self as shared, Ambiguity, Unresolved};
 
 use crate::commands::commit::short;
 use crate::failure::{Details, Failure};
 use crate::repo::engine_failure;
 use crate::repository::Location;
-use crate::revision::{Base, MIN_PREFIX_DIGITS, Revision};
+use crate::revision::{MIN_PREFIX_DIGITS, Revision};
 
 /// Resolves the revisions of one command against a repository, through `api`. The head of
 /// the workspace `default` is read once, when a revision first needs it.
 #[derive(Debug)]
 pub struct Resolver<'a, A> {
-    api: &'a A,
+    inner: shared::Resolver<'a, A>,
     location: &'a Location,
-    /// The head, once read.
-    head: Head,
-}
-
-/// The head of the workspace `default`, as far as a resolver knows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Head {
-    /// Not read yet.
-    Unread,
-    /// Read: `None` in a repository without history.
-    Read(Option<ChangesetId>),
-}
-
-/// What a name names: the ref's head and the tag's changeset, each if there is one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Named {
-    reference: Option<ChangesetId>,
-    tag: Option<ChangesetId>,
-}
-
-impl Named {
-    /// The forms that name each of them alone: `ref#NAME`, `tag#NAME`.
-    fn forms(self, name: &RefName) -> Vec<String> {
-        let mut forms = Vec::new();
-        if self.reference.is_some() {
-            forms.push(format!("ref#{name}"));
-        }
-        if self.tag.is_some() {
-            forms.push(format!("tag#{name}"));
-        }
-        forms
-    }
-
-    /// What has the name, for a person: `a ref`, `a tag`, `a ref and a tag`.
-    fn what(self) -> &'static str {
-        match (self.reference.is_some(), self.tag.is_some()) {
-            (true, true) => "a ref and a tag have",
-            (true, false) => "a ref has",
-            (false, true) => "a tag has",
-            (false, false) => "nothing has",
-        }
-    }
 }
 
 impl<'a, A: RepoApi> Resolver<'a, A> {
     /// A resolver of the revisions of the repository at `location`, through `api`.
     pub fn new(api: &'a A, location: &'a Location) -> Self {
         Self {
-            api,
+            inner: shared::Resolver::new(api),
             location,
-            head: Head::Unread,
         }
     }
 
@@ -107,17 +64,10 @@ impl<'a, A: RepoApi> Resolver<'a, A> {
     ///
     /// The failures of the engine.
     pub async fn head(&mut self) -> Result<Option<ChangesetId>, Failure> {
-        if let Head::Read(head) = self.head {
-            return Ok(head);
-        }
-        let workspace = self
-            .api
-            .workspace(&WorkspaceName::default_workspace())
+        self.inner
+            .head()
             .await
-            .map_err(|error| engine_failure(&error, self.location))?;
-        let head = workspace.and_then(|workspace| workspace.head);
-        self.head = Head::Read(head);
-        Ok(head)
+            .map_err(|error| engine_failure(&error, self.location))
     }
 
     /// The changeset that `revision`, written `text`, names.
@@ -131,37 +81,10 @@ impl<'a, A: RepoApi> Resolver<'a, A> {
         text: &str,
         revision: &Revision,
     ) -> Result<ChangesetId, Failure> {
-        let base = match &revision.base {
-            Base::WorkingCopy => self.head().await?.ok_or_else(|| no_history(text))?,
-            Base::Prefix {
-                prefix,
-                also_name: false,
-            } => self.find(text, prefix).await?,
-            Base::Prefix {
-                prefix,
-                also_name: true,
-            } => self.hex(text, prefix).await?,
-            Base::Name(name) => self.name(text, name).await?,
-            Base::Ref(name) => self
-                .named(name)
-                .await?
-                .reference
-                .ok_or_else(|| no_such(text, "no-ref", "no ref has that name", "`urd refs`"))?,
-            Base::Tag(name) => self
-                .named(name)
-                .await?
-                .tag
-                .ok_or_else(|| no_such(text, "no-tag", "no tag has that name", "`urd tags`"))?,
-            Base::Mapped { source, id } => self.mapped(text, source, id).await?,
-        };
-        if revision.back == 0 {
-            return Ok(base);
-        }
-        self.api
-            .first_parent_ancestor(base, revision.back)
+        self.inner
+            .resolve(revision)
             .await
-            .map_err(|error| engine_failure(&error, self.location))?
-            .ok_or_else(|| past_root(text, base, revision.back))
+            .map_err(|unresolved| failure(text, unresolved, self.location))
     }
 
     /// Parses `text` as a revision and resolves it.
@@ -173,186 +96,131 @@ impl<'a, A: RepoApi> Resolver<'a, A> {
         let revision = crate::revision::revision(text)?;
         self.resolve(text, &revision).await
     }
+}
 
-    /// The known changesets whose ids start with `prefix`.
-    async fn found(&self, prefix: &IdPrefix) -> Result<Found, Failure> {
-        self.api
-            .find_changesets(prefix)
-            .await
-            .map_err(|error| engine_failure(&error, self.location))
+/// The failure of `text`, which names no changeset or more than one, as `unresolved` says,
+/// in the repository at `location`.
+fn failure(text: &str, unresolved: Unresolved, location: &Location) -> Failure {
+    match unresolved {
+        Unresolved::NoHistory => no_history(text),
+        Unresolved::NoMatch { prefix } => no_match(text, &prefix),
+        Unresolved::NoName { name } => no_name(text, &name),
+        Unresolved::NoRef { .. } => no_such(text, "no-ref", "no ref has that name", "`urd refs`"),
+        Unresolved::NoTag { .. } => no_such(text, "no-tag", "no tag has that name", "`urd tags`"),
+        Unresolved::UnknownSource { source } => Failure::new(
+            format!("unknown revision `{text}`: nothing was imported from a source `{source}`"),
+            Some(
+                "`urd import git` keeps what it imports under the source `git`, or the one \
+                 `--source` names"
+                    .to_owned(),
+            ),
+            Details::UnknownRevision {
+                text: text.to_owned(),
+                reason: "unknown-source",
+                from: None,
+            },
+        ),
+        Unresolved::NotMapped { source, id } => Failure::new(
+            format!(
+                "unknown revision `{text}`: no commit imported from `{source}` has an id that \
+                 starts with {id}"
+            ),
+            Some("`urd import git` imports what is new".to_owned()),
+            Details::UnknownRevision {
+                text: text.to_owned(),
+                reason: "not-mapped",
+                from: None,
+            },
+        ),
+        Unresolved::PastRoot { from, back } => past_root(text, from, back),
+        Unresolved::Ambiguous(ambiguity) => ambiguous_failure(text, &ambiguity),
+        Unresolved::Failed(error) => engine_failure(&error, location),
     }
+}
 
-    /// The one known changeset whose id starts with `prefix`.
-    async fn find(&self, text: &str, prefix: &IdPrefix) -> Result<ChangesetId, Failure> {
-        match self.found(prefix).await? {
-            Found::One(id) => Ok(id),
-            Found::None => Err(no_match(text, prefix)),
-            Found::Several { first, more } => Err(ambiguous(
-                text,
-                &format!("the ids of several changesets start with {prefix}"),
-                &[],
-                &Matches::of(prefix, &first, more),
-            )),
-        }
-    }
-
-    /// The ref and the tag named `name`, read at the same time.
-    async fn named(&self, name: &RefName) -> Result<Named, Failure> {
-        let (reference, tag) = tokio::join!(self.api.reference(name), self.api.tag(name));
-        let failed = |error| engine_failure(&error, self.location);
-        Ok(Named {
-            reference: reference.map_err(failed)?.map(|found| found.head),
-            tag: tag.map_err(failed)?.map(|found| found.changeset),
-        })
-    }
-
-    /// The ref `name`, else the tag `name`.
-    async fn name(&self, text: &str, name: &RefName) -> Result<ChangesetId, Failure> {
-        let named = self.named(name).await?;
-        pick(text, name, named)
-    }
-
-    /// The changeset that hex digits in lowercase name: the start of an id, or a name.
-    async fn hex(&self, text: &str, prefix: &IdPrefix) -> Result<ChangesetId, Failure> {
-        let Ok(name) = RefName::new(prefix.to_string()) else {
-            // Hex digits of an id's length are always a name; were they not, they would be
-            // an id only.
-            return self.find(text, prefix).await;
-        };
-        let (found, named) = tokio::join!(self.found(prefix), self.named(&name));
-        let (found, named) = (found?, named?);
-        if named.reference.is_none() && named.tag.is_none() {
-            return match found {
-                Found::One(id) => Ok(id),
-                Found::None => Err(no_match(text, prefix)),
-                Found::Several { first, more } => Err(ambiguous(
-                    text,
-                    &format!("the ids of several changesets start with {prefix}"),
-                    &[],
-                    &Matches::of(prefix, &first, more),
-                )),
-            };
-        }
-        let ids = match found {
-            Found::None => return pick(text, &name, named),
-            Found::One(id) => Matches::of(prefix, &[id], false),
-            Found::Several { first, more } => Matches::of(prefix, &first, more),
-        };
-        let starts = if ids.ids.len() == 1 {
-            "the id of a changeset"
-        } else {
-            "the ids of several changesets"
-        };
-        Err(ambiguous(
+/// The failure of `text`, which names more than one thing, as `ambiguity` says.
+fn ambiguous_failure(text: &str, ambiguity: &Ambiguity) -> Failure {
+    let forms = ambiguity.forms();
+    match ambiguity {
+        Ambiguity::Ids {
+            prefix,
+            first,
+            more,
+        } => ambiguous(
             text,
-            &format!("{} that name, and it starts {starts}", named.what()),
-            &named.forms(&name),
-            &ids,
-        ))
-    }
-
-    /// The changeset that the commit of `source` whose id starts with `id` became.
-    async fn mapped(
-        &self,
-        text: &str,
-        source: &SourceName,
-        id: &SourceIdPrefix,
-    ) -> Result<ChangesetId, Failure> {
-        let found = self
-            .api
-            .find_mapped_ids(source, id)
-            .await
-            .map_err(|error| engine_failure(&error, self.location))?;
-        match found {
-            FoundMapped::One(_, changeset) => Ok(changeset),
-            // A whole id names its commit, though longer ids start with it: it comes first.
-            FoundMapped::Several { first, .. }
-                if first
-                    .first()
-                    .is_some_and(|(found, _)| found.as_bytes().len() * 2 == id.digits()) =>
-            {
-                Ok(first[0].1)
-            }
-            FoundMapped::Several { first, more } => {
-                let ids: Vec<&SourceId> = first.iter().map(|(found, _)| found).collect();
-                Err(ambiguous(
-                    text,
-                    &format!("the ids of several commits of `{source}` start with {id}"),
-                    &[],
-                    &Matches::of_source(source, id, &ids, more),
-                ))
-            }
-            FoundMapped::None => {
-                let declared = self
-                    .api
-                    .declaration(source)
-                    .await
-                    .map_err(|error| engine_failure(&error, self.location))?;
-                Err(match declared {
-                    None => Failure::new(
-                        format!(
-                            "unknown revision `{text}`: nothing was imported from a source \
-                             `{source}`"
-                        ),
-                        Some(
-                            "`urd import git` keeps what it imports under the source `git`, or \
-                             the one `--source` names"
-                                .to_owned(),
-                        ),
-                        Details::UnknownRevision {
-                            text: text.to_owned(),
-                            reason: "unknown-source",
-                            from: None,
-                        },
-                    ),
-                    Some(_) => Failure::new(
-                        format!(
-                            "unknown revision `{text}`: no commit imported from `{source}` has \
-                             an id that starts with {id}"
-                        ),
-                        Some("`urd import git` imports what is new".to_owned()),
-                        Details::UnknownRevision {
-                            text: text.to_owned(),
-                            reason: "not-mapped",
-                            from: None,
-                        },
-                    ),
-                })
-            }
+            &format!("the ids of several changesets start with {prefix}"),
+            &forms,
+            &Matches::of(prefix, first, *more),
+        ),
+        Ambiguity::RefAndTag { .. } => ambiguous(
+            text,
+            "a ref and a tag have that name",
+            &forms,
+            &Matches::none(),
+        ),
+        Ambiguity::NameAndIds {
+            reference,
+            tag,
+            prefix,
+            first,
+            more,
+            ..
+        } => {
+            let what = match (reference, tag) {
+                (true, true) => "a ref and a tag have",
+                (true, false) => "a ref has",
+                (false, true) => "a tag has",
+                (false, false) => "nothing has",
+            };
+            let ids = Matches::of(prefix, first, *more);
+            let starts = if ids.ids.len() == 1 {
+                "the id of a changeset"
+            } else {
+                "the ids of several changesets"
+            };
+            ambiguous(
+                text,
+                &format!("{what} that name, and it starts {starts}"),
+                &forms,
+                &ids,
+            )
+        }
+        Ambiguity::Mapped {
+            source,
+            prefix,
+            first,
+            more,
+        } => {
+            let ids: Vec<&SourceId> = first.iter().map(|(found, _)| found).collect();
+            ambiguous(
+                text,
+                &format!("the ids of several commits of `{source}` start with {prefix}"),
+                &forms,
+                &Matches::of_source(source, prefix, &ids, *more),
+            )
         }
     }
 }
 
-/// What the name `name`, written `text`, names: its ref, else its tag.
-fn pick(text: &str, name: &RefName, named: Named) -> Result<ChangesetId, Failure> {
-    match (named.reference, named.tag) {
-        (Some(_), Some(_)) => Err(ambiguous(
-            text,
-            &format!("{} that name", named.what()),
-            &named.forms(name),
-            &Matches::none(),
-        )),
-        (Some(id), None) | (None, Some(id)) => Ok(id),
-        (None, None) => {
-            let hint = if name.as_str().len() < MIN_PREFIX_DIGITS
-                && name.as_str().bytes().all(|byte| byte.is_ascii_hexdigit())
-            {
-                "`urd refs` and `urd tags` list them; the start of a changeset's id has at \
-                 least 4 digits"
-            } else {
-                "`urd refs` and `urd tags` list them"
-            };
-            Err(Failure::new(
-                format!("unknown revision `{text}`: no ref or tag has that name"),
-                Some(hint.to_owned()),
-                Details::UnknownRevision {
-                    text: text.to_owned(),
-                    reason: "no-name",
-                    from: None,
-                },
-            ))
-        }
-    }
+/// The failure of the name `name`, written `text`, which no ref or tag has.
+fn no_name(text: &str, name: &RefName) -> Failure {
+    let hint = if name.as_str().len() < MIN_PREFIX_DIGITS
+        && name.as_str().bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        "`urd refs` and `urd tags` list them; the start of a changeset's id has at least 4 \
+         digits"
+    } else {
+        "`urd refs` and `urd tags` list them"
+    };
+    Failure::new(
+        format!("unknown revision `{text}`: no ref or tag has that name"),
+        Some(hint.to_owned()),
+        Details::UnknownRevision {
+            text: text.to_owned(),
+            reason: "no-name",
+            from: None,
+        },
+    )
 }
 
 /// The ids that the digits of an ambiguous revision start: whole for a program, as a person
