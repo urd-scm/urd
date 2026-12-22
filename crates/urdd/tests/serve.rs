@@ -19,6 +19,7 @@ use std::time::Duration;
 use common::{Running, commit, content, default_workspace, folder_with, raw, run};
 use urd_engine::{Error, RefName, RefRules, RepoApi, TransportKind};
 use urd_env::{Env, Fs, RealEnv};
+use urd_store::ObjectBackend as _;
 use urdd::{
     AdminClient, CommandError, Config, CreateError, Done, FolderError, InvalidRepoName, Options,
     RepoName, ServeError, Server, admin, folder,
@@ -432,5 +433,59 @@ fn a_local_command_on_a_served_repository_is_refused_with_a_clear_message() {
         // Free once the server stopped.
         let (exit, err) = urd(&["log"]).await;
         assert_eq!(exit.code(), 0, "{err}");
+    });
+}
+
+#[test]
+fn the_objects_of_a_repository_are_served_as_stored_and_fetched_whole() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono", "web"]).await;
+        let server = Running::start(&dir).await;
+        let repo = server.client("mono");
+        let (first, _) = commit(&repo, None, 1, "a/b.txt", b"one\n", 1).await;
+        let root = repo.root_tree(first).await.unwrap();
+        let objects = repo.objects();
+        // A fetch into an empty store gives the tree whole: its nodes and its content.
+        let store = urd_store::MemObjects::new();
+        let fetched = objects
+            .fetch(root, &store, urd_rpc::Trees::Auto)
+            .await
+            .unwrap();
+        assert_eq!((fetched.trees, fetched.contents), (2, 1), "{fetched:?}");
+        let content = urd_types::id::ContentId::of(b"one\n");
+        assert!(store.has(content.hash()).await.unwrap());
+        // What a client stores goes through the checks of the repository: the content has its
+        // information, as one put through it.
+        let bytes = b"stored as a frame\n".to_vec();
+        let id = urd_types::object::ObjectType::Content.hash(&bytes);
+        let mut frame = Vec::new();
+        urd_types::frame::encode(
+            &urd_types::frame::Frame {
+                id,
+                tag: urd_types::object::ObjectType::Content.tag(),
+                codec: urd_types::frame::Codec::None,
+                raw_len: u32::try_from(bytes.len()).unwrap(),
+                payload: &bytes,
+            },
+            &mut frame,
+        )
+        .unwrap();
+        objects.put(vec![frame]).await.unwrap();
+        let info = repo
+            .content_infos(&[urd_types::id::ContentId::from_hash(id)])
+            .await
+            .unwrap();
+        assert_eq!(info[0].unwrap().size, bytes.len() as u64);
+        assert_eq!(
+            objects.has(&[id, content.hash()]).await.unwrap(),
+            [true, true]
+        );
+        // Another repository holds none of it.
+        let web = server.client("web").objects();
+        assert_eq!(
+            web.has(&[id, content.hash()]).await.unwrap(),
+            [false, false]
+        );
+        server.stop().await;
     });
 }

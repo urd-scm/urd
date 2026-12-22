@@ -2679,6 +2679,7 @@ dependencies = [
  "urd-local",
  "urd-meta",
  "urd-rpc",
+ "urd-store",
  "urd-types",
 ]
 

@@ -21,7 +21,7 @@ use connectrpc::{ConnectError, Interceptor, RequestHead};
 use urd_engine::{OpenError as EngineOpenError, RepoApi};
 use urd_env::{Env, Fs, LockKind, LockOf};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
-use urd_rpc::Resolve;
+use urd_rpc::{ObjectStore, Resolve};
 
 use crate::folder::{self, CreateError, SERVED_FILE, STORE_DIR};
 use crate::log::CallName;
@@ -48,6 +48,8 @@ pub(crate) struct Repos<E: Env, A> {
 struct Held<E: Env, A> {
     engine: Arc<A>,
     local: Local<E>,
+    /// Its store of objects, for the service of objects.
+    objects: ObjectStore,
     /// The lock of `served`, held as long as the repository is.
     _served: LockOf<E>,
 }
@@ -86,6 +88,15 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .map(|held| Arc::clone(&held.engine))
+    }
+
+    /// The store of objects of the repository `name`, if it is open.
+    pub(crate) fn objects(&self, name: &str) -> Option<ObjectStore> {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .map(|held| held.objects.clone())
     }
 
     /// Opens the repository `name`, unless it is open.
@@ -142,6 +153,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
                 name.as_str().to_owned(),
                 Arc::new(Held {
                     engine: Arc::new(engine),
+                    objects: ObjectStore::new(local.clone()),
                     local,
                     _served: held,
                 }),
@@ -187,6 +199,10 @@ impl<E: Env, A: RepoApi + 'static> Resolve for Resolver<E, A> {
 
     fn resolve(&self, name: &str) -> Option<Arc<A>> {
         self.0.get(name)
+    }
+
+    fn objects(&self, name: &str) -> Option<ObjectStore> {
+        self.0.objects(name)
     }
 }
 
