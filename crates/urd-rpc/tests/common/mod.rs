@@ -10,17 +10,20 @@
 )]
 
 pub mod fake;
+pub mod trees;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::oneshot;
 use urd_engine::{Engine, Initialised, RepoApi};
-use urd_env::{Env, Listener, Net, RealEnv};
+use urd_env::{EntryKind, Env, Fs, Listener, Net, RealEnv};
 use urd_meta::{KeyRange, MemMeta, MetaBackend};
-use urd_rpc::RemoteClient;
-use urd_store::MemObjects;
+use urd_rpc::{ObjectStore, RemoteClient, Resolve};
+use urd_store::{MemObjects, ObjectBackend};
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::object::{Object, ObjectType};
@@ -88,6 +91,17 @@ impl Server {
         Self::with_router(env, router).await
     }
 
+    /// Serves `repos`, by name, with their stores of objects, on a free port of the loopback
+    /// of `env`.
+    pub async fn with_objects<A, B>(env: &RealEnv, repos: Vec<(&str, Arc<A>, B)>) -> Self
+    where
+        A: RepoApi + 'static,
+        B: ObjectBackend,
+    {
+        let router = urd_rpc::router(Stores::new(repos));
+        Self::with_router(env, router).await
+    }
+
     /// Serves `router` on a free port of the loopback of `env`.
     pub async fn with_router(env: &RealEnv, router: axum::Router) -> Self {
         let listener = env.net().bind(0).await.unwrap();
@@ -122,6 +136,75 @@ impl Server {
             task.await.unwrap();
         }
     }
+}
+
+/// Repositories by name, each with its store of objects, for the service of objects.
+pub struct Stores<A> {
+    repos: BTreeMap<String, (Arc<A>, ObjectStore)>,
+}
+
+impl<A> Stores<A> {
+    pub fn new<B: ObjectBackend>(repos: Vec<(&str, Arc<A>, B)>) -> Self {
+        Self {
+            repos: repos
+                .into_iter()
+                .map(|(name, repo, store)| (name.to_owned(), (repo, ObjectStore::new(store))))
+                .collect(),
+        }
+    }
+}
+
+impl<A: RepoApi + 'static> Resolve for Stores<A> {
+    type Repo = A;
+
+    fn resolve(&self, name: &str) -> Option<Arc<A>> {
+        self.repos.get(name).map(|(repo, _)| Arc::clone(repo))
+    }
+
+    fn objects(&self, name: &str) -> Option<ObjectStore> {
+        self.repos.get(name).map(|(_, store)| store.clone())
+    }
+}
+
+/// A new, empty directory under the build's own temporary directory, removed when dropped.
+pub struct Scratch {
+    pub dir: PathBuf,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        let env = RealEnv::new();
+        let mut name = String::from("urd-rpc-");
+        for byte in &env.random_u64().unwrap().to_le_bytes()[..6] {
+            write!(name, "{byte:02x}").unwrap();
+        }
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        env.fs().create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        remove_tree(&RealEnv::new(), &self.dir);
+    }
+}
+
+/// Removes `dir` and everything in it, as far as it can.
+fn remove_tree(env: &RealEnv, dir: &Path) {
+    let Ok(entries) = env.fs().read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let path = dir.join(&entry.name);
+        match entry.kind {
+            EntryKind::Dir => remove_tree(env, &path),
+            EntryKind::File | EntryKind::Symlink | EntryKind::Other => {
+                let _ = env.fs().remove_file(&path);
+            }
+        }
+    }
+    let _ = env.fs().remove_dir(dir);
 }
 
 /// Runs `future` to its end on a runtime of its own, with the real network.

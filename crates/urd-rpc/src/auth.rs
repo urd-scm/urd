@@ -32,6 +32,9 @@ const REPO: &str = urd_proto::SERVICE;
 /// The service of a repository's readable views, which reads alone.
 const VIEW: &str = urd_proto::VIEW_SERVICE;
 
+/// The service of objects, by their ids.
+const OBJECTS: &str = urd_proto::OBJECTS_SERVICE;
+
 /// Every method of every service of a repository, with what it needs: `(service, method,
 /// operation)`. A read gives what the repository holds; a write adds to it or moves what
 /// names it (a workspace, a ref, a tag, the map of an import).
@@ -75,6 +78,10 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (VIEW, "History", Op::Read),
     (VIEW, "Diff", Op::Read),
     (VIEW, "Resolve", Op::Read),
+    (OBJECTS, "Get", Op::Read),
+    (OBJECTS, "Expand", Op::Read),
+    (OBJECTS, "Has", Op::Read),
+    (OBJECTS, "Put", Op::Write),
 ];
 
 /// What the method `method` of the service `service` needs, as [`CLASSES`] says; `None`

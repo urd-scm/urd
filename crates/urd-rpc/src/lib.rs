@@ -31,6 +31,15 @@
 //! encodings (a forge in another language). What it answers is computed by `urd-view`, as
 //! the command line computes it.
 //!
+//! # Objects
+//!
+//! For the repositories whose store of objects its [`Resolve`] gives
+//! ([`Resolve::objects`]), the server offers `urd.objects.v1.Objects` too, at the same paths
+//! (`/mono/urd.objects.v1.Objects/Get`): objects by their ids, sent as the frames their store
+//! holds them in; every node of a tree in one call; and objects stored, checked first. A
+//! client reaches it with [`RemoteClient::objects`], and fetches a tree and its contents into
+//! a store with [`ObjectsClient::fetch`]. Each side checks every frame the other sends.
+//!
 //! # Connections
 //!
 //! Both sides reach the network through the environment ([`urd_env::Env::net`]): a server
@@ -54,6 +63,7 @@
 mod auth;
 mod client;
 mod errors;
+mod objects;
 mod server;
 mod view;
 mod wire;
@@ -61,6 +71,10 @@ mod wire;
 pub use auth::{CLASSES, Guard, class};
 pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
 pub use errors::RemoteCause;
+pub use objects::{
+    Answer, BadAnswer, Fetched, MAX_EXPANDED, MAX_OBJECT_IDS, Object, ObjectStore, ObjectsClient,
+    ObjectsError, PART_BYTES, Part, Trees, Wrong,
+};
 pub use server::{Resolve, ServiceOptions, router, router_with, serve};
 pub use view::DEFAULT_PAGE;
 

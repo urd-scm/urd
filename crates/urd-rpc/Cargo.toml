@@ -17,6 +17,9 @@ base64.workspace = true
 buffa.workspace = true
 # Connect, gRPC and gRPC-Web: the server's handling of a call, and the client's.
 connectrpc = { workspace = true, features = ["client", "server"] }
+# The answers of the service of objects, as streams, and the reads a server runs ahead of
+# them.
+futures-util.workspace = true
 http.workspace = true
 # The adapter from a stream of the environment to what the client's HTTP/2 reads.
 hyper-util = { workspace = true, features = ["tokio"] }
@@ -32,7 +35,8 @@ urd-env.workspace = true
 urd-meta.workspace = true
 urd-proto = { workspace = true, features = ["client"] }
 urd-store.workspace = true
-urd-types.workspace = true
+# Frames, whose payloads both sides unpack to check them.
+urd-types = { workspace = true, features = ["zstd"] }
 # The readable views: what they answer, computed as the command line computes it.
 urd-view.workspace = true
 
@@ -41,6 +45,8 @@ proptest.workspace = true
 # The answers of the views in Connect's JSON, read as any client reads them.
 serde_json.workspace = true
 urd-git = { path = "../urd-git" }
+# A store of objects on disk, whose frames are compressed.
+urd-local = { path = "../urd-local" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 urd-env = { workspace = true, features = ["sim"] }
 

@@ -342,6 +342,21 @@ fn every_method_of_every_service_has_a_class() {
         .map(|(_, _, op)| *op)
         .collect();
     assert_eq!(views, [Op::Read; 4]);
+    // The objects are read by id, looked for, and stored.
+    let objects: Vec<(&str, Op)> = CLASSES
+        .iter()
+        .filter(|(service, _, _)| *service == urd_proto::OBJECTS_SERVICE)
+        .map(|(_, method, op)| (*method, *op))
+        .collect();
+    assert_eq!(
+        objects,
+        [
+            ("Get", Op::Read),
+            ("Expand", Op::Read),
+            ("Has", Op::Read),
+            ("Put", Op::Write)
+        ]
+    );
     for (service, method, op) in CLASSES {
         assert_eq!(urd_rpc::class(service, method), Some(*op));
         // The writes are the methods whose names begin with a verb that writes: a table
