@@ -11,8 +11,8 @@ use proptest::collection::btree_map;
 use proptest::prelude::*;
 
 use super::{
-    AsyncWalk, Change, Cutter, ENTRY_ESTIMATE, EntryOf, Fetch, Map, NewObject, Node, Params, Start,
-    Walk, boundary_hash, encode_node, encoded_len, first_cut, lookup, now,
+    AsyncWalk, Change, Cutter, ENTRY_ESTIMATE, EntryOf, Fetch, LIMIT, Map, MapKind, NewObject,
+    Node, Params, Start, Walk, boundary_hash, encode_node, encoded_len, first_cut, lookup, now,
 };
 use crate::Hash;
 use crate::cbor::Value;
@@ -21,7 +21,7 @@ use crate::changeset::{
 };
 use crate::id::{ContentId, TreeId};
 use crate::object::{self, ObjectType};
-use crate::path::{Name, RepoPath};
+use crate::path::{MAX_NAME_LEN, Name, RepoPath};
 use crate::tree::{self, Entry, Rollup, Tree, TreeBuilder, TreeMap};
 
 mod decode;
@@ -805,6 +805,60 @@ fn a_hash_equal_to_its_threshold_fails_the_hash_test() {
     // The hash is the threshold: no cut. With one unit more, it is below: a cut.
     assert_eq!(push(unit), Ok(false));
     assert_eq!(push(unit + 1), Ok(true));
+}
+
+#[test]
+fn the_check_of_the_constants_refuses_each_promise_broken() {
+    let tree = Params::of(MapKind::Tree);
+    let longest = MapKind::Tree.max_key_len();
+    // The constants of both kinds keep every promise.
+    assert!(tree.is_sound(longest));
+    assert!(Params::of(MapKind::FileChanges).is_sound(MapKind::FileChanges.max_key_len()));
+    // Each promise at its edge, kept.
+    let edges = [
+        // A flat map of the limit.
+        Params {
+            flat: LIMIT,
+            ..tree
+        },
+        // Two of the largest items, and one more, fill the limit.
+        Params {
+            largest_item: LIMIT / 3,
+            ..tree
+        },
+        // The minimum is where a cut is forced.
+        Params {
+            minimum: LIMIT - tree.largest_item,
+            ..tree
+        },
+        Params { minimum: 1, ..tree },
+    ];
+    for params in edges {
+        assert!(params.is_sound(longest), "{params:?}");
+    }
+    assert!(tree.is_sound(MAX_NAME_LEN));
+    // Each promise broken alone.
+    let broken = [
+        Params {
+            flat: LIMIT + 1,
+            ..tree
+        },
+        Params {
+            largest_item: LIMIT / 3 + 1,
+            ..tree
+        },
+        Params {
+            minimum: LIMIT - tree.largest_item + 1,
+            ..tree
+        },
+        Params { minimum: 0, ..tree },
+    ];
+    for params in broken {
+        assert!(!params.is_sound(longest), "{params:?}");
+    }
+    // A key whose threshold does not fit in a `u64`, and a name longer than a key.
+    assert!(!tree.is_sound(longest + 1));
+    assert!(!tree.is_sound(MAX_NAME_LEN - 1));
 }
 
 // Updates of stored trees, against a fresh build of the new entries.
