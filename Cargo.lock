@@ -2420,6 +2420,7 @@ dependencies = [
  "tokio",
  "toml",
  "tower",
+ "urd-auth",
  "urd-derive",
  "urd-engine",
  "urd-env",
@@ -2434,6 +2435,7 @@ dependencies = [
  "urd-types",
  "urd-view",
  "urd-wc",
+ "urdd",
 ]
 
 [[package]]
