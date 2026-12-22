@@ -101,6 +101,30 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
         bytes: Vec<u8>,
     ) -> impl Future<Output = Result<Put, StoreError>> + Send;
 
+    /// Stores the object `bytes` of type `ty`, whose id is `id`, as [`put`](Self::put)
+    /// does (promises 1 to 3), given with `frame`, a frame of it as another store holds it
+    /// (see [`urd_types::frame`]): for a writer that received the object that way, such as
+    /// a fetch.
+    ///
+    /// A store that keeps its objects in frames may keep this one as it came, once it has
+    /// checked that it is one of the object, and save compressing the object again. A frame
+    /// that is not one of the object is never kept: the object is stored as `put` stores
+    /// it. The default stores the bytes with `put`, and leaves the frame.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`put`](Self::put). A frame that is not kept is no error.
+    fn put_frame(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+        frame: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
+        drop(frame);
+        self.put(ty, id, bytes)
+    }
+
     /// The object named `id`, or `None` if the store doesn't hold it (promise 4).
     ///
     /// # Errors

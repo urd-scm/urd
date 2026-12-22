@@ -329,3 +329,24 @@ async fn the_contract_notices_a_store_that_fails() {
         assert!(contract::agrees_with_model(store, 0, 300).await.is_err());
     }
 }
+
+#[tokio::test]
+async fn a_put_with_a_frame_is_a_put_to_the_faults() {
+    let store = Faulty::new(MemObjects::new());
+    let (ty, id, bytes) = content(b"framed");
+    store.fail_when(
+        Fault::Before,
+        1,
+        move |call| matches!(call, Call::Put { id: called, .. } if *called == id),
+    );
+    let error = store
+        .put_frame(ty, id, bytes.clone(), Vec::new())
+        .await
+        .unwrap_err();
+    assert!(injected(&error).is_some(), "{error}");
+    assert!(!store.has(id).await.unwrap());
+    assert_eq!(
+        store.put_frame(ty, id, bytes, Vec::new()).await.unwrap(),
+        Put::Stored
+    );
+}

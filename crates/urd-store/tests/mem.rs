@@ -420,3 +420,28 @@ async fn an_object_has_a_frame_of_its_bytes_whole() {
     assert_eq!(frame.codec, urd_types::frame::Codec::None);
     assert_eq!(frame.payload, &bytes[..]);
 }
+
+#[tokio::test]
+async fn a_put_with_a_frame_stores_the_object_as_a_put_does() {
+    // A store that keeps no frames stores the bytes, whatever frame comes with them.
+    let store = MemObjects::new();
+    let bytes = b"a content".to_vec();
+    let id = ObjectType::Content.hash(&bytes);
+    for (frame, expected) in [
+        (Vec::new(), Put::Stored),
+        (b"no frame".to_vec(), Put::AlreadyThere),
+    ] {
+        let put = store.put_frame(ObjectType::Content, id, bytes.clone(), frame);
+        assert_eq!(put.await.unwrap(), expected);
+    }
+    let stored = store.get(id).await.unwrap().unwrap();
+    assert_eq!((stored.ty, stored.bytes), (ObjectType::Content, bytes));
+    // And checks them as a put does.
+    let other = Hash::from_bytes([3; 32]);
+    let error = store
+        .put_frame(ObjectType::Content, other, b"other".to_vec(), Vec::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StoreError::WrongId { .. }), "{error}");
+    assert!(!store.has(other).await.unwrap());
+}

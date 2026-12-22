@@ -92,6 +92,11 @@
 //! others give one of the object whole. A frame's payload is not hashed on the way:
 //! whoever reads the object last checks it against its id.
 //!
+//! The other way, a writer that received an object in a frame, such as a fetch, gives the
+//! frame with the object ([`ObjectBackend::put_frame`]): a store that keeps frames may keep
+//! it as it came, rather than compress the object again, once it has checked that the
+//! frame is one of the object. Others store the object as a put does.
+//!
 //! # Reading stored trees
 //!
 //! The readers of stored trees and of long lists of file changes in [`urd_types`] take a
