@@ -33,13 +33,15 @@ use crate::{DeriveError, Derived, Refusal, What};
 /// The tree of a changeset: the id of its root directory. See the [crate
 /// documentation](crate) for what it is.
 ///
-/// Its mapping is named `tree`, version 1, and its value is the 32 bytes of the id.
+/// Its mapping is named `tree`, version 2, and its value is the 32 bytes of the id. Version 1
+/// named trees cut by an older rule, under which a large directory had another id: a value of
+/// version 1 is never read as one of version 2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RootTree(pub TreeId);
 
 impl Derived for RootTree {
     const NAME: &'static str = "tree";
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
     /// [`apply`] on the tree of the first parent, or on nothing for a changeset without
     /// parents.
