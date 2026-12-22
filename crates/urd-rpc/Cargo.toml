@@ -31,9 +31,13 @@ urd-meta.workspace = true
 urd-proto = { workspace = true, features = ["client"] }
 urd-store.workspace = true
 urd-types.workspace = true
+# The readable views: what they answer, computed as the command line computes it.
+urd-view.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+# The answers of the views in Connect's JSON, read as any client reads them.
+serde_json.workspace = true
 urd-git = { path = "../urd-git" }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 urd-env = { workspace = true, features = ["sim"] }
