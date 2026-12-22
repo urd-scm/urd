@@ -33,7 +33,7 @@ use urd_rpc::{Guard, ServiceOptions};
 use crate::admin;
 use crate::config::Config;
 use crate::folder::{self, FolderError};
-use crate::limits::{Admission, ConnectionSlots};
+use crate::limits::{Admission, ConnectionSlots, Metered};
 use crate::log::Logged;
 use crate::repos::{Opener, Opening, Repos, Resolver};
 use crate::tls;
@@ -207,6 +207,54 @@ impl<E: Env> Server<E> {
         self.serve(repos, listener, admin, stop).await
     }
 
+    /// The services of the repositories and of the admin, each with its limits and its
+    /// log; their health checks answer as `accepting` says.
+    fn services<A: RepoApi + 'static>(
+        &self,
+        repos: &Arc<Repos<E, A>>,
+        accepting: &Arc<AtomicBool>,
+    ) -> (Logged<Metered<axum::Router>>, Logged<Metered<axum::Router>>) {
+        let limits = &self.config.limits;
+        let admitting = Admission::new(limits);
+        let budget = admitting.budget();
+        let admission: Arc<dyn connectrpc::Interceptor> = Arc::new(admitting);
+        // In this order, each before the body of a call is read: the limits bound every
+        // call, the token of one that comes through is checked, and only then is its
+        // repository opened.
+        let options = ServiceOptions::default()
+            .with_interceptor(Arc::clone(&admission))
+            .with_interceptor(Arc::new(Guard::repositories(
+                self.env.clone(),
+                Arc::clone(&self.verifier),
+            )))
+            .with_interceptor(Arc::new(Opener(Arc::clone(repos))))
+            .with_time_limit(limits.call_time);
+        let repos_router = Logged::new(Metered::new(
+            urd_rpc::router_with(Resolver(Arc::clone(repos)), &options)
+                .route("/healthz", health(accepting)),
+            budget.clone(),
+        ));
+        let admin_router = Logged::new(Metered::new(
+            admin::router(
+                self.env.clone(),
+                &self.dir,
+                Arc::clone(repos),
+                &[
+                    admission,
+                    Arc::new(Guard::server(
+                        self.env.clone(),
+                        Arc::clone(&self.verifier),
+                        Op::Admin,
+                    )),
+                ],
+                limits.call_time,
+            )
+            .route("/healthz", health(accepting)),
+            budget,
+        ));
+        (repos_router, admin_router)
+    }
+
     async fn serve<A, L, M, F>(
         self,
         repos: Arc<Repos<E, A>>,
@@ -221,40 +269,8 @@ impl<E: Env> Server<E> {
         F: Future<Output = ()> + Send,
     {
         let limits = &self.config.limits;
-        let admission: Arc<dyn connectrpc::Interceptor> = Arc::new(Admission::new(limits));
-        // In this order, each before the body of a call is read: the limits bound every
-        // call, the token of one that comes through is checked, and only then is its
-        // repository opened.
-        let options = ServiceOptions::default()
-            .with_interceptor(Arc::clone(&admission))
-            .with_interceptor(Arc::new(Guard::repositories(
-                self.env.clone(),
-                Arc::clone(&self.verifier),
-            )))
-            .with_interceptor(Arc::new(Opener(Arc::clone(&repos))))
-            .with_time_limit(limits.call_time);
         let accepting = Arc::new(AtomicBool::new(true));
-        let repos_router = Logged::new(
-            urd_rpc::router_with(Resolver(Arc::clone(&repos)), &options)
-                .route("/healthz", health(&accepting)),
-        );
-        let admin_router = Logged::new(
-            admin::router(
-                self.env.clone(),
-                &self.dir,
-                Arc::clone(&repos),
-                &[
-                    admission,
-                    Arc::new(Guard::server(
-                        self.env.clone(),
-                        Arc::clone(&self.verifier),
-                        Op::Admin,
-                    )),
-                ],
-                limits.call_time,
-            )
-            .route("/healthz", health(&accepting)),
-        );
+        let (repos_router, admin_router) = self.services(&repos, &accepting);
         let listen = address(self.config.listen, listener.local_port().ok());
         let admin_at = address(self.config.admin, admin.local_port().ok());
         folder::write_serving(&self.env, &self.dir, &listen, &admin_at).await?;
@@ -380,7 +396,7 @@ fn open_engine<E: Env>(
 async fn connection<S>(
     stream: S,
     peer: SocketAddr,
-    service: Logged<axum::Router>,
+    service: Logged<Metered<axum::Router>>,
     tls: Option<TlsAcceptor>,
     config: ConnectionConfig,
     per_connection: u32,

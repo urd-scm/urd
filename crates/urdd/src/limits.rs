@@ -6,16 +6,30 @@
 //! is refused at once with `resource_exhausted`, in its protocol, never queued. The permits
 //! go with the call, in the extensions of its request, and come back when it ends, cut or
 //! not. So memory stays bounded however many large calls come: a request counts for the
-//! length it declares, or for the most a server reads of one ([`MAX_MESSAGE_BYTES`]) when
-//! it declares none, and none is read past that.
+//! length it declares, up to the most a server reads of one ([`MAX_MESSAGE_BYTES`]), and
+//! none is read past that.
+//!
+//! A request that declares no length, as a body sent in chunks does, counts for the bytes
+//! of it read so far: [`Metered`] takes their permits as they come, trying once each time,
+//! and a call whose body passes the limit is refused with `resource_exhausted`, as the rest
+//! are. Its permits too go with the call, and come back when it ends.
 //!
 //! The time limit of a call is the service's own (see
 //! [`ServiceOptions`](urd_rpc::ServiceOptions)).
 
-use std::sync::Arc;
+use std::convert::Infallible;
+use std::error::Error as StdError;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 
+use bytes::Bytes;
 use connectrpc::{ConnectError, Interceptor, RequestHead};
 use http::header::CONTENT_LENGTH;
+use http::{HeaderMap, Request, Response};
+use http_body::{Body, Frame, SizeHint};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use urd_rpc::MAX_MESSAGE_BYTES;
 
@@ -30,19 +44,26 @@ pub(crate) struct ConnectionSlots(pub(crate) Arc<Semaphore>);
 struct Admitted {
     _call: OwnedSemaphorePermit,
     _connection: Option<OwnedSemaphorePermit>,
-    _bytes: OwnedSemaphorePermit,
+    /// None for a request that declares no length, whose bytes are metered as they come.
+    _bytes: Option<OwnedSemaphorePermit>,
 }
 
 /// The unit of the semaphore of bytes: a KiB, so that a count of permits fits a `u32`.
 const UNIT: u64 = 1024;
 
+/// The bytes of requests being read, in all: permits of [`UNIT`]s.
+#[derive(Clone)]
+pub(crate) struct Budget {
+    bytes: Arc<Semaphore>,
+    /// The permits of `bytes`, in [`UNIT`]s.
+    units: u64,
+}
+
 /// The interceptor that takes the permits of each call, or refuses it.
 pub(crate) struct Admission {
     calls: Arc<Semaphore>,
     calls_max: u32,
-    bytes: Arc<Semaphore>,
-    /// The permits of `bytes`, in [`UNIT`]s.
-    units: u64,
+    budget: Budget,
 }
 
 impl Admission {
@@ -52,12 +73,27 @@ impl Admission {
         Self {
             calls: Arc::new(Semaphore::new(limits.calls as usize)),
             calls_max: limits.calls,
-            bytes: Arc::new(Semaphore::new(
-                usize::try_from(units).unwrap_or(Semaphore::MAX_PERMITS),
-            )),
-            units,
+            budget: Budget {
+                bytes: Arc::new(Semaphore::new(
+                    usize::try_from(units).unwrap_or(Semaphore::MAX_PERMITS),
+                )),
+                units,
+            },
         }
     }
+
+    /// The bytes of requests being read, which [`Metered`] takes from as well.
+    pub(crate) fn budget(&self) -> Budget {
+        self.budget.clone()
+    }
+}
+
+/// The length the headers `headers` declare of their body, if they declare one that reads.
+fn declared(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
 }
 
 #[connectrpc::async_trait]
@@ -78,32 +114,189 @@ impl Interceptor for Admission {
             })?),
             None => None,
         };
-        let most = MAX_MESSAGE_BYTES as u64;
-        let declared = head
-            .header(CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        let bytes = declared.map_or(most, |declared| declared.min(most));
-        let units = bytes.div_ceil(UNIT).max(1);
-        if units > self.units {
-            return Err(ConnectError::resource_exhausted(format!(
-                "a request of {bytes} bytes is more than this server reads at once"
-            )));
-        }
-        let units = u32::try_from(units).unwrap_or(u32::MAX);
-        let bytes = Arc::clone(&self.bytes)
-            .try_acquire_many_owned(units)
-            .map_err(|_| {
-                ConnectError::resource_exhausted(
-                    "the server is reading as many bytes of requests as it takes at once: try \
-                     again later",
-                )
-            })?;
+        let bytes = match declared(head.headers()) {
+            Some(declared) => {
+                let bytes = declared.min(MAX_MESSAGE_BYTES as u64);
+                let units = bytes.div_ceil(UNIT).max(1);
+                if units > self.budget.units {
+                    return Err(ConnectError::resource_exhausted(format!(
+                        "a request of {bytes} bytes is more than this server reads at once"
+                    )));
+                }
+                let units = u32::try_from(units).unwrap_or(u32::MAX);
+                let permits = Arc::clone(&self.budget.bytes)
+                    .try_acquire_many_owned(units)
+                    .map_err(|_| ConnectError::resource_exhausted(BUSY))?;
+                Some(permits)
+            }
+            // Metered as its bytes come.
+            None => None,
+        };
         head.extensions_mut().insert(Arc::new(Admitted {
             _call: call,
             _connection: connection,
             _bytes: bytes,
         }));
         Ok(())
+    }
+}
+
+/// The HTTP service `inner`, with the bytes of each request that declares no length taken
+/// from a [`Budget`] as they come.
+#[derive(Clone)]
+pub(crate) struct Metered<S> {
+    inner: S,
+    budget: Budget,
+}
+
+impl<S> Metered<S> {
+    pub(crate) fn new(inner: S, budget: Budget) -> Self {
+        Self { inner, budget }
+    }
+}
+
+impl<S, B> tower::Service<Request<B>> for Metered<S>
+where
+    S: tower::Service<
+            Request<MeteredBody<B>>,
+            Response = Response<axum::body::Body>,
+            Error = Infallible,
+        >,
+    S::Future: Send + 'static,
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    type Response = Response<axum::body::Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: Request<B>) -> Self::Future {
+        if declared(request.headers()).is_some() {
+            let answer = self
+                .inner
+                .call(request.map(|inner| MeteredBody { inner, meter: None }));
+            return Box::pin(answer);
+        }
+        let taken = Arc::new(Taken(Mutex::new(None)));
+        // The permits go with the call, as those of a declared length do.
+        request.extensions_mut().insert(Arc::clone(&taken));
+        let refused = Arc::new(AtomicBool::new(false));
+        let meter = Meter {
+            budget: self.budget.clone(),
+            read: 0,
+            units: 0,
+            taken,
+            refused: Arc::clone(&refused),
+        };
+        let headers = request.headers().clone();
+        let answer = self.inner.call(request.map(|inner| MeteredBody {
+            inner,
+            meter: Some(meter),
+        }));
+        Box::pin(async move {
+            let answer = answer.await;
+            // The service answers a body that failed as a failure of its own: the answer is
+            // the refusal of the limit, in the call's protocol.
+            if refused.load(Ordering::SeqCst) {
+                return Ok(ConnectError::resource_exhausted(BUSY)
+                    .into_http_response(&headers)
+                    .map(axum::body::Body::new));
+            }
+            answer
+        })
+    }
+}
+
+/// Why a call is refused when the bytes of requests being read are at the limit.
+const BUSY: &str =
+    "the server is reading as many bytes of requests as it takes at once: try again later";
+
+/// The permits a request that declares no length took so far, held until its call ends.
+struct Taken(Mutex<Option<OwnedSemaphorePermit>>);
+
+/// What a request's body took of its budget.
+struct Meter {
+    budget: Budget,
+    /// The bytes read so far.
+    read: u64,
+    /// The permits taken for them.
+    units: u64,
+    taken: Arc<Taken>,
+    /// Set once the budget had not the permits of the bytes read.
+    refused: Arc<AtomicBool>,
+}
+
+impl Meter {
+    /// Takes the permits of `more` bytes read: false if the budget has not that many.
+    fn take(&mut self, more: usize) -> bool {
+        self.read = self.read.saturating_add(more as u64);
+        let units = self.read.div_ceil(UNIT);
+        let Some(needed) = units.checked_sub(self.units).filter(|needed| *needed > 0) else {
+            return true;
+        };
+        let permits = u32::try_from(needed).ok().and_then(|needed| {
+            Arc::clone(&self.budget.bytes)
+                .try_acquire_many_owned(needed)
+                .ok()
+        });
+        let Some(permits) = permits else {
+            self.refused.store(true, Ordering::SeqCst);
+            return false;
+        };
+        self.units = units;
+        let mut taken = self.taken.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match taken.as_mut() {
+            Some(held) => held.merge(permits),
+            None => *taken = Some(permits),
+        }
+        true
+    }
+}
+
+/// A request's body, whose bytes are taken from the budget as they come when it declares no
+/// length.
+pub(crate) struct MeteredBody<B> {
+    inner: B,
+    meter: Option<Meter>,
+}
+
+impl<B> Body for MeteredBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn StdError + Send + Sync>>,
+{
+    type Data = Bytes;
+    type Error = Box<dyn StdError + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(meter), Some(data)) = (&mut this.meter, frame.data_ref())
+                    && !meter.take(data.len())
+                {
+                    return Poll::Ready(Some(Err(BUSY.into())));
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
     }
 }
