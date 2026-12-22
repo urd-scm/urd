@@ -8,8 +8,9 @@
 //! It prints each measure against its budget: from the start of the program serving ten
 //! repositories to its first answer to `/healthz`, under 100 ms; its memory while idle, under
 //! 30 MiB; a hundred small reads at once across four repositories on the loopback, each under
-//! 5 ms at the 99th percentile. It measures, and fails only if a call fails: timings on a
-//! shared machine vary too much for a verdict.
+//! 5 ms at the 99th percentile. The reads are also timed on a server of `urd-rpc` alone, to
+//! show what the server's layers add. It measures, and fails only if a call fails: timings on
+//! a shared machine vary too much for a verdict.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -31,6 +32,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -38,8 +40,10 @@ use std::time::Duration;
 
 use common::{Running, commit, folder_with, raw, read_file, run};
 use tokio::time::Instant;
-use urd_engine::{RefName, RefRules, RepoApi};
-use urd_env::RealEnv;
+use urd_engine::{Engine, RefName, RefRules, RepoApi};
+use urd_env::{Env, Fs, Listener, Net, RealEnv};
+use urd_local::{Local, Options as LocalOptions};
+use urd_rpc::RemoteClient;
 use urdd::Config;
 
 /// The duration at `quantile` of sorted `durations`.
@@ -121,8 +125,8 @@ fn stop(child: Child) {
 
 /// The resident memory of the process `pid`, in bytes.
 fn resident(pid: u32) -> u64 {
-    let status =
-        String::from_utf8(read_file(Path::new(&format!("/proc/{pid}/status"))).unwrap()).unwrap();
+    // The files of /proc say they are empty: read to their end.
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let line = status
         .lines()
         .find_map(|line| line.strip_prefix("VmRSS:"))
@@ -162,11 +166,9 @@ fn a_start_and_the_memory_of_an_idle_server() {
     // Each repository opened by a call, then idle again.
     run(async {
         for name in &names {
-            let client = urd_rpc::RemoteClient::new(
-                &RealEnv::new(),
-                &format!("http://127.0.0.1:{port}/{name}"),
-            )
-            .unwrap();
+            let client =
+                RemoteClient::new(&RealEnv::new(), &format!("http://127.0.0.1:{port}/{name}"))
+                    .unwrap();
             client.has_contents(&[]).await.unwrap();
         }
     });
@@ -182,54 +184,126 @@ fn a_start_and_the_memory_of_an_idle_server() {
     stop(child);
 }
 
+/// A server of `urd-rpc` alone, without the server's layers, of new repositories named
+/// `names` in `dir`, on a free port of the loopback: the port, and what stops it.
+async fn bare(dir: &Path, names: &[&str]) -> (u16, tokio::sync::oneshot::Sender<()>) {
+    let env = RealEnv::new();
+    env.fs().create_dir_all(dir).unwrap();
+    let mut repos = BTreeMap::new();
+    for name in names {
+        let local = Local::init(env.clone(), &dir.join(name), LocalOptions::default())
+            .await
+            .unwrap();
+        let meta = local.meta().clone();
+        let (engine, _) = Engine::init(env.clone(), local, meta).await.unwrap();
+        repos.insert((*name).to_owned(), Arc::new(engine));
+    }
+    let router = urd_rpc::router(move |name: &str| repos.get(name).cloned());
+    let listener = env.net().bind(0).await.unwrap();
+    let port = listener.local_port().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(urd_rpc::serve(listener, router, async move {
+        drop(stopped.await);
+    }));
+    (port, stop)
+}
+
+/// Makes a changeset and the ref `main` at it in each repository of `clients`.
+async fn fill(clients: &[Arc<RemoteClient>], main: &RefName) {
+    for client in clients {
+        let (head, _) = commit(&**client, None, 1, "f", b"x\n", 1).await;
+        client
+            .make_ref(main, head, RefRules::default())
+            .await
+            .unwrap();
+    }
+}
+
+/// Reads `main` in `clients`, `at_once` calls at a time, `rounds` times after a warm-up:
+/// the duration of each call, sorted.
+async fn reads(
+    clients: &[Arc<RemoteClient>],
+    main: &RefName,
+    at_once: usize,
+    rounds: usize,
+) -> Vec<Duration> {
+    let mut durations = Vec::with_capacity(rounds * at_once);
+    for round in 0..rounds + 5 {
+        let calls: Vec<_> = (0..at_once)
+            .map(|n| {
+                let (client, main) = (Arc::clone(&clients[n % clients.len()]), main.clone());
+                tokio::spawn(async move {
+                    let begun = Instant::now();
+                    client.reference(&main).await.unwrap().unwrap();
+                    begun.elapsed()
+                })
+            })
+            .collect();
+        for call in calls {
+            let took = call.await.unwrap();
+            // The first rounds warm the connections up.
+            if round >= 5 {
+                durations.push(took);
+            }
+        }
+    }
+    durations.sort();
+    durations
+}
+
 #[test]
 #[ignore = "a measure, run by hand in release"]
 fn a_hundred_reads_at_once_across_four_repositories() {
-    const ROUNDS: usize = 60;
-    const AT_ONCE: usize = 100;
     let names = ["a", "b", "c", "d"];
+    // The servers on a runtime of their own, as in a process of their own.
+    let servers = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (scratch, dir) = servers.block_on(folder_with(&Config::default(), &names));
+    let server = servers.block_on(Running::start(&dir));
+    let (bare_port, bare_stop) = servers.block_on(bare(&scratch.dir.join("bare"), &names));
     run(async {
-        let (_scratch, dir) = folder_with(&Config::default(), &names).await;
-        let server = Running::start(&dir).await;
+        let env = RealEnv::new();
         let main = RefName::new("main").unwrap();
-        let mut clients = Vec::new();
-        for name in names {
-            let client = server.client(name);
-            let (head, _) = commit(&client, None, 1, "f", b"x\n", 1).await;
-            client
-                .make_ref(&main, head, RefRules::default())
-                .await
-                .unwrap();
-            clients.push(Arc::new(client));
-        }
-        let mut durations = Vec::with_capacity(ROUNDS * AT_ONCE);
-        for round in 0..ROUNDS + 5 {
-            let calls: Vec<_> = (0..AT_ONCE)
-                .map(|n| {
-                    let (client, main) = (Arc::clone(&clients[n % clients.len()]), main.clone());
-                    tokio::spawn(async move {
-                        let begun = Instant::now();
-                        client.reference(&main).await.unwrap().unwrap();
-                        begun.elapsed()
-                    })
-                })
-                .collect();
-            for call in calls {
-                let took = call.await.unwrap();
-                // The first rounds warm the connections up.
-                if round >= 5 {
-                    durations.push(took);
+        let ours: Vec<_> = names
+            .iter()
+            .map(|name| Arc::new(server.client(name)))
+            .collect();
+        let theirs: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let url = format!("http://127.0.0.1:{bare_port}/{name}");
+                Arc::new(RemoteClient::new(&env, &url).unwrap())
+            })
+            .collect();
+        fill(&ours, &main).await;
+        fill(&theirs, &main).await;
+        for (what, at_once, rounds) in [
+            ("one read at a time", 1, 2000),
+            ("100 reads at once", 100, 60),
+        ] {
+            let bare = reads(&theirs, &main, at_once, rounds).await;
+            let through = reads(&ours, &main, at_once, rounds).await;
+            let (p50, p99) = (at(&through, 0.5), at(&through, 0.99));
+            println!(
+                "{what:<20} 4 repositories   p50 {:>6.2} ms   p99 {:>6.2} ms   (urd-rpc alone p50 {:.2} ms, p99 {:.2} ms){}",
+                millis(p50),
+                millis(p99),
+                millis(at(&bare, 0.5)),
+                millis(at(&bare, 0.99)),
+                if at_once == 100 {
+                    format!(
+                        "   budget p99 5 ms: {}",
+                        verdict(p99 < Duration::from_millis(5))
+                    )
+                } else {
+                    String::new()
                 }
-            }
+            );
         }
-        durations.sort();
-        let (p50, p99) = (at(&durations, 0.5), at(&durations, 0.99));
-        println!(
-            "100 reads at once, 4 repositories      p50 {:>7.2} ms   p99 {:>7.2} ms   budget p99 5 ms: {}",
-            millis(p50),
-            millis(p99),
-            verdict(p99 < Duration::from_millis(5))
-        );
-        server.stop().await;
     });
+    bare_stop.send(()).ok();
+    servers.block_on(server.stop());
 }
