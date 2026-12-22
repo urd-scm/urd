@@ -6,17 +6,7 @@
 //! network, so the same server runs on the real network and in the simulation. Each
 //! connection runs on a task of its own, its calls in parallel as the engine allows.
 //!
-//! **The stop.** When the future `stop` given to [`Server::run`] resolves (the program
-//! gives it SIGTERM and Ctrl-C), the server:
-//!
-//! 1. stops accepting connections, and `GET /healthz` answers 503;
-//! 2. asks each connection to end once its calls are answered: HTTP/2 sends GOAWAY, an idle
-//!    HTTP/1.1 connection closes;
-//! 3. waits for the calls in flight up to the stop's time limit (`limits.stop_ms`), then
-//!    cuts those left: their clients see the connection break, and what a cut call did
-//!    is what [`RepoApi`] allows of a call that fails;
-//! 4. closes every repository, so that what it answered is durable and its locks free;
-//! 5. frees the data folder.
+//! How the server stops is described on [`Server`].
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -105,7 +95,19 @@ impl From<FolderError> for ServeError {
     }
 }
 
-/// A data folder, taken to be served: see the [module documentation](self).
+/// A data folder, taken to be served.
+///
+/// **The stop.** When the future `stop` given to [`Server::run`] resolves (the program
+/// gives it SIGTERM and Ctrl-C), the server:
+///
+/// 1. stops accepting connections, and `GET /healthz` answers 503;
+/// 2. asks each connection to end once its calls are answered: HTTP/2 sends GOAWAY, an idle
+///    HTTP/1.1 connection closes;
+/// 3. waits for the calls in flight up to the stop's time limit (`limits.stop_ms`), then
+///    cuts those left: their clients see the connection break, and what a cut call did
+///    is what [`RepoApi`] allows of a call that fails;
+/// 4. closes every repository, so that what it answered is durable and its locks free;
+/// 5. frees the data folder.
 pub struct Server<E: Env> {
     env: E,
     dir: PathBuf,
@@ -173,7 +175,7 @@ impl<E: Env> Server<E> {
     }
 
     /// Serves the repositories on `listener`, and the admin service on `admin`, until
-    /// `stop` resolves; then stops as the [module documentation](self) says, and returns.
+    /// `stop` resolves; then stops as [`Server`] says, and returns.
     /// The listeners should be bound to the addresses of the configuration: the server
     /// writes them in the data folder, with the ports the listeners have, for the commands
     /// that look for it.

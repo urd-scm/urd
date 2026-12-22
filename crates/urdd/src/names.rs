@@ -1,23 +1,23 @@
-//! The names of repositories.
-//!
-//! A repository is a directory of the data folder, named by its name: so a name must never
-//! lead out of the folder, nor be two names on another system. A name follows the rule of a
-//! ref's name ([`RefName`]): components of lowercase ASCII letters, digits, `.`, `_` and
-//! `-`, separated by `/`, each starting with a letter or a digit, so that no component is
-//! `.` or `..`, and no name holds a separator of Windows or a capital letter. Two more rules
-//! keep a data folder movable to any system: no component ends with a dot, which Windows
-//! drops, and none is a name Windows keeps for a device (`con`, `nul`, `com1`, ...), with or
-//! without an extension.
-//!
-//! As with refs, no name is the directory of another (`a` and `a/b`): the data folder
-//! refuses the second when it is made.
+//! The names of repositories: see [`RepoName`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use urd_engine::{InvalidRefName, RefName};
 
-/// The name of a repository: see the [module documentation](self).
+/// The name of a repository.
+///
+/// A repository is a directory of the data folder, named by its name: so a name must never
+/// lead out of the folder, nor be two names on another system. A name follows the rule of a
+/// ref's name ([`RefName`]): components of lowercase ASCII letters, digits, `.`, `_` and
+/// `-`, separated by `/`, each starting with a letter or a digit, so that no component is
+/// `.` or `..`, and no name holds a separator of Windows or a capital letter. Two more rules
+/// keep a data folder movable to any system: no component ends with a dot, which Windows
+/// drops, and none is a name Windows keeps for a device (`con`, `nul`, `com1`, ...), with or
+/// without an extension.
+///
+/// As with refs, no name is the directory of another (`a` and `a/b`): the data folder
+/// refuses the second when it is made.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RepoName(RefName);
 
