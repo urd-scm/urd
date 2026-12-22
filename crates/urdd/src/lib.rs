@@ -1,0 +1,59 @@
+//! The server: every repository of a data folder, served on one address over Connect, gRPC
+//! and gRPC-Web, with limits, a log of calls and a clean stop.
+//!
+//! `urdd` is a thin program around the server of `urd-rpc`, which turns calls into calls
+//! of a repository's interface. What it adds:
+//!
+//! - **a data folder** ([`folder`]): a configuration ([`config`]), and the repositories,
+//!   each laid out as a local repository's stores and opened with `urd-local`, one engine
+//!   over one store and one metadata store each;
+//! - **repositories opened at their first call** and kept open, their lock held, so that a
+//!   local command can't open one meanwhile;
+//! - **an admin service** ([`admin`]) that makes and lists repositories, on a loopback
+//!   address of its own, as it has no authentication yet;
+//! - **TLS**, or plain HTTP on a loopback address only, unless told otherwise at the start;
+//! - **limits**: calls in flight, in all and per connection, bytes of requests being read,
+//!   and the time of a call; past them a call fails at once, never hangs;
+//! - **a log**: one line per call, through `tracing`; and `GET /healthz`;
+//! - **a clean stop**, which lets the calls in flight finish up to a time limit, then
+//!   closes every repository ([`Server::run`]).
+//!
+//! It reaches the disk and the network only through an [`Env`](urd_env::Env), so its tests
+//! run the whole server in the simulation, where a stop or a power cut comes in the middle
+//! of calls.
+//!
+//! Left to others: authentication, the service of objects, the client's remote commands, and
+//! packaging the program for a host.
+
+pub mod admin;
+pub mod config;
+pub mod folder;
+mod limits;
+mod log;
+mod names;
+mod repos;
+mod server;
+mod tls;
+
+pub use admin::{AdminClient, AdminError, CommandError, Done};
+pub use config::{Config, ConfigError, Limits, Tls};
+pub use folder::{CreateError, FolderError};
+pub use names::{InvalidRepoName, RepoName};
+pub use server::{Options, ServeError, Server};
+
+/// The package `urd.admin.v1`: the admin service and its messages, generated from
+/// `proto/urd/admin/v1/admin.proto`. A test generates it again, and fails if it differs:
+/// after a change to the definition, run `URD_PROTO_WRITE=1 cargo test -p urdd --test
+/// generated`.
+#[allow(
+    missing_docs,
+    unreachable_pub,
+    unused_qualifications,
+    non_camel_case_types,
+    clippy::all,
+    clippy::pedantic,
+    reason = "generated code"
+)]
+pub mod pb {
+    include!("generated/admin.rs");
+}

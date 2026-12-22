@@ -1,0 +1,227 @@
+//! The repositories a server holds open: each opened at its first call, kept open, and
+//! closed at the stop.
+//!
+//! A repository opens with `urd-local`, its lock taken alone and tried once: one that a
+//! local command holds is not opened, and its call fails with `unavailable`, which a client
+//! may try again. Once open, the server holds the lock until its stop, so a local command is
+//! refused in turn; and the lock of `served` beside it, which tells that command why.
+//!
+//! Opening reads the disk, and the [`Resolve`] of `urd-rpc` that finds a repository for each
+//! call does not wait: so an interceptor ([`Opener`]) opens the repository of a call before
+//! the call is read, and the resolver only looks it up.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use connectrpc::{ConnectError, Interceptor, RequestHead};
+use urd_engine::{OpenError as EngineOpenError, RepoApi};
+use urd_env::{Env, Fs, LockKind, LockOf};
+use urd_local::{Local, OpenError as LocalOpenError, Options};
+use urd_rpc::Resolve;
+
+use crate::folder::{self, CreateError, SERVED_FILE, STORE_DIR};
+use crate::log::CallName;
+use crate::names::RepoName;
+
+/// The engine over a repository's store, opening: what makes a repository of the server.
+pub(crate) type Opening<A> = Pin<Box<dyn Future<Output = Result<A, EngineOpenError>> + Send>>;
+
+/// The repositories of a data folder that a server holds open.
+pub(crate) struct Repos<E: Env, A> {
+    env: E,
+    /// The data folder.
+    dir: PathBuf,
+    open: Mutex<BTreeMap<String, Arc<Held<E, A>>>>,
+    /// Taken by each opening, making and the stop, one at a time.
+    one: tokio::sync::Mutex<()>,
+    /// Set at the stop: nothing opens after it.
+    stopping: AtomicBool,
+    /// Opens the engine over a store.
+    engine: fn(E, Local<E>) -> Opening<A>,
+}
+
+/// A repository held open.
+struct Held<E: Env, A> {
+    engine: Arc<A>,
+    local: Local<E>,
+    /// The lock of `served`, held as long as the repository is.
+    _served: LockOf<E>,
+}
+
+/// Why a repository did not open.
+#[derive(Debug)]
+pub(crate) enum OpenFailure {
+    /// The folder holds no repository of that name.
+    NoRepository,
+    /// Another program holds it.
+    Busy,
+    /// The server is stopping.
+    Stopping,
+    /// The disk or a store failed.
+    Failed(String),
+}
+
+impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
+    /// The repositories of the data folder `dir`, none open yet, whose engines `engine`
+    /// opens.
+    pub(crate) fn new(env: E, dir: &Path, engine: fn(E, Local<E>) -> Opening<A>) -> Self {
+        Self {
+            env,
+            dir: dir.to_path_buf(),
+            open: Mutex::default(),
+            one: tokio::sync::Mutex::new(()),
+            stopping: AtomicBool::new(false),
+            engine,
+        }
+    }
+
+    /// The repository `name`, if it is open.
+    pub(crate) fn get(&self, name: &str) -> Option<Arc<A>> {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .map(|held| Arc::clone(&held.engine))
+    }
+
+    /// Opens the repository `name`, unless it is open.
+    pub(crate) async fn open(&self, name: &RepoName) -> Result<(), OpenFailure> {
+        if self.get(name.as_str()).is_some() {
+            return Ok(());
+        }
+        let _one = self.one.lock().await;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(OpenFailure::Stopping);
+        }
+        if self.get(name.as_str()).is_some() {
+            return Ok(());
+        }
+        let dir = folder::repo_dir(&self.dir, name);
+        match folder::holds(&self.env, &self.dir, name).await {
+            Ok(true) => {}
+            Ok(false) => return Err(OpenFailure::NoRepository),
+            Err(error) => {
+                return Err(OpenFailure::Failed(format!(
+                    "can't look at {}: {error}",
+                    dir.display()
+                )));
+            }
+        }
+        let (fs, served) = (self.env.fs().clone(), dir.join(SERVED_FILE));
+        let held = self
+            .env
+            .blocking(move || fs.try_lock(&served, LockKind::Exclusive))
+            .await
+            .map_err(|error| OpenFailure::Failed(format!("can't lock: {error}")))?
+            .ok_or(OpenFailure::Busy)?;
+        let local = match Local::open(self.env.clone(), &dir.join(STORE_DIR), Options::default())
+            .await
+        {
+            Ok(local) => local,
+            Err(LocalOpenError::Busy { .. }) => return Err(OpenFailure::Busy),
+            Err(LocalOpenError::NotARepository { .. }) => return Err(OpenFailure::NoRepository),
+            Err(error) => return Err(OpenFailure::Failed(error.to_string())),
+        };
+        let engine = match (self.engine)(self.env.clone(), local.clone()).await {
+            Ok(engine) => engine,
+            Err(error) => {
+                // The failure to report is the first one.
+                let _ = local.close().await;
+                return Err(OpenFailure::Failed(error.to_string()));
+            }
+        };
+        tracing::info!(repo = name.as_str(), "opened");
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                name.as_str().to_owned(),
+                Arc::new(Held {
+                    engine: Arc::new(engine),
+                    local,
+                    _served: held,
+                }),
+            );
+        Ok(())
+    }
+
+    /// Makes the repository `name`, which opens at its first call.
+    pub(crate) async fn create(&self, name: &RepoName) -> Result<(), CreateError> {
+        let _one = self.one.lock().await;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(CreateError::Failed {
+                why: "the server is stopping".to_owned(),
+            });
+        }
+        folder::create(&self.env, &self.dir, name).await?;
+        tracing::info!(repo = name.as_str(), "made");
+        Ok(())
+    }
+
+    /// Closes every repository, so that what each answered is durable and its locks are
+    /// free; nothing opens after it.
+    pub(crate) async fn close_all(&self) {
+        let _one = self.one.lock().await;
+        self.stopping.store(true, Ordering::SeqCst);
+        let held = std::mem::take(&mut *self.open.lock().unwrap_or_else(PoisonError::into_inner));
+        for (name, held) in held {
+            match held.local.close().await {
+                Ok(()) => tracing::info!(repo = name.as_str(), "closed"),
+                Err(error) => {
+                    tracing::error!(repo = name.as_str(), %error, "closed, with a failure");
+                }
+            }
+        }
+    }
+}
+
+/// What finds the repository of each call: the one [`Opener`] opened.
+pub(crate) struct Resolver<E: Env, A>(pub(crate) Arc<Repos<E, A>>);
+
+impl<E: Env, A: RepoApi + 'static> Resolve for Resolver<E, A> {
+    type Repo = A;
+
+    fn resolve(&self, name: &str) -> Option<Arc<A>> {
+        self.0.get(name)
+    }
+}
+
+/// The interceptor that opens the repository of each call before the call is read, and
+/// refuses a call whose repository does not open, with `not_found` for a name the folder
+/// does not hold and `unavailable` for one that is busy or failed.
+pub(crate) struct Opener<E: Env, A>(pub(crate) Arc<Repos<E, A>>);
+
+#[connectrpc::async_trait]
+impl<E: Env, A: RepoApi + 'static> Interceptor for Opener<E, A> {
+    async fn intercept_head(&self, head: &mut RequestHead<'_>) -> Result<(), ConnectError> {
+        let Some(asked) = head
+            .extensions()
+            .get::<CallName>()
+            .map(|call| call.repo.clone())
+        else {
+            return Ok(());
+        };
+        let not_found = || ConnectError::not_found(format!("no repository named {asked:?}"));
+        let Ok(name) = RepoName::new(asked.as_str()) else {
+            return Err(not_found());
+        };
+        match self.0.open(&name).await {
+            Ok(()) => Ok(()),
+            Err(OpenFailure::NoRepository) => Err(not_found()),
+            Err(OpenFailure::Busy) => Err(ConnectError::unavailable(format!(
+                "the repository {asked:?} is in use by another program"
+            ))),
+            Err(OpenFailure::Stopping) => Err(ConnectError::unavailable("the server is stopping")),
+            Err(OpenFailure::Failed(why)) => {
+                tracing::error!(repo = asked.as_str(), why, "can't open");
+                Err(ConnectError::unavailable(format!(
+                    "the repository {asked:?} can't be opened: {why}"
+                )))
+            }
+        }
+    }
+}

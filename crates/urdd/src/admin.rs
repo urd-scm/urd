@@ -1,0 +1,378 @@
+//! The admin service, `urd.admin.v1.Admin`: make a repository, list them. And its client,
+//! with the commands that use it or, when no server holds the folder, work on the folder
+//! themselves.
+//!
+//! The service has no authentication yet, so a server serves it on a listener of its own,
+//! bound to a loopback address (the configuration refuses any other), and refuses a call
+//! from any peer that is not on the loopback. A command finds it at the address the server
+//! wrote in the data folder ([`folder::SERVING_FILE`]).
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
+use connectrpc::{
+    ConnectError, ConnectRpcService, DeadlinePolicy, ErrorCode, Interceptor, RequestContext,
+    RequestHead, Response, ServiceRequest, ServiceResult,
+};
+use http::Uri;
+use hyper_util::rt::TokioIo;
+use urd_engine::RepoApi;
+use urd_env::{Env, Net as _};
+
+use crate::folder::{self, CreateError, FolderError};
+use crate::names::RepoName;
+use crate::pb;
+use crate::repos::Repos;
+
+/// The name of the service, as it appears in the path of a call.
+pub const SERVICE: &str = "urd.admin.v1.Admin";
+
+/// The most names a page of the list gives.
+pub const MAX_PAGE: u32 = 1000;
+
+/// How long the client waits for an answer.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The service, over the repositories of a server.
+pub(crate) struct Service<E: Env, A> {
+    env: E,
+    dir: PathBuf,
+    repos: Arc<Repos<E, A>>,
+}
+
+/// The router of the admin service: the service, with `interceptors` after the check of the
+/// peer, each call cut at `time_limit`.
+pub(crate) fn router<E: Env, A: RepoApi + 'static>(
+    env: E,
+    dir: &Path,
+    repos: Arc<Repos<E, A>>,
+    interceptors: &[Arc<dyn Interceptor>],
+    time_limit: Duration,
+) -> axum::Router {
+    let service = Service {
+        env,
+        dir: dir.to_path_buf(),
+        repos,
+    };
+    let mut service = ConnectRpcService::new(pb::AdminServer::new(service))
+        .with_deadline_policy(
+            DeadlinePolicy::new()
+                .with_max(time_limit)
+                .with_default_timeout(time_limit),
+        )
+        .with_interceptor(LoopbackOnly);
+    for interceptor in interceptors {
+        service = service.with_interceptor_arc(Arc::clone(interceptor));
+    }
+    axum::Router::new().fallback_service(service)
+}
+
+/// The interceptor that refuses a call from a peer that is not on the loopback.
+struct LoopbackOnly;
+
+#[connectrpc::async_trait]
+impl Interceptor for LoopbackOnly {
+    async fn intercept_head(&self, head: &mut RequestHead<'_>) -> Result<(), ConnectError> {
+        match head.peer_addr() {
+            Some(peer) if peer.ip().to_canonical().is_loopback() => Ok(()),
+            _ => Err(ConnectError::permission_denied(
+                "the admin service answers only its own machine",
+            )),
+        }
+    }
+}
+
+#[allow(
+    refining_impl_trait,
+    reason = "each answer is of the call's own message"
+)]
+impl<E: Env, A: RepoApi + 'static> pb::Admin for Service<E, A> {
+    fn create_repository(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, pb::CreateRepositoryRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::CreateRepositoryResponse>> + Send {
+        let request = request.to_owned_message();
+        async move {
+            let name = RepoName::new(request.name.as_str())
+                .map_err(|why| ConnectError::invalid_argument(why.to_string()))?;
+            match self.repos.create(&name).await {
+                Ok(()) => Response::ok(pb::CreateRepositoryResponse::default()),
+                Err(error @ CreateError::Exists { .. }) => {
+                    Err(ConnectError::already_exists(error.to_string()))
+                }
+                Err(error @ CreateError::Clash { .. }) => {
+                    Err(ConnectError::failed_precondition(error.to_string()))
+                }
+                Err(error) => Err(ConnectError::unavailable(error.to_string())),
+            }
+        }
+    }
+
+    fn list_repositories(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, pb::ListRepositoriesRequest>,
+    ) -> impl Future<Output = ServiceResult<pb::ListRepositoriesResponse>> + Send {
+        let request = request.to_owned_message();
+        async move {
+            let limit = match request.limit {
+                0 => MAX_PAGE,
+                limit => limit.min(MAX_PAGE),
+            };
+            let (names, more) = folder::list(
+                &self.env,
+                &self.dir,
+                request.after.as_deref(),
+                limit as usize,
+            )
+            .await
+            .map_err(|error| {
+                ConnectError::unavailable(format!("can't list the repositories: {error}"))
+            })?;
+            Response::ok(pb::ListRepositoriesResponse {
+                names,
+                more,
+                ..Default::default()
+            })
+        }
+    }
+}
+
+/// Why a call of the admin service failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminError {
+    /// Its code, as Connect names it.
+    pub code: ErrorCode,
+    /// What the server or the network said.
+    pub message: String,
+}
+
+impl fmt::Display for AdminError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.message, self.code.as_str())
+    }
+}
+
+impl std::error::Error for AdminError {}
+
+impl From<ConnectError> for AdminError {
+    fn from(error: ConnectError) -> Self {
+        Self {
+            code: error.code,
+            message: error
+                .message
+                .clone()
+                .unwrap_or_else(|| error.code.as_str().to_owned()),
+        }
+    }
+}
+
+/// A client of the admin service of a server.
+#[derive(Clone)]
+pub struct AdminClient {
+    client: pb::AdminClient<SharedHttp2Connection>,
+}
+
+impl fmt::Debug for AdminClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminClient").finish_non_exhaustive()
+    }
+}
+
+impl AdminClient {
+    /// The admin service at `address`, such as `127.0.0.1:7701`, reached through the
+    /// network of `env`. Nothing is sent until the first call.
+    ///
+    /// # Errors
+    ///
+    /// If `address` is not an IP address and a port.
+    pub fn new<E: Env>(env: &E, address: &str) -> Result<Self, AdminError> {
+        let invalid = || AdminError {
+            code: ErrorCode::InvalidArgument,
+            message: format!("{address:?} is not an IP address and a port"),
+        };
+        let at: std::net::SocketAddr = address.parse().map_err(|_| invalid())?;
+        let uri: Uri = format!("http://{at}").parse().map_err(|_| invalid())?;
+        let (net, host, port) = (env.net().clone(), at.ip().to_string(), at.port());
+        let connector = tower::service_fn(move |_: Uri| {
+            let (net, host) = (net.clone(), host.clone());
+            async move {
+                let stream = net.connect(&host, port).await?;
+                Ok::<_, io::Error>(TokioIo::new(stream))
+            }
+        });
+        let connection = Http2Connection::builder()
+            .establishment_timeout(TIMEOUT)
+            .lazy_with_connector(connector, uri.clone())
+            .shared(16);
+        let config = ClientConfig::new(uri).with_default_timeout(TIMEOUT);
+        Ok(Self {
+            client: pb::AdminClient::new(connection, config),
+        })
+    }
+
+    /// Makes the repository `name`.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`] with the server's code: `already_exists`, `invalid_argument`,
+    /// `failed_precondition`; or that of a failure of the network.
+    pub async fn create(&self, name: &str) -> Result<(), AdminError> {
+        self.client
+            .create_repository(pb::CreateRepositoryRequest {
+                name: name.to_owned(),
+                ..Default::default()
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The names of every repository, in order: page after page.
+    ///
+    /// # Errors
+    ///
+    /// [`AdminError`] if a call fails.
+    pub async fn list(&self) -> Result<Vec<String>, AdminError> {
+        let mut names: Vec<String> = Vec::new();
+        loop {
+            let page = self
+                .client
+                .list_repositories(pb::ListRepositoriesRequest {
+                    after: names.last().cloned(),
+                    limit: MAX_PAGE,
+                    ..Default::default()
+                })
+                .await?
+                .into_owned();
+            let empty = page.names.is_empty();
+            names.extend(page.names);
+            if !page.more || empty {
+                return Ok(names);
+            }
+        }
+    }
+}
+
+/// Who did what a command asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Done {
+    /// The server that holds the data folder, through its admin service.
+    ByServer,
+    /// The command, on the data folder: no server held it.
+    OnFolder,
+}
+
+/// Why a command failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CommandError {
+    /// The name is not one.
+    InvalidName(crate::InvalidRepoName),
+    /// The data folder could not be used.
+    Folder(FolderError),
+    /// The repository could not be made.
+    Create(CreateError),
+    /// A server holds the folder, but wrote no address of its admin service.
+    NoAddress {
+        /// The data folder.
+        dir: PathBuf,
+    },
+    /// The server's admin service failed.
+    Admin(AdminError),
+    /// The disk failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(why) => write!(f, "{why}"),
+            Self::Folder(error) => write!(f, "{error}"),
+            Self::Create(error) => write!(f, "{error}"),
+            Self::NoAddress { dir } => write!(
+                f,
+                "a server holds {}, but its {} file gives no address",
+                dir.display(),
+                folder::SERVING_FILE
+            ),
+            Self::Admin(error) => write!(f, "the server refused: {error}"),
+            Self::Io(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+/// The admin service of the server that holds the data folder `dir`, if one holds it; or
+/// the folder's lock, held, if none does.
+async fn server_or_lock<E: Env>(
+    env: &E,
+    dir: &Path,
+) -> Result<Result<AdminClient, urd_env::LockOf<E>>, CommandError> {
+    if let Some(lock) = folder::try_lock(env, dir)
+        .await
+        .map_err(CommandError::Folder)?
+    {
+        return Ok(Err(lock));
+    }
+    let address = folder::read_admin(env, dir)
+        .await
+        .map_err(CommandError::Folder)?
+        .ok_or_else(|| CommandError::NoAddress {
+            dir: dir.to_path_buf(),
+        })?;
+    Ok(Ok(
+        AdminClient::new(env, &address).map_err(CommandError::Admin)?
+    ))
+}
+
+/// `urdd repo create`: makes the repository `name` in the data folder `dir`, through the
+/// server that holds it, or on the folder if none does.
+///
+/// # Errors
+///
+/// [`CommandError`].
+pub async fn create<E: Env>(env: &E, dir: &Path, name: &str) -> Result<Done, CommandError> {
+    let name = RepoName::new(name).map_err(CommandError::InvalidName)?;
+    match server_or_lock(env, dir).await? {
+        Ok(client) => {
+            client
+                .create(name.as_str())
+                .await
+                .map_err(CommandError::Admin)?;
+            Ok(Done::ByServer)
+        }
+        Err(lock) => {
+            let made = folder::create(env, dir, &name).await;
+            drop(lock);
+            made.map_err(CommandError::Create)?;
+            Ok(Done::OnFolder)
+        }
+    }
+}
+
+/// `urdd repo list`: the names of the repositories of the data folder `dir`, from the
+/// server that holds it, or from the folder if none does.
+///
+/// # Errors
+///
+/// [`CommandError`].
+pub async fn list<E: Env>(env: &E, dir: &Path) -> Result<(Vec<String>, Done), CommandError> {
+    match server_or_lock(env, dir).await? {
+        Ok(client) => Ok((
+            client.list().await.map_err(CommandError::Admin)?,
+            Done::ByServer,
+        )),
+        Err(lock) => {
+            let listed = folder::list(env, dir, None, usize::MAX).await;
+            drop(lock);
+            Ok((listed.map_err(CommandError::Io)?.0, Done::OnFolder))
+        }
+    }
+}

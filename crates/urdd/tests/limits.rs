@@ -1,0 +1,288 @@
+//! The limits of a server: past the calls in flight, in all or on one connection, past the
+//! bytes of requests being read, a call is refused at once with `resource_exhausted`; past
+//! its time, it is cut with `deadline_exceeded`. None hangs, and a cut call leaves the
+//! repository as a call that failed may.
+//!
+//! Calls are held in flight by requests that declare a body and never send it: the server
+//! takes their permits when it reads their headers, and waits for the rest.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
+#![allow(
+    clippy::disallowed_types,
+    reason = "the streams of the real network are tokio's, which these requests write to"
+)]
+
+mod common;
+
+use std::future::Future;
+use std::time::Duration;
+
+use common::{Running, folder_with, raw, run};
+use tokio::io::AsyncWriteExt;
+use urd_engine::{Error, RepoApi, TransportKind};
+use urd_env::{Env, Net, RealEnv};
+use urd_types::id::ContentId;
+use urdd::{Config, Limits};
+
+/// How long a test waits for what must come at once, before it calls it a hang.
+const HANG: Duration = Duration::from_secs(10);
+
+/// A data folder with the repository `mono`, served with `limits`.
+async fn served(limits: Limits) -> (common::Scratch, std::path::PathBuf, Running) {
+    let config = Config {
+        limits,
+        ..Config::default()
+    };
+    let (scratch, dir) = folder_with(&config, &["mono"]).await;
+    let server = Running::start(&dir).await;
+    (scratch, dir, server)
+}
+
+/// A request to `port` that declares a body of `declared` bytes, and sends none: a call
+/// held in flight until the stream is dropped, or its time runs out.
+async fn stalled(port: u16, declared: u64) -> tokio::net::TcpStream {
+    let mut stream = RealEnv::new()
+        .net()
+        .connect("127.0.0.1", port)
+        .await
+        .unwrap();
+    let head = format!(
+        "POST /mono/urd.repo.v1.Repo/HasContents HTTP/1.1\r\nhost: x\r\n\
+         content-type: application/proto\r\ncontent-length: {declared}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// Whether `error` is the refusal of a limit.
+fn exhausted(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Transport(transport)
+            if transport.kind == TransportKind::Rejected
+                && transport.detail.contains("resource_exhausted")
+    )
+}
+
+/// Calls `call` until it gives what `wanted` accepts, for at most [`HANG`].
+async fn until<T, F, Fut>(what: &str, mut call: F, wanted: impl Fn(&T) -> bool) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = T>,
+{
+    let deadline = tokio::time::Instant::now() + HANG;
+    loop {
+        let answer = call().await;
+        if wanted(&answer) {
+            return answer;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: not within {HANG:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn calls_past_the_limit_are_refused_at_once() {
+    run(async {
+        let (_scratch, _dir, server) = served(Limits {
+            calls: 2,
+            ..Limits::default()
+        })
+        .await;
+        let repo = server.client("mono");
+        repo.has_contents(&[]).await.unwrap();
+        let held = [
+            stalled(server.port, 100).await,
+            stalled(server.port, 100).await,
+        ];
+        // Once both are in flight, a third call is refused, and at once.
+        let _refused = until(
+            "a call past the limit refused",
+            || async {
+                let start = tokio::time::Instant::now();
+                let answer = repo.has_contents(&[]).await;
+                (answer, start.elapsed())
+            },
+            |(answer, took)| {
+                matches!(answer, Err(error) if exhausted(error)) && *took < Duration::from_secs(2)
+            },
+        )
+        .await;
+        drop(held);
+        // Their permits come back with them.
+        let _taken = until(
+            "calls taken again",
+            || repo.has_contents(&[]),
+            Result::is_ok,
+        )
+        .await;
+        server.stop().await;
+    });
+}
+
+#[test]
+fn calls_past_the_limit_of_a_connection_are_refused() {
+    run(async {
+        let (_scratch, _dir, server) = served(Limits {
+            calls_per_connection: 1,
+            ..Limits::default()
+        })
+        .await;
+        let repo = server.client("mono");
+        let other = server.client("mono");
+        repo.has_contents(&[]).await.unwrap();
+        // A large call holds the one slot of its connection for a while.
+        let contents: Vec<Vec<u8>> = (0..16_u8).map(|n| vec![n; 1 << 20]).collect();
+        let large = tokio::spawn({
+            let repo = repo.clone();
+            async move { repo.put_contents(contents).await }
+        });
+        let (mut refused, mut answered_elsewhere) = (0, 0);
+        while !large.is_finished() {
+            match repo.has_contents(&[]).await {
+                Ok(_) => {}
+                Err(error) if exhausted(&error) => refused += 1,
+                Err(error) => panic!("not a refusal of the limit: {error:?}"),
+            }
+            // Another connection has slots of its own.
+            other.has_contents(&[]).await.unwrap();
+            answered_elsewhere += 1;
+        }
+        large.await.unwrap().unwrap();
+        assert!(refused > 0, "no call refused beside the large one");
+        assert!(answered_elsewhere > 0);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn bytes_past_the_limit_are_refused() {
+    run(async {
+        let (_scratch, _dir, server) = served(Limits {
+            request_bytes: 1 << 20,
+            ..Limits::default()
+        })
+        .await;
+        let repo = server.client("mono");
+        // More than the server ever reads at once: refused before its body is read.
+        let answer = raw(
+            server.port,
+            b"POST /mono/urd.repo.v1.Repo/HasContents HTTP/1.1\r\nhost: x\r\n\
+              content-type: application/proto\r\ncontent-length: 2097152\r\n\r\n",
+            HANG,
+        )
+        .await;
+        assert!(answer.starts_with("HTTP/1.1 429"), "{answer}");
+        assert!(answer.contains("resource_exhausted"), "{answer}");
+
+        // Three quarters of the bytes held: a request of 600 KiB does not fit, a small one
+        // does.
+        let held = stalled(server.port, 768 << 10).await;
+        let large = || repo.put_contents(vec![vec![7; 600 << 10]]);
+        let _refused = until(
+            "a large request refused",
+            large,
+            |answer| matches!(answer, Err(error) if exhausted(error)),
+        )
+        .await;
+        repo.has_contents(&[ContentId::of(b"x")]).await.unwrap();
+        drop(held);
+        let _taken = until("the bytes taken again", large, Result::is_ok).await;
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_call_is_cut_at_its_time_limit() {
+    run(async {
+        let (_scratch, _dir, server) = served(Limits {
+            call_time: Duration::from_millis(300),
+            calls: 1,
+            ..Limits::default()
+        })
+        .await;
+        let start = tokio::time::Instant::now();
+        let mut held = stalled(server.port, 100).await;
+        let mut answer = Vec::new();
+        tokio::time::timeout(
+            HANG,
+            tokio::io::AsyncReadExt::read_to_end(&mut held, &mut answer),
+        )
+        .await
+        .expect("the call hung past its time limit")
+        .unwrap();
+        let took = start.elapsed();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 504"), "{answer}");
+        assert!(answer.contains("deadline_exceeded"), "{answer}");
+        assert!(took >= Duration::from_millis(250), "cut after {took:?}");
+        // Its permit came back: the one call the server takes is free.
+        server.client("mono").has_contents(&[]).await.unwrap();
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_call_cut_midway_leaves_the_repository_as_a_failed_call_may() {
+    run(async {
+        let (_scratch, dir, server) = served(Limits {
+            call_time: Duration::from_millis(100),
+            ..Limits::default()
+        })
+        .await;
+        let repo = server.client("mono").with_timeout(Duration::from_secs(60));
+        // 60 MiB: far longer to read and store than the time limit.
+        let contents: Vec<Vec<u8>> = (0..60_u32)
+            .map(|n| {
+                let mut bytes = n.to_le_bytes().repeat(1 << 18);
+                bytes.truncate(1 << 20);
+                bytes
+            })
+            .collect();
+        let ids: Vec<ContentId> = contents.iter().map(|bytes| ContentId::of(bytes)).collect();
+        let answer = repo.put_contents(contents.clone()).await;
+        match &answer {
+            Ok(answered) => assert_eq!(answered, &ids),
+            Err(Error::Transport(transport)) => {
+                assert_eq!(transport.kind, TransportKind::TimedOut, "{transport}");
+            }
+            Err(other) => panic!("neither an answer nor the time limit: {other:?}"),
+        }
+        // Each content is there whole, or not at all; now and after a restart.
+        let check = |repo: urd_rpc::RemoteClient| {
+            let (ids, contents) = (ids.clone(), contents.clone());
+            async move {
+                let held = repo.has_contents(&ids).await.unwrap();
+                for ((id, bytes), held) in ids.iter().zip(&contents).zip(&held) {
+                    if *held {
+                        let read = repo.read_content(*id).await.unwrap();
+                        assert_eq!(read.as_deref(), Some(&bytes[..]), "{id}");
+                    }
+                }
+                held.iter().filter(|held| **held).count()
+            }
+        };
+        let before = check(server.client("mono")).await;
+        server.stop().await;
+        let server = Running::start(&dir).await;
+        let after = check(server.client("mono")).await;
+        assert_eq!(before, after);
+        if answer.is_ok() {
+            assert_eq!(after, ids.len());
+        }
+        eprintln!(
+            "the call was {}; {after} of {} contents stored",
+            if answer.is_ok() { "answered" } else { "cut" },
+            ids.len()
+        );
+        server.stop().await;
+    });
+}

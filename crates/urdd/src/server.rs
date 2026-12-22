@@ -1,0 +1,382 @@
+//! The server: a data folder's repositories on one listener, its admin service on another,
+//! until a stop.
+//!
+//! [`Server::open`] takes the data folder: its lock, its configuration, its certificate.
+//! [`Server::run`] serves the two listeners it is given, which come from the environment's
+//! network, so the same server runs on the real network and in the simulation. Each
+//! connection runs on a task of its own, its calls in parallel as the engine allows.
+//!
+//! **The stop.** When the future `stop` given to [`Server::run`] resolves (the program
+//! gives it SIGTERM and Ctrl-C), the server:
+//!
+//! 1. stops accepting connections, and `GET /healthz` answers 503;
+//! 2. asks each connection to end once its calls are answered: HTTP/2 sends GOAWAY, an idle
+//!    HTTP/1.1 connection closes;
+//! 3. waits for the calls in flight up to the stop's time limit (`limits.stop_ms`), then
+//!    cuts those left: their clients see the connection break, and what a cut call did
+//!    is what [`RepoApi`] allows of a call that fails;
+//! 4. closes every repository, so that what it answered is durable and its locks free;
+//! 5. frees the data folder.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::routing::get;
+use connectrpc::server::{ConnectionConfig, ConnectionInfo, serve_connection};
+use http::StatusCode;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio_rustls::TlsAcceptor;
+use urd_engine::{Engine, RepoApi};
+use urd_env::{Env, Listener, LockOf};
+use urd_local::Local;
+use urd_meta::MetaBackend;
+use urd_rpc::ServiceOptions;
+
+use crate::admin;
+use crate::config::Config;
+use crate::folder::{self, FolderError};
+use crate::limits::{Admission, ConnectionSlots};
+use crate::log::Logged;
+use crate::repos::{Opener, Opening, Repos, Resolver};
+use crate::tls;
+
+/// How long a client may take to finish the handshake of TLS.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// How long the server waits after a failure to accept a connection.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
+
+/// What a server is told at its start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    /// Serve plain HTTP on an address that is not on the loopback: anyone on the network
+    /// between reads and changes the repositories. Said again in the log at the start.
+    pub insecure_plain: bool,
+}
+
+/// Why a server did not start, or failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ServeError {
+    /// The data folder could not be used.
+    Folder(FolderError),
+    /// Plain HTTP on an address that is not on the loopback, without
+    /// [`Options::insecure_plain`].
+    PlainNotLoopback {
+        /// The address.
+        listen: SocketAddr,
+    },
+    /// The certificate or the key of TLS could not be used.
+    Tls(String),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Folder(error) => write!(f, "{error}"),
+            Self::PlainNotLoopback { listen } => write!(
+                f,
+                "{listen} is not a loopback address, and no TLS is configured: give `tls` in \
+                 the configuration, or --insecure-plain to serve plain HTTP to the network"
+            ),
+            Self::Tls(why) => write!(f, "TLS: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ServeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Folder(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<FolderError> for ServeError {
+    fn from(error: FolderError) -> Self {
+        Self::Folder(error)
+    }
+}
+
+/// A data folder, taken to be served: see the [module documentation](self).
+pub struct Server<E: Env> {
+    env: E,
+    dir: PathBuf,
+    config: Config,
+    tls: Option<TlsAcceptor>,
+    options: Options,
+    /// The data folder's lock, held until the server is dropped.
+    _lock: LockOf<E>,
+}
+
+impl<E: Env> std::fmt::Debug for Server<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("dir", &self.dir)
+            .field("config", &self.config)
+            .field("tls", &self.tls.is_some())
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E: Env> Server<E> {
+    /// Takes the data folder `dir` to serve it: reads and checks its configuration, takes
+    /// its lock, and reads the certificate and key of TLS if it names them.
+    ///
+    /// # Errors
+    ///
+    /// [`ServeError::Folder`] if `dir` is no data folder, its configuration is not valid,
+    /// or another holds its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
+    /// HTTP to the network unasked; [`ServeError::Tls`] if its certificate or key can't be
+    /// used.
+    pub async fn open(env: E, dir: &Path, options: Options) -> Result<Self, ServeError> {
+        let config = folder::read_config(&env, dir).await?;
+        if config.tls.is_none() && !config.listen.ip().is_loopback() && !options.insecure_plain {
+            return Err(ServeError::PlainNotLoopback {
+                listen: config.listen,
+            });
+        }
+        let lock = folder::try_lock(&env, dir)
+            .await?
+            .ok_or_else(|| FolderError::Busy {
+                lock: dir.join(folder::LOCK_FILE),
+            })?;
+        let tls = match &config.tls {
+            Some(files) => Some(
+                tls::acceptor(&env, dir, files)
+                    .await
+                    .map_err(ServeError::Tls)?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            env,
+            dir: dir.to_path_buf(),
+            config,
+            tls,
+            options,
+            _lock: lock,
+        })
+    }
+
+    /// The configuration of the data folder.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Serves the repositories on `listener`, and the admin service on `admin`, until
+    /// `stop` resolves; then stops as the [module documentation](self) says, and returns.
+    /// The listeners should be bound to the addresses of the configuration: the server
+    /// writes them in the data folder, with the ports the listeners have, for the commands
+    /// that look for it.
+    ///
+    /// # Errors
+    ///
+    /// [`ServeError::Folder`] if the addresses can't be written in the data folder.
+    pub async fn run<L, M, F>(self, listener: L, admin: M, stop: F) -> Result<(), ServeError>
+    where
+        L: Listener,
+        M: Listener,
+        F: Future<Output = ()> + Send,
+    {
+        let repos = Arc::new(Repos::new(self.env.clone(), &self.dir, open_engine::<E>));
+        self.serve(repos, listener, admin, stop).await
+    }
+
+    async fn serve<A, L, M, F>(
+        self,
+        repos: Arc<Repos<E, A>>,
+        listener: L,
+        admin: M,
+        stop: F,
+    ) -> Result<(), ServeError>
+    where
+        A: RepoApi + 'static,
+        L: Listener,
+        M: Listener,
+        F: Future<Output = ()> + Send,
+    {
+        let limits = &self.config.limits;
+        let admission: Arc<dyn connectrpc::Interceptor> = Arc::new(Admission::new(limits));
+        let options = ServiceOptions::default()
+            .with_interceptor(Arc::clone(&admission))
+            .with_interceptor(Arc::new(Opener(Arc::clone(&repos))))
+            .with_time_limit(limits.call_time);
+        let accepting = Arc::new(AtomicBool::new(true));
+        let repos_router = Logged::new(
+            urd_rpc::router_with(Resolver(Arc::clone(&repos)), &options)
+                .route("/healthz", health(&accepting)),
+        );
+        let admin_router = Logged::new(
+            admin::router(
+                self.env.clone(),
+                &self.dir,
+                Arc::clone(&repos),
+                &[admission],
+                limits.call_time,
+            )
+            .route("/healthz", health(&accepting)),
+        );
+        let listen = address(self.config.listen, listener.local_port().ok());
+        let admin_at = address(self.config.admin, admin.local_port().ok());
+        folder::write_serving(&self.env, &self.dir, &listen, &admin_at).await?;
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        tracing::info!(
+            dir = %self.dir.display(),
+            "serving on {scheme}://{listen}, the admin service on http://{admin_at}"
+        );
+        if self.tls.is_none() && !self.config.listen.ip().is_loopback() {
+            tracing::warn!(
+                "--insecure-plain: serving plain HTTP on {listen}, which is not a loopback \
+                 address: anyone on the network between can read and change the repositories"
+            );
+        }
+        let per_connection = limits.calls_per_connection;
+        // A connection may open more streams than it may have calls in flight, so that a
+        // call past its limit is refused rather than held back by HTTP/2.
+        let config = ConnectionConfig::new()
+            .with_max_concurrent_streams(per_connection.saturating_mul(2).max(1));
+        // Closed at the stop: each connection waits on it to wind down, as a semaphore that
+        // never gives a permit wakes every waiter once closed.
+        let winding = Arc::new(Semaphore::new(0));
+        let mut connections = JoinSet::new();
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stop => break,
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        connections.spawn(connection(
+                            stream,
+                            peer,
+                            repos_router.clone(),
+                            self.tls.clone(),
+                            config.clone(),
+                            per_connection,
+                            Arc::clone(&winding),
+                        ));
+                    }
+                    Err(_) => tokio::time::sleep(ACCEPT_PAUSE).await,
+                },
+                accepted = admin.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        connections.spawn(connection(
+                            stream,
+                            peer,
+                            admin_router.clone(),
+                            None,
+                            config.clone(),
+                            per_connection,
+                            Arc::clone(&winding),
+                        ));
+                    }
+                    Err(_) => tokio::time::sleep(ACCEPT_PAUSE).await,
+                },
+            }
+        }
+        accepting.store(false, Ordering::SeqCst);
+        drop((listener, admin));
+        tracing::info!(
+            connections = connections.len(),
+            "stopping: no new connection, waiting for the calls in flight"
+        );
+        wind_down(&mut connections, &winding, limits.stop_time).await;
+        repos.close_all().await;
+        folder::remove_serving(&self.env, &self.dir).await;
+        tracing::info!("stopped");
+        Ok(())
+    }
+}
+
+/// Asks each connection of `connections` to end once its calls in flight are answered, and
+/// waits for them up to `stop_time`; then cuts those left.
+async fn wind_down(connections: &mut JoinSet<()>, winding: &Semaphore, stop_time: Duration) {
+    winding.close();
+    let drained = tokio::time::timeout(stop_time, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tracing::warn!(
+            connections = connections.len(),
+            "calls still in flight at the stop's time limit: cut"
+        );
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+    }
+}
+
+/// The address `configured`, with the port `bound` if the listener has one.
+fn address(configured: SocketAddr, bound: Option<u16>) -> String {
+    SocketAddr::new(configured.ip(), bound.unwrap_or(configured.port())).to_string()
+}
+
+/// The route of the health check: 200 while the server accepts calls, 503 once it stops.
+fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
+    let accepting = Arc::clone(accepting);
+    get(move || {
+        let accepting = accepting.load(Ordering::SeqCst);
+        async move {
+            if accepting {
+                (StatusCode::OK, "ok\n")
+            } else {
+                (StatusCode::SERVICE_UNAVAILABLE, "stopping\n")
+            }
+        }
+    })
+}
+
+/// The engine over the store `local`, opening.
+fn open_engine<E: Env>(
+    env: E,
+    local: Local<E>,
+) -> Opening<Engine<E, Local<E>, impl MetaBackend + use<E>>> {
+    let meta = local.meta().clone();
+    Box::pin(async move { Engine::open(env, local, meta).await })
+}
+
+/// Serves one connection with `service`, after the handshake of TLS if `tls` is given, until
+/// it closes, or ends its calls once `winding` is closed.
+async fn connection<S>(
+    stream: S,
+    peer: SocketAddr,
+    service: Logged<axum::Router>,
+    tls: Option<TlsAcceptor>,
+    config: ConnectionConfig,
+    per_connection: u32,
+    winding: Arc<Semaphore>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut info = ConnectionInfo::new().with_peer_addr(peer);
+    info.extensions_mut()
+        .insert(ConnectionSlots(Arc::new(Semaphore::new(
+            per_connection as usize,
+        ))));
+    let wound = async move {
+        // Never a permit: this returns once the semaphore is closed.
+        drop(winding.acquire().await);
+    };
+    match tls {
+        Some(acceptor) => {
+            let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await
+            else {
+                return;
+            };
+            serve_connection(stream, info, service, config, wound).await;
+        }
+        None => {
+            serve_connection(stream, info, service, config, wound).await;
+        }
+    }
+}

@@ -1,0 +1,436 @@
+//! A data folder made, its repositories made and served on the loopback: what a client
+//! writes is there after a restart; two repositories never mix; names that could leave the
+//! folder are refused; a local command can't open a repository the server holds; the admin
+//! service makes and lists repositories; plain HTTP to the network is refused at the start.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{Running, commit, content, default_workspace, folder_with, raw, run};
+use urd_engine::{Error, RefName, RefRules, RepoApi, TransportKind};
+use urd_env::{Env, Fs, RealEnv};
+use urdd::{
+    AdminClient, CommandError, Config, CreateError, Done, FolderError, InvalidRepoName, Options,
+    RepoName, ServeError, Server, admin, folder,
+};
+
+#[test]
+fn what_a_client_writes_is_there_after_a_restart() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let server = Running::start(&dir).await;
+        let repo = server.client("mono");
+        let (first, version) = commit(&repo, None, 1, "a.txt", b"one\n", 1).await;
+        let (second, version) = commit(&repo, Some(first), version, "a.txt", b"two\n", 2).await;
+        let main = RefName::new("main").unwrap();
+        let made = repo
+            .make_ref(&main, first, RefRules::default())
+            .await
+            .unwrap();
+        let moved = repo.move_ref(&main, second, made.version).await.unwrap();
+        let ids = repo.put_contents(vec![b"loose\n".to_vec()]).await.unwrap();
+        server.stop().await;
+
+        let server = Running::start(&dir).await;
+        let repo = server.client("mono");
+        let workspace = repo.workspace(&default_workspace()).await.unwrap().unwrap();
+        assert_eq!((workspace.head, workspace.version), (Some(second), version));
+        assert_eq!(repo.reference(&main).await.unwrap(), Some(moved));
+        assert_eq!(
+            repo.read_content(ids[0]).await.unwrap().as_deref(),
+            Some(&b"loose\n"[..])
+        );
+        let known = repo.changesets(&[first, second]).await.unwrap();
+        assert!(known.iter().all(Option::is_some), "{known:?}");
+        server.stop().await;
+    });
+}
+
+#[test]
+fn two_repositories_never_mix() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["a", "team/b"]).await;
+        let server = Running::start(&dir).await;
+        let (a, b) = (server.client("a"), server.client("team/b"));
+        // The same calls on both, with contents of their own.
+        let (head_a, _) = commit(&a, None, 1, "f", &content("a", 1), 1).await;
+        let (head_b, _) = commit(&b, None, 1, "f", &content("b", 1), 1).await;
+        let main = RefName::new("main").unwrap();
+        a.make_ref(&main, head_a, RefRules::default())
+            .await
+            .unwrap();
+        b.make_ref(&main, head_b, RefRules::default())
+            .await
+            .unwrap();
+
+        let ids_a = [urd_types::id::ContentId::of(&content("a", 1))];
+        let ids_b = [urd_types::id::ContentId::of(&content("b", 1))];
+        assert_eq!(a.has_contents(&ids_a).await.unwrap(), [true]);
+        assert_eq!(a.has_contents(&ids_b).await.unwrap(), [false]);
+        assert_eq!(b.has_contents(&ids_b).await.unwrap(), [true]);
+        assert_eq!(b.has_contents(&ids_a).await.unwrap(), [false]);
+        assert_eq!(a.reference(&main).await.unwrap().unwrap().head, head_a);
+        assert_eq!(b.reference(&main).await.unwrap().unwrap().head, head_b);
+        assert_eq!(a.changesets(&[head_b]).await.unwrap(), [None]);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_name_the_folder_does_not_hold_is_not_found() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let server = Running::start(&dir).await;
+        for name in ["nope", "mono/x", "Mono", "../mono", "a/../mono"] {
+            let error = server.client(name).has_contents(&[]).await.expect_err(name);
+            assert!(
+                matches!(
+                    &error,
+                    Error::Transport(transport) if transport.kind == TransportKind::NoRepository
+                ),
+                "{name}: {error:?}"
+            );
+        }
+        server.stop().await;
+    });
+}
+
+#[test]
+fn names_that_could_leave_the_folder_are_refused() {
+    let long = "a".repeat(256);
+    for bad in [
+        "", "../x", "x/..", "./x", "A", "a b", "a\\b", "/a", "a/", &long,
+    ] {
+        assert!(RepoName::new(bad).is_err(), "{bad:?}");
+    }
+    for bad in ["con", "nul.txt", "a/com1", "lpt9.x"] {
+        assert!(
+            matches!(RepoName::new(bad), Err(InvalidRepoName::Device { .. })),
+            "{bad:?}"
+        );
+    }
+    assert!(matches!(
+        RepoName::new("a./b"),
+        Err(InvalidRepoName::DotEnd { position: 0 })
+    ));
+    for good in [
+        "mono",
+        "team/project",
+        "a.b_c-d",
+        "x1/y2/z3",
+        "com",
+        "console",
+    ] {
+        assert_eq!(RepoName::new(good).unwrap().as_str(), good);
+    }
+
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["a/b"]).await;
+        let env = RealEnv::new();
+        // On the folder, without a server.
+        for bad in ["../x", "A", ""] {
+            let error = admin::create(&env, &dir, bad).await.unwrap_err();
+            assert!(matches!(error, CommandError::InvalidName(_)), "{error:?}");
+        }
+        for clash in ["a", "a/b/c"] {
+            let error = admin::create(&env, &dir, clash).await.unwrap_err();
+            assert!(
+                matches!(error, CommandError::Create(CreateError::Clash { .. })),
+                "{clash}: {error:?}"
+            );
+        }
+        let error = admin::create(&env, &dir, "a/b").await.unwrap_err();
+        assert!(
+            matches!(error, CommandError::Create(CreateError::Exists { .. })),
+            "{error:?}"
+        );
+        // Nothing of them was made.
+        let (names, done) = admin::list(&env, &dir).await.unwrap();
+        assert_eq!((names, done), (vec!["a/b".to_owned()], Done::OnFolder));
+
+        // Through the server, with the codes of the admin service.
+        let server = Running::start(&dir).await;
+        let client = AdminClient::new(&env, &format!("127.0.0.1:{}", server.admin_port)).unwrap();
+        for (name, code) in [
+            ("../x", connectrpc::ErrorCode::InvalidArgument),
+            ("a", connectrpc::ErrorCode::FailedPrecondition),
+            ("a/b/c", connectrpc::ErrorCode::FailedPrecondition),
+            ("a/b", connectrpc::ErrorCode::AlreadyExists),
+        ] {
+            assert_eq!(client.create(name).await.unwrap_err().code, code, "{name}");
+        }
+        server.stop().await;
+    });
+}
+
+#[test]
+fn the_admin_service_makes_repositories_served_at_once() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["first"]).await;
+        let env = RealEnv::new();
+        let server = Running::start(&dir).await;
+        // The command finds the server through the folder, and asks it.
+        assert_eq!(
+            admin::create(&env, &dir, "second").await.unwrap(),
+            Done::ByServer
+        );
+        assert_eq!(
+            admin::create(&env, &dir, "group/third").await.unwrap(),
+            Done::ByServer
+        );
+        let (names, done) = admin::list(&env, &dir).await.unwrap();
+        assert_eq!(done, Done::ByServer);
+        assert_eq!(names, ["first", "group/third", "second"]);
+        // Served without a restart.
+        commit(&server.client("group/third"), None, 1, "f", b"x\n", 1).await;
+        // Pages of the list.
+        let client = AdminClient::new(&env, &format!("127.0.0.1:{}", server.admin_port)).unwrap();
+        assert_eq!(client.list().await.unwrap(), names);
+        server.stop().await;
+        // Once the server is stopped, the command works on the folder.
+        let (after, done) = admin::list(&env, &dir).await.unwrap();
+        assert_eq!((after, done), (names, Done::OnFolder));
+    });
+}
+
+#[test]
+fn the_admin_service_is_not_on_the_address_of_the_repositories() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let server = Running::start(&dir).await;
+        let client =
+            AdminClient::new(&RealEnv::new(), &format!("127.0.0.1:{}", server.port)).unwrap();
+        let error = client.list().await.unwrap_err();
+        assert_ne!(error.code, connectrpc::ErrorCode::Unknown, "{error}");
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_folder_is_served_by_one_server_at_a_time() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
+        let server = Running::start(&dir).await;
+        let error = Server::open(RealEnv::new(), &dir, Options::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ServeError::Folder(FolderError::Busy { .. })),
+            "{error:?}"
+        );
+        server.stop().await;
+        // Free again once stopped.
+        drop(
+            Server::open(RealEnv::new(), &dir, Options::default())
+                .await
+                .unwrap(),
+        );
+        let error = folder::init(&RealEnv::new(), &dir, &Config::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, FolderError::Exists { .. }), "{error:?}");
+    });
+}
+
+#[test]
+fn healthz_answers_while_the_server_accepts_calls() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
+        let server = Running::start(&dir).await;
+        for port in [server.port, server.admin_port] {
+            let answer = raw(
+                port,
+                b"GET /healthz HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+                Duration::from_secs(10),
+            )
+            .await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            assert!(answer.ends_with("ok\n"), "{answer}");
+        }
+        server.stop().await;
+    });
+}
+
+#[test]
+fn plain_http_to_the_network_is_refused_at_the_start() {
+    run(async {
+        let config = Config {
+            listen: "0.0.0.0:7700".parse().unwrap(),
+            ..Config::default()
+        };
+        let (_scratch, dir) = folder_with(&config, &[]).await;
+        let error = Server::open(RealEnv::new(), &dir, Options::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ServeError::PlainNotLoopback { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("--insecure-plain"), "{error}");
+        // Asked for, it starts (and is not bound here).
+        let server = Server::open(
+            RealEnv::new(),
+            &dir,
+            Options {
+                insecure_plain: true,
+            },
+        )
+        .await
+        .unwrap();
+        drop(server);
+        // On the loopback, plain HTTP needs nothing.
+        for listen in ["127.0.0.1:7700", "[::1]:7700"] {
+            let config = Config {
+                listen: listen.parse().unwrap(),
+                ..Config::default()
+            };
+            let (_scratch, dir) = folder_with(&config, &[]).await;
+            drop(
+                Server::open(RealEnv::new(), &dir, Options::default())
+                    .await
+                    .unwrap(),
+            );
+        }
+    });
+}
+
+#[test]
+fn a_configuration_is_read_whole_or_refused() {
+    let config = Config {
+        listen: "10.0.0.5:443".parse().unwrap(),
+        tls: Some(urdd::Tls {
+            cert: "certs/cert.pem".into(),
+            key: "/etc/urdd/key \"x\".pem".into(),
+        }),
+        limits: urdd::Limits {
+            calls: 7,
+            calls_per_connection: 3,
+            request_bytes: 1 << 30,
+            call_time: Duration::from_millis(2500),
+            stop_time: Duration::from_secs(4),
+        },
+        ..Config::default()
+    };
+    assert_eq!(Config::parse(&config.to_toml()).unwrap(), config);
+    assert_eq!(
+        Config::parse(&Config::default().to_toml()).unwrap(),
+        Config::default()
+    );
+    assert_eq!(Config::parse("").unwrap(), Config::default());
+    for (text, key) in [
+        ("listn = \"127.0.0.1:1\"", "listn"),
+        ("[limits]\ncals = 3", "limits.cals"),
+        ("[limits]\ncalls = 0", "limits.calls"),
+        ("[limits]\ncalls = -1", "limits.calls"),
+        ("[limits]\ncalls = \"3\"", "limits.calls"),
+        ("listen = \"localhost:1\"", "listen"),
+        ("admin = \"0.0.0.0:7701\"", "admin"),
+        ("[tls]\ncert = \"c.pem\"", "tls.key"),
+        ("[tls]\nkey = \"k.pem\"", "tls.cert"),
+    ] {
+        let error = Config::parse(text).unwrap_err();
+        assert_eq!(error.key.as_deref(), Some(key), "{text}: {error}");
+    }
+    assert!(Config::parse("listen = ").is_err());
+}
+
+#[test]
+fn moves_of_a_ref_stay_compare_and_swap() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let server = Running::start(&dir).await;
+        let repo = Arc::new(server.client("mono"));
+        let (base, _) = commit(&*repo, None, 1, "f", b"0\n", 0).await;
+        let main = RefName::new("main").unwrap();
+        let made = repo
+            .make_ref(&main, base, RefRules::default())
+            .await
+            .unwrap();
+        // Children of the head, one per mover, all made known first.
+        let mut children = Vec::new();
+        for n in 1..=16_u8 {
+            let bytes = content("c", u64::from(n));
+            repo.put_contents(vec![bytes.clone()]).await.unwrap();
+            let child = common::changeset(&[base], "f", &bytes, i64::from(n));
+            let (encoded, id) = common::encoded(&child);
+            assert_eq!(repo.put_changesets(vec![encoded]).await.unwrap(), [id]);
+            children.push(id);
+        }
+        let movers = children.iter().map(|child| {
+            let (repo, main, child) = (Arc::clone(&repo), main.clone(), *child);
+            tokio::spawn(async move { repo.move_ref(&main, child, made.version).await })
+        });
+        let mut won = Vec::new();
+        for mover in movers.collect::<Vec<_>>() {
+            match mover.await.unwrap() {
+                Ok(moved) => won.push(moved),
+                Err(Error::RefMoved { .. }) => {}
+                Err(other) => panic!("not a lost race: {other:?}"),
+            }
+        }
+        assert_eq!(won.len(), 1, "{won:?}");
+        assert_eq!(repo.reference(&main).await.unwrap(), Some(won[0]));
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_local_command_on_a_served_repository_is_refused_with_a_clear_message() {
+    run(async {
+        let (scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let env = RealEnv::new();
+        // A working copy whose `.urd` is the served repository.
+        let top = scratch.dir.join("wc");
+        env.fs().create_dir_all(&top).unwrap();
+        let target = folder::repo_dir(&dir, &RepoName::new("mono").unwrap());
+        match env.fs().symlink(&target, &top.join(".urd")) {
+            Ok(()) => {}
+            // Windows refuses links to accounts without the privilege.
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(1314) => return,
+            Err(error) => panic!("can't make a link: {error}"),
+        }
+        let urd = |args: &[&str]| {
+            let call = urd_cli::Call {
+                args: args.iter().map(Into::into).collect(),
+                cwd: top.clone(),
+                vars: BTreeMap::new(),
+                stdout_is_terminal: false,
+                stderr_is_terminal: false,
+                utc_offset: || Some(0),
+                stdin: urd_cli::Stdin::new(|| Box::new(std::io::empty())),
+            };
+            let env = env.clone();
+            async move {
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let exit = urd_cli::run(env, call, &mut out, &mut err).await;
+                (exit, String::from_utf8(err).unwrap())
+            }
+        };
+        // Before the server holds it, the local command opens it.
+        let (exit, err) = urd(&["log"]).await;
+        assert_eq!(exit.code(), 0, "{err}");
+
+        let server = Running::start(&dir).await;
+        // The server opens a repository at its first call, and holds it from then on.
+        server.client("mono").has_contents(&[]).await.unwrap();
+        let (exit, err) = urd(&["log"]).await;
+        assert_ne!(exit.code(), 0);
+        assert!(err.contains("served by urdd"), "{err}");
+        assert!(err.contains("stop the server"), "{err}");
+        server.stop().await;
+
+        // Free once the server stopped.
+        let (exit, err) = urd(&["log"]).await;
+        assert_eq!(exit.code(), 0, "{err}");
+    });
+}
