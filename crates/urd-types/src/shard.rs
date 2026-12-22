@@ -569,30 +569,7 @@ impl MapKind {
         self.threshold_unit()
             .checked_mul((key_len + ENTRY_ESTIMATE) as u64)
     }
-
-    /// Whether the constants of this kind keep the rule's promises (checked when compiling).
-    const fn is_sound(self) -> bool {
-        let largest = self.largest_item();
-        // The product in the hash test fits in a `u64` for every key.
-        let fits = self
-            .threshold_unit()
-            .checked_mul((self.max_key_len() + ENTRY_ESTIMATE) as u64)
-            .is_some();
-        fits
-            // A flat map fits in one object.
-            && self.flat_limit() <= LIMIT
-            // Before the forced cut, a node may hold two of the largest items: so above level
-            // 0, a closed node holds two pointers at least.
-            && 2 * largest <= LIMIT - largest
-            // A node passes the minimum before a cut is forced.
-            && self.minimum() <= LIMIT - largest
-            && self.minimum() > 0
-            // The longest name is a key of a tree.
-            && MAX_NAME_LEN <= self.max_key_len()
-    }
 }
-
-const _: () = assert!(MapKind::Tree.is_sound() && MapKind::FileChanges.is_sound());
 
 /// The boundary hash `H(level, key)`: the first 8 bytes, read as a little-endian `u64`, of
 /// `blake3::derive_key("urd v1 shard boundary", level ‖ key)`.
@@ -739,6 +716,33 @@ impl Params {
         }
     }
 
+    /// Whether these constants keep the rule's promises, for keys of at most `max_key_len`
+    /// bytes. Those of both kinds of map are checked when compiling.
+    const fn is_sound(self, max_key_len: usize) -> bool {
+        let Self {
+            limit,
+            flat,
+            minimum,
+            unit,
+            largest_item: largest,
+        } = self;
+        // The product in the hash test fits in a `u64` for every key.
+        let fits = unit
+            .checked_mul((max_key_len + ENTRY_ESTIMATE) as u64)
+            .is_some();
+        fits
+            // A flat map fits in one object.
+            && flat <= limit
+            // Before the forced cut, a node may hold two of the largest items: so above level
+            // 0, a closed node holds two pointers at least.
+            && 2 * largest <= limit - largest
+            // A node passes the minimum before a cut is forced.
+            && minimum <= limit - largest
+            && minimum > 0
+            // The longest name is a key of a tree.
+            && MAX_NAME_LEN <= max_key_len
+    }
+
     /// Checks that the rule bounds an item, and gives the threshold of its hash test.
     ///
     /// A key is refused when it is longer than a path, or when its threshold does not fit in
@@ -757,6 +761,11 @@ impl Params {
             .ok_or(ShardError::KeyTooLong { len })
     }
 }
+
+const _: () = assert!(
+    Params::of(MapKind::Tree).is_sound(MapKind::Tree.max_key_len())
+        && Params::of(MapKind::FileChanges).is_sound(MapKind::FileChanges.max_key_len())
+);
 
 /// An object a builder made, for its caller to store.
 #[derive(Clone, Debug, PartialEq, Eq)]
