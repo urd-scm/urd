@@ -139,11 +139,19 @@ fn calls_past_the_limit_of_a_connection_are_refused() {
         let repo = server.client("mono");
         let other = server.client("mono");
         repo.has_contents(&[]).await.unwrap();
-        // A large call holds the one slot of its connection for a while.
+        // A large call holds the one slot of its connection for a while. It may come while a
+        // small call holds the slot, and be refused itself: it is sent again until it gets in.
         let contents: Vec<Vec<u8>> = (0..16_u8).map(|n| vec![n; 1 << 20]).collect();
         let large = tokio::spawn({
             let repo = repo.clone();
-            async move { repo.put_contents(contents).await }
+            async move {
+                loop {
+                    match repo.put_contents(contents.clone()).await {
+                        Err(error) if exhausted(&error) => tokio::task::yield_now().await,
+                        answer => return answer,
+                    }
+                }
+            }
         });
         let (mut refused, mut answered_elsewhere) = (0, 0);
         while !large.is_finished() {
