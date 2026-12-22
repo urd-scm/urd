@@ -142,3 +142,59 @@ fn an_object_is_given_in_the_frame_it_is_stored_in() {
         assert!(segment.windows(got.len()).any(|window| window == &got[..]));
     }
 }
+
+#[test]
+fn an_object_put_with_a_compressed_frame_of_it_is_stored_in_that_frame() {
+    // Frames compressed at a level the repository doesn't use, so that they are not its own.
+    let objects: Vec<(ObjectType, Vec<u8>, Vec<u8>)> = LEVELS
+        .iter()
+        .enumerate()
+        .map(|(seed, &(ty, _))| {
+            let bytes = text(10 + seed, 20_000);
+            let payload = frame::compress(&bytes, 19, usize::MAX).unwrap();
+            let mut framed = Vec::new();
+            frame::encode(
+                &frame::Frame {
+                    id: ty.hash(&bytes),
+                    tag: ty.tag(),
+                    codec: Codec::Zstd,
+                    raw_len: u32::try_from(bytes.len()).unwrap(),
+                    payload: &payload,
+                },
+                &mut framed,
+            )
+            .unwrap();
+            (ty, bytes, framed)
+        })
+        .collect();
+    let mut machine = Machine::new(3);
+    let all = objects.clone();
+    let (frames, got, refused) = machine.run(move |env| async move {
+        let local = Local::init(env.clone(), &repo(), Options::default())
+            .await
+            .unwrap();
+        let (mut frames, mut got) = (Vec::new(), Vec::new());
+        for (ty, bytes, given) in &all {
+            let id = ty.hash(bytes);
+            let put = local.put_frame(*ty, id, bytes.clone(), given.clone());
+            assert_eq!(put.await.unwrap(), urd_store::Put::Stored);
+            frames.push(local.frame(id).await.unwrap().unwrap());
+            got.push(local.get(id).await.unwrap().unwrap().bytes);
+        }
+        // Refused as a put is: bytes that don't hash to the id.
+        let (ty, bytes, given) = &all[0];
+        let refused = local
+            .put_frame(*ty, ty.hash(b"other"), bytes.clone(), given.clone())
+            .await;
+        local.close().await.unwrap();
+        (frames, got, refused)
+    });
+    for (((ty, bytes, given), read), stored) in objects.iter().zip(&frames).zip(&got) {
+        assert!(read == given, "{ty:?}: not stored in the frame given");
+        assert!(stored == bytes, "{ty:?}: other bytes");
+    }
+    assert!(
+        matches!(refused, Err(urd_store::StoreError::WrongId { .. })),
+        "{refused:?}"
+    );
+}
