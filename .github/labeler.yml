@@ -63,6 +63,12 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-import/**"
 
+"area: rpc":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/urd-proto/**"
+          - "crates/urd-rpc/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
