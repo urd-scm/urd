@@ -10,6 +10,10 @@
 //!   another language): changesets and history decoded, diffs of files with their hunks,
 //!   revisions resolved. Its messages are plain: strings, numbers, ids as bytes with their
 //!   hex digits beside them.
+//! - `urd.objects.v1.Objects`, the objects themselves by their ids, as the frames a
+//!   repository stores them in: fetched one list of ids at a time, or every node of the
+//!   trees under a root in one call, looked for, and stored. A client never says what it
+//!   holds, so every answer depends on the request alone.
 //!
 //! They say what goes over the wire and nothing of how a repository answers: the crate that
 //! serves a repository converts between these messages and the repository's own values,
@@ -32,9 +36,11 @@
 //!   its detail as protobuf bytes, whatever the encoding of the call.
 //!
 //! - `view.rs`: the service of the views and its messages, in the package `urd.view.v1`.
+//! - `objects.rs`: the service of objects and its messages, in the package
+//!   `urd.objects.v1`.
 //!
 //! The first two are of the package `urd.repo.v1`: the first is [`v1`], the second
-//! [`v1::error`]. The third is [`view::v1`].
+//! [`v1::error`]. The third is [`view::v1`], the fourth [`objects::v1`].
 
 /// The package `urd.repo.v1`: the service and its messages.
 #[allow(
@@ -73,11 +79,31 @@ pub mod view {
     }
 }
 
+/// The package `urd.objects.v1`: the objects of a repository, by their ids.
+pub mod objects {
+    /// The package `urd.objects.v1`: the service of objects and its messages.
+    #[allow(
+        missing_docs,
+        unreachable_pub,
+        unused_qualifications,
+        non_camel_case_types,
+        clippy::all,
+        clippy::pedantic,
+        reason = "generated code"
+    )]
+    pub mod v1 {
+        include!("generated/objects.rs");
+    }
+}
+
 /// The name of the service, as it appears in the path of a call.
 pub const SERVICE: &str = "urd.repo.v1.Repo";
 
 /// The name of the service of the views, as it appears in the path of a call.
 pub const VIEW_SERVICE: &str = "urd.view.v1.View";
+
+/// The name of the service of objects, as it appears in the path of a call.
+pub const OBJECTS_SERVICE: &str = "urd.objects.v1.Objects";
 
 /// The full name of the message every failed call carries as the detail of its error.
 pub const ERROR_DETAIL: &str = "urd.repo.v1.RepoError";
