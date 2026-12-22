@@ -100,3 +100,45 @@ fn tree_nodes_are_stored_at_a_fast_level_and_the_rest_at_the_default_level() {
         );
     }
 }
+
+#[test]
+fn an_object_is_given_in_the_frame_it_is_stored_in() {
+    let objects: Vec<(ObjectType, Vec<u8>)> = LEVELS
+        .iter()
+        .enumerate()
+        .map(|(seed, &(ty, _))| (ty, text(seed, 20_000)))
+        .collect();
+    let mut machine = Machine::new(2);
+    let all = objects.clone();
+    let (frames, missing) = machine.run(move |env| async move {
+        let local = Local::init(env.clone(), &repo(), Options::default())
+            .await
+            .unwrap();
+        let mut frames = Vec::new();
+        for (ty, bytes) in &all {
+            let id = ty.hash(bytes);
+            local.put(*ty, id, bytes.clone()).await.unwrap();
+            frames.push(local.frame(id).await.unwrap().unwrap());
+        }
+        let missing = local.frame(ObjectType::Content.hash(b"absent")).await;
+        local.close().await.unwrap();
+        (frames, missing.unwrap())
+    });
+    assert_eq!(missing, None);
+    let segment = machine
+        .file(
+            &repo()
+                .join(OBJECTS_DIR)
+                .join(urd_segstore::segment::file_name(1)),
+        )
+        .unwrap();
+    for ((ty, bytes), got) in objects.iter().zip(&frames) {
+        let (frame, used) = frame::decode(got).unwrap();
+        assert_eq!(used, got.len());
+        assert_eq!((frame.id, frame.tag), (ty.hash(bytes), ty.tag()));
+        // Compressed, as the store holds it, and found as it is in its segment.
+        assert_eq!(frame.codec, Codec::Zstd, "{ty:?}");
+        assert_eq!(&*frame.unpack().unwrap(), &bytes[..]);
+        assert!(segment.windows(got.len()).any(|window| window == &got[..]));
+    }
+}
