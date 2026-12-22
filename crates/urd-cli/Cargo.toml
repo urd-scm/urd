@@ -37,9 +37,15 @@ urd-view.workspace = true
 urd-wc = { path = "../urd-wc" }
 
 [dev-dependencies]
+# The server's router, called in process, and the bytes of ids in Connect's JSON: the
+# views of a server agree with the commands.
+axum.workspace = true
+base64.workspace = true
 proptest.workspace = true
+tower = { workspace = true, features = ["util"] }
 urd-env = { workspace = true, features = ["sim"] }
 urd-graph = { path = "../urd-graph" }
+urd-rpc = { path = "../urd-rpc" }
 urd-store.workspace = true
 
 [lints]
