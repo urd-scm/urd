@@ -9,7 +9,9 @@
 
 use std::num::NonZeroU8;
 
-use super::{Cutter, Map, Node, Params, Role, ShardError, encoded_len};
+use super::{
+    Cutter, ENTRY_ESTIMATE, Map, Node, Params, Role, ShardError, boundary_hash, encoded_len,
+};
 use crate::cbor::Value;
 use crate::changeset::{
     FileChange, FileChangeList, FileChangeMap, FileChangePointer, check_nesting, file_change_entry,
@@ -116,15 +118,56 @@ pub(crate) fn entries_size<M: Map>(node: &Node<M>) -> u64 {
 /// Whether the cut rule ends a node, decoded alone, at its last item: what a node that is
 /// not the last of its level must show.
 pub(crate) fn closed<M: Map>(node: &Node<M>, params: Params) -> bool {
-    let items = match node {
-        Node::Entries(entries) => entry_items::<M>(entries.iter().map(|(key, value)| (key, value))),
-        Node::Pointers(_, pointers) => pointer_items::<M>(pointers),
-    };
-    let level = match node {
-        Node::Entries(_) => 0,
-        Node::Pointers(level, _) => level.get(),
-    };
+    let (level, items) = node_items(node);
     matches!(first_cut(params, level, &items), Ok(cut) if cut == items.len().checked_sub(1))
+}
+
+/// The encoding of each item of a node, in order.
+pub(crate) fn item_encodings<M: Map>(node: &Node<M>) -> Vec<Vec<u8>> {
+    match node {
+        Node::Entries(entries) => entries
+            .iter()
+            .map(|(key, value)| object::encode_value(&M::entry_value(key, value)))
+            .collect(),
+        Node::Pointers(_, pointers) => pointers
+            .iter()
+            .map(|pointer| object::encode_value(&M::pointer_value(pointer)))
+            .collect(),
+    }
+}
+
+/// What the hash test of the cut rule says of each item of a node, from the first up to the
+/// one where the rule ends it: `None` where the rule ends the node, or goes on, without it.
+/// From the definition of the rule, with the boundary hash.
+pub(crate) fn tested<M: Map>(node: &Node<M>, params: Params) -> Vec<Option<bool>> {
+    let (level, items) = node_items(node);
+    let mut tested = Vec::new();
+    let (mut size, mut count) = (0, 0);
+    for (key, item_size) in items {
+        size += item_size;
+        count += 1;
+        let forced = size > params.limit - params.largest_item;
+        let test = (!forced && size >= params.minimum && (level == 0 || count >= 2)).then(|| {
+            let threshold = params.unit * (key.len() + ENTRY_ESTIMATE) as u64;
+            boundary_hash(level, key) < threshold
+        });
+        tested.push(test);
+        if forced || test == Some(true) {
+            break;
+        }
+    }
+    tested
+}
+
+/// The level of a node, and the keys and sizes of its items, each measured by encoding it.
+fn node_items<M: Map>(node: &Node<M>) -> (u8, Vec<(&[u8], usize)>) {
+    match node {
+        Node::Entries(entries) => (
+            0,
+            entry_items::<M>(entries.iter().map(|(key, value)| (key, value))),
+        ),
+        Node::Pointers(level, pointers) => (level.get(), pointer_items::<M>(pointers)),
+    }
 }
 
 /// How the reference reads the items of a map from values.
