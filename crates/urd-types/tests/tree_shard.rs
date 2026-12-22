@@ -16,7 +16,7 @@ use urd_types::id::{ContentId, TreeId, TreeShardId};
 use urd_types::object::{Object, ObjectError, ObjectType};
 use urd_types::path::Name;
 use urd_types::shard::{
-    BuildError, Cutter, LIMIT, LayoutError, MapKind, NewObject, ReadError, ShardError,
+    self, BuildError, Cutter, LIMIT, LayoutError, MapKind, NewObject, ReadError, ShardError,
 };
 use urd_types::tree::{self, Entry, Rollup, Tree, TreeBuilder, TreePointer, TreeRoot, TreeShard};
 use urd_types::{Domain, Hash};
@@ -442,8 +442,104 @@ fn small_entry(i: u32) -> (Name, Entry) {
     (name(&format!("e{i:04}")), file(0x22, 0))
 }
 
+/// The position of the first entry at which the cut rule ends a node of level 0, if any.
+fn first_cut(tree: &Tree) -> Option<usize> {
+    let mut cutter = Cutter::new(MapKind::Tree, 0);
+    tree.entries.iter().position(|(name, entry)| {
+        cutter
+            .push(name.as_str().as_bytes(), tree::entry_size(name, entry))
+            .unwrap()
+    })
+}
+
 #[test]
-fn a_tree_is_flat_exactly_when_its_entries_fit_the_limit() {
+fn a_tree_is_flat_exactly_when_its_entries_fit_the_flat_limit_or_make_one_node() {
+    // 49 files take 2,024 bytes, within the flat limit: flat, though the rule would cut them
+    // at `f45`, the 41st.
+    let within = generated(49);
+    assert_eq!(entries_size(&within), 2_024);
+    assert_eq!(first_cut(&within), Some(40));
+    let (id, objects) = build(&within);
+    let flat = TreeRoot::Flat(within.clone()).to_bytes();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].bytes, flat);
+    assert_eq!(id, TreeId::of(&flat));
+    assert!(TreeRoot::from_bytes(&flat).is_ok());
+
+    // One file more, 2,066 bytes: past the flat limit, and the same cut comes before the last
+    // entry. Sharded: two shards and a root. The flat encoding of the same entries is
+    // refused for that cut.
+    let past = generated(50);
+    assert_eq!(entries_size(&past), 2_066);
+    assert_eq!(first_cut(&past), Some(40));
+    let (id, objects) = build(&past);
+    let store = store_of(&objects);
+    assert_eq!(objects.len(), 3);
+    let (_, pointers) = sharded_root(&store, id);
+    assert_eq!(pointers.len(), 2);
+    assert_eq!(pointers[0].count, 41);
+    assert_eq!(read_all(id, &store).unwrap(), past);
+    assert_eq!(
+        TreeRoot::from_bytes(&TreeRoot::Flat(past).to_bytes()),
+        Err(ObjectError::Shard(ShardError::EarlyCut { index: 40 }))
+    );
+
+    // 124 entries of 43 bytes, 5,332 bytes, whose first cut is at the last: one node, so
+    // flat. The flat encoding decodes.
+    let one_node = Tree {
+        entries: (0..124).map(small_entry).collect(),
+    };
+    assert_eq!(first_cut(&one_node), Some(123));
+    let (id, objects) = build(&one_node);
+    let flat = TreeRoot::Flat(one_node.clone()).to_bytes();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].bytes, flat);
+    assert_eq!(id, TreeId::of(&flat));
+    assert_eq!(TreeRoot::from_bytes(&flat), Ok(TreeRoot::Flat(one_node)));
+}
+
+#[test]
+fn a_flat_tree_ends_where_a_cut_is_forced() {
+    // Entries of 43 bytes whose names never pass the hash test of level 0: only the forced
+    // cut ends their node, at the first entry past `LIMIT − 340` = 65,132 bytes, the 1,515th.
+    let threshold = MapKind::Tree.threshold(5).unwrap();
+    let names: Vec<(Name, Entry)> = (0..)
+        .map(small_entry)
+        .filter(|(name, _)| shard::boundary_hash(0, name.as_str().as_bytes()) >= threshold)
+        .take(1_516)
+        .collect();
+    let tree = |count: usize| Tree {
+        entries: names[..count].iter().cloned().collect(),
+    };
+
+    // Up to that entry, 65,145 bytes: one node, so flat. The tree is one object, and it
+    // decodes.
+    let largest = tree(1_515);
+    assert_eq!(entries_size(&largest), 65_145);
+    assert_eq!(first_cut(&largest), Some(1_514));
+    let (id, objects) = build(&largest);
+    let flat = TreeRoot::Flat(largest.clone()).to_bytes();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].bytes, flat);
+    assert_eq!(id, TreeId::of(&flat));
+    assert!(TreeRoot::from_bytes(&flat).is_ok());
+    assert!(flat.len() <= 65_536);
+
+    // One entry more: the cut is forced before the last. Sharded, two shards and a root; the
+    // flat encoding is refused for that cut, though it fits in the limit.
+    let over = tree(1_516);
+    assert!(entries_size(&over) <= LIMIT);
+    let (id, objects) = build(&over);
+    assert_eq!(objects.len(), 3, "two shards and a root");
+    assert_eq!(depth(&store_of(&objects), id), 2);
+    assert_eq!(
+        TreeRoot::from_bytes(&TreeRoot::Flat(over).to_bytes()),
+        Err(ObjectError::Shard(ShardError::EarlyCut { index: 1_514 }))
+    );
+}
+
+#[test]
+fn a_flat_tree_past_the_limit_is_too_large() {
     // 1,521 entries of 43 bytes take 65,403 bytes. A name of 30 bytes or more has a text
     // head of two bytes: its entry takes 39 bytes more than the name.
     let sized = |long_name: usize| {
@@ -453,23 +549,19 @@ fn a_tree_is_flat_exactly_when_its_entries_fit_the_limit() {
         Tree { entries }
     };
 
-    // At the limit: flat. The tree is one object, and it decodes.
+    // At the limit, the flat encoding is refused for the cuts its entries hold; one byte
+    // more, as too large, whatever cuts they hold.
     let at_limit = sized(30);
     assert_eq!(entries_size(&at_limit), LIMIT);
-    let (id, objects) = build(&at_limit);
-    let flat = TreeRoot::Flat(at_limit.clone()).to_bytes();
-    assert_eq!(objects.len(), 1);
-    assert_eq!(objects[0].bytes, flat);
-    assert_eq!(id, TreeId::of(&flat));
-    assert!(TreeRoot::from_bytes(&flat).is_ok());
-    assert!(flat.len() <= 65_536);
-
-    // One byte more: sharded, and the flat encoding of the same entries is refused.
+    assert!(matches!(
+        TreeRoot::from_bytes(&TreeRoot::Flat(at_limit).to_bytes()),
+        Err(ObjectError::Shard(ShardError::EarlyCut { .. }))
+    ));
     let over = sized(31);
     assert_eq!(entries_size(&over), LIMIT + 1);
     let (id, objects) = build(&over);
     assert!(objects.len() >= 3, "at least two shards and a root");
-    assert_eq!(depth(&store_of(&objects), id), 2);
+    assert_eq!(depth(&store_of(&objects), id), 3);
     assert_eq!(
         TreeRoot::from_bytes(&TreeRoot::Flat(over).to_bytes()),
         Err(ObjectError::Shard(ShardError::TooLarge { size: LIMIT + 1 }))
@@ -493,6 +585,42 @@ fn entries_to_first_cut() -> (Vec<(Name, Entry)>, usize) {
     }
     let index = entries.len() - 1;
     (entries, index)
+}
+
+/// A shard of level 0 that ends at its only cut, of less than 600 bytes: entries of 43 bytes
+/// to the minimum of trees, then, unless the last of them ends the node, one whose name passes
+/// the hash test of level 0.
+fn small_closed_shard() -> BTreeMap<Name, Entry> {
+    let mut cutter = Cutter::new(MapKind::Tree, 0);
+    let mut push = |name: &Name, entry: &Entry| {
+        cutter
+            .push(name.as_str().as_bytes(), tree::entry_size(name, entry))
+            .unwrap()
+    };
+    let mut entries = BTreeMap::new();
+    // 12 entries of 43 bytes reach the minimum, 512 bytes, at the last: no cut before.
+    for i in 0..12 {
+        let (name, entry) = small_entry(i);
+        let cut = push(&name, &entry);
+        assert!(!cut || i == 11, "no cut under the minimum");
+        entries.insert(name, entry);
+        if cut {
+            return entries;
+        }
+    }
+    let last = (0..1_000)
+        .map(|i| name(&format!("e0011!{i}")))
+        .find(|name| {
+            let key = name.as_str().as_bytes();
+            shard::boundary_hash(0, key) < MapKind::Tree.threshold(key.len()).unwrap()
+        })
+        .unwrap();
+    assert!(
+        push(&last, &file(0x22, 0)),
+        "a name that passes ends the node"
+    );
+    entries.insert(last, file(0x22, 0));
+    entries
 }
 
 #[test]
@@ -570,7 +698,9 @@ fn refuses_objects_of_another_type() {
 
 #[test]
 fn a_small_tree_is_one_flat_object() {
-    let tree = generated(100);
+    // 49 files, 2,024 bytes: within the flat limit of trees.
+    let tree = generated(49);
+    assert!(entries_size(&tree) <= MapKind::Tree.flat_limit());
     let (id, objects) = build(&tree);
     let bytes = TreeRoot::Flat(tree.clone()).to_bytes();
     assert_eq!(
@@ -692,9 +822,9 @@ fn a_lookup_reads_one_node_per_level() {
 
 // Reading a layout that is wrong somewhere: what a reader that walks from the root sees.
 
-/// A stored tree of two levels, and its root's pointers.
+/// A stored tree of two levels, and its root's pointers: 2,000 files, in 40 shards.
 fn two_levels() -> (Tree, TreeId, Store, Vec<TreePointer>) {
-    let tree = generated(5_000);
+    let tree = generated(2_000);
     let (id, objects) = build(&tree);
     let store = store_of(&objects);
     let (level, pointers) = sharded_root(&store, id);
@@ -798,7 +928,18 @@ fn a_pointer_must_name_the_first_entry_of_its_shard() {
 
 #[test]
 fn the_level_of_a_root_must_be_one_above_its_shards() {
-    let (_, _, mut store, pointers) = two_levels();
+    let (_, _, mut store, mut pointers) = two_levels();
+    // The pointers up to the first cut of level 2, so that the root decodes alone: a root of
+    // level 2 over shards of level 0.
+    let mut cutter = Cutter::new(MapKind::Tree, 2);
+    if let Some(cut) = pointers.iter().position(|pointer| {
+        cutter
+            .push(pointer.first.as_str().as_bytes(), pointer.size())
+            .unwrap()
+    }) {
+        pointers.truncate(cut + 1);
+    }
+    assert!(pointers.len() >= 2);
     let id = put_root(&mut store, level(2), pointers);
     assert_eq!(
         layout_error(read_all(id, &store)),
@@ -969,13 +1110,12 @@ fn a_shard_may_not_end_with_the_first_name_of_the_next() {
 #[test]
 fn a_sharded_tree_must_be_too_large_to_be_flat() {
     // Two shards, each valid, the first closed, and pointers that carry their totals: but
-    // their entries fit in one object. The root alone shows it.
-    let (entries, _) = entries_to_first_cut();
+    // their entries fit in the flat limit. The root alone shows it.
     let mut store = Store::new();
-    let first = put_shard(&mut store, entries.into_iter().collect());
+    let first = put_shard(&mut store, small_closed_shard());
     let second = put_shard(&mut store, BTreeMap::from([(name("z"), file(0x22, 0))]));
     let size = first.entries_size + second.entries_size;
-    assert!(size <= LIMIT as u64);
+    assert!(size <= MapKind::Tree.flat_limit() as u64);
     let id = put_root(&mut store, level(1), vec![first, second]);
     let refused = ObjectError::Shard(ShardError::TooSmall { size });
     assert_eq!(
@@ -1002,9 +1142,9 @@ fn a_sharded_tree_must_be_too_large_to_be_flat() {
 }
 
 #[test]
-fn a_sharded_root_must_carry_more_than_the_limit_of_entries() {
+fn a_sharded_root_must_carry_more_than_the_flat_limit_of_entries() {
     // Two pointers, valid in all else. The root alone is refused when the sizes they carry
-    // sum to the limit or less, and decodes when they sum to more.
+    // sum to the flat limit of trees or less, and decodes when they sum to more.
     let root = |sizes: [u64; 2]| {
         let root = TreeRoot::Sharded {
             level: level(1),
@@ -1015,8 +1155,8 @@ fn a_sharded_root_must_carry_more_than_the_limit_of_entries() {
         };
         TreeRoot::from_bytes(&root.to_bytes())
     };
-    let limit = LIMIT as u64;
-    for sizes in [[limit - 43, 43], [0, limit], [43, 43], [0, 0]] {
+    let flat = MapKind::Tree.flat_limit() as u64;
+    for sizes in [[flat - 43, 43], [0, flat], [43, 43], [0, 0]] {
         let size = sizes[0] + sizes[1];
         assert_eq!(
             root(sizes),
@@ -1024,11 +1164,13 @@ fn a_sharded_root_must_carry_more_than_the_limit_of_entries() {
             "{sizes:?}"
         );
     }
-    // The sum saturates: sizes that would wrap around to less than the limit pass it.
+    // Past the flat limit, a root may carry no more than the limit that bounds one object.
+    // The sum saturates: sizes that would wrap around to less than the flat limit pass it.
     for sizes in [
-        [limit - 42, 43],
-        [limit + 1, 0],
-        [u64::MAX, limit],
+        [flat - 42, 43],
+        [flat + 1, 0],
+        [LIMIT as u64 - 43, 43],
+        [u64::MAX, flat],
         [u64::MAX; 2],
     ] {
         assert!(root(sizes).is_ok(), "{sizes:?}");
@@ -1059,9 +1201,9 @@ fn missing_and_damaged_objects_are_refused() {
 // The builder against the rule as its definition reads.
 
 /// The nodes of one level, as ranges of positions, cut by the rule written out from its
-/// definition: no `Cutter`, and the boundary hash computed with `blake3` itself.
+/// definition, with the constants of trees spelled out: no `Cutter`, and the boundary hash
+/// computed with `blake3` itself.
 fn cuts_by_definition(level: u8, items: &[(Vec<u8>, usize)]) -> Vec<Range<usize>> {
-    let largest = MapKind::Tree.largest_item();
     let mut nodes = Vec::new();
     let (mut start, mut size, mut count) = (0, 0, 0);
     for (i, (key, item_size)) in items.iter().enumerate() {
@@ -1071,9 +1213,10 @@ fn cuts_by_definition(level: u8, items: &[(Vec<u8>, usize)]) -> Vec<Range<usize>
         hasher.update(&[level]);
         hasher.update(key);
         let hash = u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap());
-        let threshold = (u64::MAX / 8_192) * (key.len() as u64 + 40);
-        let forced = size > 65_472 - largest;
-        let natural = size >= 2_048 && (level == 0 || count >= 2) && hash < threshold;
+        // Target 2,048, minimum 512, largest item 340.
+        let threshold = (u64::MAX / 2_048) * (key.len() as u64 + 40);
+        let forced = size > 65_472 - 340;
+        let natural = size >= 512 && (level == 0 || count >= 2) && hash < threshold;
         if forced || natural {
             nodes.push(start..i + 1);
             (start, size, count) = (i + 1, 0, 0);
@@ -1088,13 +1231,6 @@ fn cuts_by_definition(level: u8, items: &[(Vec<u8>, usize)]) -> Vec<Range<usize>
 /// Builds `tree` level by level, from the definition, and returns its id and objects.
 fn build_by_definition(tree: &Tree) -> (TreeId, Store) {
     let mut store = Store::new();
-    if entries_size(tree) <= 65_472 {
-        let bytes = TreeRoot::Flat(tree.clone()).to_bytes();
-        return (
-            TreeId::from_hash(put(&mut store, ObjectType::Tree, bytes)),
-            store,
-        );
-    }
     let entries: Vec<(Name, Entry)> = tree.entries.clone().into_iter().collect();
     let items: Vec<_> = entries
         .iter()
@@ -1105,7 +1241,16 @@ fn build_by_definition(tree: &Tree) -> (TreeId, Store) {
             )
         })
         .collect();
-    let mut pointers: Vec<TreePointer> = cuts_by_definition(0, &items)
+    // Flat within the flat limit of 2,048 bytes, or when level 0 is one node.
+    let leaves = cuts_by_definition(0, &items);
+    if entries_size(tree) <= 2_048 || leaves.len() <= 1 {
+        let bytes = TreeRoot::Flat(tree.clone()).to_bytes();
+        return (
+            TreeId::from_hash(put(&mut store, ObjectType::Tree, bytes)),
+            store,
+        );
+    }
+    let mut pointers: Vec<TreePointer> = leaves
         .into_iter()
         .map(|range| put_shard(&mut store, entries[range].iter().cloned().collect()))
         .collect();
@@ -1161,10 +1306,15 @@ fn long_names(n: u32) -> Tree {
 
 #[test]
 fn the_builder_gives_the_layout_of_the_definition() {
+    let one_node = Tree {
+        entries: (0..124).map(small_entry).collect(),
+    };
     for (tree, levels) in [
-        (generated(100), 1),
+        (generated(48), 1),
+        (one_node, 1),
+        (generated(100), 2),
         (generated(20_000), 3),
-        (long_names(5_000), 3),
+        (long_names(5_000), 6),
     ] {
         let (id, objects) = build(&tree);
         let (expected_id, expected) = build_by_definition(&tree);
@@ -1183,15 +1333,127 @@ fn depth(store: &Store, id: TreeId) -> u8 {
 
 #[test]
 fn the_layout_of_a_generated_directory_is_frozen() {
+    // 20,000 files, 908,610 bytes: 360 shards of entries, 7 shards of pointers above them,
+    // and a root over those.
     let tree = generated(20_000);
     let (id, objects) = build(&tree);
     let store = store_of(&objects);
     // If one of these changes, the rule or an encoding changed: a format break.
     assert_eq!(
         id.to_string(),
-        "efa4279b4e2c46b9010db007ff325382c9c1cca5399af9945daf3b878c469c13"
+        "55d4aa924d0b7a127bb1141f3eb27653dcdbf5d2b20b9a5f56129e310c17058d"
     );
-    assert_eq!(objects.len(), 90);
+    assert_eq!(objects.len(), 368);
     assert_eq!(depth(&store, id), 3);
+    let (_, pointers) = sharded_root(&store, id);
+    assert_eq!(pointers.len(), 7);
     assert_eq!(read_all(id, &store).unwrap(), tree);
+}
+
+#[test]
+fn the_layout_of_a_small_sharded_directory_is_frozen() {
+    // 100 files take 4,166 bytes, past the flat limit, and their names make two cuts before
+    // the last: three shards under a root. A shard ends at the first name, once it holds 512
+    // bytes, for which `boundary_hash(0, name) < ⌊(2⁶⁴ − 1) / 2,048⌋ × (len(name) + 40)`;
+    // the last ends with the directory. The three pointers hold less than 512 bytes, so the
+    // level above is one node: the root.
+    let tree = generated(100);
+    let (id, objects) = build(&tree);
+    let store = store_of(&objects);
+    assert_eq!(entries_size(&tree), 4_166);
+    assert_eq!(depth(&store, id), 2);
+    let (_, pointers) = sharded_root(&store, id);
+    let shards: Vec<(String, String, u64, u64)> = pointers
+        .iter()
+        .map(|pointer| {
+            let entries = shard_entries(&store, pointer.shard);
+            assert_eq!(pointer.count, entries.len() as u64);
+            (
+                pointer.first.to_string(),
+                // The name the shard ends at.
+                entries.keys().next_back().unwrap().to_string(),
+                pointer.count,
+                pointer.entries_size,
+            )
+        })
+        .collect();
+    let expected = [
+        ("f0", "f45", 41, 1_698),
+        ("f46", "f7", 27, 1_128),
+        ("f70", "f99", 32, 1_340),
+    ];
+    assert_eq!(
+        shards,
+        expected.map(|(first, last, count, size)| (first.to_owned(), last.to_owned(), count, size))
+    );
+    // The objects, in the order the builder gives them: the shards, then the root.
+    let made: Vec<String> = objects
+        .iter()
+        .map(|object| object.hash.to_string())
+        .collect();
+    assert_eq!(
+        made,
+        [
+            "80c77a18f332041c566ab549e2bfec1d19e10295a222f9b37c260b819a826e76",
+            "2b0c3de4ec5c22e8fe47adc17660694f7c0db2356a0e209a4c24e7ceda464751",
+            "ca68524baf20738d89b8fb48fd3f54c88a85315485d992c94972b88ef33a7403",
+            "6cdc7d2daf7333afd47ccad841b659796eedc95644dc36515d2ca9607d84dfed",
+        ]
+    );
+    assert_eq!(
+        id.to_string(),
+        "6cdc7d2daf7333afd47ccad841b659796eedc95644dc36515d2ca9607d84dfed"
+    );
+    assert_eq!(read_all(id, &store).unwrap(), tree);
+}
+
+// Directories that keep the ids they had before trees were cut small: the flat ones, of up to
+// 2 KiB of entries, and larger ones whose names make no cut before the last. Their ids were
+// made by the code before the change.
+
+/// 46 entries of 43 bytes and one of 70: exactly the flat limit of trees, 2,048 bytes.
+fn two_kib() -> Tree {
+    let mut entries: BTreeMap<Name, Entry> = (0..46).map(small_entry).collect();
+    // A name of 31 bytes: 39 bytes more in its entry.
+    entries.insert(name(&format!("e9999{}", "x".repeat(26))), file(0x22, 0));
+    Tree { entries }
+}
+
+#[test]
+fn directories_of_two_kib_or_less_keep_their_ids() {
+    for (tree, size, kept) in [
+        (
+            generated(48),
+            1_982,
+            "c500d41111ef3e7021ffa50111e868b13fc2fab1c8c5ac870d3930054fa41066",
+        ),
+        (
+            two_kib(),
+            2_048,
+            "b66f1274f31938f8f4bb565780f9c9c9349c9a48792b08e39902adae994a542d",
+        ),
+    ] {
+        assert_eq!(entries_size(&tree), size);
+        let (id, objects) = build(&tree);
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].bytes, TreeRoot::Flat(tree.clone()).to_bytes());
+        assert_eq!(id.to_string(), kept);
+    }
+}
+
+#[test]
+fn a_directory_past_two_kib_whose_names_make_no_cut_keeps_its_id() {
+    // 124 entries of 43 bytes, 5,332 bytes: the first cut of these names falls at the last,
+    // so the rule makes one node of them, and the directory is flat.
+    let tree = Tree {
+        entries: (0..124).map(small_entry).collect(),
+    };
+    assert_eq!(entries_size(&tree), 5_332);
+    let (id, objects) = build(&tree);
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].bytes, TreeRoot::Flat(tree.clone()).to_bytes());
+    assert_eq!(
+        id.to_string(),
+        "a4d22dbe9bd8cb47461d897cfe47e7e08c5bbe8d42029243a208139b3da1434f"
+    );
 }
