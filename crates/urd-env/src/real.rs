@@ -375,13 +375,19 @@ impl Fs for RealFs {
 
     fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<RealFile> {
         options.check()?;
-        let file = std::fs::OpenOptions::new()
+        let mut builder = std::fs::OpenOptions::new();
+        builder
             .read(options.read)
             .write(options.write)
             .create(options.create)
             .create_new(options.create_new)
-            .truncate(options.truncate)
-            .open(path)?;
+            .truncate(options.truncate);
+        #[cfg(unix)]
+        if options.private {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            builder.mode(0o600);
+        }
+        let file = builder.open(path)?;
         // Some systems open a directory for reading; refuse it everywhere.
         if file.metadata()?.is_dir() {
             return Err(io::Error::new(

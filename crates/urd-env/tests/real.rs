@@ -202,3 +202,42 @@ fn a_panic_in_blocking_work_reaches_the_caller() {
         Some(&"inside the blocking work")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_private_file_is_made_for_its_owner_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use urd_env::OpenOptions;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test reads the mode the file system gave each file"
+    )]
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+    let env = RealEnv::new();
+    let dir = scratch_dir(&env);
+    let private = OpenOptions {
+        private: true,
+        ..OpenOptions::create_new()
+    };
+    drop(env.fs().open(&dir.join("secret"), &private).unwrap());
+    assert_eq!(mode(&dir.join("secret")), 0o600);
+    // Without it, the file takes what the process gives every file, readable by others
+    // unless told otherwise.
+    drop(
+        env.fs()
+            .open(&dir.join("plain"), &OpenOptions::create())
+            .unwrap(),
+    );
+    assert_ne!(mode(&dir.join("plain")) & 0o600, 0);
+    // It is the mode of a file made: one there already keeps its own.
+    let before = mode(&dir.join("plain"));
+    let again = OpenOptions {
+        private: true,
+        ..OpenOptions::create()
+    };
+    drop(env.fs().open(&dir.join("plain"), &again).unwrap());
+    assert_eq!(mode(&dir.join("plain")), before);
+    remove_tree(&env, &dir);
+}
