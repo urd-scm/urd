@@ -11,10 +11,16 @@
 //!   holds another name, a tag with no message.
 //! - Entries Urd can't hold: written when the store has their object, said when it has not.
 //! - Changesets made in Urd: the commit `git_commit` makes of each, the ids the stream gives.
-//! - A target that has part of the history: given only what it lacks.
+//! - Entries Urd can't hold whose contents it holds at another path, in a changeset not
+//!   written; past the first thousand that can't be written, those counted, not listed.
+//! - A target that has part of the history: given only what it lacks; one that borrows the
+//!   objects of another: asked for them.
+//! - Below a commit the target has at another id: the commits and tags that name it differ,
+//!   each saying why, a commit kept whole written as git writes one.
 //! - Packs of a bounded number of objects.
 //! - A tree that is not the tree the repository gives stops the export before git is given
-//!   anything.
+//!   anything; a path that is no repository, or can't be looked at, and a program of git
+//!   that is not there, are refused.
 
 #![allow(
     clippy::unwrap_used,
@@ -39,12 +45,14 @@ use std::path::Path;
 use urd_derive::{ContentInfo, Derived as _, GitTree, KeptValue, info_key, mapping_key};
 use urd_engine::{Engine, RefName, RepoApi, SourceName};
 use urd_env::RealEnv;
+use urd_git::commit::Commit;
 use urd_git::oid::{Kind, Oid, oid};
+use urd_git::tag::Tag as GitTag;
 use urd_git::tree::{Entry, write};
 use urd_import::config::Config;
 use urd_import::convert;
-use urd_import::export::ExportError;
-use urd_import::export::exact::{GitTarget, Objects, PackWritten, to_git};
+use urd_import::export::exact::{GitTarget, MAX_MISSING, Objects, PackWritten, to_git};
+use urd_import::export::{CommitReport, Commits, ExportError, Reason, TagReason};
 use urd_meta::MemMeta;
 use urd_store::{MemObjects, ObjectBackend as _};
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
@@ -134,6 +142,12 @@ async fn every_object_and_reference_comes_back_at_its_id() {
             "the history drawn is one git takes"
         );
         check_exact(&scratch, &repo, &target, &report, &each);
+        // The git ids of directories with nothing kept below them are kept, a bounded number.
+        assert!(
+            (1..=1 << 16).contains(&report.held.trees),
+            "{:?}",
+            report.held
+        );
         for commit in &each {
             let changeset = api.changesets(&[commit.changeset]).await.unwrap()[0]
                 .clone()
@@ -419,6 +433,7 @@ async fn entries_urd_cant_hold_are_written_when_urd_has_them_and_said_when_not()
     .collect();
     assert_eq!(missing, expected);
     assert_eq!(report.missing.len(), 2, "each said once");
+    assert_eq!(report.missing_count, 2, "each counted once");
     assert!(
         report
             .missing
@@ -610,6 +625,391 @@ async fn packs_of_a_bounded_number_of_objects_hold_each_object_once() {
     }
 }
 
+/// The people of a commit kept whole, its committer before its author.
+const SWAPPED: &str = "committer C O Mitter <c@example.com> 1500000100 -0230\nauthor A U Thor <a@example.com> 1500000000 +0100\n";
+
+/// What [`diamond`] made.
+struct Diamond {
+    repo: std::path::PathBuf,
+    /// The blobs `one`, `two`, `three`.
+    blobs: Vec<Oid>,
+    /// The trees of `a`; `a` and `b`; `a` and `c`; `a`, `b` and `c`.
+    trees: Vec<Oid>,
+    first: Oid,
+    second: Oid,
+    topic: Oid,
+    rewritten: Oid,
+    merge: Oid,
+    after: Oid,
+    both: Oid,
+}
+
+/// A history made by hand in a new repository `name`: `first`; `second` and `topic` after
+/// it; `rewritten`, which is `topic` with another message, and which no reference names;
+/// `merge`, of `topic` into `second`; `after`, a commit after `topic` kept whole, its
+/// committer before its author, on `after`; `both`, the merge of `after` into `merge`, on
+/// `main`; an annotated tag `v1` and a lightweight tag `light`, both of `merge`.
+fn diamond(scratch: &Scratch, name: &str) -> Diamond {
+    let repo = init(scratch, name);
+    let blobs = put(
+        scratch,
+        &repo,
+        &[
+            (Kind::Blob, b"one\n".to_vec()),
+            (Kind::Blob, b"two\n".to_vec()),
+            (Kind::Blob, b"three\n".to_vec()),
+        ],
+    );
+    let (one, two, three) = (blobs[0], blobs[1], blobs[2]);
+    let trees = put(
+        scratch,
+        &repo,
+        &[
+            (Kind::Tree, tree(&[("100644", b"a", one)])),
+            (
+                Kind::Tree,
+                tree(&[("100644", b"a", one), ("100644", b"b", two)]),
+            ),
+            (
+                Kind::Tree,
+                tree(&[("100644", b"a", one), ("100644", b"c", three)]),
+            ),
+            (
+                Kind::Tree,
+                tree(&[
+                    ("100644", b"a", one),
+                    ("100644", b"b", two),
+                    ("100644", b"c", three),
+                ]),
+            ),
+        ],
+    );
+    let commit = |tree: Oid, parents: &[Oid], people: &str, message: &str| {
+        let mut bytes = format!("tree {tree}\n");
+        for parent in parents {
+            writeln!(bytes, "parent {parent}").unwrap();
+        }
+        write!(bytes, "{people}\n{message}").unwrap();
+        put(scratch, &repo, &[(Kind::Commit, bytes.into_bytes())])[0]
+    };
+    let first = commit(trees[0], &[], PEOPLE, "first\n");
+    let second = commit(trees[1], &[first], PEOPLE, "second\n");
+    let topic = commit(trees[2], &[first], PEOPLE, "topic\n");
+    let rewritten = commit(trees[2], &[first], PEOPLE, "topic, rewritten\n");
+    let merge = commit(trees[3], &[second, topic], PEOPLE, "merge\n");
+    let after = commit(trees[2], &[topic], SWAPPED, "after\n");
+    let both = commit(trees[3], &[merge, after], PEOPLE, "both\n");
+    let v1 = put(
+        scratch,
+        &repo,
+        &[(
+            Kind::Tag,
+            format!(
+                "object {merge}\ntype commit\ntag v1\n\
+                 tagger T Agger <t@example.com> 1300000000 +0000\n\na tag\n"
+            )
+            .into_bytes(),
+        )],
+    )[0];
+    set_references(
+        scratch,
+        &repo,
+        &[
+            ("refs/heads/main", both),
+            ("refs/heads/after", after),
+            ("refs/tags/v1", v1),
+            ("refs/tags/light", merge),
+        ],
+    );
+    Diamond {
+        repo,
+        blobs,
+        trees,
+        first,
+        second,
+        topic,
+        rewritten,
+        merge,
+        after,
+        both,
+    }
+}
+
+/// The changeset `api` imported the commit `commit` of git as.
+async fn changeset_of<A: RepoApi>(api: &A, commit: Oid) -> urd_types::id::ChangesetId {
+    api.mapped_ids(&imports::source(), &[imports::source_id(commit)])
+        .await
+        .unwrap()[0]
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "the commits, then the tags, then the target as a whole"
+)]
+async fn below_a_commit_the_target_has_at_another_id_what_names_it_differs_and_says_why() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let d = diamond(&scratch, "diamond.git");
+    let api = imported(&d.repo, Config::default()).await;
+    let (first, topic) = (
+        changeset_of(&api, d.first).await,
+        changeset_of(&api, d.topic).await,
+    );
+    // The target holds `first`, and `rewritten` where the source holds `topic`: as after a
+    // rewrite of it.
+    let target = init(&scratch, "target.git");
+    let held: Vec<(Kind, Vec<u8>)> = [
+        (Kind::Blob, d.blobs[0]),
+        (Kind::Blob, d.blobs[2]),
+        (Kind::Tree, d.trees[0]),
+        (Kind::Tree, d.trees[2]),
+        (Kind::Commit, d.first),
+        (Kind::Commit, d.rewritten),
+    ]
+    .into_iter()
+    .map(|(kind, id)| (kind, scratch.cat(&d.repo, kind, id)))
+    .collect();
+    scratch.write_objects(&target, &held);
+    set_references(&scratch, &target, &[("refs/heads/topic", d.rewritten)]);
+    let before = objects_of(&scratch, &target);
+    let export = everything_as_in(&api, &d.repo)
+        .await
+        .with_has(first, d.first)
+        .with_has(topic, d.rewritten);
+    let (report, each) = to_git_of(&api, &export, &GitTarget::new(&target)).await;
+
+    // `second` is as it was; the merge and `after` name the rewritten commit, and say so;
+    // `both`, whose parents both differ, names the first.
+    let by_original: BTreeMap<Oid, &CommitReport> = each
+        .iter()
+        .map(|commit| (commit.original.unwrap(), commit))
+        .collect();
+    assert_eq!(by_original.len(), 4, "{each:?}");
+    assert!(by_original[&d.second].is_exact(), "{each:?}");
+    assert_eq!(by_original[&d.second].reason, None);
+    let merge_changeset = changeset_of(&api, d.merge).await;
+    for (commit, parent) in [
+        (d.merge, topic),
+        (d.after, topic),
+        (d.both, merge_changeset),
+    ] {
+        assert_ne!(by_original[&commit].id, commit);
+        assert_eq!(
+            by_original[&commit].reason,
+            Some(Reason::Parent(parent)),
+            "{commit}"
+        );
+    }
+    assert_eq!(
+        report.commits,
+        Commits {
+            exported: 4,
+            exact: 1,
+            differ: 3,
+            made: 0
+        }
+    );
+    let (merge, after, both) = (
+        by_original[&d.merge].id,
+        by_original[&d.after].id,
+        by_original[&d.both].id,
+    );
+    let parents = |id: Oid| {
+        Commit::parse(&scratch.cat(&target, Kind::Commit, id))
+            .unwrap()
+            .parents()
+            .to_vec()
+    };
+    assert_eq!(parents(merge), vec![d.second, d.rewritten]);
+    assert_eq!(parents(both), vec![merge, after]);
+    // Kept whole naming `topic`, `after` is written as git writes a commit.
+    assert_eq!(parents(after), vec![d.rewritten]);
+    let bytes = scratch.cat(&target, Kind::Commit, after);
+    assert!(
+        bytes.starts_with(
+            format!("tree {}\nparent {}\nauthor ", d.trees[2], d.rewritten).as_bytes()
+        ),
+        "{}",
+        bytes.escape_ascii()
+    );
+
+    // The tags of the merge differ for its sake, and name it as written.
+    assert_eq!(report.tags.len(), 2);
+    for tag in &report.tags {
+        assert_eq!(tag.reason, Some(TagReason::Commit), "{tag:?}");
+        assert!(!tag.is_exact(), "{tag:?}");
+        let named = if tag.annotated {
+            GitTag::parse(&scratch.cat(&target, Kind::Tag, tag.id))
+                .unwrap()
+                .object()
+                .unwrap()
+        } else {
+            tag.id
+        };
+        assert_eq!(named, merge, "{tag:?}");
+    }
+    let references = references_of(&scratch, &target);
+    assert_eq!(references[b"refs/heads/main".as_slice()], both);
+    assert_eq!(references[b"refs/heads/after".as_slice()], after);
+    assert_eq!(references[b"refs/heads/topic".as_slice()], d.rewritten);
+
+    // Nothing the target had is written again, and its history is whole.
+    for pack in check_packs(&scratch, &target, &[]) {
+        for (id, _) in pack {
+            assert!(!before.contains_key(&id), "{id} was there already");
+        }
+    }
+    assert!(fsck_strict(&scratch, &target), "git fsck --strict");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_that_borrows_the_objects_of_another_is_asked_for_them() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let d = diamond(&scratch, "diamond.git");
+    let api = imported(&d.repo, Config::default()).await;
+    // The target holds no object of its own: it borrows those of the source.
+    let target = init(&scratch, "target.git");
+    std::fs::write(
+        target.join("objects/info/alternates"),
+        format!("{}\n", d.repo.join("objects").display()),
+    )
+    .unwrap();
+    let export = everything_as_in(&api, &d.repo).await;
+    let (report, each) = to_git_of(&api, &export, &GitTarget::new(&target)).await;
+    assert!(each.iter().all(CommitReport::is_exact), "{each:?}");
+    assert_eq!(report.written, Objects::default(), "{report:?}");
+    assert_eq!(
+        report.found,
+        Objects {
+            commits: 6,
+            trees: 4,
+            blobs: 3,
+            tags: 1
+        }
+    );
+    assert_eq!(report.packs, Vec::<PackWritten>::new());
+    let references = references_of(&scratch, &target);
+    assert_eq!(references[b"refs/heads/main".as_slice()], d.both);
+    assert_eq!(references[b"refs/heads/after".as_slice()], d.after);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_urd_cant_hold_is_written_from_contents_it_holds_elsewhere() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = init(&scratch, "elsewhere.git");
+    let blobs = put(
+        &scratch,
+        &repo,
+        &[
+            (Kind::Blob, b"one\n".to_vec()),
+            (Kind::Blob, b"held at another path\n".to_vec()),
+        ],
+    );
+    let trees = put(
+        &scratch,
+        &repo,
+        &[
+            (Kind::Tree, tree(&[("100644", b"x.txt", blobs[1])])),
+            (
+                Kind::Tree,
+                tree(&[
+                    ("100644", b"ok", blobs[0]),
+                    ("100755", b"\xff.sh", blobs[1]),
+                ]),
+            ),
+        ],
+    );
+    let commits = put(
+        &scratch,
+        &repo,
+        &[
+            (
+                Kind::Commit,
+                format!("tree {}\n{PEOPLE}\nthe contents\n", trees[0]).into_bytes(),
+            ),
+            (
+                Kind::Commit,
+                format!("tree {}\n{PEOPLE}\na name Urd can't hold\n", trees[1]).into_bytes(),
+            ),
+        ],
+    );
+    set_references(
+        &scratch,
+        &repo,
+        &[
+            ("refs/heads/other", commits[0]),
+            ("refs/heads/main", commits[1]),
+        ],
+    );
+    let api = imported(&repo, Config::keep_going()).await;
+    // Only `main`: Urd holds the contents of `\xff.sh` from `other`, which is not written.
+    let export = urd_import::export::Export::new().with_ref(RefName::new("main").unwrap());
+    let target = scratch.path("target.git");
+    let (report, each) = to_git_of(&api, &export, &GitTarget::new(&target)).await;
+    assert!(report.missing.is_empty(), "{:?}", report.missing);
+    assert_eq!(report.missing_count, 0);
+    assert_eq!(each.len(), 1);
+    assert_eq!(each[0].original, Some(commits[1]));
+    check_exact(&scratch, &repo, &target, &report, &each);
+    assert!(objects_of(&scratch, &target).contains_key(&blobs[1]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn past_the_first_thousand_objects_that_could_not_be_written_are_counted_not_listed() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let repo = init(&scratch, "many.git");
+    let count = MAX_MISSING + 1;
+    let contents: Vec<(Kind, Vec<u8>)> = (0..count)
+        .map(|n| (Kind::Blob, format!("held nowhere else {n}\n").into_bytes()))
+        .collect();
+    let blobs = put(&scratch, &repo, &contents);
+    // Each at a name that is not UTF-8, in git's order.
+    let names: Vec<Vec<u8>> = (0..count)
+        .map(|n| [b"\xff".as_slice(), format!("{n:05}").as_bytes()].concat())
+        .collect();
+    let entries: Vec<(&str, &[u8], Oid)> = names
+        .iter()
+        .zip(&blobs)
+        .map(|(name, id)| ("100644", name.as_slice(), *id))
+        .collect();
+    let root = put(&scratch, &repo, &[(Kind::Tree, tree(&entries))])[0];
+    let commit = put(
+        &scratch,
+        &repo,
+        &[(
+            Kind::Commit,
+            format!("tree {root}\n{PEOPLE}\nmany names Urd can't hold\n").into_bytes(),
+        )],
+    )[0];
+    set_references(&scratch, &repo, &[("refs/heads/main", commit)]);
+    let api = imported(&repo, Config::keep_going()).await;
+    let export = everything_as_in(&api, &repo).await;
+    let target = scratch.path("target.git");
+    let (report, each) = to_git_of(&api, &export, &GitTarget::new(&target)).await;
+    assert_eq!(report.missing_count, count as u64);
+    assert_eq!(report.missing.len(), MAX_MISSING);
+    let listed: BTreeSet<Oid> = report.missing.iter().map(|missing| missing.id).collect();
+    assert_eq!(listed.len(), MAX_MISSING, "each listed once");
+    assert!(listed.is_subset(&blobs.iter().copied().collect()));
+    // The commit and its tree are written, at their ids, and none of the objects.
+    assert_eq!(each.len(), 1);
+    assert!(each[0].is_exact(), "{each:?}");
+    let held = objects_of(&scratch, &target);
+    assert_eq!(
+        held.keys().copied().collect::<BTreeSet<Oid>>(),
+        [commit, root].into_iter().collect()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tree_that_is_not_the_repository_s_stops_the_export_before_git_has_anything() {
     let Some(scratch) = Scratch::new() else {
@@ -762,7 +1162,18 @@ async fn a_path_that_is_not_a_repository_of_git_is_refused() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("file"), b"x").unwrap();
     match to_git(&env, &api, &export, &GitTarget::new(&dir), |_| {}).await {
-        Err(ExportError::Git(urd_import::error::Error::NotARepository { .. })) => {}
+        Err(error @ ExportError::Git(urd_import::error::Error::NotARepository { .. })) => {
+            // What git said is the error's source.
+            let source = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<urd_import::error::Error>());
+            assert!(
+                matches!(
+                    source,
+                    Some(urd_import::error::Error::NotARepository { .. })
+                ),
+                "{error:?}"
+            );
+        }
         Err(error) => panic!("{error}"),
         Ok(report) => panic!("{report:?}"),
     }
@@ -774,4 +1185,40 @@ async fn a_path_that_is_not_a_repository_of_git_is_refused() {
             .await
             .is_err()
     );
+    // A path that can't be looked at is not taken for one where nothing is: no repository is
+    // made there.
+    #[cfg(unix)]
+    {
+        let below = file.join("target.git");
+        match to_git(&env, &api, &export, &GitTarget::new(&below), |_| {}).await {
+            Err(ExportError::File { path, error }) => {
+                assert_eq!(path, below);
+                assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+            }
+            Err(error) => panic!("{error}"),
+            Ok(report) => panic!("{report:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_of_git_that_is_not_there_is_said_and_nothing_is_made() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let api = imports::memory_api().await;
+    made_in_urd(&api, 1).await;
+    let export = urd_import::export::Export::everything(&api).await.unwrap();
+    let env = RealEnv::new();
+    let program = scratch.path("no-git-here");
+    let target = scratch.path("target.git");
+    let given = GitTarget::new(&target).with_program(&program);
+    match to_git(&env, &api, &export, &given, |_| {}).await {
+        Err(ExportError::Git(urd_import::error::Error::GitNotFound { program: named })) => {
+            assert_eq!(named, program.as_os_str());
+        }
+        Err(error) => panic!("{error}"),
+        Ok(report) => panic!("{report:?}"),
+    }
+    assert!(!target.exists());
 }
