@@ -1,0 +1,21 @@
+# The definitions of Urd's protocol, as a module for `buf`: a client in another language
+# generates its code from them (`buf generate`, with `buf.gen.yaml`). The Rust code is
+# generated and checked by the tests of this crate.
+#
+# Another project generates from this directory of the repository:
+#
+#   buf generate https://github.com/urd-scm/urd.git#subdir=crates/urd-proto --template buf.gen.yaml
+version: v2
+modules:
+  - path: proto
+lint:
+  use:
+    # The rules of names and places of files and packages. The stricter rules ask for an
+    # enum's zero value to be named `_UNSPECIFIED`, where this protocol's first value is a
+    # real one (`FILE_KIND_REGULAR`).
+    - MINIMAL
+breaking:
+  use:
+    # A change must leave both encodings readable by older clients: the binary one, and
+    # Connect's JSON, which names fields and enum values.
+    - WIRE_JSON

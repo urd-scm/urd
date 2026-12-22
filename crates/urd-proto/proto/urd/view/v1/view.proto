@@ -1,0 +1,437 @@
+// Readable views of a repository, for tools that don't read Urd's encodings: changesets
+// decoded, pages of history decoded, the files that differ between two changesets with
+// their hunks, and revisions resolved to changesets. A view never writes: every method is
+// free of side effects, so a Connect client may send it as a GET, and an answer about ids
+// may be cached.
+//
+// A repository is named by the path of the URL before the service, as for
+// `urd.repo.v1.Repo`: a call to the repository `mono` of `https://host` is
+// `POST https://host/mono/urd.view.v1.View/<Method>`.
+//
+// What goes over the wire is plain:
+//
+// - An id as its bytes (base64 in JSON), with its display form beside it: its lowercase hex
+//   digits (`Id`).
+// - A time as whole seconds since the Unix epoch, the milliseconds past them, and the
+//   offset of the time zone it was recorded in (`Time`).
+// - Names, paths, messages and lines of text as strings; counts and sizes as integers.
+//
+// Methods take ids, and `Resolve` turns what a person writes (a ref, a tag, the start of an
+// id, `git#<id>`) into one: what a name points to is asked once, and every other answer is
+// about ids that never change.
+//
+// A call the repository fails answers with a Connect error whose detail is a
+// `urd.repo.v1.RepoError`, as the calls of `urd.repo.v1.Repo` do; a request that does not
+// read (an id of the wrong length, a path that is not one) is refused with
+// `invalid_argument`.
+
+syntax = "proto3";
+
+package urd.view.v1;
+
+// The readable views of a repository.
+service View {
+  // Changesets, decoded, by their ids: at most 1,024 ids a call.
+  rpc Changesets(ChangesetsRequest) returns (ChangesetsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // A page of a range of history, each changeset decoded; optionally only the changesets
+  // that change a path.
+  rpc History(HistoryRequest) returns (HistoryResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // A page of the files that differ between two changesets, or between a changeset and its
+  // first parent, each text file with its hunks.
+  rpc Diff(DiffRequest) returns (DiffResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // The changeset a revision names, or why it names none.
+  rpc Resolve(ResolveRequest) returns (ResolveResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// Values the calls share.
+
+// An id: its bytes, and its display form.
+message Id {
+  // Its bytes: 32 for the id of a changeset or of a content.
+  bytes value = 1;
+  // Its display form: its bytes as lowercase hex digits, two a byte.
+  string hex = 2;
+}
+
+// A point in time, with the time zone it was recorded in.
+message Time {
+  // Whole seconds since the Unix epoch, in UTC; negative before it.
+  int64 seconds = 1;
+  // The milliseconds past `seconds`, from 0 to 999.
+  uint32 millis = 2;
+  // The offset of the time zone from UTC, in minutes, east positive.
+  int32 offset_minutes = 3;
+}
+
+// A person, and when they acted.
+message Person {
+  // The name.
+  string name = 1;
+  // The email address.
+  string email = 2;
+  // When.
+  Time time = 3;
+}
+
+// How many files a changeset changes, against its first parent; for a changeset without
+// parents, every file is added.
+message FileCounts {
+  // Files whose contents or kind it changes.
+  uint64 modified = 1;
+  // Files it adds.
+  uint64 added = 2;
+  // Files it removes.
+  uint64 removed = 3;
+}
+
+// A changeset, decoded.
+message Changeset {
+  // Its id.
+  Id id = 1;
+  // Its parents, the first parent first: none for the first changeset of a history.
+  repeated Id parents = 2;
+  // Who wrote the change, and when.
+  Person author = 3;
+  // Who made the changeset, and when: the author's name and email where the changeset
+  // records no committer, the author's time where it records no time of its making.
+  Person committer = 4;
+  // The message.
+  string message = 5;
+  // How many files it changes.
+  FileCounts files = 6;
+}
+
+// A range of history: the changesets of `include` and their ancestors, but those of
+// `exclude` and their ancestors.
+message HistoryRange {
+  // The changesets the range starts from.
+  repeated Id include = 1;
+  // The changesets the range stops at.
+  repeated Id exclude = 2;
+}
+
+// The kind of a file. No file is of the kind 0: a file's kind is always written, in JSON
+// too, where a field at its default is left out.
+enum FileKind {
+  // Never sent.
+  FILE_KIND_UNSPECIFIED = 0;
+  // A regular file.
+  FILE_KIND_REGULAR = 1;
+  // A regular file with the executable bit.
+  FILE_KIND_EXECUTABLE = 2;
+  // A symbolic link; the contents are its target.
+  FILE_KIND_SYMLINK = 3;
+}
+
+// ---------------------------------------------------------------------------------------
+// Changesets.
+
+// What `Changesets` is given.
+message ChangesetsRequest {
+  // The ids of the changesets: at most 1,024.
+  repeated bytes ids = 1;
+}
+
+// What `Changesets` answers.
+message ChangesetsResponse {
+  // Each changeset, in the order of the ids.
+  repeated MaybeChangeset changesets = 1;
+}
+
+// A changeset, or none for an id the repository does not know.
+message MaybeChangeset {
+  // The changeset; absent if the repository does not know it.
+  Changeset changeset = 1;
+}
+
+// ---------------------------------------------------------------------------------------
+// History.
+
+// What `History` is given.
+message HistoryRequest {
+  // The changesets the range starts from.
+  repeated bytes include = 1;
+  // The changesets the range stops at.
+  repeated bytes exclude = 2;
+  // The most changesets the page holds: 100 if 0, cut to 1,000.
+  uint64 limit = 3;
+  // Only the changesets whose file changes, against their first parent, touch this path or
+  // a path below it; absent for every changeset.
+  optional string path = 4;
+}
+
+// What `History` answers.
+message HistoryResponse {
+  // The changesets of the page, highest generation first, then smaller id: each after
+  // every one of its descendants in the range.
+  repeated Changeset changesets = 1;
+  // The range of what follows the page, which the next call is given; absent when the
+  // page ends the range. Limited to a path, a page looks at a bounded number of
+  // changesets: it may hold fewer than the limit, or none, while more follow.
+  HistoryRange rest = 2;
+}
+
+// ---------------------------------------------------------------------------------------
+// Diff.
+
+// What `Diff` is given.
+message DiffRequest {
+  // The changeset compared from; absent for the first parent of `to`, or for the tree of
+  // no file if `to` has no parent.
+  optional bytes from = 1;
+  // The changeset compared to.
+  bytes to = 2;
+  // The path the page starts after; absent for the first page.
+  optional string after = 3;
+  // The most files the page names: 100 if 0, cut to 1,000.
+  uint64 limit = 4;
+  // How many unchanged lines each hunk shows around its changes; absent for 3.
+  optional uint32 context = 5;
+}
+
+// What `Diff` answers.
+message DiffResponse {
+  // The changeset compared from; absent for the tree of no file.
+  Id from = 1;
+  // The changeset compared to.
+  Id to = 2;
+  // The files that differ, in the order of paths.
+  repeated FileDiff files = 3;
+  // Whether more files follow the last one: the next page starts after its path. A reader
+  // who wants the hunks of the files left out for the page's sake starts the next page
+  // after the path before the first of them instead.
+  bool more = 4;
+  // The limits the hunks of a page are held to.
+  DiffLimits limits = 5;
+}
+
+// The limits the hunks of a page of a diff are held to. A file past one is named, with
+// its sides, and its hunks are left out with the reason (`Omitted`). The first file of a
+// page is never past a limit of the page: a page that starts at a file left out for the
+// page's sake gives its hunks.
+message DiffLimits {
+  // The most files of a page whose contents are read and compared.
+  uint64 files = 1;
+  // The most lines of hunks in a page, over all its files: removed, added and unchanged.
+  uint64 lines = 2;
+  // The most lines of hunks of one file.
+  uint64 file_lines = 3;
+  // The largest size, in bytes, of a side of a file whose contents are read.
+  uint64 file_bytes = 4;
+  // The most bytes of contents a page reads, both sides of all its files.
+  uint64 bytes = 5;
+}
+
+// What differs at a path.
+enum Change {
+  // Never sent.
+  CHANGE_UNSPECIFIED = 0;
+  // Only the second changeset holds the file.
+  CHANGE_ADDED = 1;
+  // Only the first changeset holds the file.
+  CHANGE_REMOVED = 2;
+  // Both hold it, with other contents; the kinds may differ too.
+  CHANGE_MODIFIED = 3;
+  // Both hold it, with the same contents, as files of other kinds.
+  CHANGE_MODE_CHANGED = 4;
+  // The second holds it where the changeset recorded it moved from `from_path`, which it
+  // no longer holds. The removal of `from_path` is named at its own path too.
+  CHANGE_RENAMED = 5;
+  // The second holds it where the changeset recorded it copied from `from_path`, which it
+  // still holds.
+  CHANGE_COPIED = 6;
+}
+
+// Why the hunks of a file are left out.
+enum Omitted {
+  // Nothing is left out: the hunks are there, or there are none, the two sides holding
+  // the same bytes.
+  OMITTED_NONE = 0;
+  // A side is not text: it holds a NUL byte in its first 8,000 bytes.
+  OMITTED_BINARY = 1;
+  // A side is larger than the limit of a file's bytes; its contents were not read.
+  OMITTED_TOO_LARGE = 2;
+  // Its hunks hold more lines than the limit of a file's lines.
+  OMITTED_TOO_MANY_LINES = 3;
+  // The page has read the contents of the most files. Every file after it whose sides
+  // differ is left out for the same reason, unless a side is too large.
+  OMITTED_PAGE_FILES = 4;
+  // Its hunks would take the page past its limit of lines. Every file after it whose sides
+  // differ is left out for the same reason, unless a side is too large.
+  OMITTED_PAGE_LINES = 5;
+  // Reading its sides would take the page past its limit of bytes. Every file after it
+  // whose sides differ is left out for the same reason, unless a side is too large.
+  OMITTED_PAGE_BYTES = 6;
+}
+
+// One side of a file that differs: what a changeset holds at the path.
+message FileSide {
+  // The id of its contents.
+  Id content = 1;
+  // The size of its contents, in bytes.
+  uint64 size = 2;
+  // What kind of file it is.
+  FileKind kind = 3;
+}
+
+// A file that differs between two changesets.
+message FileDiff {
+  // Its path.
+  string path = 1;
+  // What differs.
+  Change change = 2;
+  // What the first changeset holds there (at `from_path`, for a file renamed or copied);
+  // absent for a file added.
+  FileSide before = 3;
+  // What the second changeset holds; absent for a file removed.
+  FileSide after = 4;
+  // Where a file renamed or copied comes from; absent otherwise.
+  optional string from_path = 5;
+  // Why its hunks are left out; `OMITTED_NONE` when they are given.
+  Omitted omitted = 6;
+  // Its hunks, in order, when they are given.
+  repeated Hunk hunks = 7;
+  // How many lines its hunks add.
+  uint32 added_lines = 8;
+  // How many lines its hunks remove.
+  uint32 removed_lines = 9;
+}
+
+// A hunk: a range of lines of each side, which holds one or more changes and the
+// unchanged lines around them. Lines are numbered from 1.
+message Hunk {
+  // The number of the first line of the old side in the hunk; when the hunk holds none,
+  // the number the line after it has.
+  uint32 before_start = 1;
+  // How many lines of the old side the hunk holds: removed and unchanged.
+  uint32 before_lines = 2;
+  // The number of the first line of the new side in the hunk; when the hunk holds none,
+  // the number the line after it has.
+  uint32 after_start = 3;
+  // How many lines of the new side the hunk holds: added and unchanged.
+  uint32 after_lines = 4;
+  // The lines, in order.
+  repeated Line lines = 5;
+}
+
+// What a line of a hunk is. Most lines are unchanged: their kind, the default, is left
+// out of JSON.
+enum LineKind {
+  // A line both sides hold.
+  LINE_KIND_UNCHANGED = 0;
+  // A line only the new side holds.
+  LINE_KIND_ADDED = 1;
+  // A line only the old side holds.
+  LINE_KIND_REMOVED = 2;
+}
+
+// A line of a hunk.
+message Line {
+  // What it is.
+  LineKind kind = 1;
+  // Its text, without the newline that ends it; a byte that is not part of UTF-8 is
+  // replaced by U+FFFD.
+  string text = 2;
+  // Its bytes, without the newline, when they are not UTF-8; absent when `text` is them.
+  optional bytes raw = 3;
+  // Whether no newline ends it, as for the last line of a file that lacks one.
+  bool no_newline = 4;
+}
+
+// ---------------------------------------------------------------------------------------
+// Resolve.
+
+// What `Resolve` is given.
+message ResolveRequest {
+  // A revision, as the command line takes it: `@` (the head of the workspace `default`),
+  // the start of a changeset's id (4 to 64 hex digits), a ref or else a tag (`main`),
+  // `ref#main`, `tag#v1.0`, or a commit of an imported source by its id there
+  // (`git#1a2b3c4`); then `~N` to go N first parents back.
+  string revision = 1;
+}
+
+// What `Resolve` answers.
+message ResolveResponse {
+  // What the revision names.
+  oneof outcome {
+    // The changeset it names.
+    Id changeset = 1;
+    // It is not a revision.
+    Invalid invalid = 2;
+    // It names no changeset.
+    Unknown unknown = 3;
+    // It names more than one.
+    Ambiguous ambiguous = 4;
+  }
+}
+
+// Why a text is not a revision.
+message Invalid {
+  // How many characters come before the one at fault: the length of the text if it ends
+  // too early.
+  uint32 position = 1;
+  // What was expected there, for a person.
+  string expected = 2;
+}
+
+// Why a revision names no changeset.
+enum UnknownReason {
+  // Never sent.
+  UNKNOWN_REASON_UNSPECIFIED = 0;
+  // `@`, in a repository without history.
+  UNKNOWN_REASON_NO_HISTORY = 1;
+  // No known changeset's id starts with the digits.
+  UNKNOWN_REASON_NO_MATCH = 2;
+  // No ref and no tag has the name.
+  UNKNOWN_REASON_NO_NAME = 3;
+  // No ref has the name, after `ref#`.
+  UNKNOWN_REASON_NO_REF = 4;
+  // No tag has the name, after `tag#`.
+  UNKNOWN_REASON_NO_TAG = 5;
+  // Nothing was imported from the source.
+  UNKNOWN_REASON_UNKNOWN_SOURCE = 6;
+  // No commit imported from the source has an id that starts with the digits.
+  UNKNOWN_REASON_NOT_MAPPED = 7;
+  // `~N` goes past the first changeset of the line of first parents.
+  UNKNOWN_REASON_PAST_ROOT = 8;
+}
+
+// A revision that names no changeset.
+message Unknown {
+  // Why.
+  UnknownReason reason = 1;
+  // For `UNKNOWN_REASON_PAST_ROOT`, the changeset the steps back start from; absent
+  // otherwise.
+  Id from = 2;
+}
+
+// A revision that names more than one thing: a ref and a tag, or the start of several
+// ids, or both.
+message Ambiguous {
+  // The forms that name each ref or tag alone: `ref#NAME`, `tag#NAME`.
+  repeated string forms = 1;
+  // The first of the changesets or commits whose ids start with the digits, in the order
+  // of their ids.
+  repeated Match matches = 2;
+  // Whether more ids than `matches` start with the digits.
+  bool more = 3;
+}
+
+// A changeset whose id, or the id of whose commit in a source, starts with the digits of
+// a revision.
+message Match {
+  // The changeset.
+  Id changeset = 1;
+  // For `source#digits`, the id of the commit in the source, as hex digits; absent
+  // otherwise.
+  optional string source_id = 2;
+}

@@ -1,12 +1,22 @@
 //! The interface of a repository over the network: its protobuf definitions, in `proto/`,
 //! and the Rust generated from them.
 //!
-//! The definitions are the contract, shared with clients in other languages: one service,
-//! `urd.repo.v1.Repo`, with one unary method for each call of a repository, and the
-//! messages of its errors, which a failed call carries as the detail of its Connect error.
+//! The definitions are the contract, shared with clients in other languages:
+//!
+//! - `urd.repo.v1.Repo`, with one unary method for each call of a repository, and the
+//!   messages of its errors, which a failed call carries as the detail of its Connect
+//!   error. Objects travel as their canonical encodings, which each side decodes and checks.
+//! - `urd.view.v1.View`, read only, for tools that don't read those encodings (a forge in
+//!   another language): changesets and history decoded, diffs of files with their hunks,
+//!   revisions resolved. Its messages are plain: strings, numbers, ids as bytes with their
+//!   hex digits beside them.
+//!
 //! They say what goes over the wire and nothing of how a repository answers: the crate that
 //! serves a repository converts between these messages and the repository's own values,
 //! and checks every value it is given.
+//!
+//! `buf.yaml` and `buf.gen.yaml`, beside `proto/`, let a client in TypeScript generate its
+//! code from a commit of this repository with `buf generate`: that code is not kept here.
 //!
 //! # Generated code
 //!
@@ -21,7 +31,10 @@
 //! - `error.rs`: the messages of the errors, without views or JSON: a Connect error carries
 //!   its detail as protobuf bytes, whatever the encoding of the call.
 //!
-//! Both are of the package `urd.repo.v1`: the first is [`v1`], the second [`v1::error`].
+//! - `view.rs`: the service of the views and its messages, in the package `urd.view.v1`.
+//!
+//! The first two are of the package `urd.repo.v1`: the first is [`v1`], the second
+//! [`v1::error`]. The third is [`view::v1`].
 
 /// The package `urd.repo.v1`: the service and its messages.
 #[allow(
@@ -43,8 +56,28 @@ pub mod v1 {
     }
 }
 
+/// The package `urd.view.v1`: the readable views of a repository.
+pub mod view {
+    /// The package `urd.view.v1`: the service of the views and its messages.
+    #[allow(
+        missing_docs,
+        unreachable_pub,
+        unused_qualifications,
+        non_camel_case_types,
+        clippy::all,
+        clippy::pedantic,
+        reason = "generated code"
+    )]
+    pub mod v1 {
+        include!("generated/view.rs");
+    }
+}
+
 /// The name of the service, as it appears in the path of a call.
 pub const SERVICE: &str = "urd.repo.v1.Repo";
+
+/// The name of the service of the views, as it appears in the path of a call.
+pub const VIEW_SERVICE: &str = "urd.view.v1.View";
 
 /// The full name of the message every failed call carries as the detail of its error.
 pub const ERROR_DETAIL: &str = "urd.repo.v1.RepoError";
