@@ -3,3 +3,4 @@
 
 # Code generated from the protobuf definitions: collapsed in reviews.
 crates/urd-proto/src/generated/** linguist-generated=true
+crates/urdd/src/generated/** linguist-generated=true
