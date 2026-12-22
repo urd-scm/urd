@@ -58,6 +58,8 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-mu
 # A local command on a repository a server holds.
 urd-cli = { path = "../urd-cli" }
 urd-env = { workspace = true, features = ["sim"] }
+# A store in memory to fetch a repository's objects into.
+urd-store.workspace = true
 
 [lints]
 workspace = true

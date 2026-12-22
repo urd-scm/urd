@@ -2,7 +2,8 @@
 //! and gRPC-Web, with limits, a log of calls and a clean stop.
 //!
 //! `urdd` is a thin program around the server of `urd-rpc`, which turns calls into calls
-//! of a repository's interface. What it adds:
+//! of a repository's interface, and serves each repository's objects by their ids, as its
+//! store holds them. What it adds:
 //!
 //! - **a data folder** ([`folder`]): a configuration ([`config`]), and the repositories,
 //!   each laid out as a local repository's stores and opened with `urd-local`, one engine
@@ -26,8 +27,8 @@
 //! run the whole server in the simulation, where a stop or a power cut comes in the middle
 //! of calls.
 //!
-//! Left to others: logins that give tokens, the service of objects, the client's remote commands, and
-//! packaging the program for a host.
+//! Left to others: logins that give tokens, the client's remote commands, and packaging the
+//! program for a host.
 
 pub mod admin;
 pub mod config;
