@@ -24,6 +24,8 @@ hyper-util = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 # The connector the client opens its connections with.
 tower = { workspace = true, features = ["util"] }
+# The tokens a server checks on every call, and a client sends.
+urd-auth = { path = "../urd-auth" }
 urd-derive = { path = "../urd-derive" }
 urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true

@@ -41,12 +41,14 @@
 //! There are no retries here, and no authentication: a server adds its layers to the
 //! [`router`], and a client adds its headers with [`RemoteClient::with_headers`].
 
+mod auth;
 mod client;
 mod errors;
 mod server;
 mod view;
 mod wire;
 
+pub use auth::{CLASSES, Guard, class};
 pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
 pub use errors::RemoteCause;
 pub use server::{Resolve, ServiceOptions, router, router_with, serve};

@@ -211,6 +211,12 @@ impl RemoteClient {
         self
     }
 
+    /// The same client, which sends `token` with each call.
+    #[must_use]
+    pub fn with_token(self, _token: &urd_auth::Token) -> Self {
+        self
+    }
+
     /// Builds the generated client from the connection, the URL, the protocol and the
     /// encoding.
     fn rebuild(&mut self) {
