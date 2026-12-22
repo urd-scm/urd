@@ -28,7 +28,7 @@ use crate::wire;
 /// About how many bytes of objects a part of an answer gives the caller: a part ends once
 /// it holds this many, so it is at most this much and one object more, however much a
 /// frame of the server's unpacks to.
-const PART_OBJECT_BYTES: usize = 16 << 20;
+const PART_OBJECT_BYTES: usize = 8 << 20;
 
 /// The client of the service of objects of a repository: the same connection, token and
 /// timeout as the [`RemoteClient`] it comes from ([`RemoteClient::objects`]).
@@ -66,6 +66,10 @@ pub struct Object {
     pub ty: ObjectType,
     /// Its bytes.
     pub bytes: Vec<u8>,
+    /// The frame it came in, as the server's store holds it, compressed or not: for a
+    /// store that keeps it as it came
+    /// ([`put_frame`](urd_store::ObjectBackend::put_frame)), or a server that sends it on.
+    pub frame: Vec<u8>,
 }
 
 impl fmt::Debug for Object {
@@ -74,6 +78,7 @@ impl fmt::Debug for Object {
             .field("id", &self.id)
             .field("ty", &self.ty)
             .field("len", &self.bytes.len())
+            .field("frame_len", &self.frame.len())
             .finish()
     }
 }
@@ -563,6 +568,7 @@ impl Expect {
             id,
             ty,
             bytes: unpacked.into_owned(),
+            frame: bytes.to_vec(),
         };
         if let (Self::Expand(expansion), Some(level)) = (self, level)
             && matches!(ty, ObjectType::Tree | ObjectType::TreeShard)

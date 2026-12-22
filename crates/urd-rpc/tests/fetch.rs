@@ -21,7 +21,9 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::trees::{Counting, Made, Rng, Shape, Spoil, Tampered, random_tree};
+use common::trees::{
+    Compressed, Counting, Made, Rng, Shape, Spoil, Tampered, compressed, random_tree,
+};
 use common::{Repo, Server, run};
 use urd_engine::{Engine, Initialised};
 use urd_env::sim::Sim;
@@ -30,6 +32,7 @@ use urd_meta::MemMeta;
 use urd_rpc::{Fetched, ObjectsError, RemoteClient, Trees, Wrong};
 use urd_store::{Fault, Faulty, MemObjects, ObjectBackend};
 use urd_types::Hash;
+use urd_types::frame::{self, Codec};
 use urd_types::object::ObjectType;
 
 /// A repository `mono` served from a store that counts the frames read of it, holding
@@ -481,4 +484,55 @@ fn in_the_simulation_a_fetch_the_server_crashes_in_completes_once_it_is_back() {
         assert!(second.is_some(), "seed {seed}: never completed");
         assert!(all, "seed {seed}");
     }
+}
+
+#[test]
+fn a_fetch_keeps_the_compressed_frames_as_the_server_gives_them() {
+    run(async {
+        let made = random_tree(
+            9,
+            Shape {
+                depth: 2,
+                width: 6,
+                file: 2_000,
+            },
+        );
+        let env = RealEnv::new();
+        let repo = Repo::new(env.clone()).await;
+        made.put_into(&repo.objects).await;
+        // Frames compressed as the repository that fetches never compresses them.
+        let source = Compressed {
+            inner: repo.objects.clone(),
+        };
+        let server = Server::with_objects(
+            &env,
+            vec![("mono", Arc::clone(&repo.engine), source.clone())],
+        )
+        .await;
+        let client = server.client(&env, "mono").objects();
+        let scratch = common::Scratch::new();
+        let options = urd_local::Options::default().with_defer(true);
+        let fetched = urd_local::Local::init(env.clone(), &scratch.dir, options)
+            .await
+            .unwrap();
+        client
+            .fetch(made.root, &fetched, Trees::Expand)
+            .await
+            .unwrap();
+        let (_, all) = held(&fetched, &made).await;
+        assert!(all, "not every object fetched");
+        // Each compressed frame is kept as it came: the object was not compressed again.
+        let mut kept = 0;
+        for (id, (ty, bytes)) in &made.objects {
+            let theirs = compressed(*id, *ty, bytes);
+            if frame::decode(&theirs).unwrap().0.codec != Codec::None {
+                let ours = fetched.frame(*id).await.unwrap().unwrap();
+                assert!(ours == theirs, "the frame of {id} is not kept as it came");
+                kept += 1;
+            }
+        }
+        assert!(kept * 3 > made.objects.len(), "{kept} compressed frames");
+        server.stop().await;
+        fetched.close().await.unwrap();
+    });
 }
