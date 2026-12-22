@@ -7,9 +7,10 @@
 //!
 //! It prints the median of each view against its budget: a changeset decoded 0.5 ms, a
 //! page of 100 changesets of history 10 ms, the diff of a changeset that changes 50 text
-//! files of 1,000 lines 30 ms; and what the same work costs in process, for comparison. It
-//! measures, and fails only if a call fails: timings on a shared machine vary too much for a
-//! verdict.
+//! files of 1,000 lines 30 ms; a page of history by path, which reads ten times as many
+//! changesets as it gives, for information; and what the same work costs in process, for
+//! comparison. It measures, and fails only if a call fails: timings on a shared machine vary
+//! too much for a verdict.
 
 #![allow(
     clippy::unwrap_used,
@@ -75,16 +76,22 @@ fn micros(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1e6
 }
 
-/// Prints a view's median and 99th percentile through the loopback against `budget`, and
-/// its median in process.
-fn report(what: &str, local: &[Duration], remote: &[Duration], budget: Duration) {
+/// Prints a view's median and 99th percentile through the loopback against `budget`, if
+/// it has one, and its median in process.
+fn report(what: &str, local: &[Duration], remote: &[Duration], budget: Option<Duration>) {
     let (p50, p99) = (at(remote, 0.5), at(remote, 0.99));
+    let verdict = match budget {
+        Some(budget) => format!(
+            "budget {:>8.1} µs  {}",
+            micros(budget),
+            if p50 <= budget { "ok" } else { "OVER" }
+        ),
+        None => format!("{:<20}", "no budget"),
+    };
     println!(
-        "{what:<44} loopback p50 {:>9.1} µs  p99 {:>9.1} µs   budget {:>8.1} µs  {}   (in process p50 {:.1} µs)",
+        "{what:<44} loopback p50 {:>9.1} µs  p99 {:>9.1} µs   {verdict}   (in process p50 {:.1} µs)",
         micros(p50),
         micros(p99),
-        micros(budget),
-        if p50 <= budget { "ok" } else { "OVER" },
         micros(at(local, 0.5)),
     );
 }
@@ -184,7 +191,7 @@ async fn changesets_timings(api: &MemEngine<RealEnv>, client: &Client, head: Cha
         "Changesets of one id",
         &local,
         &remote,
-        Duration::from_micros(500),
+        Some(Duration::from_micros(500)),
     );
 }
 
@@ -211,7 +218,7 @@ async fn history_timings(api: &MemEngine<RealEnv>, client: &Client, head: Change
         "History, a page of 100",
         &local,
         &remote,
-        Duration::from_millis(10),
+        Some(Duration::from_millis(10)),
     );
 
     // A page of 100 changesets of history that change a directory, one in ten.
@@ -238,7 +245,7 @@ async fn history_timings(api: &MemEngine<RealEnv>, client: &Client, head: Change
         "History by path, a page of 100 of 1,000",
         &local,
         &remote,
-        Duration::from_millis(10),
+        None,
     );
 }
 
@@ -272,7 +279,7 @@ async fn diff_timings(api: &MemEngine<RealEnv>, client: &Client, changed: Change
         "Diff of 50 text files of 1,000 lines",
         &local,
         &remote,
-        Duration::from_millis(30),
+        Some(Duration::from_millis(30)),
     );
 }
 
