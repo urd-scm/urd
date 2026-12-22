@@ -777,6 +777,11 @@ pub struct OpenOptions {
     pub create_new: bool,
     /// Truncate the file to length zero.
     pub truncate: bool,
+    /// Make the file, if it is made, readable and writable by its owner alone, from its
+    /// first byte: mode `0600` on Unix. A file there already keeps its permissions. Windows
+    /// has no such mode: a new file takes the permissions of its directory, and this changes
+    /// nothing; nor does the simulation, which keeps no permissions.
+    pub private: bool,
 }
 
 impl OpenOptions {
@@ -788,6 +793,7 @@ impl OpenOptions {
             create: false,
             create_new: false,
             truncate: false,
+            private: false,
         }
     }
 
