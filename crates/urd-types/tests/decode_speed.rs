@@ -5,10 +5,11 @@
 //! cargo test --release -p urd-types --test decode_speed -- --ignored --nocapture --test-threads 1
 //! ```
 //!
-//! - **A flat tree of 1,024 entries**, files and directories with names of 8 to 30 bytes:
-//!   every check but the cut rule, which a flat tree does not follow. And the same read as
-//!   a reader of a stored tree reads it: its bytes checked against their id, then its
-//!   entries one by one.
+//! - **A flat tree of 1,024 entries**, files and directories with names of 8 to 30 bytes
+//!   that pass no hash test: past the flat limit, a flat tree is one node of the cut rule,
+//!   so every check, the cut rule at every entry past the minimum among them. And the same
+//!   read as a reader of a stored tree reads it: its bytes checked against their id, then
+//!   its entries one by one.
 //! - **A shard of 1,024 entries**, the last of its level, whose names pass no hash test:
 //!   the cut rule is checked at every entry past the minimum.
 //! - **A node of 1,024 file changes**, the last of its level, likewise.
@@ -35,7 +36,7 @@ use urd_types::changeset::{FileChange, FileChangeList, FileKind};
 use urd_types::id::{ContentId, TreeId};
 use urd_types::object::Object;
 use urd_types::path::{Name, RepoPath};
-use urd_types::shard::{MINIMUM, boundary_hash, threshold};
+use urd_types::shard::{MapKind, boundary_hash};
 use urd_types::tree::{self, Entry, Rollup, Tree, TreeRoot, TreeShard};
 
 /// The number of entries of each node.
@@ -98,9 +99,9 @@ fn entry(i: usize) -> Entry {
     }
 }
 
-/// Whether a key of level 0 passes the hash test, and so may end a node.
-fn passes(key: &str) -> bool {
-    boundary_hash(0, key.as_bytes()) < threshold(key.len()).unwrap()
+/// Whether a key of level 0 passes the hash test of a map of `kind`, and so may end a node.
+fn passes(kind: MapKind, key: &str) -> bool {
+    boundary_hash(0, key.as_bytes()) < kind.threshold(key.len()).unwrap()
 }
 
 /// Times `decode` on `bytes`, `DECODES` times a run: the median time per entry.
@@ -130,14 +131,26 @@ fn time(what: &str, bytes: &[u8], decode: impl Fn(&[u8]) -> bool) -> Duration {
     median
 }
 
+/// A flat tree of 1,024 entries whose names pass no hash test: the rule makes one node of
+/// them, so the tree is flat, though past the flat limit.
+fn flat_tree() -> Tree {
+    Tree {
+        entries: (0..)
+            .map(|i| (name_text(i), i))
+            .filter(|(name, _)| !passes(MapKind::Tree, name))
+            .take(ENTRIES)
+            .map(|(name, i)| (Name::new(name).unwrap(), entry(i)))
+            .collect(),
+    }
+}
+
 #[test]
 #[ignore = "a measurement, run by hand in release"]
 fn a_flat_tree_of_1024_entries() {
-    let tree = Tree {
-        entries: (0..ENTRIES)
-            .map(|i| (Name::new(name_text(i)).unwrap(), entry(i)))
-            .collect(),
-    };
+    let tree = flat_tree();
+    let mut objects = 0;
+    tree.build(|_| objects += 1);
+    assert_eq!(objects, 1, "the tree is flat");
     let bytes = TreeRoot::Flat(tree).to_bytes();
     time("a flat tree of 1,024 entries", &bytes, |bytes| {
         TreeRoot::from_bytes(bytes).is_ok()
@@ -149,11 +162,7 @@ fn a_flat_tree_of_1024_entries() {
 fn a_flat_tree_of_1024_entries_read_as_a_reader_reads_it() {
     // What every reader of a stored tree pays for one node: its bytes checked against their
     // id, decoded, and its entries given one by one.
-    let tree = Tree {
-        entries: (0..ENTRIES)
-            .map(|i| (Name::new(name_text(i)).unwrap(), entry(i)))
-            .collect(),
-    };
+    let tree = flat_tree();
     let bytes = TreeRoot::Flat(tree).to_bytes();
     let id = TreeId::of(&bytes);
     time("a flat tree of 1,024 entries, read", &bytes, |bytes| {
@@ -173,14 +182,14 @@ fn a_shard_of_1024_entries_checked_against_the_cut_rule() {
     // one. The shard is the last of its level, so it need not end at a cut.
     let entries: BTreeMap<Name, Entry> = (0..)
         .map(name_text)
-        .filter(|name| !passes(name))
+        .filter(|name| !passes(MapKind::Tree, name))
         .take(ENTRIES)
         .enumerate()
         .map(|(i, name)| (Name::new(name).unwrap(), entry(i)))
         .collect();
     let bytes = TreeShard::Entries(entries).to_bytes();
     assert!(
-        bytes.len() > MINIMUM,
+        bytes.len() > MapKind::Tree.minimum(),
         "past the minimum, the rule is checked"
     );
     time("a shard of 1,024 entries", &bytes, |bytes| {
@@ -195,7 +204,7 @@ fn a_node_of_1024_file_changes_checked_against_the_cut_rule() {
     // large.
     let changes: BTreeMap<RepoPath, FileChange> = (0..)
         .map(|i| format!("d/{i:05}"))
-        .filter(|path| !passes(path))
+        .filter(|path| !passes(MapKind::FileChanges, path))
         .take(ENTRIES)
         .enumerate()
         .map(|(i, path)| {
