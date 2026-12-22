@@ -2,10 +2,11 @@
 //! with the commands that use it or, when no server holds the folder, work on the folder
 //! themselves.
 //!
-//! The service has no authentication yet, so a server serves it on a listener of its own,
-//! bound to a loopback address (the configuration refuses any other), and refuses a call
-//! from any peer that is not on the loopback. A command finds it at the address the server
-//! wrote in the data folder ([`folder::SERVING_FILE`]).
+//! A call needs an admin token of every repository. The server also serves the service on a
+//! listener of its own, bound to a loopback address (the configuration refuses any other),
+//! and refuses a call from any peer that is not on the loopback. A command finds it at the
+//! address the server wrote in the data folder ([`folder::SERVING_FILE`]), and mints its
+//! own token with the folder's key.
 
 use std::fmt;
 use std::future::Future;
@@ -19,8 +20,10 @@ use connectrpc::{
     ConnectError, ConnectRpcService, DeadlinePolicy, ErrorCode, Interceptor, RequestContext,
     RequestHead, Response, ServiceRequest, ServiceResult,
 };
-use http::Uri;
+use http::header::AUTHORIZATION;
+use http::{HeaderValue, Uri};
 use hyper_util::rt::TokioIo;
+use urd_auth::{Op, Repos as Reached, Token};
 use urd_engine::RepoApi;
 use urd_env::{Env, Net as _};
 
@@ -28,6 +31,7 @@ use crate::folder::{self, CreateError, FolderError};
 use crate::names::RepoName;
 use crate::pb;
 use crate::repos::Repos;
+use crate::tokens::{self, MintError};
 
 /// The name of the service, as it appears in the path of a call.
 pub const SERVICE: &str = "urd.admin.v1.Admin";
@@ -37,6 +41,12 @@ pub const MAX_PAGE: u32 = 1000;
 
 /// How long the client waits for an answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Who the token a command mints for itself says holds it.
+pub const COMMAND_USER: &str = "urdd";
+
+/// How long the token a command mints for itself lasts.
+const COMMAND_TTL: Duration = Duration::from_mins(5);
 
 /// The service, over the repositories of a server.
 pub(crate) struct Service<E: Env, A> {
@@ -217,6 +227,21 @@ impl AdminClient {
         })
     }
 
+    /// The same client, which sends `token` with each call: the service takes an admin
+    /// token of every repository, and refuses others with `permission_denied`, or
+    /// `unauthenticated` when the token is not a good one.
+    #[must_use]
+    pub fn with_token(mut self, token: &Token) -> Self {
+        if let Ok(mut value) = HeaderValue::try_from(format!("Bearer {}", token.as_str())) {
+            value.set_sensitive(true);
+            let mut headers = self.client.config().default_headers().clone();
+            headers.insert(AUTHORIZATION, value);
+            let config = self.client.config().clone().with_default_headers(headers);
+            *self.client.config_mut() = config;
+        }
+        self
+    }
+
     /// Makes the repository `name`.
     ///
     /// # Errors
@@ -286,6 +311,8 @@ pub enum CommandError {
     },
     /// The server's admin service failed.
     Admin(AdminError),
+    /// The command could not mint its token for the server.
+    Mint(MintError),
     /// The disk failed.
     Io(io::Error),
 }
@@ -303,6 +330,7 @@ impl fmt::Display for CommandError {
                 folder::SERVING_FILE
             ),
             Self::Admin(error) => write!(f, "the server refused: {error}"),
+            Self::Mint(error) => write!(f, "can't make a token for the server: {error}"),
             Self::Io(error) => write!(f, "{error}"),
         }
     }
@@ -318,8 +346,8 @@ const SERVING_WAIT: Duration = Duration::from_secs(2);
 /// How often a command looks again for that address while it waits.
 const SERVING_POLL: Duration = Duration::from_millis(20);
 
-/// The admin service of the server that holds the data folder `dir`, if one holds it; or
-/// the folder's lock, held, if none does.
+/// The admin service of the server that holds the data folder `dir`, if one holds it, with
+/// a token of a few minutes minted for it; or the folder's lock, held, if none does.
 ///
 /// A server that holds the lock but has not written its address yet is waited for, up to
 /// [`SERVING_WAIT`]; the lock is tried again meanwhile, in case the server stops.
@@ -339,9 +367,18 @@ async fn server_or_lock<E: Env>(
             .await
             .map_err(CommandError::Folder)?
         {
-            return Ok(Ok(
-                AdminClient::new(env, &address).map_err(CommandError::Admin)?
-            ));
+            let token = tokens::mint(
+                env,
+                dir,
+                COMMAND_USER,
+                &Reached::All,
+                Op::Admin,
+                COMMAND_TTL,
+            )
+            .await
+            .map_err(CommandError::Mint)?;
+            let client = AdminClient::new(env, &address).map_err(CommandError::Admin)?;
+            return Ok(Ok(client.with_token(&token)));
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(CommandError::NoAddress {

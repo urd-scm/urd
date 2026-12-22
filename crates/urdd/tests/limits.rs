@@ -43,17 +43,20 @@ async fn served(limits: Limits) -> (common::Scratch, std::path::PathBuf, Running
     (scratch, dir, server)
 }
 
-/// A request to `port` that declares a body of `declared` bytes, and sends none: a call
-/// held in flight until the stream is dropped, or its time runs out.
-async fn stalled(port: u16, declared: u64) -> tokio::net::TcpStream {
+/// A request to `server` that declares a body of `declared` bytes, and sends none: a call
+/// held in flight until the stream is dropped, or its time runs out. Its token is good, so
+/// that the server goes on to wait for its body.
+async fn stalled(server: &Running, declared: u64) -> tokio::net::TcpStream {
     let mut stream = RealEnv::new()
         .net()
-        .connect("127.0.0.1", port)
+        .connect("127.0.0.1", server.port)
         .await
         .unwrap();
     let head = format!(
         "POST /mono/urd.repo.v1.Repo/HasContents HTTP/1.1\r\nhost: x\r\n\
-         content-type: application/proto\r\ncontent-length: {declared}\r\n\r\n"
+         authorization: Bearer {}\r\n\
+         content-type: application/proto\r\ncontent-length: {declared}\r\n\r\n",
+        server.token.as_str()
     );
     stream.write_all(head.as_bytes()).await.unwrap();
     stream
@@ -99,10 +102,7 @@ fn calls_past_the_limit_are_refused_at_once() {
         .await;
         let repo = server.client("mono");
         repo.has_contents(&[]).await.unwrap();
-        let held = [
-            stalled(server.port, 100).await,
-            stalled(server.port, 100).await,
-        ];
+        let held = [stalled(&server, 100).await, stalled(&server, 100).await];
         // Once both are in flight, a third call is refused, and at once.
         let _refused = until(
             "a call past the limit refused",
@@ -193,7 +193,7 @@ fn bytes_past_the_limit_are_refused() {
 
         // Three quarters of the bytes held: a request of 600 KiB does not fit, a small one
         // does.
-        let held = stalled(server.port, 768 << 10).await;
+        let held = stalled(&server, 768 << 10).await;
         let large = || repo.put_contents(vec![vec![7; 600 << 10]]);
         let _refused = until(
             "a large request refused",
@@ -218,7 +218,7 @@ fn a_call_is_cut_at_its_time_limit() {
         })
         .await;
         let start = tokio::time::Instant::now();
-        let mut held = stalled(server.port, 100).await;
+        let mut held = stalled(&server, 100).await;
         let mut answer = Vec::new();
         tokio::time::timeout(
             HANG,

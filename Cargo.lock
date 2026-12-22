@@ -2670,6 +2670,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "urd-auth",
  "urd-cli",
  "urd-engine",
  "urd-env",

@@ -15,9 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use common::{Running, folder_with, run};
 use urd_engine::RepoApi;
-use urd_env::RealEnv;
 use urd_types::id::ContentId;
-use urdd::{AdminClient, Config};
+use urdd::Config;
 
 /// What the log wrote.
 #[derive(Clone, Default)]
@@ -71,9 +70,7 @@ fn each_call_is_one_line() {
             .unwrap();
         repo.read_content(ContentId::of(b"nothing")).await.unwrap();
         drop(server.client("nope").has_contents(&[]).await.unwrap_err());
-        let admin =
-            AdminClient::new(&RealEnv::new(), &format!("127.0.0.1:{}", server.admin_port)).unwrap();
-        admin.list().await.unwrap();
+        server.admin().list().await.unwrap();
         server.stop().await;
     });
     let lines = written.calls();

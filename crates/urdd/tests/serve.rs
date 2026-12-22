@@ -160,7 +160,7 @@ fn names_that_could_leave_the_folder_are_refused() {
 
         // Through the server, with the codes of the admin service.
         let server = Running::start(&dir).await;
-        let client = AdminClient::new(&env, &format!("127.0.0.1:{}", server.admin_port)).unwrap();
+        let client = server.admin();
         for (name, code) in [
             ("../x", connectrpc::ErrorCode::InvalidArgument),
             ("a", connectrpc::ErrorCode::FailedPrecondition),
@@ -194,8 +194,7 @@ fn the_admin_service_makes_repositories_served_at_once() {
         // Served without a restart.
         commit(&server.client("group/third"), None, 1, "f", b"x\n", 1).await;
         // Pages of the list.
-        let client = AdminClient::new(&env, &format!("127.0.0.1:{}", server.admin_port)).unwrap();
-        assert_eq!(client.list().await.unwrap(), names);
+        assert_eq!(server.admin().list().await.unwrap(), names);
         server.stop().await;
         // Once the server is stopped, the command works on the folder.
         let (after, done) = admin::list(&env, &dir).await.unwrap();
@@ -208,8 +207,9 @@ fn the_admin_service_is_not_on_the_address_of_the_repositories() {
     run(async {
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
         let server = Running::start(&dir).await;
-        let client =
-            AdminClient::new(&RealEnv::new(), &format!("127.0.0.1:{}", server.port)).unwrap();
+        let client = AdminClient::new(&RealEnv::new(), &format!("127.0.0.1:{}", server.port))
+            .unwrap()
+            .with_token(&server.token);
         let error = client.list().await.unwrap_err();
         assert_ne!(error.code, connectrpc::ErrorCode::Unknown, "{error}");
         server.stop().await;

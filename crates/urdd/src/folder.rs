@@ -3,6 +3,8 @@
 //! | Name | What it is |
 //! |---|---|
 //! | `urdd.toml` | the configuration (see [`crate::config`]); a folder without it is none |
+//! | `root.key` | the server's private key, which signs its tokens: readable by its owner alone |
+//! | `revoked` | the ids of revoked tokens, one per line: read at the start, and again on SIGHUP |
 //! | `lock` | the folder's lock: a server holds it alone for as long as it serves the folder, and a command that makes a repository without a server holds it while it does |
 //! | `serving` | the addresses of the server that holds the folder, for the commands that ask it to make or list repositories |
 //! | `tmp/` | repositories being made, moved into `repos/` once whole |
@@ -14,6 +16,10 @@
 //! that links to it, and the lock of `store/` keeps a local command and a server from
 //! holding it at once. A server that holds it open also holds the lock of the empty file
 //! `served`, which a local command refused by the lock looks at to say why.
+//!
+//! **Whoever reads `root.key` makes tokens the server takes**: `urdd token mint` reads it,
+//! with no server, and so do the commands that ask a server to make or list repositories.
+//! A server keeps only its public half.
 //!
 //! **A repository is made whole, then moved into place.** Its stores and the engine's state
 //! are made in `tmp/`, each step durable, then the directory is renamed into `repos/`, whose
@@ -27,6 +33,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use urd_auth::{Revoked, RootKey};
 use urd_engine::{Engine, OpenError as EngineOpenError};
 use urd_env::{EntryKind, Env, File as _, Fs, LockKind, LockOf, OpenOptions};
 use urd_local::{FORMAT_FILE, Local, OpenError as LocalOpenError, Options};
@@ -42,6 +49,21 @@ pub const TMP_DIR: &str = "tmp";
 
 /// The folder's lock file.
 pub const LOCK_FILE: &str = "lock";
+
+/// The file of the server's private key.
+pub const KEY_FILE: &str = "root.key";
+
+/// The file of the ids of revoked tokens.
+pub const REVOKED_FILE: &str = "revoked";
+
+/// The most bytes read of the key's file, or of the list of revoked tokens.
+const MAX_LIST_LEN: u64 = 1 << 20;
+
+/// What a new list of revoked tokens holds: how to write it.
+const REVOKED_HEADER: &str = "# Revoked tokens: the id of a token per line, in hexadecimal, as `urdd token \
+                              mint` prints it.\n\
+                              # A server reads this file at its start, and again on SIGHUP. \
+                              The id of a token revokes every token narrowed from it.\n";
 
 /// The file in which a server writes its addresses.
 pub const SERVING_FILE: &str = "serving";
@@ -75,6 +97,13 @@ pub enum FolderError {
         /// What is wrong.
         error: ConfigError,
     },
+    /// A file of the folder does not read: the key, or the list of revoked tokens.
+    Invalid {
+        /// The file.
+        file: PathBuf,
+        /// What is wrong with it.
+        why: String,
+    },
     /// Another server, or a command, holds the folder's lock.
     Busy {
         /// The lock file.
@@ -102,6 +131,7 @@ impl fmt::Display for FolderError {
                 config::FILE_NAME
             ),
             Self::Config { file, error } => write!(f, "{}: {error}", file.display()),
+            Self::Invalid { file, why } => write!(f, "{}: {why}", file.display()),
             Self::Busy { lock } => write!(
                 f,
                 "another server, or a command, holds the data folder's lock, {}",
@@ -176,14 +206,17 @@ impl fmt::Display for CreateError {
 impl std::error::Error for CreateError {}
 
 /// Makes a data folder in `dir`, which is made if missing, with its parents: its
-/// configuration `config`, and the directories of its repositories. Each step is durable
-/// before the next, the configuration last.
+/// configuration `config`, a new private key drawn from the randomness of `env`, an empty
+/// list of revoked tokens, and the directories of its repositories. Each step is durable
+/// before the next, the configuration last: a making cut short is made again, with another
+/// key, no token having been made with the first.
 ///
 /// # Errors
 ///
 /// [`FolderError::Exists`] if `dir` holds a configuration already; [`FolderError::Io`] if
-/// the disk fails.
+/// the disk fails, or `env` has no randomness to give.
 pub async fn init<E: Env>(env: &E, dir: &Path, config: &Config) -> Result<(), FolderError> {
+    let key = RootKey::generate(env).map_err(io_at("draw a key for", &dir.join(KEY_FILE)))?;
     let (fs, dir, text) = (env.fs().clone(), dir.to_path_buf(), config.to_toml());
     env.blocking(move || {
         let file = dir.join(config::FILE_NAME);
@@ -196,9 +229,73 @@ pub async fn init<E: Env>(env: &E, dir: &Path, config: &Config) -> Result<(), Fo
         for name in [REPOS_DIR, TMP_DIR] {
             make_dirs(&fs, &dir.join(name))?;
         }
+        let mut secret = key.to_text();
+        secret.push('\n');
+        write_whole(&fs, &dir.join(KEY_FILE), secret.as_bytes(), true)?;
+        write_file(&fs, &dir.join(REVOKED_FILE), REVOKED_HEADER.as_bytes())?;
         write_file(&fs, &file, text.as_bytes())
     })
     .await
+}
+
+/// The private key of the data folder `dir`.
+///
+/// # Errors
+///
+/// [`FolderError::Io`] if it can't be read, or is missing; [`FolderError::Invalid`] if it
+/// does not read.
+pub async fn read_key<E: Env>(env: &E, dir: &Path) -> Result<RootKey, FolderError> {
+    let file = dir.join(KEY_FILE);
+    let text = read_text(env, &file)
+        .await?
+        .ok_or_else(|| FolderError::Io {
+            doing: "read",
+            path: file.clone(),
+            error: io::Error::new(
+                io::ErrorKind::NotFound,
+                "the folder has no key: it was made before servers had keys, or the key was lost",
+            ),
+        })?;
+    RootKey::from_text(&text).map_err(|error| FolderError::Invalid {
+        file,
+        why: error.to_string(),
+    })
+}
+
+/// The list of revoked tokens of the data folder `dir`: none if it has no list.
+///
+/// # Errors
+///
+/// [`FolderError::Io`] if it can't be read; [`FolderError::Invalid`] if a line is not an
+/// id.
+pub async fn read_revoked<E: Env>(env: &E, dir: &Path) -> Result<Revoked, FolderError> {
+    let file = dir.join(REVOKED_FILE);
+    let Some(text) = read_text(env, &file).await? else {
+        return Ok(Revoked::none());
+    };
+    Revoked::parse(&text).map_err(|error| FolderError::Invalid {
+        file,
+        why: error.to_string(),
+    })
+}
+
+/// The text of the file `file` of a data folder, of at most [`MAX_LIST_LEN`] bytes; `None`
+/// if it is missing.
+async fn read_text<E: Env>(env: &E, file: &Path) -> Result<Option<String>, FolderError> {
+    let (fs, at) = (env.fs().clone(), file.to_path_buf());
+    let Some(bytes) = env
+        .blocking(move || read_file(&fs, &at, MAX_LIST_LEN))
+        .await
+        .map_err(io_at("read", file))?
+    else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| FolderError::Invalid {
+            file: file.to_path_buf(),
+            why: "it is not UTF-8 text".to_owned(),
+        })
 }
 
 /// Makes `dir` and the parents it lacks, and makes each entry made durable in its parent.
@@ -233,12 +330,30 @@ fn make_dirs<F: Fs>(fs: &F, dir: &Path) -> Result<(), FolderError> {
 /// Writes `bytes` as the file `path`, whole or not at all: to a draft beside it, synced,
 /// renamed over it, and the directory synced.
 fn write_file<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) -> Result<(), FolderError> {
+    write_whole(fs, path, bytes, false)
+}
+
+/// As [`write_file`]; if `private`, the draft is made new, readable by its owner alone,
+/// before a byte is written in it, a draft left by a write cut short removed first.
+fn write_whole<F: Fs>(fs: &F, path: &Path, bytes: &[u8], private: bool) -> Result<(), FolderError> {
     let mut draft = path.as_os_str().to_owned();
     draft.push(".new");
     let draft = PathBuf::from(draft);
-    let options = OpenOptions {
-        truncate: true,
-        ..OpenOptions::create()
+    let options = if private {
+        match fs.remove_file(&draft) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_at("remove", &draft)(error)),
+        }
+        OpenOptions {
+            private: true,
+            ..OpenOptions::create_new()
+        }
+    } else {
+        OpenOptions {
+            truncate: true,
+            ..OpenOptions::create()
+        }
     };
     let file = fs.open(&draft, &options).map_err(io_at("write", &draft))?;
     file.write_all_at(bytes, 0)

@@ -102,12 +102,13 @@ fn a_server_with_a_certificate_serves_over_tls() {
         .await;
         assert!(health.starts_with("HTTP/1.1 200"), "{health}");
         // A call of a repository, in Connect's JSON.
-        let call = over_tls(
-            server.port,
-            b"POST /mono/urd.repo.v1.Repo/HasContents HTTP/1.1\r\nhost: localhost\r\n\
-              content-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-        )
-        .await;
+        let request = format!(
+            "POST /mono/urd.repo.v1.Repo/HasContents HTTP/1.1\r\nhost: localhost\r\n\
+             authorization: Bearer {}\r\ncontent-type: application/json\r\n\
+             content-length: 2\r\nconnection: close\r\n\r\n{{}}",
+            server.token.as_str()
+        );
+        let call = over_tls(server.port, request.as_bytes()).await;
         assert!(call.starts_with("HTTP/1.1 200"), "{call}");
         // HTTP/2 is offered, for gRPC.
         let stream = RealEnv::new()
