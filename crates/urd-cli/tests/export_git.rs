@@ -2,8 +2,9 @@
 //! objects comes back whole, every commit, tag and branch at the id it had, the commit the
 //! stream can't carry included; the repository is made bare if missing; run again with
 //! more history, only what is new is written; a history made in Urd is written as
-//! `git_commit` makes its commits, and the answer says so; what is not a repository of
-//! git, and a name or an id that does not read, is refused.
+//! `git_commit` makes its commits, and the answer says so; below a commit the target has at
+//! another id, the commits that differ are listed for a person, the first twenty; what is
+//! not a repository of git, and a name or an id that does not read, is refused.
 
 #![allow(
     clippy::unwrap_used,
@@ -296,6 +297,92 @@ fn a_history_made_here_is_written_as_git_commit_makes_it() {
         assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
         assert!(ran.out.contains("1 made in Urd"), "{}", ran.out);
         assert!(ran.out.contains("no id to keep"), "{}", ran.out);
+    });
+}
+
+#[test]
+fn only_the_commits_that_differ_are_listed_for_a_person_the_first_twenty() {
+    if !git::available() {
+        return;
+    }
+    on_real(|env, scratch| async move {
+        let small = git::small(&scratch);
+        small.repo.git(&["checkout", "-q", "topic"]);
+        for n in 0..22 {
+            small
+                .repo
+                .git(&["commit", "-q", "--allow-empty", "-m", &format!("more {n}")]);
+        }
+        // The branch `HEAD` is on becomes the ref `main`.
+        small.repo.git(&["checkout", "-q", "master"]);
+        let w = imported(&env, &scratch, &small.repo).await;
+        let (first, merge) = (&small.commits[0], &small.commits[3]);
+        // The target has the first commit of `topic` as another commit, as after a rewrite:
+        // every commit after it differs.
+        let rewritten = "0123456789abcdef0123456789abcdef01234567";
+        let listed = |out: &str| out.lines().filter(|line| line.contains(" -> ")).count();
+
+        // On `master`, after the commits the target has: `second`, as it was, not listed;
+        // the merge, of the rewritten commit, listed.
+        let target = scratch.join("master.git");
+        let ran = urd(
+            &env,
+            &w,
+            &no_vars(),
+            &[
+                "export",
+                "git",
+                target.to_str().unwrap(),
+                "--ref",
+                "main=master",
+                "--has",
+                &format!("topic~22={rewritten}"),
+                "--has",
+                &format!("v1={first}"),
+            ],
+        )
+        .await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        assert!(
+            ran.out
+                .contains("commits: 2 exported: 1 exact, 1 differ, 0 made in Urd\n"),
+            "{}",
+            ran.out
+        );
+        assert!(ran.out.contains("\ncommits that differ:\n"), "{}", ran.out);
+        assert_eq!(listed(&ran.out), 1, "{}", ran.out);
+        assert!(ran.out.contains(&format!("\n  {merge} -> ")), "{}", ran.out);
+
+        // On `topic`, the 22 commits after the rewritten one: the first 20 are listed.
+        let target = scratch.join("topic.git");
+        let ran = urd(
+            &env,
+            &w,
+            &no_vars(),
+            &[
+                "export",
+                "git",
+                target.to_str().unwrap(),
+                "--ref",
+                "topic",
+                "--has",
+                &format!("topic~22={rewritten}"),
+            ],
+        )
+        .await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        assert!(
+            ran.out
+                .contains("commits: 22 exported: 0 exact, 22 differ, 0 made in Urd\n"),
+            "{}",
+            ran.out
+        );
+        assert!(
+            ran.out.contains("\ncommits that differ, the first 20:\n"),
+            "{}",
+            ran.out
+        );
+        assert_eq!(listed(&ran.out), 20, "{}", ran.out);
     });
 }
 
