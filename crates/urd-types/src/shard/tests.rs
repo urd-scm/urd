@@ -793,9 +793,9 @@ fn a_hash_equal_to_its_threshold_fails_the_hash_test() {
     // key is known whose hash is its threshold with the real constants, so the unit here is
     // made for one: the first key whose hash its estimated size divides.
     let estimate = |key: &[u8]| (key.len() + ENTRY_ESTIMATE) as u64;
-    let key = (0u32..)
+    let key = (0u32..10_000)
         .map(|i| format!("k{i}").into_bytes())
-        .find(|key| boundary_hash(0, key) % estimate(key) == 0)
+        .find(|key| boundary_hash(0, key).is_multiple_of(estimate(key)))
         .unwrap();
     let unit = boundary_hash(0, &key) / estimate(&key);
     let push = |unit| {
