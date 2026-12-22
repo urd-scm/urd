@@ -1,0 +1,99 @@
+// The objects of a repository, by their ids: the nodes of its trees, the contents of its
+// files, the chunks of large files, the nodes of long lists of file changes, its
+// changesets.
+//
+// A repository is named by the path of the URL before the service, as for
+// `urd.repo.v1.Repo`: a call to the repository `mono` of `https://host` is
+// `POST https://host/mono/urd.objects.v1.Objects/<Method>`.
+//
+// A client asks for objects by their ids, and never says which it holds already: every
+// answer depends on what is asked alone, so any server that holds the objects gives the
+// same answer, and a cache may keep it.
+//
+// An object travels as its frame, the bytes a repository stores it as:
+//
+//   frame := "URD1" ‖ id (32) ‖ type (1) ‖ codec (1) ‖ flags (2)
+//          ‖ raw length (4) ‖ stored length (4) ‖ payload ‖ CRC-32C (4)
+//
+// with integers little-endian, the payload the object's bytes whole (codec 0) or as one
+// zstd frame (codec 1), and the checksum over everything before it. A server sends a frame
+// as it holds it, never encoded again. A reader decodes it, decompresses its payload to
+// exactly the raw length, and keeps it only if those bytes hash to the id it asked for;
+// the server checks every frame it is given the same way.
+//
+// Ids are 32 bytes. A request that does not read (an id of another length, more ids than a
+// call takes) is refused with `invalid_argument`.
+
+syntax = "proto3";
+
+package urd.objects.v1;
+
+// The objects of a repository.
+service Objects {
+  // The frames of the objects `ids` names, and the ids of those the repository lacks:
+  // each object once, at most 4,096 ids a call.
+  rpc Get(GetRequest) returns (stream Frames);
+  // The frames of every node of the trees under a root, down to a depth, and optionally of
+  // the contents of their files up to a size: each node after the node that names it, each
+  // object once, in an order that depends on the request alone.
+  rpc Expand(ExpandRequest) returns (stream Frames);
+  // Which of the objects `ids` names the repository holds: at most 4,096 ids a call.
+  rpc Has(HasRequest) returns (HasResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Stores the objects of frames: contents, chunks and nodes of lists of file changes. Trees
+  // are made by the repository and changesets go through `urd.repo.v1.Repo`, which checks
+  // them: frames of those are refused. A call is checked whole before anything is stored:
+  // one frame refused stores none. At most 1,024 frames, of at most 64 MiB of objects in all.
+  rpc Put(PutRequest) returns (PutResponse);
+}
+
+// The objects to get.
+message GetRequest {
+  // Their ids.
+  repeated bytes ids = 1;
+}
+
+// A part of the answer of `Get` or `Expand`: frames, and ids the repository lacks. A part
+// holds about a mebibyte of frames, or one frame alone if it is larger.
+message Frames {
+  // Frames, as the repository stores them.
+  repeated bytes frames = 1;
+  // Ids of objects the repository lacks.
+  repeated bytes missing = 2;
+}
+
+// The trees to expand.
+message ExpandRequest {
+  // The id of the tree at the top.
+  bytes root = 1;
+  // How many levels of directories below the root are expanded: 0 for the root's nodes
+  // alone, 1 for those and the nodes of the directories in it, and so on; absent for every
+  // level.
+  optional uint32 depth = 2;
+  // Also the contents of the files, in the directories expanded, whose size is at most this
+  // many bytes; absent for no contents.
+  optional uint64 contents_up_to = 3;
+}
+
+// The objects to look for.
+message HasRequest {
+  // Their ids.
+  repeated bytes ids = 1;
+}
+
+// Which objects the repository holds.
+message HasResponse {
+  // One bit per id, in their order: bit `i % 8` of byte `i / 8` (the lowest bit first) is
+  // set for an object the repository holds. As many bytes as the ids need.
+  bytes held = 1;
+}
+
+// The objects to store.
+message PutRequest {
+  // Their frames.
+  repeated bytes frames = 1;
+}
+
+// What a put answers: nothing past its success, once every object is stored.
+message PutResponse {}
