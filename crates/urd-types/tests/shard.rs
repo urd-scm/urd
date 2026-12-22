@@ -5,10 +5,9 @@
 
 use urd_types::id::{FileChangeListId, TreeShardId};
 use urd_types::object::ObjectType;
-use urd_types::path::MAX_PATH_LEN;
+use urd_types::path::{MAX_NAME_LEN, MAX_PATH_LEN};
 use urd_types::shard::{
-    self, BOUNDARY_CONTEXT, Cutter, ENTRY_ESTIMATE, LIMIT, MINIMUM, MapKind, ShardError, TARGET,
-    THRESHOLD_UNIT,
+    self, BOUNDARY_CONTEXT, Cutter, ENTRY_ESTIMATE, LIMIT, MapKind, ShardError,
 };
 use urd_types::{Domain, Hash};
 
@@ -20,16 +19,17 @@ fn reference_hash(level: u8, key: &[u8]) -> u64 {
     u64::from_le_bytes(out[..8].try_into().unwrap())
 }
 
-/// Whether `key` passes the hash test of a natural cut at `level`.
-fn passes(level: u8, key: &[u8]) -> bool {
-    shard::boundary_hash(level, key) < shard::threshold(key.len()).unwrap()
+/// Whether `key` passes the hash test of a natural cut at `level`, in a map of `kind`.
+fn passes(kind: MapKind, level: u8, key: &[u8]) -> bool {
+    shard::boundary_hash(level, key) < kind.threshold(key.len()).unwrap()
 }
 
-/// The first key `<prefix><counter>` that passes the hash test at `level`, or that fails it.
-fn find_key(prefix: &str, level: u8, passing: bool) -> Vec<u8> {
+/// The first key `<prefix><counter>` that passes the hash test of `kind` at `level`, or that
+/// fails it.
+fn find_key(kind: MapKind, prefix: &str, level: u8, passing: bool) -> Vec<u8> {
     (0u32..1_000_000)
         .map(|i| format!("{prefix}{i}").into_bytes())
-        .find(|key| passes(level, key) == passing)
+        .find(|key| passes(kind, level, key) == passing)
         .unwrap()
 }
 
@@ -44,17 +44,31 @@ fn push_all(cutter: &mut Cutter, key: &[u8], sizes: &[usize]) -> Vec<bool> {
 #[test]
 fn the_constants_are_frozen() {
     assert_eq!(LIMIT, 65_472);
-    assert_eq!(MINIMUM, 2_048);
-    assert_eq!(TARGET, 8_192);
     assert_eq!(ENTRY_ESTIMATE, 40);
-    assert_eq!(THRESHOLD_UNIT, 2_251_799_813_685_247);
-    assert_eq!(THRESHOLD_UNIT, u64::MAX / 8_192);
-    assert_eq!(MapKind::Tree.largest_item(), 340);
-    assert_eq!(MapKind::FileChanges.largest_item(), 8_320);
     assert_eq!(BOUNDARY_CONTEXT, "urd v1 shard boundary");
     // With the envelope and the heads of the map and the list, a node of `LIMIT` bytes of
     // items stays under 64 KiB.
     const { assert!(LIMIT + 64 <= 65_536) };
+
+    // Trees are cut small: flat up to 2 KiB, natural cuts about every 2 KiB past 512 bytes.
+    let tree = MapKind::Tree;
+    assert_eq!(tree.flat_limit(), 2_048);
+    assert_eq!(tree.target(), 2_048);
+    assert_eq!(tree.minimum(), 512);
+    assert_eq!(tree.threshold_unit(), 9_007_199_254_740_991);
+    assert_eq!(tree.threshold_unit(), u64::MAX / 2_048);
+    assert_eq!(tree.max_key_len(), 2_008);
+    assert_eq!(tree.largest_item(), 340);
+
+    // Lists of file changes keep the constants they always had.
+    let changes = MapKind::FileChanges;
+    assert_eq!(changes.flat_limit(), LIMIT);
+    assert_eq!(changes.target(), 8_192);
+    assert_eq!(changes.minimum(), 2_048);
+    assert_eq!(changes.threshold_unit(), 2_251_799_813_685_247);
+    assert_eq!(changes.threshold_unit(), u64::MAX / 8_192);
+    assert_eq!(changes.max_key_len(), MAX_PATH_LEN);
+    assert_eq!(changes.largest_item(), 8_320);
 }
 
 #[test]
@@ -93,52 +107,89 @@ fn the_level_is_part_of_the_hash() {
 
 #[test]
 fn the_threshold_grows_with_the_key() {
-    assert_eq!(shard::threshold(0), Some(THRESHOLD_UNIT * 40));
-    assert_eq!(shard::threshold(1), Some(THRESHOLD_UNIT * 41));
+    let tree = MapKind::Tree;
+    let unit = tree.threshold_unit();
+    assert_eq!(tree.threshold(0), Some(unit * 40));
+    assert_eq!(tree.threshold(1), Some(unit * 41));
     assert_eq!(
-        shard::threshold(MAX_PATH_LEN),
-        Some(THRESHOLD_UNIT * (4_096 + 40))
+        tree.threshold(MAX_NAME_LEN),
+        Some(unit * (255 + 40)),
+        "the longest name"
     );
-    // Longer keys are not keys of any map, and would bring the product near overflow.
-    assert_eq!(shard::threshold(MAX_PATH_LEN + 1), None);
+    // The longest key's threshold is the largest under 2⁶⁴; one byte more would not fit.
+    assert_eq!(tree.threshold(2_008), Some(unit * 2_048));
+    assert_eq!(unit.checked_mul(2_049), None);
+    assert_eq!(tree.threshold(2_009), None);
+
+    let changes = MapKind::FileChanges;
+    let unit = changes.threshold_unit();
+    assert_eq!(changes.threshold(0), Some(unit * 40));
+    assert_eq!(changes.threshold(1), Some(unit * 41));
+    assert_eq!(changes.threshold(MAX_PATH_LEN), Some(unit * (4_096 + 40)));
+    // Longer keys are not keys of any map.
+    assert_eq!(changes.threshold(MAX_PATH_LEN + 1), None);
 }
 
 #[test]
 fn a_natural_cut_needs_the_minimum() {
-    let pass = find_key("p", 0, true);
-    let fail = find_key("f", 0, false);
+    // Fills of the kind's minimum less 100 bytes, in items no larger than its largest one.
+    for (kind, fill) in [
+        (MapKind::Tree, &[300, 112][..]),
+        (
+            MapKind::FileChanges,
+            &[300, 300, 300, 300, 300, 300, 148][..],
+        ),
+    ] {
+        let minimum = kind.minimum();
+        assert_eq!(fill.iter().sum::<usize>(), minimum - 100);
+        let pass = find_key(kind, "p", 0, true);
+        let fail = find_key(kind, "f", 0, false);
 
-    // 6 × 300 + 148 = 1,948 bytes, then the passing key brings the node to 2,047: no cut.
-    let mut cutter = Cutter::new(MapKind::Tree, 0);
-    let fill = push_all(&mut cutter, &fail, &[300, 300, 300, 300, 300, 300, 148]);
-    assert!(fill.iter().all(|&cut| !cut));
-    assert_eq!(cutter.size(), 1_948);
-    assert!(
-        !cutter.push(&pass, 99).unwrap(),
-        "2,047 bytes is under the minimum"
-    );
-    assert_eq!(cutter.size(), 2_047);
+        // The passing key brings the node to one byte under the minimum: no cut.
+        let mut cutter = Cutter::new(kind, 0);
+        let pushes = push_all(&mut cutter, &fail, fill);
+        assert!(pushes.iter().all(|&cut| !cut));
+        assert!(
+            !cutter.push(&pass, 99).unwrap(),
+            "{kind:?}: one byte under the minimum"
+        );
+        assert_eq!(cutter.size(), minimum - 1);
 
-    // The same, to exactly 2,048: the node ends there.
-    let mut cutter = Cutter::new(MapKind::Tree, 0);
-    push_all(&mut cutter, &fail, &[300, 300, 300, 300, 300, 300, 148]);
-    assert!(
-        cutter.push(&pass, 100).unwrap(),
-        "2,048 bytes is the minimum"
-    );
-    assert_eq!((cutter.size(), cutter.count()), (0, 0), "a new node starts");
+        // The same, to exactly the minimum: the node ends there.
+        let mut cutter = Cutter::new(kind, 0);
+        push_all(&mut cutter, &fail, fill);
+        assert!(cutter.push(&pass, 100).unwrap(), "{kind:?}: the minimum");
+        assert_eq!((cutter.size(), cutter.count()), (0, 0), "a new node starts");
 
-    // Past the minimum, a key that fails the hash test does not end the node.
-    let mut cutter = Cutter::new(MapKind::Tree, 0);
-    let pushes = push_all(&mut cutter, &fail, &[300; 20]);
+        // Past the minimum, a key that fails the hash test does not end the node.
+        let mut cutter = Cutter::new(kind, 0);
+        let pushes = push_all(&mut cutter, &fail, &[300; 20]);
+        assert!(pushes.iter().all(|&cut| !cut));
+        assert_eq!(cutter.size(), 6_000);
+    }
+}
+
+#[test]
+fn the_hash_test_is_the_one_of_the_kind() {
+    // A key that passes the test of trees but not the one of file changes, whose target is
+    // four times larger: past the minimum, it ends a node of a tree, never one of file
+    // changes.
+    let key = (0u32..1_000_000)
+        .map(|i| format!("k{i}").into_bytes())
+        .find(|key| passes(MapKind::Tree, 0, key) && !passes(MapKind::FileChanges, 0, key))
+        .unwrap();
+    let mut tree = Cutter::new(MapKind::Tree, 0);
+    assert_eq!(push_all(&mut tree, &key, &[300, 300]), [false, true]);
+    let mut changes = Cutter::new(MapKind::FileChanges, 0);
+    let pushes = push_all(&mut changes, &key, &[300; 20]);
     assert!(pushes.iter().all(|&cut| !cut));
-    assert_eq!(cutter.size(), 6_000);
+    assert_eq!(changes.size(), 6_000);
 }
 
 #[test]
 fn a_cut_is_forced_past_the_limit_minus_the_largest_item() {
     for kind in [MapKind::Tree, MapKind::FileChanges] {
-        let fail = find_key("f", 0, false);
+        let fail = find_key(kind, "f", 0, false);
         let largest = kind.largest_item();
         let bound = LIMIT - largest;
         let mut cutter = Cutter::new(kind, 0);
@@ -157,8 +208,9 @@ fn a_cut_is_forced_past_the_limit_minus_the_largest_item() {
 #[test]
 fn above_level_zero_a_natural_cut_needs_two_items() {
     // A pointer to file changes can pass the minimum alone: its first path can be long.
-    let pass = find_key("p", 1, true);
-    let mut cutter = Cutter::new(MapKind::FileChanges, 1);
+    let kind = MapKind::FileChanges;
+    let pass = find_key(kind, "p", 1, true);
+    let mut cutter = Cutter::new(kind, 1);
     assert!(
         !cutter.push(&pass, 3_000).unwrap(),
         "one item is not enough"
@@ -167,29 +219,31 @@ fn above_level_zero_a_natural_cut_needs_two_items() {
     assert_eq!(cutter.level(), 1);
 
     // At level 0, one item is enough.
-    let pass = find_key("p", 0, true);
-    let mut cutter = Cutter::new(MapKind::FileChanges, 0);
+    let pass = find_key(kind, "p", 0, true);
+    let mut cutter = Cutter::new(kind, 0);
     assert!(cutter.push(&pass, 3_000).unwrap());
 }
 
 #[test]
 fn the_hash_test_is_the_one_of_the_cutter_level() {
-    // A key that passes at level 1 but not at level 0 cuts only at level 1.
+    // A key that passes at level 1 but not at level 0 cuts only at level 1: two items of 300
+    // bytes pass the minimum of trees.
+    let tree = MapKind::Tree;
     let key = (0u32..1_000_000)
         .map(|i| format!("k{i}").into_bytes())
-        .find(|key| passes(1, key) && !passes(0, key))
+        .find(|key| passes(tree, 1, key) && !passes(tree, 0, key))
         .unwrap();
     for (level, cuts) in [(0, false), (1, true)] {
-        let mut cutter = Cutter::new(MapKind::Tree, level);
-        let pushes = push_all(&mut cutter, &key, &[300; 7]);
-        assert!(pushes[..6].iter().all(|&cut| !cut));
-        assert_eq!(pushes[6], cuts, "level {level}");
+        let mut cutter = Cutter::new(tree, level);
+        let pushes = push_all(&mut cutter, &key, &[300; 2]);
+        assert!(!pushes[0], "under the minimum");
+        assert_eq!(pushes[1], cuts, "level {level}");
     }
 }
 
 #[test]
 fn the_cutter_can_start_again() {
-    let fail = find_key("f", 0, false);
+    let fail = find_key(MapKind::Tree, "f", 0, false);
     let mut cutter = Cutter::new(MapKind::Tree, 0);
     push_all(&mut cutter, &fail, &[100, 100]);
     assert_eq!((cutter.size(), cutter.count()), (200, 2));
@@ -200,19 +254,24 @@ fn the_cutter_can_start_again() {
 
 #[test]
 fn the_cutter_refuses_items_the_rule_does_not_bound() {
-    let mut cutter = Cutter::new(MapKind::Tree, 0);
-    assert_eq!(
-        cutter.push(b"a", 341),
-        Err(ShardError::ItemTooLarge { size: 341 })
-    );
-    let long = vec![b'a'; MAX_PATH_LEN + 1];
-    assert_eq!(
-        cutter.push(&long, 10),
-        Err(ShardError::KeyTooLong { len: 4_097 })
-    );
-    // Neither counted.
-    assert_eq!((cutter.size(), cutter.count()), (0, 0));
-    assert_eq!(cutter.push(&long[..MAX_PATH_LEN], 340), Ok(false));
+    for (kind, largest, longest) in [
+        (MapKind::Tree, 340, 2_008),
+        (MapKind::FileChanges, 8_320, 4_096),
+    ] {
+        let mut cutter = Cutter::new(kind, 0);
+        assert_eq!(
+            cutter.push(b"a", largest + 1),
+            Err(ShardError::ItemTooLarge { size: largest + 1 })
+        );
+        let long = vec![b'a'; longest + 1];
+        assert_eq!(
+            cutter.push(&long, 10),
+            Err(ShardError::KeyTooLong { len: longest + 1 })
+        );
+        // Neither counted.
+        assert_eq!((cutter.size(), cutter.count()), (0, 0));
+        assert_eq!(cutter.push(&long[..longest], largest), Ok(false));
+    }
 }
 
 // The objects of sharded maps.
