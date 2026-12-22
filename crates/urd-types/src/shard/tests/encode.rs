@@ -501,18 +501,20 @@ proptest! {
 
 /// Constants under which items of every shape fit: a tree entry with a name of 255 bytes
 /// takes up to 330 bytes, a pointer 338. Maps of a few dozen entries are sharded, and a few
-/// hundred several levels deep.
+/// hundred several levels deep. As for real trees, the flat limit is the target.
 const WIDE: Params = Params {
     limit: 3_000,
+    flat: 1_200,
     minimum: 400,
     unit: u64::MAX / 1_200,
     largest_item: 340,
 };
 
 /// Constants for file changes of every shape, under which a list of a few hundred changes
-/// with long paths is several levels deep.
+/// with long paths is several levels deep. As for real lists, the flat limit is the limit.
 const WIDE_CHANGES: Params = Params {
     limit: 40_000,
+    flat: 40_000,
     minimum: 9_000,
     unit: u64::MAX / 12_000,
     largest_item: 8_320,
