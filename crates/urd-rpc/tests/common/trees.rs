@@ -430,3 +430,52 @@ impl<B: ObjectBackend> ObjectBackend for Tampered<B> {
         self.inner.record(key).await
     }
 }
+
+/// A store that gives each object in a frame compressed at zstd's highest level, as no
+/// store of Urd writes them, when that saves bytes; else in a frame of it whole.
+#[derive(Clone)]
+pub struct Compressed<B> {
+    pub inner: B,
+}
+
+/// The frame `Compressed` gives of the object `bytes` of type `ty`.
+pub fn compressed(id: Hash, ty: ObjectType, bytes: &[u8]) -> Vec<u8> {
+    let Some(payload) = frame::compress(bytes, 22, bytes.len().saturating_sub(1)) else {
+        return whole(id, ty, bytes);
+    };
+    let mut out = Vec::new();
+    frame::encode(
+        &Frame {
+            id,
+            tag: ty.tag(),
+            codec: Codec::Zstd,
+            raw_len: u32::try_from(bytes.len()).unwrap(),
+            payload: &payload,
+        },
+        &mut out,
+    )
+    .unwrap();
+    out
+}
+
+impl<B: ObjectBackend> ObjectBackend for Compressed<B> {
+    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+        self.inner.put(ty, id, bytes).await
+    }
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        self.inner.get(id).await
+    }
+    async fn frame(&self, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        let stored = self.inner.get(id).await?;
+        Ok(stored.map(|stored| compressed(id, stored.ty, &stored.bytes)))
+    }
+    async fn has(&self, id: Hash) -> Result<bool, StoreError> {
+        self.inner.has(id).await
+    }
+    async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
+        self.inner.set_record(key, value).await
+    }
+    async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.record(key).await
+    }
+}

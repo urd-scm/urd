@@ -3,16 +3,25 @@
 //! The trees come first, through one expansion, or level by level with one round of calls
 //! a level; then the contents their files name that the store lacks, in calls of at most
 //! [`MAX_OBJECT_IDS`] ids and about [`CALL_BYTES`] bytes, a few at once, each answer read
-//! in a task of its own so that the checks of several run side by side.
+//! in a task of its own so that the checks of several run side by side. Each part of an
+//! answer is written while the next is read and checked, so that the network and the disk
+//! work side by side too. A call holds at most two parts, each of at most about 8 MiB of
+//! objects, or one larger object, with the frames they came in, which a part of the
+//! server's bounds to about [`PART_BYTES`](super::PART_BYTES): a fetch holds some 150 MiB
+//! at most, and much less when its objects compress less than eight times.
 //!
 //! Every object is written to the store as soon as its part of an answer is checked, and
 //! the store keeps it: a fetch cut anywhere keeps what it wrote, and the next one asks only
-//! for the rest. A node is written before the nodes it names, so a store that holds a node
-//! may lack what is under it; a fetch level by level reads such a node from the store and
-//! goes on below it, so it never takes a node held for a tree held whole.
+//! for the rest. It is written with the frame it came in ([`ObjectBackend::put_frame`]), so
+//! that a store that keeps frames keeps the server's as they came, compressed once, rather
+//! than compress every object again. A node is written before the nodes it names, so a
+//! store that holds a node may lack what is under it; a fetch level by level reads such a
+//! node from the store and goes on below it, so it never takes a node held for a tree held
+//! whole.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures_util::future;
 use futures_util::stream::{self, StreamExt};
 use tokio::task::JoinSet;
 use urd_engine::TransportKind;
@@ -27,10 +36,10 @@ use crate::errors::transport;
 
 /// About how many bytes of contents a call of a fetch asks for: a call ends once its
 /// contents reach this many, by the sizes their trees give.
-const CALL_BYTES: u64 = 32 << 20;
+const CALL_BYTES: u64 = 16 << 20;
 
 /// How many calls a fetch has under way at once.
-const CALLS: usize = 4;
+const CALLS: usize = 8;
 
 /// How many objects a fetch looks for in its store at once.
 const LOOKUPS: usize = 64;
@@ -174,6 +183,7 @@ impl<B: ObjectBackend> Fetch<B> {
                             id,
                             ty: stored.ty,
                             bytes: stored.bytes,
+                            frame: Vec::new(),
                         });
                     }
                     None => {
@@ -306,18 +316,22 @@ async fn call<B: ObjectBackend>(
 ) -> Result<Written, ObjectsError> {
     let mut answer = client.get(ids).await?;
     let mut all = Written::default();
-    while let Some(part) = answer.next().await? {
-        let written = write(store, part).await?;
+    let mut part = answer.next().await?;
+    while let Some(current) = part {
+        let (written, next) = future::join(write(store, current), answer.next()).await;
+        let written = written?;
         all.objects.extend(written.objects);
         all.nodes += written.nodes;
         all.others += written.others;
         all.bytes += written.bytes;
         all.missing.extend(written.missing);
+        part = next?;
     }
     Ok(all)
 }
 
-/// Writes the objects of `part` into `store`, all at once; keeps the nodes of trees.
+/// Writes the objects of `part` into `store`, each with its frame, all at once; keeps the
+/// nodes of trees, without their frames.
 async fn write<B: ObjectBackend>(store: &B, part: Part) -> Result<Written, ObjectsError> {
     let mut written = Written {
         missing: part.missing,
@@ -325,17 +339,28 @@ async fn write<B: ObjectBackend>(store: &B, part: Part) -> Result<Written, Objec
     };
     let mut puts = Vec::with_capacity(part.objects.len());
     for object in part.objects {
-        written.bytes += object.bytes.len() as u64;
-        if matches!(object.ty, ObjectType::Tree | ObjectType::TreeShard) {
+        let Object {
+            id,
+            ty,
+            bytes,
+            frame,
+        } = object;
+        written.bytes += bytes.len() as u64;
+        if matches!(ty, ObjectType::Tree | ObjectType::TreeShard) {
             written.nodes += 1;
-            puts.push(store.put(object.ty, object.id, object.bytes.clone()));
-            written.objects.push(object);
+            puts.push(store.put_frame(ty, id, bytes.clone(), frame));
+            written.objects.push(Object {
+                id,
+                ty,
+                bytes,
+                frame: Vec::new(),
+            });
         } else {
             written.others += 1;
-            puts.push(store.put(object.ty, object.id, object.bytes));
+            puts.push(store.put_frame(ty, id, bytes, frame));
         }
     }
-    for put in futures_util::future::join_all(puts).await {
+    for put in future::join_all(puts).await {
         put.map_err(ObjectsError::Store)?;
     }
     Ok(written)
