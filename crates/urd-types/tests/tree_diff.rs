@@ -22,7 +22,7 @@ use urd_types::id::{ContentId, TreeId};
 use urd_types::object::Object;
 use urd_types::path::{Name, PathError, RepoPath};
 use urd_types::shard::{
-    Change, DiffError, Fetch, LayoutError, ReadError, Side, boundary_hash, threshold,
+    Change, Cutter, DiffError, Fetch, LayoutError, MapKind, ReadError, Side, boundary_hash,
 };
 use urd_types::tree::{self, Entry, File, Rollup, Tree, TreePointer, TreeRoot, TreeShard};
 
@@ -365,7 +365,8 @@ fn nothing_against_a_directory_and_back() {
 
 #[test]
 fn a_flat_directory_against_a_sharded_one() {
-    let flat = stored(generated(100));
+    // 49 files, within the flat limit.
+    let flat = stored(generated(49));
     assert_eq!(depth(&flat), 1);
     for n in [5_000, 20_000] {
         let sharded = stored(generated(n));
@@ -412,9 +413,20 @@ fn leaves(stored: &Stored) -> Vec<Vec<Name>> {
 fn passing_after(after: &Name) -> Name {
     (0..u32::MAX)
         .map(|i| format!("{after}!{i}"))
-        .find(|name| boundary_hash(0, name.as_bytes()) < threshold(name.len()).unwrap())
+        .find(|name| {
+            boundary_hash(0, name.as_bytes()) < MapKind::Tree.threshold(name.len()).unwrap()
+        })
         .map(|name| Name::new(name).unwrap())
         .unwrap()
+}
+
+/// The position of the first of `items`, names with the sizes of their entries, at which the
+/// cut rule ends a node of level 0.
+fn first_cut<'a>(items: impl IntoIterator<Item = (&'a Name, usize)>) -> Option<usize> {
+    let mut cutter = Cutter::new(MapKind::Tree, 0);
+    items
+        .into_iter()
+        .position(|(name, size)| cutter.push(name.as_str().as_bytes(), size).unwrap())
 }
 
 #[test]
@@ -422,9 +434,44 @@ fn one_difference_in_a_large_directory_reads_a_node_per_level_and_side() {
     let old = large();
     let d = depth(&old);
     let leaves = leaves(&old);
-    let middle = &leaves[leaves.len() / 2];
-    let cut = middle.last().unwrap().clone();
-    let split = passing_after(&middle[middle.len() / 2]);
+    let sized = |names: &'_ [Name]| -> Vec<(Name, usize)> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    tree::entry_size(name, &old.tree.entries[name]),
+                )
+            })
+            .collect()
+    };
+    let ends = |items: &[(Name, usize)]| {
+        first_cut(items.iter().map(|(name, size)| (name, *size))) == Some(items.len() - 1)
+    };
+    // From the middle, the first node whose last name, removed, joins it to the next: the
+    // rule makes one node of the rest of it and the next, which ends at a cut.
+    let joined = (leaves.len() / 2..leaves.len() - 2)
+        .find(|&i| {
+            let mut items = sized(&leaves[i][..leaves[i].len() - 1]);
+            items.extend(sized(&leaves[i + 1]));
+            ends(&items)
+        })
+        .unwrap();
+    let cut = leaves[joined].last().unwrap().clone();
+    // From the middle, the first name after which a name that passes the hash test cuts its
+    // node in two: what comes before it ends there, and the rest of the node still ends at
+    // its last name.
+    let split = leaves[leaves.len() / 2..leaves.len() - 1]
+        .iter()
+        .find_map(|node| {
+            (0..node.len() - 1).find_map(|k| {
+                let split = passing_after(&node[k]);
+                let mut before = sized(&node[..=k]);
+                before.push((split.clone(), tree::entry_size(&split, &nth_entry(1))));
+                (ends(&before) && ends(&sized(&node[k + 1..]))).then_some(split)
+            })
+        })
+        .unwrap();
     let cases: Vec<(&str, Stored)> = vec![
         ("a change of the first entry", changed(&old, "f0")),
         ("a change in the middle", changed(&old, "f50000")),
@@ -525,7 +572,7 @@ fn two_directories_that_share_no_node_are_read_whole() {
 
 /// `n` names of eight bytes, from a counter, that pass the hash test of level 0 or don't.
 fn names_that(pass: bool, n: usize) -> Vec<Name> {
-    let threshold = threshold(8).unwrap();
+    let threshold = MapKind::Tree.threshold(8).unwrap();
     (0..u32::MAX)
         .map(|i| format!("p{i:07}"))
         .filter(|name| (boundary_hash(0, name.as_bytes()) < threshold) == pass)
@@ -768,7 +815,7 @@ fn put_root(objects: &mut Objects, pointers: Vec<TreePointer>) -> TreeId {
 
 #[test]
 fn a_node_out_of_its_layout_where_the_two_differ_is_refused_on_its_side() {
-    let old = stored(generated(5_000));
+    let old = stored(generated(2_000));
     assert_eq!(depth(&old), 2);
     let pointers = root_pointers(&old);
     // The other tree differs from the old one in the second node of level 0 only.
@@ -1097,18 +1144,28 @@ fn one_file_changed_in_a_large_tree_reads_only_the_path_to_it() {
     let before = hundred_thousand_files();
     let after = with_change(&before, "dir500/f50000");
     let (objects, a, b, read) = check_files(&before, &after);
-    // The two roots, flat, and the two trees of the directory that holds the file, flat.
+    // The nodes on the path to the entry of `dir500` in the two top directories, and on the
+    // path to the file in the two trees of `dir500`: the nodes of each that the other does
+    // not hold. Each of the four is sharded, in two levels.
     let middle = |id: TreeId| match tree::lookup(id, "dir500", |hash| objects.get(&hash).cloned()) {
-        Ok(Some(Entry::Dir { tree, .. })) => tree.hash(),
+        Ok(Some(Entry::Dir { tree, .. })) => tree,
         other => panic!("{other:?}"),
     };
-    let expected: BTreeSet<Hash> = [a.hash(), b.hash(), middle(a), middle(b)].into();
+    let differing = |x: TreeId, y: TreeId| -> BTreeSet<Hash> {
+        nodes(x, &objects)
+            .symmetric_difference(&nodes(y, &objects))
+            .copied()
+            .collect()
+    };
+    let mut expected = differing(a, b);
+    assert_eq!(expected.len(), 4);
+    expected.extend(differing(middle(a), middle(b)));
     println!(
         "one file of 100,000 in 1,000 directories: {} objects read",
         read.len()
     );
     assert_eq!(read.iter().copied().collect::<BTreeSet<_>>(), expected);
-    assert_eq!(read.len(), 4);
+    assert_eq!(read.len(), 8);
 
     // The same, with a directory of 20,000 files on the path: three levels on each side.
     let mut before = before;
@@ -1119,19 +1176,24 @@ fn one_file_changed_in_a_large_tree_reads_only_the_path_to_it() {
         Ok(Some(Entry::Dir { tree, .. })) => tree,
         other => panic!("{other:?}"),
     };
-    let (big_a, big_b) = (big(a), big(b));
-    let mut expected: BTreeSet<Hash> = nodes(big_a, &objects)
-        .symmetric_difference(&nodes(big_b, &objects))
-        .copied()
-        .collect();
+    let differing = |x: TreeId, y: TreeId| -> BTreeSet<Hash> {
+        nodes(x, &objects)
+            .symmetric_difference(&nodes(y, &objects))
+            .copied()
+            .collect()
+    };
+    let mut expected = differing(big(a), big(b));
     assert_eq!(expected.len(), 6);
-    expected.extend([a.hash(), b.hash()]);
+    // And the path to `big` in the two top directories, of two levels.
+    let top = differing(a, b);
+    assert_eq!(top.len(), 4);
+    expected.extend(top);
     println!(
         "one file in a directory of 20,000: {} objects read",
         read.len()
     );
     assert_eq!(read.iter().copied().collect::<BTreeSet<_>>(), expected);
-    assert_eq!(read.len(), 8);
+    assert_eq!(read.len(), 10);
 }
 
 #[test]

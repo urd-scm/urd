@@ -16,7 +16,7 @@ use urd_types::changeset::{
 use urd_types::id::{ContentId, FileChangeListId, TreeId, TreeShardId};
 use urd_types::object::Object;
 use urd_types::path::{Name, RepoPath};
-use urd_types::shard::{LIMIT, MINIMUM, MapKind, NewObject, boundary_hash, threshold};
+use urd_types::shard::{LIMIT, MapKind, NewObject, boundary_hash};
 use urd_types::tree::{self, Entry, Tree, TreePointer, TreeRoot, TreeShard};
 
 type Store = BTreeMap<Hash, Vec<u8>>;
@@ -49,9 +49,9 @@ fn change(i: u32) -> FileChange {
     }
 }
 
-/// Whether `key` passes the hash test of a natural cut at `level`.
-fn passes(level: u8, key: &str) -> bool {
-    boundary_hash(level, key.as_bytes()) < threshold(key.len()).unwrap()
+/// Whether `key` passes the hash test of a natural cut at `level`, in a map of `kind`.
+fn passes(kind: MapKind, level: u8, key: &str) -> bool {
+    boundary_hash(level, key.as_bytes()) < kind.threshold(key.len()).unwrap()
 }
 
 /// The first `count` texts made from a counter, padded to `len` bytes with `pad`, that
@@ -245,7 +245,7 @@ fn check_file_changes(changes: &BTreeMap<RepoPath, FileChange>) -> Shape {
 #[test]
 fn names_that_all_pass_the_hash_test_give_small_nodes() {
     let pad = "x".repeat(250);
-    let names = texts_where(2_000, 250, &pad, |name| passes(0, name));
+    let names = texts_where(2_000, 250, &pad, |name| passes(MapKind::Tree, 0, name));
     let tree = Tree {
         entries: names
             .iter()
@@ -258,18 +258,21 @@ fn names_that_all_pass_the_hash_test_give_small_nodes() {
     // Every node of level 0 ends as soon as it holds the minimum: at the first entry that
     // reaches it.
     let largest = tree::entry_size(tree.entries.keys().next().unwrap(), &file(1_999_999));
+    let minimum = MapKind::Tree.minimum();
     let leaves = shape.leaves();
     for &size in &leaves[..leaves.len() - 1] {
-        assert!((MINIMUM..MINIMUM + largest).contains(&size), "{size}");
+        assert!((minimum..minimum + largest).contains(&size), "{size}");
     }
-    assert!(shape.depth() <= 3);
+    // Two entries to a node of level 0, 1,000 nodes, under pointers of about 300 bytes: a
+    // node above holds the minimum in two of them.
+    assert!(shape.depth() <= 5);
 }
 
 #[test]
 fn names_that_never_pass_the_hash_test_give_full_nodes() {
     let pad = "x".repeat(250);
     let names = texts_where(2_000, 250, &pad, |name| {
-        (0..4).all(|level| !passes(level, name))
+        (0..4).all(|level| !passes(MapKind::Tree, level, name))
     });
     let tree = Tree {
         entries: names
@@ -297,7 +300,7 @@ fn long_paths(count: usize, keep: impl Fn(&str) -> bool) -> Vec<String> {
 
 #[test]
 fn paths_that_all_pass_the_hash_test_give_small_nodes() {
-    let paths = long_paths(2_000, |path| passes(0, path));
+    let paths = long_paths(2_000, |path| passes(MapKind::FileChanges, 0, path));
     let changes: BTreeMap<RepoPath, FileChange> = paths
         .iter()
         .zip(0..)
@@ -307,16 +310,19 @@ fn paths_that_all_pass_the_hash_test_give_small_nodes() {
     shape.print("2,000 paths that all pass at level 0");
     let first = changes.keys().next().unwrap();
     let largest = changeset::file_change_size(first, &change(1_999_999));
+    let minimum = MapKind::FileChanges.minimum();
     let leaves = shape.leaves();
     for &size in &leaves[..leaves.len() - 1] {
-        assert!((MINIMUM..MINIMUM + largest).contains(&size), "{size}");
+        assert!((minimum..minimum + largest).contains(&size), "{size}");
     }
     assert!(shape.depth() <= 4);
 }
 
 #[test]
 fn paths_that_never_pass_the_hash_test_give_full_nodes() {
-    let paths = long_paths(2_000, |path| (0..4).all(|level| !passes(level, path)));
+    let paths = long_paths(2_000, |path| {
+        (0..4).all(|level| !passes(MapKind::FileChanges, level, path))
+    });
     let changes: BTreeMap<RepoPath, FileChange> = paths
         .iter()
         .zip(0..)
@@ -343,8 +349,8 @@ fn a_directory_of_a_hundred_thousand_entries() {
     };
     let shape = check_tree(&tree);
     shape.print("100,000 entries");
-    assert_eq!(shape.depth(), 3);
-    assert!((MINIMUM..LIMIT).contains(&shape.mean));
+    assert_eq!(shape.depth(), 4);
+    assert!((MapKind::Tree.minimum()..LIMIT).contains(&shape.mean));
 }
 
 #[test]
@@ -358,5 +364,5 @@ fn a_list_of_a_hundred_thousand_changes() {
     let shape = check_file_changes(&changes);
     shape.print("100,000 changes");
     assert_eq!(shape.depth(), 3);
-    assert!((MINIMUM..LIMIT).contains(&shape.mean));
+    assert!((MapKind::FileChanges.minimum()..LIMIT).contains(&shape.mean));
 }

@@ -24,7 +24,7 @@ use urd_types::id::{ContentId, FileChangeListId, TreeId};
 use urd_types::object::Object;
 use urd_types::path::{Name, RepoPath};
 use urd_types::shard::{
-    Change, DiffError, Fetch, FetchError, LayoutError, ReadError, Side, boundary_hash, threshold,
+    Change, DiffError, Fetch, FetchError, LayoutError, MapKind, ReadError, Side, boundary_hash,
 };
 use urd_types::tree::{self, Entry, File, Rollup, Tree, TreePointer, TreeRoot, TreeShard};
 
@@ -829,11 +829,51 @@ fn two_large_trees_compared_in_pages() {
              read, {} for the whole",
             whole.asked.len()
         );
+        // The whole comparison reads, on each side, every node of the top directory, since
+        // each of its entries changed, and in each directory the nodes on the path to its
+        // changed file: no node the two sides share.
+        let mut read = 0;
+        let mut deepest = (0, 0);
+        for top in [x, y] {
+            let nodes = nodes_of(top, &objects);
+            read += nodes.len();
+            deepest.0 = deepest.0.max(path_to(top, &objects, &name("dir999")).len());
+            for d in 0..1_000 {
+                let dir = match tree::lookup(top, &format!("dir{d:03}"), |hash| {
+                    objects.get(&hash).cloned()
+                }) {
+                    Ok(Some(Entry::Dir { tree, .. })) => tree,
+                    other => panic!("{other:?}"),
+                };
+                let file = name(&format!("f{:05}", d * 100 + d % 100));
+                let path = path_to(dir, &objects, &file);
+                deepest.1 = deepest.1.max(path.len());
+                read += path.len();
+            }
+        }
+        assert_eq!(whole.asked.len(), read);
         // Each page after the first finds its place in the two top directories and in the
-        // two directories of the last file of the page before, all flat.
-        assert_eq!(whole.asked.len(), 2 + 2 * 1_000);
-        assert!(reads <= whole.asked.len() + count * 4);
+        // two directories of the last file of the page before: a path in each.
+        assert!(reads <= whole.asked.len() + count * 2 * (deepest.0 + deepest.1));
     }
+}
+
+/// Every node of a stored tree: its root, and the shards below it.
+fn nodes_of(id: TreeId, objects: &Objects) -> Vec<Hash> {
+    let mut nodes = vec![id.hash()];
+    let mut shards = match TreeRoot::from_bytes(&objects[&id.hash()]).unwrap() {
+        TreeRoot::Flat(_) => Vec::new(),
+        TreeRoot::Sharded { pointers, .. } => pointers,
+    };
+    while let Some(pointer) = shards.pop() {
+        nodes.push(pointer.shard.hash());
+        if let TreeShard::Pointers { pointers, .. } =
+            TreeShard::from_bytes(&objects[&pointer.shard.hash()]).unwrap()
+        {
+            shards.extend(pointers);
+        }
+    }
+    nodes
 }
 
 #[test]
@@ -915,10 +955,24 @@ fn a_comparison_of_trees_after_a_path_fails_on_the_way_with_the_side_of_what_is_
     let (b, _) = store_files(&after_files, &mut objects);
     let key = path("dir500/f50000");
     let middle = |id: TreeId| match tree::lookup(id, "dir500", |hash| objects.get(&hash).cloned()) {
-        Ok(Some(Entry::Dir { tree, .. })) => tree.hash(),
+        Ok(Some(Entry::Dir { tree, .. })) => tree,
         other => panic!("{other:?}"),
     };
-    // The two top directories, then the two directories `dir500`, all flat.
+    // The nodes on the way, a level at a time, the side before first: the paths to `dir500`
+    // in the two top directories, then to `f50000` in the two directories `dir500`.
+    let mut way: Vec<(Side, Hash)> = Vec::new();
+    for (x, y, key) in [(a, b, "dir500"), (middle(a), middle(b), "f50000")] {
+        let before = path_to(x, &objects, &name(key));
+        let after_way = path_to(y, &objects, &name(key));
+        assert_eq!(before.len(), after_way.len());
+        for (x, y) in before.into_iter().zip(after_way) {
+            way.extend([(Side::Before, x), (Side::After, y)]);
+        }
+    }
+    assert!(
+        way.len() > 4,
+        "the top directories and `dir500` are sharded"
+    );
     let mut store = Store::of(&objects);
     let (first, error, _) = drain!(
         tree::diff_files_after_async(Some(a), Some(b), &key, &mut store),
@@ -926,8 +980,9 @@ fn a_comparison_of_trees_after_a_path_fails_on_the_way_with_the_side_of_what_is_
     );
     assert_eq!(error, None);
     assert_eq!(first[0].0, path("dir500/f50001"));
-    assert_eq!(store.asked, [a.hash(), b.hash(), middle(a), middle(b)]);
-    for n in 0..4 {
+    let hashes: Vec<Hash> = way.iter().map(|&(_, hash)| hash).collect();
+    assert_eq!(store.asked, hashes);
+    for n in 0..way.len() {
         let mut store = Store::failing_at(&objects, n);
         assert_eq!(
             diff_files_after(Some(a), Some(b), &key, &mut store),
@@ -935,12 +990,7 @@ fn a_comparison_of_trees_after_a_path_fails_on_the_way_with_the_side_of_what_is_
         );
         assert_eq!(store.asked.len(), n + 1, "nothing is read after a failure");
     }
-    for (side, hash) in [
-        (Side::Before, a.hash()),
-        (Side::After, b.hash()),
-        (Side::Before, middle(a)),
-        (Side::After, middle(b)),
-    ] {
+    for (side, hash) in way {
         for (mut store, error) in [
             (Store::without(&objects, hash), ReadError::Missing(hash)),
             (Store::damaged(&objects, hash), ReadError::WrongHash(hash)),
@@ -1006,12 +1056,13 @@ fn put_inner(objects: &mut Objects, pointers: Vec<TreePointer>) -> TreePointer {
     }
 }
 
-/// A name right after `after`, before any name that follows it, that passes the hash test of
-/// level 0: put last in a node that holds the minimum, it ends the node at a cut.
-fn passing_after(after: &str) -> String {
+/// A key right after `after`, before any key that follows it, that passes the hash test of
+/// level 0 of a map of `kind`: put last in a node that holds the minimum, it ends the node at a
+/// cut.
+fn passing_after(kind: MapKind, after: &str) -> String {
     (0..u32::MAX)
         .map(|i| format!("{after}!{i}"))
-        .find(|key| boundary_hash(0, key.as_bytes()) < threshold(key.len()).unwrap())
+        .find(|key| boundary_hash(0, key.as_bytes()) < kind.threshold(key.len()).unwrap())
         .unwrap()
 }
 
@@ -1047,7 +1098,10 @@ fn misplaced(old: &Stored, too_far: bool) -> Misplaced {
     let mut entries = shard_entries(&objects, &last);
     let (_, entry) = entries.pop_last().unwrap();
     if too_far {
-        entries.insert(name(&passing_after(top[1].first.as_str())), entry);
+        entries.insert(
+            name(&passing_after(MapKind::Tree, top[1].first.as_str())),
+            entry,
+        );
     }
     let node = put_shard(&mut objects, entries);
     let error = ReadError::Layout {
@@ -1133,7 +1187,13 @@ fn a_node_that_ends_its_parent_is_checked_by_a_walk_of_file_changes_that_starts_
         let mut changes = changes.clone();
         let (_, change) = changes.pop_last().unwrap();
         if too_far {
-            changes.insert(path(&passing_after(top_pointers[1].first.as_str())), change);
+            changes.insert(
+                path(&passing_after(
+                    MapKind::FileChanges,
+                    top_pointers[1].first.as_str(),
+                )),
+                change,
+            );
         }
         let node = put_list(&mut objects, &FileChangeList::Changes(changes));
         let error = ReadError::Layout {
