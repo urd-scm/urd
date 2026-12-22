@@ -307,6 +307,27 @@ pub trait RepoApi: Send + Sync {
         contents: Vec<Vec<u8>>,
     ) -> impl Future<Output = Result<Vec<ContentId>, Error>> + Send;
 
+    /// Puts `contents` as [`put_contents`](Self::put_contents) does, each given as its
+    /// bytes and a frame of them as another store holds them (see [`urd_types::frame`]):
+    /// what a server is sent by a client that copies its store, which compressed each
+    /// content once already. The answer, the bounds (on the bytes, not the frames) and the
+    /// errors are those of [`put_contents`](Self::put_contents).
+    ///
+    /// The caller has checked each frame: that it decodes, and that its payload unpacks to
+    /// the bytes given with it. A store that keeps its objects in frames may keep the frame
+    /// as it came, rather than compress the content again; any other store, and the
+    /// default, puts the bytes alone.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`put_contents`](Self::put_contents).
+    fn put_framed_contents(
+        &self,
+        contents: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> impl Future<Output = Result<Vec<ContentId>, Error>> + Send {
+        self.put_contents(contents.into_iter().map(|(bytes, _)| bytes).collect())
+    }
+
     /// Puts `nodes`, the encoded nodes of sharded lists of file changes
     /// ([`FileChangeList`](urd_types::changeset::FileChangeList)), and gives their ids in
     /// their order. Each must decode as a node, alone; nothing else is checked here: a list

@@ -127,9 +127,12 @@ impl<R: Resolve> po::Objects for Handlers<R> {
         let mut contents = Vec::new();
         let mut lists = Vec::new();
         let mut chunks = Vec::new();
-        for (ty, id, bytes) in objects {
+        for ((ty, id, bytes), frame) in objects.into_iter().zip(request.frames.iter()) {
             match ty {
-                ObjectType::Content => contents.push(bytes),
+                // With the frame it came in, checked: kept as it came by a store that keeps
+                // frames, so that a content compressed once by the client is not compressed
+                // again here.
+                ObjectType::Content => contents.push((bytes, frame.to_vec())),
                 ObjectType::FileChangeList => lists.push(bytes),
                 _ => chunks.push(store.put(ty, id, bytes)),
             }
@@ -138,7 +141,7 @@ impl<R: Resolve> po::Objects for Handlers<R> {
             put.map_err(store_failed)?;
         }
         if !contents.is_empty() {
-            repo.put_contents(contents)
+            repo.put_framed_contents(contents)
                 .await
                 .map_err(|error| to_connect(&error))?;
         }
