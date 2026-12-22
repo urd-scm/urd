@@ -1,0 +1,49 @@
+// The values the calls of a repository and its errors share.
+
+syntax = "proto3";
+
+package urd.repo.v1;
+
+// Nothing more to say.
+message Empty {}
+
+// What is known of a content without reading it.
+message ContentInfo {
+  // Its length, in bytes.
+  uint64 size = 1;
+  // The id git gives a blob of its bytes; absent when SHA-1's detection of collision attacks
+  // refuses them.
+  optional bytes git = 2;
+}
+
+// A workspace: its head and its version.
+message Workspace {
+  // The changeset it is at; absent in a repository without history.
+  optional bytes head = 1;
+  // The version of its key in the metadata store.
+  uint64 version = 2;
+}
+
+// How a ref moves.
+enum Moves {
+  // Only forward: the new head descends from the current one.
+  MOVES_FORWARD = 0;
+  // To any known changeset.
+  MOVES_ANYWHERE = 1;
+}
+
+// The rules of a ref, set when it is made.
+message RefRules {
+  // How it moves.
+  Moves moves = 1;
+}
+
+// A ref: its head, its rules, and its version.
+message Ref {
+  // The changeset it is at.
+  bytes head = 1;
+  // How it may move.
+  RefRules rules = 2;
+  // The version of its key in the metadata store.
+  uint64 version = 3;
+}

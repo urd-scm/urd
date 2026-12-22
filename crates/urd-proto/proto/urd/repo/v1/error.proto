@@ -1,0 +1,997 @@
+// Why a call of a repository failed: the detail of a Connect error, as values a caller acts
+// on without reading text.
+//
+// The Connect code says the kind of failure:
+//
+// - `invalid_argument` or `failed_precondition`: the call breaks a rule (`Refusal`); asking
+//   again gives the same refusal.
+// - `not_found`: a read is at a changeset the repository does not know. (A `not_found`
+//   without a `RepoError` says there is no repository of that name.)
+// - `aborted`: a creation or a move of a ref lost its race; the detail gives the workspace
+//   or the ref as it is now.
+// - `unavailable`: a store failed, or is busy; asking again is safe.
+// - `data_loss`: something stored is wrong; asking again will not help.
+//
+// The detail goes as deep as the failure does: which item, which changeset of a batch,
+// which path, which rule. Where a failure below the repository carries what can't cross a
+// network (an error of the operating system, the cause of a failed store), it carries its
+// text.
+
+syntax = "proto3";
+
+package urd.repo.v1;
+
+import "urd/repo/v1/types.proto";
+
+// Why a call failed.
+message RepoError {
+  // Which kind of failure.
+  oneof error {
+    // The call breaks a rule.
+    Refusal refused = 1;
+    // A read is at a changeset the repository does not know: its id.
+    bytes unknown = 2;
+    // A creation lost its race.
+    Moved moved = 3;
+    // A making or a move of a ref lost its race.
+    RefMoved ref_moved = 4;
+    // A store failed, or is busy.
+    Failure failed = 5;
+    // Something stored is wrong.
+    Damage damaged = 6;
+  }
+}
+
+// A creation lost its race.
+message Moved {
+  // The workspace as it is now; absent if there is none of that name.
+  Workspace now = 1;
+}
+
+// A making or a move of a ref lost its race.
+message RefMoved {
+  // The ref as it is now; absent if there is none of that name.
+  Ref now = 1;
+}
+
+// ---------------------------------------------------------------------------------------
+// Refusals: the call breaks a rule of the interface.
+
+// Why a call breaks a rule.
+message Refusal {
+  // Which rule.
+  oneof refusal {
+    // More items in one call than a call may hold.
+    TooManyItems too_many_items = 1;
+    // More bytes in one call than a call may hold.
+    TooManyBytes too_many_bytes = 2;
+    // An item of a put of nodes does not decode as a node of a list of file changes.
+    NotAChangeList not_a_change_list = 3;
+    // A batch of changesets that holds none.
+    Empty empty_batch = 4;
+    // A changeset of a batch is refused, and so the batch.
+    ChangesetRefused changeset = 5;
+    // A page asked with a limit of 0.
+    Empty zero_limit = 6;
+    // A tree the repository holds no object of: its id.
+    bytes unknown_tree = 7;
+    // The rest of a page of history would name too many changesets on a side.
+    TooWide too_wide = 8;
+    // A ref or a tag at a changeset the repository does not know: its id.
+    bytes unknown_changeset = 9;
+    // A ref whose name would be a directory of another ref's, or the other way round.
+    NameClash ref_clash = 10;
+    // A tag whose name would be a directory of another tag's, or the other way round.
+    NameClash tag_clash = 11;
+    // A move of a ref that moves only forward, to a changeset that does not descend from
+    // its head.
+    NotForward not_forward = 12;
+    // A tag made already, with another value.
+    TagExists tag_exists = 13;
+    // A tag whose value would be larger than the largest value of the metadata store.
+    TagTooLarge tag_too_large = 14;
+    // A source declared already, with another configuration.
+    SourceDeclared source_declared = 15;
+    // Entries of a map of a source that is not declared: the source.
+    string undeclared = 16;
+    // An entry of a write of a map names a changeset the repository does not know.
+    MapUnknown map_unknown = 17;
+    // An entry of a write of a map gives an id another changeset than its own.
+    MapConflict map_conflict = 18;
+  }
+}
+
+// More items in one call than a call may hold.
+message TooManyItems {
+  // How many the call holds.
+  uint64 count = 1;
+  // The most it may hold.
+  uint64 max = 2;
+}
+
+// More bytes in one call than a call may hold.
+message TooManyBytes {
+  // The bytes of all its items.
+  uint64 bytes = 1;
+  // The most it may hold.
+  uint64 max = 2;
+}
+
+// An item of a put of nodes does not decode as a node of a list of file changes.
+message NotAChangeList {
+  // Its place in the call, from 0.
+  uint64 index = 1;
+  // Why it does not decode.
+  ObjectError error = 2;
+}
+
+// A changeset of a batch is refused.
+message ChangesetRefused {
+  // Its place in the batch, from 0.
+  uint64 index = 1;
+  // Its id: the hash of its bytes, whether they decode or not.
+  bytes id = 2;
+  // Why it is refused.
+  ChangesetRefusal why = 3;
+}
+
+// The rest of a page of history would name too many changesets on a side.
+message TooWide {
+  // The changesets the rest would start from.
+  uint64 include = 1;
+  // The changesets the rest would stop at.
+  uint64 exclude = 2;
+  // The most a side may name.
+  uint64 max = 3;
+}
+
+// Two names, one of which would be a directory of the other.
+message NameClash {
+  // The name to make.
+  string name = 1;
+  // The name there.
+  string other = 2;
+}
+
+// A move of a ref that moves only forward, to a changeset that does not descend from its
+// head.
+message NotForward {
+  // The ref.
+  string name = 1;
+  // Its head.
+  bytes head = 2;
+  // The changeset it was to move to.
+  bytes to = 3;
+}
+
+// A tag made already, with another value.
+message TagExists {
+  // The tag.
+  string name = 1;
+  // What it is, as the bytes the repository keeps it as.
+  bytes there = 2;
+}
+
+// A tag whose value would be too large.
+message TagTooLarge {
+  // The length of its value, in bytes.
+  uint64 len = 1;
+  // The most a value may be.
+  uint64 max = 2;
+}
+
+// A source declared already, with another configuration.
+message SourceDeclared {
+  // The source.
+  string source = 1;
+  // The hash it was declared with.
+  bytes recorded = 2;
+}
+
+// An entry of a write of a map names a changeset the repository does not know.
+message MapUnknown {
+  // Its place in the call, from 0.
+  uint64 index = 1;
+  // Its id.
+  bytes id = 2;
+  // The changeset it names.
+  bytes changeset = 3;
+}
+
+// An entry of a write of a map gives an id another changeset than the one it is mapped to.
+message MapConflict {
+  // Its place in the call, from 0.
+  uint64 index = 1;
+  // Its id.
+  bytes id = 2;
+  // The changeset the id is mapped to.
+  bytes mapped = 3;
+  // The changeset the entry gives it.
+  bytes given = 4;
+}
+
+// Why a changeset of a batch is refused.
+message ChangesetRefusal {
+  // Which check failed.
+  oneof why {
+    // Its bytes are more than an object may be: their length.
+    uint64 too_long = 1;
+    // Its bytes do not decode as a changeset.
+    ObjectError undecodable = 2;
+    // A parent the repository does not know, and that does not come earlier in the batch.
+    bytes unknown_parent = 3;
+    // It is a snapshot, which no repository holds yet.
+    Empty snapshot = 4;
+    // A node of its sharded list of file changes is not in the repository.
+    bytes missing_node = 5;
+    // Its sharded list of file changes is not whole and right.
+    ReadError change_list = 6;
+    // A file whose contents are not in the repository.
+    MissingContent missing_content = 7;
+    // A file whose stated size is not the length of its contents.
+    WrongSize wrong_size = 8;
+    // A file copied from a path that is not a file of the parent named.
+    CopySource copy_source = 9;
+    // Its changes do not apply to the tree of its first parent.
+    TreeRefusal tree = 10;
+  }
+}
+
+// A file whose contents are not in the repository.
+message MissingContent {
+  // The path changed.
+  string path = 1;
+  // The contents it names.
+  bytes content = 2;
+}
+
+// A file whose stated size is not the length of its contents.
+message WrongSize {
+  // The path changed.
+  string path = 1;
+  // The contents it names.
+  bytes content = 2;
+  // The size the changeset states.
+  uint64 stated = 3;
+  // The length of the contents.
+  uint64 actual = 4;
+}
+
+// A file copied from a path that is not a file of the parent named.
+message CopySource {
+  // The path changed.
+  string path = 1;
+  // The path it says it was copied from.
+  string from = 2;
+  // The parent it says it was copied from.
+  bytes parent = 3;
+}
+
+// Why the file changes of a changeset don't apply to the tree of its first parent.
+message TreeRefusal {
+  // Which rule.
+  oneof refusal {
+    // A deletion of a path where the first parent has nothing: the path.
+    string delete_missing = 1;
+    // A deletion of a path where the first parent has a directory: the path.
+    string delete_directory = 2;
+    // A file written below a file of the first parent: the path, and the file above it.
+    PathPair below_file = 3;
+    // A path changed, and another inside it: the outer path, and the one inside.
+    PathPair nested = 4;
+  }
+}
+
+// Two paths.
+message PathPair {
+  // The first.
+  string path = 1;
+  // The second.
+  string other = 2;
+}
+
+// ---------------------------------------------------------------------------------------
+// Failures: a store failed, or is busy.
+
+// Which store failed, and how.
+message Failure {
+  // Which store.
+  oneof store {
+    // The store of objects.
+    StoreError objects = 1;
+    // The metadata store.
+    MetaError meta = 2;
+  }
+}
+
+// An error of the store of objects. An object's type is its tag in Urd's format.
+message StoreError {
+  // Which error.
+  oneof error {
+    // Bytes that hash to another id than the one given.
+    WrongId wrong_id = 1;
+    // An object longer than the largest object.
+    ObjectTooLong object_too_long = 2;
+    // A record key that is empty or too long: its length.
+    uint64 invalid_key = 3;
+    // A record value too long.
+    ValueTooLong value_too_long = 4;
+    // A record set again with another value.
+    RecordConflict record_conflict = 5;
+    // More keys read at once than a read may hold.
+    TooManyItems too_many_keys = 6;
+    // An id that names an object of another type than the one asked for.
+    WrongObjectType wrong_type = 7;
+    // An object whose bytes don't decode as its type.
+    UndecodableObject undecodable = 8;
+    // The store failed: the text of the cause.
+    string failed = 9;
+  }
+}
+
+// Bytes that hash to another id than the one given.
+message WrongId {
+  // The type given.
+  uint32 ty = 1;
+  // The id given.
+  bytes given = 2;
+  // The id the bytes have.
+  bytes actual = 3;
+}
+
+// An object longer than the largest object.
+message ObjectTooLong {
+  // The type given.
+  uint32 ty = 1;
+  // The id given.
+  bytes id = 2;
+  // The length of the object, in bytes.
+  uint64 len = 3;
+}
+
+// A record value too long.
+message ValueTooLong {
+  // The key.
+  bytes key = 1;
+  // The length of the value, in bytes.
+  uint64 len = 2;
+}
+
+// A record set again with another value.
+message RecordConflict {
+  // The key.
+  bytes key = 1;
+  // The value the key holds already.
+  bytes existing = 2;
+}
+
+// An id that names an object of another type than the one asked for.
+message WrongObjectType {
+  // The id.
+  bytes id = 1;
+  // The type asked for.
+  uint32 expected = 2;
+  // The type of the object held.
+  uint32 found = 3;
+}
+
+// An object whose bytes don't decode as its type.
+message UndecodableObject {
+  // The id.
+  bytes id = 1;
+  // The type.
+  uint32 ty = 2;
+  // Why its bytes don't decode.
+  ObjectError error = 3;
+}
+
+// An error of the metadata store.
+message MetaError {
+  // Which error.
+  oneof error {
+    // The transaction breaks a rule.
+    InvalidTxn invalid = 1;
+    // The store was opened for reading only.
+    Empty read_only = 2;
+    // The disk failed.
+    IoError io = 3;
+    // The file holds something the store can't read: the text.
+    string corrupt = 4;
+    // An earlier error poisoned the store.
+    Empty poisoned = 5;
+    // The store was closed.
+    Empty closed = 6;
+    // The store's revision can't grow any more.
+    Empty revision_exhausted = 7;
+    // The storage engine failed in a way the store doesn't expect: the text.
+    string internal = 8;
+  }
+}
+
+// An error of the operating system: its kind, and its text.
+message IoError {
+  // Its kind.
+  IoKind kind = 1;
+  // Its text.
+  string message = 2;
+}
+
+// The kind of an error of the operating system.
+enum IoKind {
+  IO_KIND_OTHER = 0;
+  IO_KIND_NOT_FOUND = 1;
+  IO_KIND_PERMISSION_DENIED = 2;
+  IO_KIND_CONNECTION_REFUSED = 3;
+  IO_KIND_CONNECTION_RESET = 4;
+  IO_KIND_CONNECTION_ABORTED = 5;
+  IO_KIND_NOT_CONNECTED = 6;
+  IO_KIND_ADDR_IN_USE = 7;
+  IO_KIND_ADDR_NOT_AVAILABLE = 8;
+  IO_KIND_BROKEN_PIPE = 9;
+  IO_KIND_ALREADY_EXISTS = 10;
+  IO_KIND_WOULD_BLOCK = 11;
+  IO_KIND_INVALID_INPUT = 12;
+  IO_KIND_INVALID_DATA = 13;
+  IO_KIND_TIMED_OUT = 14;
+  IO_KIND_WRITE_ZERO = 15;
+  IO_KIND_INTERRUPTED = 16;
+  IO_KIND_UNSUPPORTED = 17;
+  IO_KIND_UNEXPECTED_EOF = 18;
+  IO_KIND_OUT_OF_MEMORY = 19;
+  IO_KIND_STORAGE_FULL = 20;
+  IO_KIND_READ_ONLY_FILESYSTEM = 21;
+  IO_KIND_QUOTA_EXCEEDED = 22;
+  IO_KIND_FILE_TOO_LARGE = 23;
+  IO_KIND_RESOURCE_BUSY = 24;
+  IO_KIND_DEADLOCK = 25;
+  IO_KIND_HOST_UNREACHABLE = 26;
+  IO_KIND_NETWORK_UNREACHABLE = 27;
+  IO_KIND_NETWORK_DOWN = 28;
+  IO_KIND_NOT_A_DIRECTORY = 29;
+  IO_KIND_IS_A_DIRECTORY = 30;
+  IO_KIND_DIRECTORY_NOT_EMPTY = 31;
+  IO_KIND_STALE_NETWORK_FILE_HANDLE = 32;
+  IO_KIND_TOO_MANY_LINKS = 33;
+  IO_KIND_ARGUMENT_LIST_TOO_LONG = 34;
+  IO_KIND_CROSSES_DEVICES = 35;
+  IO_KIND_EXECUTABLE_FILE_BUSY = 36;
+  IO_KIND_INVALID_FILENAME = 37;
+  IO_KIND_NOT_SEEKABLE = 38;
+}
+
+// A transaction that breaks a rule of the metadata store.
+message InvalidTxn {
+  // Which rule.
+  oneof rule {
+    // More conditions and writes than a transaction may hold.
+    TooManyItems too_many_ops = 1;
+    // A key that is empty or too long.
+    KeyLength key_length = 2;
+    // A value too long.
+    TxnLength value_too_long = 3;
+    // A prefix of an append that leaves no room for the revision.
+    TxnLength prefix_too_long = 4;
+    // More bytes than a transaction may carry.
+    TooManyBytes too_large = 5;
+    // Two writes of one key: the places of the two writes.
+    KeyWrittenTwice key_written_twice = 6;
+  }
+}
+
+// A key that is empty or too long.
+message KeyLength {
+  // Where the key is.
+  oneof at {
+    // In the condition at this place.
+    uint64 condition = 1;
+    // In the write at this place.
+    uint64 write = 2;
+  }
+  // Its length.
+  uint64 len = 3;
+  // The limit.
+  uint64 max = 4;
+}
+
+// A part of a write too long.
+message TxnLength {
+  // The place of the write.
+  uint64 at = 1;
+  // Its length.
+  uint64 len = 2;
+  // The limit.
+  uint64 max = 3;
+}
+
+// Two writes of one key.
+message KeyWrittenTwice {
+  // The first of the two writes.
+  uint64 first = 1;
+  // The second.
+  uint64 second = 2;
+}
+
+// ---------------------------------------------------------------------------------------
+// Damage: something stored is wrong, or missing though it must be there.
+
+// What is wrong.
+message Damage {
+  // Which damage.
+  oneof damage {
+    // A value of the repository's state does not decode.
+    StateError state = 1;
+    // A derived value, or something it names, is missing or wrong.
+    DeriveError derived = 2;
+    // A stored tree lacks a node, or holds a wrong one.
+    TreeDamage tree = 3;
+    // A stored list of file changes lacks a node, or holds a wrong one.
+    ChangeListDamage change_list = 4;
+    // A record of a content is wrong.
+    ContentError content = 5;
+    // The store of objects gave what it can't hold.
+    StoreError objects = 6;
+    // The metadata store refused a transaction, or found its file damaged.
+    MetaError meta = 7;
+    // A key of the index of changesets that is not that of an id.
+    bytes index_key = 8;
+    // A key of a ref or a tag that holds no name.
+    bytes name_key = 9;
+    // A key that says names are below a directory, with none below it.
+    bytes directory = 10;
+    // A key of the map of a source that holds no id.
+    bytes map_key = 11;
+    // A comparison of two trees found a node missing or wrong.
+    DiffDamage diff = 12;
+  }
+}
+
+// A value of the state that does not decode.
+message StateError {
+  // The key of the metadata store whose value is wrong.
+  bytes key = 1;
+  // What is wrong.
+  StateProblem problem = 2;
+}
+
+// What is wrong with a value of the state.
+message StateProblem {
+  // Which problem.
+  oneof problem {
+    // The bytes are not canonical CBOR.
+    CborError cbor = 1;
+    // The value is not a map.
+    Empty not_a_map = 2;
+    // A key this version does not know.
+    uint64 unknown_field = 3;
+    // A field that must be there is not.
+    uint64 missing_field = 4;
+    // A field not of its type.
+    uint64 malformed = 5;
+    // A cause this version does not know.
+    uint64 unknown_cause = 6;
+    // A move whose heads do not fit its cause.
+    Empty inconsistent = 7;
+    // A rule of a ref missing.
+    uint64 missing_rule = 8;
+    // A rule of a ref this version does not know.
+    uint64 unknown_rule = 9;
+    // The value reads, but is not the one encoding of what it holds.
+    Empty not_canonical = 10;
+  }
+}
+
+// Why bytes are not canonical CBOR.
+enum CborError {
+  CBOR_ERROR_UNSPECIFIED = 0;
+  CBOR_ERROR_UNEXPECTED_END = 1;
+  CBOR_ERROR_TRAILING_BYTES = 2;
+  CBOR_ERROR_NON_SHORTEST = 3;
+  CBOR_ERROR_INDEFINITE_LENGTH = 4;
+  CBOR_ERROR_RESERVED = 5;
+  CBOR_ERROR_UNSUPPORTED = 6;
+  CBOR_ERROR_INVALID_UTF8 = 7;
+  CBOR_ERROR_MAP_KEY_NOT_UNSIGNED = 8;
+  CBOR_ERROR_MAP_KEY_ORDER = 9;
+  CBOR_ERROR_TOO_DEEP = 10;
+}
+
+// What is missing or damaged among derived values.
+enum What {
+  WHAT_UNSPECIFIED = 0;
+  WHAT_CHANGESET = 1;
+  WHAT_TREE = 2;
+  WHAT_FILE_CHANGES = 3;
+  WHAT_MAPPING = 4;
+  WHAT_CONTENT = 5;
+  WHAT_GIT_TREE_RECORD = 6;
+}
+
+// An error of a derivation.
+message DeriveError {
+  // Which error.
+  oneof error {
+    // The store failed.
+    StoreError store = 1;
+    // An object or a mapping that must be in the store is not.
+    Missing missing = 2;
+    // The mapping of a changeset is missing, though a value that is read names it.
+    MissingNamed missing_named = 3;
+    // An object or a mapping is in the store, but is wrong.
+    DerivedDamaged damaged = 4;
+    // The changeset is refused.
+    TreeRefusal refused = 5;
+    // The store holds another value for a mapping than the one derived.
+    DeriveConflict conflict = 6;
+  }
+}
+
+// An object or a mapping that must be in the store is not.
+message Missing {
+  // What it is.
+  What what = 1;
+  // Its id: for a mapping, the id of its changeset.
+  bytes id = 2;
+}
+
+// The mapping of a changeset is missing, though a value that is read names it.
+message MissingNamed {
+  // The changeset whose mapping is missing.
+  bytes id = 1;
+  // The changeset whose value names it.
+  bytes needed_by = 2;
+}
+
+// An object or a mapping is in the store, but is wrong.
+message DerivedDamaged {
+  // What it is.
+  What what = 1;
+  // Its id: for a mapping, the id of its changeset.
+  bytes id = 2;
+  // The text of what is wrong with it.
+  string cause = 3;
+}
+
+// The store holds another value for a mapping than the one derived.
+message DeriveConflict {
+  // The name of the type of derived value.
+  string name = 1;
+  // Its version.
+  uint32 version = 2;
+  // The changeset.
+  bytes changeset = 3;
+  // The value the store holds.
+  bytes stored = 4;
+  // The value derived.
+  bytes derived = 5;
+}
+
+// A stored tree that lacks a node, or holds a wrong one.
+message TreeDamage {
+  // The root of the directory whose layout is wrong.
+  bytes root = 1;
+  // What the reader found.
+  ReadError error = 2;
+}
+
+// A stored list of file changes that lacks a node, or holds a wrong one.
+message ChangeListDamage {
+  // The top node of the list.
+  bytes top = 1;
+  // What the reader found.
+  ReadError error = 2;
+}
+
+// A record of a content that is wrong.
+message ContentError {
+  // Which error.
+  oneof error {
+    // The store failed.
+    StoreError store = 1;
+    // A record's bytes are not what it holds.
+    RecordError record = 2;
+    // An info the bytes of its content contradict.
+    WrongInfo wrong_info = 3;
+    // The store gave the bytes of another content.
+    WrongBytes wrong_bytes = 4;
+    // Two contents with one git blob id.
+    GitCollision git_collision = 5;
+  }
+}
+
+// A record's bytes that are not what it holds.
+message RecordError {
+  // The key of the record.
+  bytes key = 1;
+  // What is wrong with its value.
+  RecordProblem problem = 2;
+}
+
+// What is wrong with the value of a record of a content.
+message RecordProblem {
+  // Which problem.
+  oneof problem {
+    // The bytes of an info are not canonical CBOR.
+    CborError cbor = 1;
+    // An info is not a map.
+    Empty not_a_map = 2;
+    // A field this version does not know.
+    uint64 unknown_field = 3;
+    // A field that must be there is not.
+    uint64 missing_field = 4;
+    // A field not of its type.
+    uint64 malformed = 5;
+    // An alias that is not the 32 bytes of an id: its length.
+    uint64 wrong_length = 6;
+  }
+}
+
+// An info that the bytes of its content contradict.
+message WrongInfo {
+  // The content.
+  bytes content = 1;
+  // The info the store holds.
+  ContentInfo stored = 2;
+  // The info its bytes give.
+  ContentInfo actual = 3;
+}
+
+// The bytes of another content, given for a content.
+message WrongBytes {
+  // The content asked for.
+  bytes content = 1;
+  // The id of the bytes the store gave.
+  bytes found = 2;
+}
+
+// Two contents with one git blob id.
+message GitCollision {
+  // The git blob id.
+  bytes blob = 1;
+  // The content its alias names.
+  bytes holder = 2;
+  // The other content.
+  bytes content = 3;
+}
+
+// A comparison of two trees that found a node missing or wrong.
+message DiffDamage {
+  // The tree compared from; absent for the tree of no file.
+  optional bytes before = 1;
+  // The tree compared to; absent for the tree of no file.
+  optional bytes after = 2;
+  // What the comparison found.
+  DiffError error = 3;
+}
+
+// The side of a comparison.
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  SIDE_BEFORE = 1;
+  SIDE_AFTER = 2;
+}
+
+// What a comparison of two stored maps found.
+message DiffError {
+  // Which error.
+  oneof error {
+    // An object of one side is missing, or not where its layout puts it.
+    SideRead read = 1;
+    // A file whose path is longer than a path can be.
+    PathError path = 2;
+  }
+}
+
+// An object of one side that is missing, or not where its layout puts it.
+message SideRead {
+  // The side.
+  Side side = 1;
+  // What is wrong.
+  ReadError error = 2;
+}
+
+// Why a sharded map can't be read back, or is not laid out as the rule says.
+message ReadError {
+  // Which error.
+  oneof error {
+    // No object with this hash.
+    bytes missing = 1;
+    // The bytes given for this hash don't hash to it.
+    bytes wrong_hash = 2;
+    // An object that doesn't decode.
+    ObjectDamage object = 3;
+    // An object that decodes, but has no place there in a layout.
+    LayoutDamage layout = 4;
+    // Building the map again from its entries failed.
+    BuildError rebuild = 5;
+  }
+}
+
+// An object that doesn't decode.
+message ObjectDamage {
+  // The object's hash.
+  bytes hash = 1;
+  // Why it doesn't decode.
+  ObjectError error = 2;
+}
+
+// An object that has no place there in a layout.
+message LayoutDamage {
+  // The object's hash.
+  bytes hash = 1;
+  // What is wrong.
+  LayoutError error = 2;
+}
+
+// What is wrong with the place of a node in a layout.
+message LayoutError {
+  // Which problem.
+  oneof problem {
+    // The node's level is not one below the pointer's.
+    LevelMismatch level = 1;
+    // The node's first key is not the pointer's.
+    Empty first_key = 2;
+    // The node's totals are not the pointer's.
+    Empty totals = 3;
+    // The cut rule does not end the node at its last item.
+    Empty not_closed = 4;
+    // A key comes at or after the first key of the next pointer.
+    Empty out_of_order = 5;
+    // The top node of a list small enough to be inline.
+    Empty flat = 6;
+    // The top node of a list with one pointer.
+    Empty too_few_pointers = 7;
+    // Building the map again gives another root.
+    Empty rebuilt = 8;
+  }
+}
+
+// A node's level that is not one below the pointer's.
+message LevelMismatch {
+  // The level the pointer implies.
+  uint32 expected = 1;
+  // The node's level.
+  uint32 found = 2;
+}
+
+// Why building a sharded map failed.
+message BuildError {
+  // Which error.
+  oneof error {
+    // An entry whose key does not come after the previous one.
+    OutOfOrder out_of_order = 1;
+    // An entry the rule does not bound.
+    ShardError item = 2;
+    // More than 255 levels.
+    Empty too_deep = 3;
+    // A file change that breaks a rule of changesets.
+    ChangesetError changeset = 4;
+  }
+}
+
+// An entry whose key does not come after the previous one.
+message OutOfOrder {
+  // The previous key, as text.
+  string previous = 1;
+  // The key refused, as text.
+  string key = 2;
+}
+
+// Why bytes don't decode as an object.
+message ObjectError {
+  // Which error.
+  oneof error {
+    // Shorter than the envelope.
+    Empty truncated = 1;
+    // The tag is not the expected type's.
+    WrongTag wrong_type = 2;
+    // A format version this version doesn't know.
+    uint32 unknown_version = 3;
+    // The payload is not canonical CBOR.
+    CborError cbor = 4;
+    // A field that must be present is missing.
+    FieldError missing_field = 5;
+    // A field this version doesn't know.
+    FieldError unknown_field = 6;
+    // A value of the wrong type, length or range: what it is.
+    string malformed = 7;
+    // A path or name that breaks the path rules.
+    PathError path = 8;
+    // The object decodes, but doesn't encode to the same bytes.
+    Empty not_canonical = 9;
+    // A changeset that breaks a rule of changesets.
+    ChangesetError changeset = 10;
+    // A node that breaks a rule of sharded maps.
+    ShardError shard = 11;
+  }
+}
+
+// A tag that is not the expected type's.
+message WrongTag {
+  // The type being decoded.
+  uint32 expected = 1;
+  // The tag found.
+  uint32 found = 2;
+}
+
+// A field of a record.
+message FieldError {
+  // The record.
+  string what = 1;
+  // The field's key.
+  uint64 key = 2;
+}
+
+// Why a text is not a path or a name.
+message PathError {
+  // Which rule. Positions are byte offsets.
+  oneof error {
+    // The input is empty.
+    Empty empty = 1;
+    // The path is too long: its length.
+    uint64 too_long = 2;
+    // An empty component: where it starts.
+    uint64 empty_name = 3;
+    // A component `.` or `..`: where it starts.
+    uint64 dot_name = 4;
+    // A NUL byte: where it is.
+    uint64 nul = 5;
+    // A `/` in a name: where it is.
+    uint64 slash = 6;
+    // A component too long.
+    NameTooLong name_too_long = 7;
+  }
+}
+
+// A component of a path too long.
+message NameTooLong {
+  // Where it starts.
+  uint64 position = 1;
+  // Its length in bytes.
+  uint64 len = 2;
+}
+
+// A rule of changesets that a changeset breaks.
+message ChangesetError {
+  // Which rule.
+  oneof error {
+    // The same parent listed twice.
+    bytes duplicate_parent = 1;
+    // A path changed, and another inside it: the outer path, and the one inside.
+    PathPair path_conflict = 2;
+    // A copy from a changeset that is not a parent: the path of the copy.
+    string copy_from_not_parent = 3;
+    // File changes both inline and sharded.
+    Empty inline_and_sharded = 4;
+    // Inline file changes too large: the sum of their sizes.
+    uint64 inline_too_large = 5;
+  }
+}
+
+// A rule of sharded maps that an item or an object breaks.
+message ShardError {
+  // Which rule.
+  oneof error {
+    // A written level that is not 1 to 255.
+    uint64 level = 1;
+    // A pointer at level 0.
+    Empty pointer_at_level_zero = 2;
+    // An entry above level 0.
+    Empty entry_above_level_zero = 3;
+    // A pointer that counts no entry.
+    Empty zero_count = 4;
+    // A node with no item.
+    Empty empty = 5;
+    // The root of a sharded tree with fewer than two pointers.
+    Empty too_few_pointers = 6;
+    // Items too large for one node: the sum of their sizes.
+    uint64 too_large = 7;
+    // A root whose pointers carry too little to be sharded: the sum of their sizes.
+    uint64 too_small = 8;
+    // The cut rule ends the node before its last item: where.
+    uint64 early_cut = 9;
+    // An item larger than the largest: its size.
+    uint64 item_too_large = 10;
+    // A key longer than the longest: its length.
+    uint64 key_too_long = 11;
+  }
+}

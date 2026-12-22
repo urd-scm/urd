@@ -1,0 +1,883 @@
+// The interface of a repository, over the network: one unary method for each call of the
+// repository's interface, with the same answers, errors and bounds.
+//
+// A repository is named by the path of the URL before the service: a call to the repository
+// `mono` of `https://host` is `POST https://host/mono/urd.repo.v1.Repo/<Method>`.
+//
+// What goes over the wire:
+//
+// - Ids as their bytes: 32 bytes for the ids of changesets, contents, trees and nodes of
+//   lists of file changes, and for hashes; 20 bytes for git's ids.
+// - Objects as their canonical encodings, so that an id can't change in transit: a changeset
+//   as the bytes it is named by, a tag as the bytes the repository keeps it as.
+// - Names, paths and prefixes of ids as text; limits and counts as unsigned integers.
+//
+// A call that fails answers with a Connect error whose detail is a `RepoError`
+// (`error.proto`): what failed, as values a caller acts on without reading text.
+
+syntax = "proto3";
+
+package urd.repo.v1;
+
+import "urd/repo/v1/types.proto";
+
+// The calls of a repository.
+service Repo {
+  // Whether the repository holds the contents named by each id, in their order.
+  rpc HasContents(HasContentsRequest) returns (HasContentsResponse);
+  // Puts the bytes of files, and gives their ids in their order.
+  rpc PutContents(PutContentsRequest) returns (PutContentsResponse);
+  // Puts the encoded nodes of sharded lists of file changes, and gives their ids.
+  rpc PutChangeLists(PutChangeListsRequest) returns (PutChangeListsResponse);
+  // The contents of an id, if the repository holds them.
+  rpc ReadContent(ReadContentRequest) returns (ReadContentResponse);
+  // The size and git blob id of each content, from its record.
+  rpc ContentInfos(ContentInfosRequest) returns (ContentInfosResponse);
+  // The contents whose git blob ids are given.
+  rpc ContentsOfGitBlobs(ContentsOfGitBlobsRequest) returns (ContentsOfGitBlobsResponse);
+  // A workspace, if there is one of that name.
+  rpc Workspace(WorkspaceRequest) returns (WorkspaceResponse);
+  // Creates changesets and moves the head of a workspace to the last of them.
+  rpc CreateChangesets(CreateChangesetsRequest) returns (CreateChangesetsResponse);
+  // Makes changesets known, and moves nothing.
+  rpc PutChangesets(PutChangesetsRequest) returns (PutChangesetsResponse);
+  // A ref, if there is one of that name.
+  rpc Reference(ReferenceRequest) returns (ReferenceResponse);
+  // A page of the refs, by name.
+  rpc Refs(RefsRequest) returns (RefsResponse);
+  // Makes a ref.
+  rpc MakeRef(MakeRefRequest) returns (MakeRefResponse);
+  // Moves a ref, if it is at the version expected.
+  rpc MoveRef(MoveRefRequest) returns (MoveRefResponse);
+  // A tag, if there is one of that name.
+  rpc Tag(TagRequest) returns (TagResponse);
+  // A page of the tags, by name.
+  rpc Tags(TagsRequest) returns (TagsResponse);
+  // A page of the tags, by name, each with the changeset it names only.
+  rpc TagChangesets(TagChangesetsRequest) returns (TagChangesetsResponse);
+  // Makes a tag, once.
+  rpc MakeTag(MakeTagRequest) returns (MakeTagResponse);
+  // Declares the source of an import, with the hash of its configuration.
+  rpc DeclareSource(DeclareSourceRequest) returns (DeclareSourceResponse);
+  // The hash of the configuration a source was declared with.
+  rpc Declaration(DeclarationRequest) returns (DeclarationResponse);
+  // Writes entries into the map of a source.
+  rpc MapIds(MapIdsRequest) returns (MapIdsResponse);
+  // The changesets the ids of a source became.
+  rpc MappedIds(MappedIdsRequest) returns (MappedIdsResponse);
+  // The entries of the map of a source whose ids start with a prefix.
+  rpc FindMappedIds(FindMappedIdsRequest) returns (FindMappedIdsResponse);
+  // Changesets, by their ids.
+  rpc Changesets(ChangesetsRequest) returns (ChangesetsResponse);
+  // The entry at a path in the tree of a changeset.
+  rpc Entry(EntryRequest) returns (EntryResponse);
+  // A page of the entries of a directory of the tree of a changeset.
+  rpc ListDir(ListDirRequest) returns (ListDirResponse);
+  // The id of the tree of a changeset.
+  rpc RootTree(RootTreeRequest) returns (RootTreeResponse);
+  // Git's id of the tree of a changeset, or why it has none.
+  rpc GitTree(GitTreeRequest) returns (GitTreeResponse);
+  // A page of the entries of a stored directory.
+  rpc ListTree(ListTreeRequest) returns (ListTreeResponse);
+  // The known changesets whose ids start with a prefix.
+  rpc FindChangesets(FindChangesetsRequest) returns (FindChangesetsResponse);
+  // A page of a range of history, and the range of what follows it.
+  rpc History(HistoryRequest) returns (HistoryResponse);
+  // Whether a changeset is another or one of its ancestors.
+  rpc IsAncestor(IsAncestorRequest) returns (IsAncestorResponse);
+  // The merge bases of two changesets.
+  rpc MergeBases(MergeBasesRequest) returns (MergeBasesResponse);
+  // The changeset some first parents down from another.
+  rpc FirstParentAncestor(FirstParentAncestorRequest) returns (FirstParentAncestorResponse);
+  // A page of the file changes a changeset lists.
+  rpc FileChanges(FileChangesRequest) returns (FileChangesResponse);
+  // A page of the files that differ between the trees of two changesets.
+  rpc ChangedFiles(ChangedFilesRequest) returns (ChangedFilesResponse);
+}
+
+// ---------------------------------------------------------------------------------------
+// Values the calls share.
+
+// An id, or none.
+message MaybeId {
+  // The id; absent for none.
+  optional bytes id = 1;
+}
+
+// The info of a content, or none for a content the repository does not hold.
+message MaybeContentInfo {
+  // The info; absent for none.
+  ContentInfo info = 1;
+}
+
+// A ref with its name.
+message NamedRef {
+  // The name.
+  string name = 1;
+  // The ref.
+  Ref ref = 2;
+}
+
+// A tag with its name.
+message NamedTag {
+  // The name.
+  string name = 1;
+  // The tag, as the bytes the repository keeps it as.
+  bytes tag = 2;
+}
+
+// A name with the changeset it names.
+message NamedChangeset {
+  // The name.
+  string name = 1;
+  // The changeset.
+  bytes changeset = 2;
+}
+
+// An entry of the map of a source: an id the source gave a commit, and the changeset it
+// became.
+message MapEntry {
+  // The id the source gave.
+  bytes id = 1;
+  // The changeset.
+  bytes changeset = 2;
+}
+
+// A changeset, or none for one the repository does not know.
+message MaybeChangeset {
+  // The changeset's bytes; absent for none.
+  optional bytes changeset = 1;
+}
+
+// A changeset with its id.
+message IdentifiedChangeset {
+  // Its id: the hash of its bytes.
+  bytes id = 1;
+  // Its bytes.
+  bytes changeset = 2;
+}
+
+// The kind of a file.
+enum FileKind {
+  // A regular file.
+  FILE_KIND_REGULAR = 0;
+  // A regular file with the executable bit.
+  FILE_KIND_EXECUTABLE = 1;
+  // A symbolic link; the contents are its target.
+  FILE_KIND_SYMLINK = 2;
+}
+
+// A file of a tree.
+message File {
+  // Its contents.
+  bytes content = 1;
+  // The size of the contents, in bytes.
+  uint64 size = 2;
+  // What kind of file it is.
+  FileKind kind = 3;
+}
+
+// Totals over everything inside a directory, at any depth.
+message Rollup {
+  // The number of files.
+  uint64 files = 1;
+  // The number of directories, not counting the directory itself.
+  uint64 dirs = 2;
+  // The total size of the files, in bytes.
+  uint64 bytes = 3;
+}
+
+// A subdirectory of a tree.
+message Dir {
+  // Its tree.
+  bytes tree = 1;
+  // Totals over everything inside it.
+  Rollup rollup = 2;
+}
+
+// An entry of a tree: a file or a directory.
+message Entry {
+  // Which.
+  oneof entry {
+    // A file.
+    File file = 1;
+    // A directory.
+    Dir dir = 2;
+  }
+}
+
+// An entry with its name.
+message NamedEntry {
+  // The name.
+  string name = 1;
+  // The entry.
+  Entry entry = 2;
+}
+
+// A page of the entries of a directory.
+message Listing {
+  // The entries, in the order of names.
+  repeated NamedEntry entries = 1;
+  // Whether more entries follow the last one.
+  bool more = 2;
+}
+
+// Where a file was copied or moved from.
+message CopyFrom {
+  // A path in a parent.
+  string path = 1;
+  // The parent.
+  bytes changeset = 2;
+}
+
+// A file written by a changeset.
+message FileWrite {
+  // The file's contents.
+  bytes content = 1;
+  // The size of the contents, in bytes.
+  uint64 size = 2;
+  // What kind of file it is.
+  FileKind kind = 3;
+  // Where the file was copied or moved from, if known.
+  CopyFrom copy_from = 4;
+}
+
+// What a changeset does to a path.
+message FileChange {
+  // Which.
+  oneof change {
+    // The path now holds this file.
+    FileWrite write = 1;
+    // The path no longer holds a file.
+    Empty delete = 2;
+  }
+}
+
+// A file change with its path.
+message PathChange {
+  // The path.
+  string path = 1;
+  // The change.
+  FileChange change = 2;
+}
+
+// A file that differs between two trees: what each side holds.
+message FileDiff {
+  // The path.
+  string path = 1;
+  // How it differs.
+  oneof diff {
+    // Only the second tree holds it.
+    File added = 2;
+    // Only the first tree holds it.
+    File removed = 3;
+    // Both hold it, and they differ.
+    ChangedFile changed = 4;
+  }
+}
+
+// A file both trees hold, differently.
+message ChangedFile {
+  // What the first tree holds.
+  File before = 1;
+  // What the second tree holds.
+  File after = 2;
+}
+
+// A range of history: the changesets of `include` and their ancestors, but those of
+// `exclude` and their ancestors.
+message HistoryRange {
+  // The changesets the range starts from.
+  repeated bytes include = 1;
+  // The changesets the range stops at.
+  repeated bytes exclude = 2;
+}
+
+// Why the tree of a changeset has no id in git.
+message NoGitTree {
+  // Which reason.
+  oneof why {
+    // A file whose contents have no git blob id.
+    NoBlobId no_blob_id = 1;
+    // A directory, by the bytes of its path (empty for the root), whose tree git refuses.
+    bytes collision = 2;
+    // An entry kept outside the tree where the tree has one.
+    GitClash clash = 3;
+    // What a changeset keeps outside the tree is not known.
+    KeptDamaged damaged = 4;
+  }
+}
+
+// A file whose contents have no git blob id.
+message NoBlobId {
+  // The path of the file.
+  string path = 1;
+  // Its contents.
+  bytes content = 2;
+}
+
+// An entry kept outside the tree, where the tree has an entry.
+message GitClash {
+  // The bytes of the path of the entry kept outside.
+  bytes outside = 1;
+  // The path of the entry of the tree.
+  string path = 2;
+}
+
+// Which key of a changeset's extra data says what it keeps outside the tree.
+enum KeptKey {
+  // The entries kept outside.
+  KEPT_KEY_OUTSIDE = 0;
+  // The modes of files git keeps that the tree does not.
+  KEPT_KEY_MODES = 1;
+}
+
+// What a changeset keeps outside the tree is not known.
+message KeptDamaged {
+  // The changeset whose key is damaged.
+  bytes changeset = 1;
+  // Which key.
+  KeptKey key = 2;
+  // What is wrong with it.
+  KeptProblem problem = 3;
+}
+
+// What is wrong with a key of extra data that says what a changeset keeps outside the tree.
+message KeptProblem {
+  // Which problem.
+  oneof problem {
+    // It is not a canonical array of changes.
+    Empty layout = 1;
+    // An item, by its place, not laid out as it must be.
+    uint64 item = 2;
+    // An item, by its place, out of the order of paths.
+    uint64 order = 3;
+    // An item, by its place, removes a path that is not kept.
+    uint64 not_kept = 4;
+    // An item, by its place, puts an entry below or above another.
+    uint64 nested = 5;
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// Requests and responses, in the order of the service.
+
+// What `HasContents` is given.
+message HasContentsRequest {
+  // The ids of the contents.
+  repeated bytes ids = 1;
+}
+
+// What `HasContents` answers.
+message HasContentsResponse {
+  // Whether each is held, in the order of the ids.
+  repeated bool held = 1;
+}
+
+// What `PutContents` is given.
+message PutContentsRequest {
+  // The bytes of files.
+  repeated bytes contents = 1;
+}
+
+// What `PutContents` answers.
+message PutContentsResponse {
+  // Their ids, in their order.
+  repeated bytes ids = 1;
+}
+
+// What `PutChangeLists` is given.
+message PutChangeListsRequest {
+  // The encoded nodes.
+  repeated bytes nodes = 1;
+}
+
+// What `PutChangeLists` answers.
+message PutChangeListsResponse {
+  // Their ids, in their order.
+  repeated bytes ids = 1;
+}
+
+// What `ReadContent` is given.
+message ReadContentRequest {
+  // The id of the contents.
+  bytes id = 1;
+}
+
+// What `ReadContent` answers.
+message ReadContentResponse {
+  // The contents; absent if the repository does not hold them.
+  optional bytes content = 1;
+}
+
+// What `ContentInfos` is given.
+message ContentInfosRequest {
+  // The ids of the contents.
+  repeated bytes ids = 1;
+}
+
+// What `ContentInfos` answers.
+message ContentInfosResponse {
+  // The info of each, in the order of the ids.
+  repeated MaybeContentInfo infos = 1;
+}
+
+// What `ContentsOfGitBlobs` is given.
+message ContentsOfGitBlobsRequest {
+  // The git blob ids.
+  repeated bytes blobs = 1;
+}
+
+// What `ContentsOfGitBlobs` answers.
+message ContentsOfGitBlobsResponse {
+  // The content of each, in the order of the git blob ids.
+  repeated MaybeId contents = 1;
+}
+
+// What `Workspace` is given.
+message WorkspaceRequest {
+  // The name of the workspace.
+  string name = 1;
+}
+
+// What `Workspace` answers.
+message WorkspaceResponse {
+  // The workspace; absent if there is none.
+  Workspace workspace = 1;
+}
+
+// What `CreateChangesets` is given.
+message CreateChangesetsRequest {
+  // The name of the workspace.
+  string workspace = 1;
+  // The encoded changesets, parents before children.
+  repeated bytes changesets = 2;
+  // The version the workspace must be at; 0 for a workspace not made yet.
+  uint64 expected = 3;
+}
+
+// What `CreateChangesets` answers.
+message CreateChangesetsResponse {
+  // The head: the last changeset of the batch.
+  bytes head = 1;
+  // The version of the workspace with this head.
+  uint64 version = 2;
+}
+
+// What `PutChangesets` is given.
+message PutChangesetsRequest {
+  // The encoded changesets, parents before children.
+  repeated bytes changesets = 1;
+}
+
+// What `PutChangesets` answers.
+message PutChangesetsResponse {
+  // Their ids, in their order.
+  repeated bytes ids = 1;
+}
+
+// What `Reference` is given.
+message ReferenceRequest {
+  // The name of the ref.
+  string name = 1;
+}
+
+// What `Reference` answers.
+message ReferenceResponse {
+  // The ref; absent if there is none.
+  Ref ref = 1;
+}
+
+// What `Refs` is given.
+message RefsRequest {
+  // The name the page starts after; absent for the first page.
+  optional string after = 1;
+  // The most refs the page holds.
+  uint64 limit = 2;
+}
+
+// What `Refs` answers.
+message RefsResponse {
+  // The refs, in the order of names.
+  repeated NamedRef refs = 1;
+  // Whether more refs follow the last one.
+  bool more = 2;
+}
+
+// What `MakeRef` is given.
+message MakeRefRequest {
+  // The name of the ref.
+  string name = 1;
+  // The changeset it is made at.
+  bytes head = 2;
+  // Its rules.
+  RefRules rules = 3;
+}
+
+// What `MakeRef` answers.
+message MakeRefResponse {
+  // The ref.
+  Ref ref = 1;
+}
+
+// What `MoveRef` is given.
+message MoveRefRequest {
+  // The name of the ref.
+  string name = 1;
+  // The changeset it moves to.
+  bytes to = 2;
+  // The version it must be at.
+  uint64 expected = 3;
+}
+
+// What `MoveRef` answers.
+message MoveRefResponse {
+  // The ref.
+  Ref ref = 1;
+}
+
+// What `Tag` is given.
+message TagRequest {
+  // The name of the tag.
+  string name = 1;
+}
+
+// What `Tag` answers.
+message TagResponse {
+  // The tag, as the bytes the repository keeps it as; absent if there is none.
+  optional bytes tag = 1;
+}
+
+// What `Tags` is given.
+message TagsRequest {
+  // The name the page starts after; absent for the first page.
+  optional string after = 1;
+  // The most tags the page holds.
+  uint64 limit = 2;
+}
+
+// What `Tags` answers.
+message TagsResponse {
+  // The tags, in the order of names.
+  repeated NamedTag tags = 1;
+  // Whether more tags follow the last one.
+  bool more = 2;
+}
+
+// What `TagChangesets` is given.
+message TagChangesetsRequest {
+  // The name the page starts after; absent for the first page.
+  optional string after = 1;
+  // The most tags the page holds.
+  uint64 limit = 2;
+}
+
+// What `TagChangesets` answers.
+message TagChangesetsResponse {
+  // The tags, in the order of names, each with the changeset it names.
+  repeated NamedChangeset tags = 1;
+  // Whether more tags follow the last one.
+  bool more = 2;
+}
+
+// What `MakeTag` is given.
+message MakeTagRequest {
+  // The name of the tag.
+  string name = 1;
+  // The tag, as the bytes the repository keeps it as.
+  bytes tag = 2;
+}
+
+// What `MakeTag` answers.
+message MakeTagResponse {}
+
+// What `DeclareSource` is given.
+message DeclareSourceRequest {
+  // The name of the source.
+  string source = 1;
+  // The hash of the configuration of the import.
+  bytes config = 2;
+}
+
+// What `DeclareSource` answers.
+message DeclareSourceResponse {}
+
+// What `Declaration` is given.
+message DeclarationRequest {
+  // The name of the source.
+  string source = 1;
+}
+
+// What `Declaration` answers.
+message DeclarationResponse {
+  // The hash of the configuration; absent if the source is not declared.
+  optional bytes config = 1;
+}
+
+// What `MapIds` is given.
+message MapIdsRequest {
+  // The name of the source.
+  string source = 1;
+  // The entries, in their order.
+  repeated MapEntry entries = 2;
+}
+
+// What `MapIds` answers.
+message MapIdsResponse {}
+
+// What `MappedIds` is given.
+message MappedIdsRequest {
+  // The name of the source.
+  string source = 1;
+  // The ids the source gave.
+  repeated bytes ids = 2;
+}
+
+// What `MappedIds` answers.
+message MappedIdsResponse {
+  // The changeset each became, in the order of the ids.
+  repeated MaybeId changesets = 1;
+}
+
+// What `FindMappedIds` is given.
+message FindMappedIdsRequest {
+  // The name of the source.
+  string source = 1;
+  // The first hex digits of an id.
+  string prefix = 2;
+}
+
+// What `FindMappedIds` answers.
+message FindMappedIdsResponse {
+  // What was found.
+  oneof found {
+    // No entry.
+    Empty none = 1;
+    // Exactly one.
+    MapEntry one = 2;
+    // Two or more.
+    SeveralMapped several = 3;
+  }
+}
+
+// Two or more entries of a map.
+message SeveralMapped {
+  // The first of them in the order of ids.
+  repeated MapEntry first = 1;
+  // Whether more follow them.
+  bool more = 2;
+}
+
+// What `Changesets` is given.
+message ChangesetsRequest {
+  // The ids of the changesets.
+  repeated bytes ids = 1;
+}
+
+// What `Changesets` answers.
+message ChangesetsResponse {
+  // Each changeset, in the order of the ids.
+  repeated MaybeChangeset changesets = 1;
+}
+
+// What `Entry` is given.
+message EntryRequest {
+  // The changeset whose tree is read.
+  bytes at = 1;
+  // The path.
+  string path = 2;
+}
+
+// What `Entry` answers.
+message EntryResponse {
+  // The entry; absent if the tree has none there.
+  Entry entry = 1;
+}
+
+// What `ListDir` is given.
+message ListDirRequest {
+  // The changeset whose tree is read.
+  bytes at = 1;
+  // The directory; absent for the root.
+  optional string dir = 2;
+  // The name the page starts after; absent for the first page.
+  optional string after = 3;
+  // The most entries the page holds.
+  uint64 limit = 4;
+}
+
+// What `ListDir` answers.
+message ListDirResponse {
+  // The page.
+  Listing listing = 1;
+}
+
+// What `RootTree` is given.
+message RootTreeRequest {
+  // The changeset.
+  bytes at = 1;
+}
+
+// What `RootTree` answers.
+message RootTreeResponse {
+  // The id of its tree.
+  bytes tree = 1;
+}
+
+// What `GitTree` is given.
+message GitTreeRequest {
+  // The changeset.
+  bytes at = 1;
+}
+
+// What `GitTree` answers.
+message GitTreeResponse {
+  // Git's id of its tree, or why it has none.
+  oneof tree {
+    // Git's id.
+    bytes id = 1;
+    // Why it has none.
+    NoGitTree none = 2;
+  }
+}
+
+// What `ListTree` is given.
+message ListTreeRequest {
+  // The stored directory.
+  bytes tree = 1;
+  // The name the page starts after; absent for the first page.
+  optional string after = 2;
+  // The most entries the page holds.
+  uint64 limit = 3;
+}
+
+// What `ListTree` answers.
+message ListTreeResponse {
+  // The page.
+  Listing listing = 1;
+}
+
+// What `FindChangesets` is given.
+message FindChangesetsRequest {
+  // The first hex digits of an id.
+  string prefix = 1;
+}
+
+// What `FindChangesets` answers.
+message FindChangesetsResponse {
+  // What was found.
+  oneof found {
+    // No known changeset.
+    Empty none = 1;
+    // Exactly one.
+    bytes one = 2;
+    // Two or more.
+    SeveralChangesets several = 3;
+  }
+}
+
+// Two or more changesets.
+message SeveralChangesets {
+  // The first of them in the order of ids.
+  repeated bytes first = 1;
+  // Whether more follow them.
+  bool more = 2;
+}
+
+// What `History` is given.
+message HistoryRequest {
+  // The changesets the range starts from.
+  repeated bytes include = 1;
+  // The changesets the range stops at.
+  repeated bytes exclude = 2;
+  // The most changesets the page holds.
+  uint64 limit = 3;
+}
+
+// What `History` answers.
+message HistoryResponse {
+  // The changesets of the page, highest generation first, then smaller id.
+  repeated IdentifiedChangeset changesets = 1;
+  // The range of what follows the page; absent when the page ends the range.
+  HistoryRange rest = 2;
+}
+
+// What `IsAncestor` is given.
+message IsAncestorRequest {
+  // The changeset that may be an ancestor.
+  bytes ancestor = 1;
+  // The changeset whose ancestors are looked at.
+  bytes of = 2;
+}
+
+// What `IsAncestor` answers.
+message IsAncestorResponse {
+  // Whether `ancestor` is `of` or an ancestor of it.
+  bool ancestor = 1;
+}
+
+// What `MergeBases` is given.
+message MergeBasesRequest {
+  // One changeset.
+  bytes a = 1;
+  // The other.
+  bytes b = 2;
+}
+
+// What `MergeBases` answers.
+message MergeBasesResponse {
+  // The merge bases, highest generation first, then smaller id.
+  repeated bytes bases = 1;
+}
+
+// What `FirstParentAncestor` is given.
+message FirstParentAncestorRequest {
+  // The changeset to start from.
+  bytes of = 1;
+  // How many first parents down.
+  uint64 n = 2;
+}
+
+// What `FirstParentAncestor` answers.
+message FirstParentAncestorResponse {
+  // The changeset; absent past the root of the line of first parents.
+  optional bytes ancestor = 1;
+}
+
+// What `FileChanges` is given.
+message FileChangesRequest {
+  // The changeset.
+  bytes of = 1;
+  // The path the page starts after; absent for the first page.
+  optional string after = 2;
+  // The most changes the page holds.
+  uint64 limit = 3;
+}
+
+// What `FileChanges` answers.
+message FileChangesResponse {
+  // The changes, in the order of paths.
+  repeated PathChange changes = 1;
+  // Whether more changes follow the last one.
+  bool more = 2;
+}
+
+// What `ChangedFiles` is given.
+message ChangedFilesRequest {
+  // The changeset compared from; absent for the tree of no file.
+  optional bytes from = 1;
+  // The changeset compared to; absent for the tree of no file.
+  optional bytes to = 2;
+  // The path the page starts after; absent for the first page.
+  optional string after = 3;
+  // The most files the page holds.
+  uint64 limit = 4;
+}
+
+// What `ChangedFiles` answers.
+message ChangedFilesResponse {
+  // The files, in the order of paths.
+  repeated FileDiff files = 1;
+  // Whether more files follow the last one.
+  bool more = 2;
+}
