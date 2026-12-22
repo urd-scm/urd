@@ -1,2 +1,5 @@
 # Same line endings on every OS, so formatting checks and hashes agree on Windows CI.
 * text=auto eol=lf
+
+# Code generated from the protobuf definitions: collapsed in reviews.
+crates/urd-proto/src/generated/** linguist-generated=true

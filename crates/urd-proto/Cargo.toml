@@ -1,0 +1,32 @@
+[package]
+name = "urd-proto"
+description = "The interface of a repository over the network: its protobuf definitions, and the messages, service and client generated from them."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# The generated client, which needs connectrpc's transports.
+client = ["connectrpc/client"]
+
+[dependencies]
+# The messages: their types, their binary and JSON encodings.
+buffa.workspace = true
+# The service trait the server implements, and the client.
+connectrpc.workspace = true
+# The JSON encoding of the messages, which the generated code derives.
+serde.workspace = true
+
+[dev-dependencies]
+# The check that the generated code is that of the definitions: a protobuf compiler in Rust,
+# so that no system `protoc` is needed, and the generators: of the messages alone, and of the
+# service with its messages.
+buffa-build.workspace = true
+connectrpc-build.workspace = true
+protox.workspace = true
+
+[lints]
+workspace = true

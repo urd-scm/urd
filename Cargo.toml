@@ -11,14 +11,23 @@ repository = "https://github.com/urd-scm/urd"
 publish = false
 
 [workspace.dependencies]
+axum = { version = "0.8.9", default-features = false }
+base64 = "0.22.1"
 blake3 = "1.8.7"
+buffa = { version = "0.9.2", default-features = false, features = ["std", "json"] }
+buffa-build = "0.9.2"
 clap = { version = "4.6.1", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+connectrpc = { version = "0.10.0", default-features = false, features = ["json"] }
+connectrpc-build = "0.10.0"
 crc32c = "0.6.9"
 getrandom = "0.3.4"
+http = "1.4.0"
+hyper-util = { version = "0.1.20", default-features = false }
 imara-diff = { version = "0.2.0", default-features = false }
 jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 proptest = "1.12.0"
+protox = "0.10.0"
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
 rustix = "1.1.6"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -27,9 +36,11 @@ sha1-checked = { version = "0.10.0", default-features = false }
 sysctl = "0.7.1"
 tokio = { version = "1.54.1", default-features = false }
 toml = { version = "1.1.2", default-features = false, features = ["std", "parse"] }
+tower = { version = "0.5.2", default-features = false }
 turmoil = "0.7.2"
 urd-env = { path = "crates/urd-env" }
 urd-meta = { path = "crates/urd-meta" }
+urd-proto = { path = "crates/urd-proto" }
 urd-segstore = { path = "crates/urd-segstore" }
 urd-store = { path = "crates/urd-store" }
 urd-types = { path = "crates/urd-types" }
