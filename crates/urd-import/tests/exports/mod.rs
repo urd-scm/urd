@@ -476,7 +476,8 @@ pub fn fsck_strict(scratch: &Scratch, repo: &Path) -> bool {
 ///   no other;
 /// - the target holds exactly the objects those reach in `source`, but those the report
 ///   says could not be written, each once in its packs, after those it names;
-/// - the counts of the report are those of the target;
+/// - the counts of the report are those of the target, and each pack it says is there, of
+///   its size, holding as many objects as it says;
 /// - `git fsck --strict` passes in the target where it passes in `source`.
 pub fn check_exact(
     scratch: &Scratch,
@@ -500,6 +501,7 @@ pub fn check_exact(
     }
     for tag in &report.tags {
         assert!(tag.is_exact(), "{tag:?}");
+        assert_eq!(tag.reason, None, "{tag:?}");
         let name = [b"refs/tags/".as_slice(), tag.name.as_str().as_bytes()].concat();
         expected.insert(name, tag.id);
     }
@@ -541,11 +543,36 @@ pub fn check_exact(
     }
     let packs = check_packs(scratch, target, &[]);
     assert_eq!(packs.len(), report.packs.len());
+    let files = pack_dir(target)
+        .into_iter()
+        .filter(|path| path.extension() == Some(OsStr::new("pack")));
+    let held_by: BTreeMap<PathBuf, usize> = files
+        .zip(&packs)
+        .map(|(path, objects)| (path, objects.len()))
+        .collect();
+    for pack in &report.packs {
+        let path = target
+            .join("objects/pack")
+            .join(format!("pack-{}.pack", pack.checksum));
+        assert_eq!(
+            held_by.get(&path).copied(),
+            usize::try_from(pack.objects).ok(),
+            "the objects of {}",
+            path.display()
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            pack.bytes,
+            "the size of {}",
+            path.display()
+        );
+    }
     let count = |kind: Kind| objects.values().filter(|&&k| k == kind).count() as u64;
     assert_eq!(report.written.commits, count(Kind::Commit));
     assert_eq!(report.written.trees, count(Kind::Tree));
     assert_eq!(report.written.blobs, count(Kind::Blob));
     assert_eq!(report.written.tags, count(Kind::Tag));
+    assert_eq!(report.written.total(), objects.len() as u64);
     if report.missing.is_empty() && fsck_strict(scratch, source) {
         assert!(
             fsck_strict(scratch, target),
