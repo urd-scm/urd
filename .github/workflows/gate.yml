@@ -201,12 +201,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build urd, with the system's allocator and with mimalloc
-        run: |
-          cargo build --release --locked --package urd-cli
-          cp target/release/urd target/urd-system
-          cargo build --release --locked --package urd-cli --features mimalloc
-          cp target/release/urd target/urd-mimalloc
+      - run: cargo build --release --locked --package urd-cli
       - name: Room on the larger disk
         run: |
           sudo mkdir -p /mnt/gate
@@ -219,8 +214,7 @@ jobs:
       - name: Measure
         run: |
           set -o pipefail
-          urd="$PWD/target/urd-system"
-          urdm="$PWD/target/urd-mimalloc"
+          urd="$PWD/target/release/urd"
           d=/mnt/gate
           timed() { # name, then the command: its wall time, CPU and peak memory
             local name=$1; shift
@@ -240,13 +234,8 @@ jobs:
           "$urd" init "$d/u" > /dev/null
           timed "urd import git" "$urd" -R "$d/u" import git "$d/git.git"
           timed "urd import git, again" "$urd" -R "$d/u" import git "$d/git.git"
-          "$urdm" init "$d/m" > /dev/null
-          timed "urd import git, mimalloc" "$urdm" -R "$d/m" import git "$d/git.git"
-          rm -rf "$d/m"
-          for which in urd urdm; do
-            timed "$which log --limit 100 main, 20 times" sh -c \
-              "for i in \$(seq 20); do ${!which} -R $d/u log --limit 100 main > /dev/null; done"
-          done
+          timed "urd log --limit 100 main, 20 times" sh -c \
+            "for i in \$(seq 20); do $urd -R $d/u log --limit 100 main > /dev/null; done"
           timed "urd export (stream)" "$urd" -R "$d/u" export --output "$d/s.stream"
           rm -f "$d/s.stream"
           timed "urd export git" "$urd" -R "$d/u" export git "$d/out.git"

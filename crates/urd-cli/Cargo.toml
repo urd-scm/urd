@@ -15,8 +15,6 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 jiff.workspace = true
-# Another allocator, only with the feature `mimalloc`.
-mimalloc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 # `rt-multi-thread` for the import and the export, `macros` for the select of an import
@@ -35,10 +33,6 @@ urd-meta.workspace = true
 urd-text = { path = "../urd-text" }
 urd-types.workspace = true
 urd-wc = { path = "../urd-wc" }
-
-[features]
-# mimalloc in place of the system's allocator, to measure the two against each other.
-mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
 proptest.workspace = true

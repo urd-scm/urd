@@ -17,7 +17,6 @@ crc32c = "0.6.9"
 getrandom = "0.3.4"
 imara-diff = { version = "0.2.0", default-features = false }
 jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
-mimalloc = { version = "0.1.52", default-features = false }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 proptest = "1.12.0"
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
