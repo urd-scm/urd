@@ -273,6 +273,9 @@ pub struct ContentPut {
     /// The bytes, until they are put: none when the content has its info, which says it is
     /// stored.
     bytes: Option<Vec<u8>>,
+    /// A frame of the content as another store holds it, given with it: put with the
+    /// bytes, for a store that keeps such a frame rather than compress the content again.
+    frame: Option<Vec<u8>>,
     info_missing: bool,
     alias_missing: bool,
     /// Another content that the alias of its git id names, as read.
@@ -291,11 +294,28 @@ impl ContentPut {
     /// holds another info for the content; [`ContentError::Record`] if a record does not
     /// decode.
     pub async fn read<B: ObjectBackend>(store: &B, bytes: Vec<u8>) -> Result<Self, ContentError> {
+        Self::read_framed(store, bytes, None).await
+    }
+
+    /// As [`read`](Self::read), for a content given with `frame`, a frame of it as another
+    /// store holds it (see [`urd_types::frame`]): [`put_object`](Self::put_object) gives the
+    /// store both ([`ObjectBackend::put_frame`]), and a store that keeps frames may keep this
+    /// one as it came, once it has checked it, rather than compress the content again.
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Self::read).
+    pub async fn read_framed<B: ObjectBackend>(
+        store: &B,
+        bytes: Vec<u8>,
+        frame: Option<Vec<u8>>,
+    ) -> Result<Self, ContentError> {
         let (id, info) = ContentInfo::of(&bytes);
         let mut put = Self {
             id,
             info,
             bytes: None,
+            frame: None,
             info_missing: false,
             alias_missing: false,
             holder: None,
@@ -303,6 +323,7 @@ impl ContentPut {
         match content_info(store, id).await? {
             None => {
                 put.bytes = Some(bytes);
+                put.frame = frame;
                 put.info_missing = true;
                 put.alias_missing = info.git.is_some();
             }
@@ -345,10 +366,15 @@ impl ContentPut {
     /// [`ContentError::Store`] if the store fails.
     pub async fn put_object<B: ObjectBackend>(&mut self, store: &B) -> Result<(), ContentError> {
         if let Some(bytes) = self.bytes.take() {
-            store
-                .put(ObjectType::Content, self.id.hash(), bytes)
-                .await
-                .map_err(ContentError::Store)?;
+            let put = match self.frame.take() {
+                Some(frame) => {
+                    store
+                        .put_frame(ObjectType::Content, self.id.hash(), bytes, frame)
+                        .await
+                }
+                None => store.put(ObjectType::Content, self.id.hash(), bytes).await,
+            };
+            put.map_err(ContentError::Store)?;
         }
         Ok(())
     }

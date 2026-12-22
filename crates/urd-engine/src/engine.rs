@@ -415,24 +415,20 @@ pub(crate) fn check_ids(count: usize) -> Result<(), Error> {
     Ok(())
 }
 
-impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
-    async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
-        check_ids(ids.len())?;
-        let answers = join_all(ids.iter().map(|id| self.objects.has(id.hash()))).await;
-        answers
-            .into_iter()
-            .map(|answer| answer.map_err(Error::objects))
-            .collect()
-    }
-
-    async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
-        check_call(contents.len(), contents.iter().map(Vec::len))?;
+impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
+    /// Puts `contents`, each with a frame of it if one is given: the work of
+    /// [`RepoApi::put_contents`] and [`RepoApi::put_framed_contents`], once their bounds are
+    /// checked.
+    async fn put_all(
+        &self,
+        contents: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    ) -> Result<Vec<ContentId>, Error> {
         let objects = &self.objects;
         // What the records of each content hold, read at the same time.
         let read = join_all(
             contents
                 .into_iter()
-                .map(|bytes| ContentPut::read(objects, bytes)),
+                .map(|(bytes, frame)| ContentPut::read_framed(objects, bytes, frame)),
         )
         .await;
         let mut puts = read
@@ -461,6 +457,40 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
             .await,
         )?;
         Ok(puts.iter().map(ContentPut::id).collect())
+    }
+}
+
+impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
+    async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        check_ids(ids.len())?;
+        let answers = join_all(ids.iter().map(|id| self.objects.has(id.hash()))).await;
+        answers
+            .into_iter()
+            .map(|answer| answer.map_err(Error::objects))
+            .collect()
+    }
+
+    async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
+        check_call(contents.len(), contents.iter().map(Vec::len))?;
+        self.put_all(contents.into_iter().map(|bytes| (bytes, None)).collect())
+            .await
+    }
+
+    async fn put_framed_contents(
+        &self,
+        contents: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<ContentId>, Error> {
+        check_call(
+            contents.len(),
+            contents.iter().map(|(bytes, _)| bytes.len()),
+        )?;
+        self.put_all(
+            contents
+                .into_iter()
+                .map(|(bytes, frame)| (bytes, Some(frame)))
+                .collect(),
+        )
+        .await
     }
 
     async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {

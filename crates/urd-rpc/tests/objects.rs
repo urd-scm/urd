@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use common::trees::{Made, Shape, Spoil, Tampered, random_tree, whole};
 use common::{Repo, Scratch, Server, content, run};
-use urd_engine::{Error, RepoApi, TransportKind};
+use urd_engine::{Engine, Error, RepoApi, TransportKind};
 use urd_env::{Env, Net, RealEnv};
 use urd_rpc::{MAX_OBJECT_IDS, ObjectsClient, ObjectsError, Part, Protocol, Wrong};
 use urd_store::ObjectBackend;
@@ -527,6 +527,64 @@ fn frames_go_out_as_the_store_holds_them_compressed_or_not() {
         let client = server.client(&env, "mono").objects();
         let parts = all(client.get(&ids).await.unwrap()).await.unwrap();
         assert_eq!(gathered(&parts).0, made.objects);
+        server.stop().await;
+        local.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_content_put_compressed_is_kept_in_the_frame_it_came_in() {
+    run(async {
+        let env = RealEnv::new();
+        let scratch = Scratch::new();
+        let local =
+            urd_local::Local::init(env.clone(), &scratch.dir, urd_local::Options::default())
+                .await
+                .unwrap();
+        let meta = local.meta().clone();
+        let (engine, _) = Engine::init(env.clone(), local.clone(), meta)
+            .await
+            .unwrap();
+        let engine = Arc::new(engine);
+        let server =
+            Server::with_objects(&env, vec![("mono", Arc::clone(&engine), local.clone())]).await;
+        // Compressed at a level the store would not choose: kept, it is these bytes.
+        let content: Vec<u8> = (0..4_000_u64)
+            .flat_map(|n| format!("line {n}: {}\n", n.wrapping_mul(7_919) % 1_009).into_bytes())
+            .collect();
+        let id = ContentId::of(&content);
+        let payload = frame::compress(&content, 19, usize::MAX).unwrap();
+        assert_ne!(
+            Some(&payload),
+            frame::compress(&content, 3, usize::MAX).as_ref(),
+            "the store's own level gives the same bytes: the test proves nothing"
+        );
+        let sent = {
+            let mut out = Vec::new();
+            frame::encode(
+                &Frame {
+                    id: id.hash(),
+                    tag: ObjectType::Content.tag(),
+                    codec: Codec::Zstd,
+                    raw_len: u32::try_from(content.len()).unwrap(),
+                    payload: &payload,
+                },
+                &mut out,
+            )
+            .unwrap();
+            out
+        };
+        let client = server.client(&env, "mono").objects();
+        client.put(vec![sent.clone()]).await.unwrap();
+        assert_eq!(local.frame(id.hash()).await.unwrap(), Some(sent));
+        // With its info and its alias, as a content put through the repository.
+        let info = engine.content_infos(&[id]).await.unwrap()[0].unwrap();
+        assert_eq!(info.size, content.len() as u64);
+        let git = info.git.unwrap();
+        assert_eq!(
+            engine.contents_of_git_blobs(&[git]).await.unwrap(),
+            vec![Some(id)]
+        );
         server.stop().await;
         local.close().await.unwrap();
     });
