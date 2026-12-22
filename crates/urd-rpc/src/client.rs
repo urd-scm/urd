@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use connectrpc::client::{CallOptions, ClientConfig, Http2Connection, SharedHttp2Connection};
 use connectrpc::{ConnectError, Protocol as ConnectProtocol};
-use http::{HeaderMap, Uri};
+use http::header::AUTHORIZATION;
+use http::{HeaderMap, HeaderValue, Uri};
 use hyper_util::rt::TokioIo;
 use urd_derive::{ContentInfo, NoGitTree};
 use urd_engine::{
@@ -107,6 +108,8 @@ pub struct RemoteClient {
     encoding: Encoding,
     timeout: Duration,
     headers: Option<Arc<HeaderHook>>,
+    /// The value of the header `Authorization` of each call.
+    token: Option<HeaderValue>,
 }
 
 impl fmt::Debug for RemoteClient {
@@ -175,6 +178,7 @@ impl RemoteClient {
             encoding: Encoding::default(),
             timeout: DEFAULT_TIMEOUT,
             headers: None,
+            token: None,
         };
         client.rebuild();
         Ok(client)
@@ -211,9 +215,19 @@ impl RemoteClient {
         self
     }
 
-    /// The same client, which sends `token` with each call.
+    /// The same client, which sends `token` with each call, in its header
+    /// `Authorization: Bearer`. A call the server refuses for its token fails with
+    /// [`TransportKind::Unauthenticated`] or [`TransportKind::Denied`].
     #[must_use]
-    pub fn with_token(self, _token: &urd_auth::Token) -> Self {
+    pub fn with_token(mut self, token: &urd_auth::Token) -> Self {
+        // A token is all URL-safe base64, which a header carries as it is. Marked sensitive,
+        // HTTP/2 never keeps it in the table of headers its connection shares.
+        self.token = HeaderValue::try_from(format!("Bearer {}", token.as_str()))
+            .ok()
+            .map(|mut value| {
+                value.set_sensitive(true);
+                value
+            });
         self
     }
 
@@ -234,14 +248,19 @@ impl RemoteClient {
         self.client = pb::RepoClient::new(self.connection.clone(), config);
     }
 
-    /// The options of each call: its headers.
+    /// The options of each call: its headers, and its token.
     fn options(&self) -> CallOptions {
         let options = CallOptions::default().with_max_message_size(MAX_MESSAGE_BYTES);
-        let Some(hook) = &self.headers else {
+        if self.headers.is_none() && self.token.is_none() {
             return options;
-        };
+        }
         let mut headers = HeaderMap::new();
-        hook(&mut headers);
+        if let Some(hook) = &self.headers {
+            hook(&mut headers);
+        }
+        if let Some(token) = &self.token {
+            headers.insert(AUTHORIZATION, token.clone());
+        }
         options.with_headers(
             headers
                 .iter()
