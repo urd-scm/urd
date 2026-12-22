@@ -65,8 +65,8 @@ where
 }
 
 /// The HTTP service of the repositories `resolver` finds, and of their readable views: an
-/// axum router, to which a server adds the layers it needs (authentication, logs, limits of
-/// its own) with [`axum::Router::layer`], before it serves the router with [`serve`].
+/// axum router, to which a server adds the layers it needs (logs, limits of its own) with
+/// [`axum::Router::layer`], before it serves the router with [`serve`].
 ///
 /// It reads every request whose body is at most [`MAX_MESSAGE_BYTES`], so that the largest
 /// call a repository takes, encoded as JSON, reaches it; a repository refuses what is past
