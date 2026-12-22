@@ -1,0 +1,726 @@
+//! Every error a repository gives comes back through a client as itself: each variant of
+//! [`Error`], of its refusals, its failures and its damage, down to each leaf, sent by a
+//! repository that fails every call with it, compares equal, field for field and in its
+//! text, on the client.
+//!
+//! The causes a store gives as opaque errors are made here as the client makes them back
+//! ([`RemoteCause`], and [`io::Error::new`] with a text), so that the errors compare by
+//! their debug form.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
+
+mod common;
+
+use std::convert::Infallible;
+use std::io;
+use std::sync::Arc;
+
+use common::fake::Fails;
+use common::{Server, run};
+use urd_derive::{
+    ContentError, ContentInfo, DeriveError, RecordError, RecordProblem, Refusal as TreeRefusal,
+    What,
+};
+use urd_engine::state::{StateError, StateProblem};
+use urd_engine::{
+    ChangesetRefusal, Damage, Error, Failure, Moves, Oid, Ref, RefName, RefRules, Refusal, RepoApi,
+    SourceId, SourceName, Tag, Transport, TransportKind, Workspace,
+};
+use urd_env::RealEnv;
+use urd_meta::{InvalidTxn, MetaError, Part};
+use urd_rpc::RemoteCause;
+use urd_store::StoreError;
+use urd_types::Hash;
+use urd_types::cbor::DecodeError;
+use urd_types::changeset::ChangesetError;
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
+use urd_types::object::{ObjectError, ObjectType};
+use urd_types::path::{PathError, RepoPath};
+use urd_types::shard::{BuildError, DiffError, LayoutError, ReadError, ShardError, Side};
+
+fn hash(n: u8) -> Hash {
+    Hash::from_bytes([n; 32])
+}
+
+fn changeset(n: u8) -> ChangesetId {
+    ChangesetId::from_hash(hash(n))
+}
+
+fn path(text: &str) -> RepoPath {
+    RepoPath::new(text).unwrap()
+}
+
+fn name(text: &str) -> RefName {
+    RefName::new(text).unwrap()
+}
+
+fn cause(text: &str) -> Arc<RemoteCause> {
+    Arc::new(RemoteCause(text.to_owned()))
+}
+
+/// Every error of decoding CBOR.
+fn cbor() -> Vec<DecodeError> {
+    vec![
+        DecodeError::UnexpectedEnd,
+        DecodeError::TrailingBytes,
+        DecodeError::NonShortest,
+        DecodeError::IndefiniteLength,
+        DecodeError::Reserved,
+        DecodeError::Unsupported,
+        DecodeError::InvalidUtf8,
+        DecodeError::MapKeyNotUnsigned,
+        DecodeError::MapKeyOrder,
+        DecodeError::TooDeep,
+    ]
+}
+
+fn paths() -> Vec<PathError> {
+    vec![
+        PathError::Empty,
+        PathError::TooLong { len: 5000 },
+        PathError::EmptyName { position: 3 },
+        PathError::DotName { position: 4 },
+        PathError::Nul { position: 5 },
+        PathError::Slash { position: 6 },
+        PathError::NameTooLong {
+            position: 7,
+            len: 300,
+        },
+    ]
+}
+
+fn shards() -> Vec<ShardError> {
+    vec![
+        ShardError::Level(9),
+        ShardError::PointerAtLevelZero,
+        ShardError::EntryAboveLevelZero,
+        ShardError::ZeroCount,
+        ShardError::Empty,
+        ShardError::TooFewPointers,
+        ShardError::TooLarge { size: 1 << 20 },
+        ShardError::TooSmall { size: 3 },
+        ShardError::EarlyCut { index: 4 },
+        ShardError::ItemTooLarge { size: 70_000 },
+        ShardError::KeyTooLong { len: 5000 },
+    ]
+}
+
+fn changeset_errors() -> Vec<ChangesetError> {
+    vec![
+        ChangesetError::DuplicateParent(changeset(1)),
+        ChangesetError::PathConflict {
+            path: path("a"),
+            descendant: path("a/b"),
+        },
+        ChangesetError::CopyFromNotParent { path: path("c") },
+        ChangesetError::InlineAndSharded,
+        ChangesetError::InlineTooLarge { size: 99_999 },
+    ]
+}
+
+/// Every object error, each leaf below it included.
+fn objects() -> Vec<ObjectError> {
+    let mut errors = vec![
+        ObjectError::Truncated,
+        ObjectError::WrongType {
+            expected: ObjectType::Tree,
+            found: 0x7f,
+        },
+        ObjectError::UnknownVersion(3),
+        ObjectError::MissingField {
+            what: "tree entry",
+            key: 3,
+        },
+        ObjectError::UnknownField {
+            what: "file change",
+            key: 9,
+        },
+        ObjectError::Malformed("file kind"),
+        ObjectError::NotCanonical,
+    ];
+    errors.extend(cbor().into_iter().map(ObjectError::Cbor));
+    errors.extend(paths().into_iter().map(ObjectError::Path));
+    errors.extend(changeset_errors().into_iter().map(ObjectError::Changeset));
+    errors.extend(shards().into_iter().map(ObjectError::Shard));
+    errors
+}
+
+fn layouts() -> Vec<LayoutError> {
+    vec![
+        LayoutError::Level {
+            expected: 2,
+            found: 1,
+        },
+        LayoutError::FirstKey,
+        LayoutError::Totals,
+        LayoutError::NotClosed,
+        LayoutError::OutOfOrder,
+        LayoutError::Flat,
+        LayoutError::TooFewPointers,
+        LayoutError::Rebuilt,
+    ]
+}
+
+/// Every error of reading a sharded map, each leaf below it included.
+fn reads() -> Vec<ReadError> {
+    let mut errors = vec![
+        ReadError::Missing(hash(2)),
+        ReadError::WrongHash(hash(3)),
+        ReadError::Rebuild(BuildError::OutOfOrder {
+            previous: "b".into(),
+            key: "a".into(),
+        }),
+        ReadError::Rebuild(BuildError::TooDeep),
+    ];
+    errors.extend(objects().into_iter().map(|error| ReadError::Object {
+        hash: hash(4),
+        error,
+    }));
+    errors.extend(layouts().into_iter().map(|error| ReadError::Layout {
+        hash: hash(5),
+        error,
+    }));
+    errors.extend(
+        shards()
+            .into_iter()
+            .map(|error| ReadError::Rebuild(BuildError::Item(error))),
+    );
+    errors.extend(
+        changeset_errors()
+            .into_iter()
+            .map(|error| ReadError::Rebuild(BuildError::Changeset(error))),
+    );
+    errors
+}
+
+fn trees() -> Vec<TreeRefusal> {
+    vec![
+        TreeRefusal::DeleteMissing { path: path("gone") },
+        TreeRefusal::DeleteDirectory { path: path("d") },
+        TreeRefusal::BelowFile {
+            path: path("f/g"),
+            file: path("f"),
+        },
+        TreeRefusal::Nested {
+            path: path("d"),
+            descendant: path("d/e"),
+        },
+    ]
+}
+
+fn changeset_refusals() -> Vec<ChangesetRefusal> {
+    let mut whys = vec![
+        ChangesetRefusal::TooLong { len: 70_000_000 },
+        ChangesetRefusal::UnknownParent(changeset(6)),
+        ChangesetRefusal::Snapshot,
+        ChangesetRefusal::MissingNode(FileChangeListId::from_hash(hash(7))),
+        ChangesetRefusal::MissingContent {
+            path: path("a"),
+            content: ContentId::from_hash(hash(8)),
+        },
+        ChangesetRefusal::WrongSize {
+            path: path("b"),
+            content: ContentId::from_hash(hash(9)),
+            stated: 10,
+            actual: 11,
+        },
+        ChangesetRefusal::CopySource {
+            path: path("c"),
+            from: path("d"),
+            parent: changeset(10),
+        },
+    ];
+    whys.extend(objects().into_iter().map(ChangesetRefusal::Undecodable));
+    whys.extend(reads().into_iter().map(ChangesetRefusal::ChangeList));
+    whys.extend(trees().into_iter().map(ChangesetRefusal::Tree));
+    whys
+}
+
+fn refusals() -> Vec<Refusal> {
+    let mut refusals = vec![
+        Refusal::TooManyItems {
+            count: 1025,
+            max: 1024,
+        },
+        Refusal::TooManyBytes {
+            bytes: 1 << 27,
+            max: 1 << 26,
+        },
+        Refusal::EmptyBatch,
+        Refusal::ZeroLimit,
+        Refusal::UnknownTree {
+            tree: TreeId::from_hash(hash(11)),
+        },
+        Refusal::TooWide {
+            include: 20_000,
+            exclude: 1,
+            max: 16_384,
+        },
+        Refusal::UnknownChangeset(changeset(12)),
+        Refusal::RefClash {
+            name: name("main/x"),
+            other: name("main"),
+        },
+        Refusal::TagClash {
+            name: name("v1"),
+            other: name("v1/rc"),
+        },
+        Refusal::NotForward {
+            name: name("main"),
+            head: changeset(13),
+            to: changeset(14),
+        },
+        Refusal::TagExists {
+            name: name("v2"),
+            there: Box::new(Tag {
+                changeset: changeset(15),
+                annotation: None,
+            }),
+        },
+        Refusal::TagTooLarge {
+            len: 70_000,
+            max: 65_536,
+        },
+        Refusal::SourceDeclared {
+            source: SourceName::new("git").unwrap(),
+            recorded: hash(16),
+        },
+        Refusal::Undeclared {
+            source: SourceName::new("hg").unwrap(),
+        },
+        Refusal::MapUnknown {
+            index: 1,
+            id: SourceId::new(vec![1, 2, 3]).unwrap(),
+            changeset: changeset(17),
+        },
+        Refusal::MapConflict {
+            index: 2,
+            id: SourceId::new(vec![4, 5]).unwrap(),
+            mapped: changeset(18),
+            given: changeset(19),
+        },
+    ];
+    refusals.extend(
+        objects()
+            .into_iter()
+            .enumerate()
+            .map(|(index, error)| Refusal::NotAChangeList { index, error }),
+    );
+    refusals.extend(
+        changeset_refusals()
+            .into_iter()
+            .enumerate()
+            .map(|(index, why)| Refusal::Changeset {
+                index,
+                id: changeset(20),
+                why: Box::new(why),
+            }),
+    );
+    refusals
+}
+
+fn stores() -> Vec<StoreError> {
+    let mut errors = vec![
+        StoreError::WrongId {
+            ty: ObjectType::Content,
+            given: hash(21),
+            actual: hash(22),
+        },
+        StoreError::ObjectTooLong {
+            ty: ObjectType::Changeset,
+            id: hash(23),
+            len: 1 << 27,
+        },
+        StoreError::InvalidKey { len: 0 },
+        StoreError::ValueTooLong {
+            key: b"k".to_vec(),
+            len: 1 << 21,
+        },
+        StoreError::RecordConflict {
+            key: b"r".to_vec(),
+            existing: b"old".to_vec(),
+        },
+        StoreError::TooManyKeys {
+            count: 2000,
+            max: 1024,
+        },
+        StoreError::WrongType {
+            id: hash(24),
+            expected: ObjectType::Tree,
+            found: ObjectType::TreeShard,
+        },
+        StoreError::Failed(cause("the disk is full")),
+    ];
+    errors.extend(objects().into_iter().map(|error| StoreError::Undecodable {
+        id: hash(25),
+        ty: ObjectType::Changeset,
+        error,
+    }));
+    errors
+}
+
+/// Every kind of error of the system that a store of the state may give.
+fn io_kinds() -> Vec<io::ErrorKind> {
+    use io::ErrorKind as K;
+    vec![
+        K::NotFound,
+        K::PermissionDenied,
+        K::ConnectionRefused,
+        K::ConnectionReset,
+        K::ConnectionAborted,
+        K::NotConnected,
+        K::AddrInUse,
+        K::AddrNotAvailable,
+        K::BrokenPipe,
+        K::AlreadyExists,
+        K::WouldBlock,
+        K::InvalidInput,
+        K::InvalidData,
+        K::TimedOut,
+        K::WriteZero,
+        K::Interrupted,
+        K::Unsupported,
+        K::UnexpectedEof,
+        K::OutOfMemory,
+        K::StorageFull,
+        K::ReadOnlyFilesystem,
+        K::QuotaExceeded,
+        K::FileTooLarge,
+        K::ResourceBusy,
+        K::Deadlock,
+        K::HostUnreachable,
+        K::NetworkUnreachable,
+        K::NetworkDown,
+        K::NotADirectory,
+        K::IsADirectory,
+        K::DirectoryNotEmpty,
+        K::StaleNetworkFileHandle,
+        K::TooManyLinks,
+        K::ArgumentListTooLong,
+        K::CrossesDevices,
+        K::ExecutableFileBusy,
+        K::InvalidFilename,
+        K::NotSeekable,
+        K::Other,
+    ]
+}
+
+fn metas() -> Vec<MetaError> {
+    let mut errors = vec![
+        MetaError::Invalid(InvalidTxn::TooManyOps {
+            count: 300,
+            max: 256,
+        }),
+        MetaError::Invalid(InvalidTxn::KeyLength {
+            at: Part::Condition(1),
+            len: 2000,
+            max: 1024,
+        }),
+        MetaError::Invalid(InvalidTxn::KeyLength {
+            at: Part::Write(2),
+            len: 0,
+            max: 1024,
+        }),
+        MetaError::Invalid(InvalidTxn::ValueTooLong {
+            at: 3,
+            len: 1 << 21,
+            max: 1 << 20,
+        }),
+        MetaError::Invalid(InvalidTxn::PrefixTooLong {
+            at: 4,
+            len: 2000,
+            max: 1024,
+        }),
+        MetaError::Invalid(InvalidTxn::TooLarge {
+            bytes: 1 << 25,
+            max: 1 << 24,
+        }),
+        MetaError::Invalid(InvalidTxn::KeyWrittenTwice {
+            first: 0,
+            second: 5,
+        }),
+        MetaError::ReadOnly,
+        MetaError::Corrupt("a page does not read".into()),
+        MetaError::Poisoned,
+        MetaError::Closed,
+        MetaError::RevisionExhausted,
+        MetaError::Internal("a lock was lost".into()),
+    ];
+    errors.extend(
+        io_kinds()
+            .into_iter()
+            .map(|kind| MetaError::Io(Arc::new(io::Error::new(kind, format!("{kind:?} here"))))),
+    );
+    errors
+}
+
+fn state_problems() -> Vec<StateProblem> {
+    let mut problems = vec![
+        StateProblem::NotAMap,
+        StateProblem::UnknownField(1),
+        StateProblem::MissingField(2),
+        StateProblem::Malformed(3),
+        StateProblem::UnknownCause(4),
+        StateProblem::Inconsistent,
+        StateProblem::MissingRule(5),
+        StateProblem::UnknownRule(6),
+        StateProblem::NotCanonical,
+    ];
+    problems.extend(cbor().into_iter().map(StateProblem::Cbor));
+    problems
+}
+
+fn record_problems() -> Vec<RecordProblem> {
+    let mut problems = vec![
+        RecordProblem::NotAMap,
+        RecordProblem::UnknownField(1),
+        RecordProblem::MissingField(2),
+        RecordProblem::Malformed(3),
+        RecordProblem::WrongLength(31),
+    ];
+    problems.extend(cbor().into_iter().map(RecordProblem::Cbor));
+    problems
+}
+
+fn derives() -> Vec<DeriveError> {
+    let whats = [
+        What::Changeset,
+        What::Tree,
+        What::FileChanges,
+        What::Mapping,
+        What::Content,
+        What::GitTreeRecord,
+    ];
+    let mut errors = vec![
+        DeriveError::MissingNamed {
+            id: changeset(26),
+            needed_by: changeset(27),
+        },
+        DeriveError::Conflict {
+            name: "git-tree",
+            version: 1,
+            changeset: changeset(28),
+            stored: b"one".to_vec(),
+            derived: b"two".to_vec(),
+        },
+    ];
+    errors.extend(
+        whats
+            .iter()
+            .map(|&what| DeriveError::Missing { what, id: hash(29) }),
+    );
+    errors.extend(whats.iter().map(|&what| DeriveError::Damaged {
+        what,
+        id: hash(30),
+        cause: cause("the tree does not read"),
+    }));
+    errors.extend(trees().into_iter().map(DeriveError::Refused));
+    errors.extend(stores().into_iter().map(DeriveError::Store));
+    errors
+}
+
+fn contents() -> Vec<ContentError> {
+    let info = |size, git: Option<u8>| ContentInfo {
+        size,
+        git: git.map(|n| Oid::from_sha1([n; 20])),
+    };
+    let mut errors = vec![
+        ContentError::WrongInfo {
+            content: ContentId::from_hash(hash(31)),
+            stored: info(3, None),
+            actual: info(4, Some(1)),
+        },
+        ContentError::WrongBytes {
+            content: ContentId::from_hash(hash(32)),
+            found: ContentId::from_hash(hash(33)),
+        },
+        ContentError::GitCollision {
+            blob: Oid::from_sha1([2; 20]),
+            holder: ContentId::from_hash(hash(34)),
+            content: ContentId::from_hash(hash(35)),
+        },
+    ];
+    errors.extend(record_problems().into_iter().map(|problem| {
+        ContentError::Record(RecordError {
+            key: b"info".to_vec(),
+            problem,
+        })
+    }));
+    errors.extend(stores().into_iter().map(ContentError::Store));
+    errors
+}
+
+fn damages() -> Vec<Damage> {
+    let mut damages = vec![
+        Damage::IndexKey { key: b"i".to_vec() },
+        Damage::NameKey { key: b"n".to_vec() },
+        Damage::Directory { key: b"d".to_vec() },
+        Damage::MapKey { key: b"m".to_vec() },
+    ];
+    damages.extend(state_problems().into_iter().map(|problem| {
+        Damage::State(StateError {
+            key: b"ws/default".to_vec(),
+            problem,
+        })
+    }));
+    damages.extend(derives().into_iter().map(Damage::Derived));
+    damages.extend(reads().into_iter().map(|error| Damage::Tree {
+        root: TreeId::from_hash(hash(36)),
+        error,
+    }));
+    damages.extend(reads().into_iter().map(|error| Damage::ChangeList {
+        top: FileChangeListId::from_hash(hash(37)),
+        error,
+    }));
+    damages.extend(contents().into_iter().map(Damage::Content));
+    damages.extend(stores().into_iter().map(Damage::Objects));
+    damages.extend(metas().into_iter().map(Damage::Meta));
+    for (before, after) in [
+        (None, None),
+        (Some(TreeId::from_hash(hash(38))), None),
+        (None, Some(TreeId::from_hash(hash(39)))),
+    ] {
+        for side in [Side::Before, Side::After] {
+            damages.push(Damage::Diff {
+                before,
+                after,
+                error: DiffError::<Infallible>::Read {
+                    side,
+                    error: ReadError::Missing(hash(40)),
+                },
+            });
+        }
+        damages.extend(paths().into_iter().map(|error| Damage::Diff {
+            before,
+            after,
+            error: DiffError::Path(error),
+        }));
+    }
+    damages
+}
+
+/// Every error a repository gives.
+fn catalogue() -> Vec<Error> {
+    let mut errors = vec![
+        Error::Unknown(changeset(41)),
+        Error::Moved { now: None },
+        Error::Moved {
+            now: Some(Workspace {
+                head: Some(changeset(42)),
+                version: 7,
+            }),
+        },
+        Error::Moved {
+            now: Some(Workspace {
+                head: None,
+                version: 1,
+            }),
+        },
+        Error::RefMoved { now: None },
+        Error::RefMoved {
+            now: Some(Ref {
+                head: changeset(43),
+                rules: RefRules {
+                    moves: Moves::Anywhere,
+                },
+                version: 3,
+            }),
+        },
+    ];
+    errors.extend(refusals().into_iter().map(Error::Refused));
+    errors.extend(
+        stores()
+            .into_iter()
+            .map(|error| Error::Failed(Failure::Objects(error))),
+    );
+    errors.extend(
+        metas()
+            .into_iter()
+            .map(|error| Error::Failed(Failure::Meta(error))),
+    );
+    errors.extend(
+        damages()
+            .into_iter()
+            .map(|damage| Error::Damaged(Box::new(damage))),
+    );
+    errors
+}
+
+#[test]
+fn every_error_of_a_repository_comes_back_as_itself() {
+    let errors = catalogue();
+    assert!(errors.len() > 500, "{} errors", errors.len());
+    run(async {
+        let env = RealEnv::new();
+        let repos: Vec<(String, Arc<Fails>)> = errors
+            .iter()
+            .enumerate()
+            .map(|(i, error)| (format!("r{i}"), Arc::new(Fails::new(error.clone()))))
+            .collect();
+        let server = Server::start(
+            &env,
+            repos
+                .iter()
+                .map(|(name, repo)| (name.as_str(), Arc::clone(repo)))
+                .collect(),
+        )
+        .await;
+        for (i, error) in errors.iter().enumerate() {
+            let client = server.client(&env, &format!("r{i}"));
+            let answer = client.reference(&name("main")).await.unwrap_err();
+            assert_eq!(format!("{answer:?}"), format!("{error:?}"));
+            assert_eq!(answer.to_string(), error.to_string());
+            assert_eq!(answer.is_retry(), error.is_retry(), "{error:?}");
+        }
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_repository_the_server_does_not_have_is_a_failure_of_transport() {
+    run(async {
+        let env = RealEnv::new();
+        let server = Server::start(
+            &env,
+            vec![("mono", Arc::new(Fails::new(Error::Unknown(changeset(1)))))],
+        )
+        .await;
+        for missing in ["other", "mono/deeper", "mon"] {
+            let answer = server.client(&env, missing).reference(&name("main")).await;
+            match answer {
+                Err(Error::Transport(Transport {
+                    kind: TransportKind::NoRepository,
+                    ..
+                })) => {}
+                other => panic!("{missing}: {other:?}"),
+            }
+        }
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_failure_of_the_network_behind_a_server_is_not_its_repository_s_answer() {
+    run(async {
+        let env = RealEnv::new();
+        let behind = Error::Transport(Transport {
+            kind: TransportKind::Broken,
+            detail: "reset".into(),
+        });
+        let server = Server::start(&env, vec![("mono", Arc::new(Fails::new(behind)))]).await;
+        let answer = server.client(&env, "mono").reference(&name("main")).await;
+        match answer {
+            Err(Error::Transport(Transport {
+                kind: TransportKind::Rejected,
+                detail,
+            })) => assert!(detail.contains("reset"), "{detail}"),
+            other => panic!("{other:?}"),
+        }
+        server.stop().await;
+    });
+}

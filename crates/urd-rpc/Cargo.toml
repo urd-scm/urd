@@ -1,0 +1,42 @@
+[package]
+name = "urd-rpc"
+description = "A repository over the network: a server for any repository's interface, and a client that is one, over Connect, gRPC and gRPC-Web."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The router the service is mounted on, and the place for the layers of a server.
+axum.workspace = true
+# The detail of an error, which Connect carries in base64.
+base64.workspace = true
+# The encoding of the messages.
+buffa.workspace = true
+# Connect, gRPC and gRPC-Web: the server's handling of a call, and the client's.
+connectrpc = { workspace = true, features = ["client", "server"] }
+http.workspace = true
+# The adapter from a stream of the environment to what the client's HTTP/2 reads.
+hyper-util = { workspace = true, features = ["tokio"] }
+# Timeouts on every call, and the tasks of the connections.
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+# The connector the client opens its connections with.
+tower = { workspace = true, features = ["util"] }
+urd-derive = { path = "../urd-derive" }
+urd-engine = { path = "../urd-engine" }
+urd-env.workspace = true
+urd-meta.workspace = true
+urd-proto = { workspace = true, features = ["client"] }
+urd-store.workspace = true
+urd-types.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+urd-git = { path = "../urd-git" }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+urd-env = { workspace = true, features = ["sim"] }
+
+[lints]
+workspace = true
