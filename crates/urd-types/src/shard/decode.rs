@@ -129,7 +129,7 @@ pub(crate) fn decode<M: Map>(
     let count = sizes.len();
     match role {
         Role::Root { .. } if count < 2 => return Err(ShardError::TooFewPointers.into()),
-        Role::Root { entries_size } if entries_size <= params.limit as u64 => {
+        Role::Root { entries_size } if entries_size <= params.flat as u64 => {
             return Err(ShardError::TooSmall { size: entries_size }.into());
         }
         Role::Node if count == 0 => return Err(ShardError::Empty.into()),
@@ -139,31 +139,19 @@ pub(crate) fn decode<M: Map>(
         return Err(ShardError::TooLarge { size }.into());
     }
     let mut tested = Vec::new();
-    let closed = role != Role::Flat && {
-        tested.reserve_exact(count);
-        let cut = match &node {
-            Node::Entries(entries) => {
-                let keys = entries.iter().map(|(key, _)| M::key_bytes(key));
-                cuts(
-                    params,
-                    0,
-                    keys.zip(sizes.iter().copied()),
-                    Some(&mut tested),
-                )?
-            }
-            Node::Pointers(level, pointers) => {
-                let keys = pointers
-                    .iter()
-                    .map(|pointer| M::key_bytes(M::first(pointer)));
-                let items = keys.zip(sizes.iter().copied());
-                cuts(params, level.get(), items, Some(&mut tested))?
-            }
-        };
-        match cut {
+    // Past the flat limit, a flat map is one node of the rule: no cut before its last item
+    // either. It is not cut, so what the hash test said of its items is not kept.
+    let checked = role != Role::Flat || size > params.flat;
+    let closed = checked && {
+        let record = (role != Role::Flat).then(|| {
+            tested.reserve_exact(count);
+            &mut tested
+        });
+        match node_cut(&node, &sizes, params, record)? {
             Some(index) if index + 1 < count => {
                 return Err(ShardError::EarlyCut { index }.into());
             }
-            cut => cut.is_some(),
+            cut => role != Role::Flat && cut.is_some(),
         }
     };
     if let Node::Entries(entries) = &node {
@@ -177,6 +165,29 @@ pub(crate) fn decode<M: Map>(
         items,
         tested,
     })
+}
+
+/// The position of the first item of `node` at which the cut rule ends it, its items having
+/// the sizes `sizes`, if any; what the hash test said of each item tested goes to `tested`.
+fn node_cut<M: Map>(
+    node: &Node<M>,
+    sizes: &[usize],
+    params: Params,
+    tested: Option<&mut Vec<Option<bool>>>,
+) -> Result<Option<usize>, ShardError> {
+    let sizes = sizes.iter().copied();
+    match node {
+        Node::Entries(entries) => {
+            let keys = entries.iter().map(|(key, _)| M::key_bytes(key));
+            cuts(params, 0, keys.zip(sizes), tested)
+        }
+        Node::Pointers(level, pointers) => {
+            let keys = pointers
+                .iter()
+                .map(|pointer| M::key_bytes(M::first(pointer)));
+            cuts(params, level.get(), keys.zip(sizes), tested)
+        }
+    }
 }
 
 /// The position of the first item at which the cut rule ends a node of `level` that starts

@@ -56,7 +56,7 @@ pub(crate) fn read_object<R: FnMut(Hash) -> Option<Vec<u8>>>(
 
 /// Reads and decodes the object a root id names. If the map is never flat, checks what the
 /// root of a tree shows alone, since a node of the same type may break it: that the root has
-/// a level and two pointers, which carry more than the limit of entries.
+/// a level and two pointers, which carry more than the flat limit of entries.
 pub(crate) async fn load_root<M: Map, F: Fetch>(
     params: Params,
     root: Hash,
@@ -80,7 +80,7 @@ pub(crate) async fn load_root_decoded<M: Map, F: Fetch>(
         Node::Pointers(_, pointers) if !M::FLAT_ROOT && pointers.len() < 2 => {
             wrong(LayoutError::TooFewPointers)
         }
-        Node::Pointers(..) if !M::FLAT_ROOT && decoded.entries_size <= params.limit as u64 => {
+        Node::Pointers(..) if !M::FLAT_ROOT && decoded.entries_size <= params.flat as u64 => {
             wrong(LayoutError::Flat)
         }
         Node::Entries(_) | Node::Pointers(..) => Ok((bytes, decoded)),
@@ -391,7 +391,9 @@ impl<M: Map, F: Fetch> AsyncWalk<M, F> {
                 // The flat rule needs no check here. Each pointer read was checked to carry the
                 // size of its node, which a node of level 0 measures and a node above sums from
                 // its pointers: so the root's pointers carry the size of all the entries, and a
-                // sharded root that carries at most the limit was refused.
+                // sharded root that carries at most the flat limit was refused. And the first
+                // node of level 0 was checked to be closed, not being the last: the rule makes
+                // two nodes of the entries at least.
                 None => return Ok(None),
                 Some(Frame::Entries(entries)) => match entries.next() {
                     Some((key, value)) => Step::Give(key, value),

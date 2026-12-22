@@ -1,14 +1,15 @@
 //! Building a sharded map from its entries, given in order.
 //!
 //! The builder runs the cut rule on every level at once, as the entries come. While the
-//! entries fit in [`LIMIT`](super::LIMIT) they are only kept: the map may turn out flat. Past
-//! it, they go to level 0, and each node that ends there becomes a pointer of level 1, and so
-//! on up.
+//! entries fit in the flat limit they are only kept: the map may turn out flat. Past it, they
+//! go to level 0, and each node that ends there becomes a pointer of level 1, and so on up.
 //!
 //! A node that ends is not stored at once: if no item follows on its level, it is the only
 //! node of the level, and so the root, stored with the root's type. It is stored as a shard
 //! when the next item of its level arrives. So each level keeps at most two nodes in memory,
 //! the closed one and the open one, and the memory of a build is in proportion to its depth.
+//! A tree whose level 0 is one node, with nothing above it, is flat: that node, written with
+//! the root's type at level 0, is the flat tree.
 //!
 //! An update also gives the builder whole nodes of an old layout, by the pointer to each
 //! ([`Builder::push_node`]): it keeps one, unread, where it is the node a build of its entries
@@ -352,12 +353,14 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
         Ok(size)
     }
 
-    /// If the entries kept flat are too large for one object, cuts them from the first.
+    /// If the entries kept flat pass the flat limit, cuts them from the first. (A tree past it
+    /// that the rule makes one node of is flat all the same: the root is then that node, see
+    /// [`top`](Self::top).)
     fn overflow(&mut self) -> Result<(), BuildError> {
         if self
             .flat
             .as_ref()
-            .is_none_or(|flat| flat.bytes.len() <= self.params.limit)
+            .is_none_or(|flat| flat.bytes.len() <= self.params.flat)
         {
             return Ok(());
         }
@@ -510,7 +513,17 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
     /// Ends every level, from level 0 up, until one above level 0 is a single node: the
     /// root. Levels with no node are passed: an update that kept a node whole and removed
     /// everything else has none below it. `None` if the build holds no node at all.
+    ///
+    /// For a map whose root may be flat (a tree), a level 0 of one node with nothing above it
+    /// is the root too: the map is flat, and that node, with the root's type at level 0, is
+    /// its flat root.
     fn top(&mut self) -> Result<Option<Top<K>>, BuildError> {
+        let alone = M::FLAT_ROOT
+            && self
+                .levels
+                .iter()
+                .skip(1)
+                .all(|above| !above.stored && above.closed.is_none() && above.open.is_none());
         // Each level above 0 has fewer nodes than the one below (see the rule), so this ends,
         // at the latest when `push_item` refuses a level past 255.
         let mut level = 0;
@@ -519,7 +532,7 @@ impl<M: Map, S: FnMut(NewObject), K: Kept<M>> Builder<M, S, K> {
             // all its nodes are below kept ones.
             let closed = current.closed.take();
             let open = current.open.take().map(Closed::Made);
-            let single = level > 0 && !current.stored;
+            let single = (level > 0 || alone) && !current.stored;
             match (closed, open) {
                 (Some(node), None) | (None, Some(node)) if single => {
                     let number = current.cutter.level();
@@ -557,7 +570,7 @@ impl<M: Map, S: FnMut(NewObject)> Builder<M, S> {
         let built = match self.top()? {
             Some(Top::Made(root)) => Built::Sharded(root),
             Some(Top::Kept(never)) => match never {},
-            // Past the limit, the entries fill two nodes of level 0 at least.
+            // Past the flat limit, the entries fill one node of level 0 at least.
             None => Built::Flat {
                 entries: Vec::new(),
                 bytes: Vec::new(),
