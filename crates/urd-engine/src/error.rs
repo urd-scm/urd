@@ -31,6 +31,9 @@ use crate::{Ref, RefName, SourceId, SourceName, Tag, Workspace};
 ///   safe (every write can be sent twice).
 /// - [`Damaged`](Self::Damaged): something stored is wrong, or missing though it must be
 ///   there. A retry will not help.
+/// - [`Transport`](Self::Transport): the repository is across a network, and the call did
+///   not reach it, or its answer did not come back whole. No store failed; an engine in
+///   the caller's process never gives it.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -56,6 +59,8 @@ pub enum Error {
     Failed(Failure),
     /// Something stored is wrong: see [`Damage`]. Boxed, as it is rare and large.
     Damaged(Box<Damage>),
+    /// The network between the caller and the repository failed: see [`Transport`].
+    Transport(Transport),
 }
 
 /// Why a call breaks a rule of the interface.
@@ -332,6 +337,41 @@ pub enum Damage {
     },
 }
 
+/// A call to a repository across a network that did not reach it, or whose answer did not
+/// come back whole: what a client of a server gives where an engine would answer. No store
+/// failed, and nothing says whether the call happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transport {
+    /// What failed.
+    pub kind: TransportKind,
+    /// What the network, or the server, said: for a person, not to act on.
+    pub detail: String,
+}
+
+/// What failed between a client and a server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TransportKind {
+    /// No connection could be made: nothing listens, the host is unknown or unreachable.
+    /// The call did not happen.
+    Unreachable,
+    /// The connection broke during the call: reset, closed, or the server went away. The
+    /// call may or may not have happened.
+    Broken,
+    /// No answer came in time. The call may or may not have happened.
+    TimedOut,
+    /// The answer is not one the call can have: bytes that do not decode, a value of the
+    /// wrong shape, an error the call can't give. A server of another version, or not a
+    /// repository's server at all.
+    Malformed,
+    /// The server has no repository of the name asked for.
+    NoRepository,
+    /// The server refused the call before a repository saw it, for a reason of its own: a
+    /// request it could not read, a protocol it does not speak, a failure of the server
+    /// itself. The detail gives the server's code and words.
+    Rejected,
+}
+
 /// Why [`Engine::init`](crate::Engine::init) or [`Engine::open`](crate::Engine::open)
 /// failed.
 #[derive(Clone, Debug)]
@@ -352,9 +392,14 @@ pub enum OpenError {
 }
 
 impl Error {
-    /// Whether the error says a store failed or is busy, and the call is worth a retry.
+    /// Whether the error says a store failed or is busy, or that the network failed on the
+    /// way, and the call is worth a retry.
     pub fn is_retry(&self) -> bool {
-        matches!(self, Self::Failed(_))
+        match self {
+            Self::Failed(_) => true,
+            Self::Transport(transport) => transport.kind.is_retry(),
+            _ => false,
+        }
     }
 
     /// The damage `damage`.
@@ -450,6 +495,7 @@ impl fmt::Display for Error {
             ),
             Self::Failed(failure) => failure.fmt(f),
             Self::Damaged(damage) => write!(f, "the repository is damaged: {damage}"),
+            Self::Transport(transport) => transport.fmt(f),
         }
     }
 }
@@ -460,6 +506,7 @@ impl StdError for Error {
             Self::Refused(refusal) => Some(refusal),
             Self::Failed(failure) => Some(failure),
             Self::Damaged(damage) => Some(&**damage),
+            Self::Transport(transport) => Some(transport),
             Self::Unknown(_) | Self::Moved { .. } | Self::RefMoved { .. } => None,
         }
     }
@@ -689,6 +736,43 @@ impl fmt::Display for Tree {
     }
 }
 
+impl TransportKind {
+    /// Whether a call that failed so is worth sending again: the network may do better the
+    /// next time, and every write can be sent twice. An answer that does not read, or a
+    /// refusal of the server, comes back the same.
+    pub const fn is_retry(self) -> bool {
+        match self {
+            Self::Unreachable | Self::Broken | Self::TimedOut => true,
+            Self::Malformed | Self::NoRepository | Self::Rejected => false,
+        }
+    }
+}
+
+impl fmt::Display for TransportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unreachable => "the server can't be reached",
+            Self::Broken => "the connection to the server broke",
+            Self::TimedOut => "the server did not answer in time",
+            Self::Malformed => "the server's answer does not read",
+            Self::NoRepository => "the server has no such repository",
+            Self::Rejected => "the server refused the call",
+        })
+    }
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.detail.is_empty() {
+            self.kind.fmt(f)
+        } else {
+            write!(f, "{}: {}", self.kind, self.detail)
+        }
+    }
+}
+
+impl StdError for Transport {}
+
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -709,5 +793,58 @@ impl StdError for OpenError {
             Self::Failed(error) => Some(error),
             Self::NotInitialised | Self::UnknownFormat { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Transport, TransportKind};
+
+    /// The failure of the network of kind `kind`, with `detail`.
+    fn transport(kind: TransportKind, detail: &str) -> Error {
+        Error::Transport(Transport {
+            kind,
+            detail: detail.to_owned(),
+        })
+    }
+
+    #[test]
+    fn a_call_that_may_succeed_the_next_time_is_worth_a_retry() {
+        for kind in [
+            TransportKind::Unreachable,
+            TransportKind::Broken,
+            TransportKind::TimedOut,
+        ] {
+            assert!(transport(kind, "").is_retry(), "{kind:?}");
+        }
+        for kind in [
+            TransportKind::Malformed,
+            TransportKind::NoRepository,
+            TransportKind::Rejected,
+        ] {
+            assert!(!transport(kind, "").is_retry(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_text_says_what_failed_then_what_the_network_said() {
+        assert_eq!(
+            transport(TransportKind::Broken, "connection reset").to_string(),
+            "the connection to the server broke: connection reset"
+        );
+        assert_eq!(
+            transport(TransportKind::NoRepository, "").to_string(),
+            "the server has no such repository"
+        );
+    }
+
+    #[test]
+    fn the_failure_of_the_network_is_the_source() {
+        let error = transport(TransportKind::TimedOut, "after 60s");
+        let source = std::error::Error::source(&error).map(ToString::to_string);
+        assert_eq!(
+            source.as_deref(),
+            Some("the server did not answer in time: after 60s")
+        );
     }
 }

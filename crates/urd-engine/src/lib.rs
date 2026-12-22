@@ -391,7 +391,9 @@ pub use api::{
 #[cfg(feature = "bugs")]
 pub use bug::Bug;
 pub use engine::{Engine, GIT_CACHE_BYTES, Initialised};
-pub use error::{ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal};
+pub use error::{
+    ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal, Transport, TransportKind,
+};
 pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,
     InvalidWorkspaceName, RefName, SourceId, SourceIdPrefix, SourceName, WorkspaceName,
