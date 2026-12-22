@@ -867,10 +867,17 @@ fn check_length(ty: ObjectType, id: Hash, bytes: &[u8]) -> Result<(), StoreError
     Ok(())
 }
 
-impl<E: Env> ObjectBackend for Local<E> {
-    /// Checks the length of the object, then stores it in the store of objects, which
-    /// checks its id before anything reaches the disk, and answers once it is durable there.
-    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+impl<E: Env> Local<E> {
+    /// Checks the length of the object, then stores it in the store of objects, given with
+    /// `frame` if it came in one, which checks its id before anything reaches the disk, and
+    /// answers once it is durable there.
+    async fn put_object(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+        frame: Option<Vec<u8>>,
+    ) -> Result<Put, StoreError> {
         check_length(ty, id, &bytes)?;
         self.check_writable()?;
         let stores = &self.inner.stores;
@@ -885,7 +892,11 @@ impl<E: Env> ObjectBackend for Local<E> {
             None
         };
         putting.passed();
-        match stores.objects.put(id, ty.tag(), &bytes).await {
+        let put = match frame {
+            Some(frame) => stores.objects.put_frame(id, ty.tag(), &bytes, frame).await,
+            None => stores.objects.put(id, ty.tag(), &bytes).await,
+        };
+        match put {
             Ok(urd_segstore::Put::Stored) => Ok(Put::Stored),
             Ok(urd_segstore::Put::AlreadyPresent) => Ok(Put::AlreadyThere),
             // The refusals of the contract, as every store gives them.
@@ -899,6 +910,26 @@ impl<E: Env> ObjectBackend for Local<E> {
             }),
             Err(error) => Err(objects_failed(error)),
         }
+    }
+}
+
+impl<E: Env> ObjectBackend for Local<E> {
+    /// Checks the length of the object, then stores it in the store of objects, which
+    /// checks its id before anything reaches the disk, and answers once it is durable there.
+    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+        self.put_object(ty, id, bytes, None).await
+    }
+
+    /// As a put, but the store of objects keeps `frame` as it came if it is a compressed
+    /// frame of the object that saves bytes: see [`SegStore::put_frame`].
+    async fn put_frame(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+        frame: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        self.put_object(ty, id, bytes, Some(frame)).await
     }
 
     async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
