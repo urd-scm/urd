@@ -70,8 +70,7 @@ pub struct Limits {
     /// Calls in flight on one connection.
     pub calls_per_connection: u32,
     /// Bytes of requests being read, in all: a request counts for the length it declares,
-    /// or for the most a request may be when it declares none, from its start to the end
-    /// of its call.
+    /// or for the bytes of it read so far when it declares none, until the end of its call.
     pub request_bytes: u64,
     /// The longest a call may take, from its start, its request read included.
     pub call_time: Duration,

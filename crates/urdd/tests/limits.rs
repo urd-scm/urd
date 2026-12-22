@@ -4,7 +4,8 @@
 //! repository as a call that failed may.
 //!
 //! Calls are held in flight by requests that declare a body and never send it: the server
-//! takes their permits when it reads their headers, and waits for the rest.
+//! takes their permits when it reads their headers, and waits for the rest. A request that
+//! declares no length counts for the bytes of it read so far.
 
 #![allow(
     clippy::unwrap_used,
@@ -291,6 +292,148 @@ fn a_call_cut_midway_leaves_the_repository_as_a_failed_call_may() {
             if answer.is_ok() { "answered" } else { "cut" },
             ids.len()
         );
+        server.stop().await;
+    });
+}
+
+/// A request to `server` of a body of unknown length, sent in chunks: its head, and no
+/// chunk yet. Its token is good, so that the server goes on to read its body.
+async fn chunked(server: &Running) -> tokio::net::TcpStream {
+    let mut stream = RealEnv::new()
+        .net()
+        .connect("127.0.0.1", server.port)
+        .await
+        .unwrap();
+    let head = format!(
+        "POST /mono/urd.repo.v1.Repo/HasContents HTTP/1.1\r\nhost: x\r\n\
+         authorization: Bearer {}\r\n\
+         content-type: application/proto\r\ntransfer-encoding: chunked\r\n\
+         connection: close\r\n\r\n",
+        server.token.as_str()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream
+}
+
+/// A request to `server` of a body of unknown length, of which `bytes` are sent, and no
+/// more: a call in flight that holds the bytes read of it.
+async fn holding(server: &Running, bytes: usize) -> tokio::net::TcpStream {
+    let mut stream = chunked(server).await;
+    for chunk in vec![0x55; bytes].chunks(64 << 10) {
+        let head = format!("{:x}\r\n", chunk.len());
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(chunk).await.unwrap();
+        stream.write_all(b"\r\n").await.unwrap();
+    }
+    stream
+}
+
+/// The answer on `stream`, read until the server closes it or [`HANG`] passes.
+async fn answer(stream: &mut tokio::net::TcpStream) -> String {
+    let mut answer = Vec::new();
+    let _ = tokio::time::timeout(
+        HANG,
+        tokio::io::AsyncReadExt::read_to_end(stream, &mut answer),
+    )
+    .await;
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[test]
+fn many_calls_that_declare_no_length_are_served_side_by_side() {
+    run(async {
+        // Room for three requests of the most a server reads, and no more.
+        let (_scratch, _dir, server) = served(Limits {
+            request_bytes: 3 * urd_rpc::MAX_MESSAGE_BYTES as u64,
+            ..Limits::default()
+        })
+        .await;
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            held.push(chunked(&server).await);
+        }
+        // All in flight at once: a call that declares a length still gets in.
+        let repo = server.client("mono");
+        repo.has_contents(&[ContentId::of(b"x")]).await.unwrap();
+        // Each ends its body, a request that asks after one content, and is answered.
+        let request = {
+            let id = ContentId::of(b"x");
+            let mut message = vec![0x0a, 32];
+            message.extend_from_slice(id.hash().as_bytes());
+            message
+        };
+        for stream in &mut held {
+            let chunk = format!("{:x}\r\n", request.len());
+            stream.write_all(chunk.as_bytes()).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            stream.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        }
+        for stream in &mut held {
+            let answer = answer(stream).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        }
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_call_that_declares_no_length_is_refused_once_its_bytes_pass_the_limit() {
+    run(async {
+        let (_scratch, _dir, server) = served(Limits {
+            request_bytes: 1 << 20,
+            ..Limits::default()
+        })
+        .await;
+        // The bytes read of a body count while its call is in flight: three quarters of
+        // the limit sent, a request of 600 KiB does not fit, a small one does.
+        let repo = server.client("mono");
+        let large = || repo.put_contents(vec![vec![7; 600 << 10]]);
+        repo.has_contents(&[]).await.unwrap();
+        let mut held = holding(&server, 768 << 10).await;
+        let deadline = tokio::time::Instant::now() + HANG;
+        loop {
+            if matches!(large().await, Err(error) if exhausted(&error)) {
+                break;
+            }
+            // The large call came before the held body was read: if the held one was
+            // refused while the large one held its bytes, it is sent again.
+            let mut byte = [0];
+            let answered = tokio::time::timeout(
+                Duration::from_millis(20),
+                tokio::io::AsyncReadExt::read(&mut held, &mut byte),
+            )
+            .await;
+            if answered.is_ok() {
+                held = holding(&server, 768 << 10).await;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a large request refused: not within {HANG:?}"
+            );
+        }
+        repo.has_contents(&[ContentId::of(b"x")]).await.unwrap();
+        drop(held);
+        let _taken = until("the bytes taken again", large, Result::is_ok).await;
+
+        let mut stream = chunked(&server).await;
+        // Two MiB, in chunks of 64 KiB: the server stops reading past its MiB. Writes may
+        // fail once it has answered and closed.
+        let chunk = vec![0x55; 64 << 10];
+        for _ in 0..32 {
+            let size = format!("{:x}\r\n", chunk.len());
+            if stream.write_all(size.as_bytes()).await.is_err()
+                || stream.write_all(&chunk).await.is_err()
+                || stream.write_all(b"\r\n").await.is_err()
+            {
+                break;
+            }
+        }
+        let _ = stream.write_all(b"0\r\n\r\n").await;
+        let answer = answer(&mut stream).await;
+        assert!(answer.starts_with("HTTP/1.1 429"), "{answer}");
+        assert!(answer.contains("resource_exhausted"), "{answer}");
+        // Its bytes came back.
+        let _taken = until("the bytes taken again", large, Result::is_ok).await;
         server.stop().await;
     });
 }
