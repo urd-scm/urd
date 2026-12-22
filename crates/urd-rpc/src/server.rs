@@ -1,8 +1,9 @@
 //! The server: any repository's interface, offered over HTTP to Connect, gRPC and gRPC-Web
-//! clients.
+//! clients, with its readable views beside it ([`crate::view`]).
 //!
 //! The repository a call is for is the start of the path of its URL: a call of the method
-//! `Method` of the repository `mono` posts to `/mono/urd.repo.v1.Repo/Method`. A
+//! `Method` of the repository `mono` posts to `/mono/urd.repo.v1.Repo/Method`, or to
+//! `/mono/urd.view.v1.View/Method` for a view. A
 //! [`Resolve`] finds each repository by that name; a name it does not know is answered
 //! with Connect's `not_found`, without the detail a repository's error carries.
 //!
@@ -20,8 +21,8 @@ use std::time::Duration;
 
 use connectrpc::server::{ConnectionConfig, ConnectionInfo, serve_connection};
 use connectrpc::{
-    ConnectError, ConnectRpcService, DeadlinePolicy, Interceptor, Limits, RequestContext, Response,
-    ServiceRequest, ServiceResult,
+    Chain, ConnectError, ConnectRpcService, DeadlinePolicy, Interceptor, Limits, RequestContext,
+    Response, ServiceRequest, ServiceResult,
 };
 use http::Request;
 use http::uri::{PathAndQuery, Uri};
@@ -31,6 +32,7 @@ use urd_engine::state::{encode_tag, tag_key};
 use urd_engine::{Error, RepoApi};
 use urd_env::Listener;
 use urd_proto::v1 as pb;
+use urd_proto::view::v1 as pv;
 
 use crate::MAX_MESSAGE_BYTES;
 use crate::errors::to_connect;
@@ -58,9 +60,9 @@ where
     }
 }
 
-/// The HTTP service of the repositories `resolver` finds: an axum router, to which a
-/// server adds the layers it needs (authentication, logs, limits of its own) with
-/// [`axum::Router::layer`], before it serves the router with [`serve`].
+/// The HTTP service of the repositories `resolver` finds, and of their readable views: an
+/// axum router, to which a server adds the layers it needs (authentication, logs, limits of
+/// its own) with [`axum::Router::layer`], before it serves the router with [`serve`].
 ///
 /// It reads every request whose body is at most [`MAX_MESSAGE_BYTES`], so that the largest
 /// call a repository takes, encoded as JSON, reaches it; a repository refuses what is past
@@ -75,8 +77,12 @@ pub fn router_with<R: Resolve>(resolver: R, options: &ServiceOptions) -> axum::R
     let limits = Limits::default()
         .with_max_message_size(MAX_MESSAGE_BYTES)
         .with_max_request_body_size(MAX_MESSAGE_BYTES);
-    let mut service =
-        ConnectRpcService::new(pb::RepoServer::new(Handlers { resolver })).with_limits(limits);
+    let handlers = Arc::new(Handlers { resolver });
+    let services = Chain(
+        pb::RepoServer::from_arc(Arc::clone(&handlers)),
+        pv::ViewServer::from_arc(handlers),
+    );
+    let mut service = ConnectRpcService::new(services).with_limits(limits);
     if let Some(limit) = options.time_limit {
         service = service.with_deadline_policy(
             DeadlinePolicy::new()
@@ -217,11 +223,14 @@ where
 }
 
 /// The name of the repository in the path of `uri`, and the path and query without it;
-/// none for a path that does not name the service.
+/// none for a path that names neither service.
 fn split_path(uri: &Uri) -> Option<(String, PathAndQuery)> {
     let path = uri.path();
-    let service = format!("/{}/", urd_proto::SERVICE);
-    let at = path.find(&service)?;
+    // The first service the path names ends the repository's name.
+    let at = [urd_proto::SERVICE, urd_proto::VIEW_SERVICE]
+        .iter()
+        .filter_map(|service| path.find(&format!("/{service}/")))
+        .min()?;
     let name = path.get(1..at).unwrap_or_default().to_owned();
     let rest = match uri.query() {
         Some(query) => format!("{}?{query}", &path[at..]),
@@ -230,15 +239,15 @@ fn split_path(uri: &Uri) -> Option<(String, PathAndQuery)> {
     Some((name, PathAndQuery::from_str(&rest).ok()?))
 }
 
-/// The handlers of the service: each reads its request, asks the repository, and writes
-/// its answer.
-struct Handlers<R> {
+/// The handlers of the two services: each reads its request, asks the repository, and
+/// writes its answer.
+pub(crate) struct Handlers<R> {
     resolver: R,
 }
 
 impl<R: Resolve> Handlers<R> {
     /// The repository a call is for.
-    fn repo(&self, ctx: &RequestContext) -> Result<Arc<R::Repo>, ConnectError> {
+    pub(crate) fn repo(&self, ctx: &RequestContext) -> Result<Arc<R::Repo>, ConnectError> {
         let name = ctx
             .extensions()
             .get::<RepoName>()

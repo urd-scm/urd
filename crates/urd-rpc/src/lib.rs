@@ -23,6 +23,14 @@
 //! Connect code for its class; the client gives back the error itself. An answer the client
 //! can't read, or whose code does not go with its error, is a failure of the network.
 //!
+//! # Readable views
+//!
+//! Beside it, the same server offers `urd.view.v1.View`, read only, at the same paths
+//! (`/mono/urd.view.v1.View/Diff`): changesets and history decoded, diffs of files with
+//! their hunks, revisions resolved, in plain messages, for tools that don't read Urd's
+//! encodings (a forge in another language). What it answers is computed by `urd-view`, as
+//! the command line computes it.
+//!
 //! # Connections
 //!
 //! Both sides reach the network through the environment ([`urd_env::Env::net`]): a server
@@ -36,11 +44,13 @@
 mod client;
 mod errors;
 mod server;
+mod view;
 mod wire;
 
 pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
 pub use errors::RemoteCause;
 pub use server::{Resolve, ServiceOptions, router, router_with, serve};
+pub use view::DEFAULT_PAGE;
 
 /// The most bytes a server reads of a request, and a client of an answer: twice the most
 /// bytes of a call of a repository ([`MAX_CALL_BYTES`](urd_engine::MAX_CALL_BYTES)), and
