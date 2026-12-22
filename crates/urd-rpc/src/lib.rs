@@ -40,7 +40,7 @@ mod wire;
 
 pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
 pub use errors::RemoteCause;
-pub use server::{Resolve, router, serve};
+pub use server::{Resolve, ServiceOptions, router, router_with, serve};
 
 /// The most bytes a server reads of a request, and a client of an answer: twice the most
 /// bytes of a call of a repository ([`MAX_CALL_BYTES`](urd_engine::MAX_CALL_BYTES)), and

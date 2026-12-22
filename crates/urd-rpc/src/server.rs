@@ -20,8 +20,8 @@ use std::time::Duration;
 
 use connectrpc::server::{ConnectionConfig, ConnectionInfo, serve_connection};
 use connectrpc::{
-    ConnectError, ConnectRpcService, Limits, RequestContext, Response, ServiceRequest,
-    ServiceResult,
+    ConnectError, ConnectRpcService, DeadlinePolicy, Interceptor, Limits, RequestContext, Response,
+    ServiceRequest, ServiceResult,
 };
 use http::Request;
 use http::uri::{PathAndQuery, Uri};
@@ -66,12 +66,69 @@ where
 /// call a repository takes, encoded as JSON, reaches it; a repository refuses what is past
 /// its own bounds, as it would in the caller's process.
 pub fn router<R: Resolve>(resolver: R) -> axum::Router {
+    router_with(resolver, &ServiceOptions::default())
+}
+
+/// As [`router`], with what a server adds to each call of the service: see
+/// [`ServiceOptions`].
+pub fn router_with<R: Resolve>(resolver: R, options: &ServiceOptions) -> axum::Router {
     let limits = Limits::default()
         .with_max_message_size(MAX_MESSAGE_BYTES)
         .with_max_request_body_size(MAX_MESSAGE_BYTES);
-    let service =
+    let mut service =
         ConnectRpcService::new(pb::RepoServer::new(Handlers { resolver })).with_limits(limits);
+    if let Some(limit) = options.time_limit {
+        service = service.with_deadline_policy(
+            DeadlinePolicy::new()
+                .with_max(limit)
+                .with_default_timeout(limit),
+        );
+    }
+    for interceptor in &options.interceptors {
+        service = service.with_interceptor_arc(Arc::clone(interceptor));
+    }
     axum::Router::new().fallback_service(Named { inner: service })
+}
+
+/// What a server adds to each call of the service of its repositories, past what a
+/// [`router`] does.
+///
+/// - **Interceptors**, which see each call in their order: the first before its body is
+///   read, from its headers and the extensions of its request, where it can refuse it with
+///   the error the client gets, in the call's protocol; then around the call. The name of
+///   the repository is out of the path by then: the URL a call came with is that of the
+///   service alone.
+/// - **A time limit**: a call that takes longer, its request read included, is cut, and
+///   fails with `deadline_exceeded`. A client that asks for less time gets less.
+#[derive(Clone, Default)]
+pub struct ServiceOptions {
+    interceptors: Vec<Arc<dyn Interceptor>>,
+    time_limit: Option<Duration>,
+}
+
+impl ServiceOptions {
+    /// The same options, with `interceptor` after the others.
+    #[must_use]
+    pub fn with_interceptor(mut self, interceptor: Arc<dyn Interceptor>) -> Self {
+        self.interceptors.push(interceptor);
+        self
+    }
+
+    /// The same options, with every call cut at `limit`.
+    #[must_use]
+    pub fn with_time_limit(mut self, limit: Duration) -> Self {
+        self.time_limit = Some(limit);
+        self
+    }
+}
+
+impl std::fmt::Debug for ServiceOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceOptions")
+            .field("interceptors", &self.interceptors.len())
+            .field("time_limit", &self.time_limit)
+            .finish()
+    }
 }
 
 /// Serves `router` on each connection `listener` accepts, until `shutdown` resolves; then
