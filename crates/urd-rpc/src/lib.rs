@@ -47,6 +47,11 @@
 //! with the environment's network. So the same code runs over the real network and in the
 //! simulation.
 //!
+//! A client of an `https` URL speaks TLS over that connection, and checks the server's
+//! certificate against the system's roots of trust, or against roots it is given
+//! ([`RemoteClient::with_roots`]); a client of an `http` URL speaks plain text, which a
+//! caller keeps for servers on the loopback.
+//!
 //! # Tokens
 //!
 //! A server that takes calls from others checks a token on every call, before its body is
@@ -72,8 +77,8 @@ pub use auth::{CLASSES, Guard, class};
 pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
 pub use errors::RemoteCause;
 pub use objects::{
-    Answer, BadAnswer, Fetched, MAX_EXPANDED, MAX_OBJECT_IDS, Object, ObjectStore, ObjectsClient,
-    ObjectsError, PART_BYTES, Part, Trees, Wrong,
+    Answer, BadAnswer, FetchProgress, Fetched, MAX_EXPANDED, MAX_OBJECT_IDS, Object, ObjectStore,
+    ObjectsClient, ObjectsError, PART_BYTES, Part, Trees, Wrong,
 };
 pub use server::{Resolve, ServiceOptions, router, router_with, serve};
 pub use view::DEFAULT_PAGE;

@@ -18,7 +18,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use connectrpc::client::{CallOptions, ClientConfig, Http2Connection, SharedHttp2Connection};
@@ -26,6 +26,8 @@ use connectrpc::{ConnectError, Protocol as ConnectProtocol};
 use http::header::AUTHORIZATION;
 use http::{HeaderMap, HeaderValue, Uri};
 use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use tokio_rustls::TlsConnector;
 use urd_derive::{ContentInfo, NoGitTree};
 use urd_engine::{
     ChangesPage, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing, MAX_BATCH,
@@ -95,6 +97,84 @@ impl fmt::Display for InvalidUrl {
 
 impl std::error::Error for InvalidUrl {}
 
+/// A stream a connection runs over: plain, or inside TLS.
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Io for T {}
+
+/// The roots of trust a client checks a server's certificate against.
+enum Roots {
+    /// The system's, read at the first connection.
+    System,
+    /// These alone.
+    Given(rustls::RootCertStore),
+}
+
+/// TLS for the connections of a client of an `https` URL: the server's name, and the
+/// connector, made at the first connection from the roots.
+struct Tls {
+    name: ServerName<'static>,
+    /// The roots, until the connector is made of them.
+    roots: std::sync::Mutex<Option<Roots>>,
+    connector: OnceLock<Result<TlsConnector, String>>,
+}
+
+impl Tls {
+    /// `stream`, inside TLS to the server, its certificate checked.
+    async fn connect<S>(&self, stream: S) -> io::Result<tokio_rustls::client::TlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let connector = self
+            .connector
+            .get_or_init(|| {
+                let roots = self
+                    .roots
+                    .lock()
+                    .ok()
+                    .and_then(|mut roots| roots.take())
+                    .unwrap_or(Roots::System);
+                tls_connector(roots)
+            })
+            .clone()
+            .map_err(io::Error::other)?;
+        connector.connect(self.name.clone(), stream).await
+    }
+}
+
+/// A connector of TLS that checks certificates against `roots` and offers HTTP/2 alone, as
+/// the client speaks it; or why there is none.
+fn tls_connector(roots: Roots) -> Result<TlsConnector, String> {
+    let roots = match roots {
+        Roots::Given(roots) => roots,
+        Roots::System => {
+            let found = rustls_native_certs::load_native_certs();
+            let mut roots = rustls::RootCertStore::empty();
+            let (_, ignored) = roots.add_parsable_certificates(found.certs);
+            if roots.is_empty() {
+                let why = found
+                    .errors
+                    .first()
+                    .map_or_else(|| "none found".to_owned(), ToString::to_string);
+                return Err(format!(
+                    "no roots of trust to check the server's certificate against: {why} \
+                     ({ignored} could not be read)"
+                ));
+            }
+            roots
+        }
+    };
+    #[allow(deprecated, reason = "the provider the workspace builds rustls with")]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
 /// A repository on a server, reached through the network of an environment.
 #[derive(Clone)]
 pub struct RemoteClient {
@@ -124,13 +204,40 @@ impl fmt::Debug for RemoteClient {
 }
 
 impl RemoteClient {
-    /// The repository at `url`, such as `http://host:7700/mono`: the server's address, then
-    /// the repository's name, which may hold slashes. Nothing is sent until the first call.
+    /// The repository at `url`, such as `https://host/mono` or `http://127.0.0.1:7700/mono`:
+    /// the server's address, then the repository's name, which may hold slashes. Nothing is
+    /// sent until the first call.
+    ///
+    /// An `https` URL is reached over TLS, offering HTTP/2, and the server's certificate is
+    /// checked against the system's roots of trust, read at the first connection: that read
+    /// is the one this client makes outside its environment. An `http` URL is reached as it
+    /// is, in plain text: which hosts a caller lets it reach so is the caller's choice.
     ///
     /// # Errors
     ///
-    /// [`InvalidUrl`] if `url` is not an `http` URL with a host and a repository's name.
+    /// [`InvalidUrl`] if `url` is not an `http` or `https` URL with a host and a
+    /// repository's name.
     pub fn new<E: Env>(env: &E, url: &str) -> Result<Self, InvalidUrl> {
+        Self::build(env, url, Roots::System)
+    }
+
+    /// The repository at `url`, as [`new`](Self::new) gives it, whose server's certificate
+    /// is checked against `roots` alone, in place of the system's: an authority of one's
+    /// own, or of a test.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    pub fn with_roots<E: Env>(
+        env: &E,
+        url: &str,
+        roots: rustls::RootCertStore,
+    ) -> Result<Self, InvalidUrl> {
+        Self::build(env, url, Roots::Given(roots))
+    }
+
+    /// The client of the repository at `url`, its certificates checked against `roots`.
+    fn build<E: Env>(env: &E, url: &str, roots: Roots) -> Result<Self, InvalidUrl> {
         let invalid = |why| InvalidUrl {
             url: url.to_owned(),
             why,
@@ -139,30 +246,51 @@ impl RemoteClient {
             .trim_end_matches('/')
             .parse()
             .map_err(|_| invalid("not a URL"))?;
-        if uri.scheme_str() != Some("http") {
-            return Err(invalid("only http URLs are served"));
-        }
+        let tls = match uri.scheme_str() {
+            Some("http") => false,
+            Some("https") => true,
+            _ => return Err(invalid("only http and https URLs are served")),
+        };
         let host = uri.host().ok_or_else(|| invalid("no host"))?;
-        let port = uri.port_u16().unwrap_or(80);
+        let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
         if uri.path().trim_matches('/').is_empty() {
             return Err(invalid("no repository's name"));
         }
         if uri.query().is_some() {
             return Err(invalid("a query"));
         }
-        let authority: Uri = format!("http://{}", uri.authority().map_or(host, |a| a.as_str()))
-            .parse()
-            .map_err(|_| invalid("not a URL"))?;
+        let scheme = if tls { "https" } else { "http" };
+        let authority: Uri = format!(
+            "{scheme}://{}",
+            uri.authority().map_or(host, |a| a.as_str())
+        )
+        .parse()
+        .map_err(|_| invalid("not a URL"))?;
         let net = env.net().clone();
         let dial = host
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_owned();
+        let tls = if tls {
+            let name = ServerName::try_from(dial.clone()).map_err(|_| invalid("not a host"))?;
+            Some(Arc::new(Tls {
+                name,
+                roots: std::sync::Mutex::new(Some(roots)),
+                connector: OnceLock::new(),
+            }))
+        } else {
+            None
+        };
         let connector = tower::service_fn(move |_: Uri| {
             let net = net.clone();
             let dial = dial.clone();
+            let tls = tls.clone();
             async move {
                 let stream = net.connect(&dial, port).await?;
+                let stream: Box<dyn Io> = match tls {
+                    None => Box::new(stream),
+                    Some(tls) => Box::new(tls.connect(stream).await?),
+                };
                 Ok::<_, io::Error>(TokioIo::new(stream))
             }
         });

@@ -29,7 +29,7 @@ use urd_engine::{Engine, Initialised};
 use urd_env::sim::Sim;
 use urd_env::{Env, Net, RealEnv};
 use urd_meta::MemMeta;
-use urd_rpc::{Fetched, ObjectsError, RemoteClient, Trees, Wrong};
+use urd_rpc::{FetchProgress, Fetched, ObjectsError, RemoteClient, Trees, Wrong};
 use urd_store::{Fault, Faulty, MemObjects, ObjectBackend};
 use urd_types::Hash;
 use urd_types::frame::{self, Codec};
@@ -86,7 +86,17 @@ fn a_random_tree_fetched_through_one_expansion_or_level_by_level_gives_the_same_
             let mut stores = Vec::new();
             for trees in [Trees::Expand, Trees::Levels, Trees::Auto] {
                 let store = MemObjects::new();
-                let fetched = client.fetch(made.root, &store, trees).await.unwrap();
+                let progress = FetchProgress::default();
+                let fetched = client
+                    .fetch_with_progress(made.root, &store, trees, &progress)
+                    .await
+                    .unwrap();
+                // What it counted as it went is what it fetched.
+                assert_eq!(
+                    (progress.objects(), progress.bytes()),
+                    (fetched.trees + fetched.contents, fetched.bytes),
+                    "{trees:?}"
+                );
                 let (_, all) = held(&store, &made).await;
                 assert!(all, "seed {seed}, {trees:?}: not every object fetched");
                 // Nothing more than the tree.
