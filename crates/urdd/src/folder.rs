@@ -2,7 +2,7 @@
 //!
 //! | Name | What it is |
 //! |---|---|
-//! | `urdd.toml` | the configuration (see [`config`](crate::config)); a folder without it is none |
+//! | `urdd.toml` | the configuration (see [`crate::config`]); a folder without it is none |
 //! | `lock` | the folder's lock: a server holds it alone for as long as it serves the folder, and a command that makes a repository without a server holds it while it does |
 //! | `serving` | the addresses of the server that holds the folder, for the commands that ask it to make or list repositories |
 //! | `tmp/` | repositories being made, moved into `repos/` once whole |
