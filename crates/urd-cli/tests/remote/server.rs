@@ -1,0 +1,166 @@
+//! A server of repositories, `urdd`, in the test's process: on the loopback over the real
+//! disk and network, or as a host of a simulation.
+
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helpers, each test uses a part of them, and they may panic on bad fixtures"
+)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+use urd_auth::{Op, Repos, Token};
+use urd_env::{Env, Listener, Net, RealEnv};
+use urd_rpc::RemoteClient;
+use urdd::{Config, Options, Server, admin, folder, tokens};
+
+/// The repository every test publishes to and clones from.
+pub const REPO: &str = "mono";
+
+/// A data folder of one repository, [`REPO`], made at `dir` on `env`'s disk; a folder
+/// there already is taken as it is.
+pub async fn data_folder<E: Env>(env: &E, dir: &Path) {
+    match folder::init(env, dir, &Config::default()).await {
+        Ok(()) | Err(urdd::FolderError::Exists { .. }) => {}
+        Err(error) => panic!("can't make the data folder: {error}"),
+    }
+    match admin::create(env, dir, REPO).await {
+        Ok(_) | Err(urdd::CommandError::Create(urdd::CreateError::Exists { .. })) => {}
+        Err(error) => panic!("can't make the repository: {error}"),
+    }
+}
+
+/// A token of the data folder at `dir`, for `op` on every repository, for a day.
+pub async fn token<E: Env>(env: &E, dir: &Path, op: Op) -> Token {
+    tokens::mint(env, dir, "ada", &Repos::All, op, Duration::from_hours(24))
+        .await
+        .unwrap()
+}
+
+/// A server of a data folder on the loopback of the real network, until it is stopped or
+/// dropped.
+pub struct Running {
+    /// The port it serves on.
+    pub port: u16,
+    /// The data folder.
+    pub dir: PathBuf,
+    /// A token that writes every repository.
+    pub write: Token,
+    /// A token that only reads.
+    pub read: Token,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<Result<(), urdd::ServeError>>>,
+}
+
+impl Running {
+    /// Makes a data folder of [`REPO`] in `dir`, and serves it on free ports of the loopback.
+    /// Runs on the current runtime, which must be able to run it while the test waits.
+    pub async fn start(dir: &Path) -> Self {
+        let env = RealEnv::new();
+        data_folder(&env, dir).await;
+        let write = token(&env, dir, Op::Write).await;
+        let read = token(&env, dir, Op::Read).await;
+        let server = Server::open(env.clone(), dir, Options::default())
+            .await
+            .unwrap();
+        let listener = env.net().bind(0).await.unwrap();
+        let admin = env.net().bind(0).await.unwrap();
+        let port = listener.local_port().unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(server.run(listener, admin, async move {
+            drop(stopped.await);
+        }));
+        Self {
+            port,
+            dir: dir.to_path_buf(),
+            write,
+            read,
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+
+    /// The URL of [`REPO`].
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/{REPO}", self.port)
+    }
+
+    /// A client of [`REPO`], with the token that writes.
+    pub fn client(&self) -> RemoteClient {
+        RemoteClient::new(&RealEnv::new(), &self.url())
+            .unwrap()
+            .with_token(&self.write)
+    }
+
+    /// Stops the server, and waits for its stop to end.
+    pub async fn stop(mut self) {
+        self.stop.take().unwrap().send(()).ok();
+        self.task.take().unwrap().await.unwrap().unwrap();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+    }
+}
+
+/// The name of the server's host in a simulation.
+pub const HOST: &str = "server";
+
+/// The port the server serves on in a simulation.
+pub const PORT: u16 = 7700;
+
+/// The port of its admin service in a simulation.
+pub const ADMIN_PORT: u16 = 7701;
+
+/// The URL of [`REPO`] in a simulation.
+pub fn sim_url() -> String {
+    format!("http://{HOST}:{PORT}/{REPO}")
+}
+
+/// What the server's host of a simulation shares with the test: the tokens it minted.
+#[derive(Clone, Default)]
+pub struct Minted(Arc<Mutex<Option<(Token, Token)>>>);
+
+impl Minted {
+    /// The tokens that write and that read, once the server minted them.
+    pub async fn wait(&self) -> (Token, Token) {
+        loop {
+            if let Some(tokens) = self.0.lock().unwrap().clone() {
+                return tokens;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
+/// The software of the server's host of a simulation, at each boot: makes the data folder
+/// and its repository the first time, mints the tokens once, and serves until the host
+/// stops.
+pub async fn sim_server<E: Env>(env: E, minted: Minted) -> std::io::Result<()> {
+    let dir = PathBuf::from("/data");
+    data_folder(&env, &dir).await;
+    let none = minted.0.lock().unwrap().is_none();
+    if none {
+        let write = token(&env, &dir, Op::Write).await;
+        let read = token(&env, &dir, Op::Read).await;
+        *minted.0.lock().unwrap() = Some((write, read));
+    }
+    let server = Server::open(env.clone(), &dir, Options::default())
+        .await
+        .map_err(std::io::Error::other)?;
+    let listener = env.net().bind(PORT).await?;
+    let admin = env.net().bind(ADMIN_PORT).await?;
+    server
+        .run(listener, admin, std::future::pending())
+        .await
+        .map_err(std::io::Error::other)
+}

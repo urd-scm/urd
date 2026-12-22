@@ -43,10 +43,14 @@ axum.workspace = true
 base64.workspace = true
 proptest.workspace = true
 tower = { workspace = true, features = ["util"] }
+# The tokens a server mints, which the commands of a remote repository send.
+urd-auth = { path = "../urd-auth" }
 urd-env = { workspace = true, features = ["sim"] }
 urd-graph = { path = "../urd-graph" }
 urd-rpc = { path = "../urd-rpc" }
 urd-store.workspace = true
+# A server of repositories in the test's process, to publish to and clone from.
+urdd = { path = "../urdd" }
 
 [lints]
 workspace = true

@@ -1,0 +1,15 @@
+//! Repositories on a server: published, cloned, and worked on through it.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests may panic on bad fixtures"
+)]
+
+#[path = "../support/mod.rs"]
+mod support;
+
+mod common;
+mod exit;
+mod server;
