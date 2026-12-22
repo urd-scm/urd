@@ -1,0 +1,192 @@
+//! A repository that fails every call with the error it is given: what a test of the
+//! errors, and of a server that takes its time, serves.
+
+use std::time::Duration;
+
+use urd_derive::{ContentInfo, NoGitTree};
+use urd_engine::{
+    ChangesPage, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing, Oid, Ref,
+    RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag,
+    TagChangesetsPage, TagsPage, Workspace, WorkspaceName,
+};
+use urd_types::Hash;
+use urd_types::changeset::Changeset;
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
+use urd_types::path::{Name, RepoPath};
+use urd_types::tree::Entry;
+
+/// A repository that fails every call with one error, after a delay.
+pub struct Fails {
+    error: Error,
+    delay: Duration,
+}
+
+impl Fails {
+    /// A repository that fails every call with `error` at once.
+    pub fn new(error: Error) -> Self {
+        Self::slow(error, Duration::ZERO)
+    }
+
+    /// A repository that fails every call with `error`, `delay` after it came.
+    pub fn slow(error: Error, delay: Duration) -> Self {
+        Self { error, delay }
+    }
+
+    async fn fail<T>(&self) -> Result<T, Error> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        Err(self.error.clone())
+    }
+}
+
+impl RepoApi for Fails {
+    async fn has_contents(&self, _: &[ContentId]) -> Result<Vec<bool>, Error> {
+        self.fail().await
+    }
+    async fn put_contents(&self, _: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
+        self.fail().await
+    }
+    async fn put_change_lists(&self, _: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
+        self.fail().await
+    }
+    async fn read_content(&self, _: ContentId) -> Result<Option<Vec<u8>>, Error> {
+        self.fail().await
+    }
+    async fn content_infos(&self, _: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
+        self.fail().await
+    }
+    async fn contents_of_git_blobs(&self, _: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
+        self.fail().await
+    }
+    async fn workspace(&self, _: &WorkspaceName) -> Result<Option<Workspace>, Error> {
+        self.fail().await
+    }
+    async fn create_changesets(
+        &self,
+        _: &WorkspaceName,
+        _: Vec<Vec<u8>>,
+        _: u64,
+    ) -> Result<Created, Error> {
+        self.fail().await
+    }
+    async fn put_changesets(&self, _: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
+        self.fail().await
+    }
+    async fn reference(&self, _: &RefName) -> Result<Option<Ref>, Error> {
+        self.fail().await
+    }
+    async fn refs(&self, _: Option<&RefName>, _: usize) -> Result<RefsPage, Error> {
+        self.fail().await
+    }
+    async fn make_ref(&self, _: &RefName, _: ChangesetId, _: RefRules) -> Result<Ref, Error> {
+        self.fail().await
+    }
+    async fn move_ref(&self, _: &RefName, _: ChangesetId, _: u64) -> Result<Ref, Error> {
+        self.fail().await
+    }
+    async fn tag(&self, _: &RefName) -> Result<Option<Tag>, Error> {
+        self.fail().await
+    }
+    async fn tags(&self, _: Option<&RefName>, _: usize) -> Result<TagsPage, Error> {
+        self.fail().await
+    }
+    async fn tag_changesets(
+        &self,
+        _: Option<&RefName>,
+        _: usize,
+    ) -> Result<TagChangesetsPage, Error> {
+        self.fail().await
+    }
+    async fn make_tag(&self, _: &RefName, _: Tag) -> Result<(), Error> {
+        self.fail().await
+    }
+    async fn declare_source(&self, _: &SourceName, _: Hash) -> Result<(), Error> {
+        self.fail().await
+    }
+    async fn declaration(&self, _: &SourceName) -> Result<Option<Hash>, Error> {
+        self.fail().await
+    }
+    async fn map_ids(&self, _: &SourceName, _: Vec<(SourceId, ChangesetId)>) -> Result<(), Error> {
+        self.fail().await
+    }
+    async fn mapped_ids(
+        &self,
+        _: &SourceName,
+        _: &[SourceId],
+    ) -> Result<Vec<Option<ChangesetId>>, Error> {
+        self.fail().await
+    }
+    async fn find_mapped_ids(
+        &self,
+        _: &SourceName,
+        _: &SourceIdPrefix,
+    ) -> Result<FoundMapped, Error> {
+        self.fail().await
+    }
+    async fn changesets(&self, _: &[ChangesetId]) -> Result<Vec<Option<Changeset>>, Error> {
+        self.fail().await
+    }
+    async fn entry(&self, _: ChangesetId, _: &RepoPath) -> Result<Option<Entry>, Error> {
+        self.fail().await
+    }
+    async fn list_dir(
+        &self,
+        _: ChangesetId,
+        _: Option<&RepoPath>,
+        _: Option<&Name>,
+        _: usize,
+    ) -> Result<Listing, Error> {
+        self.fail().await
+    }
+    async fn root_tree(&self, _: ChangesetId) -> Result<TreeId, Error> {
+        self.fail().await
+    }
+    async fn git_tree(&self, _: ChangesetId) -> Result<Result<Oid, NoGitTree>, Error> {
+        self.fail().await
+    }
+    async fn list_tree(&self, _: TreeId, _: Option<&Name>, _: usize) -> Result<Listing, Error> {
+        self.fail().await
+    }
+    async fn find_changesets(&self, _: &IdPrefix) -> Result<Found, Error> {
+        self.fail().await
+    }
+    async fn history(
+        &self,
+        _: &[ChangesetId],
+        _: &[ChangesetId],
+        _: usize,
+    ) -> Result<HistoryPage, Error> {
+        self.fail().await
+    }
+    async fn is_ancestor(&self, _: ChangesetId, _: ChangesetId) -> Result<bool, Error> {
+        self.fail().await
+    }
+    async fn merge_bases(&self, _: ChangesetId, _: ChangesetId) -> Result<Vec<ChangesetId>, Error> {
+        self.fail().await
+    }
+    async fn first_parent_ancestor(
+        &self,
+        _: ChangesetId,
+        _: u64,
+    ) -> Result<Option<ChangesetId>, Error> {
+        self.fail().await
+    }
+    async fn file_changes(
+        &self,
+        _: ChangesetId,
+        _: Option<&RepoPath>,
+        _: usize,
+    ) -> Result<ChangesPage, Error> {
+        self.fail().await
+    }
+    async fn changed_files(
+        &self,
+        _: Option<ChangesetId>,
+        _: Option<ChangesetId>,
+        _: Option<&RepoPath>,
+        _: usize,
+    ) -> Result<FilesPage, Error> {
+        self.fail().await
+    }
+}

@@ -1,0 +1,800 @@
+//! The server: any repository's interface, offered over HTTP to Connect, gRPC and gRPC-Web
+//! clients.
+//!
+//! The repository a call is for is the start of the path of its URL: a call of the method
+//! `Method` of the repository `mono` posts to `/mono/urd.repo.v1.Repo/Method`. A
+//! [`Resolve`] finds each repository by that name; a name it does not know is answered
+//! with Connect's `not_found`, without the detail a repository's error carries.
+//!
+//! The server trusts nothing a client sends. Every value is read as the interface's types
+//! read it ([`crate::wire`]), and a request that does not read is refused with
+//! `invalid_argument` before any repository sees it. What reads is handed to the
+//! repository, which checks everything else as it does for a caller in its process.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use connectrpc::server::{ConnectionConfig, ConnectionInfo, serve_connection};
+use connectrpc::{
+    ConnectError, ConnectRpcService, Limits, RequestContext, Response, ServiceRequest,
+    ServiceResult,
+};
+use http::Request;
+use http::uri::{PathAndQuery, Uri};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use urd_engine::state::{encode_tag, tag_key};
+use urd_engine::{Error, RepoApi};
+use urd_env::Listener;
+use urd_proto::v1 as pb;
+
+use crate::MAX_MESSAGE_BYTES;
+use crate::errors::to_connect;
+use crate::wire::{self, Bad, id, id_bytes, ids, ids_bytes, size};
+
+/// What finds the repositories a server serves, by the names their URLs give.
+pub trait Resolve: Send + Sync + 'static {
+    /// The repositories it finds.
+    type Repo: RepoApi + 'static;
+
+    /// The repository named `name`, if there is one. The name is the path of the URL
+    /// before the service, without its leading slash: it may hold slashes of its own.
+    fn resolve(&self, name: &str) -> Option<Arc<Self::Repo>>;
+}
+
+impl<A, F> Resolve for F
+where
+    A: RepoApi + 'static,
+    F: Fn(&str) -> Option<Arc<A>> + Send + Sync + 'static,
+{
+    type Repo = A;
+
+    fn resolve(&self, name: &str) -> Option<Arc<A>> {
+        self(name)
+    }
+}
+
+/// The HTTP service of the repositories `resolver` finds: an axum router, to which a
+/// server adds the layers it needs (authentication, logs, limits of its own) with
+/// [`axum::Router::layer`], before it serves the router with [`serve`].
+///
+/// It reads every request whose body is at most [`MAX_MESSAGE_BYTES`], so that the largest
+/// call a repository takes, encoded as JSON, reaches it; a repository refuses what is past
+/// its own bounds, as it would in the caller's process.
+pub fn router<R: Resolve>(resolver: R) -> axum::Router {
+    let limits = Limits::default()
+        .with_max_message_size(MAX_MESSAGE_BYTES)
+        .with_max_request_body_size(MAX_MESSAGE_BYTES);
+    let service =
+        ConnectRpcService::new(pb::RepoServer::new(Handlers { resolver })).with_limits(limits);
+    axum::Router::new().fallback_service(Named { inner: service })
+}
+
+/// Serves `router` on each connection `listener` accepts, until `shutdown` resolves; then
+/// lets the calls under way finish, and returns.
+///
+/// The listener comes from the environment's network, so a server runs the same over the
+/// real network and in a simulation. A connection that fails is closed alone; a failure to
+/// accept one does not stop the server.
+pub async fn serve<L: Listener>(
+    listener: L,
+    router: axum::Router,
+    shutdown: impl Future<Output = ()> + Send,
+) {
+    // Closed when the server stops: each connection waits on it to wind down, as a
+    // semaphore that never gives a permit wakes every waiter once closed.
+    let stop = Arc::new(Semaphore::new(0));
+    let mut connections = JoinSet::new();
+    let config = ConnectionConfig::new();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    let stop = Arc::clone(&stop);
+                    connections.spawn(serve_connection(
+                        stream,
+                        ConnectionInfo::new().with_peer_addr(peer),
+                        router.clone(),
+                        config.clone(),
+                        async move {
+                            // Never a permit: this returns once the semaphore is closed.
+                            drop(stop.acquire().await);
+                        },
+                    ));
+                }
+                // A failure that may repeat at once, as when the process has no file
+                // left: a pause keeps the loop from spinning.
+                Err(_) => tokio::time::sleep(ACCEPT_PAUSE).await,
+            },
+        }
+    }
+    stop.close();
+    while connections.join_next().await.is_some() {}
+}
+
+/// How long the server waits after a failure to accept a connection.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(50);
+
+/// The name of the repository a call is for, as the path of its URL gives it.
+#[derive(Clone, Debug)]
+struct RepoName(String);
+
+/// Takes the name of the repository out of the path of each request, into the request's
+/// extensions, and hands the request on with the path the service knows.
+#[derive(Clone)]
+struct Named<S> {
+    inner: S,
+}
+
+impl<S, B> tower::Service<Request<B>> for Named<S>
+where
+    S: tower::Service<Request<B>, Error = Infallible>,
+{
+    type Response = S::Response;
+    type Error = Infallible;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: Request<B>) -> Self::Future {
+        if let Some((name, rest)) = split_path(request.uri()) {
+            let mut parts = request.uri().clone().into_parts();
+            parts.path_and_query = Some(rest);
+            if let Ok(uri) = Uri::from_parts(parts) {
+                *request.uri_mut() = uri;
+                request.extensions_mut().insert(RepoName(name));
+            }
+        }
+        self.inner.call(request)
+    }
+}
+
+/// The name of the repository in the path of `uri`, and the path and query without it;
+/// none for a path that does not name the service.
+fn split_path(uri: &Uri) -> Option<(String, PathAndQuery)> {
+    let path = uri.path();
+    let service = format!("/{}/", urd_proto::SERVICE);
+    let at = path.find(&service)?;
+    let name = path.get(1..at).unwrap_or_default().to_owned();
+    let rest = match uri.query() {
+        Some(query) => format!("{}?{query}", &path[at..]),
+        None => path[at..].to_owned(),
+    };
+    Some((name, PathAndQuery::from_str(&rest).ok()?))
+}
+
+/// The handlers of the service: each reads its request, asks the repository, and writes
+/// its answer.
+struct Handlers<R> {
+    resolver: R,
+}
+
+impl<R: Resolve> Handlers<R> {
+    /// The repository a call is for.
+    fn repo(&self, ctx: &RequestContext) -> Result<Arc<R::Repo>, ConnectError> {
+        let name = ctx
+            .extensions()
+            .get::<RepoName>()
+            .map_or("", |name| name.0.as_str());
+        if name.is_empty() {
+            return Err(ConnectError::not_found("the URL names no repository"));
+        }
+        self.resolver
+            .resolve(name)
+            .ok_or_else(|| ConnectError::not_found(format!("no repository named {name:?}")))
+    }
+}
+
+/// The trait of the service, one method per call, each handed to the function of the same
+/// name in [`calls`].
+macro_rules! handlers {
+    ($($method:ident: $request:ident => $response:ident,)*) => {
+        #[allow(refining_impl_trait, reason = "each answer is of the call's own message")]
+        impl<R: Resolve> pb::Repo for Handlers<R> {
+            $(
+                fn $method(
+                    &self,
+                    ctx: RequestContext,
+                    request: ServiceRequest<'_, pb::$request>,
+                ) -> impl Future<Output = ServiceResult<pb::$response>> + Send {
+                    let request = request.to_owned_message();
+                    async move {
+                        let repo = self.repo(&ctx)?;
+                        Response::ok(calls::$method(&*repo, request).await?)
+                    }
+                }
+            )*
+        }
+    };
+}
+
+handlers! {
+    has_contents: HasContentsRequest => HasContentsResponse,
+    put_contents: PutContentsRequest => PutContentsResponse,
+    put_change_lists: PutChangeListsRequest => PutChangeListsResponse,
+    read_content: ReadContentRequest => ReadContentResponse,
+    content_infos: ContentInfosRequest => ContentInfosResponse,
+    contents_of_git_blobs: ContentsOfGitBlobsRequest => ContentsOfGitBlobsResponse,
+    workspace: WorkspaceRequest => WorkspaceResponse,
+    create_changesets: CreateChangesetsRequest => CreateChangesetsResponse,
+    put_changesets: PutChangesetsRequest => PutChangesetsResponse,
+    reference: ReferenceRequest => ReferenceResponse,
+    refs: RefsRequest => RefsResponse,
+    make_ref: MakeRefRequest => MakeRefResponse,
+    move_ref: MoveRefRequest => MoveRefResponse,
+    tag: TagRequest => TagResponse,
+    tags: TagsRequest => TagsResponse,
+    tag_changesets: TagChangesetsRequest => TagChangesetsResponse,
+    make_tag: MakeTagRequest => MakeTagResponse,
+    declare_source: DeclareSourceRequest => DeclareSourceResponse,
+    declaration: DeclarationRequest => DeclarationResponse,
+    map_ids: MapIdsRequest => MapIdsResponse,
+    mapped_ids: MappedIdsRequest => MappedIdsResponse,
+    find_mapped_ids: FindMappedIdsRequest => FindMappedIdsResponse,
+    changesets: ChangesetsRequest => ChangesetsResponse,
+    entry: EntryRequest => EntryResponse,
+    list_dir: ListDirRequest => ListDirResponse,
+    root_tree: RootTreeRequest => RootTreeResponse,
+    git_tree: GitTreeRequest => GitTreeResponse,
+    list_tree: ListTreeRequest => ListTreeResponse,
+    find_changesets: FindChangesetsRequest => FindChangesetsResponse,
+    history: HistoryRequest => HistoryResponse,
+    is_ancestor: IsAncestorRequest => IsAncestorResponse,
+    merge_bases: MergeBasesRequest => MergeBasesResponse,
+    first_parent_ancestor: FirstParentAncestorRequest => FirstParentAncestorResponse,
+    file_changes: FileChangesRequest => FileChangesResponse,
+    changed_files: ChangedFilesRequest => ChangedFilesResponse,
+}
+
+impl From<Bad> for ConnectError {
+    fn from(bad: Bad) -> Self {
+        ConnectError::invalid_argument(bad.to_string())
+    }
+}
+
+/// What a server answers for a call the repository failed.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "it maps the error of each call"
+)]
+fn failed(error: Error) -> ConnectError {
+    to_connect(&error)
+}
+
+/// Each call: its request read, the repository asked, its answer written.
+mod calls {
+    use super::{
+        Bad, ConnectError, RepoApi, encode_tag, failed, id, id_bytes, ids, ids_bytes, pb, size,
+        tag_key, wire,
+    };
+
+    /// What a call gives.
+    type Answer<T> = Result<T, ConnectError>;
+
+    pub(super) async fn has_contents<A: RepoApi>(
+        repo: &A,
+        request: pb::HasContentsRequest,
+    ) -> Answer<pb::HasContentsResponse> {
+        let ids = ids(&request.ids, "ids")?;
+        let held = repo.has_contents(&ids).await.map_err(failed)?;
+        Ok(pb::HasContentsResponse {
+            held,
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn put_contents<A: RepoApi>(
+        repo: &A,
+        request: pb::PutContentsRequest,
+    ) -> Answer<pb::PutContentsResponse> {
+        let ids = repo.put_contents(request.contents).await.map_err(failed)?;
+        Ok(pb::PutContentsResponse {
+            ids: ids_bytes(&ids),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn put_change_lists<A: RepoApi>(
+        repo: &A,
+        request: pb::PutChangeListsRequest,
+    ) -> Answer<pb::PutChangeListsResponse> {
+        let ids = repo.put_change_lists(request.nodes).await.map_err(failed)?;
+        Ok(pb::PutChangeListsResponse {
+            ids: ids_bytes(&ids),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn read_content<A: RepoApi>(
+        repo: &A,
+        request: pb::ReadContentRequest,
+    ) -> Answer<pb::ReadContentResponse> {
+        let content = repo
+            .read_content(id(&request.id, "id")?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::ReadContentResponse {
+            content,
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn content_infos<A: RepoApi>(
+        repo: &A,
+        request: pb::ContentInfosRequest,
+    ) -> Answer<pb::ContentInfosResponse> {
+        let ids = ids(&request.ids, "ids")?;
+        let infos = repo.content_infos(&ids).await.map_err(failed)?;
+        Ok(pb::ContentInfosResponse {
+            infos: infos
+                .iter()
+                .map(|info| pb::MaybeContentInfo {
+                    info: info
+                        .as_ref()
+                        .map_or_else(buffa::MessageField::none, |info| {
+                            buffa::MessageField::some(wire::content_info_message(info))
+                        }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn contents_of_git_blobs<A: RepoApi>(
+        repo: &A,
+        request: pb::ContentsOfGitBlobsRequest,
+    ) -> Answer<pb::ContentsOfGitBlobsResponse> {
+        let blobs = request
+            .blobs
+            .iter()
+            .map(|blob| wire::oid(blob, "blobs"))
+            .collect::<Result<Vec<_>, Bad>>()?;
+        let contents = repo.contents_of_git_blobs(&blobs).await.map_err(failed)?;
+        Ok(pb::ContentsOfGitBlobsResponse {
+            contents: contents.into_iter().map(wire::maybe_id_message).collect(),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn workspace<A: RepoApi>(
+        repo: &A,
+        request: pb::WorkspaceRequest,
+    ) -> Answer<pb::WorkspaceResponse> {
+        let workspace = repo
+            .workspace(&wire::workspace_name(&request.name)?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::WorkspaceResponse {
+            workspace: workspace
+                .as_ref()
+                .map_or_else(buffa::MessageField::none, |workspace| {
+                    buffa::MessageField::some(wire::workspace_message(workspace))
+                }),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn create_changesets<A: RepoApi>(
+        repo: &A,
+        request: pb::CreateChangesetsRequest,
+    ) -> Answer<pb::CreateChangesetsResponse> {
+        let workspace = wire::workspace_name(&request.workspace)?;
+        let created = repo
+            .create_changesets(&workspace, request.changesets, request.expected)
+            .await
+            .map_err(failed)?;
+        Ok(pb::CreateChangesetsResponse {
+            head: id_bytes(created.head),
+            version: created.version,
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn put_changesets<A: RepoApi>(
+        repo: &A,
+        request: pb::PutChangesetsRequest,
+    ) -> Answer<pb::PutChangesetsResponse> {
+        let ids = repo
+            .put_changesets(request.changesets)
+            .await
+            .map_err(failed)?;
+        Ok(pb::PutChangesetsResponse {
+            ids: ids_bytes(&ids),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn reference<A: RepoApi>(
+        repo: &A,
+        request: pb::ReferenceRequest,
+    ) -> Answer<pb::ReferenceResponse> {
+        let reference = repo
+            .reference(&wire::ref_name(&request.name, "name")?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::ReferenceResponse {
+            r#ref: reference
+                .as_ref()
+                .map_or_else(buffa::MessageField::none, |reference| {
+                    buffa::MessageField::some(wire::ref_message(reference))
+                }),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn refs<A: RepoApi>(
+        repo: &A,
+        request: pb::RefsRequest,
+    ) -> Answer<pb::RefsResponse> {
+        let after = wire::maybe_ref_name(request.after.as_deref(), "after")?;
+        let page = repo
+            .refs(after.as_ref(), size(request.limit))
+            .await
+            .map_err(failed)?;
+        Ok(wire::refs_message(&page))
+    }
+
+    pub(super) async fn make_ref<A: RepoApi>(
+        repo: &A,
+        request: pb::MakeRefRequest,
+    ) -> Answer<pb::MakeRefResponse> {
+        let name = wire::ref_name(&request.name, "name")?;
+        let rules = wire::rules(request.rules.as_option())?;
+        let made = repo
+            .make_ref(&name, id(&request.head, "head")?, rules)
+            .await
+            .map_err(failed)?;
+        Ok(pb::MakeRefResponse {
+            r#ref: buffa::MessageField::some(wire::ref_message(&made)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn move_ref<A: RepoApi>(
+        repo: &A,
+        request: pb::MoveRefRequest,
+    ) -> Answer<pb::MoveRefResponse> {
+        let name = wire::ref_name(&request.name, "name")?;
+        let moved = repo
+            .move_ref(&name, id(&request.to, "to")?, request.expected)
+            .await
+            .map_err(failed)?;
+        Ok(pb::MoveRefResponse {
+            r#ref: buffa::MessageField::some(wire::ref_message(&moved)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn tag<A: RepoApi>(
+        repo: &A,
+        request: pb::TagRequest,
+    ) -> Answer<pb::TagResponse> {
+        let tag = repo
+            .tag(&wire::ref_name(&request.name, "name")?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::TagResponse {
+            tag: tag.as_ref().map(wire::tag_bytes),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn tags<A: RepoApi>(
+        repo: &A,
+        request: pb::TagsRequest,
+    ) -> Answer<pb::TagsResponse> {
+        let after = wire::maybe_ref_name(request.after.as_deref(), "after")?;
+        let page = repo
+            .tags(after.as_ref(), size(request.limit))
+            .await
+            .map_err(failed)?;
+        Ok(wire::tags_message(&page))
+    }
+
+    pub(super) async fn tag_changesets<A: RepoApi>(
+        repo: &A,
+        request: pb::TagChangesetsRequest,
+    ) -> Answer<pb::TagChangesetsResponse> {
+        let after = wire::maybe_ref_name(request.after.as_deref(), "after")?;
+        let page = repo
+            .tag_changesets(after.as_ref(), size(request.limit))
+            .await
+            .map_err(failed)?;
+        Ok(wire::tag_changesets_message(&page))
+    }
+
+    pub(super) async fn make_tag<A: RepoApi>(
+        repo: &A,
+        request: pb::MakeTagRequest,
+    ) -> Answer<pb::MakeTagResponse> {
+        let name = wire::ref_name(&request.name, "name")?;
+        let tag = urd_engine::state::decode_tag(&tag_key(&name), &request.tag)
+            .map_err(|error| Bad::new("tag", error))?;
+        // A tag is kept as its bytes: other bytes for the same tag would be another value.
+        if encode_tag(&tag) != request.tag {
+            return Err(Bad::new("tag", "its bytes are not its canonical encoding").into());
+        }
+        repo.make_tag(&name, tag).await.map_err(failed)?;
+        Ok(pb::MakeTagResponse::default())
+    }
+
+    pub(super) async fn declare_source<A: RepoApi>(
+        repo: &A,
+        request: pb::DeclareSourceRequest,
+    ) -> Answer<pb::DeclareSourceResponse> {
+        let source = wire::source_name(&request.source)?;
+        let config = wire::hash(&request.config, "config")?;
+        repo.declare_source(&source, config).await.map_err(failed)?;
+        Ok(pb::DeclareSourceResponse::default())
+    }
+
+    pub(super) async fn declaration<A: RepoApi>(
+        repo: &A,
+        request: pb::DeclarationRequest,
+    ) -> Answer<pb::DeclarationResponse> {
+        let config = repo
+            .declaration(&wire::source_name(&request.source)?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::DeclarationResponse {
+            config: config.map(wire::hash_bytes),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn map_ids<A: RepoApi>(
+        repo: &A,
+        request: pb::MapIdsRequest,
+    ) -> Answer<pb::MapIdsResponse> {
+        let source = wire::source_name(&request.source)?;
+        let entries = request
+            .entries
+            .iter()
+            .map(wire::map_entry)
+            .collect::<Result<Vec<_>, Bad>>()?;
+        repo.map_ids(&source, entries).await.map_err(failed)?;
+        Ok(pb::MapIdsResponse::default())
+    }
+
+    pub(super) async fn mapped_ids<A: RepoApi>(
+        repo: &A,
+        request: pb::MappedIdsRequest,
+    ) -> Answer<pb::MappedIdsResponse> {
+        let source = wire::source_name(&request.source)?;
+        let ids = request
+            .ids
+            .iter()
+            .map(|id| wire::source_id(id, "ids"))
+            .collect::<Result<Vec<_>, Bad>>()?;
+        let changesets = repo.mapped_ids(&source, &ids).await.map_err(failed)?;
+        Ok(pb::MappedIdsResponse {
+            changesets: changesets.into_iter().map(wire::maybe_id_message).collect(),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn find_mapped_ids<A: RepoApi>(
+        repo: &A,
+        request: pb::FindMappedIdsRequest,
+    ) -> Answer<pb::FindMappedIdsResponse> {
+        let source = wire::source_name(&request.source)?;
+        let prefix = wire::source_id_prefix(&request.prefix)?;
+        let found = repo
+            .find_mapped_ids(&source, &prefix)
+            .await
+            .map_err(failed)?;
+        Ok(wire::found_mapped_message(&found))
+    }
+
+    pub(super) async fn changesets<A: RepoApi>(
+        repo: &A,
+        request: pb::ChangesetsRequest,
+    ) -> Answer<pb::ChangesetsResponse> {
+        let ids = ids(&request.ids, "ids")?;
+        let changesets = repo.changesets(&ids).await.map_err(failed)?;
+        Ok(pb::ChangesetsResponse {
+            changesets: changesets
+                .iter()
+                .map(|changeset| pb::MaybeChangeset {
+                    changeset: changeset.as_ref().map(urd_types::object::Object::to_bytes),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn entry<A: RepoApi>(
+        repo: &A,
+        request: pb::EntryRequest,
+    ) -> Answer<pb::EntryResponse> {
+        let path = wire::path(&request.path, "path")?;
+        let entry = repo
+            .entry(id(&request.at, "at")?, &path)
+            .await
+            .map_err(failed)?;
+        Ok(pb::EntryResponse {
+            entry: entry
+                .as_ref()
+                .map_or_else(buffa::MessageField::none, |entry| {
+                    buffa::MessageField::some(wire::entry_message(path.name(), entry))
+                }),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn list_dir<A: RepoApi>(
+        repo: &A,
+        request: pb::ListDirRequest,
+    ) -> Answer<pb::ListDirResponse> {
+        let dir = wire::maybe_path(request.dir.as_deref(), "dir")?;
+        let after = wire::maybe_name(request.after.as_deref(), "after")?;
+        let listing = repo
+            .list_dir(
+                id(&request.at, "at")?,
+                dir.as_ref(),
+                after.as_ref(),
+                size(request.limit),
+            )
+            .await
+            .map_err(failed)?;
+        Ok(pb::ListDirResponse {
+            listing: buffa::MessageField::some(wire::listing_message(&listing)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn root_tree<A: RepoApi>(
+        repo: &A,
+        request: pb::RootTreeRequest,
+    ) -> Answer<pb::RootTreeResponse> {
+        let tree = repo
+            .root_tree(id(&request.at, "at")?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::RootTreeResponse {
+            tree: id_bytes(tree),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn git_tree<A: RepoApi>(
+        repo: &A,
+        request: pb::GitTreeRequest,
+    ) -> Answer<pb::GitTreeResponse> {
+        use pb::git_tree_response::Tree;
+        let tree = repo
+            .git_tree(id(&request.at, "at")?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::GitTreeResponse {
+            tree: Some(match tree {
+                Ok(oid) => Tree::Id(oid.as_bytes().to_vec()),
+                Err(why) => Tree::None(Box::new(wire::no_git_tree_message(&why))),
+            }),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn list_tree<A: RepoApi>(
+        repo: &A,
+        request: pb::ListTreeRequest,
+    ) -> Answer<pb::ListTreeResponse> {
+        let after = wire::maybe_name(request.after.as_deref(), "after")?;
+        let listing = repo
+            .list_tree(
+                id(&request.tree, "tree")?,
+                after.as_ref(),
+                size(request.limit),
+            )
+            .await
+            .map_err(failed)?;
+        Ok(pb::ListTreeResponse {
+            listing: buffa::MessageField::some(wire::listing_message(&listing)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn find_changesets<A: RepoApi>(
+        repo: &A,
+        request: pb::FindChangesetsRequest,
+    ) -> Answer<pb::FindChangesetsResponse> {
+        let found = repo
+            .find_changesets(&wire::id_prefix(&request.prefix)?)
+            .await
+            .map_err(failed)?;
+        Ok(wire::found_message(&found))
+    }
+
+    pub(super) async fn history<A: RepoApi>(
+        repo: &A,
+        request: pb::HistoryRequest,
+    ) -> Answer<pb::HistoryResponse> {
+        let include = ids(&request.include, "include")?;
+        let exclude = ids(&request.exclude, "exclude")?;
+        let page = repo
+            .history(&include, &exclude, size(request.limit))
+            .await
+            .map_err(failed)?;
+        Ok(wire::history_message(&page))
+    }
+
+    pub(super) async fn is_ancestor<A: RepoApi>(
+        repo: &A,
+        request: pb::IsAncestorRequest,
+    ) -> Answer<pb::IsAncestorResponse> {
+        let ancestor = repo
+            .is_ancestor(id(&request.ancestor, "ancestor")?, id(&request.of, "of")?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::IsAncestorResponse {
+            ancestor,
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn merge_bases<A: RepoApi>(
+        repo: &A,
+        request: pb::MergeBasesRequest,
+    ) -> Answer<pb::MergeBasesResponse> {
+        let bases = repo
+            .merge_bases(id(&request.a, "a")?, id(&request.b, "b")?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::MergeBasesResponse {
+            bases: ids_bytes(&bases),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn first_parent_ancestor<A: RepoApi>(
+        repo: &A,
+        request: pb::FirstParentAncestorRequest,
+    ) -> Answer<pb::FirstParentAncestorResponse> {
+        let ancestor = repo
+            .first_parent_ancestor(id(&request.of, "of")?, request.n)
+            .await
+            .map_err(failed)?;
+        Ok(pb::FirstParentAncestorResponse {
+            ancestor: ancestor.map(id_bytes),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn file_changes<A: RepoApi>(
+        repo: &A,
+        request: pb::FileChangesRequest,
+    ) -> Answer<pb::FileChangesResponse> {
+        let after = wire::maybe_path(request.after.as_deref(), "after")?;
+        let page = repo
+            .file_changes(id(&request.of, "of")?, after.as_ref(), size(request.limit))
+            .await
+            .map_err(failed)?;
+        Ok(wire::changes_message(&page))
+    }
+
+    pub(super) async fn changed_files<A: RepoApi>(
+        repo: &A,
+        request: pb::ChangedFilesRequest,
+    ) -> Answer<pb::ChangedFilesResponse> {
+        let from = wire::maybe_id(request.from.as_deref(), "from")?;
+        let to = wire::maybe_id(request.to.as_deref(), "to")?;
+        let after = wire::maybe_path(request.after.as_deref(), "after")?;
+        let page = repo
+            .changed_files(from, to, after.as_ref(), size(request.limit))
+            .await
+            .map_err(failed)?;
+        Ok(wire::files_message(&page))
+    }
+}

@@ -1,0 +1,1011 @@
+//! The client: a repository across a network, which is a [`RepoApi`] as an engine in the
+//! caller's process is.
+//!
+//! Each call is one unary call of the service, over one HTTP/2 connection that the client
+//! opens through the environment's network when it first needs it, and opens again after
+//! it breaks. A call answers what the repository answered, or the error it gave, as itself;
+//! or [`Error::Transport`] when the network failed on the way, when no answer came within
+//! the client's timeout, or when the answer does not read.
+//!
+//! The client trusts the server no more than the server trusts it: every value of an
+//! answer is read as the interface's types read it, a changeset must have the id it is
+//! given with, and an answer of the wrong shape is a [`TransportKind::Malformed`] failure.
+//!
+//! A call too large to send is refused before it leaves, with the refusal a repository
+//! gives it: these checks are a repository's first, so the answer is the same as if it had
+//! been sent.
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use connectrpc::client::{CallOptions, ClientConfig, Http2Connection, SharedHttp2Connection};
+use connectrpc::{ConnectError, Protocol as ConnectProtocol};
+use http::{HeaderMap, Uri};
+use hyper_util::rt::TokioIo;
+use urd_derive::{ContentInfo, NoGitTree};
+use urd_engine::{
+    ChangesPage, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing, MAX_BATCH,
+    MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_RANGE, Oid, Ref, RefName, RefRules, RefsPage,
+    Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
+    TransportKind, Workspace, WorkspaceName,
+};
+use urd_env::{Env, Net};
+use urd_proto::v1 as pb;
+use urd_types::Hash;
+use urd_types::changeset::Changeset;
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
+use urd_types::path::{Name, RepoPath};
+use urd_types::tree::Entry;
+
+use crate::MAX_MESSAGE_BYTES;
+use crate::errors::{from_connect, malformed, transport};
+use crate::wire::{self, Read, count, id, id_bytes, ids, ids_bytes};
+
+/// How long a call waits for its answer, unless told otherwise.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The most calls that may wait at once for the connection to be ready.
+const QUEUE: usize = 1024;
+
+/// What a client adds to the headers of each call: credentials, for one.
+pub type HeaderHook = dyn Fn(&mut HeaderMap) + Send + Sync;
+
+/// The protocol a client speaks to its server. A server speaks all of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Protocol {
+    /// Connect: plain HTTP for unary calls.
+    #[default]
+    Connect,
+    /// gRPC.
+    Grpc,
+    /// gRPC-Web, as browsers speak it.
+    GrpcWeb,
+}
+
+/// How the messages of a call are encoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Encoding {
+    /// The binary encoding of protobuf: the smallest and the fastest.
+    #[default]
+    Binary,
+    /// JSON, which people and browsers read.
+    Json,
+}
+
+/// A URL that can't name a repository on a server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InvalidUrl {
+    /// The URL.
+    pub url: String,
+    /// What is wrong with it.
+    pub why: &'static str,
+}
+
+impl fmt::Display for InvalidUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} can't name a repository: {}", self.url, self.why)
+    }
+}
+
+impl std::error::Error for InvalidUrl {}
+
+/// A repository on a server, reached through the network of an environment.
+#[derive(Clone)]
+pub struct RemoteClient {
+    /// The connection every call goes over.
+    connection: SharedHttp2Connection,
+    /// The URL of the repository, which every call's path starts with.
+    base: Uri,
+    /// The generated client, built from the two above and the protocol and encoding.
+    client: pb::RepoClient<SharedHttp2Connection>,
+    protocol: Protocol,
+    encoding: Encoding,
+    timeout: Duration,
+    headers: Option<Arc<HeaderHook>>,
+}
+
+impl fmt::Debug for RemoteClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteClient")
+            .field("base", &self.base)
+            .field("protocol", &self.protocol)
+            .field("encoding", &self.encoding)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteClient {
+    /// The repository at `url`, such as `http://host:7700/mono`: the server's address, then
+    /// the repository's name, which may hold slashes. Nothing is sent until the first call.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidUrl`] if `url` is not an `http` URL with a host and a repository's name.
+    pub fn new<E: Env>(env: &E, url: &str) -> Result<Self, InvalidUrl> {
+        let invalid = |why| InvalidUrl {
+            url: url.to_owned(),
+            why,
+        };
+        let uri: Uri = url
+            .trim_end_matches('/')
+            .parse()
+            .map_err(|_| invalid("not a URL"))?;
+        if uri.scheme_str() != Some("http") {
+            return Err(invalid("only http URLs are served"));
+        }
+        let host = uri.host().ok_or_else(|| invalid("no host"))?;
+        let port = uri.port_u16().unwrap_or(80);
+        if uri.path().trim_matches('/').is_empty() {
+            return Err(invalid("no repository's name"));
+        }
+        if uri.query().is_some() {
+            return Err(invalid("a query"));
+        }
+        let authority: Uri = format!("http://{}", uri.authority().map_or(host, |a| a.as_str()))
+            .parse()
+            .map_err(|_| invalid("not a URL"))?;
+        let net = env.net().clone();
+        let dial = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
+        let connector = tower::service_fn(move |_: Uri| {
+            let net = net.clone();
+            let dial = dial.clone();
+            async move {
+                let stream = net.connect(&dial, port).await?;
+                Ok::<_, io::Error>(TokioIo::new(stream))
+            }
+        });
+        let connection = Http2Connection::builder()
+            .establishment_timeout(DEFAULT_TIMEOUT)
+            .lazy_with_connector(connector, authority)
+            .shared(QUEUE);
+        let mut client = Self {
+            client: pb::RepoClient::new(connection.clone(), ClientConfig::new(uri.clone())),
+            connection,
+            base: uri,
+            protocol: Protocol::default(),
+            encoding: Encoding::default(),
+            timeout: DEFAULT_TIMEOUT,
+            headers: None,
+        };
+        client.rebuild();
+        Ok(client)
+    }
+
+    /// The same client, speaking `protocol`.
+    #[must_use]
+    pub fn with_protocol(mut self, protocol: Protocol) -> Self {
+        self.protocol = protocol;
+        self.rebuild();
+        self
+    }
+
+    /// The same client, encoding its messages as `encoding` says.
+    #[must_use]
+    pub fn with_encoding(mut self, encoding: Encoding) -> Self {
+        self.encoding = encoding;
+        self.rebuild();
+        self
+    }
+
+    /// The same client, waiting at most `timeout` for each answer, after which the call
+    /// fails with [`TransportKind::TimedOut`].
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The same client, which calls `hook` before each call to add its headers.
+    #[must_use]
+    pub fn with_headers(mut self, hook: impl Fn(&mut HeaderMap) + Send + Sync + 'static) -> Self {
+        self.headers = Some(Arc::new(hook));
+        self
+    }
+
+    /// Builds the generated client from the connection, the URL, the protocol and the
+    /// encoding.
+    fn rebuild(&mut self) {
+        let config = ClientConfig::new(self.base.clone())
+            .with_protocol(match self.protocol {
+                Protocol::Connect => ConnectProtocol::Connect,
+                Protocol::Grpc => ConnectProtocol::Grpc,
+                Protocol::GrpcWeb => ConnectProtocol::GrpcWeb,
+            })
+            .with_default_max_message_size(MAX_MESSAGE_BYTES);
+        let config = match self.encoding {
+            Encoding::Binary => config.proto(),
+            Encoding::Json => config.json(),
+        };
+        self.client = pb::RepoClient::new(self.connection.clone(), config);
+    }
+
+    /// The options of each call: its headers.
+    fn options(&self) -> CallOptions {
+        let options = CallOptions::default().with_max_message_size(MAX_MESSAGE_BYTES);
+        let Some(hook) = &self.headers else {
+            return options;
+        };
+        let mut headers = HeaderMap::new();
+        hook(&mut headers);
+        options.with_headers(
+            headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        )
+    }
+
+    /// The answer of the call `send`, within the client's timeout.
+    async fn call<T>(
+        &self,
+        send: impl Future<Output = Result<T, ConnectError>>,
+    ) -> Result<T, Error> {
+        match tokio::time::timeout(self.timeout, send).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(error)) => Err(from_connect(&error)),
+            Err(_) => Err(transport(
+                TransportKind::TimedOut,
+                format!("no answer within {:?}", self.timeout),
+            )),
+        }
+    }
+
+    /// The most bytes of items a call carries, in this client's encoding: twice what a
+    /// repository takes in one call in binary, so that every call it takes, and every one
+    /// it refuses for its size, gets there; what JSON's base64 leaves of that in JSON.
+    fn carried(&self) -> u64 {
+        match self.encoding {
+            Encoding::Binary => 2 * MAX_CALL_BYTES,
+            Encoding::Json => MAX_CALL_BYTES,
+        }
+    }
+}
+
+/// What reading an answer gives: an answer that does not read is a failure of transport.
+fn answer<T>(read: Read<T>) -> Result<T, Error> {
+    read.map_err(|bad| malformed(&bad))
+}
+
+/// The refusal of a list of `n` items past `max`.
+fn too_many(n: usize, max: usize) -> Error {
+    Error::Refused(Refusal::TooManyItems { count: n, max })
+}
+
+/// A repository's first check of a call of `items`: as many items as it takes, of as many
+/// bytes.
+fn check_call(items: &[Vec<u8>]) -> Result<(), Error> {
+    if items.len() > MAX_ITEMS {
+        return Err(too_many(items.len(), MAX_ITEMS));
+    }
+    let bytes = total(items);
+    if bytes > MAX_CALL_BYTES {
+        return Err(Error::Refused(Refusal::TooManyBytes {
+            bytes,
+            max: MAX_CALL_BYTES,
+        }));
+    }
+    Ok(())
+}
+
+/// The bytes of all of `items`.
+fn total(items: &[Vec<u8>]) -> u64 {
+    items
+        .iter()
+        .fold(0_u64, |total, item| total.saturating_add(count(item.len())))
+}
+
+/// A repository's first check of a list of `n` ids.
+fn check_ids(n: usize) -> Result<(), Error> {
+    if n > MAX_ITEMS {
+        return Err(too_many(n, MAX_ITEMS));
+    }
+    Ok(())
+}
+
+/// The ids of a list of answers, each of which must be there, as many as were asked.
+fn answered_ids<K: urd_types::id::Kind>(
+    list: &[Vec<u8>],
+    asked: usize,
+) -> Result<Vec<urd_types::id::Id<K>>, Error> {
+    let found = answer(ids(list, "ids"))?;
+    if found.len() != asked {
+        return Err(wrong_count(found.len(), asked));
+    }
+    Ok(found)
+}
+
+/// An answer of `found` items to a call of `asked`.
+fn wrong_count(found: usize, asked: usize) -> Error {
+    transport(
+        TransportKind::Malformed,
+        format!("{found} answers to a call of {asked} items"),
+    )
+}
+
+impl RemoteClient {
+    /// A repository's first check of a batch of changesets, then what this client can
+    /// carry.
+    fn check_batch(&self, changesets: &[Vec<u8>]) -> Result<(), Error> {
+        if changesets.is_empty() {
+            return Err(Error::Refused(Refusal::EmptyBatch));
+        }
+        if changesets.len() > MAX_BATCH {
+            return Err(too_many(changesets.len(), MAX_BATCH));
+        }
+        let bytes = total(changesets);
+        let max = self.carried();
+        if bytes > max {
+            return Err(Error::Refused(Refusal::TooManyBytes { bytes, max }));
+        }
+        Ok(())
+    }
+}
+
+impl RepoApi for RemoteClient {
+    async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        check_ids(ids.len())?;
+        let request = pb::HasContentsRequest {
+            ids: ids_bytes(ids),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .has_contents_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        if answer.held.len() != ids.len() {
+            return Err(wrong_count(answer.held.len(), ids.len()));
+        }
+        Ok(answer.held)
+    }
+
+    async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
+        check_call(&contents)?;
+        let asked = contents.len();
+        let request = pb::PutContentsRequest {
+            contents,
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .put_contents_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        answered_ids(&answer.ids, asked)
+    }
+
+    async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
+        check_call(&nodes)?;
+        let asked = nodes.len();
+        let request = pb::PutChangeListsRequest {
+            nodes,
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .put_change_lists_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        answered_ids(&answer.ids, asked)
+    }
+
+    async fn read_content(&self, content: ContentId) -> Result<Option<Vec<u8>>, Error> {
+        let request = pb::ReadContentRequest {
+            id: id_bytes(content),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .read_content_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        Ok(answer.content)
+    }
+
+    async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
+        check_ids(ids.len())?;
+        let request = pb::ContentInfosRequest {
+            ids: ids_bytes(ids),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .content_infos_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        if answer.infos.len() != ids.len() {
+            return Err(wrong_count(answer.infos.len(), ids.len()));
+        }
+        answer
+            .infos
+            .iter()
+            .map(|info| {
+                info.info
+                    .as_option()
+                    .map(|info| self::answer(wire::content_info(info)))
+                    .transpose()
+            })
+            .collect()
+    }
+
+    async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
+        check_ids(blobs.len())?;
+        let request = pb::ContentsOfGitBlobsRequest {
+            blobs: blobs.iter().map(|blob| blob.as_bytes().to_vec()).collect(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .contents_of_git_blobs_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        if answer.contents.len() != blobs.len() {
+            return Err(wrong_count(answer.contents.len(), blobs.len()));
+        }
+        answer
+            .contents
+            .iter()
+            .map(|content| self::answer(wire::maybe_id_from(content, "contents")))
+            .collect()
+    }
+
+    async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
+        let request = pb::WorkspaceRequest {
+            name: name.as_str().to_owned(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.workspace_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        answer
+            .workspace
+            .as_option()
+            .map(|workspace| self::answer(wire::workspace(workspace)))
+            .transpose()
+    }
+
+    async fn create_changesets(
+        &self,
+        workspace: &WorkspaceName,
+        changesets: Vec<Vec<u8>>,
+        expected: u64,
+    ) -> Result<Created, Error> {
+        self.check_batch(&changesets)?;
+        let request = pb::CreateChangesetsRequest {
+            workspace: workspace.as_str().to_owned(),
+            changesets,
+            expected,
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .create_changesets_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        Ok(Created {
+            head: self::answer(id(&answer.head, "head"))?,
+            version: answer.version,
+        })
+    }
+
+    async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
+        self.check_batch(&changesets)?;
+        let asked = changesets.len();
+        let request = pb::PutChangesetsRequest {
+            changesets,
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .put_changesets_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        answered_ids(&answer.ids, asked)
+    }
+
+    async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
+        let request = pb::ReferenceRequest {
+            name: name.as_str().to_owned(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.reference_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(wire::maybe_reference(answer.r#ref.as_option()))
+    }
+
+    async fn refs(&self, after: Option<&RefName>, limit: usize) -> Result<RefsPage, Error> {
+        let request = pb::RefsRequest {
+            after: after.map(|name| name.as_str().to_owned()),
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.refs_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(wire::refs(&answer))
+    }
+
+    async fn make_ref(
+        &self,
+        name: &RefName,
+        head: ChangesetId,
+        rules: RefRules,
+    ) -> Result<Ref, Error> {
+        let request = pb::MakeRefRequest {
+            name: name.as_str().to_owned(),
+            head: id_bytes(head),
+            rules: buffa::MessageField::some(wire::rules_message(rules)),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.make_ref_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(required_ref(&answer.r#ref))
+    }
+
+    async fn move_ref(&self, name: &RefName, to: ChangesetId, expected: u64) -> Result<Ref, Error> {
+        let request = pb::MoveRefRequest {
+            name: name.as_str().to_owned(),
+            to: id_bytes(to),
+            expected,
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.move_ref_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(required_ref(&answer.r#ref))
+    }
+
+    async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
+        let request = pb::TagRequest {
+            name: name.as_str().to_owned(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.tag_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        answer
+            .tag
+            .as_deref()
+            .map(|bytes| self::answer(wire::tag(name.as_str(), bytes)))
+            .transpose()
+    }
+
+    async fn tags(&self, after: Option<&RefName>, limit: usize) -> Result<TagsPage, Error> {
+        let request = pb::TagsRequest {
+            after: after.map(|name| name.as_str().to_owned()),
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.tags_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(wire::tags(&answer))
+    }
+
+    async fn tag_changesets(
+        &self,
+        after: Option<&RefName>,
+        limit: usize,
+    ) -> Result<TagChangesetsPage, Error> {
+        let request = pb::TagChangesetsRequest {
+            after: after.map(|name| name.as_str().to_owned()),
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .tag_changesets_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(wire::tag_changesets(&answer))
+    }
+
+    async fn make_tag(&self, name: &RefName, tag: Tag) -> Result<(), Error> {
+        let bytes = wire::tag_bytes(&tag);
+        // A repository's first check: a tag must fit in one value of its state.
+        let max = urd_meta::Limits::default().max_value_len;
+        if bytes.len() > max {
+            return Err(Error::Refused(Refusal::TagTooLarge {
+                len: bytes.len(),
+                max,
+            }));
+        }
+        let request = pb::MakeTagRequest {
+            name: name.as_str().to_owned(),
+            tag: bytes,
+            ..Default::default()
+        };
+        self.call(self.client.make_tag_with_options(request, self.options()))
+            .await?;
+        Ok(())
+    }
+
+    async fn declare_source(&self, source: &SourceName, config: Hash) -> Result<(), Error> {
+        let request = pb::DeclareSourceRequest {
+            source: source.as_str().to_owned(),
+            config: wire::hash_bytes(config),
+            ..Default::default()
+        };
+        self.call(
+            self.client
+                .declare_source_with_options(request, self.options()),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn declaration(&self, source: &SourceName) -> Result<Option<Hash>, Error> {
+        let request = pb::DeclarationRequest {
+            source: source.as_str().to_owned(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .declaration_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        answer
+            .config
+            .as_deref()
+            .map(|config| self::answer(wire::hash(config, "config")))
+            .transpose()
+    }
+
+    async fn map_ids(
+        &self,
+        source: &SourceName,
+        entries: Vec<(SourceId, ChangesetId)>,
+    ) -> Result<(), Error> {
+        if entries.len() > MAX_ENTRIES {
+            return Err(too_many(entries.len(), MAX_ENTRIES));
+        }
+        let request = pb::MapIdsRequest {
+            source: source.as_str().to_owned(),
+            entries: wire::map_entries_message(&entries),
+            ..Default::default()
+        };
+        self.call(self.client.map_ids_with_options(request, self.options()))
+            .await?;
+        Ok(())
+    }
+
+    async fn mapped_ids(
+        &self,
+        source: &SourceName,
+        ids: &[SourceId],
+    ) -> Result<Vec<Option<ChangesetId>>, Error> {
+        check_ids(ids.len())?;
+        let request = pb::MappedIdsRequest {
+            source: source.as_str().to_owned(),
+            ids: ids.iter().map(|id| id.as_bytes().to_vec()).collect(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.mapped_ids_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        if answer.changesets.len() != ids.len() {
+            return Err(wrong_count(answer.changesets.len(), ids.len()));
+        }
+        answer
+            .changesets
+            .iter()
+            .map(|changeset| self::answer(wire::maybe_id_from(changeset, "changesets")))
+            .collect()
+    }
+
+    async fn find_mapped_ids(
+        &self,
+        source: &SourceName,
+        prefix: &SourceIdPrefix,
+    ) -> Result<FoundMapped, Error> {
+        let request = pb::FindMappedIdsRequest {
+            source: source.as_str().to_owned(),
+            prefix: prefix.to_string(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .find_mapped_ids_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(wire::found_mapped(&answer))
+    }
+
+    async fn changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>, Error> {
+        check_ids(ids.len())?;
+        let request = pb::ChangesetsRequest {
+            ids: ids_bytes(ids),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.changesets_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        if answer.changesets.len() != ids.len() {
+            return Err(wrong_count(answer.changesets.len(), ids.len()));
+        }
+        ids.iter()
+            .zip(&answer.changesets)
+            .map(|(&id, changeset)| {
+                changeset
+                    .changeset
+                    .as_deref()
+                    .map(|bytes| self::answer(wire::changeset(bytes, Some(id))))
+                    .transpose()
+            })
+            .collect()
+    }
+
+    async fn entry(&self, at: ChangesetId, path: &RepoPath) -> Result<Option<Entry>, Error> {
+        let request = pb::EntryRequest {
+            at: id_bytes(at),
+            path: path.as_str().to_owned(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.entry_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        answer
+            .entry
+            .as_option()
+            .map(|entry| self::answer(wire::entry(entry, path)))
+            .transpose()
+    }
+
+    async fn list_dir(
+        &self,
+        at: ChangesetId,
+        dir: Option<&RepoPath>,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Listing, Error> {
+        let request = pb::ListDirRequest {
+            at: id_bytes(at),
+            dir: dir.map(|dir| dir.as_str().to_owned()),
+            after: after.map(|name| name.as_str().to_owned()),
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.list_dir_with_options(request, self.options()))
+            .await?;
+        self::answer(wire::listing(answer.view().listing.as_option()))
+    }
+
+    async fn root_tree(&self, at: ChangesetId) -> Result<TreeId, Error> {
+        let request = pb::RootTreeRequest {
+            at: id_bytes(at),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.root_tree_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(id(&answer.tree, "tree"))
+    }
+
+    async fn git_tree(&self, at: ChangesetId) -> Result<Result<Oid, NoGitTree>, Error> {
+        use pb::git_tree_response::Tree;
+        let request = pb::GitTreeRequest {
+            at: id_bytes(at),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.git_tree_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        match answer.tree.as_ref() {
+            Some(Tree::Id(oid)) => Ok(Ok(self::answer(wire::oid(oid, "id"))?)),
+            Some(Tree::None(why)) => Ok(Err(self::answer(wire::no_git_tree(why))?)),
+            None => Err(malformed(&wire::Bad::missing("tree"))),
+        }
+    }
+
+    async fn list_tree(
+        &self,
+        tree: TreeId,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Listing, Error> {
+        let request = pb::ListTreeRequest {
+            tree: id_bytes(tree),
+            after: after.map(|name| name.as_str().to_owned()),
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.list_tree_with_options(request, self.options()))
+            .await?;
+        self::answer(wire::listing(answer.view().listing.as_option()))
+    }
+
+    async fn find_changesets(&self, prefix: &IdPrefix) -> Result<Found, Error> {
+        let request = pb::FindChangesetsRequest {
+            prefix: prefix.to_string(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .find_changesets_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(wire::found(&answer))
+    }
+
+    async fn history(
+        &self,
+        include: &[ChangesetId],
+        exclude: &[ChangesetId],
+        limit: usize,
+    ) -> Result<HistoryPage, Error> {
+        // A repository's first checks, in its order.
+        if include.len() > MAX_RANGE || exclude.len() > MAX_RANGE {
+            if limit == 0 {
+                return Err(Error::Refused(Refusal::ZeroLimit));
+            }
+            let side = if include.len() > MAX_RANGE {
+                include.len()
+            } else {
+                exclude.len()
+            };
+            return Err(too_many(side, MAX_RANGE));
+        }
+        let request = pb::HistoryRequest {
+            include: ids_bytes(include),
+            exclude: ids_bytes(exclude),
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.history_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(wire::history(&answer))
+    }
+
+    async fn is_ancestor(&self, ancestor: ChangesetId, of: ChangesetId) -> Result<bool, Error> {
+        let request = pb::IsAncestorRequest {
+            ancestor: id_bytes(ancestor),
+            of: id_bytes(of),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .is_ancestor_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        Ok(answer.ancestor)
+    }
+
+    async fn merge_bases(&self, a: ChangesetId, b: ChangesetId) -> Result<Vec<ChangesetId>, Error> {
+        let request = pb::MergeBasesRequest {
+            a: id_bytes(a),
+            b: id_bytes(b),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .merge_bases_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(ids(&answer.bases, "bases"))
+    }
+
+    async fn first_parent_ancestor(
+        &self,
+        of: ChangesetId,
+        n: u64,
+    ) -> Result<Option<ChangesetId>, Error> {
+        let request = pb::FirstParentAncestorRequest {
+            of: id_bytes(of),
+            n,
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .first_parent_ancestor_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(wire::maybe_id(answer.ancestor.as_deref(), "ancestor"))
+    }
+
+    async fn file_changes(
+        &self,
+        of: ChangesetId,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<ChangesPage, Error> {
+        let request = pb::FileChangesRequest {
+            of: id_bytes(of),
+            after: after.map(|path| path.as_str().to_owned()),
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .file_changes_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(wire::changes(&answer))
+    }
+
+    async fn changed_files(
+        &self,
+        from: Option<ChangesetId>,
+        to: Option<ChangesetId>,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<FilesPage, Error> {
+        let request = pb::ChangedFilesRequest {
+            from: from.map(id_bytes),
+            to: to.map(id_bytes),
+            after: after.map(|path| path.as_str().to_owned()),
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .changed_files_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(wire::files(&answer))
+    }
+}
+
+/// A ref that an answer must hold.
+fn required_ref<P: buffa::ProtoBox<pb::Ref>>(field: &buffa::MessageField<pb::Ref, P>) -> Read<Ref> {
+    wire::reference(field.as_option().ok_or_else(|| wire::Bad::missing("ref"))?)
+}

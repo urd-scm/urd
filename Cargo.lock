@@ -1951,6 +1951,7 @@ dependencies = [
  "urd-derive",
  "urd-engine",
  "urd-env",
+ "urd-git",
  "urd-meta",
  "urd-proto",
  "urd-store",

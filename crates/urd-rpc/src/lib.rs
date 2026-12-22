@@ -1,0 +1,60 @@
+//! A repository over the network: a server that offers any repository's interface, and a
+//! client that is one.
+//!
+//! The interface of a repository, [`RepoApi`](urd_engine::RepoApi), is the same whether the
+//! repository is an engine in the caller's process or one on a server: [`RemoteClient`]
+//! implements it, call for call, with the same answers, the same errors and the same bounds.
+//! No caller can tell the two apart, but by the time a call takes, and by
+//! [`Error::Transport`](urd_engine::Error::Transport), which says that the network failed
+//! on the way.
+//!
+//! # On the wire
+//!
+//! The service is `urd.repo.v1.Repo` of `urd-proto`: one unary method per call of the
+//! interface. A server speaks Connect, with binary or JSON messages, gRPC and gRPC-Web, on
+//! HTTP/1.1 and HTTP/2 without TLS. The repository is named by the path of the URL:
+//! `POST /mono/urd.repo.v1.Repo/HasContents` calls `has_contents` on the repository `mono`.
+//!
+//! Ids travel as their bytes, and objects (changesets, the nodes of file-change lists,
+//! tags) as their canonical encodings, which each side decodes and checks: neither trusts
+//! the other.
+//!
+//! A failed call carries the repository's error as the detail of its Connect error, with a
+//! Connect code for its class; the client gives back the error itself. An answer the client
+//! can't read, or whose code does not go with its error, is a failure of the network.
+//!
+//! # Connections
+//!
+//! Both sides reach the network through the environment ([`urd_env::Env::net`]): a server
+//! serves a listener of the environment ([`serve`]), and a client opens its connection
+//! with the environment's network. So the same code runs over the real network and in the
+//! simulation.
+//!
+//! There are no retries here, and no authentication: a server adds its layers to the
+//! [`router`], and a client adds its headers with [`RemoteClient::with_headers`].
+
+mod client;
+mod errors;
+mod server;
+mod wire;
+
+pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
+pub use errors::RemoteCause;
+pub use server::{Resolve, router, serve};
+
+/// The most bytes a server reads of a request, and a client of an answer: twice the most
+/// bytes of a call of a repository ([`MAX_CALL_BYTES`](urd_engine::MAX_CALL_BYTES)), and
+/// room for the framing.
+///
+/// A call at a repository's bound, encoded as JSON (whose base64 makes bytes a third
+/// larger), still gets there; so does one past the bound, which the repository then refuses
+/// as it refuses it in the caller's process.
+pub const MAX_MESSAGE_BYTES: usize = 2 * MAX_CALL_BYTES_USIZE + (1 << 20);
+
+/// [`urd_engine::MAX_CALL_BYTES`], as a `usize`: 64 MiB fits in the `usize` of every
+/// platform Urd runs on.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "64 MiB fits in the usize of every platform Urd runs on"
+)]
+const MAX_CALL_BYTES_USIZE: usize = urd_engine::MAX_CALL_BYTES as usize;
