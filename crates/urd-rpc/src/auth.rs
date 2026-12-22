@@ -29,6 +29,9 @@ use crate::server::RepoName;
 /// The service of a repository's interface.
 const REPO: &str = urd_proto::SERVICE;
 
+/// The service of a repository's readable views, which reads alone.
+const VIEW: &str = urd_proto::VIEW_SERVICE;
+
 /// Every method of every service of a repository, with what it needs: `(service, method,
 /// operation)`. A read gives what the repository holds; a write adds to it or moves what
 /// names it (a workspace, a ref, a tag, the map of an import).
@@ -68,6 +71,10 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (REPO, "FirstParentAncestor", Op::Read),
     (REPO, "FileChanges", Op::Read),
     (REPO, "ChangedFiles", Op::Read),
+    (VIEW, "Changesets", Op::Read),
+    (VIEW, "History", Op::Read),
+    (VIEW, "Diff", Op::Read),
+    (VIEW, "Resolve", Op::Read),
 ];
 
 /// What the method `method` of the service `service` needs, as [`CLASSES`] says; `None`
