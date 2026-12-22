@@ -23,6 +23,10 @@ const MAX_TOKEN_BYTES: usize = 16 * 1024;
 /// The most blocks of a token: its first, and the narrowings of its holders.
 const MAX_BLOCKS: usize = 32;
 
+/// The most answers kept of a token within a second: one per repository and operation it
+/// is used for.
+const ANSWERS: usize = 16;
+
 /// The policy every call must meet, from the facts of a token's first block alone (see the
 /// crate's documentation).
 const POLICY: &str = r#"allow if user($user), op($have), operation($need), repo($repo), resource($resource), $repo == "*" || $repo == $resource, $have == "admin" || $have == $need || ($have == "write" && $need == "read")"#;
@@ -80,9 +84,54 @@ struct Verified {
     token: Biscuit,
     /// The ids of its blocks.
     ids: Vec<Vec<u8>>,
-    user: String,
+    /// Who a call it allows is made by.
+    caller: Caller,
     /// The expiry of its first block, in seconds since 1970.
     expires: u64,
+    /// The answers of its checks in the last second it was checked in.
+    answers: Mutex<Answers>,
+}
+
+/// The answers of the checks of a token in one second. A check runs on the token's facts,
+/// the call's and the time in whole seconds alone, so an answer holds for the same call
+/// within its second, and for no other: kept, it spares the next calls the engine.
+/// Revocation is not among them: it is looked at on every call.
+#[derive(Default)]
+struct Answers {
+    /// The second, since 1970.
+    second: u64,
+    /// The resource and the operation of each call, and its answer.
+    calls: Vec<(Box<str>, Op, Result<(), Refusal>)>,
+}
+
+impl Verified {
+    /// The answer kept for `call`, on `resource`, in the second `now`.
+    fn answer(&self, resource: &str, call: &Call<'_>, now: u64) -> Option<Result<(), Refusal>> {
+        let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        if answers.second != now {
+            return None;
+        }
+        answers
+            .calls
+            .iter()
+            .find(|(kept, op, _)| **kept == *resource && *op == call.op)
+            .map(|(_, _, answer)| answer.clone())
+    }
+
+    /// Keeps `answer` for `call`, on `resource`, in the second `now`: the answers of
+    /// another second are forgotten, and past [`ANSWERS`] a new one is not kept.
+    fn keep(&self, resource: &str, call: &Call<'_>, now: u64, answer: &Result<(), Refusal>) {
+        let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        if answers.second != now {
+            answers.second = now;
+            answers.calls.clear();
+        }
+        if answers.calls.len() < ANSWERS {
+            answers
+                .calls
+                .push((resource.into(), call.op, answer.clone()));
+        }
+    }
 }
 
 /// The tokens verified, by their text, the oldest first out.
@@ -188,28 +237,30 @@ impl Verifier {
         if now > verified.expires {
             return Err(Refusal::Unauthenticated("the token has expired".to_owned()));
         }
-        match self.authorize(&verified.token, call, now) {
-            Ok(()) => Ok(Caller {
-                user: verified.user.clone(),
-                token: verified.ids.first().map_or_else(String::new, |id| hex(id)),
-            }),
-            Err(Failed::Limit(why)) => Err(Refusal::Unauthenticated(format!(
-                "the token's checks are past what this server runs: {why}"
-            ))),
-            // Allowed earlier, refused now: a time its holder set has passed.
-            Err(Failed::Denied) if self.authorize(&verified.token, call, 0).is_ok() => {
-                Err(Refusal::Unauthenticated("the token has expired".to_owned()))
-            }
-            Err(Failed::Denied) => Err(Refusal::Denied(match call.target {
-                Target::Repo(repo) => {
-                    format!("the token does not allow a call that {}s {repo:?}", call.op)
-                }
-                Target::Server => format!(
-                    "the token does not allow a call that needs {} of the server",
-                    call.op
-                ),
-            })),
+        let resource = match call.target {
+            Target::Repo(repo) => repo,
+            Target::Server => ALL_REPOS,
+        };
+        if let Some(answer) = verified.answer(resource, call, now) {
+            return answer.map(|()| verified.caller.clone());
         }
+        let answer = match self.authorize(&verified.token, resource, call, now) {
+            Ok(()) => Ok(()),
+            // Past a limit, which a busy machine may reach and an idle one not: never kept.
+            Err(Failed::Limit(why)) => {
+                return Err(Refusal::Unauthenticated(format!(
+                    "the token's checks are past what this server runs: {why}"
+                )));
+            }
+            Err(Failed::Denied) => match self.authorize(&verified.token, resource, call, 0) {
+                // Allowed earlier, refused now: a time its holder set has passed.
+                Ok(()) => Err(Refusal::Unauthenticated("the token has expired".to_owned())),
+                Err(Failed::Limit(_)) => return Err(denied(call)),
+                Err(Failed::Denied) => Err(denied(call)),
+            },
+        };
+        verified.keep(resource, call, now, &answer);
+        answer.map(|()| verified.caller.clone())
     }
 
     /// The token `text`, verified: from the cache, or read, its signatures checked, and
@@ -249,12 +300,21 @@ impl Verifier {
                 "it names no user, or no expiry, in its first block".to_owned(),
             ));
         };
-        let ids = token.revocation_identifiers();
-        let verified = Arc::new(Verified {
-            ids: ids.into_iter().take(token.block_count()).collect(),
-            token,
+        let ids: Vec<Vec<u8>> = token
+            .revocation_identifiers()
+            .into_iter()
+            .take(token.block_count())
+            .collect();
+        let caller = Caller {
             user,
+            token: ids.first().map_or_else(String::new, |id| hex(id)),
+        };
+        let verified = Arc::new(Verified {
+            ids,
+            token,
+            caller,
             expires: seconds(expiry),
+            answers: Mutex::default(),
         });
         let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if !cache.tokens.contains_key(text) {
@@ -269,12 +329,14 @@ impl Verifier {
         Ok(verified)
     }
 
-    /// Whether `token` allows `call` at `now`, in seconds since 1970.
-    fn authorize(&self, token: &Biscuit, call: &Call<'_>, now: u64) -> Result<(), Failed> {
-        let resource = match call.target {
-            Target::Repo(repo) => repo,
-            Target::Server => ALL_REPOS,
-        };
+    /// Whether `token` allows `call`, on `resource`, at `now`, in seconds since 1970.
+    fn authorize(
+        &self,
+        token: &Biscuit,
+        resource: &str,
+        call: &Call<'_>,
+        now: u64,
+    ) -> Result<(), Failed> {
         let policy = self.policy.clone().map_err(Failed::Limit)?;
         let built = AuthorizerBuilder::new()
             .set_limits(self.run.clone())
@@ -293,6 +355,19 @@ impl Verifier {
             Err(error) => Err(Failed::Limit(error.to_string())),
         }
     }
+}
+
+/// The refusal of `call` to a good token that does not allow it.
+fn denied(call: &Call<'_>) -> Refusal {
+    Refusal::Denied(match call.target {
+        Target::Repo(repo) => {
+            format!("the token does not allow a call that {}s {repo:?}", call.op)
+        }
+        Target::Server => format!(
+            "the token does not allow a call that needs {} of the server",
+            call.op
+        ),
+    })
 }
 
 /// Why the Datalog of a call refused a token.
