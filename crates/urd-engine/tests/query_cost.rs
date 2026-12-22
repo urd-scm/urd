@@ -428,16 +428,17 @@ async fn ancestry(setup: &Setup) {
 /// What changed: in proportion to the files that differ, never to the tree; and the list of
 /// a changeset of 100,000 changes, one node per level, then the page's.
 ///
-/// Measured: 8, 36, 182 and 1,002 tree nodes for 1, 10, 100 and 1,000 files that differ,
-/// besides the two trees' records; 254 for the 100 in pages of 10. A page of the list: 3
+/// Measured: 8, 50, 296 and 1,930 tree nodes for 1, 10, 100 and 1,000 files that differ,
+/// besides the two trees' records; 394 for the 100 in pages of 10. A page of the list: 3
 /// nodes for 10 changes from the start, 4 for 10 after a path, 8 for 1,000.
 async fn what_changed(setup: &Setup) {
     let engine = &setup.engine;
     let base = setup.base;
     // The tree is 3 levels of directories deep, its largest directory 3 levels of nodes:
     // a file that differs costs at most a node per level on each side, and files near one
-    // another share their nodes.
-    let (depth, levels) = (3, 3);
+    // another share their nodes. The longest path to a file holds 5 nodes: the root, and
+    // in `mid` and its directory of 400 files two levels of nodes each.
+    let (depth, levels, longest) = (3, 3, 5);
     let mut once = 0;
     for &(k, id) in &setup.changed {
         let page = engine
@@ -448,7 +449,7 @@ async fn what_changed(setup: &Setup) {
         eprintln!("the {k} files changed from the base: {cost:?}");
         assert_eq!(page.files.len(), k);
         assert!(
-            cost.tree_nodes <= 2 * (depth + levels) + 3 * k,
+            cost.tree_nodes <= 2 * (depth + levels) + longest * k,
             "{k}: {cost:?}"
         );
         if k == 100 {
