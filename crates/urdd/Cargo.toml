@@ -40,6 +40,8 @@ tower = { workspace = true, features = ["util"] }
 # The log: one line per call, and what the server does.
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# The folder's key, the tokens minted with it, and their check on every call.
+urd-auth = { path = "../urd-auth" }
 urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true
 urd-local = { path = "../urd-local" }

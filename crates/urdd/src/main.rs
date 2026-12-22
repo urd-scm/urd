@@ -1,11 +1,16 @@
-//! The `urdd` program: makes a data folder, serves it, makes and lists its repositories.
+//! The `urdd` program: makes a data folder, serves it, makes and lists its repositories,
+//! mints its tokens.
 //!
 //! ```text
 //! urdd init <DIR> [--listen ADDR] [--admin ADDR]
 //! urdd serve <DIR> [--insecure-plain]
 //! urdd repo create <NAME> [--dir DIR]
 //! urdd repo list [--dir DIR]
+//! urdd key public [--dir DIR]
+//! urdd token mint --user USER --repo <NAME|*> --op <read|write|admin> --ttl TTL [--dir DIR]
 //! ```
+//!
+//! `urdd serve` reads the folder's list of revoked tokens again on SIGHUP.
 //!
 //! This is the only code of the crate that reads the process: its arguments, its working
 //! directory, its signals, and its standard error, where the log goes.
@@ -15,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use urd_auth::{Op, Repos};
 use urd_env::{Env as _, Net as _, RealEnv};
-use urdd::{Config, Done, Options, Server, admin, folder};
+use urdd::{Config, Done, Options, Revocations, Server, admin, folder, tokens};
 
 /// The server of Urd's repositories.
 #[derive(Parser)]
@@ -28,7 +34,7 @@ struct Line {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Make a data folder: its configuration, and a place for repositories.
+    /// Make a data folder: its configuration, its key, and a place for repositories.
     Init {
         /// The folder, made if missing.
         dir: PathBuf,
@@ -39,7 +45,8 @@ enum Command {
         #[arg(long, default_value_t = urdd::config::DEFAULT_ADMIN)]
         admin: SocketAddr,
     },
-    /// Serve every repository of a data folder, until SIGTERM or Ctrl-C.
+    /// Serve every repository of a data folder, until SIGTERM or Ctrl-C. SIGHUP reads the
+    /// list of revoked tokens again.
     Serve {
         /// The data folder.
         dir: PathBuf,
@@ -53,6 +60,49 @@ enum Command {
     Repo {
         #[command(subcommand)]
         command: RepoCommand,
+    },
+    /// The data folder's key, which signs its tokens.
+    Key {
+        #[command(subcommand)]
+        command: KeyCommand,
+    },
+    /// Make tokens, on the data folder, with no server.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeyCommand {
+    /// Print the public key, which checks the folder's tokens.
+    Public {
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Print a token on standard output, and its id, which revokes it, on standard error.
+    Mint {
+        /// Who holds it.
+        #[arg(long)]
+        user: String,
+        /// The repository it reaches, or `*` for every one.
+        #[arg(long)]
+        repo: Repos,
+        /// What it allows: `read`; `write`, which reads too; or `admin`, which allows every
+        /// call, the admin service's when it reaches every repository.
+        #[arg(long)]
+        op: Op,
+        /// How long it lasts: such as 90s, 30m, 8h, 7d or 1d12h.
+        #[arg(long, value_parser = tokens::parse_ttl)]
+        ttl: std::time::Duration,
+        /// The data folder.
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
     },
 }
 
@@ -152,6 +202,35 @@ async fn run(command: Command, cwd: &Path) -> Result<(), String> {
                 Ok(())
             }
         },
+        Command::Key {
+            command: KeyCommand::Public { dir },
+        } => {
+            let key = tokens::public_key(&env, &cwd.join(dir))
+                .await
+                .map_err(|error| error.to_string())?;
+            println!("{key}");
+            Ok(())
+        }
+        Command::Token {
+            command:
+                TokenCommand::Mint {
+                    user,
+                    repo,
+                    op,
+                    ttl,
+                    dir,
+                },
+        } => {
+            let token = tokens::mint(&env, &cwd.join(dir), &user, &repo, op, ttl)
+                .await
+                .map_err(|error| error.to_string())?;
+            let ids = token.ids().map_err(|error| error.to_string())?;
+            println!("{}", token.as_str());
+            if let Some(id) = ids.first() {
+                eprintln!("id {id}: write it in the folder's revoked file to revoke the token");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -173,10 +252,46 @@ async fn serve(dir: &Path, insecure_plain: bool) -> Result<(), String> {
         .bind(admin.port())
         .await
         .map_err(|error| format!("can't listen on {admin}: {error}"))?;
-    server
+    // Set before the server serves: a SIGHUP that comes first would end the process.
+    let reloads = reload_on_hangup(server.revocations());
+    let outcome = server
         .run(listener, admin_listener, stop())
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string());
+    if let Some(reloads) = reloads {
+        reloads.abort();
+    }
+    outcome
+}
+
+/// Reads the list of revoked tokens again at each SIGHUP, as long as the server runs: the
+/// handler is set at once, the reading done on a task of its own.
+#[cfg(unix)]
+fn reload_on_hangup(revocations: Revocations<RealEnv>) -> Option<tokio::task::JoinHandle<()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hangup = match signal(SignalKind::hangup()) {
+        Ok(hangup) => hangup,
+        Err(error) => {
+            tracing::warn!("no handler of SIGHUP, revoked tokens are read at the start: {error}");
+            return None;
+        }
+    };
+    Some(tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            match revocations.reload().await {
+                Ok(len) => tracing::info!(revoked = len, "read the revoked tokens again"),
+                Err(error) => tracing::warn!(
+                    "can't read the revoked tokens again, the list before stays: {error}"
+                ),
+            }
+        }
+    }))
+}
+
+/// Without SIGHUP, revoked tokens are read at the start alone.
+#[cfg(not(unix))]
+fn reload_on_hangup(_: Revocations<RealEnv>) -> Option<tokio::task::JoinHandle<()>> {
+    None
 }
 
 /// Resolves at the first SIGTERM or Ctrl-C.

@@ -1,7 +1,8 @@
 //! The server: a data folder's repositories on one listener, its admin service on another,
 //! until a stop.
 //!
-//! [`Server::open`] takes the data folder: its lock, its configuration, its certificate.
+//! [`Server::open`] takes the data folder: its lock, its configuration, its certificate, the
+//! public half of its key and its list of revoked tokens.
 //! [`Server::run`] serves the two listeners it is given, which come from the environment's
 //! network, so the same server runs on the real network and in the simulation. Each
 //! connection runs on a task of its own, its calls in parallel as the engine allows.
@@ -22,11 +23,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
+use urd_auth::{Op, Verifier};
 use urd_engine::{Engine, RepoApi};
 use urd_env::{Env, Listener, LockOf};
 use urd_local::Local;
 use urd_meta::MetaBackend;
-use urd_rpc::ServiceOptions;
+use urd_rpc::{Guard, ServiceOptions};
 
 use crate::admin;
 use crate::config::Config;
@@ -35,6 +37,7 @@ use crate::limits::{Admission, ConnectionSlots};
 use crate::log::Logged;
 use crate::repos::{Opener, Opening, Repos, Resolver};
 use crate::tls;
+use crate::tokens::Revocations;
 
 /// How long a client may take to finish the handshake of TLS.
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -114,6 +117,8 @@ pub struct Server<E: Env> {
     config: Config,
     tls: Option<TlsAcceptor>,
     options: Options,
+    /// What checks the token of each call.
+    verifier: Arc<Verifier>,
     /// The data folder's lock, held until the server is dropped.
     _lock: LockOf<E>,
 }
@@ -131,12 +136,13 @@ impl<E: Env> std::fmt::Debug for Server<E> {
 
 impl<E: Env> Server<E> {
     /// Takes the data folder `dir` to serve it: reads and checks its configuration, takes
-    /// its lock, and reads the certificate and key of TLS if it names them.
+    /// its lock, reads its key, of which it keeps the public half, and its list of revoked
+    /// tokens, and the certificate and key of TLS if it names them.
     ///
     /// # Errors
     ///
     /// [`ServeError::Folder`] if `dir` is no data folder, its configuration is not valid,
-    /// or another holds its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
+    /// its key or its list of revoked tokens does not read, or another holds its lock; [`ServeError::PlainNotLoopback`] if it would serve plain
     /// HTTP to the network unasked; [`ServeError::Tls`] if its certificate or key can't be
     /// used.
     pub async fn open(env: E, dir: &Path, options: Options) -> Result<Self, ServeError> {
@@ -151,6 +157,8 @@ impl<E: Env> Server<E> {
             .ok_or_else(|| FolderError::Busy {
                 lock: dir.join(folder::LOCK_FILE),
             })?;
+        let verifier = Arc::new(Verifier::new(folder::read_key(&env, dir).await?.public()));
+        verifier.revoke(folder::read_revoked(&env, dir).await?);
         let tls = match &config.tls {
             Some(files) => Some(
                 tls::acceptor(&env, dir, files)
@@ -165,8 +173,14 @@ impl<E: Env> Server<E> {
             config,
             tls,
             options,
+            verifier,
             _lock: lock,
         })
+    }
+
+    /// What reads the data folder's list of revoked tokens again, while the server runs.
+    pub fn revocations(&self) -> Revocations<E> {
+        Revocations::new(self.env.clone(), &self.dir, Arc::clone(&self.verifier))
     }
 
     /// The configuration of the data folder.
@@ -208,8 +222,15 @@ impl<E: Env> Server<E> {
     {
         let limits = &self.config.limits;
         let admission: Arc<dyn connectrpc::Interceptor> = Arc::new(Admission::new(limits));
+        // In this order, each before the body of a call is read: the limits bound every
+        // call, the token of one that comes through is checked, and only then is its
+        // repository opened.
         let options = ServiceOptions::default()
             .with_interceptor(Arc::clone(&admission))
+            .with_interceptor(Arc::new(Guard::repositories(
+                self.env.clone(),
+                Arc::clone(&self.verifier),
+            )))
             .with_interceptor(Arc::new(Opener(Arc::clone(&repos))))
             .with_time_limit(limits.call_time);
         let accepting = Arc::new(AtomicBool::new(true));
@@ -222,7 +243,14 @@ impl<E: Env> Server<E> {
                 self.env.clone(),
                 &self.dir,
                 Arc::clone(&repos),
-                &[admission],
+                &[
+                    admission,
+                    Arc::new(Guard::server(
+                        self.env.clone(),
+                        Arc::clone(&self.verifier),
+                        Op::Admin,
+                    )),
+                ],
                 limits.call_time,
             )
             .route("/healthz", health(&accepting)),

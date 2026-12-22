@@ -16,6 +16,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use tokio::sync::oneshot;
+use urd_auth::{Op, Repos, Token};
 use urd_engine::{RepoApi, WorkspaceName};
 use urd_env::{EntryKind, Env, File as _, Fs, Listener, Net, OpenOptions, RealEnv};
 use urd_rpc::RemoteClient;
@@ -23,7 +24,7 @@ use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person,
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::RepoPath;
-use urdd::{Config, Options, Server, folder};
+use urdd::{AdminClient, Config, Options, Revocations, Server, folder, tokens};
 
 /// Runs `future` to its end on a runtime of its own, with the real network and disk.
 pub fn run<T>(future: impl Future<Output = T>) -> T {
@@ -108,6 +109,10 @@ pub async fn folder_with(config: &Config, repos: &[&str]) -> (Scratch, PathBuf) 
 pub struct Running {
     pub port: u16,
     pub admin_port: u16,
+    /// A token of every repository, that allows every call, for a day.
+    pub token: Token,
+    /// What reads the list of revoked tokens again.
+    pub revocations: Revocations<RealEnv>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<Result<(), urdd::ServeError>>>,
 }
@@ -122,6 +127,17 @@ impl Running {
     pub async fn start_with(dir: &Path, options: Options) -> Self {
         let env = RealEnv::new();
         let server = Server::open(env.clone(), dir, options).await.unwrap();
+        let revocations = server.revocations();
+        let token = tokens::mint(
+            &env,
+            dir,
+            "test",
+            &Repos::All,
+            Op::Admin,
+            std::time::Duration::from_hours(24),
+        )
+        .await
+        .unwrap();
         let listener = env.net().bind(0).await.unwrap();
         let admin = env.net().bind(0).await.unwrap();
         let (port, admin_port) = (listener.local_port().unwrap(), admin.local_port().unwrap());
@@ -132,6 +148,8 @@ impl Running {
         Self {
             port,
             admin_port,
+            token,
+            revocations,
             stop: Some(stop),
             task: Some(task),
         }
@@ -142,9 +160,21 @@ impl Running {
         format!("http://127.0.0.1:{}/{name}", self.port)
     }
 
-    /// A client of the repository `name`.
+    /// A client of the repository `name`, with a token that allows every call.
     pub fn client(&self, name: &str) -> RemoteClient {
+        self.bare_client(name).with_token(&self.token)
+    }
+
+    /// A client of the repository `name`, with no token.
+    pub fn bare_client(&self, name: &str) -> RemoteClient {
         RemoteClient::new(&RealEnv::new(), &self.url(name)).unwrap()
+    }
+
+    /// A client of the admin service, with a token that allows every call.
+    pub fn admin(&self) -> AdminClient {
+        AdminClient::new(&RealEnv::new(), &format!("127.0.0.1:{}", self.admin_port))
+            .unwrap()
+            .with_token(&self.token)
     }
 
     /// Stops the server, and waits for its stop to end.

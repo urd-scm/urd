@@ -1,5 +1,6 @@
 //! The program itself: `urdd init`, `urdd repo create` on the folder, `urdd serve`, `urdd
-//! repo list` through the server, and a stop on SIGTERM that lets the server end cleanly.
+//! repo list` through the server, and a stop on SIGTERM that lets the server end cleanly;
+//! `urdd key public`, `urdd token mint`, and the list of revoked tokens read again on SIGHUP.
 
 #![cfg(unix)]
 #![allow(
@@ -19,8 +20,11 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
-use common::{Scratch, raw, read_file, run};
+use common::{Scratch, raw, read_file, run, write_file};
+use urd_auth::{PublicKey, Token};
+use urd_engine::{Error, RepoApi, Transport, TransportKind};
 use urd_env::{Env, Fs, RealEnv};
+use urd_rpc::RemoteClient;
 
 /// The program, with `args`, to its end.
 fn urdd(args: &[&str]) -> Output {
@@ -56,10 +60,42 @@ fn serving_port(dir: &Path, server: &mut Child) -> u16 {
 
 /// Sends SIGTERM to `child`, a process this test started, and waits for its end.
 fn terminate(child: Child) -> Output {
-    let pid = child.id().to_string();
-    let sent = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
-    assert!(sent.success());
+    signal(&child, "-TERM");
     child.wait_with_output().unwrap()
+}
+
+/// Sends the signal `which` to `child`, a process this test started.
+fn signal(child: &Child, which: &str) {
+    let pid = child.id().to_string();
+    let sent = Command::new("kill").args([which, &pid]).status().unwrap();
+    assert!(sent.success());
+}
+
+/// The kind of the failure of `result`, if it failed on its way.
+fn kind<T>(result: &Result<T, Error>) -> Option<TransportKind> {
+    match result {
+        Err(Error::Transport(Transport { kind, .. })) => Some(*kind),
+        _ => None,
+    }
+}
+
+/// A data folder made by the program in `scratch`, on ports of the loopback the system
+/// picks, with the repository `mono`.
+fn made(scratch: &Scratch) -> std::path::PathBuf {
+    let dir = scratch.dir.join("data");
+    let dir_arg = dir.to_str().unwrap();
+    let made = urdd(&[
+        "init",
+        dir_arg,
+        "--listen",
+        "127.0.0.1:0",
+        "--admin",
+        "127.0.0.1:0",
+    ]);
+    assert!(made.status.success(), "{made:?}");
+    let created = urdd(&["repo", "create", "mono", "--dir", dir_arg]);
+    assert!(created.status.success(), "{created:?}");
+    dir
 }
 
 #[test]
@@ -132,4 +168,92 @@ fn the_program_refuses_plain_http_to_the_network() {
     assert_eq!(refused.status.code(), Some(1));
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(error.contains("--insecure-plain"), "{error}");
+}
+
+#[test]
+fn the_program_mints_tokens_and_reads_the_revoked_ones_again_on_sighup() {
+    let scratch = Scratch::new();
+    let dir = made(&scratch);
+    let dir_arg = dir.to_str().unwrap();
+    let public = urdd(&["key", "public", "--dir", dir_arg]);
+    assert!(public.status.success(), "{public:?}");
+    let public: PublicKey = String::from_utf8(public.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        public,
+        run(urdd::tokens::public_key(&RealEnv::new(), &dir)).unwrap()
+    );
+
+    let mint = |op: &str, ttl: &str| {
+        urdd(&[
+            "token", "mint", "--user", "ada", "--repo", "mono", "--op", op, "--ttl", ttl, "--dir",
+            dir_arg,
+        ])
+    };
+    for (op, ttl) in [
+        ("delete", "1h"),
+        ("read", "0s"),
+        ("read", "1y"),
+        ("read", ""),
+    ] {
+        let refused = mint(op, ttl);
+        assert!(!refused.status.success(), "{op} {ttl}: {refused:?}");
+        assert!(refused.stdout.is_empty(), "{op} {ttl}: {refused:?}");
+    }
+    let minted = mint("read", "1h");
+    assert!(minted.status.success(), "{minted:?}");
+    let token: Token = String::from_utf8(minted.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The id, on standard error, revokes it.
+    let said = String::from_utf8(minted.stderr).unwrap();
+    let id = token.ids().unwrap().remove(0);
+    assert!(said.contains(&id), "{said}");
+
+    let mut server = Command::new(env!("CARGO_BIN_EXE_urdd"))
+        .args(["serve", dir_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let port = serving_port(&dir, &mut server);
+    let client = RemoteClient::new(&RealEnv::new(), &format!("http://127.0.0.1:{port}/mono"))
+        .unwrap()
+        .with_token(&token);
+    run(async {
+        client.has_contents(&[]).await.unwrap();
+        assert_eq!(
+            kind(&client.put_contents(vec![b"x".to_vec()]).await),
+            Some(TransportKind::Denied)
+        );
+    });
+    let mut listed = read_file(&dir.join("revoked")).unwrap();
+    listed.extend_from_slice(format!("{id}\n").as_bytes());
+    write_file(&dir.join("revoked"), &listed);
+    // Not until the server reads the list again; then from its next call, which comes once
+    // the server has handled the signal.
+    run(async { client.has_contents(&[]).await.unwrap() });
+    signal(&server, "-HUP");
+    let refused = run(async {
+        for _ in 0..1000 {
+            let answer = kind(&client.has_contents(&[]).await);
+            if answer.is_some() {
+                return answer;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        None
+    });
+    assert_eq!(refused, Some(TransportKind::Unauthenticated));
+
+    let stopped = terminate(server);
+    let log = String::from_utf8_lossy(&stopped.stderr);
+    assert!(stopped.status.success(), "{stopped:?}\n{log}");
+    assert!(log.contains("read the revoked tokens again"), "{log}");
 }

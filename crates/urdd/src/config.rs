@@ -190,7 +190,7 @@ impl Config {
         if !config.admin.ip().is_loopback() {
             return Err(bad(
                 "admin",
-                "must be a loopback address: the admin service has no authentication",
+                "must be a loopback address: the admin service answers its own machine alone",
             ));
         }
         Ok(config)

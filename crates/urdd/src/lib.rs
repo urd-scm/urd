@@ -9,8 +9,12 @@
 //!   over one store and one metadata store each;
 //! - **repositories opened at their first call** and kept open, their lock held, so that a
 //!   local command can't open one meanwhile;
+//! - **tokens** ([`tokens`]): a private key made with the data folder signs them, `urdd
+//!   token mint` makes them with no server, and the server checks one on every call, before
+//!   the call's body is read, refusing a revoked one from its next call once the list is
+//!   read again;
 //! - **an admin service** ([`admin`]) that makes and lists repositories, on a loopback
-//!   address of its own, as it has no authentication yet;
+//!   address of its own, for admin tokens alone;
 //! - **TLS**, or plain HTTP on a loopback address only, unless told otherwise at the start;
 //! - **limits**: calls in flight, in all and per connection, bytes of requests being read,
 //!   and the time of a call; past them a call fails at once, never hangs;
@@ -22,7 +26,7 @@
 //! run the whole server in the simulation, where a stop or a power cut comes in the middle
 //! of calls.
 //!
-//! Left to others: authentication, the service of objects, the client's remote commands, and
+//! Left to others: logins that give tokens, the service of objects, the client's remote commands, and
 //! packaging the program for a host.
 
 pub mod admin;
@@ -34,12 +38,14 @@ mod names;
 mod repos;
 mod server;
 mod tls;
+pub mod tokens;
 
 pub use admin::{AdminClient, AdminError, CommandError, Done};
 pub use config::{Config, ConfigError, Limits, Tls};
 pub use folder::{CreateError, FolderError};
 pub use names::{InvalidRepoName, RepoName};
 pub use server::{Options, ServeError, Server};
+pub use tokens::{MintError, Revocations};
 
 /// The package `urd.admin.v1`: the admin service and its messages, generated from
 /// `proto/urd/admin/v1/admin.proto`. A test generates it again, and fails if it differs:

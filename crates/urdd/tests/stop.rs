@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use common::{changeset, default_workspace, encoded};
+use urd_auth::{Op, Repos, Token};
 use urd_engine::{Error, MAX_ITEMS, RefName, RefRules, RepoApi};
 use urd_env::sim::{CrashMode, DiskFaults, Sim, SimBuilder, SimEnv};
 use urd_env::{Env, Net};
@@ -32,7 +33,7 @@ use urd_local::{Local, Options as LocalOptions};
 use urd_rpc::RemoteClient;
 use urd_types::id::{ChangesetId, ContentId};
 use urdd::{
-    CommandError, Config, CreateError, FolderError, Limits, Options, Server, admin, folder,
+    CommandError, Config, CreateError, FolderError, Limits, Options, Server, admin, folder, tokens,
 };
 
 /// The seeds the trial tries by default.
@@ -88,6 +89,8 @@ struct Record {
     checked: bool,
     violations: Vec<String>,
     stats: Stats,
+    /// The token the clients send: minted by the server once its folder is made.
+    token: Option<Token>,
 }
 
 type Shared = Arc<Mutex<Record>>;
@@ -252,6 +255,19 @@ async fn server(env: SimEnv, shared: Shared) -> io::Result<()> {
             Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
         }
     }
+    if lock(&shared).token.is_none() {
+        let token = tokens::mint(
+            &env,
+            &dir,
+            "trial",
+            &Repos::All,
+            Op::Write,
+            Duration::from_hours(24),
+        )
+        .await
+        .map_err(io::Error::other)?;
+        lock(&shared).token = Some(token);
+    }
     let server = Server::open(env.clone(), &dir, Options::default())
         .await
         .map_err(io::Error::other)?;
@@ -280,17 +296,25 @@ async fn server(env: SimEnv, shared: Shared) -> io::Result<()> {
     Ok(())
 }
 
-/// A client of the repository, which gives up on a call after `timeout`.
-fn client(env: &SimEnv, timeout: Duration) -> RemoteClient {
+/// A client of the repository, which gives up on a call after `timeout`, with the token
+/// of the server, once it has minted one.
+async fn client(env: &SimEnv, shared: &Shared, timeout: Duration) -> RemoteClient {
+    let token = loop {
+        if let Some(token) = lock(shared).token.clone() {
+            break token;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
     RemoteClient::new(env, &format!("http://{SERVER}:{PORT}/{REPO}"))
         .unwrap()
         .with_timeout(timeout)
+        .with_token(&token)
 }
 
 /// The writer: three loops at once, until the trial finishes: contents put, changesets
 /// created on the default workspace, and a ref moved after them.
 async fn writer(env: SimEnv, shared: Shared) -> io::Result<()> {
-    let repo = client(&env, Duration::from_secs(2));
+    let repo = client(&env, &shared, Duration::from_secs(2)).await;
     let seed = env.random_u64()?;
     tokio::join!(
         put_contents(&repo, &shared, "p0", seed),
@@ -416,7 +440,7 @@ async fn move_ref(repo: &RemoteClient, shared: &Shared) {
 
 /// Checks that everything acknowledged is there.
 async fn check(env: SimEnv, shared: Shared) -> io::Result<()> {
-    let repo = client(&env, Duration::from_secs(5));
+    let repo = client(&env, &shared, Duration::from_secs(5)).await;
     // The server boots: wait for it to answer.
     let mut tries = 0;
     while repo.has_contents(&[]).await.is_err() {
