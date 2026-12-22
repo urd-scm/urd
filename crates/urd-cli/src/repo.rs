@@ -121,9 +121,10 @@ pub async fn open<E: Env>(
     location: &Location,
 ) -> Result<Repo<E, impl MetaBackend + use<E>>, Failure> {
     let store = store_dir(location);
-    let local = Local::open(env.clone(), &store, store_options())
-        .await
-        .map_err(|error| local_failure(&error, location))?;
+    let local = match Local::open(env.clone(), &store, store_options()).await {
+        Ok(local) => local,
+        Err(error) => return Err(open_failure(env, &error, location).await),
+    };
     over(env, local, location).await
 }
 
@@ -140,9 +141,10 @@ pub async fn open_deferred<E: Env>(
     location: &Location,
 ) -> Result<Repo<E, impl MetaBackend + use<E>>, Failure> {
     let store = store_dir(location);
-    let local = Local::open(env.clone(), &store, store_options().with_defer(true))
-        .await
-        .map_err(|error| local_failure(&error, location))?;
+    let local = match Local::open(env.clone(), &store, store_options().with_defer(true)).await {
+        Ok(local) => local,
+        Err(error) => return Err(open_failure(env, &error, location).await),
+    };
     over(env, local, location).await
 }
 
@@ -159,9 +161,10 @@ pub async fn open_reading<E: Env>(
     location: &Location,
 ) -> Result<Repo<E, impl MetaBackend + use<E>>, Failure> {
     let store = store_dir(location);
-    let local = Local::open_reading(env.clone(), &store, store_options())
-        .await
-        .map_err(|error| local_failure(&error, location))?;
+    let local = match Local::open_reading(env.clone(), &store, store_options()).await {
+        Ok(local) => local,
+        Err(error) => return Err(open_failure(env, &error, location).await),
+    };
     over(env, local, location).await
 }
 
@@ -558,6 +561,42 @@ pub(crate) fn incomplete(location: &Location) -> Failure {
         Details::IncompleteRepository {
             dir: location.dir.clone(),
         },
+    )
+}
+
+/// The lock file that a server of repositories, `urdd`, holds in a repository's directory
+/// for as long as it holds the repository open: an empty file, which only the server
+/// creates. A command whose store is busy looks at it to tell why.
+pub const SERVED_FILE: &str = "served";
+
+/// What a failure to open or make the store of the repository at `location` is: as
+/// [`local_failure`] says, but a store busy because a server holds the repository says so.
+pub(crate) async fn open_failure<E: Env>(
+    env: &E,
+    error: &LocalOpenError,
+    location: &Location,
+) -> Failure {
+    let LocalOpenError::Busy { lock } = error else {
+        return local_failure(error, location);
+    };
+    let (fs, served) = (env.fs().clone(), location.dir.join(SERVED_FILE));
+    let held = env
+        .blocking(move || {
+            // Never made here: a lock taken on a missing file would make it.
+            fs.metadata(&served).is_ok()
+                && matches!(fs.try_lock(&served, LockKind::Shared), Ok(None))
+        })
+        .await;
+    if !held {
+        return local_failure(error, location);
+    }
+    Failure::new(
+        format!(
+            "the repository is served by urdd, which holds it open: its lock is {}",
+            lock.display()
+        ),
+        Some("reach it through the server, or stop the server to use it here".to_owned()),
+        Details::InUse { lock: lock.clone() },
     )
 }
 

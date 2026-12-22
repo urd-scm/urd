@@ -34,7 +34,7 @@ use crate::context::{Context, REPOSITORY_VAR};
 use crate::failure::{Details, Failure};
 use crate::git::{self, GIT_DIR};
 use crate::output::{Answer, Document};
-use crate::repo::{self, engine_open_failure, local_failure, store_dir, store_options, wc_dir};
+use crate::repo::{self, engine_open_failure, open_failure, store_dir, store_options, wc_dir};
 use crate::repository::Location;
 
 /// The answer of `urd init`.
@@ -119,10 +119,13 @@ pub async fn run<E: Env>(dir: Option<PathBuf>, context: &mut Context<E>) -> Resu
     let store = store_dir(&location);
     let local = match Local::init(env.clone(), &store, store_options()).await {
         Ok(local) => local,
-        Err(LocalOpenError::Exists { .. }) => Local::open(env.clone(), &store, store_options())
-            .await
-            .map_err(|error| local_failure(&error, &location))?,
-        Err(error) => return Err(local_failure(&error, &location)),
+        Err(LocalOpenError::Exists { .. }) => {
+            match Local::open(env.clone(), &store, store_options()).await {
+                Ok(local) => local,
+                Err(error) => return Err(open_failure(&env, &error, &location).await),
+            }
+        }
+        Err(error) => return Err(open_failure(&env, &error, &location).await),
     };
     let mut warnings = Vec::new();
     let made = make_state(&env, &local, &location, &mut warnings).await;
