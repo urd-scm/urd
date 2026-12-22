@@ -69,6 +69,10 @@
           - "crates/urd-proto/**"
           - "crates/urd-rpc/**"
 
+"area: urdd":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urdd/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
