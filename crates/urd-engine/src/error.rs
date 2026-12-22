@@ -370,6 +370,13 @@ pub enum TransportKind {
     /// request it could not read, a protocol it does not speak, a failure of the server
     /// itself. The detail gives the server's code and words.
     Rejected,
+    /// The server takes no call without a good token, and the call had none: no token, one
+    /// that does not read, one of another server, an expired or revoked one. The call did
+    /// not happen; another token is needed.
+    Unauthenticated,
+    /// The call's token is good, and does not allow the call: a write with a token that
+    /// reads, a call of another repository. The call did not happen.
+    Denied,
 }
 
 /// Why [`Engine::init`](crate::Engine::init) or [`Engine::open`](crate::Engine::open)
@@ -743,7 +750,11 @@ impl TransportKind {
     pub const fn is_retry(self) -> bool {
         match self {
             Self::Unreachable | Self::Broken | Self::TimedOut => true,
-            Self::Malformed | Self::NoRepository | Self::Rejected => false,
+            Self::Malformed
+            | Self::NoRepository
+            | Self::Rejected
+            | Self::Unauthenticated
+            | Self::Denied => false,
         }
     }
 }
@@ -757,6 +768,8 @@ impl fmt::Display for TransportKind {
             Self::Malformed => "the server's answer does not read",
             Self::NoRepository => "the server has no such repository",
             Self::Rejected => "the server refused the call",
+            Self::Unauthenticated => "the server takes no call without a good token",
+            Self::Denied => "the token does not allow the call",
         })
     }
 }
@@ -821,9 +834,23 @@ mod tests {
             TransportKind::Malformed,
             TransportKind::NoRepository,
             TransportKind::Rejected,
+            TransportKind::Unauthenticated,
+            TransportKind::Denied,
         ] {
             assert!(!transport(kind, "").is_retry(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_token_refused_says_which_way() {
+        assert_eq!(
+            transport(TransportKind::Unauthenticated, "the token has expired").to_string(),
+            "the server takes no call without a good token: the token has expired"
+        );
+        assert_eq!(
+            transport(TransportKind::Denied, "").to_string(),
+            "the token does not allow the call"
+        );
     }
 
     #[test]
