@@ -278,7 +278,8 @@ pub enum CommandError {
     Folder(FolderError),
     /// The repository could not be made.
     Create(CreateError),
-    /// A server holds the folder, but wrote no address of its admin service.
+    /// A server holds the folder, but wrote no address of its admin service, even after a
+    /// wait.
     NoAddress {
         /// The data folder.
         dir: PathBuf,
@@ -309,27 +310,46 @@ impl fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
+/// How long a command waits for the address of a server that holds the data folder: a
+/// server takes the folder's lock, binds its listeners, then writes their addresses, so a
+/// command that comes in between finds the lock held and no address yet.
+const SERVING_WAIT: Duration = Duration::from_secs(2);
+
+/// How often a command looks again for that address while it waits.
+const SERVING_POLL: Duration = Duration::from_millis(20);
+
 /// The admin service of the server that holds the data folder `dir`, if one holds it; or
 /// the folder's lock, held, if none does.
+///
+/// A server that holds the lock but has not written its address yet is waited for, up to
+/// [`SERVING_WAIT`]; the lock is tried again meanwhile, in case the server stops.
 async fn server_or_lock<E: Env>(
     env: &E,
     dir: &Path,
 ) -> Result<Result<AdminClient, urd_env::LockOf<E>>, CommandError> {
-    if let Some(lock) = folder::try_lock(env, dir)
-        .await
-        .map_err(CommandError::Folder)?
-    {
-        return Ok(Err(lock));
+    let deadline = tokio::time::Instant::now() + SERVING_WAIT;
+    loop {
+        if let Some(lock) = folder::try_lock(env, dir)
+            .await
+            .map_err(CommandError::Folder)?
+        {
+            return Ok(Err(lock));
+        }
+        if let Some(address) = folder::read_admin(env, dir)
+            .await
+            .map_err(CommandError::Folder)?
+        {
+            return Ok(Ok(
+                AdminClient::new(env, &address).map_err(CommandError::Admin)?
+            ));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CommandError::NoAddress {
+                dir: dir.to_path_buf(),
+            });
+        }
+        tokio::time::sleep(SERVING_POLL).await;
     }
-    let address = folder::read_admin(env, dir)
-        .await
-        .map_err(CommandError::Folder)?
-        .ok_or_else(|| CommandError::NoAddress {
-            dir: dir.to_path_buf(),
-        })?;
-    Ok(Ok(
-        AdminClient::new(env, &address).map_err(CommandError::Admin)?
-    ))
 }
 
 /// `urdd repo create`: makes the repository `name` in the data folder `dir`, through the
