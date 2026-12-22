@@ -234,6 +234,21 @@ impl RemoteClient {
     /// Builds the generated client from the connection, the URL, the protocol and the
     /// encoding.
     fn rebuild(&mut self) {
+        self.client = pb::RepoClient::new(self.connection.clone(), self.config());
+    }
+
+    /// The connection every call goes over.
+    pub(crate) fn connection(&self) -> SharedHttp2Connection {
+        self.connection.clone()
+    }
+
+    /// How long a call waits for its answer.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// The configuration of the generated clients: the URL, the protocol and the encoding.
+    pub(crate) fn config(&self) -> ClientConfig {
         let config = ClientConfig::new(self.base.clone())
             .with_protocol(match self.protocol {
                 Protocol::Connect => ConnectProtocol::Connect,
@@ -241,15 +256,14 @@ impl RemoteClient {
                 Protocol::GrpcWeb => ConnectProtocol::GrpcWeb,
             })
             .with_default_max_message_size(MAX_MESSAGE_BYTES);
-        let config = match self.encoding {
+        match self.encoding {
             Encoding::Binary => config.proto(),
             Encoding::Json => config.json(),
-        };
-        self.client = pb::RepoClient::new(self.connection.clone(), config);
+        }
     }
 
     /// The options of each call: its headers, and its token.
-    fn options(&self) -> CallOptions {
+    pub(crate) fn options(&self) -> CallOptions {
         let options = CallOptions::default().with_max_message_size(MAX_MESSAGE_BYTES);
         if self.headers.is_none() && self.token.is_none() {
             return options;
@@ -269,7 +283,7 @@ impl RemoteClient {
     }
 
     /// The answer of the call `send`, within the client's timeout.
-    async fn call<T>(
+    pub(crate) async fn call<T>(
         &self,
         send: impl Future<Output = Result<T, ConnectError>>,
     ) -> Result<T, Error> {

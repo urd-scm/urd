@@ -35,11 +35,13 @@ use tokio::task::JoinSet;
 use urd_engine::state::{encode_tag, tag_key};
 use urd_engine::{Error, RepoApi};
 use urd_env::Listener;
+use urd_proto::objects::v1 as po;
 use urd_proto::v1 as pb;
 use urd_proto::view::v1 as pv;
 
 use crate::MAX_MESSAGE_BYTES;
 use crate::errors::to_connect;
+use crate::objects::ObjectStore;
 use crate::wire::{self, Bad, id, id_bytes, ids, ids_bytes, size};
 
 /// What finds the repositories a server serves, by the names their URLs give.
@@ -50,6 +52,18 @@ pub trait Resolve: Send + Sync + 'static {
     /// The repository named `name`, if there is one. The name is the path of the URL
     /// before the service, without its leading slash: it may hold slashes of its own.
     fn resolve(&self, name: &str) -> Option<Arc<Self::Repo>>;
+
+    /// The store of objects of the repository named `name`, for the service of objects
+    /// (`urd.objects.v1.Objects`); by default none, and the service answers
+    /// `unimplemented`.
+    ///
+    /// The repository's own calls, [`resolve`](Self::resolve)'s, check what they store; the
+    /// service of objects reads frames from this store as it holds them, and checks what it
+    /// stores here as the repository would.
+    fn objects(&self, name: &str) -> Option<ObjectStore> {
+        let _ = name;
+        None
+    }
 }
 
 impl<A, F> Resolve for F
@@ -83,8 +97,11 @@ pub fn router_with<R: Resolve>(resolver: R, options: &ServiceOptions) -> axum::R
         .with_max_request_body_size(MAX_MESSAGE_BYTES);
     let handlers = Arc::new(Handlers { resolver });
     let services = Chain(
-        pb::RepoServer::from_arc(Arc::clone(&handlers)),
-        pv::ViewServer::from_arc(handlers),
+        Chain(
+            pb::RepoServer::from_arc(Arc::clone(&handlers)),
+            pv::ViewServer::from_arc(Arc::clone(&handlers)),
+        ),
+        po::ObjectsServer::from_arc(handlers),
     );
     let mut service = ConnectRpcService::new(services).with_limits(limits);
     if let Some(limit) = options.time_limit {
@@ -231,10 +248,14 @@ where
 fn split_path(uri: &Uri) -> Option<(String, PathAndQuery)> {
     let path = uri.path();
     // The first service the path names ends the repository's name.
-    let at = [urd_proto::SERVICE, urd_proto::VIEW_SERVICE]
-        .iter()
-        .filter_map(|service| path.find(&format!("/{service}/")))
-        .min()?;
+    let at = [
+        urd_proto::SERVICE,
+        urd_proto::VIEW_SERVICE,
+        urd_proto::OBJECTS_SERVICE,
+    ]
+    .iter()
+    .filter_map(|service| path.find(&format!("/{service}/")))
+    .min()?;
     let name = path.get(1..at).unwrap_or_default().to_owned();
     let rest = match uri.query() {
         Some(query) => format!("{}?{query}", &path[at..]),
@@ -252,6 +273,25 @@ pub(crate) struct Handlers<R> {
 impl<R: Resolve> Handlers<R> {
     /// The repository a call is for.
     pub(crate) fn repo(&self, ctx: &RequestContext) -> Result<Arc<R::Repo>, ConnectError> {
+        let name = Self::name(ctx)?;
+        self.resolver
+            .resolve(name)
+            .ok_or_else(|| ConnectError::not_found(format!("no repository named {name:?}")))
+    }
+
+    /// The store of objects of the repository a call is for.
+    pub(crate) fn objects(&self, ctx: &RequestContext) -> Result<ObjectStore, ConnectError> {
+        self.repo(ctx)?;
+        let name = Self::name(ctx)?;
+        self.resolver.objects(name).ok_or_else(|| {
+            ConnectError::unimplemented(format!(
+                "the objects of the repository {name:?} are not served here"
+            ))
+        })
+    }
+
+    /// The name of the repository a call is for.
+    fn name(ctx: &RequestContext) -> Result<&str, ConnectError> {
         let name = ctx
             .extensions()
             .get::<RepoName>()
@@ -259,9 +299,7 @@ impl<R: Resolve> Handlers<R> {
         if name.is_empty() {
             return Err(ConnectError::not_found("the URL names no repository"));
         }
-        self.resolver
-            .resolve(name)
-            .ok_or_else(|| ConnectError::not_found(format!("no repository named {name:?}")))
+        Ok(name)
     }
 }
 

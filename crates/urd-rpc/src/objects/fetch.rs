@@ -1,0 +1,370 @@
+//! The fetch of a tree, and of the contents of its files, into a store.
+//!
+//! The trees come first, through one expansion, or level by level with one round of calls
+//! a level; then the contents their files name that the store lacks, in calls of at most
+//! [`MAX_OBJECT_IDS`] ids and about [`CALL_BYTES`] bytes, a few at once, each answer read
+//! in a task of its own so that the checks of several run side by side.
+//!
+//! Every object is written to the store as soon as its part of an answer is checked, and
+//! the store keeps it: a fetch cut anywhere keeps what it wrote, and the next one asks only
+//! for the rest. A node is written before the nodes it names, so a store that holds a node
+//! may lack what is under it; a fetch level by level reads such a node from the store and
+//! goes on below it, so it never takes a node held for a tree held whole.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use futures_util::stream::{self, StreamExt};
+use tokio::task::JoinSet;
+use urd_engine::TransportKind;
+use urd_store::ObjectBackend;
+use urd_types::Hash;
+use urd_types::id::TreeId;
+use urd_types::object::ObjectType;
+
+use super::client::{BadAnswer, Object, ObjectsClient, ObjectsError, Part, Wrong};
+use super::{MAX_OBJECT_IDS, Node, node};
+use crate::errors::transport;
+
+/// About how many bytes of contents a call of a fetch asks for: a call ends once its
+/// contents reach this many, by the sizes their trees give.
+const CALL_BYTES: u64 = 32 << 20;
+
+/// How many calls a fetch has under way at once.
+const CALLS: usize = 4;
+
+/// How many objects a fetch looks for in its store at once.
+const LOOKUPS: usize = 64;
+
+/// How a fetch reads the trees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Trees {
+    /// Through one expansion if the store lacks the root, level by level if it holds it:
+    /// a store that holds the root may hold much of what is under it.
+    #[default]
+    Auto,
+    /// Through one expansion, which gives every node in one call.
+    Expand,
+    /// Level by level: the nodes of a level the store lacks, in one round of calls.
+    Levels,
+}
+
+/// What a fetch did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Fetched {
+    /// The nodes of trees fetched.
+    pub trees: u64,
+    /// The contents fetched.
+    pub contents: u64,
+    /// The bytes of the objects fetched.
+    pub bytes: u64,
+    /// The objects the store held already, which were not fetched.
+    pub held: u64,
+    /// The rounds of calls, each waiting on the answers of the one before: one for the
+    /// trees through an expansion, or one a level of nodes the store lacks; and one for the
+    /// contents.
+    pub round_trips: u32,
+}
+
+impl ObjectsClient {
+    /// Fetches the tree `root`, every node under it and the contents of its files, into
+    /// `store`, which then holds them all; `trees` says how the trees are read.
+    ///
+    /// What the store holds is not fetched again. Every object is checked, and written to
+    /// the store as its part of an answer comes: a fetch that fails, or is dropped, keeps
+    /// what it wrote, and the next fetch completes it.
+    ///
+    /// # Errors
+    ///
+    /// - [`ObjectsError::Missing`] if the repository lacks objects of the tree: the rest is
+    ///   fetched, and the error names them;
+    /// - [`ObjectsError::BadAnswer`] if the server gives anything other than what was
+    ///   asked: nothing of it is written;
+    /// - [`ObjectsError::Remote`] if a call fails;
+    /// - [`ObjectsError::Store`] if the store fails.
+    pub async fn fetch<B: ObjectBackend>(
+        &self,
+        root: TreeId,
+        store: &B,
+        trees: Trees,
+    ) -> Result<Fetched, ObjectsError> {
+        let mut fetch = Fetch {
+            client: self.clone(),
+            store: store.clone(),
+            fetched: Fetched::default(),
+            contents: BTreeMap::new(),
+            missing: Vec::new(),
+        };
+        let expand = match trees {
+            Trees::Expand => true,
+            Trees::Levels => false,
+            Trees::Auto => !store.has(root.hash()).await.map_err(ObjectsError::Store)?,
+        };
+        let expanded = if expand {
+            fetch.expand(root).await?
+        } else {
+            false
+        };
+        if !expanded {
+            fetch.levels(root).await?;
+        }
+        fetch.contents().await?;
+        if fetch.missing.is_empty() {
+            Ok(fetch.fetched)
+        } else {
+            fetch.missing.sort_unstable();
+            fetch.missing.dedup();
+            Err(ObjectsError::Missing(fetch.missing))
+        }
+    }
+}
+
+/// A fetch under way.
+struct Fetch<B> {
+    client: ObjectsClient,
+    store: B,
+    fetched: Fetched,
+    /// The contents the trees name, with their sizes.
+    contents: BTreeMap<Hash, u64>,
+    /// The objects the repository lacks.
+    missing: Vec<Hash>,
+}
+
+impl<B: ObjectBackend> Fetch<B> {
+    /// Fetches every node under `root` through one expansion; `false` if the server
+    /// refused it for its size, so that the trees are to be read level by level.
+    async fn expand(&mut self, root: TreeId) -> Result<bool, ObjectsError> {
+        let mut answer = self.client.expand(root, None, None).await?;
+        self.fetched.round_trips += 1;
+        loop {
+            match answer.next().await {
+                Ok(Some(part)) => {
+                    let written = write(&self.store, part).await?;
+                    for object in &written.objects {
+                        self.contents.extend(read_node(object)?.files);
+                    }
+                    self.note(&written);
+                }
+                Ok(None) => return Ok(true),
+                Err(_) if answer.exhausted() => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Fetches every node under `root` the store lacks, level by level.
+    async fn levels(&mut self, root: TreeId) -> Result<(), ObjectsError> {
+        let mut seen = BTreeSet::from([root.hash()]);
+        let mut level = vec![(root.hash(), ObjectType::Tree)];
+        while !level.is_empty() {
+            let held = held(&self.store, level.iter().map(|(id, _)| *id)).await?;
+            let mut wanted = BTreeMap::new();
+            let mut nodes = Vec::new();
+            for ((id, ty), held) in level.into_iter().zip(held) {
+                let stored = if held {
+                    self.store.get(id).await.map_err(ObjectsError::Store)?
+                } else {
+                    None
+                };
+                match stored {
+                    Some(stored) => {
+                        self.fetched.held += 1;
+                        nodes.push(Object {
+                            id,
+                            ty: stored.ty,
+                            bytes: stored.bytes,
+                        });
+                    }
+                    None => {
+                        wanted.insert(id, ty);
+                    }
+                }
+            }
+            if !wanted.is_empty() {
+                self.fetched.round_trips += 1;
+                let ids: Vec<Hash> = wanted.keys().copied().collect();
+                let batches = ids.chunks(MAX_OBJECT_IDS).map(<[Hash]>::to_vec).collect();
+                for written in self.calls(batches).await? {
+                    // A node of the type its namer gives: a tree is named as a tree.
+                    if let Some(object) = written
+                        .objects
+                        .iter()
+                        .find(|object| wanted.get(&object.id) != Some(&object.ty))
+                    {
+                        return Err(bad(object.id, Wrong::Type));
+                    }
+                    self.note(&written);
+                    nodes.extend(written.objects);
+                }
+            }
+            let mut next = Vec::new();
+            for object in &nodes {
+                let node = read_node(object)?;
+                self.contents.extend(node.files);
+                let shards = node
+                    .shards
+                    .into_iter()
+                    .map(|id| (id, ObjectType::TreeShard));
+                let dirs = node.dirs.into_iter().map(|id| (id, ObjectType::Tree));
+                next.extend(shards.chain(dirs).filter(|(id, _)| seen.insert(*id)));
+            }
+            level = next;
+        }
+        Ok(())
+    }
+
+    /// Fetches the contents the trees name that the store lacks.
+    async fn contents(&mut self) -> Result<(), ObjectsError> {
+        let named = std::mem::take(&mut self.contents);
+        let held = held(&self.store, named.keys().copied()).await?;
+        let mut batches = Vec::new();
+        let (mut batch, mut bytes) = (Vec::new(), 0_u64);
+        for ((id, size), held) in named.into_iter().zip(held) {
+            if held {
+                self.fetched.held += 1;
+                continue;
+            }
+            if batch.len() == MAX_OBJECT_IDS || bytes >= CALL_BYTES {
+                batches.push(std::mem::take(&mut batch));
+                bytes = 0;
+            }
+            batch.push(id);
+            bytes = bytes.saturating_add(size);
+        }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
+        if batches.is_empty() {
+            return Ok(());
+        }
+        self.fetched.round_trips += 1;
+        for written in self.calls(batches).await? {
+            self.note(&written);
+        }
+        Ok(())
+    }
+
+    /// Runs the calls of `batches`, [`CALLS`] at once, each in a task of its own that
+    /// checks its answer and writes it; gives what each wrote.
+    async fn calls(&self, batches: Vec<Vec<Hash>>) -> Result<Vec<Written>, ObjectsError> {
+        let mut batches = batches.into_iter();
+        let mut running = JoinSet::new();
+        let mut done = Vec::new();
+        loop {
+            while running.len() < CALLS
+                && let Some(batch) = batches.next()
+            {
+                let (client, store) = (self.client.clone(), self.store.clone());
+                running.spawn(async move { call(&client, &store, &batch).await });
+            }
+            let Some(ended) = running.join_next().await else {
+                return Ok(done);
+            };
+            match ended {
+                Ok(written) => done.push(written?),
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => {
+                    return Err(ObjectsError::Remote(transport(
+                        TransportKind::Broken,
+                        format!("a call of the fetch was cut: {error}"),
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Notes what was written: the counts, and what is missing.
+    fn note(&mut self, written: &Written) {
+        self.fetched.trees += written.nodes;
+        self.fetched.contents += written.others;
+        self.fetched.bytes += written.bytes;
+        self.missing.extend_from_slice(&written.missing);
+    }
+}
+
+/// What a call of a fetch wrote.
+#[derive(Default)]
+struct Written {
+    /// The nodes of trees it wrote.
+    objects: Vec<Object>,
+    /// How many nodes of trees it wrote.
+    nodes: u64,
+    /// How many other objects it wrote.
+    others: u64,
+    /// The bytes of all the objects it wrote.
+    bytes: u64,
+    /// The ids the repository lacks.
+    missing: Vec<Hash>,
+}
+
+/// Fetches the objects `ids` into `store`.
+async fn call<B: ObjectBackend>(
+    client: &ObjectsClient,
+    store: &B,
+    ids: &[Hash],
+) -> Result<Written, ObjectsError> {
+    let mut answer = client.get(ids).await?;
+    let mut all = Written::default();
+    while let Some(part) = answer.next().await? {
+        let written = write(store, part).await?;
+        all.objects.extend(written.objects);
+        all.nodes += written.nodes;
+        all.others += written.others;
+        all.bytes += written.bytes;
+        all.missing.extend(written.missing);
+    }
+    Ok(all)
+}
+
+/// Writes the objects of `part` into `store`, all at once; keeps the nodes of trees.
+async fn write<B: ObjectBackend>(store: &B, part: Part) -> Result<Written, ObjectsError> {
+    let mut written = Written {
+        missing: part.missing,
+        ..Written::default()
+    };
+    let mut puts = Vec::with_capacity(part.objects.len());
+    for object in part.objects {
+        written.bytes += object.bytes.len() as u64;
+        if matches!(object.ty, ObjectType::Tree | ObjectType::TreeShard) {
+            written.nodes += 1;
+            puts.push(store.put(object.ty, object.id, object.bytes.clone()));
+            written.objects.push(object);
+        } else {
+            written.others += 1;
+            puts.push(store.put(object.ty, object.id, object.bytes));
+        }
+    }
+    for put in futures_util::future::join_all(puts).await {
+        put.map_err(ObjectsError::Store)?;
+    }
+    Ok(written)
+}
+
+/// What the node `object` names.
+fn read_node(object: &Object) -> Result<Node, ObjectsError> {
+    node(object.ty, &object.bytes).map_err(|why| bad(object.id, Wrong::Node(why)))
+}
+
+/// A wrong answer about the object `id`.
+fn bad(id: Hash, wrong: Wrong) -> ObjectsError {
+    ObjectsError::BadAnswer(BadAnswer {
+        id: Some(id),
+        wrong,
+    })
+}
+
+/// Whether `store` holds each object of `ids`, in their order.
+async fn held<B: ObjectBackend>(
+    store: &B,
+    ids: impl Iterator<Item = Hash>,
+) -> Result<Vec<bool>, ObjectsError> {
+    stream::iter(ids)
+        .map(|id| store.has(id))
+        .buffered(LOOKUPS)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .map(|held| held.map_err(ObjectsError::Store))
+        .collect()
+}
