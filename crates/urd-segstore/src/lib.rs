@@ -773,6 +773,53 @@ impl<E: Env> SegStore<E> {
     /// - [`StoreError::OutOfSegmentNumbers`] if no segment can be started: the store is
     ///   poisoned.
     pub async fn put(&self, id: Hash, tag: u8, bytes: &[u8]) -> Result<Put, StoreError> {
+        let (ty, raw_len) = self.checked_put(id, tag, bytes)?;
+        let Some(prior) = self.prior(id).await? else {
+            return Ok(Put::AlreadyPresent);
+        };
+        let (frame, saved) = self.encoded(ty, id, raw_len, bytes).await?;
+        self.append(id, frame, saved, prior).await
+    }
+
+    /// Stores the object `id`, of the type whose tag is `tag`, whose bytes are `bytes`, as
+    /// [`put`](Self::put) does; `frame` is a frame of it as another store holds it, for a
+    /// writer that received the object that way. If `frame` is one whole frame of the
+    /// object, compressed with a codec this version reads into fewer bytes than the
+    /// object's, it is written as it is, and the object is not compressed again. Any other
+    /// frame is not kept: one that is not compressed, or saves nothing, as the store's
+    /// options may compress the object better; and one that fails a check, as no frame is
+    /// written unless it gives back `bytes`. The object is then stored as `put` stores it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`put`](Self::put), checked on `bytes` in the same order. A frame that is
+    /// not kept is no error.
+    pub async fn put_frame(
+        &self,
+        id: Hash,
+        tag: u8,
+        bytes: &[u8],
+        frame: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        let (ty, raw_len) = self.checked_put(id, tag, bytes)?;
+        let Some(prior) = self.prior(id).await? else {
+            return Ok(Put::AlreadyPresent);
+        };
+        let (frame, saved) = match kept(&frame, id, tag, bytes) {
+            Some(payload_len) => (frame, (bytes.len() - payload_len) as u64),
+            None => self.encoded(ty, id, raw_len, bytes).await?,
+        };
+        self.append(id, frame, saved, prior).await
+    }
+
+    /// The checks of a put, in their order: the store's state, the object's type, its
+    /// length and its id. Gives its type and length.
+    fn checked_put(
+        &self,
+        id: Hash,
+        tag: u8,
+        bytes: &[u8],
+    ) -> Result<(ObjectType, u32), StoreError> {
         if let Some(stopped) = self.shared.state().stopped() {
             return Err(stopped);
         }
@@ -780,24 +827,29 @@ impl<E: Env> SegStore<E> {
             return Err(StoreError::ReadOnly);
         }
         let ty = ObjectType::from_tag(tag).ok_or(StoreError::UnknownTag(tag))?;
-        let too_large = || StoreError::TooLarge {
-            len: bytes.len() as u64,
-        };
         let raw_len = u32::try_from(bytes.len())
             .ok()
             .filter(|&len| len <= MAX_PAYLOAD_LEN)
-            .ok_or_else(too_large)?;
+            .ok_or(StoreError::TooLarge {
+                len: bytes.len() as u64,
+            })?;
         let actual = ty.hash(bytes);
         if actual != id {
             return Err(StoreError::IdMismatch { id, actual });
         }
+        Ok((ty, raw_len))
+    }
+
+    /// What a put of `id` finds before it writes: `None` if the store holds the object, so
+    /// that the put writes nothing, else what the write replaces.
+    async fn prior(&self, id: Hash) -> Result<Option<Prior>, StoreError> {
         {
             let state = self.shared.state();
             if let Some(stopped) = state.stopped() {
                 return Err(stopped);
             }
             if state.objects.contains_key(&id) {
-                return Ok(Put::AlreadyPresent);
+                return Ok(None);
             }
         }
         // What the index holds before its mark is durable: a put of it writes nothing, once
@@ -811,14 +863,14 @@ impl<E: Env> SegStore<E> {
         } else {
             self.lookup(id).await
         };
-        let prior = match looked {
+        Ok(Some(match looked {
             Ok((Lookup::At(location), _)) => {
                 if self.verifies(id, location).await {
                     #[cfg(feature = "counts")]
                     self.shared
                         .checked_puts
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(Put::AlreadyPresent);
+                    return Ok(None);
                 }
                 Prior::Replaced
             }
@@ -828,13 +880,25 @@ impl<E: Env> SegStore<E> {
                     self.shared
                         .checked_puts
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(Put::AlreadyPresent);
+                    return Ok(None);
                 }
                 Prior::Absent(below)
             }
             Ok((Lookup::Absent, below)) => Prior::Absent(below),
             Err(_) => Prior::Unknown,
-        };
+        }))
+    }
+
+    /// The frame the store writes of the object `id` of type `ty`, whose bytes are
+    /// `bytes`, of length `raw_len`, compressed as its options say; and the bytes its
+    /// compression saves.
+    async fn encoded(
+        &self,
+        ty: ObjectType,
+        id: Hash,
+        raw_len: u32,
+        bytes: &[u8],
+    ) -> Result<(Vec<u8>, u64), StoreError> {
         let compressed = self.compress(ty, bytes).await;
         let (codec, payload) = match &compressed {
             Some(payload) => (Codec::Zstd, payload.as_slice()),
@@ -843,17 +907,30 @@ impl<E: Env> SegStore<E> {
         let mut encoded = Vec::new();
         let frame = Frame {
             id,
-            tag,
+            tag: ty.tag(),
             codec,
             raw_len,
             payload,
         };
-        frame::encode(&frame, &mut encoded).map_err(|_| too_large())?;
+        frame::encode(&frame, &mut encoded).map_err(|_| StoreError::TooLarge {
+            len: bytes.len() as u64,
+        })?;
+        Ok((encoded, (bytes.len() - payload.len()) as u64))
+    }
+
+    /// Hands `frame`, the frame of `id`, to the writer, and waits until it is durable.
+    async fn append(
+        &self,
+        id: Hash,
+        frame: Vec<u8>,
+        saved: u64,
+        prior: Prior,
+    ) -> Result<Put, StoreError> {
         let (answer, answered) = oneshot::channel();
         let request = Request {
             id,
-            frame: encoded,
-            saved: (bytes.len() - payload.len()) as u64,
+            frame,
+            saved,
             prior,
             answer,
         };
@@ -1245,6 +1322,19 @@ fn checked(bytes: &[u8], id: Hash) -> Result<(Frame<'_>, ObjectType), ReadError>
         Some(ty) => Ok((frame, ty)),
         None => Err(ReadError::Corrupt(Corruption::OtherFrame)),
     }
+}
+
+/// If `frame` is one whole frame of the object `id` of the type `tag`, whose bytes are
+/// `bytes`, compressed with a codec this version reads into fewer bytes than the object's,
+/// the length of its payload: a frame a put may write as it is.
+fn kept(frame: &[u8], id: Hash, tag: u8, bytes: &[u8]) -> Option<usize> {
+    let (decoded, _) = checked(frame, id).ok()?;
+    let fits = decoded.tag == tag
+        && decoded.codec != Codec::None
+        && decoded.payload.len() < bytes.len()
+        && usize::try_from(decoded.raw_len).is_ok_and(|len| len == bytes.len());
+    let gives = fits && decoded.unpack().is_ok_and(|unpacked| *unpacked == *bytes);
+    gives.then_some(decoded.payload.len())
 }
 
 /// Reads the frame of `id` at `location` of `file`, and checks it without its payload: see
