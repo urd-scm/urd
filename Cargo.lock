@@ -2568,6 +2568,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+ "urd-auth",
  "urd-derive",
  "urd-engine",
  "urd-env",
