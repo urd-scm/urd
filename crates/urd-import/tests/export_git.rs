@@ -872,11 +872,13 @@ async fn a_target_that_borrows_the_objects_of_another_is_asked_for_them() {
     };
     let d = diamond(&scratch, "diamond.git");
     let api = imported(&d.repo, Config::default()).await;
-    // The target holds no object of its own: it borrows those of the source.
+    // The target holds no object of its own: it borrows those of the source, named with `/`
+    // on every system, as git reads it.
     let target = init(&scratch, "target.git");
+    let borrowed = d.repo.join("objects").to_str().unwrap().replace('\\', "/");
     std::fs::write(
         target.join("objects/info/alternates"),
-        format!("{}\n", d.repo.join("objects").display()),
+        format!("{borrowed}\n"),
     )
     .unwrap();
     let export = everything_as_in(&api, &d.repo).await;
