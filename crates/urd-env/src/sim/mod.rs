@@ -157,6 +157,13 @@
 //! a rename across fails, as on a real system. The file systems of one disk share its clock
 //! and its syncs. [`Fs::sync_fs`](crate::Fs::sync_fs) syncs the whole disk;
 //! [`SimBuilder::sync_fs`] makes systems that can't, as macOS and Windows.
+//!
+//! # Links
+//!
+//! The disks make symbolic links. [`SimFs::refuse_links`] makes a host's system refuse them
+//! from then on, with the error of Windows for a user without the privilege to make them, so
+//! that code that writes a link another way where the system makes none can be tested on
+//! every system.
 
 mod disk;
 mod fs;

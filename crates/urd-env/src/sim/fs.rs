@@ -200,6 +200,9 @@ impl Fs for SimFs {
             Cost::Plain,
             || format!("symlink {} {}", target.display(), link.display()),
             |ctx| {
+                if ctx.disk.refuses_links() {
+                    return Err(io::Error::from_raw_os_error(ERROR_PRIVILEGE_NOT_HELD));
+                }
                 ctx.inject_write()?;
                 ctx.disk.symlink(target, link)
             },
@@ -273,7 +276,32 @@ impl SimFs {
             |ctx| ctx.disk.mount(dir),
         )
     }
+
+    /// From now on, if `refused`, the system refuses to make links, as Windows does for a
+    /// user without the privilege to make them (Developer Mode off, not an administrator):
+    /// [`Fs::symlink`] fails with the raw OS error 1314, `ERROR_PRIVILEGE_NOT_HELD`, whatever
+    /// the system the simulation runs on, and makes nothing. With `false`, links are made
+    /// again. Links are made unless a test says otherwise; the links there are stay links.
+    /// It stays so across crashes.
+    ///
+    /// # Errors
+    ///
+    /// None but the stale handle of a host that crashed since.
+    pub fn refuse_links(&self, refused: bool) -> io::Result<()> {
+        self.host.disk(
+            Cost::Plain,
+            || format!("refuse_links {refused}"),
+            |ctx| {
+                ctx.disk.refuse_links(refused);
+                Ok(())
+            },
+        )
+    }
 }
+
+/// The error of Windows for a call that needs a privilege the user lacks, as making a link
+/// without the privilege to: `ERROR_PRIVILEGE_NOT_HELD`.
+const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 
 /// A lock on a file of a simulated file system, held until it is dropped.
 ///
