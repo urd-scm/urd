@@ -1,0 +1,66 @@
+// The refs of a repository as they move: their heads as they are, then each move, pushed by
+// the server as it makes it, so that a reader of refs keeps them without asking again.
+//
+// A repository is named by the path of the URL before the service, as for
+// `urd.repo.v1.Repo`: a watch of the repository `mono` of `https://host` is
+// `POST https://host/mono/urd.watch.v1.Watch/WatchRefs`.
+//
+// What a watcher holds is never more than a little late: a move reaches it once the server
+// made it, about the time the call that moved the ref is answered. It is no lock: a write
+// still names the version it expects, so that a watcher a move has not reached yet can only
+// see its write refused, never make a wrong one.
+
+syntax = "proto3";
+
+package urd.watch.v1;
+
+// The refs of a repository, as they move.
+service Watch {
+  // The refs `names` names, or every ref of the repository if it names none: first their
+  // heads as they are, in parts, the last of which is marked `current`; then each move,
+  // as the server makes it, each ref's moves in the order of their versions. A ref made
+  // after the call starts comes as a move, if the watch is of every ref.
+  //
+  // The stream lasts until the server stops or the watcher goes away. When nothing moves,
+  // the server sends an empty part every 15 seconds, so that a watcher that hears nothing
+  // for much longer knows that the stream is cut, and opens another. A watcher too slow to
+  // take the moves as they come has its stream ended with `resource_exhausted`: it opens
+  // another, which starts again from the heads as they are.
+  rpc WatchRefs(WatchRefsRequest) returns (stream RefEvents);
+}
+
+// The refs to watch.
+message WatchRefsRequest {
+  // Their names; none for every ref of the repository.
+  repeated string names = 1;
+}
+
+// A part of a watch: refs as they are, or as they moved.
+message RefEvents {
+  // The refs, each at most once a part.
+  repeated RefState refs = 1;
+  // Set on the last part of the heads as they were when the watch started: every part
+  // after it is of moves.
+  bool current = 2;
+}
+
+// How a ref moves.
+enum Moves {
+  // Only forward: the new head descends from the current one.
+  MOVES_FORWARD = 0;
+  // To any known changeset.
+  MOVES_ANYWHERE = 1;
+}
+
+// A ref as it is now.
+message RefState {
+  // Its name.
+  string name = 1;
+  // The changeset it is at; absent for a ref named in the request that there is none of.
+  optional bytes head = 2;
+  // How it may move.
+  Moves moves = 3;
+  // The version of its key in the repository: the revision of the transaction that last
+  // made or moved it. A later move has a higher version.
+  uint64 version = 4;
+}
