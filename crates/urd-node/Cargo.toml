@@ -1,0 +1,46 @@
+[package]
+name = "urd-node"
+description = "The daemon of a machine: one cache of objects for its user's checkouts and agents, fetches in flight joined, refs pushed by the server."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The names of the folders of the caches, and the keys of the tokens it trusts, in memory.
+blake3.workspace = true
+# The service of objects it serves, its interceptor, and the errors of its calls.
+connectrpc = { workspace = true, features = ["server"] }
+# The streams of its answers, and the puts of a part all at once.
+futures-util.workspace = true
+# The headers of its calls.
+http.workspace = true
+# The single flights, the streams of its fetches, the time limits and the tasks.
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+# What it does, in the program's log.
+tracing.workspace = true
+# The tokens of its callers, which it sends upstream.
+urd-auth = { path = "../urd-auth" }
+urd-engine = { path = "../urd-engine" }
+urd-env.workspace = true
+# The cache: a store of objects and records, one per server.
+urd-local = { path = "../urd-local" }
+urd-proto.workspace = true
+# The client of the servers upstream, and the server of its own calls.
+urd-rpc = { path = "../urd-rpc" }
+urd-store.workspace = true
+urd-types.workspace = true
+
+[dev-dependencies]
+# The router of a server in the tests.
+axum.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+# The repositories that fail every call, of the shared helpers of the tests.
+urd-derive = { path = "../urd-derive" }
+urd-env = { workspace = true, features = ["sim"] }
+urd-meta.workspace = true
+
+[lints]
+workspace = true
