@@ -382,6 +382,9 @@ fn the_sources_and_the_whole_of_a_map_read_a_page_at_a_time() {
             assert_eq!(read, entries, "a page of {limit}");
         }
         let (page, more) = engine.map_page(&other, None, 10).await.unwrap();
+        assert_eq!((page, more), (others.clone(), false));
+        // A page of exactly what is left: nothing more.
+        let (page, more) = engine.map_page(&other, None, 3).await.unwrap();
         assert_eq!((page, more), (others, false));
         let (page, more) = engine.map_page(&source("empty"), None, 10).await.unwrap();
         assert_eq!((page.len(), more), (0, false));
@@ -390,5 +393,30 @@ fn the_sources_and_the_whole_of_a_map_read_a_page_at_a_time() {
             .await
             .unwrap();
         assert_eq!((page, more), (vec![entries[2_499].clone()], false));
+    });
+}
+
+#[test]
+fn more_sources_than_a_page_holds_are_read_whole() {
+    run(async {
+        let (engine, _) = Engine::init(Clock::new(), MemObjects::new(), MemMeta::new())
+            .await
+            .unwrap();
+        let mut declared: Vec<(SourceName, Hash)> = (0..=MAX_ENTRIES)
+            .map(|n| (source(&format!("s{n:04}")), Hash::from_bytes([3; 32])))
+            .collect();
+        for (name, config) in &declared {
+            engine.declare_source(name, *config).await.unwrap();
+        }
+        assert_eq!(engine.sources().await.unwrap(), declared);
+        // Exactly a page of them.
+        let (engine, _) = Engine::init(Clock::new(), MemObjects::new(), MemMeta::new())
+            .await
+            .unwrap();
+        declared.pop();
+        for (name, config) in &declared {
+            engine.declare_source(name, *config).await.unwrap();
+        }
+        assert_eq!(engine.sources().await.unwrap(), declared);
     });
 }
