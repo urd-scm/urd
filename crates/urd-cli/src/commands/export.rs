@@ -317,14 +317,17 @@ async fn run<E: Env>(
         args,
         report_file: report_file.as_deref(),
     };
-    let opened = repo::open_reading(&env, &location).await?;
+    let opened = repo::open_api(context, &location, repo::Access::Reading).await?;
     let first = how.attempt(&opened.engine, &mut target).await;
     opened.close(context).await;
     let outcome = match first {
         Err(Attempt::ReadOnly) => {
-            let opened = repo::open_deferred(&env, &location).await?;
+            let opened = repo::open_api(context, &location, repo::Access::Deferred).await?;
             let second = how.attempt(&opened.engine, &mut target).await;
-            let closed = opened.local.close().await;
+            let (closed, notes) = opened.finish().await;
+            for note in notes {
+                context.warn(note);
+            }
             let outcome = match second {
                 Ok(outcome) => outcome,
                 Err(Attempt::Stop(stop)) => return Err(stop),

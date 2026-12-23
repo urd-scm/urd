@@ -131,7 +131,7 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
         author,
         offset: context.utc_offset(),
     };
-    let repo = repo::open_deferred(&env, &location).await?;
+    let repo = repo::open_api(context, &location, repo::Access::Deferred).await?;
     let mut warnings = Vec::new();
     let made = commit(
         &env,
@@ -144,7 +144,8 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
     )
     .await;
     // Durable before it answers: step 8, the close as the barrier.
-    let closed = repo.local.close().await;
+    let (closed, notes) = repo.finish().await;
+    warnings.extend(notes);
     let made = match made {
         Ok(made) => closed
             .map(|()| made)

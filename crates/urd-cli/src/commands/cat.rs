@@ -73,8 +73,7 @@ impl Answer for Cat {
 pub async fn run<E: Env>(args: &CatArgs, context: &mut Context<E>) -> Result<Cat, Failure> {
     let at_path = at_path(&args.file)?;
     let location = context.repository().await?;
-    let env = context.env().clone();
-    let repo = repo::open_reading(&env, &location).await?;
+    let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let cat = cat(&repo.engine, &location, &args.file, &at_path).await;
     repo.close(context).await;
     cat

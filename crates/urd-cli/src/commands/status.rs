@@ -129,7 +129,7 @@ pub async fn run<E: Env>(context: &mut Context<E>) -> Result<Status, Failure> {
     let location = context.repository().await?;
     let rules = context.ignore_rules().await?;
     let env = context.env().clone();
-    let repo = repo::open_reading(&env, &location).await?;
+    let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let mut warnings = Vec::new();
     let scanned = repo::scan(&env, &repo.engine, &location, &rules, &mut warnings).await;
     repo.close(context).await;

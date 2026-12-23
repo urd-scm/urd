@@ -60,8 +60,7 @@ impl Document for Show {
 /// The failures of finding and opening the repository, of the revision and of the engine.
 pub async fn document<E: Env>(args: &ShowArgs, context: &mut Context<E>) -> Result<Show, Failure> {
     let location = context.repository().await?;
-    let env = context.env().clone();
-    let repo = repo::open_reading(&env, &location).await?;
+    let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let page = page(&repo.engine, &location, args).await;
     repo.close(context).await;
     page
@@ -78,8 +77,7 @@ pub async fn text<E: Env>(
     parts: &mut Parts<'_>,
 ) -> Result<(), Stop> {
     let location = context.repository().await?;
-    let env = context.env().clone();
-    let repo = repo::open_reading(&env, &location).await?;
+    let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let mut warnings = Vec::new();
     let written = write(&repo.engine, &location, args, parts, &mut warnings).await;
     repo.close(context).await;

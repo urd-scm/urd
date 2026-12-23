@@ -6,6 +6,7 @@
 //! time.
 
 pub mod cat;
+pub mod clone;
 pub mod commit;
 pub mod diff;
 pub mod export;
@@ -15,10 +16,14 @@ pub mod import;
 pub mod import_stream;
 pub mod init;
 pub mod log;
+pub mod login;
 pub mod ls;
+pub mod publish;
 pub mod refs;
+pub mod remote;
 pub mod show;
 pub mod status;
+pub mod sync;
 pub mod tags;
 pub mod verify;
 pub mod version;

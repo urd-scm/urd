@@ -94,6 +94,26 @@ pub enum Command {
     /// to a repository of git as its own objects
     #[command(after_help = EXPORT_HELP, args_conflicts_with_subcommands = true)]
     Export(ExportArgs),
+    /// Name the servers the repository is on: add, remove or list its remotes
+    Remote(RemoteArgs),
+    /// Keep a token for a server, read on standard input, never on the command line
+    Login {
+        /// The server: a remote's name, or a URL of a repository on it
+        #[arg(value_name = "REMOTE|URL")]
+        server: String,
+    },
+    /// Forget the token kept for a server
+    Logout {
+        /// The server: a remote's name, or a URL of a repository on it
+        #[arg(value_name = "REMOTE|URL")]
+        server: String,
+    },
+    /// Send the repository to a server, check it there, then work through the server
+    Publish(PublishArgs),
+    /// Make a working copy of a repository on a server, with the files of a ref
+    Clone(CloneArgs),
+    /// Move the working copy to the newest head of the ref it follows on the server
+    Sync,
     /// Print the version of urd
     Version,
     /// Print the help of urd or of a command; with --json, the commands as data
@@ -207,6 +227,65 @@ const IMPORT_EXAMPLE: &str = "Examples:
   urd import git ../project
   urd import verify git ../project
   hg-fast-export | urd import stream --source hg";
+
+/// The arguments of `urd remote`.
+#[derive(Debug, Args)]
+pub struct RemoteArgs {
+    /// What to do with the remotes
+    #[command(subcommand)]
+    pub command: RemoteCommand,
+}
+
+/// The commands of `urd remote`.
+#[derive(Debug, Subcommand)]
+pub enum RemoteCommand {
+    /// Name a repository on a server: its base URL, as in `https://host/name`
+    Add {
+        /// The remote's name: letters, digits, `-` and `_`
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// The repository's URL
+        #[arg(value_name = "URL")]
+        url: String,
+    },
+    /// Forget a remote
+    Remove {
+        /// The remote's name
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// List the remotes, and which is the repository's server
+    List,
+}
+
+/// The arguments of `urd publish`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct PublishArgs {
+    /// The remote to publish to: the only one if none is named
+    #[arg(value_name = "REMOTE")]
+    pub remote: Option<String>,
+    /// The ref the working copy follows on the server, made at its head if the repository
+    /// has no ref of that name
+    #[arg(long = "ref", value_name = "NAME", default_value = "main")]
+    pub reference: String,
+}
+
+/// The arguments of `urd clone`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct CloneArgs {
+    /// Write the files of the ref in the working copy (the only kind of clone there is)
+    #[arg(long)]
+    pub materialized: bool,
+    /// The repository's URL, as in `https://host/name`
+    #[arg(value_name = "URL")]
+    pub url: String,
+    /// The top of the working copy: the last name of the URL if none is given
+    #[arg(value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+    /// The ref the working copy follows
+    #[arg(long = "ref", value_name = "NAME", default_value = "main")]
+    pub reference: String,
+}
 
 /// The arguments of `urd import`.
 #[derive(Debug, Args)]

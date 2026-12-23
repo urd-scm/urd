@@ -84,10 +84,24 @@ fn all_holds_every_code() {
             | Code::NotExact
             | Code::ExportFailed
             | Code::StreamRefused
-            | Code::InvalidMarks => {}
+            | Code::InvalidMarks
+            | Code::InvalidUrl
+            | Code::UnknownRemote
+            | Code::RemoteExists
+            | Code::InvalidToken
+            | Code::Unreachable
+            | Code::Unauthenticated
+            | Code::Denied
+            | Code::ServerFailed
+            | Code::AlreadyRemote
+            | Code::NotRemote
+            | Code::NotPublished
+            | Code::UncommittedChanges
+            | Code::Diverged
+            | Code::NotEmpty => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 32);
+    assert_eq!(Code::ALL.len(), 46);
 }
 
 #[test]

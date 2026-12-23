@@ -350,14 +350,17 @@ pub async fn run<E: Env>(
         given: &args.path,
         target: &target,
     };
-    let opened = repo::open_reading(&env, &location).await?;
+    let opened = repo::open_api(context, &location, repo::Access::Reading).await?;
     let first = how.attempt(&env, &opened.engine).await;
     opened.close(context).await;
     let (report, first) = match first {
         Err(Attempt::ReadOnly) => {
-            let opened = repo::open_deferred(&env, &location).await?;
+            let opened = repo::open_api(context, &location, repo::Access::Deferred).await?;
             let second = how.attempt(&env, &opened.engine).await;
-            let closed = opened.local.close().await;
+            let (closed, notes) = opened.finish().await;
+            for note in notes {
+                context.warn(note);
+            }
             let done = match second {
                 Ok(done) => done,
                 Err(Attempt::Stop(stop)) => return Err(stopped(stop)),

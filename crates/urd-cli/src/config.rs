@@ -8,11 +8,15 @@
 //! | `user.name` | string | who records changes: the name |
 //! | `user.email` | string | who records changes: the email |
 //! | `ignore.git` | boolean | whether a status follows git's ignore rules too (see [`crate::git`]): `.gitignore` files after `.urdignore` in each directory, git's own exclusions, then the user's global file. `urd init` sets it in the repository's file when the working copy is a git checkout; set or remove it by hand to change that |
+//! | `remote.<name>.url` | string | the base URL of a repository on a server, under a name of the repository's (`urd remote add` writes it); read from the repository's file only |
+//! | `server.remote` | string | the remote that is the repository's server: every command then works through it, and `.urd/store` keeps a cache of what it read (`urd publish` and `urd clone` write it); read from the repository's file only |
 //!
 //! A key that this version does not know is a warning, not a failure, as a newer version may
 //! have written it. Nothing is ever guessed from the system: no login, no host name. A wrong
 //! name in history is worse than a step of setup.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -44,6 +48,12 @@ pub const USER_EMAIL: &str = "user.email";
 
 /// The key that says whether a status follows git's ignore rules.
 pub const IGNORE_GIT: &str = "ignore.git";
+
+/// The key that names the remote that is the repository's server.
+pub const SERVER_REMOTE: &str = "server.remote";
+
+/// The longest name of a remote, in bytes.
+pub const MAX_REMOTE_NAME: usize = 64;
 
 /// The user's file of configuration, or `None` if the variables name none.
 ///
@@ -80,6 +90,10 @@ pub struct Settings {
     pub user_email: Option<String>,
     /// `ignore.git`.
     pub ignore_git: Option<bool>,
+    /// The remotes, `remote.<name>.url`: each name and its URL.
+    pub remotes: BTreeMap<String, String>,
+    /// `server.remote`.
+    pub server: Option<String>,
 }
 
 /// Where the value of a setting came from.
@@ -123,6 +137,16 @@ pub struct Config {
     pub user_file: Option<PathBuf>,
 }
 
+/// What a repository's own file says of its remotes: each name and its URL, and the one
+/// that is its server, if one is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Remotes {
+    /// The remotes, by name.
+    pub remotes: BTreeMap<String, String>,
+    /// The remote that is the repository's server.
+    pub server: Option<String>,
+}
+
 /// Reads the configuration: the user's file `user` then the repository's `repository`, if
 /// given and present, under the variables. Returns it and its warnings, one line each.
 /// When the two are the same path, the file is read once, as the user's.
@@ -148,12 +172,22 @@ pub async fn load<E: Env>(
     // does not count.
     let repository = repository.filter(|file| Some(*file) != user);
     // Later wins: the user's file, the repository's, then the variables.
-    for file in [user, repository].into_iter().flatten() {
+    for (file, own) in [(user, false), (repository, true)] {
+        let Some(file) = file else {
+            continue;
+        };
         let Some(bytes) = read(env, file).await? else {
             continue;
         };
         let (settings, mut found) = parse(file, &bytes)?;
         warnings.append(&mut found);
+        if !own && (!settings.remotes.is_empty() || settings.server.is_some()) {
+            warnings.push(format!(
+                "{}: remotes and a server belong in a repository's own file, `.urd/{FILE_NAME}`: \
+                 ignored here",
+                file.display()
+            ));
+        }
         let from = |value| Setting {
             value,
             source: Source::File(file.to_path_buf()),
@@ -364,6 +398,14 @@ pub fn parse(file: &Path, bytes: &[u8]) -> Result<(Settings, Vec<String>), Failu
             }
             continue;
         }
+        if name == "remote" {
+            parse_remotes(file, text, value, &mut settings, &mut unknown)?;
+            continue;
+        }
+        if name == "server" {
+            parse_server(file, text, value, &mut settings, &mut unknown)?;
+            continue;
+        }
         if name != "user" {
             unknown.push((key.span().start, name.to_owned()));
             continue;
@@ -412,6 +454,95 @@ pub(crate) fn sets(text: &str, name: &str) -> bool {
         .is_ok_and(|table| table.get_ref().iter().any(|(key, _)| key.get_ref() == name))
 }
 
+/// The table `remote` of the file `file`, whose text is `text`, into `settings`: the URL of
+/// each remote. Its other keys go to `unknown`, with where they are.
+fn parse_remotes(
+    file: &Path,
+    text: &str,
+    value: &toml::Spanned<DeValue<'_>>,
+    settings: &mut Settings,
+    unknown: &mut Vec<(usize, String)>,
+) -> Result<(), Failure> {
+    let DeValue::Table(remotes) = value.get_ref() else {
+        return Err(wrong_type(
+            file,
+            text,
+            "remote",
+            "a table",
+            value.span().start,
+        ));
+    };
+    for (remote, value) in remotes {
+        let remote: &str = remote.get_ref();
+        let DeValue::Table(fields) = value.get_ref() else {
+            return Err(wrong_type(
+                file,
+                text,
+                &format!("remote.{remote}"),
+                "a table",
+                value.span().start,
+            ));
+        };
+        for (key, value) in fields {
+            if key.get_ref() != "url" {
+                unknown.push((
+                    key.span().start,
+                    format!("remote.{remote}.{}", key.get_ref()),
+                ));
+                continue;
+            }
+            let DeValue::String(url) = value.get_ref() else {
+                return Err(wrong_type(
+                    file,
+                    text,
+                    &format!("remote.{remote}.url"),
+                    "a string",
+                    value.span().start,
+                ));
+            };
+            settings.remotes.insert(remote.to_owned(), url.to_string());
+        }
+    }
+    Ok(())
+}
+
+/// The table `server` of the file `file`, whose text is `text`, into `settings`. Its other
+/// keys go to `unknown`, with where they are.
+fn parse_server(
+    file: &Path,
+    text: &str,
+    value: &toml::Spanned<DeValue<'_>>,
+    settings: &mut Settings,
+    unknown: &mut Vec<(usize, String)>,
+) -> Result<(), Failure> {
+    let DeValue::Table(server) = value.get_ref() else {
+        return Err(wrong_type(
+            file,
+            text,
+            "server",
+            "a table",
+            value.span().start,
+        ));
+    };
+    for (key, value) in server {
+        if key.get_ref() != "remote" {
+            unknown.push((key.span().start, format!("server.{}", key.get_ref())));
+            continue;
+        }
+        let DeValue::String(remote) = value.get_ref() else {
+            return Err(wrong_type(
+                file,
+                text,
+                SERVER_REMOTE,
+                "a string",
+                value.span().start,
+            ));
+        };
+        settings.server = Some(remote.to_string());
+    }
+    Ok(())
+}
+
 fn wrong_type(file: &Path, text: &str, key: &str, kind: &str, at: usize) -> Failure {
     invalid_config(
         file,
@@ -456,4 +587,178 @@ pub(crate) fn line_column(text: &str, offset: usize) -> (usize, usize) {
     let line = before.matches('\n').count() + 1;
     let start = before.rfind('\n').map_or(0, |at| at + 1);
     (line, before[start..].chars().count() + 1)
+}
+
+/// What the repository's own file `file` says of its remotes; nothing if it is missing.
+///
+/// # Errors
+///
+/// `invalid-config` if the file is not valid, or if `server.remote` names a remote that it
+/// does not give; `io` if it can't be read.
+pub async fn remotes<E: Env>(env: &E, file: &Path) -> Result<Remotes, Failure> {
+    let Some(bytes) = read(env, file).await? else {
+        return Ok(Remotes::default());
+    };
+    let (settings, _) = parse(file, &bytes)?;
+    if let Some(server) = &settings.server
+        && !settings.remotes.contains_key(server)
+    {
+        return Err(invalid_config(
+            file,
+            None,
+            Some(SERVER_REMOTE.to_owned()),
+            &format!("`{SERVER_REMOTE}` names `{server}`, a remote that the file does not give"),
+        ));
+    }
+    Ok(Remotes {
+        remotes: settings.remotes,
+        server: settings.server,
+    })
+}
+
+/// Whether `name` can be a remote's: 1 to [`MAX_REMOTE_NAME`] ASCII letters, digits, `-`
+/// and `_`, so that it is a key of TOML as it is.
+pub fn is_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_REMOTE_NAME
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Writes `remotes` in the repository's own file `file`, in the directory `dir`, in place of
+/// what it said of them: the tables `remote` and `server` are taken out of its text, line by
+/// line, and written again at its end. The rest of the file stays as it was, comments
+/// included. Durable when it returns.
+///
+/// # Errors
+///
+/// `invalid-config` if the file is not valid, or says something of its remotes in a form
+/// that can't be taken out line by line (a dotted key outside their tables): then it is
+/// left as it was, for a person to edit; `io` if it can't be read or written.
+pub fn write_remotes<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    file: &Path,
+    remotes: &Remotes,
+) -> Result<(), Failure> {
+    let text = match read_capped(fs, file)
+        .map_err(|error| Failure::io("can't read", Some(file), &error))?
+    {
+        Read::Missing => String::new(),
+        Read::TooLarge => {
+            return Err(invalid_config(
+                file,
+                None,
+                None,
+                &format!("it is larger than {MAX_FILE_LEN} bytes"),
+            ));
+        }
+        Read::Bytes(bytes) => {
+            parse(file, &bytes)?;
+            // Valid UTF-8: it parsed.
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    };
+    let mut kept = String::new();
+    let mut skipping = false;
+    for line in text.split_inclusive('\n') {
+        if let Some(table) = table_header(line) {
+            skipping = table == "server" || table == "remote" || table.starts_with("remote.");
+        }
+        if !skipping {
+            kept.push_str(line);
+        }
+    }
+    let mut out = kept.trim_end().to_owned();
+    for (name, url) in &remotes.remotes {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let _ = write!(out, "[remote.{name}]\nurl = {}", toml_string(url));
+    }
+    if let Some(server) = &remotes.server {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let _ = write!(out, "[server]\nremote = {}", toml_string(server));
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    let (settings, _) = parse(file, out.as_bytes())?;
+    if settings.remotes != remotes.remotes || settings.server != remotes.server {
+        return Err(invalid_config(
+            file,
+            None,
+            None,
+            "it gives remotes in a form urd can't rewrite: edit it by hand, with a table \
+             `[remote.NAME]` for each and `[server]` for the server",
+        ));
+    }
+    write_durably(fs, dir, file, out.as_bytes())
+}
+
+/// The name of the table a line of TOML opens, if it opens one: `[a.b]` and `[[a.b]]` are
+/// `a.b`, spaces taken out.
+fn table_header(line: &str) -> Option<String> {
+    let line = line.trim();
+    let inner = line.strip_prefix('[')?;
+    let inner = inner.strip_prefix('[').unwrap_or(inner);
+    let end = inner.find(']')?;
+    Some(
+        inner[..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect(),
+    )
+}
+
+/// `value` as a basic string of TOML, quoted, with what must be escaped escaped.
+pub(crate) fn toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Writes `bytes` as the file `path` in the directory `dir`: a new file beside it, synced,
+/// renamed over it, and the directory synced.
+///
+/// # Errors
+///
+/// `io` if the disk fails.
+pub(crate) fn write_durably<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), Failure> {
+    let name = path.file_name().map_or_else(
+        || FILE_NAME.into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let new = dir.join(format!("{name}.new"));
+    let options = OpenOptions {
+        truncate: true,
+        ..OpenOptions::create()
+    };
+    fs.open(&new, &options)
+        .and_then(|file| {
+            file.write_all_at(bytes, 0)?;
+            file.sync_data()
+        })
+        .and_then(|()| fs.rename(&new, path))
+        .and_then(|()| fs.sync_dir(dir))
+        .map_err(|error| Failure::io("can't write", Some(path), &error))
 }

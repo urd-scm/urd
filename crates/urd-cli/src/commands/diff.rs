@@ -115,7 +115,7 @@ pub async fn document<E: Env>(args: &DiffArgs, context: &mut Context<E>) -> Resu
     let rules = rules(args, context).await?;
     let env = context.env().clone();
     let cwd = context.cwd().to_path_buf();
-    let repo = repo::open_reading(&env, &location).await?;
+    let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let mut warnings = Vec::new();
     let asked = Asked {
         after: args.after.as_ref(),
@@ -159,7 +159,7 @@ pub async fn text<E: Env>(
     let rules = rules(args, context).await?;
     let env = context.env().clone();
     let cwd = context.cwd().to_path_buf();
-    let repo = repo::open_reading(&env, &location).await?;
+    let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let mut warnings = Vec::new();
     let asked = Asked {
         after: args.after.as_ref(),

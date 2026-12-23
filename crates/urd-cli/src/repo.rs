@@ -5,7 +5,7 @@
 //!
 //! | Name | What it is |
 //! |---|---|
-//! | `config.toml` | the repository's configuration (see [`config`](crate::config)) |
+//! | `config.toml` | the repository's configuration (see [`config`]) |
 //! | `store/` | the stores of objects and metadata, the directory `urd-local` owns |
 //! | `wc/` | the files of the working copy: `wc/stat-cache`, what each file looked like when last read; `wc/clock`, which a status writes to read the file system's clock; and `wc/lock`, the lock of the stat cache's save |
 //!
@@ -43,11 +43,12 @@ use std::time::Duration;
 use urd_derive::Refusal as TreeRefusal;
 use urd_engine::{
     ChangesetRefusal, Engine, Error as EngineError, MAX_LISTING, OpenError as EngineOpenError,
-    Refusal, RepoApi, Workspace, WorkspaceName,
+    Refusal, RepoApi, Transport, TransportKind, Workspace, WorkspaceName,
 };
 use urd_env::{Env, Fs, LockKind};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
 use urd_meta::MetaBackend;
+use urd_rpc::RemoteClient;
 use urd_types::Hash;
 use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::{Name, RepoPath};
@@ -57,10 +58,16 @@ use urd_wc::{
     Token,
 };
 
+use crate::api::Api;
+use crate::checkout;
+use crate::config::{self, Remotes};
 use crate::context::Context;
 use crate::failure::{Details, Failure, io_kind};
 use crate::git::IgnoreRules;
+use crate::remote::Remote;
 use crate::repository::Location;
+use crate::tokens;
+use crate::url::RepoUrl;
 
 /// The directory of the stores, in `.urd`.
 pub const STORE_DIR: &str = "store";
@@ -210,6 +217,239 @@ pub(crate) async fn close_local<E: Env>(
             store_dir(location).display()
         ));
     }
+}
+
+/// How a command opens the store of a repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// For reading only ([`open_reading`]).
+    Reading,
+    /// For writing, durability deferred to the close ([`open_deferred`]).
+    Deferred,
+    /// For writing ([`open`]).
+    Writing,
+}
+
+/// The store of the repository at `location`, opened as `access` says.
+///
+/// # Errors
+///
+/// As [`open`], but for the engine's state, which this does not read.
+pub async fn open_store<E: Env>(
+    env: &E,
+    location: &Location,
+    access: Access,
+) -> Result<Local<E>, Failure> {
+    let store = store_dir(location);
+    let opened = match access {
+        Access::Reading => Local::open_reading(env.clone(), &store, store_options()).await,
+        Access::Deferred => {
+            Local::open(env.clone(), &store, store_options().with_defer(true)).await
+        }
+        Access::Writing => Local::open(env.clone(), &store, store_options()).await,
+    };
+    match opened {
+        Ok(local) => Ok(local),
+        Err(error) => Err(open_failure(env, &error, location).await),
+    }
+}
+
+/// The interface a command reaches a repository through: the engine over its store, or its
+/// server, with the store as a cache.
+pub type RepoOf<E, M> = Api<Engine<E, Local<E>, M>, Remote<E>>;
+
+/// A repository, open, local or on a server: its place, its store, and the interface to it.
+/// The store's lock is held until [`Opened::close`] or [`Opened::finish`].
+pub struct Opened<E: Env, M> {
+    /// Where it is.
+    pub location: Location,
+    /// Its store: the repository, or the cache of a repository on a server.
+    pub local: Local<E>,
+    /// The interface to it.
+    pub engine: RepoOf<E, M>,
+    /// How the store was opened.
+    access: Access,
+    /// The environment.
+    env: E,
+}
+
+/// Opens the repository at `location` as `access` says: the engine over its store if it is
+/// local; if its configuration names a server (`server.remote`), the client of that server,
+/// with the token kept for it, the checkout of the working copy, and the store as a cache.
+/// Nothing is sent to the server until a call needs it.
+///
+/// # Errors
+///
+/// The errors of [`open`]; `invalid-config` if the repository's configuration is not
+/// valid; `invalid-url` if the server's URL can't be reached; `damaged-repository` if a
+/// remote repository has no checkout.
+pub async fn open_api<E: Env>(
+    context: &mut Context<E>,
+    location: &Location,
+    access: Access,
+) -> Result<Opened<E, impl MetaBackend + use<E>>, Failure> {
+    let env = context.env().clone();
+    let remotes = config::remotes(&env, &location.dir.join(config::FILE_NAME)).await?;
+    let local = open_store(&env, location, access).await?;
+    let meta = local.meta().clone();
+    let engine = match &remotes.server {
+        None => match Engine::open(env.clone(), local.clone(), meta).await {
+            Ok(engine) => Ok(Api::Local(engine)),
+            Err(error) => Err(engine_open_failure(&error, location)),
+        },
+        Some(server) => connect(context, location, &remotes, server, local.clone())
+            .await
+            .map(|remote| remote_api(remote, &meta)),
+    };
+    match engine {
+        Ok(engine) => Ok(Opened {
+            location: location.clone(),
+            local,
+            engine,
+            access,
+            env,
+        }),
+        Err(failure) => {
+            // The failure to report is the first one.
+            let _ = local.close().await;
+            Err(failure)
+        }
+    }
+}
+
+/// `remote` as the interface of a repository whose local engine would be over a store
+/// whose metadata is of the type of `_meta`.
+fn remote_api<E: Env, M>(remote: Remote<E>, _meta: &M) -> RepoOf<E, M> {
+    Api::Remote(remote)
+}
+
+/// The client of the server `server` of the repository at `location`, whose remotes are
+/// `remotes`, with `cache` as its cache.
+///
+/// # Errors
+///
+/// `invalid-url` if the server's URL can't be reached; the errors of reading the token and
+/// the checkout.
+pub async fn connect<E: Env>(
+    context: &Context<E>,
+    location: &Location,
+    remotes: &Remotes,
+    server: &str,
+    cache: Local<E>,
+) -> Result<Remote<E>, Failure> {
+    let env = context.env();
+    let text = remotes.remotes.get(server).map_or("", String::as_str);
+    let url = RepoUrl::parse(text)?;
+    let client = client(context, &url).await?;
+    let checkout = checkout::read(env, location).await?.ok_or_else(|| {
+        let path = checkout::file(location);
+        Failure::new(
+            format!(
+                "the repository works through {url}, and its working copy has no checkout, {}",
+                path.display()
+            ),
+            Some("clone the repository again".to_owned()),
+            Details::DamagedRepository { path },
+        )
+    })?;
+    Ok(Remote::new(
+        env.clone(),
+        location.clone(),
+        url.to_string(),
+        client,
+        cache,
+        checkout,
+    ))
+}
+
+/// The client of the repository at `url`, with the token the user keeps for its server, if
+/// any, for a call in `context`.
+///
+/// # Errors
+///
+/// `invalid-url` if the URL may not be reached; the errors of reading the token.
+pub async fn client<E: Env>(context: &Context<E>, url: &RepoUrl) -> Result<RemoteClient, Failure> {
+    let env = context.env();
+    url.check_reachable(context.vars())?;
+    let file = tokens::file(context.vars(), context.cwd());
+    let token = tokens::token(env, context.vars(), file.as_deref(), url).await?;
+    let client = RemoteClient::new(env, &url.to_string())
+        .map_err(|error| crate::url::invalid_url(&url.to_string(), &error.to_string()))?;
+    Ok(match &token {
+        Some(token) => client.with_token(token),
+        None => client,
+    })
+}
+
+impl<E: Env, M> Opened<E, M> {
+    /// The repository on a server it is, if it is one.
+    pub fn remote(&self) -> Option<&Remote<E>> {
+        match &self.engine {
+            Api::Local(_) => None,
+            Api::Remote(remote) => Some(remote),
+        }
+    }
+
+    /// Closes the store, and frees its lock, as [`Repo::close`] does; for a repository on a
+    /// server, writes to the cache first what the command fetched, and gives the warnings
+    /// of its calls.
+    pub async fn close(self, context: &mut Context<E>) {
+        let location = self.location.clone();
+        let (closed, warnings) = self.finish().await;
+        for warning in warnings {
+            context.warn(warning);
+        }
+        if let Err(error) = closed {
+            context.warn(format!(
+                "can't close the store {}: {error}",
+                store_dir(&location).display()
+            ));
+        }
+    }
+
+    /// Closes the store as [`close`](Self::close) does, and gives the outcome of the close
+    /// with the warnings, for a command whose close is its barrier.
+    pub async fn finish(self) -> (Result<(), urd_store::StoreError>, Vec<String>) {
+        let Api::Remote(remote) = &self.engine else {
+            return (self.local.close().await, Vec::new());
+        };
+        let mut warnings = remote.take_notes();
+        let fetched = remote.take_fetched();
+        if self.access != Access::Reading {
+            let written = fetched.write(&self.local).await;
+            if let Err(error) = written {
+                warnings.push(cache_warning(&self.location, &error));
+            }
+            return (self.local.close().await, warnings);
+        }
+        let closed = self.local.close().await;
+        if closed.is_ok() && !fetched.is_empty() {
+            // The store was open for reading: it is opened again to write, briefly, if no
+            // other command holds it.
+            let options = Options::default().with_lock_wait(CACHE_LOCK_WAIT);
+            let store = store_dir(&self.location);
+            if let Ok(local) = Local::open(self.env.clone(), &store, options).await {
+                let written = fetched.write(&local).await;
+                let closed = local.close().await;
+                if let Err(error) = written.and(closed) {
+                    warnings.push(cache_warning(&self.location, &error));
+                }
+            }
+        }
+        (closed, warnings)
+    }
+}
+
+/// How long a command that only read waits for the lock of the store, to write to the
+/// cache what it fetched: briefly, as another command holds it, and the cache can wait.
+pub const CACHE_LOCK_WAIT: Duration = Duration::from_millis(200);
+
+/// The warning of a cache that could not keep what a command fetched.
+fn cache_warning(location: &Location, error: &urd_store::StoreError) -> String {
+    format!(
+        "can't keep what was fetched in the cache {}: {error}: the next command fetches it again",
+        store_dir(location).display()
+    )
 }
 
 /// A status of the working copy, and the workspace it was taken against.
@@ -455,7 +695,8 @@ fn base_entry(entry: Entry) -> BaseEntry {
 
 /// What a failure of a call of the engine on the repository at `location` is, but a lost
 /// race, which only a creation meets and handles: `io` if a store failed, `rejected` if the
-/// engine refused the call, `damaged-repository` otherwise.
+/// engine refused the call, the failures of [`transport_failure`] for a call to a server
+/// that failed on the way, `damaged-repository` otherwise.
 pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failure {
     match error {
         EngineError::Failed(_) => Failure::system(
@@ -464,8 +705,67 @@ pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failur
             error,
         ),
         EngineError::Refused(refusal) => rejected(refusal),
+        EngineError::Transport(transport) => transport_failure(transport),
         _ => damaged(error, store_dir(location)),
     }
+}
+
+/// What a call to a server that failed on the way, as `transport` says, is: `unreachable`
+/// if the server could not be reached or did not answer, `unauthenticated` and `denied`
+/// for a token it refused, `server-failed` otherwise.
+pub(crate) fn transport_failure(transport: &Transport) -> Failure {
+    let detail = transport.detail.clone();
+    let (message, hint, details) = match transport.kind {
+        TransportKind::Unreachable | TransportKind::Broken | TransportKind::TimedOut => {
+            let kind = match transport.kind {
+                TransportKind::Unreachable => "unreachable",
+                TransportKind::Broken => "broken",
+                _ => "timed-out",
+            };
+            (
+                format!("can't reach the server: {detail}"),
+                "check the server and the network, then run the command again: what the cache \
+                 holds is read without the server",
+                Details::Unreachable { kind, detail },
+            )
+        }
+        TransportKind::Unauthenticated => (
+            format!("the server wants a token it takes: {detail}"),
+            "keep a token for the server with `urd login REMOTE`, the token on standard input",
+            Details::Unauthenticated { detail },
+        ),
+        TransportKind::Denied => (
+            format!("the server denied the call: {detail}"),
+            "the token does not allow it: ask the server's admin for one that does, and keep \
+             it with `urd login REMOTE`",
+            Details::Denied { detail },
+        ),
+        TransportKind::NoRepository => (
+            format!("the server has no such repository: {detail}"),
+            "check the remote's URL with `urd remote list`",
+            Details::ServerFailed {
+                kind: "no-repository",
+                detail,
+            },
+        ),
+        TransportKind::Rejected => (
+            format!("the server refused the call: {detail}"),
+            "the server's admin can tell why",
+            Details::ServerFailed {
+                kind: "rejected",
+                detail,
+            },
+        ),
+        _ => (
+            format!("the server's answer does not read: {detail}"),
+            "is it a server of repositories, of this version of urd?",
+            Details::ServerFailed {
+                kind: "malformed",
+                detail,
+            },
+        ),
+    };
+    Failure::new(message, Some(hint.to_owned()), details)
 }
 
 /// Whether `error`, or one of its causes, is a store's refusal to write in a repository

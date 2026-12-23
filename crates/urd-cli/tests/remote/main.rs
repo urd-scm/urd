@@ -12,4 +12,8 @@ mod support;
 
 mod common;
 mod exit;
+mod guards;
+mod interrupted;
+mod same;
 mod server;
+mod speed;

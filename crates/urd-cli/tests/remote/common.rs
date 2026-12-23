@@ -1,10 +1,7 @@
 //! What the tests of remote repositories share: a person's variables, calls with a standard
 //! input, the files of a working copy, and the two ways to run a server and its clients.
 
-#![allow(
-    dead_code,
-    reason = "each test uses a part of the helpers"
-)]
+#![allow(dead_code, reason = "each test uses a part of the helpers")]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -25,10 +22,13 @@ use crate::support::{Ran, call, run_on, snapshot};
 /// The variables of a person on a machine whose configuration folder is `home`: who they
 /// are, and where their files of configuration and their tokens are. `plain` lets plain
 /// http reach a host off the loopback, as the hosts of a simulation are.
-pub fn person(home: &Path, plain: bool) -> BTreeMap<String, OsString> {
+pub(crate) fn person(home: &Path, plain: bool) -> BTreeMap<String, OsString> {
     let mut vars = BTreeMap::from([
         ("URD_USER_NAME".to_owned(), OsString::from("Ada Lovelace")),
-        ("URD_USER_EMAIL".to_owned(), OsString::from("ada@example.com")),
+        (
+            "URD_USER_EMAIL".to_owned(),
+            OsString::from("ada@example.com"),
+        ),
         (
             "URD_CONFIG".to_owned(),
             home.join("config.toml").into_os_string(),
@@ -41,7 +41,7 @@ pub fn person(home: &Path, plain: bool) -> BTreeMap<String, OsString> {
 }
 
 /// Runs the line `args` in `cwd`, with `vars`, on `env`.
-pub async fn urd<E: Env>(
+pub(crate) async fn urd<E: Env>(
     env: &E,
     cwd: &Path,
     vars: &BTreeMap<String, OsString>,
@@ -51,7 +51,7 @@ pub async fn urd<E: Env>(
 }
 
 /// Runs the line `args` as [`urd`] does, with `input` on its standard input.
-pub async fn urd_in<E: Env>(
+pub(crate) async fn urd_in<E: Env>(
     env: &E,
     cwd: &Path,
     vars: &BTreeMap<String, OsString>,
@@ -64,19 +64,24 @@ pub async fn urd_in<E: Env>(
 }
 
 /// Runs the line `args` as [`urd`] does, and checks that it succeeded.
-pub async fn ok<E: Env>(
+pub(crate) async fn ok<E: Env>(
     env: &E,
     cwd: &Path,
     vars: &BTreeMap<String, OsString>,
     args: &[&str],
 ) -> String {
     let ran = urd(env, cwd, vars, args).await;
-    assert_eq!(ran.exit, Exit::Ok, "urd {args:?} in {}: {ran:?}", cwd.display());
+    assert_eq!(
+        ran.exit,
+        Exit::Ok,
+        "urd {args:?} in {}: {ran:?}",
+        cwd.display()
+    );
     ran.out
 }
 
 /// The files of the working copy `top`, without the repository's own directory.
-pub async fn files<E: Env>(env: &E, top: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(crate) async fn files<E: Env>(env: &E, top: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     snapshot(env, top)
         .await
         .into_iter()
@@ -87,7 +92,7 @@ pub async fn files<E: Env>(env: &E, top: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 /// Runs `test` on a runtime of several threads with the real disk and network, in a new
 /// scratch directory under the system's temporary directory, removed after; with a server
 /// of the repository `mono` on the loopback, its data folder in the scratch directory.
-pub fn on_loopback<T, F, Fut>(test: F) -> T
+pub(crate) fn on_loopback<T, F, Fut>(test: F) -> T
 where
     F: FnOnce(RealEnv, PathBuf, Running) -> Fut,
     Fut: Future<Output = T>,
@@ -101,8 +106,7 @@ where
     let dir = scratch_dir(&env);
     let value = runtime.block_on(async {
         let server = Running::start(&dir.join("data")).await;
-        let value = test(env.clone(), dir.join("w"), server).await;
-        value
+        test(env.clone(), dir.join("w"), server).await
     });
     drop(runtime);
     remove_tree(&env, &dir);
@@ -112,7 +116,7 @@ where
 /// Runs `test` as the client `test` of a simulation of `seed`, beside the host
 /// [`HOST`](crate::server::HOST) that serves the repository `mono`, and returns what it
 /// returned. The test is given the tokens the server minted.
-pub fn on_turmoil<T, F, Fut>(seed: u64, test: F) -> T
+pub(crate) fn on_turmoil<T, F, Fut>(seed: u64, test: F) -> T
 where
     T: 'static,
     F: FnOnce(SimEnv, Minted) -> Fut,
