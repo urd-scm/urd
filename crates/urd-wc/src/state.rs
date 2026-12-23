@@ -31,9 +31,16 @@ impl FileState {
 
 /// The kind of a file: a link's, or, for a regular file, the one its executable bit says.
 /// Where the system keeps no such bit (`executable` is `None`), the kind that the base has
-/// for the path if it is executable, and regular otherwise.
-pub(crate) fn kind_of(link: bool, executable: Option<bool>, base: Option<FileKind>) -> FileKind {
-    if link {
+/// for the path if it is executable, and regular otherwise. Where the system makes no links
+/// (`links` is false: see [`Options::without_links`](crate::Options::without_links)), a
+/// regular file at a path where the base has a link is that link, whatever its bit.
+pub(crate) fn kind_of(
+    link: bool,
+    executable: Option<bool>,
+    base: Option<FileKind>,
+    links: bool,
+) -> FileKind {
+    if link || (!links && base == Some(FileKind::Symlink)) {
         return FileKind::Symlink;
     }
     if executable.unwrap_or(base == Some(FileKind::Executable)) {
@@ -59,14 +66,30 @@ mod tests {
     #[test]
     fn the_kind_comes_from_the_bit_or_else_from_the_base() {
         use FileKind::{Executable, Regular, Symlink};
-        for base in [None, Some(Regular), Some(Executable), Some(Symlink)] {
-            assert_eq!(kind_of(true, None, base), Symlink);
-            assert_eq!(kind_of(false, Some(true), base), Executable);
-            assert_eq!(kind_of(false, Some(false), base), Regular);
+        for links in [true, false] {
+            for base in [None, Some(Regular), Some(Executable), Some(Symlink)] {
+                assert_eq!(kind_of(true, None, base, links), Symlink);
+                assert_eq!(kind_of(true, Some(true), base, links), Symlink);
+            }
+            for base in [None, Some(Regular), Some(Executable)] {
+                assert_eq!(kind_of(false, Some(true), base, links), Executable);
+                assert_eq!(kind_of(false, Some(false), base, links), Regular);
+            }
+            assert_eq!(kind_of(false, None, Some(Executable), links), Executable);
+            assert_eq!(kind_of(false, None, Some(Regular), links), Regular);
+            assert_eq!(kind_of(false, None, None, links), Regular);
         }
-        assert_eq!(kind_of(false, None, Some(Executable)), Executable);
-        assert_eq!(kind_of(false, None, Some(Regular)), Regular);
-        assert_eq!(kind_of(false, None, Some(Symlink)), Regular);
-        assert_eq!(kind_of(false, None, None), Regular);
+        // Where links are made, a file is a file, whatever the base has.
+        assert_eq!(kind_of(false, Some(true), Some(Symlink), true), Executable);
+        assert_eq!(kind_of(false, Some(false), Some(Symlink), true), Regular);
+        assert_eq!(kind_of(false, None, Some(Symlink), true), Regular);
+    }
+
+    #[test]
+    fn where_no_links_are_made_a_file_where_the_base_has_a_link_is_that_link() {
+        use FileKind::Symlink;
+        for executable in [None, Some(false), Some(true)] {
+            assert_eq!(kind_of(false, executable, Some(Symlink), false), Symlink);
+        }
     }
 }

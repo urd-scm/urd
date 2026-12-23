@@ -927,6 +927,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             return None;
         }
         let (settle, bug) = (self.options.settle(), self.options.bug);
+        let links = self.options.makes_links();
         let mut recorded = old.entries(&block).peekable();
         let mut level = Level {
             block,
@@ -961,7 +962,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
                     } else {
                         let stat = Stat::from(found);
                         if !entry.vouches_for(&stat, listing.modified, settle, bug)
-                            || kind_of(entry.link, found.executable, Some(base)) != base
+                            || kind_of(entry.link, found.executable, Some(base), links) != base
                         {
                             return None;
                         }
@@ -1584,7 +1585,12 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
             let now = FileState {
                 content: entry.content,
                 size: entry.size,
-                kind: kind_of(entry.link, found.executable, base_kind(was)),
+                kind: kind_of(
+                    entry.link,
+                    found.executable,
+                    base_kind(was),
+                    self.options.makes_links(),
+                ),
             };
             work.entries.push((name, entry, base_kind(was)));
             self.compare(at.path, was, Some(now), next);
@@ -1617,7 +1623,8 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         match reading {
             Found::Read(reading) => {
                 self.status.stats.read += 1;
-                let kind = kind_of(reading.link, reading.executable, base_kind);
+                let links = self.options.makes_links();
+                let kind = kind_of(reading.link, reading.executable, base_kind, links);
                 let now = FileState::of(&reading.bytes, kind);
                 let mut entry = Entry {
                     link: reading.link,
@@ -1771,7 +1778,10 @@ fn holds(read: &IgnoreRead, entry: &Entry, base: FileKind) -> bool {
     if read.problem.is_some() || reading.link || reading.stat != entry.stat() {
         return false;
     }
-    let kind = kind_of(false, reading.executable, Some(base));
+    // As if links were made, whatever the options: an ignore file applies as a regular
+    // file, and where the base has a link at its path, its directory is judged entry by
+    // entry, never found level.
+    let kind = kind_of(false, reading.executable, Some(base), true);
     FileState::of(&reading.bytes, kind)
         == FileState {
             content: entry.content,

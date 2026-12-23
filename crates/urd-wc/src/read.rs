@@ -311,7 +311,10 @@ impl std::error::Error for VerifyError {
 /// target. What a commit stores.
 ///
 /// Its kind counts: a link is never followed, and the executable bit must agree where the
-/// system keeps one (where it keeps none, the kind of `expected` stands).
+/// system keeps one (where it keeps none, the kind of `expected` stands). `links` says
+/// whether the system makes links in the working copy, as the status's
+/// [`Options::makes_links`](crate::Options::makes_links) does: where it makes none, a
+/// regular file read for an `expected` link is that link, its bytes the target's text.
 ///
 /// # Errors
 ///
@@ -321,6 +324,7 @@ pub async fn read_verified<E: Env>(
     root: &Path,
     path: &RepoPath,
     expected: &FileState,
+    links: bool,
 ) -> Result<Vec<u8>, VerifyError> {
     let at = system_path(root, path).map_err(VerifyError::Io)?;
     let (fs, here) = (env.fs().clone(), at.clone());
@@ -332,7 +336,7 @@ pub async fn read_verified<E: Env>(
     let Found::Read(reading) = read(env, &at, kind).await.map_err(VerifyError::Io)? else {
         return Err(VerifyError::Changed);
     };
-    let kind = kind_of(reading.link, reading.executable, Some(expected.kind));
+    let kind = kind_of(reading.link, reading.executable, Some(expected.kind), links);
     if FileState::of(&reading.bytes, kind) == *expected {
         Ok(reading.bytes)
     } else {

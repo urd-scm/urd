@@ -57,8 +57,9 @@
 //! An entry of kind 0 (a file) or 1 (a link): length `u64`, modified (time), file id
 //! (maybe 16), size `u64`, content id (32), checked (time), the file system's clock (maybe
 //! time), and its kind in the base `u8` (0: none, in a block with no token; 1: regular, 2:
-//! executable, 3: link). An entry of kind 2, only in a block with a token: a subdirectory
-//! of the base, and its token (32).
+//! executable, 3: link; a link for a link, and for a file any of the three, a link where
+//! the system makes no links). An entry of kind 2, only in a block with a token: a
+//! subdirectory of the base, and its token (32).
 //!
 //! Version 3 kept one list of entries by whole path, with no block and no token.
 
@@ -1050,7 +1051,9 @@ fn file_entry(link: bool, fields: &[u8; FILE_LEN]) -> Option<Entry> {
 /// Whether `fields`, of a file or a link (`link`) in a block whose having a token is
 /// `token`, are as this version writes them: every tag 0 with zeros or 1, nanoseconds
 /// below a second, a kind in the base where the block has a token and only there, the kind
-/// of a link for a link. Whether this system can hold the times is not looked at.
+/// of a link for a link, and any kind for a file: a link's where the system makes no links
+/// ([`Options::without_links`](crate::Options::without_links)). Whether this system can
+/// hold the times is not looked at.
 fn well_formed(fields: &[u8; FILE_LEN], token: bool, link: bool) -> bool {
     let nanos = |at: usize| u32::from_le_bytes(bytes_at(fields, at + 8)) < 1_000_000_000;
     let zeros = |from: usize, to: usize| {
@@ -1070,7 +1073,7 @@ fn well_formed(fields: &[u8; FILE_LEN], token: bool, link: bool) -> bool {
     };
     let base = matches!(
         (fields[102], token, link),
-        (0, false, _) | (1 | 2, true, false) | (3, true, true)
+        (0, false, _) | (1..=3, true, false) | (3, true, true)
     );
     nanos(8) && nanos(77) && id && clock && base
 }

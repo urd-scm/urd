@@ -25,6 +25,16 @@
 //!   - a link: kind `Symlink`; its content is its **target as text**: UTF-8, with `/`
 //!     between names (on Windows, a `\` in the target becomes `/`), and its size the length
 //!     of that text. Links are never followed: a link to a directory is a link.
+//!
+//!   Where the system makes no links ([`Options::without_links`], as Windows for a user
+//!   without the privilege to make them), a checkout writes each link as a regular file
+//!   that holds its target. Then a regular file at a path where the base has a link **is
+//!   that link**, whatever its executable bit: its content is the file's bytes, so that
+//!   holding the target it is unchanged, and holding another text the link changed its
+//!   target; a commit stores it as a link ([`read_verified`] reads it back so). A new file
+//!   is a regular file, and a link on the disk still a link. This is never guessed from the
+//!   system: by default links are made, and a regular file where the base has a link is a
+//!   change of kind, as a file that replaced a link on purpose must be.
 //! - What can't be tracked is a **problem** ([`Problem`]), reported and never silently
 //!   skipped: a name that can't be part of a `RepoPath` (not UTF-8, refused by `urd-types`,
 //!   too long), anything but a file, a directory or a link (a socket, a device, a named
@@ -406,6 +416,7 @@ pub struct Options {
     read_budget: u64,
     clock_file: Option<PathBuf>,
     against_head: bool,
+    links: bool,
     bug: Planted,
 }
 
@@ -516,6 +527,21 @@ impl Options {
         self
     }
 
+    /// The system makes no links in this working copy, as Windows for a user without the
+    /// privilege to make them: a checkout wrote each link of the tree as a regular file
+    /// holding its target. Then a regular file at a path where the base has a link is that
+    /// link, its content the file's bytes (see "What is tracked" in the [crate
+    /// documentation](crate)).
+    ///
+    /// Not by default: links are made, and a regular file where the base has a link is a
+    /// change of kind. Never guessed from the system: where links are made, a regular file
+    /// may have replaced a link on purpose, and that change must show.
+    #[must_use]
+    pub fn without_links(mut self) -> Self {
+        self.links = false;
+        self
+    }
+
     /// The name of the administrative directory.
     pub fn admin_dir(&self) -> &str {
         &self.admin_dir
@@ -551,6 +577,11 @@ impl Options {
         self.against_head
     }
 
+    /// Whether the system makes links in the working copy: see [`Options::without_links`].
+    pub fn makes_links(&self) -> bool {
+        self.links
+    }
+
     /// Switches on a deliberate bug, for the tests that check that the trial catches it.
     #[cfg(feature = "bugs")]
     #[must_use]
@@ -570,6 +601,7 @@ impl Default for Options {
             read_budget: Self::DEFAULT_READ_BUDGET,
             clock_file: None,
             against_head: false,
+            links: true,
             bug: NO_BUG,
         }
     }
