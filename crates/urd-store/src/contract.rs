@@ -4,7 +4,8 @@
 //! same tests in theirs: they take `urd-store` as a dev-dependency with this feature.
 //!
 //! - [`check`] tests every promise of [`ObjectBackend`] that one process can observe, each
-//!   group on a new, empty store. Promise 1 only as "a later `get` finds it": what a crash
+//!   group on a new, empty store; [`check_regions`] tests those of a store that keeps
+//!   regions in their namespaces (promise 10). Promise 1 only as "a later `get` finds it": what a crash
 //!   keeps is each implementation's business, and so are a damaged copy (promise 4) and a
 //!   failure half way (promise 8).
 //! - [`agrees_with_model`] draws calls from a seed (puts of new and old objects, wrong
@@ -62,8 +63,8 @@ use urd_types::frame::MAX_PAYLOAD_LEN;
 use urd_types::object::ObjectType;
 
 use crate::{
-    MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce,
-    StoreError, Stored, check_key,
+    MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, MemObjects, Namespace, ObjectBackend, Put,
+    RegionId, SetOnce, StoreError, Stored, check_key,
 };
 
 /// A promise of [`ObjectBackend`] that the contract can observe, numbered as in its
@@ -88,6 +89,9 @@ pub enum Promise {
     /// 9: calls made at once get the answers of the same calls made one at a time, in some
     /// order, and clones share one store.
     Concurrent,
+    /// 10: a store that keeps regions keeps each namespace apart, and only the bytes of
+    /// files in a region's.
+    Namespaces,
 }
 
 impl Promise {
@@ -102,6 +106,7 @@ impl Promise {
             Self::SetOnce => 6,
             Self::Record => 7,
             Self::Concurrent => 9,
+            Self::Namespaces => 10,
         }
     }
 }
@@ -184,6 +189,275 @@ pub async fn check<B: ObjectBackend>(mut make: impl AsyncFnMut() -> B) -> Result
     puts_at_once(&make().await).await?;
     sets_at_once(&make().await).await?;
     clones_share_one_store(&make().await).await?;
+    Ok(())
+}
+
+/// Tests promise 10, and promises 1 to 5 in the namespace of a region, on a store that
+/// keeps regions. `make` gives a new, empty store each time it is called.
+///
+/// # Errors
+///
+/// The first [`Violation`] found.
+pub async fn check_regions<B: ObjectBackend>(
+    mut make: impl AsyncFnMut() -> B,
+) -> Result<(), Violation> {
+    files_round_trip_in_their_region(&make().await).await?;
+    namespaces_are_apart(&make().await).await?;
+    only_files_live_in_a_region(&make().await).await?;
+    Ok(())
+}
+
+/// The namespaces of two regions, `a` and `b`.
+fn two_regions() -> Result<(Namespace, Namespace), Violation> {
+    let region = |id| {
+        RegionId::new(id).map(Namespace::Region).map_err(|error| {
+            Violation::new(Promise::Namespaces, format!("no region {id:?}: {error}"))
+        })
+    };
+    Ok((region("a")?, region("b-2")?))
+}
+
+/// Puts `object` in `ns` and expects `expected`.
+async fn expect_put_in<B: ObjectBackend>(
+    store: &B,
+    ns: &Namespace,
+    object: &Object,
+    expected: Put,
+    when: &str,
+) -> Result<(), Violation> {
+    let answer = store
+        .put_in(ns, object.ty, object.id, object.bytes.clone())
+        .await;
+    ensure!(
+        matches!(answer, Ok(put) if put == expected),
+        Promise::Namespaces,
+        "{when}: put of {object} in {ns} answered {}, not {expected:?}",
+        result(&answer, |put| format!("{put:?}"))
+    );
+    Ok(())
+}
+
+/// Expects `get_in`, `frame_in` and `has_in` to find `object` in `ns`, or nothing if
+/// `found` is false.
+async fn expect_in<B: ObjectBackend>(
+    store: &B,
+    ns: &Namespace,
+    object: &Object,
+    found: bool,
+    when: &str,
+) -> Result<(), Violation> {
+    let answer = store.get_in(ns, object.id).await;
+    let shown = result(&answer, |object| self::found(object.as_ref()));
+    let right = match &answer {
+        Ok(Some(stored)) => found && stored.ty == object.ty && stored.bytes == object.bytes,
+        Ok(None) => !found,
+        Err(_) => false,
+    };
+    let expected = if found { "the object" } else { "nothing" };
+    ensure!(
+        right,
+        Promise::Namespaces,
+        "{when}: get of {object} in {ns} answered {shown}, not {expected}"
+    );
+    let answer = store.has_in(ns, object.id).await;
+    ensure!(
+        matches!(answer, Ok(has) if has == found),
+        Promise::Has,
+        "{when}: get of {object} in {ns} answered {shown}, but has answered {}",
+        result(&answer, ToString::to_string)
+    );
+    let answer = store.frame_in(ns, object.id).await;
+    let right = match &answer {
+        Ok(Some(frame)) => {
+            found
+                && urd_types::frame::decode(frame).is_ok_and(|(frame, _)| {
+                    // A compressed payload is the store's to unpack: its length is checked.
+                    frame.id == object.id
+                        && frame.tag == object.ty.tag()
+                        && usize::try_from(frame.raw_len).is_ok_and(|len| len == object.bytes.len())
+                        && (frame.codec != urd_types::frame::Codec::None
+                            || frame.payload == object.bytes.as_slice())
+                })
+        }
+        Ok(None) => !found,
+        Err(_) => false,
+    };
+    ensure!(
+        right,
+        Promise::Namespaces,
+        "{when}: frame of {object} in {ns} answered {}, not {expected}",
+        result(&answer, |frame| frame.as_ref().map_or(
+            "nothing".to_owned(),
+            |frame| format!("{} bytes", frame.len())
+        ))
+    );
+    Ok(())
+}
+
+/// Contents and chunks put in a region are found there, and a second put says so; the
+/// public namespace and another region hold nothing of them.
+async fn files_round_trip_in_their_region<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
+    let (a, b) = two_regions()?;
+    let mut objects = Vec::new();
+    for bytes in sample_bytes() {
+        for ty in [ObjectType::Content, ObjectType::Chunk] {
+            let object = Object::new(ty, bytes.clone());
+            expect_in(store, &a, &object, false, "before any put").await?;
+            expect_put_in(store, &a, &object, Put::Stored, "a first put").await?;
+            expect_in(store, &a, &object, true, "after a first put").await?;
+            expect_put_in(store, &a, &object, Put::AlreadyThere, "a second put").await?;
+            expect_in(store, &a, &object, true, "after a second put").await?;
+            expect_absent(
+                store,
+                object.id,
+                Promise::Namespaces,
+                "after a put in a region",
+            )
+            .await?;
+            expect_in(
+                store,
+                Namespace::PUBLIC,
+                &object,
+                false,
+                "after a put in a region",
+            )
+            .await?;
+            expect_in(store, &b, &object, false, "after a put in another region").await?;
+            objects.push(object);
+        }
+    }
+    for object in &objects {
+        expect_in(store, &a, object, true, "after every object was put").await?;
+    }
+    // A wrong id is refused in a region as in the public namespace.
+    let object = Object::new(ObjectType::Content, b"right".to_vec());
+    let answer = store
+        .put_in(&a, ObjectType::Content, object.id, b"wrong".to_vec())
+        .await;
+    ensure!(
+        matches!(answer, Err(StoreError::WrongId { .. })),
+        Promise::Checked,
+        "a put in {a} of bytes that don't hash to their id answered {}",
+        result(&answer, |put| format!("{put:?}"))
+    );
+    expect_in(store, &a, &object, false, "after a put refused").await
+}
+
+/// The same bytes put in the public namespace and in two regions are three copies: each put
+/// stores, and each namespace finds its own.
+async fn namespaces_are_apart<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
+    let (a, b) = two_regions()?;
+    let object = Object::new(ObjectType::Content, b"the same bytes".to_vec());
+    let public = Namespace::PUBLIC;
+    expect_put(
+        store,
+        &object,
+        Put::Stored,
+        Promise::PutOnce,
+        "a public put",
+    )
+    .await?;
+    expect_in(store, &a, &object, false, "after a public put").await?;
+    expect_in(store, public, &object, true, "after a public put").await?;
+    expect_put_in(
+        store,
+        &a,
+        &object,
+        Put::Stored,
+        "a put in a region after a public one",
+    )
+    .await?;
+    expect_put_in(store, &b, &object, Put::Stored, "a put in a second region").await?;
+    expect_put_in(
+        store,
+        public,
+        &object,
+        Put::AlreadyThere,
+        "a public put again",
+    )
+    .await?;
+    for ns in [public, &a, &b] {
+        expect_in(store, ns, &object, true, "after a put in each namespace").await?;
+    }
+    expect_found(store, &object, "after a put in each namespace").await?;
+    // A frame given with an object in a region stores it there alone.
+    let framed = Object::new(
+        ObjectType::Chunk,
+        (0..=u8::MAX).cycle().take(5000).collect(),
+    );
+    let frame = whole(&framed)?;
+    let answer = store
+        .put_frame_in(&b, framed.ty, framed.id, framed.bytes.clone(), frame)
+        .await;
+    ensure!(
+        matches!(answer, Ok(Put::Stored)),
+        Promise::Namespaces,
+        "a put of {framed} with its frame in {b} answered {}",
+        result(&answer, |put| format!("{put:?}"))
+    );
+    expect_in(store, &b, &framed, true, "after a put with its frame").await?;
+    expect_in(
+        store,
+        &a,
+        &framed,
+        false,
+        "after a put with its frame in another region",
+    )
+    .await?;
+    expect_absent(
+        store,
+        framed.id,
+        Promise::Namespaces,
+        "after a put with its frame in a region",
+    )
+    .await
+}
+
+/// The frame of `object`, whole.
+fn whole(object: &Object) -> Result<Vec<u8>, Violation> {
+    let frame = urd_types::frame::Frame {
+        id: object.id,
+        tag: object.ty.tag(),
+        codec: urd_types::frame::Codec::None,
+        raw_len: u32::try_from(object.bytes.len()).unwrap_or(u32::MAX),
+        payload: &object.bytes,
+    };
+    let mut bytes = Vec::new();
+    urd_types::frame::encode(&frame, &mut bytes).map_err(|error| {
+        Violation::new(
+            Promise::Namespaces,
+            format!("no frame of {object}: {error}"),
+        )
+    })?;
+    Ok(bytes)
+}
+
+/// Trees, changesets and lists of file changes are refused in a region, and nothing is
+/// stored, there or in the public namespace.
+async fn only_files_live_in_a_region<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
+    let (a, _) = two_regions()?;
+    for ty in object_types() {
+        if a.admits(ty) {
+            continue;
+        }
+        let object = Object::new(ty, vec![0x20, 0x01, 0xa0]);
+        let answer = store.put_in(&a, ty, object.id, object.bytes.clone()).await;
+        ensure!(
+            matches!(&answer, Err(StoreError::NotInRegion { ty: refused, id, region })
+                if *refused == ty && *id == object.id && Some(region) == a.region()),
+            Promise::Namespaces,
+            "a put of {object} in {a} answered {}, not a refusal",
+            result(&answer, |put| format!("{put:?}"))
+        );
+        expect_in(store, &a, &object, false, "after a put refused").await?;
+        expect_absent(
+            store,
+            object.id,
+            Promise::Namespaces,
+            "after a put refused in a region",
+        )
+        .await?;
+    }
     Ok(())
 }
 

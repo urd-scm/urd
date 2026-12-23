@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use urd_types::Hash;
 use urd_types::object::ObjectType;
 
-use crate::{ObjectBackend, Put, SetOnce, StoreError, Stored};
+use crate::{Namespace, ObjectBackend, Put, SetOnce, StoreError, Stored};
 
 /// A store that fails on purpose: it wraps the store `B`, and fails the calls a test
 /// chooses.
@@ -312,6 +312,34 @@ impl<B: ObjectBackend> ObjectBackend for Faulty<B> {
     async fn has(&self, id: Hash) -> Result<bool, StoreError> {
         let fault = self.decide(&Call::Has { id });
         apply(fault, || self.inner.has(id)).await
+    }
+
+    /// A put in any namespace is a [`Call::Put`], as a public one.
+    async fn put_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        let fault = self.decide(&Call::Put {
+            ty,
+            id,
+            bytes: &bytes,
+        });
+        apply(fault, || self.inner.put_in(ns, ty, id, bytes)).await
+    }
+
+    /// A read in any namespace is a [`Call::Get`], as a public one.
+    async fn get_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Stored>, StoreError> {
+        let fault = self.decide(&Call::Get { id });
+        apply(fault, || self.inner.get_in(ns, id)).await
+    }
+
+    /// A look in any namespace is a [`Call::Has`], as a public one.
+    async fn has_in(&self, ns: &Namespace, id: Hash) -> Result<bool, StoreError> {
+        let fault = self.decide(&Call::Has { id });
+        apply(fault, || self.inner.has_in(ns, id)).await
     }
 
     async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {

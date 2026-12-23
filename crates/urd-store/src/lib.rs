@@ -29,9 +29,25 @@
 //! Objects and records live apart: a record whose key is the bytes of an id says nothing
 //! about that object.
 //!
+//! # Namespaces
+//!
+//! A store may also keep **regions**: the contents of the files of a folder that only some
+//! readers may read. Each region is a namespace of objects of its own
+//! ([`Namespace::Region`]), beside the public one ([`Namespace::Public`]) that every reader
+//! reads and that holds everything else. Only the bytes of files live in a region, contents
+//! and chunks: trees, changesets and the nodes of lists of file changes are public, so a
+//! listing, a history or a diff of names reads no region; records are never in a namespace.
+//! An object put in a region is found there alone, and the same bytes in two namespaces are
+//! two copies: ids never depend on the namespace.
+//!
+//! The methods of [`ObjectBackend`] without a namespace reach the public one; those that
+//! take one ([`ObjectBackend::put_in`], [`ObjectBackend::get_in`] and the rest) reach any.
+//! By default a store keeps no regions, and refuses every call in a region's namespace
+//! ([`StoreError::NoRegions`]); [`MemObjects`] keeps them.
+//!
 //! # The promises
 //!
-//! Every [`ObjectBackend`] keeps nine promises, which its documentation spells out:
+//! Every [`ObjectBackend`] keeps ten promises, which its documentation spells out:
 //!
 //! 1. `put` returns once the object is durable: every later `get` finds it. A store opened
 //!    to defer durability answers once the object is applied, and its barrier makes it
@@ -49,6 +65,8 @@
 //! 8. After an error other than a refusal, the call may or may not have happened, never in
 //!    part, and doing it again is safe.
 //! 9. Many tasks may call a store at once, and clones share one store.
+//! 10. A store that keeps regions keeps each namespace apart, and only the bytes of files in
+//!     a region's.
 //!
 //! [`MemObjects`] is the reference model: when it and the promises disagree, one of them
 //! has a bug.
@@ -126,14 +144,16 @@ mod error;
 mod faulty;
 mod fetch;
 mod mem;
+mod namespace;
 mod typed;
 
 pub use backend::{
     MAX_KEY_LEN, MAX_RECORDS_READ, MAX_VALUE_LEN, ObjectBackend, Put, SetOnce, Stored, check_key,
-    check_keys, check_object, check_record,
+    check_keys, check_namespace, check_object, check_record,
 };
 pub use error::StoreError;
 pub use faulty::{Call, Fault, Faulty, InjectedFault};
 pub use fetch::StoreFetch;
 pub use mem::{Counts, MemObjects};
+pub use namespace::{InvalidRegionId, Namespace, RegionId};
 pub use typed::ObjectBackendExt;
