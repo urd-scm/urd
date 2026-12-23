@@ -230,8 +230,11 @@
 //! The keys are `user.name` and `user.email`, and the variables `URD_USER_NAME` and
 //! `URD_USER_EMAIL` win over both files; and `ignore.git`, `true` for a status that follows
 //! git's ignore rules too (`.gitignore` files, git's own exclusions and the user's global
-//! file: see [`git`]), which `urd init` sets in a git checkout. A key that this version does
-//! not know is a warning, with the file, the line and the key. The configuration is read
+//! file: see [`git`]), which `urd init` sets in a git checkout; and `checkout.links`, in the
+//! repository's file only, `false` where the system makes no symbolic links in the working
+//! copy, which a clone, a sync or a switch sets when the system refused them (see
+//! [`materialize`]). A key that this version does not know is a warning, with the file, the
+//! line and the key. The configuration is read
 //! only by a command that needs it ([`Context::config`], [`Context::identity`],
 //! [`Context::ignore_rules`]), and nothing is guessed from the system: no login name, no
 //! host name.

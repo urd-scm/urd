@@ -29,7 +29,7 @@ use urd_engine::{Engine, Initialised, OpenError as EngineOpenError};
 use urd_env::{Env, Fs};
 use urd_local::{Local, OpenError as LocalOpenError};
 
-use crate::config::{self, IGNORE_GIT, Read};
+use crate::config::{self, IGNORE_GIT, Recorded};
 use crate::context::{Context, REPOSITORY_VAR};
 use crate::failure::{Details, Failure};
 use crate::git::{self, GIT_DIR};
@@ -200,9 +200,9 @@ async fn make_state<E: Env>(
     }
 }
 
-/// The configuration `init` writes in a git checkout, where there is none.
-const GIT_CONFIG: &str = "# Made by `urd init` in a git checkout: a status follows git's ignore \
-                          rules too.\n[ignore]\ngit = true\n";
+/// The line above the configuration `init` writes in a git checkout, where there is none.
+const GIT_COMMENT: &str =
+    "# Made by `urd init` in a git checkout: a status follows git's ignore rules too.";
 
 /// In a git checkout at `location`, git's rules: the key in the repository's configuration
 /// and the line in git's exclusions, each durable. `None` if the top holds no `.git`. With
@@ -240,43 +240,20 @@ fn record_git_rules<F: Fs>(
     warnings: &mut Vec<String>,
 ) -> Result<bool, Failure> {
     let path = location.dir.join(config::FILE_NAME);
-    let read = config::read_capped(fs, &path)
-        .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
-    let text = match read {
-        Read::Missing => GIT_CONFIG.to_owned(),
-        Read::TooLarge => {
-            return Err(config::invalid_config(
-                &path,
-                None,
-                None,
-                &format!("it is larger than {} bytes", config::MAX_FILE_LEN),
+    let flag = ("ignore", "git", true);
+    let said = |settings: &config::Settings| settings.ignore_git;
+    match config::record_flag(fs, &location.dir, &path, flag, said, GIT_COMMENT)? {
+        Recorded::Now => Ok(true),
+        Recorded::Said(follows) => Ok(follows),
+        Recorded::TableWithout => {
+            warnings.push(format!(
+                "{} has a table `ignore` without `git`: add `git = true` to it to follow git's \
+                 ignore rules",
+                path.display()
             ));
+            Ok(false)
         }
-        Read::Bytes(bytes) => {
-            let (settings, _) = config::parse(&path, &bytes)?;
-            if let Some(follows) = settings.ignore_git {
-                return Ok(follows);
-            }
-            // Valid UTF-8: it parsed.
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            if config::sets(&text, "ignore") {
-                warnings.push(format!(
-                    "{} has a table `ignore` without `git`: add `git = true` to it to follow \
-                     git's ignore rules",
-                    path.display()
-                ));
-                return Ok(false);
-            }
-            if text.trim().is_empty() {
-                GIT_CONFIG.to_owned()
-            } else {
-                let end = if text.ends_with('\n') { "" } else { "\n" };
-                format!("{text}{end}\n[ignore]\ngit = true\n")
-            }
-        }
-    };
-    config::write_durably(fs, &location.dir, &path, text.as_bytes())?;
-    Ok(true)
+    }
 }
 
 /// The failure of `init` where a whole repository is.

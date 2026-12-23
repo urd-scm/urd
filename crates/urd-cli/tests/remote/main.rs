@@ -15,6 +15,7 @@ mod common;
 mod exit;
 mod guards;
 mod interrupted;
+mod links;
 mod node;
 mod node_speed;
 mod same;

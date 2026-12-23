@@ -31,7 +31,7 @@ use crate::checkout::{Checkout, Follows};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::git::IgnoreRules;
-use crate::materialize::{Moved, materialize};
+use crate::materialize::{Moved, materialize, record_links_as_files};
 use crate::output::{Answer, Document};
 use crate::progress::{self, Line};
 use crate::remote::{Remote, objects_failure};
@@ -160,6 +160,7 @@ pub async fn sync<E: Env>(
             line,
         )
         .await?;
+        record_links_as_files(env, location, &moved, warnings).await;
     } else if let Some(rules) = rules {
         let scanned = repo::scan(env, remote, location, rules, warnings).await?;
         clean(&scanned, "a sync", false)?;
@@ -178,6 +179,7 @@ pub async fn sync<E: Env>(
             sync_ref(env, remote, location, &mut checkout, name, finished, line).await?
         }
     };
+    record_links_as_files(env, location, &more, warnings).await;
     let id = |id: Option<ChangesetId>| id.map(|id| id.to_string());
     Ok(Sync {
         reference: follows.reference().map(ToString::to_string),

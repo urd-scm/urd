@@ -33,7 +33,7 @@ use crate::commands::sync::{clean, move_to, no_such_workspace};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::git::IgnoreRules;
-use crate::materialize::{Moved, StoreTrees, materialize};
+use crate::materialize::{Moved, StoreTrees, materialize, record_links_as_files};
 use crate::output::{Answer, Document};
 use crate::progress::Line;
 use crate::repo::{self, Access, Opened, engine_failure};
@@ -99,7 +99,9 @@ pub(crate) struct Destination {
 }
 
 /// Moves the working copy of `opened`, at `location`, whose files are at `from`, to `to`:
-/// the files that differ written or removed, and what it follows recorded.
+/// the files that differ written or removed, and what it follows recorded. Where the
+/// system made no links, that is recorded too ([`record_links_as_files`]), and said in
+/// `warnings`.
 ///
 /// # Errors
 ///
@@ -111,14 +113,15 @@ pub(crate) async fn go<E: Env, M: MetaBackend>(
     from: Option<ChangesetId>,
     to: Destination,
     line: &mut Line<'_>,
+    warnings: &mut Vec<String>,
 ) -> Result<Moved, Failure> {
     let failed = |error: urd_engine::Error| engine_failure(&error, location);
-    match &opened.engine {
+    let moved = match &opened.engine {
         Api::Remote(remote) => {
             let mut checkout = remote.checkout();
             let version = to.version.unwrap_or(checkout.version + 1);
             checkout.follows = to.follows;
-            move_to(env, remote, location, &mut checkout, to.head, version, line).await
+            move_to(env, remote, location, &mut checkout, to.head, version, line).await?
         }
         Api::Local(engine, followed) => {
             let before = match from {
@@ -135,9 +138,11 @@ pub(crate) async fn go<E: Env, M: MetaBackend>(
                 checkout::write_followed(env, location, name).await?;
             }
             let trees = StoreTrees(StoreFetch::new(&opened.local));
-            materialize(env, engine, trees, location, before, after).await
+            materialize(env, engine, trees, location, before, after).await?
         }
-    }
+    };
+    record_links_as_files(env, location, &moved, warnings).await;
+    Ok(moved)
 }
 
 /// Runs `urd switch`, a line of progress on `err` at a terminal.
@@ -247,7 +252,7 @@ async fn switch<E: Env, M: MetaBackend>(
         Follows::Ref(name) => (None, Some(name.to_string())),
     };
     let head = to.head;
-    let moved = go(env, opened, location, from, to, line).await?;
+    let moved = go(env, opened, location, from, to, line, warnings).await?;
     let id = |id: Option<ChangesetId>| id.map(|id| id.to_string());
     Ok(Switched {
         workspace,

@@ -296,17 +296,20 @@ impl<E: Env> Context<E> {
     }
 
     /// The ignore rules a status follows, as the configuration says: git's too where
-    /// `ignore.git` is true, its files found through the variables of the call.
+    /// `ignore.git` is true, its files found through the variables of the call; without
+    /// links where `checkout.links` is false.
     ///
     /// # Errors
     ///
     /// The errors of [`Context::config`].
     pub async fn ignore_rules(&mut self) -> Result<IgnoreRules, Failure> {
-        let follows = self.config().await?.follows_git_rules();
-        Ok(if follows {
+        let config = self.config().await?;
+        let (follows, links) = (config.follows_git_rules(), config.makes_links());
+        let rules = if follows {
             IgnoreRules::git(self.vars.clone())
         } else {
             IgnoreRules::urd()
-        })
+        };
+        Ok(if links { rules } else { rules.without_links() })
     }
 }

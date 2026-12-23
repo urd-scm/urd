@@ -8,6 +8,7 @@
 //! | `user.name` | string | who records changes: the name |
 //! | `user.email` | string | who records changes: the email |
 //! | `ignore.git` | boolean | whether a status follows git's ignore rules too (see [`crate::git`]): `.gitignore` files after `.urdignore` in each directory, git's own exclusions, then the user's global file. `urd init` sets it in the repository's file when the working copy is a git checkout; set or remove it by hand to change that |
+//! | `checkout.links` | boolean | whether the system makes symbolic links in the working copy, `true` if absent. Where it makes none, as Windows for a user without the privilege to make them, a checkout writes each link as a file holding its target, and with `false` a status takes such a file for its link, a commit stores it as one (see [`urd_wc::Options::without_links`]). A clone, a sync or a switch that had to write links so sets it to `false`, unless the file says something of it already; never guessed otherwise. Read from the repository's file only |
 //! | `remote.<name>.url` | string | the base URL of a repository on a server, under a name of the repository's (`urd remote add` writes it); read from the repository's file only |
 //! | `server.remote` | string | the remote that is the repository's server: every command then works through it, and `.urd/store` keeps a cache of what it read (`urd publish` and `urd clone` write it); read from the repository's file only |
 //!
@@ -52,6 +53,9 @@ pub const IGNORE_GIT: &str = "ignore.git";
 /// The key that names the remote that is the repository's server.
 pub const SERVER_REMOTE: &str = "server.remote";
 
+/// The key that says whether the system makes links in the working copy.
+pub const CHECKOUT_LINKS: &str = "checkout.links";
+
 /// The longest name of a remote, in bytes.
 pub const MAX_REMOTE_NAME: usize = 64;
 
@@ -94,6 +98,8 @@ pub struct Settings {
     pub remotes: BTreeMap<String, String>,
     /// `server.remote`.
     pub server: Option<String>,
+    /// `checkout.links`.
+    pub checkout_links: Option<bool>,
 }
 
 /// Where the value of a setting came from.
@@ -133,6 +139,8 @@ pub struct Config {
     pub user_email: Option<Setting>,
     /// `ignore.git`.
     pub ignore_git: Option<Setting<bool>>,
+    /// `checkout.links`, from the repository's file.
+    pub checkout_links: Option<Setting<bool>>,
     /// The user's file, read or not: where an identity belongs.
     pub user_file: Option<PathBuf>,
 }
@@ -164,6 +172,7 @@ pub async fn load<E: Env>(
         user_name: None,
         user_email: None,
         ignore_git: None,
+        checkout_links: None,
         user_file: user.map(Path::to_path_buf),
     };
     let mut warnings = Vec::new();
@@ -188,6 +197,13 @@ pub async fn load<E: Env>(
                 file.display()
             ));
         }
+        if !own && settings.checkout_links.is_some() {
+            warnings.push(format!(
+                "{}: `{CHECKOUT_LINKS}` belongs in a repository's own file, `.urd/{FILE_NAME}`: \
+                 ignored here",
+                file.display()
+            ));
+        }
         let from = |value| Setting {
             value,
             source: Source::File(file.to_path_buf()),
@@ -200,6 +216,12 @@ pub async fn load<E: Env>(
         }
         if let Some(value) = settings.ignore_git {
             config.ignore_git = Some(Setting {
+                value,
+                source: Source::File(file.to_path_buf()),
+            });
+        }
+        if let Some(value) = settings.checkout_links.filter(|_| own) {
+            config.checkout_links = Some(Setting {
                 value,
                 source: Source::File(file.to_path_buf()),
             });
@@ -225,6 +247,14 @@ impl Config {
         self.ignore_git
             .as_ref()
             .is_some_and(|setting| setting.value)
+    }
+
+    /// Whether the system makes links in the working copy: unless `checkout.links` is set,
+    /// to `false`.
+    pub fn makes_links(&self) -> bool {
+        self.checkout_links
+            .as_ref()
+            .is_none_or(|setting| setting.value)
     }
 
     /// Who the user is: the name and the email, each one line of text, not blank.
@@ -371,31 +401,12 @@ pub fn parse(file: &Path, bytes: &[u8]) -> Result<(Settings, Vec<String>), Failu
     for (key, value) in table.get_ref() {
         let name: &str = key.get_ref();
         if name == "ignore" {
-            let DeValue::Table(ignore) = value.get_ref() else {
-                return Err(wrong_type(
-                    file,
-                    text,
-                    "ignore",
-                    "a table",
-                    value.span().start,
-                ));
-            };
-            for (key, value) in ignore {
-                if key.get_ref() != "git" {
-                    unknown.push((key.span().start, format!("ignore.{}", key.get_ref())));
-                    continue;
-                }
-                let DeValue::Boolean(follows) = value.get_ref() else {
-                    return Err(wrong_type(
-                        file,
-                        text,
-                        IGNORE_GIT,
-                        "true or false",
-                        value.span().start,
-                    ));
-                };
-                settings.ignore_git = Some(*follows);
-            }
+            settings.ignore_git = parse_flag(file, text, value, ("ignore", "git"), &mut unknown)?;
+            continue;
+        }
+        if name == "checkout" {
+            let flag = ("checkout", "links");
+            settings.checkout_links = parse_flag(file, text, value, flag, &mut unknown)?;
             continue;
         }
         if name == "remote" {
@@ -446,6 +457,42 @@ pub fn parse(file: &Path, bytes: &[u8]) -> Result<(Settings, Vec<String>), Failu
         })
         .collect();
     Ok((settings, warnings))
+}
+
+/// The table `table` of the file `file`, whose text is `text`, whose one key is the flag
+/// `key`: its value, if it sets it. Its other keys go to `unknown`, with where they are.
+///
+/// # Errors
+///
+/// `invalid-config` if it is not a table, or its flag not a boolean.
+fn parse_flag(
+    file: &Path,
+    text: &str,
+    value: &toml::Spanned<DeValue<'_>>,
+    (table, key): (&str, &str),
+    unknown: &mut Vec<(usize, String)>,
+) -> Result<Option<bool>, Failure> {
+    let DeValue::Table(fields) = value.get_ref() else {
+        return Err(wrong_type(file, text, table, "a table", value.span().start));
+    };
+    let mut flag = None;
+    for (name, value) in fields {
+        if name.get_ref() != key {
+            unknown.push((name.span().start, format!("{table}.{}", name.get_ref())));
+            continue;
+        }
+        let DeValue::Boolean(set) = value.get_ref() else {
+            return Err(wrong_type(
+                file,
+                text,
+                &format!("{table}.{key}"),
+                "true or false",
+                value.span().start,
+            ));
+        };
+        flag = Some(*set);
+    }
+    Ok(flag)
 }
 
 /// Whether the TOML `text` sets the key `name` at its top: a table or a value.
@@ -697,6 +744,70 @@ pub fn write_remotes<F: Fs>(
         ));
     }
     write_durably(fs, dir, file, out.as_bytes())
+}
+
+/// What a repository's own file said of a flag, as [`record_flag`] found it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recorded {
+    /// It said nothing of it: it says the value given now, durably.
+    Now,
+    /// It says this already: it was left as it was.
+    Said(bool),
+    /// It has the flag's table without the flag: it was left as it was, for a person to
+    /// edit, as a table can't be written twice.
+    TableWithout,
+}
+
+/// Sets the flag `table.key` to `value` in the repository's own file `file`, in the
+/// directory `dir`, unless the file says something of it already, as `said` reads it from
+/// what the file sets: written at its end as a table of its own, the rest of the file as it
+/// was; or, where the file is missing or blank, as the whole file after the line
+/// `comment`. Durable when it returns.
+///
+/// # Errors
+///
+/// `invalid-config` if the file is not valid; `io` if it can't be read or written.
+pub(crate) fn record_flag<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    file: &Path,
+    (table, key, value): (&str, &str, bool),
+    said: fn(&Settings) -> Option<bool>,
+    comment: &str,
+) -> Result<Recorded, Failure> {
+    let flag = format!("[{table}]\n{key} = {value}\n");
+    let read =
+        read_capped(fs, file).map_err(|error| Failure::io("can't read", Some(file), &error))?;
+    let text = match read {
+        Read::Missing => format!("{comment}\n{flag}"),
+        Read::TooLarge => {
+            return Err(invalid_config(
+                file,
+                None,
+                None,
+                &format!("it is larger than {MAX_FILE_LEN} bytes"),
+            ));
+        }
+        Read::Bytes(bytes) => {
+            let (settings, _) = parse(file, &bytes)?;
+            if let Some(set) = said(&settings) {
+                return Ok(Recorded::Said(set));
+            }
+            // Valid UTF-8: it parsed.
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if sets(&text, table) {
+                return Ok(Recorded::TableWithout);
+            }
+            if text.trim().is_empty() {
+                format!("{comment}\n{flag}")
+            } else {
+                let end = if text.ends_with('\n') { "" } else { "\n" };
+                format!("{text}{end}\n{flag}")
+            }
+        }
+    };
+    write_durably(fs, dir, file, text.as_bytes())?;
+    Ok(Recorded::Now)
 }
 
 /// The name of the table a line of TOML opens, if it opens one: `[a.b]` and `[[a.b]]` are
