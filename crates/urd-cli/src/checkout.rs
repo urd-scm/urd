@@ -273,3 +273,30 @@ fn damaged(path: &std::path::Path, why: &str) -> Failure {
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use super::*;
+
+    #[test]
+    fn a_checkout_reads_back_as_it_was_written() {
+        let id = |byte| ChangesetId::from_hash(Hash::from_bytes([byte; Hash::LEN]));
+        let checkouts = [
+            Checkout::new(Follows::Workspace(WorkspaceName::new("ada-mono").unwrap())),
+            Checkout {
+                follows: Follows::Ref(RefName::new("main").unwrap()),
+                base: Some(id(1)),
+                version: 3,
+                target: Some(id(2)),
+            },
+        ];
+        for checkout in checkouts {
+            let text = checkout.text();
+            assert_eq!(Checkout::parse(&text), Ok(checkout), "{text}");
+        }
+        let text = format!("ref main\nbase -\nversion 0\ntarget {}\n", id(2));
+        assert_eq!(Checkout::parse(&text).unwrap().target, Some(id(2)));
+    }
+}

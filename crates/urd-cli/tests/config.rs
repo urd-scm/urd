@@ -12,9 +12,10 @@ mod support;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use support::{in_sim, mkdir, on_real, vars, write};
-use urd_cli::config::{self, Config, MAX_FILE_LEN, Setting, Source, user_file};
+use support::{in_sim, mkdir, on_real, snapshot, vars, write};
+use urd_cli::config::{self, Config, MAX_FILE_LEN, Remotes, Setting, Source, user_file};
 use urd_cli::{Code, Context, Details, Failure, System, Vars};
+use urd_env::Env as _;
 use urd_types::changeset::Person;
 
 // ----- where the user's file is -----
@@ -640,4 +641,157 @@ fn parse_is_the_rule_of_one_file() {
     assert_eq!(settings.user_name.as_deref(), Some("Ann"));
     assert_eq!(settings.user_email, None);
     assert_eq!(warnings, vec!["f.toml:2:1: unknown key `other`, ignored"]);
+}
+
+// ----- remotes -----
+
+#[test]
+fn a_remote_s_name_is_a_key_of_toml_as_it_is() {
+    let longest = "a".repeat(config::MAX_REMOTE_NAME);
+    for good in ["origin", "b", "my-server_2", "UPPER9", longest.as_str()] {
+        assert!(config::is_remote_name(good), "{good:?}");
+    }
+    let longer = "a".repeat(config::MAX_REMOTE_NAME + 1);
+    for bad in ["", "a.b", "a b", "é", "a/b", "\"a\"", longer.as_str()] {
+        assert!(!config::is_remote_name(bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn remotes_in_the_user_s_file_are_ignored_with_a_warning() {
+    let user = user_text();
+    let warning = format!(
+        "{user}: remotes and a server belong in a repository's own file, `.urd/config.toml`: \
+         ignored here"
+    );
+    for text in [
+        "[remote.origin]\nurl = \"https://h/r\"\n",
+        "[remote.origin]\nurl = \"https://h/r\"\n[server]\nremote = \"origin\"\n",
+    ] {
+        let (config, warnings) = load(Some(text), None, "/w", &[]);
+        config.unwrap();
+        assert_eq!(warnings, std::slice::from_ref(&warning), "{text}");
+    }
+    let (config, warnings) = load(Some(BOTH_A), None, "/w", &[]);
+    config.unwrap();
+    assert_eq!(warnings, Vec::<String>::new());
+}
+
+/// The repository's file once `remotes` are written in it, when it held `before` and a write
+/// cut short left `draft` beside it: what the write gave, and the file.
+fn rewritten(
+    before: Option<&str>,
+    draft: Option<&str>,
+    remotes: Remotes,
+) -> (Result<(), Failure>, Option<String>) {
+    let (before, draft) = (before.map(str::to_owned), draft.map(str::to_owned));
+    in_sim(move |env| async move {
+        let (dir, file) = (path("/w/.urd"), path(REPO));
+        mkdir(&env, &dir).await;
+        if let Some(text) = before {
+            write(&env, &file, text.as_bytes()).await;
+        }
+        if let Some(text) = draft {
+            write(&env, &dir.join("config.toml.new"), text.as_bytes()).await;
+        }
+        let (fs, at) = (env.fs().clone(), dir.clone());
+        let written = env
+            .blocking(move || config::write_remotes(&fs, &at, &file, &remotes))
+            .await;
+        let after = snapshot(&env, &dir)
+            .await
+            .remove(Path::new("config.toml"))
+            .map(|bytes| String::from_utf8(bytes).unwrap());
+        (written, after)
+    })
+}
+
+fn remotes(pairs: &[(&str, &str)], server: Option<&str>) -> Remotes {
+    Remotes {
+        remotes: pairs
+            .iter()
+            .map(|(name, url)| ((*name).to_owned(), (*url).to_owned()))
+            .collect(),
+        server: server.map(str::to_owned),
+    }
+}
+
+#[test]
+fn remotes_are_written_in_place_of_what_the_file_said_of_them() {
+    let before = "\
+# Mine.
+[user]
+name = \"Ann\"
+
+[remote.old]
+url = \"https://old\"
+# The old one.
+
+[server]
+remote = \"old\"
+
+[ignore]
+git = true
+";
+    let after = "\
+# Mine.
+[user]
+name = \"Ann\"
+
+[ignore]
+git = true
+
+[remote.backup]
+url = \"ssh://b\\u0001c\"
+
+[remote.origin]
+url = \"https://h/r\"
+
+[server]
+remote = \"origin\"
+";
+    let new = remotes(
+        &[("origin", "https://h/r"), ("backup", "ssh://b\u{1}c")],
+        Some("origin"),
+    );
+    // Over a longer draft that a write cut short left.
+    let draft = "#".repeat(4096);
+    let (written, text) = rewritten(Some(before), Some(&draft), new);
+    written.unwrap();
+    assert_eq!(text.as_deref(), Some(after));
+
+    // In a file that is not there, then with nothing left to say.
+    let (written, text) = rewritten(None, None, remotes(&[("origin", "https://h/r")], None));
+    written.unwrap();
+    assert_eq!(
+        text.as_deref(),
+        Some("[remote.origin]\nurl = \"https://h/r\"\n")
+    );
+    let (written, text) = rewritten(
+        Some("[remote.origin]\nurl = \"https://h/r\"\n"),
+        None,
+        Remotes::default(),
+    );
+    written.unwrap();
+    assert_eq!(text.as_deref(), Some(""));
+}
+
+#[test]
+fn remotes_said_outside_their_tables_are_left_for_a_person_to_edit() {
+    let before = "server.remote = \"origin\"\n[remote.origin]\nurl = \"https://a\"\n";
+    let (written, text) = rewritten(
+        Some(before),
+        None,
+        remotes(&[("origin", "https://a")], None),
+    );
+    let failure = written.unwrap_err();
+    assert_eq!(failure.code, Code::InvalidConfig);
+    assert!(
+        failure
+            .message
+            .contains("it gives remotes in a form urd can't rewrite"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(text.as_deref(), Some(before));
 }

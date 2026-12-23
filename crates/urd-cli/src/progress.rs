@@ -95,3 +95,82 @@ pub fn size(bytes: u64) -> String {
     let _ = write!(text, "{value:.1} {}", UNITS[unit + 1]);
     text
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    #[test]
+    fn a_size_is_shown_in_the_largest_unit_it_fills() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * KIB;
+        const GIB: u64 = 1024 * MIB;
+        for (bytes, shown) in [
+            (0, "0 bytes"),
+            (1023, "1023 bytes"),
+            (KIB, "1.0 KiB"),
+            (KIB + KIB / 2, "1.5 KiB"),
+            (MIB - 1, "1024.0 KiB"),
+            (MIB, "1.0 MiB"),
+            (GIB + GIB / 2, "1.5 GiB"),
+            (5 * 1024 * GIB, "5120.0 GiB"),
+        ] {
+            assert_eq!(size(bytes), shown, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn a_line_is_written_in_place_and_ended_on_a_terminal_alone() {
+        let mut err = Vec::new();
+        let mut line = Line::new(&mut err, true);
+        line.end();
+        line.show("three");
+        line.show("a");
+        line.end();
+        line.end();
+        line.show("b");
+        line.end();
+        assert_eq!(err, b"\rthree\ra    \n\rb\n");
+
+        let mut err = Vec::new();
+        let mut line = Line::new(&mut err, false);
+        line.show("three");
+        line.end();
+        assert_eq!(err, b"");
+    }
+
+    #[tokio::test]
+    async fn a_line_tells_what_a_long_step_does_while_it_runs() {
+        // The step ends once it was told once.
+        let told = Notify::new();
+        let calls = AtomicUsize::new(0);
+        let mut err = Vec::new();
+        let mut line = Line::new(&mut err, true);
+        let step = told.notified();
+        let describe = || {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            told.notify_one();
+            format!("step {n}")
+        };
+        let done = tokio::time::timeout(Duration::from_secs(600), line.during(step, describe))
+            .await
+            .is_ok();
+        assert!(done, "never told");
+        line.end();
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.starts_with("\rstep 1"), "{text:?}");
+        assert!(text.ends_with('\n'), "{text:?}");
+
+        let mut err = Vec::new();
+        let mut line = Line::new(&mut err, false);
+        assert_eq!(line.during(async { 7 }, || "never".to_owned()).await, 7);
+        line.end();
+        assert_eq!(err, b"");
+    }
+}

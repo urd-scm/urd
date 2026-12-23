@@ -431,3 +431,43 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use super::*;
+    use crate::testing::{Mem, make, repository};
+
+    #[tokio::test]
+    async fn each_call_goes_to_the_repository_it_is() {
+        for remote in [false, true] {
+            let (engine, _) = repository().await;
+            let api: Api<Mem, Mem> = if remote {
+                Api::Remote(engine)
+            } else {
+                Api::Local(engine, WorkspaceName::default_workspace())
+            };
+            // A store in memory keeps the bytes alone: the frame is not read.
+            let put = api
+                .put_framed_contents(vec![(b"framed".to_vec(), b"its frame".to_vec())])
+                .await
+                .unwrap();
+            assert_eq!(put, [ContentId::of(b"framed")]);
+            assert_eq!(
+                api.read_content(put[0]).await.unwrap().as_deref(),
+                Some(&b"framed"[..])
+            );
+
+            let a = make(&api, &[], &[("f", b"f")]).await;
+            let b = make(&api, &[a], &[("g", b"g")]).await;
+            assert!(api.is_ancestor(a, b).await.unwrap());
+            assert!(!api.is_ancestor(b, a).await.unwrap());
+            assert_eq!(api.merge_bases(a, b).await.unwrap(), [a]);
+            let page = api.file_changes(b, None, 10).await.unwrap();
+            let paths: Vec<&str> = page.changes.iter().map(|(path, _)| path.as_str()).collect();
+            assert_eq!(paths, ["g"]);
+            assert!(!page.more);
+        }
+    }
+}
