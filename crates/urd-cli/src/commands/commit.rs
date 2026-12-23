@@ -268,7 +268,8 @@ pub async fn commit<E: Env, A: RepoApi>(
     if status.changes.is_empty() {
         return Err(nothing_to_commit(head));
     }
-    put_contents(env, api, location, cwd, &status.changes).await?;
+    let links = rules.makes_links();
+    put_contents(env, api, location, cwd, &status.changes, links).await?;
 
     let parents: Vec<ChangesetId> = head.into_iter().collect();
     let mut nodes = Vec::new();
@@ -381,13 +382,15 @@ fn change_id<E: Env>(env: &E) -> Result<ChangeId, Failure> {
 }
 
 /// Sends the contents of `changes` that the engine lacks, each once, in the order of
-/// paths: see step 5 of the [module documentation](self).
+/// paths: see step 5 of the [module documentation](self). `links` says whether the system
+/// makes links in the working copy, as for its status.
 async fn put_contents<E: Env, A: RepoApi>(
     env: &E,
     api: &A,
     location: &Location,
     cwd: &Path,
     changes: &[Change],
+    links: bool,
 ) -> Result<(), Failure> {
     let mut seen = BTreeSet::new();
     let wanted: Vec<(&RepoPath, &FileState)> = changes
@@ -409,7 +412,7 @@ async fn put_contents<E: Env, A: RepoApi>(
             if cut.starts_call(now.size) {
                 send_contents(api, location, std::mem::take(&mut contents)).await?;
             }
-            let bytes = read_verified(env, &location.top, path, now, true)
+            let bytes = read_verified(env, &location.top, path, now, links)
                 .await
                 .map_err(|error| read_failure(error, path, location, cwd, "commit"))?;
             contents.push(bytes);

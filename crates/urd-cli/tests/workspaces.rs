@@ -16,13 +16,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use support::spy::{Spy, Trick};
-use support::{Ran, identity, in_sim, init, remove, snapshot, urd, write};
+use support::{Ran, identity, in_sim, init, remove, snapshot, symlink, urd, write};
 use urd_cli::commands::promote;
 use urd_cli::repo;
 use urd_cli::repository::Location;
 use urd_cli::{Code, Exit};
 use urd_engine::{Moves, RefName, RefRules, RepoApi};
 use urd_env::sim::SimEnv;
+use urd_env::{EntryKind, Env, Fs};
 
 /// Runs `args` in `/w` as Ada, and checks that it succeeded.
 async fn ok(env: &SimEnv, args: &[&str]) -> String {
@@ -288,6 +289,131 @@ fn undo_and_restore_put_the_workspace_back_with_the_files() {
             "uncommitted-changes",
             Exit::Error,
         );
+    });
+}
+
+/// What is at `path`, not followed.
+async fn kind(env: &SimEnv, path: &str) -> EntryKind {
+    let (fs, path) = (env.fs().clone(), Path::new("/w").join(path));
+    env.blocking(move || fs.metadata(&path)).await.unwrap().kind
+}
+
+/// The repository's own configuration, if it has one.
+async fn config(env: &SimEnv) -> Option<String> {
+    snapshot(env, Path::new("/w/.urd"))
+        .await
+        .remove(Path::new("config.toml"))
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+}
+
+#[test]
+fn where_the_system_makes_no_links_a_switch_or_an_undo_writes_files_that_stand_for_them() {
+    in_sim(|env: SimEnv| async move {
+        init(&env, Path::new("/w")).await;
+        write(&env, Path::new("/w/README"), b"one\n").await;
+        assert!(symlink(&env, Path::new("README"), Path::new("/w/lib")).await);
+        ok(&env, &["commit", "-m", "one"]).await;
+        let at_one = files(&env).await;
+        ok(&env, &["ws", "new", "other"]).await;
+        remove(&env, Path::new("/w/lib")).await;
+        assert!(symlink(&env, Path::new("src/two"), Path::new("/w/lib")).await);
+        ok(&env, &["commit", "-m", "two"]).await;
+        let at_two = files(&env).await;
+        assert_eq!(config(&env).await, None);
+
+        // The system makes no links from now on: the link is written as a file holding its
+        // target, said once, and the configuration made to say so.
+        env.fs().refuse_links(true).unwrap();
+        let switched = ran(&env, &["switch", "other"]).await;
+        assert_eq!(switched.exit, Exit::Ok, "{switched:?}");
+        let said: Vec<&str> = switched
+            .err
+            .lines()
+            .filter(|line| line.contains("links"))
+            .collect();
+        assert_eq!(said.len(), 1, "{switched:?}");
+        assert!(said[0].starts_with("warning: "), "{switched:?}");
+        assert!(said[0].contains("`checkout.links = false`"), "{switched:?}");
+        assert_eq!(kind(&env, "lib").await, EntryKind::File);
+        assert_eq!(files(&env).await, at_one);
+        let recorded = config(&env).await.unwrap();
+        assert!(
+            recorded.ends_with("[checkout]\nlinks = false\n"),
+            "{recorded}"
+        );
+        assert_eq!(ok(&env, &["status"]).await, "no changes\n");
+
+        // Back, then an undo of the last commit: the file follows the link, said no more.
+        let back = ran(&env, &["switch", "default"]).await;
+        assert_eq!(back.exit, Exit::Ok, "{back:?}");
+        assert!(!back.err.contains("links"), "{back:?}");
+        assert_eq!(files(&env).await, at_two);
+        assert_eq!(ok(&env, &["status"]).await, "no changes\n");
+        let undone = ran(&env, &["undo"]).await;
+        assert_eq!(undone.exit, Exit::Ok, "{undone:?}");
+        assert!(!undone.err.contains("links"), "{undone:?}");
+        assert_eq!(files(&env).await, at_one);
+        assert_eq!(kind(&env, "lib").await, EntryKind::File);
+        assert_eq!(ok(&env, &["status"]).await, "no changes\n");
+        assert_eq!(config(&env).await.unwrap(), recorded);
+
+        // Where the configuration says links are made, the file is a change of kind.
+        write(
+            &env,
+            Path::new("/w/.urd/config.toml"),
+            b"[checkout]\nlinks = true\n",
+        )
+        .await;
+        let status = doc(&ok(&env, &["status", "--json"]).await);
+        assert_eq!(status["changes"][0]["path"], "lib", "{status}");
+        assert_eq!(status["changes"][0]["now"]["kind"], "regular", "{status}");
+    });
+}
+
+#[test]
+fn where_the_system_makes_no_links_a_configuration_that_says_something_of_them_stands() {
+    in_sim(|env: SimEnv| async move {
+        init(&env, Path::new("/w")).await;
+        assert!(symlink(&env, Path::new("one"), Path::new("/w/lib")).await);
+        ok(&env, &["commit", "-m", "one"]).await;
+        ok(&env, &["ws", "new", "other"]).await;
+        remove(&env, Path::new("/w/lib")).await;
+        assert!(symlink(&env, Path::new("two"), Path::new("/w/lib")).await);
+        ok(&env, &["commit", "-m", "two"]).await;
+
+        // A table `checkout` without `links`, or `links = true`: left as it is, and said.
+        for (text, said, at, to) in [
+            (
+                "[checkout]\nother = 1\n",
+                "has a table `checkout` without `links`",
+                "two",
+                "other",
+            ),
+            (
+                "[checkout]\nlinks = true\n",
+                "`checkout.links = true`",
+                "one",
+                "default",
+            ),
+        ] {
+            // The link of the head, made while the system makes links, then no more.
+            env.fs().refuse_links(false).unwrap();
+            remove(&env, Path::new("/w/lib")).await;
+            assert!(symlink(&env, Path::new(at), Path::new("/w/lib")).await);
+            env.fs().refuse_links(true).unwrap();
+            write(&env, Path::new("/w/.urd/config.toml"), text.as_bytes()).await;
+            let switched = ran(&env, &["switch", to]).await;
+            assert_eq!(switched.exit, Exit::Ok, "{switched:?}");
+            let lines: Vec<&str> = switched
+                .err
+                .lines()
+                .filter(|line| line.contains("links"))
+                .collect();
+            assert_eq!(lines.len(), 1, "{switched:?}");
+            assert!(lines[0].contains(said), "{switched:?}");
+            assert_eq!(config(&env).await.as_deref(), Some(text));
+            assert_eq!(kind(&env, "lib").await, EntryKind::File);
+        }
     });
 }
 

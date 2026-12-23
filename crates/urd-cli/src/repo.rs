@@ -530,7 +530,8 @@ pub struct Scanned {
 /// a save that fails is a warning, pushed to `warnings`, as the next status only reads more
 /// files for it. The cache records which directories are level with the head, so that the
 /// next status lists nothing of the head's tree there. The status follows `rules`: with
-/// git's, it reads git's files outside the tree first ([`IgnoreRules::options`]).
+/// git's, it reads git's files outside the tree first ([`IgnoreRules::options`]); where the
+/// system makes no links, a file where the head has a link is that link.
 ///
 /// # Errors
 ///

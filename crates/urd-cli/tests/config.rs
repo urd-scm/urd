@@ -634,6 +634,81 @@ fn ignore_git_of_the_wrong_type_says_where_and_which() {
     );
 }
 
+// ----- links -----
+
+#[test]
+fn checkout_links_is_a_flag_of_the_repository_s_file_alone() {
+    type Row = (Option<&'static str>, Option<&'static str>, Option<bool>);
+    let rows: Vec<Row> = vec![
+        (None, None, None),
+        (None, Some("[checkout]\nlinks = false\n"), Some(false)),
+        (None, Some("checkout.links = true\n"), Some(true)),
+        (
+            Some(BOTH_A),
+            Some("checkout = { links = false }\n"),
+            Some(false),
+        ),
+    ];
+    for (user, repository, expected) in rows {
+        let (config, warnings) = load(user, repository, "/w", &[]);
+        let config = config.unwrap();
+        let expected = expected.map(|value| Setting {
+            value,
+            source: Source::File(path(REPO)),
+        });
+        assert_eq!(config.checkout_links, expected, "{repository:?}");
+        let makes = expected.as_ref().is_none_or(|setting| setting.value);
+        assert_eq!(config.makes_links(), makes, "{repository:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    assert_eq!(config::CHECKOUT_LINKS, "checkout.links");
+
+    // The user's file can't say it: it is the repository's working copy that the system
+    // makes links in or not.
+    let (config, warnings) = load(Some("[checkout]\nlinks = false\n"), None, "/w", &[]);
+    let config = config.unwrap();
+    assert_eq!(config.checkout_links, None);
+    assert!(config.makes_links());
+    assert_eq!(
+        warnings,
+        [format!(
+            "{}: `checkout.links` belongs in a repository's own file, `.urd/config.toml`: \
+             ignored here",
+            user_text()
+        )]
+    );
+}
+
+#[test]
+fn checkout_links_of_the_wrong_type_says_where_and_which() {
+    for (text, key, at) in [
+        ("[checkout]\nlinks = \"no\"\n", "checkout.links", (2, 9)),
+        ("checkout = 1\n", "checkout", (1, 12)),
+    ] {
+        let failure = invalid(text.as_bytes());
+        assert_eq!(failure.code, Code::InvalidConfig, "{text:?}");
+        assert_eq!(
+            place(&failure),
+            (Some(at.0), Some(at.1), Some(key.to_owned())),
+            "{text:?}"
+        );
+    }
+    let (config, warnings) = load(
+        None,
+        Some("[checkout]\nlinks = false\nother = 1\n"),
+        "/w",
+        &[],
+    );
+    assert!(!config.unwrap().makes_links());
+    assert_eq!(
+        warnings,
+        [format!(
+            "{}:3:1: unknown key `checkout.other`, ignored",
+            path(REPO).display()
+        )]
+    );
+}
+
 #[test]
 fn parse_is_the_rule_of_one_file() {
     let (settings, warnings) =

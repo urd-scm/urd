@@ -61,10 +61,14 @@ use crate::repository::DIR_NAME;
 pub const GIT_DIR: &str = ".git";
 
 /// Which ignore rules a status follows: Urd's files alone, or git's rules too, with the
-/// variables that say where git's files are.
+/// variables that say where git's files are. And, as they are the rules of the same disk,
+/// whether the system makes links in the working copy (`checkout.links`): where it makes
+/// none, a status, a commit and a diff take a file where the base has a link for that link
+/// (see [`urd_wc::Options::without_links`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IgnoreRules {
     git: Option<Vars>,
+    without_links: bool,
 }
 
 impl IgnoreRules {
@@ -75,7 +79,17 @@ impl IgnoreRules {
 
     /// Git's rules too, finding git's files through `vars`.
     pub fn git(vars: Vars) -> Self {
-        Self { git: Some(vars) }
+        Self {
+            git: Some(vars),
+            without_links: false,
+        }
+    }
+
+    /// The same rules, in a working copy where the system makes no links.
+    #[must_use]
+    pub fn without_links(mut self) -> Self {
+        self.without_links = true;
+        self
     }
 
     /// Whether git's rules are followed.
@@ -83,8 +97,15 @@ impl IgnoreRules {
         self.git.is_some()
     }
 
+    /// Whether the system makes links in the working copy: see
+    /// [`IgnoreRules::without_links`].
+    pub fn makes_links(&self) -> bool {
+        !self.without_links
+    }
+
     /// `options` for a status of the working copy at `top` that follows these rules: with
-    /// git's rules, git's files outside the tree read now. Warnings go to `warnings`.
+    /// git's rules, git's files outside the tree read now; without links where the system
+    /// makes none. Warnings go to `warnings`.
     ///
     /// # Errors
     ///
@@ -96,6 +117,11 @@ impl IgnoreRules {
         options: urd_wc::Options,
         warnings: &mut Vec<String>,
     ) -> Result<urd_wc::Options, Failure> {
+        let options = if self.without_links {
+            options.without_links()
+        } else {
+            options
+        };
         let Some(vars) = &self.git else {
             return Ok(options);
         };

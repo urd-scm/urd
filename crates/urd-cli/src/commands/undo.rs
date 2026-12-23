@@ -194,7 +194,7 @@ async fn put_back<E: Env, M: MetaBackend>(
         head: info.head,
         version: Some(info.version),
     };
-    let moved = go(env, opened, location, from, to, line).await?;
+    let moved = go(env, opened, location, from, to, line, warnings).await?;
     let id = |id: Option<ChangesetId>| id.map(|id| id.to_string());
     Ok(Restored {
         workspace: name.to_string(),
