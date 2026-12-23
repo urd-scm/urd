@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # macOS every night: its hosted machines are often too scarce to test each push.
+  schedule:
+    - cron: "17 3 * * *"
   # The three systems on demand, for a branch before a step's gate.
   workflow_dispatch:
 
@@ -11,7 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A push to main does not cancel the night's run, nor the other way round.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -48,9 +52,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A pull request is tested on Linux, for quick turns; main and a run on demand on the
-        # three systems. A failure on main is fixed by the next commit.
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+        # A pull request is tested on Linux, for quick turns; a push to main on Linux and
+        # Windows; the night's run and a run on demand on the three systems. A failure on
+        # main is fixed by the next commit.
+        os: ${{ (github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]')) || (github.event_name == 'push' && fromJSON('["ubuntu-latest", "windows-latest"]')) || fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
