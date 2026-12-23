@@ -267,3 +267,85 @@ pub(crate) async fn map_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
         "the map of {source} was written by others {ROUNDS} times while this write read it"
     ))))
 }
+
+/// What a repository holds of its imports, read whole: for a copy of it elsewhere, which
+/// declares the same sources and writes the same maps.
+impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
+    /// The sources declared, in the order of names, each with the hash of the configuration
+    /// it was declared with.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if a declaration does not
+    /// read.
+    pub async fn sources(&self) -> Result<Vec<(SourceName, Hash)>, Error> {
+        let all = KeyRange::prefix(crate::state::SOURCE_PREFIX);
+        let mut range = all.clone();
+        let mut sources = Vec::new();
+        loop {
+            let read = self
+                .meta
+                .scan(range.clone(), MAX_ENTRIES)
+                .await
+                .map_err(Error::meta)?;
+            let full = read.value.len() == MAX_ENTRIES;
+            let mut last = None;
+            for (key, entry) in read.value {
+                let config = decode_declaration(&key, &entry.value)?;
+                let name = key
+                    .strip_prefix(crate::state::SOURCE_PREFIX)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .and_then(|name| SourceName::new(name).ok());
+                match name {
+                    Some(name) => sources.push((name, config)),
+                    None => return Err(Error::damaged(Damage::MapKey { key })),
+                }
+                last = Some(key);
+            }
+            match last {
+                Some(last) if full => range = all.after(&last),
+                _ => return Ok(sources),
+            }
+        }
+    }
+
+    /// The entries of the map of `source` whose ids come after `after` (from the first if
+    /// `None`), in the order of the ids' bytes: at most `limit`, and at most
+    /// [`MAX_ENTRIES`]; and whether more follow the last.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if an entry does not read.
+    pub async fn map_page(
+        &self,
+        source: &SourceName,
+        after: Option<&SourceId>,
+        limit: usize,
+    ) -> Result<(Vec<(SourceId, ChangesetId)>, bool), Error> {
+        let limit = limit.clamp(1, MAX_ENTRIES);
+        let base = map_prefix(source);
+        let all = KeyRange::prefix(&base);
+        let range = match after {
+            Some(id) => all.after(&map_key(source, id)),
+            None => all,
+        };
+        let read = self
+            .meta
+            .scan(range, limit + 1)
+            .await
+            .map_err(Error::meta)?;
+        let more = read.value.len() > limit;
+        let mut entries = Vec::with_capacity(read.value.len().min(limit));
+        for (key, entry) in read.value.into_iter().take(limit) {
+            let changeset = decode_mapped(&key, &entry.value)?;
+            let id = key
+                .strip_prefix(base.as_slice())
+                .and_then(|bytes| SourceId::new(bytes).ok());
+            match id {
+                Some(id) => entries.push((id, changeset)),
+                None => return Err(Error::damaged(Damage::MapKey { key })),
+            }
+        }
+        Ok((entries, more))
+    }
+}
