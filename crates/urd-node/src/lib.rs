@@ -1,0 +1,344 @@
+//! The daemon of a machine, `urd node`: one cache of objects for all the checkouts and
+//! agents of its user, fetches in flight joined, and the refs of the repositories it serves
+//! kept as the server pushes their moves.
+//!
+//! # What it serves
+//!
+//! A client calls the daemon as it would call the server, with the same token, on the
+//! loopback, and names the server it stands in for in a header ([`UPSTREAM_HEADER`]). The
+//! daemon answers:
+//!
+//! - the **service of objects** (`Get`, `Expand`, `Has`, `Put`): from its cache what it
+//!   holds, from the server what it lacks, which it keeps. Each object is fetched upstream
+//!   at most once at a time, however many calls ask for it: a call that asks for an object
+//!   already in flight waits for that flight. `Has` and `Put` go to the server.
+//! - the **immutable reads** of a repository — changesets, the root tree of a changeset,
+//!   contents — from its cache too, checked as the objects are.
+//! - **refs** from memory: for each repository it serves, it holds a watch of its refs
+//!   open on the server (`urd.watch.v1.Watch`), which gives their heads, then every move. A
+//!   ref read is answered from there while the watch is current; a write goes to the
+//!   server, whose compare-and-swap is the judge, so a read a moment late can make a write
+//!   fail, never go wrong.
+//! - every other call of a repository, sent on to the server with the caller's token.
+//!
+//! # Who it serves
+//!
+//! Its user alone: a call must carry the daemon's secret ([`SECRET_HEADER`]), which only
+//! that user can read ([`DAEMON_FILE`]); any other is refused before anything is read. And what
+//! the daemon holds goes only to a token the server accepted for the repository asked for,
+//! lately ([`NodeOptions::with_trust`]): to any other, the daemon asks the server first,
+//! with one `Has`.
+//!
+//! # What it trusts
+//!
+//! Nothing from upstream unchecked: every frame is checked, as the client checks it (it
+//! decodes, it was asked for, its bytes hash to its id, its type is the one named), before it
+//! enters the cache; what fails a check is refused, and never kept nor served. Its cache can
+//! be deleted at any time while it is stopped: it fills it again.
+//!
+//! # Its folder
+//!
+//! | Name | What it is |
+//! |---|---|
+//! | [`LOCK_FILE`] | held alone by the daemon while it runs: empty, never removed |
+//! | [`DAEMON_FILE`] | the port it listens on and its secret, readable by its owner alone |
+//! | [`CACHE_DIR`] | a cache per server ([`cache_dir`]) |
+//!
+//! The folder is the user's own, in the folder of caches of the system
+//! ([`default_folder`]). A client finds the daemon by its lock first ([`find`]): a lock it
+//! can take is one no daemon holds, whatever file a daemon that died left, so a client never
+//! waits on a dead daemon's port.
+
+mod flight;
+mod gate;
+mod objects;
+mod origin;
+mod place;
+mod refs;
+mod repo;
+mod trust;
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use http::HeaderValue;
+use urd_engine::{Ref, RefName};
+use urd_env::{Env, Fs, Listener, LockKind, LockOf};
+use urd_rpc::{InvalidUrl, RemoteClient, ServiceOptions};
+use urd_types::Hash;
+
+pub use place::{
+    CACHE_DIR, DAEMON_DRAFT, DAEMON_FILE, DAEMON_MARK, Found, LOCK_FILE, Place, SECRET_HEADER,
+    Secret, UPSTREAM_HEADER, cache_dir, default_folder, find,
+};
+
+use crate::origin::Origins;
+
+/// How long a token the server accepted for a repository is trusted for it, by default.
+pub const DEFAULT_TRUST: Duration = Duration::from_mins(5);
+
+/// How a daemon serves.
+#[derive(Clone, Debug)]
+pub struct NodeOptions {
+    trust: Duration,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            trust: DEFAULT_TRUST,
+        }
+    }
+}
+
+impl NodeOptions {
+    /// The same options, a token the server accepted for a repository trusted for it for
+    /// `trust` after: [`DEFAULT_TRUST`] by default.
+    #[must_use]
+    pub fn with_trust(mut self, trust: Duration) -> Self {
+        self.trust = trust;
+        self
+    }
+
+    /// How long a token the server accepted for a repository is trusted for it.
+    pub fn trust(&self) -> Duration {
+        self.trust
+    }
+}
+
+/// Why a daemon could not start or serve.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum NodeError {
+    /// Another daemon serves the folder.
+    Running {
+        /// The folder.
+        dir: PathBuf,
+    },
+    /// The disk, or the environment's randomness, failed.
+    Io {
+        /// What the daemon was doing.
+        what: String,
+        /// The error.
+        error: io::Error,
+    },
+}
+
+impl fmt::Display for NodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Running { dir } => {
+                write!(f, "a daemon already serves {}", dir.display())
+            }
+            Self::Io { what, error } => write!(f, "{what}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for NodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Running { .. } => None,
+            Self::Io { error, .. } => Some(error),
+        }
+    }
+}
+
+/// The error of `what`, which failed with `error`.
+fn io_error(what: impl Into<String>) -> impl FnOnce(io::Error) -> NodeError {
+    let what = what.into();
+    move |error| NodeError::Io { what, error }
+}
+
+/// What a daemon shares between its calls.
+pub(crate) struct Shared<E: Env> {
+    pub(crate) env: E,
+    pub(crate) secret: Secret,
+    pub(crate) trust: trust::Trust,
+    pub(crate) origins: Origins<E>,
+}
+
+/// A daemon, which holds its folder: [`run`](Self::run) serves it.
+pub struct Node<E: Env> {
+    dir: PathBuf,
+    shared: Arc<Shared<E>>,
+    lock: LockOf<E>,
+}
+
+impl<E: Env> fmt::Debug for Node<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Node")
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E: Env> Node<E> {
+    /// The daemon of the folder `dir`, made if missing: it holds the folder's lock from now
+    /// until it is dropped, and has a new secret. Nothing is served before
+    /// [`run`](Self::run).
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Running`] if another daemon holds the folder; [`NodeError::Io`] if the
+    /// disk fails.
+    pub async fn open(env: E, dir: &Path, options: NodeOptions) -> Result<Self, NodeError> {
+        let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+        let lock = env
+            .blocking(move || {
+                fs.create_dir_all(&at.join(CACHE_DIR))?;
+                fs.try_lock(&at.join(LOCK_FILE), LockKind::Exclusive)
+            })
+            .await
+            .map_err(io_error(format!("taking the lock of {}", dir.display())))?;
+        let Some(lock) = lock else {
+            return Err(NodeError::Running {
+                dir: dir.to_path_buf(),
+            });
+        };
+        let secret = Secret::generate(&env).map_err(io_error("making a secret"))?;
+        let shared = Arc::new(Shared {
+            origins: Origins::new(env.clone(), dir),
+            env,
+            secret,
+            trust: trust::Trust::new(options.trust),
+        });
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            shared,
+            lock,
+        })
+    }
+
+    /// What the daemon holds, as it serves: for a check, or a diagnosis.
+    pub fn view(&self) -> NodeView<E> {
+        NodeView {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Serves on `listener`, on the loopback, until `stop` resolves: writes where it listens
+    /// and its secret in its folder's [`DAEMON_FILE`] first, which it removes once stopped.
+    /// At its stop, it ends its watches, lets the calls under way end, and closes its caches.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Io`] if the disk fails to write or remove its file, or a cache fails to
+    /// close.
+    pub async fn run<L: Listener>(
+        self,
+        listener: L,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<(), NodeError> {
+        let port = listener
+            .local_port()
+            .map_err(io_error("reading the port it listens on"))?;
+        let found = Found {
+            port,
+            secret: self.shared.secret.clone(),
+        };
+        place::write(&self.shared.env, &self.dir, &found)
+            .await
+            .map_err(io_error(format!(
+                "writing {}",
+                self.dir.join(DAEMON_FILE).display()
+            )))?;
+        tracing::info!(port, dir = %self.dir.display(), "the daemon serves");
+        let options = ServiceOptions::default().with_interceptor(Arc::new(gate::Gate {
+            shared: Arc::clone(&self.shared),
+        }));
+        let router = urd_rpc::router_with_objects(
+            repo::NodeResolver {
+                shared: Arc::clone(&self.shared),
+            },
+            Arc::new(objects::NodeObjects {
+                shared: Arc::clone(&self.shared),
+            }),
+            &options,
+        );
+        let origins = &self.shared.origins;
+        urd_rpc::serve(listener, router, async move {
+            stop.await;
+            // A watch lasts until it is ended: the clients' calls end on their own.
+            origins.stop_watches();
+        })
+        .await;
+        let removed = place::remove(&self.shared.env, &self.dir).await;
+        let closed = self.shared.origins.close().await;
+        drop(self.lock);
+        tracing::info!(dir = %self.dir.display(), "the daemon stopped");
+        removed.map_err(io_error(format!(
+            "removing {}",
+            self.dir.join(DAEMON_FILE).display()
+        )))?;
+        closed.map_err(io_error("closing the caches"))
+    }
+}
+
+/// What a daemon holds, read as it serves.
+pub struct NodeView<E: Env> {
+    shared: Arc<Shared<E>>,
+}
+
+impl<E: Env> Clone for NodeView<E> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<E: Env> fmt::Debug for NodeView<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NodeView")
+    }
+}
+
+impl<E: Env> NodeView<E> {
+    /// The refs of the repository `repo` of the server of `origin`, as the daemon keeps
+    /// them, if its watch of them is current.
+    pub fn refs(&self, origin: &str, repo: &str) -> Option<Vec<(RefName, Ref)>> {
+        self.shared.origins.opened(origin)?.refs.current(repo)
+    }
+
+    /// Whether the daemon's cache of the server of `origin` holds the object `id`.
+    pub async fn holds(&self, origin: &str, id: Hash) -> bool {
+        match self.shared.origins.opened(origin) {
+            Some(origin) => origin.holds(id).await,
+            None => false,
+        }
+    }
+}
+
+/// A client of the repository at `upstream`, a URL such as `https://host/mono`, through the
+/// daemon `found`: its calls go to the daemon on the loopback, with its secret, and name
+/// the server of `upstream` as the one the daemon stands in for. A token is the caller's
+/// to add ([`RemoteClient::with_token`]), as it is the server's.
+///
+/// # Errors
+///
+/// [`InvalidUrl`] if `upstream` is not an `http` or `https` URL with a host and a
+/// repository's name.
+pub fn client<E: Env>(env: &E, found: &Found, upstream: &str) -> Result<RemoteClient, InvalidUrl> {
+    let (origin, repo) = gate::split_url(upstream).ok_or_else(|| InvalidUrl {
+        url: upstream.to_owned(),
+        why: "not a repository of a server",
+    })?;
+    let local = RemoteClient::new(env, &format!("http://127.0.0.1:{}/{repo}", found.port))?;
+    let invalid = || InvalidUrl {
+        url: upstream.to_owned(),
+        why: "not a URL a header carries",
+    };
+    let mut secret =
+        HeaderValue::try_from(found.secret.as_str().to_owned()).map_err(|_| invalid())?;
+    secret.set_sensitive(true);
+    let origin = HeaderValue::try_from(origin).map_err(|_| invalid())?;
+    Ok(local.with_headers(move |headers| {
+        headers.insert(SECRET_HEADER, secret.clone());
+        headers.insert(UPSTREAM_HEADER, origin.clone());
+    }))
+}
