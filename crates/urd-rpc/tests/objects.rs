@@ -1,7 +1,8 @@
-//! The service of objects: `Get` gives each object asked once, as its frame, and names the
-//! ones the repository lacks; `Expand` gives every node under a root, each after the node
-//! that names it, down to a depth, with the contents up to a size; `Has` gives a bit per
-//! id; `Put` stores contents, chunks and nodes of lists of file changes, and refuses
+//! The service of objects: `Get` gives each object asked once, as its frame, in parts of
+//! about a mebibyte of frames, and names the ones the repository lacks; `Expand` gives
+//! every node under a root, each after the node that names it, down to a depth, with the
+//! contents up to a size; `Has` gives a bit per id, each at its place; `Put` stores
+//! contents, chunks and nodes of lists of file changes, and refuses
 //! anything else, or any frame that is not the object it names, storing nothing of the
 //! call. The client checks every frame it is given, and refuses one that is not what it
 //! asked for, naming it.
@@ -115,8 +116,9 @@ fn get_gives_each_object_asked_once_and_names_the_ones_the_repository_lacks() {
             assert_eq!(objects, made.objects, "{protocol:?}");
             assert_eq!(missing, [absent], "{protocol:?}");
         }
+        // Nothing asked: an answer of no part.
         let none = all(served.objects().get(&[]).await.unwrap()).await.unwrap();
-        assert!(gathered(&none).0.is_empty());
+        assert!(none.is_empty(), "{none:?}");
         served.server.stop().await;
     });
 }
@@ -160,6 +162,50 @@ fn has_gives_a_bit_per_id_in_their_order() {
         }
         assert_eq!(served.objects().has(&ids).await.unwrap(), expected);
         assert_eq!(served.objects().has(&[]).await.unwrap(), Vec::<bool>::new());
+        // One held among many that are not, at each place.
+        let held = *made.objects.keys().next().unwrap();
+        for place in 0..20 {
+            let mut ids: Vec<Hash> = (0..20_u8).map(|n| ObjectType::Content.hash(&[n])).collect();
+            ids[place] = held;
+            let bits = served.objects().has(&ids).await.unwrap();
+            let expected: Vec<bool> = (0..20).map(|n| n == place).collect();
+            assert_eq!(bits, expected, "{place}");
+        }
+        served.server.stop().await;
+    });
+}
+
+#[test]
+fn an_answer_comes_in_parts_of_about_a_mebibyte_of_frames() {
+    run(async {
+        let made = random_tree(
+            9,
+            Shape {
+                depth: 2,
+                width: 8,
+                file: 40_000,
+            },
+        );
+        let served = Served::start(&made).await;
+        let ids: Vec<Hash> = made.objects.keys().copied().collect();
+        let parts = all(served.objects().get(&ids).await.unwrap())
+            .await
+            .unwrap();
+        assert!(parts.len() > 1, "{} parts", parts.len());
+        for (n, part) in parts.iter().enumerate() {
+            let sizes: Vec<usize> = part
+                .objects
+                .iter()
+                .map(|object| object.frame.len())
+                .collect();
+            let (last, before) = sizes.split_last().unwrap();
+            let before: usize = before.iter().sum();
+            // A part ends once it holds a mebibyte: the last part may hold less.
+            assert!(before < urd_rpc::PART_BYTES, "part {n}: {sizes:?}");
+            if n + 1 < parts.len() {
+                assert!(before + last >= urd_rpc::PART_BYTES, "part {n}: {sizes:?}");
+            }
+        }
         served.server.stop().await;
     });
 }

@@ -115,15 +115,14 @@ fn a_random_tree_fetched_through_one_expansion_or_level_by_level_gives_the_same_
                     read.len(),
                     "{trees:?}: an object read twice"
                 );
-                let depth = made.node_depth();
-                match trees {
-                    Trees::Levels => assert!(
-                        fetched.round_trips <= depth + 2,
-                        "{} round trips for {depth} levels of nodes",
-                        fetched.round_trips
-                    ),
-                    _ => assert!(fetched.round_trips <= 2, "{fetched:?}"),
-                }
+                // A round a level of nodes, or one for the expansion; one for the contents.
+                let rounds = match trees {
+                    Trees::Levels => made.node_levels(),
+                    _ => 1,
+                };
+                assert_eq!(fetched.round_trips, rounds + 1, "{trees:?}: {fetched:?}");
+                let bytes: usize = made.objects.values().map(|(_, bytes)| bytes.len()).sum();
+                assert_eq!(fetched.bytes, bytes as u64, "{trees:?}");
                 stores.push(store);
             }
             served.server.stop().await;
@@ -154,6 +153,9 @@ fn a_fetch_into_a_store_that_holds_part_of_the_tree_fetches_only_the_rest() {
             "fetched again what the store held"
         );
         assert_eq!(read.len() + there.len(), made.objects.len(), "{fetched:?}");
+        // What it held, it counted.
+        assert_eq!(fetched.held, there.len() as u64, "{fetched:?}");
+        assert_eq!(fetched.trees + fetched.contents, read.len() as u64);
         // Fetched again: nothing to fetch.
         let again = client.fetch(made.root, &store, Trees::Auto).await.unwrap();
         assert!(served.store.take().is_empty(), "{again:?}");
