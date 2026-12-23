@@ -93,6 +93,17 @@ pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Makes `name` a repository as the list of the repositories sees one, in the data folder
+/// `dir`: a directory that holds `store/format`.
+pub fn listed_repo(dir: &Path, name: &str) {
+    let store = urdd::RepoName::new(name)
+        .unwrap()
+        .dir_in(&dir.join(folder::REPOS_DIR))
+        .join(folder::STORE_DIR);
+    RealEnv::new().fs().create_dir_all(&store).unwrap();
+    write_file(&store.join(urd_local::FORMAT_FILE), b"1\n");
+}
+
 /// A data folder in a scratch directory, made with `config`, with the repositories `repos`.
 pub async fn folder_with(config: &Config, repos: &[&str]) -> (Scratch, PathBuf) {
     let scratch = Scratch::new();
@@ -175,6 +186,12 @@ impl Running {
         AdminClient::new(&RealEnv::new(), &format!("127.0.0.1:{}", self.admin_port))
             .unwrap()
             .with_token(&self.token)
+    }
+
+    /// Asks the server to stop, without waiting: what the stop's end is waited on with.
+    pub fn stopping(mut self) -> tokio::task::JoinHandle<Result<(), urdd::ServeError>> {
+        self.stop.take().unwrap().send(()).ok();
+        self.task.take().unwrap()
     }
 
     /// Stops the server, and waits for its stop to end.

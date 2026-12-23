@@ -398,6 +398,9 @@ mod tests {
         assert_eq!(call_name("/healthz"), None);
         assert_eq!(call_name("/"), None);
         assert_eq!(call_name("/a/b/"), None);
+        // No method, or no service.
+        assert_eq!(call_name("/mono/urd.repo.v1.Repo/"), None);
+        assert_eq!(call_name("/mono/Repo"), None);
     }
 
     #[test]
@@ -418,5 +421,120 @@ mod tests {
             grpc_web_code(b"\x80\0\0\0\x20grpc-status:5\r\ngrpc-message:no\r\n").as_deref(),
             Some("not_found")
         );
+    }
+
+    /// What `work` logs, as the server writes it.
+    fn logged(work: impl FnOnce()) -> String {
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&written);
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Sink(Arc::clone(&sink)))
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, work);
+        let bytes = written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Where [`logged`] writes.
+    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn named(repo: &str, method: &str) -> CallName {
+        CallName {
+            repo: repo.to_owned(),
+            method: method.to_owned(),
+        }
+    }
+
+    /// The parts of an answer of `status` whose content type is `content_type`.
+    fn parts(status: StatusCode, content_type: &str) -> http::response::Parts {
+        let (parts, ()) = Response::builder()
+            .status(status)
+            .header(http::header::CONTENT_TYPE, content_type)
+            .body(())
+            .unwrap()
+            .into_parts();
+        parts
+    }
+
+    #[test]
+    fn a_line_counts_the_bytes_each_way_and_takes_the_outcome_from_the_trailers() {
+        let text = logged(|| {
+            let mut record = Record::new(named("mono", "Fetch"), Arc::new(AtomicU64::new(7)));
+            record.answered(&parts(StatusCode::OK, "application/grpc+proto"));
+            record.sent(&Bytes::from_static(b"abc"));
+            record.sent(&Bytes::from_static(b"de"));
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from_static("5"));
+            record.trailers(&trailers);
+            record.finish(None);
+            // One line per call: its end is not logged again.
+            drop(record);
+        });
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        for part in [
+            "repo=\"mono\"",
+            "method=\"Fetch\"",
+            "outcome=\"not_found\"",
+            "bytes_in=7",
+            "bytes_out=5",
+        ] {
+            assert!(lines[0].contains(part), "{part} missing from {}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn a_call_dropped_before_its_end_is_canceled() {
+        let text = logged(|| {
+            let mut record = Record::new(named("", "ListRepositories"), Arc::default());
+            record.answered(&parts(StatusCode::OK, "application/proto"));
+            record.sent(&Bytes::from_static(b"abc"));
+            drop(record);
+        });
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        for part in ["repo=\"-\"", "outcome=\"canceled\"", "bytes_out=3"] {
+            assert!(lines[0].contains(part), "{part} missing from {}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn a_body_counted_or_logged_ends_and_is_as_long_as_the_body_it_wraps() {
+        let counted = |inner| Counted {
+            inner,
+            count: Arc::default(),
+        };
+        let answer = |inner| LoggedBody {
+            inner,
+            record: None,
+        };
+        let full = || axum::body::Body::from("ok\n");
+        let empty = axum::body::Body::empty;
+        assert_eq!(counted(full()).size_hint().exact(), Some(3));
+        assert!(!counted(full()).is_end_stream());
+        assert_eq!(counted(empty()).size_hint().exact(), Some(0));
+        assert!(counted(empty()).is_end_stream());
+        assert_eq!(answer(full()).size_hint().exact(), Some(3));
+        assert!(!answer(full()).is_end_stream());
+        assert_eq!(answer(empty()).size_hint().exact(), Some(0));
+        assert!(answer(empty()).is_end_stream());
     }
 }

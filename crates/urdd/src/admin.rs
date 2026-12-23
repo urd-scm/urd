@@ -433,3 +433,50 @@ pub async fn list<E: Env>(env: &E, dir: &Path) -> Result<(Vec<String>, Done), Co
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use connectrpc::PeerAddr;
+
+    use super::*;
+
+    /// What the admin service answers a call from `peer`, if it knows it.
+    async fn from(peer: Option<&str>) -> Result<(), ConnectError> {
+        let headers = http::HeaderMap::new();
+        let mut extensions = http::Extensions::new();
+        if let Some(peer) = peer {
+            extensions.insert(PeerAddr(peer.parse().unwrap()));
+        }
+        let mut head = RequestHead::new(
+            "/urd.admin.v1.Admin/ListRepositories",
+            &headers,
+            &mut extensions,
+        );
+        LoopbackOnly.intercept_head(&mut head).await
+    }
+
+    #[tokio::test]
+    async fn the_admin_service_answers_its_own_machine_alone() {
+        for peer in [
+            "127.0.0.1:5000",
+            "127.8.9.10:1",
+            "[::1]:5000",
+            "[::ffff:127.0.0.1]:5000",
+        ] {
+            from(Some(peer)).await.unwrap();
+        }
+        for peer in [
+            Some("10.0.0.5:5000"),
+            Some("[::ffff:10.0.0.5]:1"),
+            Some("[2001:db8::1]:1"),
+            None,
+        ] {
+            let error = from(peer).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::PermissionDenied, "{peer:?}");
+            assert_eq!(
+                error.message.as_deref(),
+                Some("the admin service answers only its own machine")
+            );
+        }
+    }
+}

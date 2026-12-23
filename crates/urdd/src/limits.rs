@@ -300,3 +300,85 @@ where
         self.inner.size_hint()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use connectrpc::ErrorCode;
+
+    use super::*;
+
+    /// What `admission` answers a request that declares `length` bytes.
+    async fn admit(admission: &Admission, length: u64) -> Result<(), ConnectError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, length.into());
+        let mut extensions = http::Extensions::new();
+        let mut head = RequestHead::new(
+            "/mono/urd.repo.v1.Repo/HasContents",
+            &headers,
+            &mut extensions,
+        );
+        admission.intercept_head(&mut head).await
+    }
+
+    #[tokio::test]
+    async fn a_request_of_all_the_bytes_read_at_once_is_let_in_and_one_more_is_refused() {
+        let admission = Admission::new(&Limits {
+            request_bytes: 4 * UNIT,
+            ..Limits::default()
+        });
+        admit(&admission, 4 * UNIT).await.unwrap();
+        let error = admit(&admission, 4 * UNIT + 1).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceExhausted);
+        assert_eq!(
+            error.message.as_deref(),
+            Some("a request of 4097 bytes is more than this server reads at once")
+        );
+        // Its permits came back with it.
+        admit(&admission, 4 * UNIT).await.unwrap();
+    }
+
+    /// A service that is ready, or not, as it is told.
+    #[derive(Clone)]
+    struct Told(bool);
+
+    impl<B> tower::Service<Request<B>> for Told {
+        type Response = Response<axum::body::Body>;
+        type Error = Infallible;
+        type Future = std::future::Ready<Result<Self::Response, Infallible>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            if self.0 {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn call(&mut self, _: Request<B>) -> Self::Future {
+            std::future::ready(Ok(Response::new(axum::body::Body::empty())))
+        }
+    }
+
+    #[test]
+    fn a_metered_service_is_ready_when_the_service_it_wraps_is() {
+        let budget = Admission::new(&Limits::default()).budget();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        for ready in [true, false] {
+            let mut metered = Metered::new(Told(ready), budget.clone());
+            let polled =
+                tower::Service::<Request<axum::body::Body>>::poll_ready(&mut metered, &mut cx);
+            assert_eq!(polled.is_ready(), ready);
+        }
+    }
+
+    #[test]
+    fn a_metered_body_ends_and_is_as_long_as_the_body_it_wraps() {
+        let metered = |inner| MeteredBody { inner, meter: None };
+        let full = || axum::body::Body::from("ok\n");
+        let empty = axum::body::Body::empty;
+        assert_eq!(metered(full()).size_hint().exact(), Some(3));
+        assert!(!metered(full()).is_end_stream());
+        assert_eq!(metered(empty()).size_hint().exact(), Some(0));
+        assert!(metered(empty()).is_end_stream());
+    }
+}

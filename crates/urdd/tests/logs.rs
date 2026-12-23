@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use common::{Running, folder_with, run};
 use urd_engine::RepoApi;
 use urd_types::id::ContentId;
-use urdd::Config;
+use urdd::{Config, Options};
 
 /// What the log wrote.
 #[derive(Clone, Default)]
@@ -37,8 +37,8 @@ impl io::Write for Written {
 }
 
 impl Written {
-    /// The lines of the calls, so far.
-    fn calls(&self) -> Vec<String> {
+    /// The lines written so far that hold `part`.
+    fn lines_with(&self, part: &str) -> Vec<String> {
         let bytes = self
             .0
             .lock()
@@ -47,10 +47,25 @@ impl Written {
         String::from_utf8(bytes)
             .unwrap()
             .lines()
-            .filter(|line| line.contains("urdd::call"))
+            .filter(|line| line.contains(part))
             .map(str::to_owned)
             .collect()
     }
+
+    /// The lines of the calls, so far.
+    fn calls(&self) -> Vec<String> {
+        self.lines_with("urdd::call")
+    }
+}
+
+/// The number that follows `key=` in `line`.
+fn number(line: &str, key: &str) -> u64 {
+    let after = line
+        .split(&format!("{key}="))
+        .nth(1)
+        .unwrap_or_else(|| panic!("no {key} in {line}"));
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap()
 }
 
 #[test]
@@ -72,7 +87,30 @@ fn each_call_is_one_line() {
         drop(server.client("nope").has_contents(&[]).await.unwrap_err());
         server.admin().list().await.unwrap();
         server.stop().await;
+
+        // A server of plain HTTP to the network says so at its start, and one on the
+        // loopback does not.
+        let config = Config {
+            listen: "0.0.0.0:7700".parse().unwrap(),
+            ..Config::default()
+        };
+        let (_scratch, dir) = folder_with(&config, &[]).await;
+        let open = Running::start_with(
+            &dir,
+            Options {
+                insecure_plain: true,
+            },
+        )
+        .await;
+        open.stop().await;
     });
+    let warnings = written.lines_with("--insecure-plain");
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(
+        warnings[0].contains("serving plain HTTP on 0.0.0.0:"),
+        "{}",
+        warnings[0]
+    );
     let lines = written.calls();
     assert_eq!(lines.len(), 4, "{lines:#?}");
     let has = |line: &str, parts: &[&str]| {
@@ -109,5 +147,7 @@ fn each_call_is_one_line() {
         ],
     );
     // The bytes of the first request: two ids of 32 bytes, each with a tag and a length.
-    assert!(lines[0].contains("bytes_in=68"), "{}", lines[0]);
+    assert_eq!(number(&lines[0], "bytes_in"), 68, "{}", lines[0]);
+    // And of its answer: a byte for each id, with a tag and a length.
+    assert_eq!(number(&lines[0], "bytes_out"), 4, "{}", lines[0]);
 }
