@@ -15,13 +15,15 @@ mod common;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use common::{Files, Repo, file, make, path, run};
+use common::counting::Counting;
+use common::{Files, Repo, file, make, path, run, sharded};
 use proptest::prelude::*;
-use urd_engine::RepoApi;
+use urd_engine::{Error, RepoApi};
 use urd_text::{Lines, is_text, unified};
 use urd_types::changeset::{FileChange, FileKind};
+use urd_types::id::{ChangesetId, ContentId};
 use urd_types::path::RepoPath;
-use urd_view::diff::{self, Asked, Kind, Limits, LineKind, Old, Omitted};
+use urd_view::diff::{self, Asked, DiffError, Kind, Limits, LineKind, Old, Omitted, Side, Text};
 
 /// The names of the files of the trees drawn.
 const NAMES: [&str; 8] = ["a", "b", "c", "d/e", "d/f", "g h", "i", "j"];
@@ -342,15 +344,15 @@ fn a_rename_is_named_with_its_source_against_the_first_parent_only() {
             .await
             .unwrap();
         assert_eq!(named, page);
-        // Against another changeset than the first parent, no copy is known.
-        repo.engine
-            .put_contents(vec![b"new\n".to_vec()])
-            .await
-            .unwrap();
+        // Against another changeset than the first parent, no copy is known, though the
+        // changeset records one against its first parent.
         let c = common::make_with(
             &repo.engine,
             &[b],
-            vec![(path("new"), file(b"new\n", FileKind::Regular, None))],
+            vec![(
+                path("new"),
+                file(&kept, FileKind::Regular, Some((path("kept"), b))),
+            )],
         )
         .await;
         let asked = Asked {
@@ -368,5 +370,212 @@ fn a_rename_is_named_with_its_source_against_the_first_parent_only() {
             kinds,
             [Kind::Added, Kind::Removed, Kind::Added, Kind::Added]
         );
+    });
+}
+
+#[test]
+fn what_differs_between_the_bytes_of_two_sides() {
+    let side = |bytes: &'static [u8]| {
+        Some(Side {
+            kind: FileKind::Regular,
+            bytes,
+        })
+    };
+    let link = Side {
+        kind: FileKind::Symlink,
+        bytes: b"a\n",
+    };
+    // The same bytes, whatever the kinds; and no file against an empty one.
+    assert_eq!(diff::text(side(b"a\n"), Some(link), 3), Text::Same);
+    assert_eq!(diff::text(None, side(b""), 3), Text::Same);
+    assert_eq!(diff::text(None, None, 3), Text::Same);
+    // A side that is not text.
+    assert_eq!(diff::text(side(b"a\n"), side(b"a\0b\n"), 3), Text::Binary);
+    assert_eq!(diff::text(side(b"\0"), None, 3), Text::Binary);
+    // The hunks of the line diff, from either side.
+    for (was, now) in [
+        (side(b"a\nb\n"), side(b"a\nc\n")),
+        (None, side(b"new\n")),
+        (side(b"gone\n"), None),
+    ] {
+        let bytes = |side: Option<Side<'static>>| side.map_or(&b""[..], |side| side.bytes);
+        let (old, new) = (
+            Lines::new(bytes(was)).unwrap(),
+            Lines::new(bytes(now)).unwrap(),
+        );
+        let Text::Hunks(hunks) = diff::text(was, now, 1) else {
+            panic!("{was:?} {now:?}");
+        };
+        assert_eq!(hunks.to_bytes(), unified(&old, &new, 1).to_bytes());
+    }
+}
+
+#[test]
+fn a_diff_error_says_what_failed() {
+    let content = ContentId::of(b"lost\n");
+    let missing = DiffError::Missing {
+        path: path("d/f"),
+        content,
+    };
+    assert_eq!(
+        missing.to_string(),
+        format!("the repository is damaged: the contents {content} of `d/f` are missing")
+    );
+    let unknown = Error::Unknown(ChangesetId::from_hash(urd_types::Hash::from_bytes([7; 32])));
+    assert_eq!(
+        DiffError::from(unknown.clone()).to_string(),
+        unknown.to_string()
+    );
+}
+
+#[test]
+fn a_page_reads_a_file_and_a_page_up_to_their_limits_and_not_past_them() {
+    run(async {
+        let repo = Repo::new().await;
+        let regular = |bytes: &[u8]| (bytes.to_vec(), FileKind::Regular);
+        let old = Files::from([
+            (path("a"), regular(b"a\n")),
+            (path("b"), regular(b"bbbbb\n")),
+            (path("c"), regular(b"c\n")),
+            (path("d"), regular(b"d\n")),
+            (path("e"), regular(b"e\n")),
+        ]);
+        let new = Files::from([
+            // Its new side as large as a file may be.
+            (path("a"), regular(b"aaaaa\n")),
+            // Its old side as large as a file may be.
+            (path("b"), regular(b"b\n")),
+            // The bytes read reach the page's limit with it.
+            (path("c"), regular(b"x\n")),
+            // One byte larger than a file may be.
+            (path("d"), regular(b"ddddddd\n")),
+            // Past the page's bytes.
+            (path("e"), regular(b"y\n")),
+        ]);
+        let a = make(&repo.engine, &[], &Files::new(), &old).await;
+        let b = make(&repo.engine, &[a], &old, &new).await;
+        let limits = Limits {
+            files: 10,
+            lines: 100,
+            bytes: 20,
+            file_lines: 100,
+            file_bytes: 6,
+        };
+        let asked = Asked {
+            old: Old::FirstParent,
+            new: b,
+            after: None,
+            limit: 10,
+            context: 3,
+            limits,
+        };
+        let page = diff::page(&*repo.engine, &asked).await.unwrap();
+        let omitted: Vec<_> = page
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.omitted, file.hunks.len()))
+            .collect();
+        assert_eq!(
+            omitted,
+            [
+                ("a", None, 1),
+                ("b", None, 1),
+                ("c", None, 1),
+                ("d", Some(Omitted::TooLarge), 0),
+                ("e", Some(Omitted::PageBytes), 0),
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_copy_recorded_against_another_parent_than_the_first_is_an_addition() {
+    run(async {
+        let repo = Repo::new().await;
+        let text = b"some\ntext\n".to_vec();
+        let base = Files::from([(path("src"), (text.clone(), FileKind::Regular))]);
+        let a = make(&repo.engine, &[], &Files::new(), &base).await;
+        let x = common::make_with(
+            &repo.engine,
+            &[a],
+            vec![(path("side"), file(&text, FileKind::Regular, None))],
+        )
+        .await;
+        // A merge that records `to` copied from `src` of its second parent.
+        let merge = common::make_with(
+            &repo.engine,
+            &[a, x],
+            vec![
+                (path("side"), file(&text, FileKind::Regular, None)),
+                (
+                    path("to"),
+                    file(&text, FileKind::Regular, Some((path("src"), x))),
+                ),
+            ],
+        )
+        .await;
+        let asked = Asked {
+            old: Old::FirstParent,
+            new: merge,
+            after: None,
+            limit: 10,
+            context: 3,
+            limits: diff::LIMITS,
+        };
+        let page = diff::page(&*repo.engine, &asked).await.unwrap();
+        let kinds: Vec<_> = page
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.kind, file.from_path.clone()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [("side", Kind::Added, None), ("to", Kind::Added, None)]
+        );
+    });
+}
+
+#[test]
+fn the_copies_of_a_sharded_list_are_read_as_far_as_the_last_file_of_the_page() {
+    run(async {
+        let repo = Repo::new().await;
+        let same = b"same\n".to_vec();
+        let base = Files::from([(path("src"), (same.clone(), FileKind::Regular))]);
+        let root = make(&repo.engine, &[], &Files::new(), &base).await;
+        // Two thousand files added, two of the first ten copied from `src`.
+        let changes = (0..2000)
+            .map(|n| {
+                let copy = (n == 1 || n == 8).then(|| (path("src"), root));
+                (
+                    path(&format!("many/f{n:04}")),
+                    file(&same, FileKind::Regular, copy),
+                )
+            })
+            .collect();
+        let child = common::make_with(&repo.engine, &[root], changes).await;
+        let held = repo.engine.changesets(&[child]).await.unwrap();
+        assert!(sharded(held[0].as_ref().unwrap()));
+        // A repository that gives two changes a page, as a server may give fewer than asked.
+        let counting = Counting::with_pages(&*repo.engine, 2);
+        let asked = Asked {
+            old: Old::FirstParent,
+            new: child,
+            after: None,
+            limit: 10,
+            context: 3,
+            limits: diff::LIMITS,
+        };
+        let page = diff::page(&counting, &asked).await.unwrap();
+        let copied: Vec<_> = page
+            .files
+            .iter()
+            .filter(|file| file.kind == Kind::Copied)
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(page.files.len(), 10);
+        assert!(page.more);
+        assert_eq!(copied, ["many/f0001", "many/f0008"]);
+        // From just before the first file, as far as the tenth: five pages of two.
+        assert_eq!(counting.take().file_changes, 5);
     });
 }

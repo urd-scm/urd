@@ -9,6 +9,8 @@
     reason = "test helpers, each test file uses a part of them, and they may panic on bad fixtures"
 )]
 
+pub mod counting;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -157,4 +159,42 @@ pub async fn make_with(
 /// Whether the changes of `changeset` are sharded.
 pub fn sharded(changeset: &Changeset) -> bool {
     matches!(changeset.file_changes, FileChanges::Sharded(_))
+}
+
+/// Makes `count` changesets that change no file, each on the one before, the first on
+/// `parent`; the head of `default` moves to the last. Their ids, the first first.
+pub async fn chain(api: &MemEngine, parent: Option<ChangesetId>, count: usize) -> Vec<ChangesetId> {
+    let workspace = WorkspaceName::default_workspace();
+    let mut ids = Vec::with_capacity(count);
+    let mut last = parent;
+    while ids.len() < count {
+        let mut batch = Vec::new();
+        while batch.len() < 1000 && ids.len() < count {
+            let mut changeset = Changeset::new(
+                Person {
+                    name: "Ada".into(),
+                    email: "ada@example.com".into(),
+                },
+                Timestamp {
+                    millis: 1_000,
+                    offset_minutes: 0,
+                },
+            );
+            changeset.parents = last.into_iter().collect();
+            let bytes = changeset.to_bytes();
+            let id = ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes));
+            batch.push(bytes);
+            ids.push(id);
+            last = Some(id);
+        }
+        let version = api
+            .workspace(&workspace)
+            .await
+            .unwrap()
+            .map_or(0, |workspace| workspace.version);
+        api.create_changesets(&workspace, batch, version)
+            .await
+            .unwrap();
+    }
+    ids
 }
