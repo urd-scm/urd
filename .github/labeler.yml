@@ -81,6 +81,10 @@
   - changed-files:
       - any-glob-to-any-file: "crates/urd-auth/**"
 
+"area: node":
+  - changed-files:
+      - any-glob-to-any-file: "crates/urd-node/**"
+
 "area: repo":
   - changed-files:
       - any-glob-to-any-file:
