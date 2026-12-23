@@ -1,12 +1,12 @@
 //! An object's frame as the store holds it: the bytes of its segment, compressed or not,
 //! for a server that sends objects as they are stored. A frame read is checked as far as
 //! its checksum goes, and must be the frame of the id asked; its bytes are not hashed,
-//! which is the reader's part.
+//! which is the reader's part. A segment cut short under the store reads as corrupt.
 //!
 //! And the other way: an object put with a frame of it, as another store holds it, for a
 //! client that keeps what it fetched without compressing it again. A compressed frame of
-//! the object that saves bytes is kept as it came; any other is not, and the object is
-//! stored as a put stores it.
+//! the object that saves bytes, a byte at least, is kept as it came, and what it saves is
+//! counted; any other is not, and the object is stored as a put stores it.
 
 #![allow(
     clippy::unwrap_used,
@@ -476,4 +476,118 @@ fn a_put_with_a_frame_checks_the_object_as_a_put_does() {
         "{unknown:?}"
     );
     assert_eq!(read, None);
+}
+
+/// The frame of the content whose bytes are `raw` then `run` bytes `byte`, compressed by
+/// hand, as zstd reads it: `raw` in a block as it is, the run in a block of one byte said
+/// `run` times. Its payload is 13 bytes longer than `raw`: shorter than the content for a
+/// run past 13, as long for a run of 13.
+fn by_hand(raw: &[u8], byte: u8, run: u8) -> (Object, Vec<u8>) {
+    let mut bytes = raw.to_vec();
+    bytes.extend(std::iter::repeat_n(byte, usize::from(run)));
+    // The magic number; one segment, whose length is said in one byte.
+    let mut payload = vec![
+        0x28,
+        0xb5,
+        0x2f,
+        0xfd,
+        0x20,
+        u8::try_from(bytes.len()).unwrap(),
+    ];
+    // A block as it is, not the last: its length, shifted past the type and the last bit.
+    let block = u32::try_from(raw.len()).unwrap() << 3;
+    payload.extend_from_slice(&block.to_le_bytes()[..3]);
+    payload.extend_from_slice(raw);
+    // A block of one byte repeated, the last.
+    let block = u32::from(run) << 3 | 1 << 1 | 1;
+    payload.extend_from_slice(&block.to_le_bytes()[..3]);
+    payload.push(byte);
+    let object = Object::new(ObjectType::Content, &bytes);
+    let frame = framed(object.id, object.ty.tag(), Codec::Zstd, &bytes, &payload);
+    let (decoded, _) = frame::decode(&frame).unwrap();
+    assert_eq!(&*decoded.unpack().unwrap(), &bytes[..], "zstd reads it");
+    assert_eq!(payload.len(), raw.len() + 13);
+    (object, frame)
+}
+
+#[test]
+fn a_frame_kept_must_save_a_byte() {
+    let raw = text(11, 150);
+    for (seed, run, kept) in [(40, 14, true), (41, 13, false)] {
+        let (object, frame) = by_hand(&raw, b'x', run);
+        let (put, read, got) = put_with(seed, Options::default(), &object, frame.clone());
+        assert_eq!(put.unwrap(), Put::Stored);
+        assert_eq!(read.unwrap() == frame, kept, "a run of {run}");
+        assert_eq!(got.unwrap(), object.stored());
+    }
+}
+
+#[test]
+fn what_a_frame_kept_saves_is_counted() {
+    let object = Object::new(ObjectType::Content, &text(12, 20_000));
+    let frame = compressed(&object, 19);
+    let saved = object.bytes.len() + frame::HEADER_LEN + frame::TRAILER_LEN - frame.len();
+    let mut machine = Machine::new(42, DiskFaults::default());
+    let given = frame.clone();
+    let (before, after, read) = machine.run(move |env| async move {
+        // A store that compresses nothing of its own.
+        let store = open(&env, Options::default().with_compression(None)).await;
+        // Its segment started by another object.
+        Object::numbered(1, 100).put(&store).await.unwrap();
+        let before = store.stats();
+        let put = store
+            .put_frame(object.id, object.ty.tag(), &object.bytes, given)
+            .await;
+        assert_eq!(put.unwrap(), Put::Stored);
+        let after = store.stats();
+        let read = store.frame(object.id).await.unwrap().unwrap();
+        store.close().await;
+        (before, after, read)
+    });
+    assert_eq!(read, frame);
+    assert_eq!(after.bytes - before.bytes, frame.len() as u64);
+    assert_eq!(
+        (after.whole - after.bytes) - (before.whole - before.bytes),
+        saved as u64
+    );
+}
+
+#[test]
+fn a_segment_cut_short_under_an_open_store_reads_as_corrupt() {
+    let objects = [Object::numbered(1, 300), Object::numbered(2, 300)];
+    let mut machine = Machine::new(43, DiskFaults::default());
+    let (got, read, first) = machine.run(move |env| async move {
+        let store = open(&env, Options::default().with_compression(None)).await;
+        for object in &objects {
+            object.put(&store).await.unwrap();
+        }
+        // The second frame loses its last bytes.
+        let fs = env.fs().clone();
+        let len = (segment::HEADER_LEN + 2 * objects[0].frame().len() - 10) as u64;
+        env.blocking(move || {
+            let file = fs.open(&segment_path(1), &OpenOptions::read_write())?;
+            file.set_len(len)?;
+            file.sync_data()
+        })
+        .await
+        .unwrap();
+        let got = store.get(objects[1].id).await;
+        let read = store.frame(objects[1].id).await;
+        let first = store.get(objects[0].id).await;
+        store.close().await;
+        (got, read, first)
+    });
+    for answer in [got.map(|_| ()), read.map(|_| ())] {
+        assert!(
+            matches!(
+                answer,
+                Err(StoreError::Corrupt {
+                    why: Corruption::Truncated,
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+    }
+    assert!(first.unwrap().is_some());
 }
