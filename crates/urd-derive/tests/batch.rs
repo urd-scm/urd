@@ -323,8 +323,8 @@ fn story() -> impl Strategy<Value = Story> {
 
 /// Makes the history of `story` in `store`: every changeset, in the order it was made,
 /// parents first.
-async fn make<B: ObjectBackend>(store: B, story: &Story) -> Vec<ChangesetId> {
-    let mut history = History::new(store);
+async fn make<B: ObjectBackend>(objects: B, story: &Story) -> Vec<ChangesetId> {
+    let mut history = History::new(objects);
     let mut order = Vec::new();
     let first = first_files(&story.first, story.big);
     let id = history.commit(&[], &common::writes(&first)).await;
@@ -626,7 +626,7 @@ fn the_objects_are_written_together_then_the_mappings_in_the_order_of_the_batch(
         );
         // And written again, nothing.
         batch.write().await.unwrap();
-        assert!(store.take().events.is_empty());
+        assert_eq!(store.take().events, []);
     });
 }
 

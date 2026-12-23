@@ -196,6 +196,42 @@
 //! ones again, which [`shard`](urd_types::shard) describes, costs one update of it as much
 //! as reading it and building it again.
 //!
+//! ## The trees of a batch
+//!
+//! A caller that makes many changesets known at once, as a server does when a thousand are
+//! published, derives their trees together ([`TreeBatch`]). It adds each changeset, parents
+//! first; the batch computes its tree in memory, by the pass of [`RootTree`], on the tree of
+//! its first parent; then it writes what it holds.
+//!
+//! - **The same bytes.** Every tree, every object and every mapping is the one [`derive()`]
+//!   gives one changeset at a time, byte for byte: the pass is the same, on the same tree,
+//!   with the same changes. A batch changes what is read and when it is written, never what
+//!   is written.
+//! - **What it reads.** The objects made by the changesets added before are held in memory
+//!   and read there before the store: the tree of a parent derived in the batch is never
+//!   read from the store, nor is its changeset or its mapping. The batch reads the mapping
+//!   of each changeset added, to find it missing, and that of each parent outside the batch.
+//! - **What it writes, and in which order.** Nothing, until [`TreeBatch::write`]: then every
+//!   object held, at the same time, so that a store that groups its writes makes a few
+//!   syncs for the whole batch, where one after the other each object waited for its own;
+//!   then, once all are durable, the mapping of each changeset, one after the other, in the
+//!   order they were added. So rule 1 holds: a mapping is written once what it points to is
+//!   durable and the mappings of its parents are written. A caller may give the batch
+//!   objects of its own to write with its own, before any mapping ([`TreeBatch::hold`]),
+//!   such as the changesets themselves.
+//! - **A refusal** leaves nothing in the batch: the objects that the pass of the refused
+//!   changeset made are dropped (one at a time, those of the directories it left before the
+//!   change at fault are written, and nothing names them), and the batch goes on.
+//! - **Memory.** The batch holds every object it made until it writes them: its caller
+//!   bounds it, writing the batch when [`TreeBatch::held_bytes`] grows past its bound.
+//!
+//! Counted on a tree of 10,000 files in 100 directories, its mapping in the store, a line of
+//! 20 changesets that each write five files: one at a time reads 255 objects, the 20
+//! changesets among them, and a batch 126, none of them one it made; both write the same
+//! 235. An engine over `urd-local` that makes 64 changesets of eight files each known so, in
+//! one batch, makes one sync of its store of objects for the changesets and their trees,
+//! where one at a time it made 768.
+//!
 //! # The graph record of a changeset
 //!
 //! The graph record of a changeset ([`GraphRecord`]) is what [`urd_graph`] records for it:
@@ -574,4 +610,4 @@ pub use git_cache::GitIdCache;
 pub use git_tree::{GIT_TREE_PREFIX, GitTree, KeptValue, MAX_HELD, NoGitTree, git_tree_key};
 pub use graph::{GraphRecord, StoredRecords};
 pub use kept::{Kept, KeptDamage, KeptKey, KeptProblem, MODES_KEY, OUTSIDE_KEY};
-pub use tree::{RootTree, apply};
+pub use tree::{RootTree, TreeBatch, apply};

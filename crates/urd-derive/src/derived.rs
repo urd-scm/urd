@@ -412,9 +412,25 @@ async fn derive_one<T: Derived, B: ObjectBackend>(
         }
     }
     let value = how.compute(store, id, &changeset, &parents).await?;
+    write_mapping::<T, B>(store, id, &value).await?;
+    Ok(value)
+}
+
+/// Writes the mapping of the changeset `id` to `value`, once everything `value` points to
+/// is durable and the mappings of the changeset's parents are written (rule 1).
+///
+/// # Errors
+///
+/// [`DeriveError::Conflict`] if the store holds another value for it (rule 5), and
+/// [`DeriveError::Store`] if the store fails.
+pub(crate) async fn write_mapping<T: Derived, B: ObjectBackend>(
+    store: &B,
+    id: ChangesetId,
+    value: &T,
+) -> Result<(), DeriveError> {
     let bytes = value.to_bytes();
     match store.set_record(mapping_key::<T>(id), bytes.clone()).await {
-        Ok(_) => Ok(value),
+        Ok(_) => Ok(()),
         Err(StoreError::RecordConflict { existing, .. }) => Err(DeriveError::Conflict {
             name: T::NAME,
             version: T::VERSION,
