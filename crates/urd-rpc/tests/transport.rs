@@ -1,9 +1,10 @@
 //! When the network fails, or the server is not one, a call fails with
 //! [`Error::Transport`], never a panic, and never later than the client's timeout: nothing
-//! listens; the server goes away in the middle of a call, or resets it; the answer is
-//! garbage, or of the wrong shape, or an error whose code does not go with it; no answer
-//! comes. Over the loopback, then in the simulation, where the server's host crashes or the
-//! network splits during a call.
+//! listens; the connection fails, of a kind the failure says; the server goes away in the
+//! middle of a call, or resets it, or cuts it at its time limit; the answer is garbage, or
+//! of the wrong shape, or an error whose code does not go with it, or an error of the
+//! framework; no answer comes. Over the loopback, then in the simulation, where the
+//! server's host crashes or the network splits during a call.
 
 #![allow(
     clippy::unwrap_used,
@@ -31,9 +32,9 @@ use http::{HeaderValue, StatusCode, header};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use urd_engine::{Error, RefName, RepoApi, Transport, TransportKind};
 use urd_env::sim::Sim;
-use urd_env::{Env, Listener, Net, RealEnv};
+use urd_env::{Boot, Env, Listener, Net, RealEnv};
 use urd_proto::v1::error as pe;
-use urd_rpc::RemoteClient;
+use urd_rpc::{RemoteClient, ServiceOptions};
 use urd_types::id::{ChangesetId, ContentId};
 
 /// The timeout of the clients of these tests.
@@ -189,6 +190,160 @@ fn a_repository_that_takes_too_long_times_out() {
     });
 }
 
+#[test]
+fn a_call_past_the_server_s_time_limit_times_out() {
+    run(async {
+        let env = RealEnv::new();
+        let slow = Arc::new(Fails::slow(
+            Error::Unknown(ChangesetId::of(b"x")),
+            Duration::from_secs(30),
+        ));
+        let options = ServiceOptions::default().with_time_limit(Duration::from_millis(200));
+        let router = urd_rpc::router_with(move |_: &str| Some(Arc::clone(&slow)), &options);
+        let server = common::Server::with_router(&env, router).await;
+        // The client would wait for a minute: the server cuts the call first.
+        let failure = failure_within(&env, server.port, Duration::from_secs(60)).await;
+        assert_eq!(failure.kind, TransportKind::TimedOut, "{failure}");
+        assert!(failure.detail.starts_with("deadline_exceeded"), "{failure}");
+    });
+}
+
+/// The real environment, whose every connection fails at once with an error of a kind.
+#[derive(Clone)]
+struct Failing {
+    env: RealEnv,
+    net: FailingNet,
+}
+
+/// The real network, whose every connection fails at once with an error of `kind`.
+#[derive(Clone)]
+struct FailingNet {
+    net: <RealEnv as Env>::Net,
+    kind: io::ErrorKind,
+}
+
+impl Net for FailingNet {
+    type Listener = <<RealEnv as Env>::Net as Net>::Listener;
+    type Stream = <<RealEnv as Env>::Net as Net>::Stream;
+
+    fn bind(&self, port: u16) -> impl Future<Output = io::Result<Self::Listener>> + Send {
+        self.net.bind(port)
+    }
+
+    fn connect(&self, _: &str, _: u16) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+        let kind = self.kind;
+        async move { Err(io::Error::new(kind, "the test's network fails")) }
+    }
+}
+
+impl Env for Failing {
+    type Fs = <RealEnv as Env>::Fs;
+    type Net = FailingNet;
+
+    fn now(&self) -> std::time::SystemTime {
+        self.env.now()
+    }
+
+    fn fill_random(&self, buf: &mut [u8]) -> io::Result<()> {
+        self.env.fill_random(buf)
+    }
+
+    fn fs(&self) -> &Self::Fs {
+        self.env.fs()
+    }
+
+    fn net(&self) -> &Self::Net {
+        &self.net
+    }
+
+    fn boot(&self) -> io::Result<Boot> {
+        self.env.boot()
+    }
+
+    fn blocking<T, F>(&self, work: F) -> impl Future<Output = T> + Send
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.env.blocking(work)
+    }
+}
+
+#[test]
+fn a_connection_that_fails_says_how_by_the_error_of_the_system() {
+    run(async {
+        use io::ErrorKind as K;
+        for (kind, expected) in [
+            (K::ConnectionRefused, TransportKind::Unreachable),
+            (K::NotFound, TransportKind::Unreachable),
+            (K::AddrNotAvailable, TransportKind::Unreachable),
+            (K::HostUnreachable, TransportKind::Unreachable),
+            (K::NetworkUnreachable, TransportKind::Unreachable),
+            (K::NetworkDown, TransportKind::Unreachable),
+            (K::TimedOut, TransportKind::TimedOut),
+            (K::PermissionDenied, TransportKind::Broken),
+            (K::ConnectionReset, TransportKind::Broken),
+        ] {
+            let env = RealEnv::new();
+            let failing = Failing {
+                net: FailingNet {
+                    net: env.net().clone(),
+                    kind,
+                },
+                env,
+            };
+            let client = RemoteClient::new(&failing, "http://127.0.0.1:9/mono")
+                .unwrap()
+                .with_timeout(TIMEOUT);
+            let answer =
+                tokio::time::timeout(TIMEOUT + HANG, client.has_contents(&[ContentId::of(b"a")]))
+                    .await
+                    .unwrap();
+            match answer {
+                Err(Error::Transport(failure)) => assert_eq!(failure.kind, expected, "{kind:?}"),
+                other => panic!("{kind:?}: {other:?}"),
+            }
+        }
+    });
+}
+
+#[test]
+fn an_error_of_the_framework_says_what_it_is() {
+    run(async {
+        let env = RealEnv::new();
+        for (status, body, expected) in [
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                r#"{"code":"deadline_exceeded","message":"too late"}"#,
+                TransportKind::TimedOut,
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"code":"internal","message":"something broke"}"#,
+                TransportKind::Rejected,
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"code":"internal","message":"failed to decode: of the server"}"#,
+                TransportKind::Malformed,
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"code":"unavailable","message":"later"}"#,
+                TransportKind::Rejected,
+            ),
+        ] {
+            let router = axum::Router::new().fallback(move || async move {
+                response(status, "application/json", body.as_bytes().to_vec())
+            });
+            let server = common::Server::with_router(&env, router).await;
+            let failure = failure(&env, server.port).await;
+            assert_eq!(failure.kind, expected, "{body}: {failure}");
+            server.stop().await;
+        }
+    });
+}
+
 /// A server whose every answer is `answer`, until it is dropped.
 async fn answering(env: &RealEnv, answer: fn() -> axum::response::Response) -> common::Server {
     let router = axum::Router::new().fallback(move || async move { answer() });
@@ -243,6 +398,53 @@ fn an_answer_of_the_wrong_shape_is_malformed() {
             other => panic!("{other:?}"),
         }
     });
+}
+
+#[test]
+fn a_file_with_files_inside_it_is_malformed_and_says_why() {
+    run(async {
+        let env = RealEnv::new();
+        let answers: [fn() -> axum::response::Response; 3] = [
+            || file_entry(1, 0),
+            || file_entry(0, 1),
+            || file_entry(2, 3),
+        ];
+        for (n, answer) in answers.into_iter().enumerate() {
+            let answer = answering(&env, answer).await;
+            let client = answer.client(&env, "mono");
+            let path = urd_types::path::RepoPath::new("f").unwrap();
+            match client.entry(ChangesetId::of(b"x"), &path).await {
+                Err(Error::Transport(failure)) => {
+                    assert_eq!(failure.kind, TransportKind::Malformed);
+                    assert_eq!(
+                        failure.detail,
+                        "entry: a file with files or directories inside it"
+                    );
+                }
+                other => panic!("answer {n}: {other:?}"),
+            }
+            answer.stop().await;
+        }
+    });
+}
+
+/// The answer to `Entry` of a regular file with `files` files and `dirs` directories
+/// inside it.
+fn file_entry(files: u64, dirs: u64) -> axum::response::Response {
+    use urd_proto::v1 as pb;
+    let answer = pb::EntryResponse {
+        entry: buffa::MessageField::some(pb::Entry {
+            name: "f".to_owned(),
+            kind: buffa::EnumValue::Known(pb::EntryKind::ENTRY_KIND_REGULAR),
+            id: vec![7; 32],
+            size: 3,
+            files,
+            dirs,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    response(StatusCode::OK, "application/proto", answer.encode_to_vec())
 }
 
 #[test]

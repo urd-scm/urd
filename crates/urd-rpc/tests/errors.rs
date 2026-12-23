@@ -463,7 +463,7 @@ fn metas() -> Vec<MetaError> {
             max: 1 << 24,
         }),
         MetaError::Invalid(InvalidTxn::KeyWrittenTwice {
-            first: 0,
+            first: 2,
             second: 5,
         }),
         MetaError::ReadOnly,
@@ -743,6 +743,38 @@ fn a_failure_of_the_network_behind_a_server_is_not_its_repository_s_answer() {
                 detail,
             })) => assert!(detail.contains("reset"), "{detail}"),
             other => panic!("{other:?}"),
+        }
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_name_an_error_holds_comes_back_up_to_its_bound() {
+    let at_bound: &'static str = Box::leak("n".repeat(128).into_boxed_str());
+    let past: &'static str = Box::leak("p".repeat(129).into_boxed_str());
+    let refusal = |name: &'static str| {
+        Error::Refused(Refusal::NotAChangeList {
+            index: 0,
+            error: ObjectError::Malformed(name),
+        })
+    };
+    run(async {
+        let env = RealEnv::new();
+        let server = Server::start(
+            &env,
+            vec![
+                ("at", Arc::new(Fails::new(refusal(at_bound)))),
+                ("past", Arc::new(Fails::new(refusal(past)))),
+            ],
+        )
+        .await;
+        for (repo, expected) in [("at", at_bound), ("past", "(a name the server gave)")] {
+            let answer = server
+                .client(&env, repo)
+                .reference(&name("main"))
+                .await
+                .unwrap_err();
+            assert_eq!(format!("{answer:?}"), format!("{:?}", refusal(expected)));
         }
         server.stop().await;
     });

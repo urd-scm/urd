@@ -1,5 +1,7 @@
 //! One server speaks Connect, in binary and in JSON, gRPC and gRPC-Web: a put, a read and a
-//! question on history give the same answers in each, and the same refusal.
+//! question on history give the same answers in each, and the same refusal. A client names
+//! its repository by a URL over HTTP or HTTPS, or says why the URL names none, and turns to
+//! another repository of the same server.
 
 #![allow(
     clippy::unwrap_used,
@@ -61,5 +63,47 @@ fn every_protocol_and_encoding_gives_the_same_answers() {
                 server.stop().await;
             }
         }
+    });
+}
+
+#[test]
+fn a_url_names_a_repository_over_http_or_https_or_says_why_not() {
+    run(async {
+        let env = RealEnv::new();
+        for url in ["http://example.com/mono", "https://example.com/mono"] {
+            assert!(RemoteClient::new(&env, url).is_ok(), "{url}");
+        }
+        let error = RemoteClient::new(&env, "ftp://example.com/mono").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "\"ftp://example.com/mono\" can't name a repository: only http and https URLs \
+             are served"
+        );
+    });
+}
+
+#[test]
+fn a_client_turned_to_another_repository_calls_it_in_its_protocol() {
+    run(async {
+        let env = RealEnv::new();
+        let mono = Repo::new(env.clone()).await;
+        let web = Repo::new(env.clone()).await;
+        web.engine.put_contents(vec![content(1)]).await.unwrap();
+        let server = Server::start(
+            &env,
+            vec![
+                ("mono", Arc::clone(&mono.engine)),
+                ("web", Arc::clone(&web.engine)),
+            ],
+        )
+        .await;
+        let id = ContentId::of(&content(1));
+        let client = server.client(&env, "mono");
+        assert_eq!(client.has_contents(&[id]).await.unwrap(), [false]);
+        for protocol in [Protocol::Connect, Protocol::Grpc, Protocol::GrpcWeb] {
+            let turned = client.clone().with_protocol(protocol).at("web").unwrap();
+            assert_eq!(turned.has_contents(&[id]).await.unwrap(), [true]);
+        }
+        server.stop().await;
     });
 }
