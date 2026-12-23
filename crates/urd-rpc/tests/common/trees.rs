@@ -264,6 +264,24 @@ impl Made {
         below(self, self.root.hash(), ObjectType::Tree)
     }
 
+    /// How many levels of nodes a walk from the root meets, each node at the level it is
+    /// first met: a sharded directory counts each level of its shards. A fetch level by
+    /// level reads the trees in as many rounds of calls.
+    pub fn node_levels(&self) -> u32 {
+        let mut seen = BTreeSet::from([self.root.hash()]);
+        let mut level = vec![self.root.hash()];
+        let mut levels = 0;
+        while !level.is_empty() {
+            levels += 1;
+            level = level
+                .iter()
+                .flat_map(|id| self.names(*id))
+                .filter(|id| self.trees.contains(id) && seen.insert(*id))
+                .collect();
+        }
+        levels
+    }
+
     /// Puts every object into `store`, all at once.
     pub async fn put_into<B: ObjectBackend>(&self, store: &B) {
         let puts = self
