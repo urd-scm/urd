@@ -275,7 +275,9 @@ fn a_command_started_during_an_import_gives_up_and_says_the_repository_is_in_use
         return;
     }
     let scratch = Scratch::new("import-lock");
-    let line = git::line(&scratch.0, "line.git", 300);
+    // Long enough for the import to hold the lock past the status's wait, which starts at
+    // one second and lasts five: on the slow disk, 1,000 commits take about nine seconds.
+    let line = git::line(&scratch.0, "line.git", 1000);
     let repo_dir = line.dir.clone();
     let mut sim = SimBuilder::new(12)
         .duration(Duration::from_secs(7200))
