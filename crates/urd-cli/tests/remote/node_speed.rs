@@ -71,13 +71,7 @@ fn speed_of_clones_and_ref_reads_through_the_daemon() {
             let (env, root, url) = (env.clone(), root.clone(), url.clone());
             async move {
                 let start = Instant::now();
-                ok(
-                    &env,
-                    &root,
-                    &vars,
-                    &["clone", "--materialized", &url, &dir],
-                )
-                .await;
+                ok(&env, &root, &vars, &["clone", "--materialized", &url, &dir]).await;
                 start.elapsed()
             }
         };
