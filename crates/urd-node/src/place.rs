@@ -1,0 +1,424 @@
+//! Where a daemon is, for its clients: its folder, the file in it that says on which port of
+//! the loopback it listens and which secret it asks for, and the lock it holds while it
+//! serves.
+//!
+//! # The folder
+//!
+//! | Name | What it is |
+//! |---|---|
+//! | `lock` | held alone by the daemon while it runs: empty, never removed |
+//! | `daemon` | where it listens and its secret ([`DAEMON_FILE`]), readable by its owner alone |
+//! | `cache/` | a cache per server ([`cache_dir`]) |
+//!
+//! The file `daemon` holds three lines: the mark [`DAEMON_MARK`], `port <port>` and
+//! `secret <64 hex digits>`. The daemon writes it once it holds the lock, as a new file
+//! renamed over the old one, and removes it at its stop. It is made readable and writable by
+//! its owner alone on the systems that have owners of files; on Windows it takes the
+//! permissions of its folder, which is in the user's own local application data, that
+//! other users don't read.
+//!
+//! A client finds the daemon by its lock first: a lock it can take is one no daemon holds,
+//! whatever file a daemon that died may have left. So a client never waits on a dead
+//! daemon's port. It never makes the lock file: a folder without one has no daemon.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fmt::Write as _;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use urd_env::{Env, File as _, Fs, LockKind, OpenOptions};
+
+/// The file that says where the daemon listens, and its secret.
+pub const DAEMON_FILE: &str = "daemon";
+
+/// The file a daemon writes before it renames it to [`DAEMON_FILE`].
+pub const DAEMON_DRAFT: &str = "daemon.new";
+
+/// The first line of [`DAEMON_FILE`]: its format.
+pub const DAEMON_MARK: &str = "urd-node 1";
+
+/// The lock a daemon holds alone while it runs.
+pub const LOCK_FILE: &str = "lock";
+
+/// The folder of the caches, one per server.
+pub const CACHE_DIR: &str = "cache";
+
+/// The header in which a client presents the daemon's secret.
+pub const SECRET_HEADER: &str = "x-urd-node-secret";
+
+/// The header in which a client names the server the daemon is to stand in for: its
+/// origin, as `https://host:port`.
+pub const UPSTREAM_HEADER: &str = "x-urd-upstream";
+
+/// The digits of a secret, in hexadecimal.
+const SECRET_DIGITS: usize = 64;
+
+/// The secret a daemon asks of every call: 32 random bytes, as 64 hex digits. It never shows
+/// in a debug print.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+impl Secret {
+    /// A new secret, from the environment's randomness.
+    pub(crate) fn generate<E: Env>(env: &E) -> io::Result<Self> {
+        let mut bytes = [0; SECRET_DIGITS / 2];
+        env.fill_random(&mut bytes)?;
+        let mut text = String::with_capacity(SECRET_DIGITS);
+        for byte in bytes {
+            let _ = write!(text, "{byte:02x}");
+        }
+        Ok(Self(text))
+    }
+
+    /// The secret written as `text`, if it is one.
+    fn parse(text: &str) -> Option<Self> {
+        let good = text.len() == SECRET_DIGITS
+            && text
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        good.then(|| Self(text.to_owned()))
+    }
+
+    /// Its text, for the header [`SECRET_HEADER`].
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `given` is this secret: compared in a time that does not depend on where
+    /// they differ.
+    pub(crate) fn matches(&self, given: &[u8]) -> bool {
+        let mine = self.0.as_bytes();
+        if given.len() != mine.len() {
+            return false;
+        }
+        let differ = mine
+            .iter()
+            .zip(given)
+            .fold(0_u8, |differ, (a, b)| differ | (a ^ b));
+        differ == 0
+    }
+}
+
+/// A daemon that runs: the port of the loopback it listens on, and its secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// The port.
+    pub port: u16,
+    /// The secret.
+    pub secret: Secret,
+}
+
+/// The daemon whose folder is `dir`, if one runs.
+///
+/// # Errors
+///
+/// If the disk fails. A folder without a daemon, a missing folder, and a file a dead daemon
+/// left are `Ok(None)`.
+pub async fn find<E: Env>(env: &E, dir: &Path) -> io::Result<Option<Found>> {
+    let (fs, dir) = (env.fs().clone(), dir.to_path_buf());
+    env.blocking(move || {
+        let lock = dir.join(LOCK_FILE);
+        match fs.metadata(&lock) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        // A lock this can take is one no daemon holds.
+        if fs.try_lock(&lock, LockKind::Shared)?.is_some() {
+            return Ok(None);
+        }
+        match read(&fs, &dir.join(DAEMON_FILE)) {
+            Ok(text) => Ok(parse(&text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+    .await
+}
+
+/// Writes `found` as the daemon of the folder `dir`, which it holds the lock of: readable by
+/// its owner alone, durably.
+pub(crate) async fn write<E: Env>(env: &E, dir: &Path, found: &Found) -> io::Result<()> {
+    let (fs, dir, text) = (env.fs().clone(), dir.to_path_buf(), text(found));
+    env.blocking(move || {
+        let draft = dir.join(DAEMON_DRAFT);
+        // A draft a crash left may have other permissions: a new file has the right ones.
+        match fs.remove_file(&draft) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let file = fs.open(
+            &draft,
+            &OpenOptions {
+                private: true,
+                ..OpenOptions::create_new()
+            },
+        )?;
+        file.write_all_at(text.as_bytes(), 0)?;
+        file.sync_data()?;
+        drop(file);
+        fs.rename(&draft, &dir.join(DAEMON_FILE))?;
+        fs.sync_dir(&dir)
+    })
+    .await
+}
+
+/// Removes the file of the daemon of the folder `dir`, at its stop.
+pub(crate) async fn remove<E: Env>(env: &E, dir: &Path) -> io::Result<()> {
+    let (fs, dir) = (env.fs().clone(), dir.to_path_buf());
+    env.blocking(move || match fs.remove_file(&dir.join(DAEMON_FILE)) {
+        Ok(()) => fs.sync_dir(&dir),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    })
+    .await
+}
+
+/// The text of the file of the daemon `found`.
+fn text(found: &Found) -> String {
+    format!(
+        "{DAEMON_MARK}\nport {}\nsecret {}\n",
+        found.port,
+        found.secret.as_str()
+    )
+}
+
+/// The daemon the file `text` names, if it reads.
+fn parse(text: &str) -> Option<Found> {
+    let mut lines = text.lines();
+    if lines.next()? != DAEMON_MARK {
+        return None;
+    }
+    let port = lines.next()?.strip_prefix("port ")?.parse().ok()?;
+    let secret = Secret::parse(lines.next()?.strip_prefix("secret ")?)?;
+    (port != 0).then_some(Found { port, secret })
+}
+
+/// The bytes of the file `path`, as text: at most a few hundred bytes are read.
+fn read<F: Fs>(fs: &F, path: &Path) -> io::Result<String> {
+    let file = fs.open(path, &OpenOptions::read_only())?;
+    let mut bytes = vec![0; 256];
+    let mut len = 0;
+    loop {
+        let read = file.read_at(&mut bytes[len..], len as u64)?;
+        if read == 0 {
+            break;
+        }
+        len += read;
+        if len == bytes.len() {
+            break;
+        }
+    }
+    bytes.truncate(len);
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The cache of the server of `origin`, in the daemon's folder `dir`: a folder of
+/// [`CACHE_DIR`] whose name is made of the origin's letters, digits, dots and dashes, and a
+/// hash of the whole origin, so that no two origins share one and every system takes the
+/// name.
+pub fn cache_dir(dir: &Path, origin: &str) -> PathBuf {
+    let mut name: String = origin
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    let hash = blake3::hash(origin.as_bytes());
+    for byte in &hash.as_bytes()[..6] {
+        let _ = write!(name, "{byte:02x}");
+    }
+    dir.join(CACHE_DIR).join(name)
+}
+
+/// The family of systems whose rule says where the daemon's folder is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// Linux and the other systems of the Unix family but macOS: under
+    /// `$XDG_CACHE_HOME`, if it is an absolute path, else `$HOME/.cache`.
+    Unix,
+    /// macOS: under `$HOME/Library/Caches`.
+    Mac,
+    /// Windows: under `%LOCALAPPDATA%`.
+    Windows,
+}
+
+impl Place {
+    /// The family of the system this was built for.
+    pub const CURRENT: Self = if cfg!(windows) {
+        Self::Windows
+    } else if cfg!(target_os = "macos") {
+        Self::Mac
+    } else {
+        Self::Unix
+    };
+}
+
+/// The daemon's folder by the rule of `place`, from the variables `var` gives: `urd/node`
+/// in the user's folder of caches. `None` if the variables name no such folder.
+pub fn default_folder(place: Place, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    let caches = match place {
+        Place::Unix => {
+            // An absolute path, by the rule of Unix whatever system this runs on.
+            let xdg =
+                set("XDG_CACHE_HOME").filter(|dir| dir.as_encoded_bytes().first() == Some(&b'/'));
+            match xdg {
+                Some(dir) => PathBuf::from(dir),
+                None => PathBuf::from(set("HOME")?).join(".cache"),
+            }
+        }
+        Place::Mac => PathBuf::from(set("HOME")?).join("Library").join("Caches"),
+        Place::Windows => PathBuf::from(set("LOCALAPPDATA")?),
+    };
+    Some(caches.join("urd").join("node"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let pairs: Vec<(String, OsString)> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
+            .collect();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn the_folder_follows_the_rule_of_each_system() {
+        let unix = default_folder(Place::Unix, vars(&[("HOME", "/home/ada")]));
+        assert_eq!(
+            unix,
+            Some(Path::new("/home/ada/.cache").join("urd").join("node"))
+        );
+        let xdg = default_folder(
+            Place::Unix,
+            vars(&[("HOME", "/home/ada"), ("XDG_CACHE_HOME", "/var/cache/ada")]),
+        );
+        assert_eq!(
+            xdg,
+            Some(Path::new("/var/cache/ada").join("urd").join("node"))
+        );
+        let relative = default_folder(
+            Place::Unix,
+            vars(&[("HOME", "/home/ada"), ("XDG_CACHE_HOME", "cache")]),
+        );
+        assert_eq!(relative, unix);
+        let mac = default_folder(Place::Mac, vars(&[("HOME", "/Users/ada")]));
+        assert_eq!(
+            mac,
+            Some(
+                Path::new("/Users/ada")
+                    .join("Library")
+                    .join("Caches")
+                    .join("urd")
+                    .join("node")
+            )
+        );
+        let windows = default_folder(
+            Place::Windows,
+            vars(&[("LOCALAPPDATA", r"C:\Users\ada\AppData\Local")]),
+        );
+        assert_eq!(
+            windows,
+            Some(
+                Path::new(r"C:\Users\ada\AppData\Local")
+                    .join("urd")
+                    .join("node")
+            )
+        );
+        for place in [Place::Unix, Place::Mac, Place::Windows] {
+            assert_eq!(default_folder(place, vars(&[])), None, "{place:?}");
+            assert_eq!(
+                default_folder(place, vars(&[("HOME", "")])),
+                None,
+                "{place:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_file_of_a_daemon_reads_back_and_nothing_else_does() {
+        let found = Found {
+            port: 40_123,
+            secret: Secret::parse(&"0123456789abcdef".repeat(4)).unwrap(),
+        };
+        assert_eq!(parse(&text(&found)), Some(found.clone()));
+        let good = text(&found);
+        for bad in [
+            String::new(),
+            good.replace(DAEMON_MARK, "urd-node 2"),
+            good.replace("port 40123", "port 0"),
+            good.replace("port 40123", "port 70000"),
+            good.replace("port ", "port: "),
+            good.replace("0123456789abcdef\n", "0123456789abcde\n"),
+            good.replace("0123456789abcdef\n", "0123456789abcdeF\n"),
+            good.lines().take(2).collect::<Vec<_>>().join("\n"),
+        ] {
+            assert_eq!(parse(&bad), None, "{bad:?}");
+        }
+        assert_eq!(format!("{:?}", found.secret), "Secret(..)");
+    }
+
+    #[test]
+    fn a_secret_matches_itself_alone() {
+        let secret = Secret::parse(&"ab".repeat(32)).unwrap();
+        assert!(secret.matches("ab".repeat(32).as_bytes()));
+        for other in [
+            "",
+            "ab",
+            &"ab".repeat(33),
+            &format!("{}ac", "ab".repeat(31)),
+        ] {
+            assert!(!secret.matches(other.as_bytes()), "{other}");
+        }
+    }
+
+    #[test]
+    fn each_origin_has_a_cache_of_its_own_with_a_plain_name() {
+        let dir = Path::new("/n");
+        let origins = [
+            "https://forge.example",
+            "https://forge.example:443",
+            "http://forge.example",
+            "http://[::1]:7700",
+            "http://127.0.0.1:7700",
+            "HTTP://Forge.Example",
+        ];
+        let mut names = std::collections::BTreeSet::new();
+        for origin in origins {
+            let path = cache_dir(dir, origin);
+            assert_eq!(path.parent(), Some(dir.join(CACHE_DIR).as_path()));
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            assert!(
+                name.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'.'
+                    || b == b'-'),
+                "{name}"
+            );
+            assert!(names.insert(name), "{origin}");
+        }
+        assert_eq!(cache_dir(dir, origins[0]), cache_dir(dir, origins[0]));
+    }
+}

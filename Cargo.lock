@@ -2492,6 +2492,7 @@ dependencies = [
  "urd-import",
  "urd-local",
  "urd-meta",
+ "urd-node",
  "urd-rpc",
  "urd-store",
  "urd-text",
@@ -2605,6 +2606,29 @@ dependencies = [
  "tokio",
  "urd-env",
  "urd-meta",
+]
+
+[[package]]
+name = "urd-node"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "blake3",
+ "connectrpc",
+ "futures-util",
+ "http",
+ "tokio",
+ "tracing",
+ "urd-auth",
+ "urd-derive",
+ "urd-engine",
+ "urd-env",
+ "urd-local",
+ "urd-meta",
+ "urd-proto",
+ "urd-rpc",
+ "urd-store",
+ "urd-types",
 ]
 
 [[package]]
