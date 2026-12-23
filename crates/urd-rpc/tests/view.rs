@@ -1,9 +1,10 @@
 //! The readable views over the network: a changeset decoded is the changeset the repository
 //! holds, field by field, on changesets drawn at random; a page of history is the page the
 //! repository gives, page by page, and by path the changesets that change the path; a
-//! diff names its files and the limits it holds them to; a revision resolves or says why
-//! not. And every method, called by a plain HTTP client in Connect's JSON with no generated
-//! code, gives a document a person or a program in any language reads.
+//! diff names its files and the limits it holds them to, the contents of each side, and
+//! each line of a hunk with its bytes and its newline; a revision resolves or says why not,
+//! or what it could name. And every method, called by a plain HTTP client in Connect's JSON
+//! with no generated code, gives a document a person or a program in any language reads.
 
 #![allow(
     clippy::unwrap_used,
@@ -24,7 +25,9 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use urd_engine::{HistoryRange, RepoApi, WorkspaceName};
+use urd_engine::{
+    HistoryRange, Moves, RefName, RefRules, RepoApi, SourceId, SourceName, Tag, WorkspaceName,
+};
 use urd_env::{Env, Net, RealEnv};
 use urd_proto::view::v1 as pv;
 use urd_proto::view::v1::resolve_response::Outcome;
@@ -718,6 +721,204 @@ fn a_revision_resolves_or_says_why_not() {
             }
             other => panic!("{other:?}"),
         }
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_hunk_inside_a_file_numbers_its_lines_and_gives_each_line_s_bytes_and_newline() {
+    use pv::LineKind::{
+        LINE_KIND_ADDED as ADDED, LINE_KIND_REMOVED as REMOVED, LINE_KIND_UNCHANGED as UNCHANGED,
+    };
+    run(async {
+        let env = RealEnv::new();
+        let repo = Repo::new(env.clone()).await;
+        // Twelve lines, the eighth not UTF-8, the last without a newline; the seventh
+        // changes, and the last.
+        let lines = |seventh: &[u8], last: &[u8]| {
+            let mut bytes = Vec::new();
+            for n in 1..=12 {
+                match n {
+                    7 => bytes.extend_from_slice(seventh),
+                    8 => bytes.extend_from_slice(b"\xff\xfe eight"),
+                    12 => bytes.extend_from_slice(last),
+                    _ => bytes.extend_from_slice(format!("line {n}").as_bytes()),
+                }
+                if n < 12 {
+                    bytes.push(b'\n');
+                }
+            }
+            bytes
+        };
+        let old = lines(b"seven", b"twelve");
+        let new = lines(b"SEVEN", b"TWELVE");
+        repo.engine
+            .put_contents(vec![old.clone(), new.clone()])
+            .await
+            .unwrap();
+        let root = changeset(&[], [(path("f"), write(&old))].into(), 1);
+        let (_, root_id) = encoded(&root);
+        let child = changeset(&[root_id], [(path("f"), write(&new))].into(), 2);
+        let ids = make(&repo.engine, &[root, child]).await;
+        let server = Server::start(&env, vec![("mono", Arc::clone(&repo.engine))]).await;
+        let request = pv::DiffRequest {
+            to: ids[1].hash().as_bytes().to_vec(),
+            context: Some(1),
+            ..Default::default()
+        };
+        let answer = client(&server).diff(request).await.unwrap().into_owned();
+        let file = &answer.files[0];
+        // Each side names its contents.
+        for (side, bytes) in [(&file.before, &old), (&file.after, &new)] {
+            let side = side.as_option().unwrap();
+            let content = side.content.as_option().unwrap();
+            assert_eq!(
+                content.value,
+                ContentId::of(bytes).hash().as_bytes().to_vec()
+            );
+            assert_eq!(side.size, bytes.len() as u64);
+        }
+        let numbers: Vec<(u32, u32, u32, u32)> = file
+            .hunks
+            .iter()
+            .map(|hunk| {
+                (
+                    hunk.before_start,
+                    hunk.before_lines,
+                    hunk.after_start,
+                    hunk.after_lines,
+                )
+            })
+            .collect();
+        assert_eq!(numbers, [(6, 3, 6, 3), (11, 2, 11, 2)]);
+        let lines: Vec<(pv::LineKind, &str, Option<&[u8]>, bool)> = file
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .map(|line| {
+                (
+                    line.kind.as_known().unwrap(),
+                    line.text.as_str(),
+                    line.raw.as_deref(),
+                    line.no_newline,
+                )
+            })
+            .collect();
+        let eighth: &[u8] = b"\xff\xfe eight";
+        assert_eq!(
+            lines,
+            [
+                (UNCHANGED, "line 6", None, false),
+                (REMOVED, "seven", None, false),
+                (ADDED, "SEVEN", None, false),
+                (UNCHANGED, "\u{fffd}\u{fffd} eight", Some(eighth), false),
+                (UNCHANGED, "line 11", None, false),
+                (REMOVED, "twelve", None, true),
+                (ADDED, "TWELVE", None, true),
+            ]
+        );
+        server.stop().await;
+    });
+}
+
+#[test]
+fn an_ambiguous_revision_names_what_it_could_be() {
+    run(async {
+        let env = RealEnv::new();
+        let repo = Repo::new(env.clone()).await;
+        let (batch, ids): (Vec<_>, Vec<_>) = (0..1000)
+            .map(|n| encoded(&changeset(&[], BTreeMap::new(), n)))
+            .unzip();
+        repo.engine.put_changesets(batch).await.unwrap();
+        // The four digits most ids start with: two of them at least.
+        let mut by_digits: BTreeMap<String, Vec<ChangesetId>> = BTreeMap::new();
+        for id in &ids {
+            let digits = id.to_string()[..4].to_owned();
+            by_digits.entry(digits).or_default().push(*id);
+        }
+        let (digits, mut starting) = by_digits
+            .into_iter()
+            .max_by_key(|(_, ids)| ids.len())
+            .unwrap();
+        assert!(starting.len() > 1);
+        starting.sort_unstable();
+        // Commits of a source, more than ten of whose ids start alike.
+        let git = SourceName::new("git").unwrap();
+        repo.engine
+            .declare_source(&git, urd_types::Hash::from_bytes([1; 32]))
+            .await
+            .unwrap();
+        let commits: Vec<(SourceId, ChangesetId)> = (0..12_u8)
+            .map(|n| {
+                let mut id = vec![0xab, 0, n];
+                id.resize(20, 7);
+                (SourceId::new(id).unwrap(), ids[usize::from(n)])
+            })
+            .collect();
+        repo.engine.map_ids(&git, commits.clone()).await.unwrap();
+        // A ref and a tag of one name.
+        let anywhere = RefRules {
+            moves: Moves::Anywhere,
+        };
+        let both = RefName::new("both").unwrap();
+        repo.engine.make_ref(&both, ids[0], anywhere).await.unwrap();
+        let tag = Tag {
+            changeset: ids[1],
+            annotation: None,
+        };
+        repo.engine.make_tag(&both, tag).await.unwrap();
+        let server = Server::start(&env, vec![("mono", Arc::clone(&repo.engine))]).await;
+        let client = client(&server);
+        let ambiguous = |revision: String| {
+            let client = client.clone();
+            async move {
+                let request = pv::ResolveRequest {
+                    revision,
+                    ..Default::default()
+                };
+                match client.resolve(request).await.unwrap().into_owned().outcome {
+                    Some(Outcome::Ambiguous(ambiguous)) => ambiguous,
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        let matched = |ambiguous: &pv::Ambiguous| -> Vec<(ChangesetId, Option<String>)> {
+            ambiguous
+                .matches
+                .iter()
+                .map(|found| {
+                    let id = found.changeset.as_option().unwrap();
+                    let hash = urd_types::Hash::from_bytes(id.value.as_slice().try_into().unwrap());
+                    (ChangesetId::from_hash(hash), found.source_id.clone())
+                })
+                .collect()
+        };
+        // The digits: the ids they start.
+        let answer = ambiguous(digits.clone()).await;
+        let first: Vec<_> = starting.iter().map(|id| (*id, None)).collect();
+        assert_eq!((matched(&answer), answer.more), (first.clone(), false));
+        assert_eq!(answer.forms, Vec::<String>::new());
+        // The digits as a name too, once a ref has it: the ref's form, and the ids.
+        let named = RefName::new(digits.clone()).unwrap();
+        repo.engine
+            .make_ref(&named, ids[2], anywhere)
+            .await
+            .unwrap();
+        let answer = ambiguous(digits.clone()).await;
+        assert_eq!(answer.forms, [format!("ref#{digits}")]);
+        assert_eq!((matched(&answer), answer.more), (first, false));
+        // A ref and a tag: their forms alone.
+        let answer = ambiguous("both".to_owned()).await;
+        assert_eq!(answer.forms, ["ref#both", "tag#both"]);
+        assert_eq!((matched(&answer), answer.more), (Vec::new(), false));
+        // The commits of a source: the first ten, each with its id in the source, and
+        // more.
+        let answer = ambiguous("git#ab00".to_owned()).await;
+        let first: Vec<_> = commits[..10]
+            .iter()
+            .map(|(commit, id)| (*id, Some(commit.to_string())))
+            .collect();
+        assert_eq!((matched(&answer), answer.more), (first, true));
         server.stop().await;
     });
 }

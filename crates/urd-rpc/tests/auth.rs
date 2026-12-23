@@ -166,6 +166,19 @@ fn a_call_without_a_good_token_is_unauthenticated_and_changes_nothing() {
                 "{what}"
             );
         }
+        // A good token under another scheme than `Bearer` is no token.
+        let token = good.as_str().to_owned();
+        let basic = checked.client("mono").with_headers(move |headers| {
+            let value = format!("Basic {token}").try_into().unwrap();
+            headers.insert(http::header::AUTHORIZATION, value);
+        });
+        assert_eq!(
+            read_and_write(&basic).await,
+            (
+                TransportKind::Unauthenticated,
+                TransportKind::Unauthenticated
+            )
+        );
         // An unknown repository is not told apart from a known one without a token.
         let elsewhere = checked.client("nowhere");
         assert_eq!(

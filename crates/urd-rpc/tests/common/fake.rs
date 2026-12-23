@@ -1,5 +1,6 @@
 //! A repository that fails every call with the error it is given: what a test of the
-//! errors, and of a server that takes its time, serves.
+//! errors, and of a server that takes its time, serves. Asked for the git id of a tree, it
+//! may say instead why there is none.
 
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use urd_types::tree::Entry;
 pub struct Fails {
     error: Error,
     delay: Duration,
+    no_git_tree: Option<NoGitTree>,
 }
 
 impl Fails {
@@ -29,7 +31,19 @@ impl Fails {
 
     /// A repository that fails every call with `error`, `delay` after it came.
     pub fn slow(error: Error, delay: Duration) -> Self {
-        Self { error, delay }
+        Self {
+            error,
+            delay,
+            no_git_tree: None,
+        }
+    }
+
+    /// The repository, whose every changeset's tree has no git id, for `why`.
+    pub fn with_no_git_tree(self, why: NoGitTree) -> Self {
+        Self {
+            no_git_tree: Some(why),
+            ..self
+        }
     }
 
     async fn fail<T>(&self) -> Result<T, Error> {
@@ -183,7 +197,10 @@ impl RepoApi for Fails {
         self.fail().await
     }
     async fn git_tree(&self, _: ChangesetId) -> Result<Result<Oid, NoGitTree>, Error> {
-        self.fail().await
+        match &self.no_git_tree {
+            Some(why) => Ok(Err(why.clone())),
+            None => self.fail().await,
+        }
     }
     async fn list_tree(&self, _: TreeId, _: Option<&Name>, _: usize) -> Result<Listing, Error> {
         self.fail().await
