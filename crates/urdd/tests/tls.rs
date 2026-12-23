@@ -232,3 +232,30 @@ fn a_certificate_or_key_that_cant_be_used_is_refused_at_the_start() {
         }
     });
 }
+
+#[test]
+fn a_file_of_tls_is_read_up_to_a_mebibyte_and_no_further() {
+    run(async {
+        let (_scratch, dir) = folder().await;
+        let limit = 1 << 20;
+        // Lines outside the certificate are no part of it.
+        let mut cert = std::fs::read(fixture("cert.pem")).unwrap();
+        cert.resize(limit, b'\n');
+        write_file(&dir.join("cert.pem"), &cert);
+        drop(
+            Server::open(RealEnv::new(), &dir, Options::default())
+                .await
+                .unwrap(),
+        );
+        cert.push(b'\n');
+        write_file(&dir.join("cert.pem"), &cert);
+        let error = Server::open(RealEnv::new(), &dir, Options::default())
+            .await
+            .unwrap_err();
+        let too_large = format!("{} bytes, more than the {limit} read", limit + 1);
+        assert!(
+            matches!(&error, ServeError::Tls(why) if why.ends_with(&too_large)),
+            "{error:?}"
+        );
+    });
+}

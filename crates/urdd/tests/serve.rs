@@ -13,10 +13,11 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::error::Error as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{Running, commit, content, default_workspace, folder_with, raw, run};
+use common::{Running, commit, content, default_workspace, folder_with, listed_repo, raw, run};
 use urd_engine::{Error, RefName, RefRules, RepoApi, TransportKind};
 use urd_env::{Env, Fs, RealEnv};
 use urd_store::ObjectBackend as _;
@@ -107,6 +108,24 @@ fn a_name_the_folder_does_not_hold_is_not_found() {
 }
 
 #[test]
+fn a_name_refused_says_why() {
+    for (bad, why) in [
+        ("", "a ref's name can't be empty"),
+        (
+            "a./b",
+            "the component of a repository's name at byte 0 ends with a dot",
+        ),
+        (
+            "a/com1",
+            "the component of a repository's name at byte 2 is a name Windows keeps for a \
+             device",
+        ),
+    ] {
+        assert_eq!(RepoName::new(bad).unwrap_err().to_string(), why, "{bad:?}");
+    }
+}
+
+#[test]
 fn names_that_could_leave_the_folder_are_refused() {
     let long = "a".repeat(256);
     for bad in [
@@ -133,6 +152,7 @@ fn names_that_could_leave_the_folder_are_refused() {
         "console",
     ] {
         assert_eq!(RepoName::new(good).unwrap().as_str(), good);
+        assert_eq!(RepoName::new(good).unwrap().to_string(), good);
     }
 
     run(async {
@@ -142,19 +162,38 @@ fn names_that_could_leave_the_folder_are_refused() {
         for bad in ["../x", "A", ""] {
             let error = admin::create(&env, &dir, bad).await.unwrap_err();
             assert!(matches!(error, CommandError::InvalidName(_)), "{error:?}");
+            assert_eq!(
+                error.to_string(),
+                RepoName::new(bad).unwrap_err().to_string()
+            );
         }
-        for clash in ["a", "a/b/c"] {
+        let clashes = [
+            (
+                "a",
+                "\"a\" is a directory of other repositories' names: no name is the directory \
+                 of another",
+            ),
+            (
+                "a/b/c",
+                "\"a/b\" is a repository: no name is the directory of another, so there can't \
+                 be one named \"a/b/c\"",
+            ),
+        ];
+        for (clash, why) in clashes {
             let error = admin::create(&env, &dir, clash).await.unwrap_err();
             assert!(
                 matches!(error, CommandError::Create(CreateError::Clash { .. })),
                 "{clash}: {error:?}"
             );
+            assert_eq!(error.to_string(), why);
         }
+        let exists = "a repository named \"a/b\" is there already";
         let error = admin::create(&env, &dir, "a/b").await.unwrap_err();
         assert!(
             matches!(error, CommandError::Create(CreateError::Exists { .. })),
             "{error:?}"
         );
+        assert_eq!(error.to_string(), exists);
         // Nothing of them was made.
         let (names, done) = admin::list(&env, &dir).await.unwrap();
         assert_eq!((names, done), (vec!["a/b".to_owned()], Done::OnFolder));
@@ -170,6 +209,15 @@ fn names_that_could_leave_the_folder_are_refused() {
         ] {
             assert_eq!(client.create(name).await.unwrap_err().code, code, "{name}");
         }
+        // The server's message, then its code.
+        assert_eq!(
+            client.create("a/b").await.unwrap_err().to_string(),
+            format!("{exists} (already_exists)")
+        );
+        assert_eq!(
+            client.create("a").await.unwrap_err().to_string(),
+            format!("{} (failed_precondition)", clashes[0].1)
+        );
         server.stop().await;
     });
 }
@@ -204,6 +252,25 @@ fn the_admin_service_makes_repositories_served_at_once() {
 }
 
 #[test]
+fn the_admin_client_lists_every_repository_page_after_page() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &[]).await;
+        // One more than a page.
+        let names: Vec<String> = (0..=admin::MAX_PAGE).map(|n| format!("r{n:04}")).collect();
+        for name in &names {
+            listed_repo(&dir, name);
+        }
+        let server = Running::start(&dir).await;
+        let listed = tokio::time::timeout(Duration::from_secs(30), server.admin().list())
+            .await
+            .expect("the list never ended")
+            .unwrap();
+        assert_eq!(listed, names);
+        server.stop().await;
+    });
+}
+
+#[test]
 fn the_admin_service_is_not_on_the_address_of_the_repositories() {
     run(async {
         let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
@@ -228,6 +295,19 @@ fn a_folder_is_served_by_one_server_at_a_time() {
         assert!(
             matches!(error, ServeError::Folder(FolderError::Busy { .. })),
             "{error:?}"
+        );
+        // The error of the folder is its source, and says what it is.
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<FolderError>())
+            .expect("the error of the folder");
+        assert!(matches!(source, FolderError::Busy { .. }), "{source:?}");
+        assert_eq!(error.to_string(), source.to_string());
+        assert!(
+            error
+                .to_string()
+                .starts_with("another server, or a command, holds the data folder's lock, "),
+            "{error}"
         );
         server.stop().await;
         // Free again once stopped.
@@ -310,8 +390,8 @@ fn a_configuration_is_read_whole_or_refused() {
     let config = Config {
         listen: "10.0.0.5:443".parse().unwrap(),
         tls: Some(urdd::Tls {
-            cert: "certs/cert.pem".into(),
-            key: "/etc/urdd/key \"x\".pem".into(),
+            cert: "certs/c\u{1}ert\u{7f}.pem".into(),
+            key: "/etc/urdd/key \"x\" \\ é.pem".into(),
         }),
         limits: urdd::Limits {
             calls: 7,
@@ -323,6 +403,16 @@ fn a_configuration_is_read_whole_or_refused() {
         ..Config::default()
     };
     assert_eq!(Config::parse(&config.to_toml()).unwrap(), config);
+    // Control characters escaped, the others as they are.
+    let text = config.to_toml();
+    assert!(
+        text.contains("cert = \"certs/c\\u0001ert\\u007F.pem\"\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("key = \"/etc/urdd/key \\\"x\\\" \\\\ é.pem\"\n"),
+        "{text}"
+    );
     assert_eq!(
         Config::parse(&Config::default().to_toml()).unwrap(),
         Config::default()
@@ -332,6 +422,7 @@ fn a_configuration_is_read_whole_or_refused() {
         ("listn = \"127.0.0.1:1\"", "listn"),
         ("[limits]\ncals = 3", "limits.cals"),
         ("[limits]\ncalls = 0", "limits.calls"),
+        ("[limits]\ncalls = 1048577", "limits.calls"),
         ("[limits]\ncalls = -1", "limits.calls"),
         ("[limits]\ncalls = \"3\"", "limits.calls"),
         ("listen = \"localhost:1\"", "listen"),
@@ -341,8 +432,18 @@ fn a_configuration_is_read_whole_or_refused() {
     ] {
         let error = Config::parse(text).unwrap_err();
         assert_eq!(error.key.as_deref(), Some(key), "{text}: {error}");
+        assert_eq!(error.to_string(), format!("`{key}`: {}", error.why));
     }
-    assert!(Config::parse("listen = ").is_err());
+    assert_eq!(
+        Config::parse("[limits]\ncalls = 1048576\ncalls_per_connection = 1048576")
+            .unwrap()
+            .limits
+            .calls,
+        1 << 20
+    );
+    let error = Config::parse("listen = ").unwrap_err();
+    assert_eq!(error.key, None);
+    assert_eq!(error.to_string(), error.why);
 }
 
 #[test]

@@ -267,6 +267,55 @@ fn a_call_is_cut_at_its_time_limit() {
 }
 
 #[test]
+fn a_stop_waits_for_the_calls_in_flight_and_answers_them() {
+    run(async {
+        let (_scratch, _dir, server) = served(Limits {
+            calls: 1,
+            call_time: Duration::from_secs(600),
+            stop_time: Duration::from_secs(600),
+            ..Limits::default()
+        })
+        .await;
+        // The body of a request that asks for one content.
+        let id = ContentId::of(b"x");
+        let mut body = vec![0x0a, 32];
+        body.extend_from_slice(id.hash().as_bytes());
+        let declared = body.len() as u64;
+        // A call held in flight: once the server has read its head, it holds the one call
+        // the server takes, and another is refused.
+        let repo = server.client("mono");
+        let mut held = stalled(&server, declared).await;
+        let deadline = tokio::time::Instant::now() + HANG;
+        while !matches!(repo.has_contents(&[]).await, Err(error) if exhausted(&error)) {
+            if answered(&mut held).await {
+                held = stalled(&server, declared).await;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a call held in flight: not within {HANG:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The stop waits for it.
+        let mut stopping = server.stopping();
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut stopping).await;
+        assert!(
+            early.is_err(),
+            "the stop ended with a call in flight: {early:?}"
+        );
+        // Its body sent, the call is answered, then the stop ends.
+        held.write_all(&body).await.unwrap();
+        let answer = answer(&mut held).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        tokio::time::timeout(HANG, stopping)
+            .await
+            .expect("the stop hung once the call was answered")
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test]
 fn a_call_cut_midway_leaves_the_repository_as_a_failed_call_may() {
     run(async {
         let (_scratch, dir, server) = served(Limits {

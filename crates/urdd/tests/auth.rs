@@ -11,15 +11,18 @@
 
 mod common;
 
+use std::error::Error as _;
 use std::time::Duration;
 
 use common::{Running, folder_with, run, write_file};
 use connectrpc::ErrorCode;
-use urd_auth::{Op, Repos, RootKey};
+use urd_auth::{Op, Repos, RootKey, TokenError};
 use urd_engine::{Error, RepoApi, Transport, TransportKind};
 use urd_env::{Env, Fs as _, RealEnv};
 use urd_types::id::ContentId;
-use urdd::{AdminClient, Config, FolderError, admin, folder, tokens};
+use urdd::{
+    AdminClient, Config, FolderError, InvalidRepoName, MintError, RepoName, admin, folder, tokens,
+};
 
 fn mono() -> Repos {
     Repos::One("mono".to_owned())
@@ -146,6 +149,59 @@ fn a_mint_takes_names_of_repositories_and_lifetimes_that_are_ones() {
                 .await
                 .is_err()
         );
+
+        // What each refusal says, and what it comes from.
+        let error = tokens::mint(
+            &env,
+            &dir,
+            "ada",
+            &Repos::One("A".to_owned()),
+            Op::Read,
+            hour,
+        )
+        .await
+        .unwrap_err();
+        let name = RepoName::new("A").unwrap_err();
+        assert!(
+            matches!(error, MintError::Name(why) if why == name),
+            "{error:?}"
+        );
+        assert_eq!(error.to_string(), name.to_string());
+        assert_eq!(
+            error
+                .source()
+                .and_then(|source| source.downcast_ref::<InvalidRepoName>()),
+            Some(&name)
+        );
+        let error = tokens::mint(&env, &dir, "ada", &mono(), Op::Read, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "a token needs a lifetime");
+        assert!(error.source().is_none());
+        let error = tokens::mint(&env, &dir, "", &mono(), Op::Read, hour)
+            .await
+            .unwrap_err();
+        let MintError::Token(why) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(error.to_string(), why.to_string());
+        assert!(
+            error
+                .source()
+                .is_some_and(<dyn std::error::Error>::is::<TokenError>)
+        );
+        let error = tokens::mint(&env, &dir.join("none"), "ada", &mono(), Op::Read, hour)
+            .await
+            .unwrap_err();
+        let MintError::Folder(folder) = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(error.to_string(), folder.to_string());
+        assert!(
+            error
+                .source()
+                .is_some_and(<dyn std::error::Error>::is::<FolderError>)
+        );
     });
 }
 
@@ -177,6 +233,27 @@ fn lifetimes_read_in_seconds_minutes_hours_and_days() {
         "1.5h",
     ] {
         assert!(tokens::parse_ttl(bad).is_err(), "{bad:?}");
+    }
+    // Ten years of leap years at most.
+    assert_eq!(tokens::parse_ttl("3660d").unwrap(), tokens::MAX_TTL);
+    assert_eq!(
+        tokens::parse_ttl("3659d23h59m60s").unwrap(),
+        tokens::MAX_TTL
+    );
+    for (text, why) in [
+        ("3660d1s", "too long"),
+        ("1y", "not a unit"),
+        ("0s", "no time"),
+        ("h", "a unit without a number"),
+        ("10", "a number without a unit"),
+    ] {
+        assert_eq!(
+            tokens::parse_ttl(text).unwrap_err().to_string(),
+            format!(
+                "{text:?}: {why}: a lifetime is numbers each followed by s, m, h or d, such as \
+                 90s, 8h or 1d12h"
+            )
+        );
     }
 }
 
