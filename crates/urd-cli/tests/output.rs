@@ -54,6 +54,7 @@ Commands:
   publish  Send the repository to a server, check it there, then work through the server
   clone    Make a working copy of a repository on a server, with the files of a ref
   sync     Move the working copy to the newest head of the ref it follows on the server
+  node     Run the daemon of this machine: one cache of objects for all its working copies
   version  Print the version of urd
   help     Print the help of urd or of a command; with --json, the commands as data
 
@@ -226,6 +227,8 @@ const CLONE_NODE: &str = r#"{"name":"clone","about":"Make a working copy of a re
 
 const SYNC_NODE: &str = r#"{"name":"sync","about":"Move the working copy to the newest head of the ref it follows on the server","options":[],"arguments":[],"commands":[]}"#;
 
+const NODE_NODE: &str = r#"{"name":"node","about":"Run the daemon of this machine: one cache of objects for all its working copies","options":[],"arguments":[],"commands":[]}"#;
+
 const VERSION_NODE: &str = r#"{"name":"version","about":"Print the version of urd","options":[],"arguments":[],"commands":[]}"#;
 
 const HELP_NODE: &str = concat!(
@@ -236,7 +239,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));
@@ -267,12 +270,12 @@ fn failed_json(json: &str, err: &str) -> Ran {
 
 #[test]
 fn an_unknown_command() {
-    let err = "urd: unrecognized subcommand 'nonsense'\nhint: `urd help` tells what it accepts\n";
-    assert_eq!(run(&["nonsense"]), failed(err));
+    let err = "urd: unrecognized subcommand 'xyzzy'\nhint: `urd help` tells what it accepts\n";
+    assert_eq!(run(&["xyzzy"]), failed(err));
     assert_eq!(
-        run(&["nonsense", "--json"]),
+        run(&["xyzzy", "--json"]),
         failed_json(
-            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"unrecognized subcommand 'nonsense'","hint":"`urd help` tells what it accepts","details":{"problem":"unknown-command","argument":"nonsense","value":null,"suggestions":[]}}"#,
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"unrecognized subcommand 'xyzzy'","hint":"`urd help` tells what it accepts","details":{"problem":"unknown-command","argument":"xyzzy","value":null,"suggestions":[]}}"#,
             err
         )
     );
