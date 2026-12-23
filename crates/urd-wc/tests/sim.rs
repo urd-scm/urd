@@ -45,6 +45,7 @@ in_the_simulation!(
     the_filter_is_asked_only_about_what_the_base_lacks,
     the_administrative_directory_is_left_out,
     links_are_their_targets,
+    without_links_a_file_where_the_base_has_a_link_is_the_link,
     the_executable_bit,
     a_file_gone_during_the_scan_is_absent,
     a_file_whose_directory_became_a_file_during_the_scan_is_absent,
@@ -75,6 +76,14 @@ fn without_an_executable_bit_the_kind_comes_from_the_base() {
         assert!(!wc.has_executable_bit());
         scenarios::the_executable_bit(&wc).await;
         scenarios::reading_for_a_commit_checks_the_content(&wc).await;
+    });
+}
+
+#[test]
+fn without_links_or_an_executable_bit_a_file_where_the_base_has_a_link_is_the_link() {
+    in_sim(SimBuilder::new(1).executable_bit(false), |env| async move {
+        let wc = sim_wc(env);
+        scenarios::without_links_a_file_where_the_base_has_a_link_is_the_link(&wc).await;
     });
 }
 

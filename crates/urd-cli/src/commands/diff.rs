@@ -318,7 +318,7 @@ pub async fn write<E: Env, A: RepoApi>(
                 };
                 let now = match change.now() {
                     Some(now) => Some(
-                        read_verified(env, &location.top, path, now)
+                        read_verified(env, &location.top, path, now, true)
                             .await
                             .map_err(|error| read_failure(error, path, location, cwd, "diff"))?,
                     ),

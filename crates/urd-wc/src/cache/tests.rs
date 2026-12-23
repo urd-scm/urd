@@ -426,6 +426,17 @@ fn file_entry(name: &str, base: Option<FileKind>) -> Vec<u8> {
     bytes
 }
 
+/// The bytes of the entry of the link `name`, with its kind in the base.
+fn link_entry(name: &str, base: Option<FileKind>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let link = Entry {
+        link: true,
+        ..entry(2)
+    };
+    assert!(push_file(&mut bytes, name, &link, base));
+    bytes
+}
+
 /// The bytes of the entry of the subdirectory `name`.
 fn dir_entry(name: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -475,17 +486,31 @@ fn a_block_records_directories_and_kinds_of_the_base_only_with_a_token() {
         None,
         &[file_entry("f", regular)]
     )]));
-    // A file of a level block with no kind of the base, or the kind of a link for a file.
+    // A file of a level block with no kind of the base.
     assert!(!accepted(&[block_of(
         "",
         Some(token(1)),
         &[file_entry("f", None)]
     )]));
+    // The kind of a link for a file, where the system makes no links; but a link has the
+    // kind of a link.
     let link = Some(FileKind::Symlink);
-    assert!(!accepted(&[block_of(
+    assert!(accepted(&[block_of(
         "",
         Some(token(1)),
         &[file_entry("f", link)]
+    )]));
+    for kind in [regular, Some(FileKind::Executable)] {
+        assert!(!accepted(&[block_of(
+            "",
+            Some(token(1)),
+            &[link_entry("l", kind)]
+        )]));
+    }
+    assert!(accepted(&[block_of(
+        "",
+        Some(token(1)),
+        &[link_entry("l", link)]
     )]));
     // Names a repository can't hold, and a path that is none.
     for name in [".", "..", "a/b"] {

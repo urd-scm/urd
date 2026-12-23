@@ -409,7 +409,7 @@ async fn put_contents<E: Env, A: RepoApi>(
             if cut.starts_call(now.size) {
                 send_contents(api, location, std::mem::take(&mut contents)).await?;
             }
-            let bytes = read_verified(env, &location.top, path, now)
+            let bytes = read_verified(env, &location.top, path, now, true)
                 .await
                 .map_err(|error| read_failure(error, path, location, cwd, "commit"))?;
             contents.push(bytes);

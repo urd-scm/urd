@@ -204,6 +204,98 @@ pub(crate) async fn links_are_their_targets<E: Env>(wc: &Wc<E>) {
     assert!(status.problems.is_empty(), "{:?}", status.problems);
 }
 
+/// Where the system makes no links ([`Options::without_links`]), a regular file at a path
+/// where the base has a link is that link, its content the file's bytes: holding the
+/// target it is unchanged, holding another text the link changed its target. The cache
+/// vouches for it as it was read, its directory is found level again, and a commit reads
+/// it back as the link. Where links are made, the same file is a change of kind.
+pub(crate) async fn without_links_a_file_where_the_base_has_a_link_is_the_link<E: Env>(wc: &Wc<E>) {
+    let old = base(&[
+        ("d/f", file(b"data")),
+        ("d/l", link("f")),
+        ("other", link("d/f")),
+        ("plain", file(b"d/f")),
+    ]);
+    wc.write("d/f", b"data");
+    wc.write("d/l", b"f");
+    wc.write("other", b"d/g");
+    wc.write("plain", b"d/f");
+    wc.write("new", b"d/f");
+    let made = wc
+        .status(&old, &ExcludeNothing, &mut StatCache::new())
+        .await;
+    assert_eq!(
+        made.changes,
+        [
+            modified("d/l", link("f"), file(b"f")),
+            added("new", file(b"d/f")),
+            modified("other", link("d/f"), file(b"d/g")),
+        ]
+    );
+
+    let none = Wc {
+        env: wc.env.clone(),
+        root: wc.root.clone(),
+        options: wc.options.clone().without_links().against_head(),
+        wait: wc.wait,
+    };
+    assert!(!none.options.makes_links());
+    assert!(wc.options.makes_links());
+    let expected = [
+        added("new", file(b"d/f")),
+        modified("other", link("d/f"), link("d/g")),
+    ];
+    let mut cache = StatCache::new();
+    let first = none.status(&old, &ExcludeNothing, &mut cache).await;
+    assert_eq!(first.changes, expected);
+    assert!(first.problems.is_empty(), "{:?}", first.problems);
+    // Read again if the entries were not settled yet, then vouched for by the cache, with
+    // `d` level with the base: the same answer, nothing read. So again once the cache was
+    // saved and loaded.
+    none.settle().await;
+    none.status(&old, &ExcludeNothing, &mut cache).await;
+    let saved = wc.at(".urd/stat");
+    wc.mkdir(".urd");
+    for _ in 0..2 {
+        let vouched = none.status(&old, &ExcludeNothing, &mut cache).await;
+        assert_eq!(vouched.changes, expected);
+        assert_eq!(
+            (vouched.stats.read, vouched.stats.level),
+            (0, 1),
+            "{vouched:?}"
+        );
+        cache.save(&wc.env, &saved).await.unwrap();
+        cache = StatCache::load(&wc.env, &saved).await.unwrap();
+        assert!(!cache.is_empty());
+    }
+    // The same cache, where links are made: the kinds are the files' again.
+    let again = wc.status(&old, &ExcludeNothing, &mut cache).await;
+    assert_eq!(again.changes, made.changes);
+
+    let read = |path: &str, expected, links| {
+        let (env, root, path) = (wc.env.clone(), wc.root.clone(), p(path));
+        async move { read_verified(&env, &root, &path, &expected, links).await }
+    };
+    assert_eq!(read("d/l", link("f"), false).await.unwrap(), b"f");
+    assert_eq!(read("other", link("d/g"), false).await.unwrap(), b"d/g");
+    assert_eq!(read("plain", file(b"d/f"), false).await.unwrap(), b"d/f");
+    assert_eq!(read("d/l", file(b"f"), true).await.unwrap(), b"f");
+    for (path, expected) in [
+        ("d/l", link("f")),
+        ("other", link("d/f")),
+        ("other", link("d/g")),
+    ] {
+        assert!(
+            matches!(read(path, expected, true).await, Err(VerifyError::Changed)),
+            "{path}"
+        );
+    }
+    assert!(matches!(
+        read("other", link("d/f"), false).await,
+        Err(VerifyError::Changed)
+    ));
+}
+
 /// The kind of a file comes from its executable bit, or from the base where the system
 /// keeps none.
 pub(crate) async fn the_executable_bit<E: Env>(wc: &Wc<E>) {
@@ -325,7 +417,7 @@ pub(crate) async fn the_cache_saves_reading_once_settled<E: Env>(wc: &Wc<E>) {
 pub(crate) async fn reading_for_a_commit_checks_the_content<E: Env>(wc: &Wc<E>) {
     let read = |path: &str, expected| {
         let (env, root, path) = (wc.env.clone(), wc.root.clone(), p(path));
-        async move { read_verified(&env, &root, &path, &expected).await }
+        async move { read_verified(&env, &root, &path, &expected, true).await }
     };
     wc.write("f", b"one");
     assert_eq!(read("f", file(b"one")).await.unwrap(), b"one");
