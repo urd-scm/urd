@@ -22,6 +22,7 @@
 //! | `intent` | the turnstile of the lock, a lock file of its own: empty, never removed, never renamed; made by the first opening that passes it, as `lock` is |
 //! | `objects/` | the store of objects, a [`SegStore`] |
 //! | `meta/` | the metadata store, a [`LocalMeta`], whose file is `meta.redb`; it holds the records, the index of the store of objects, and the state of the layers above |
+//! | `regions/<id>/` | the store of objects of the region `<id>`, a [`SegStore`]: made by the first put in the region (see [Regions](#regions)) |
 //!
 //! Other programs of Urd may keep files of their own in the directory. This crate ignores
 //! every name it does not own: it never lists, reads or removes them.
@@ -187,8 +188,32 @@
 //! of the metadata store ([`MetaBackend::get_many`]): one blocking work and one read
 //! transaction for all of them, where a read of each would make one of each. The metadata
 //! store takes keys long enough for the prefix and the longest record key. [`Local::meta`] gives it for
-//! everything else; nothing but the records may write under `once/`, and nothing but the
-//! store of objects under `objects/`.
+//! everything else; nothing but the records may write under `once/`, nothing but the store
+//! of objects under `objects/`, and nothing but the stores of the regions under
+//! `regions/`.
+//!
+//! # Regions
+//!
+//! [`Local`] keeps regions ([`ObjectBackend::put_in`] and the rest, see
+//! [`urd_store::Namespace`]). The public namespace is the store of objects in `objects/`,
+//! as it always was: a repository that never puts in a region is the same, byte for byte,
+//! as before regions, and the format mark stays. Each region has a store of objects of its
+//! own, in `regions/<id>/`, whose index lives in the metadata store under the keys that
+//! start with [`REGION_INDEX_PREFIX`], the region's id, then `/`: nothing else may write
+//! there.
+//!
+//! A region's store is made by the first put in it: `regions/` is made, and made durable in
+//! `<dir>`, then the store makes its own directory durable in it. It is opened at the first
+//! call that needs it, under the lock the repository holds, for writing in a repository
+//! open for writing and for reading only in one open for reading; a read of a region whose
+//! store was never made finds nothing, and makes nothing. Every store open is closed at the
+//! close, before the metadata store, as it writes the entries of its index as it closes; a
+//! barrier syncs each before the metadata store commits, as it syncs the public one. After
+//! a crash, a region's store recovers what follows its index's mark when it is next opened
+//! for writing; one opened for reading scans it, and writes nothing.
+//!
+//! An older version of this crate ignores `regions/` and the keys of their indexes, as it
+//! ignores every name it does not own: it sees the public namespace alone.
 //!
 //! # Durability, and errors of the disk
 //!
@@ -215,7 +240,7 @@
 //! [`Local::barrier`] makes everything answered before it durable, in this order:
 //!
 //! 1. the store of objects syncs what it wrote: its segment, and its directory if the
-//!    session made a segment ([`SegStore::sync`]);
+//!    session made a segment ([`SegStore::sync`]); so does the store of each region open;
 //! 2. the index of the store of objects takes the entries of those frames, so that its
 //!    mark is where the barrier is;
 //! 3. the metadata store commits durably, in two phases, every transaction held back and
@@ -262,6 +287,7 @@ mod error;
 mod layout;
 mod lock;
 mod options;
+mod regions;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -273,7 +299,8 @@ use urd_env::{Env, LockKind, LockOf};
 use urd_meta::{Cond, LocalMeta, MetaBackend, Outcome, Txn, Write};
 use urd_segstore::SegStore;
 use urd_store::{
-    ObjectBackend, Put, SetOnce, StoreError, Stored, check_key, check_keys, check_record,
+    Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored, check_key, check_keys,
+    check_namespace, check_record,
 };
 use urd_types::Hash;
 use urd_types::frame::MAX_PAYLOAD_LEN;
@@ -291,12 +318,21 @@ pub use options::{Options, TREE_LEVEL};
 
 use layout::MAX_FOUND;
 use lock::Refused;
+use regions::{Regions, region_failed};
 
 /// What the key of a set-once record starts with in the metadata store.
 pub const RECORD_PREFIX: &[u8] = b"once/";
 
 /// What the keys of the index of the store of objects start with in the metadata store.
 pub const OBJECT_INDEX_PREFIX: &[u8] = b"objects/";
+
+/// What the keys of the indexes of the stores of the regions start with in the metadata
+/// store: the region's id follows, then `/`.
+pub const REGION_INDEX_PREFIX: &[u8] = b"regions/";
+
+/// The name of the directory of the stores of the regions: the store of a region is in the
+/// directory named by its id, in it.
+pub const REGIONS_DIR: &str = "regions";
 
 /// A repository in one directory: see the [crate documentation](crate).
 ///
@@ -333,6 +369,8 @@ type Closed = oneshot::Sender<Result<(), StoreError>>;
 struct Stores<E: Env> {
     objects: SegStore<E>,
     meta: LocalMeta<E>,
+    /// The stores of the regions, opened as calls come.
+    regions: Arc<Regions<E>>,
     /// Whether they defer durability to a barrier.
     defer: bool,
     /// The gate that a put passes while it runs, and that a barrier, or a close, shuts
@@ -346,11 +384,20 @@ struct Stores<E: Env> {
 }
 
 impl<E: Env> Stores<E> {
-    /// The two stores over `objects` and `meta`, opened with `options`.
-    fn of(objects: SegStore<E>, meta: LocalMeta<E>, options: &Options, writing: bool) -> Self {
+    /// The two stores over `objects` and `meta`, of the repository in `dir`, opened with
+    /// `options`.
+    fn of(
+        env: &E,
+        dir: &Path,
+        (objects, meta): (SegStore<E>, LocalMeta<E>),
+        options: &Options,
+        writing: bool,
+    ) -> Self {
+        let regions = Regions::new(env.clone(), dir, options, meta.clone(), writing);
         Self {
             objects,
             meta,
+            regions: Arc::new(regions),
             defer: writing && options.defers(),
             gate: Arc::new(RwLock::new(())),
             options: options.clone(),
@@ -378,7 +425,7 @@ impl<E: Env> Stores<E> {
         let objects_dir = dir.join(OBJECTS_DIR);
         let objects_options = options.objects(&meta).with_defer(options.defers());
         match SegStore::open(env.clone(), &objects_dir, objects_options).await {
-            Ok((objects, _recovery)) => Ok(Self::of(objects, meta, options, true)),
+            Ok((objects, _recovery)) => Ok(Self::of(env, dir, (objects, meta), options, true)),
             Err(error) => {
                 // The error to report is the first one.
                 let _ = meta.close().await;
@@ -410,7 +457,9 @@ impl<E: Env> Stores<E> {
         };
         let objects_dir = dir.join(OBJECTS_DIR);
         match SegStore::open_reading(env.clone(), &objects_dir, options.objects(&meta)).await {
-            Ok((objects, _recovery)) => Ok(Some(Self::of(objects, meta, options, false))),
+            Ok((objects, _recovery)) => {
+                Ok(Some(Self::of(env, dir, (objects, meta), options, false)))
+            }
             Err(error) => {
                 // The error to report is the first one.
                 let _ = meta.close().await;
@@ -444,6 +493,7 @@ impl<E: Env> Stores<E> {
         } else {
             Ok(())
         };
+        self.regions.close().await;
         self.objects.close().await;
         let closed = self.meta.close().await.map_err(meta_failed);
         synced.and(closed)
@@ -479,13 +529,14 @@ impl<E: Env> Stores<E> {
     /// fails, the metadata store is abandoned: what it holds back may name objects that are
     /// not durable, and must never become durable.
     async fn sync_objects(&self) -> Result<(), StoreError> {
-        match self.objects.sync().await {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.meta.abandon();
-                Err(objects_failed(error))
-            }
+        let synced = match self.objects.sync().await {
+            Ok(()) => self.regions.sync().await,
+            Err(error) => Err(objects_failed(error)),
+        };
+        if synced.is_err() {
+            self.meta.abandon();
         }
+        synced
     }
 }
 
@@ -645,6 +696,7 @@ impl<E: Env> Local<E> {
             error,
         };
         let stores = Stores::open(env, dir, options, false).await?;
+        stores.regions.close().await;
         stores.objects.close().await;
         // A metadata store that the disk stopped, as the entries the store of objects writes
         // as it closes may, closes as a crash would: still to repair, and its close answers
@@ -734,7 +786,8 @@ impl<E: Env> Local<E> {
 
     /// The metadata store, for the state that is not a set-once record: references,
     /// workspaces, logs. Nothing may write under [`RECORD_PREFIX`], where the records live,
-    /// nor under [`OBJECT_INDEX_PREFIX`], where the index of the objects lives.
+    /// nor under [`OBJECT_INDEX_PREFIX`] and [`REGION_INDEX_PREFIX`], where the indexes of
+    /// the objects live.
     ///
     /// It fails every call once the repository is closed.
     pub fn meta(&self) -> &(impl MetaBackend + use<E>) {
@@ -873,14 +926,29 @@ impl<E: Env> Local<E> {
     /// answers once it is durable there.
     async fn put_object(
         &self,
+        ns: &Namespace,
         ty: ObjectType,
         id: Hash,
         bytes: Vec<u8>,
         frame: Option<Vec<u8>>,
     ) -> Result<Put, StoreError> {
         check_length(ty, id, &bytes)?;
+        check_namespace(ns, ty, id)?;
         self.check_writable()?;
         let stores = &self.inner.stores;
+        let region = match ns {
+            Namespace::Public => None,
+            Namespace::Region(region) => {
+                let store = stores.regions.store(region, true).await?;
+                // A store made on demand is there once made.
+                store.map(|store| (region, store))
+            }
+        };
+        let objects = region.as_ref().map_or(&stores.objects, |(_, store)| store);
+        let failed = |error| match &region {
+            None => objects_failed(error),
+            Some((region, _)) => region_failed(region, error),
+        };
         // In a repository that defers, a put waits for a barrier under way: an object
         // answered after the barrier synced the objects could be named by a transaction it
         // then makes durable.
@@ -893,8 +961,8 @@ impl<E: Env> Local<E> {
         };
         putting.passed();
         let put = match frame {
-            Some(frame) => stores.objects.put_frame(id, ty.tag(), &bytes, frame).await,
-            None => stores.objects.put(id, ty.tag(), &bytes).await,
+            Some(frame) => objects.put_frame(id, ty.tag(), &bytes, frame).await,
+            None => objects.put(id, ty.tag(), &bytes).await,
         };
         match put {
             Ok(urd_segstore::Put::Stored) => Ok(Put::Stored),
@@ -908,7 +976,54 @@ impl<E: Env> Local<E> {
                 id,
                 len: bytes.len(),
             }),
-            Err(error) => Err(objects_failed(error)),
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    /// The store of objects of `ns`, and how its failures read: `None` for a region whose
+    /// store was never made, which holds nothing.
+    async fn objects_of(&self, ns: &Namespace) -> Result<Option<Objects<E>>, StoreError> {
+        self.check_open()?;
+        match ns {
+            Namespace::Public => Ok(Some(Objects {
+                store: self.inner.stores.objects.clone(),
+                region: None,
+            })),
+            Namespace::Region(region) => {
+                let store = self.inner.stores.regions.store(region, false).await?;
+                Ok(store.map(|store| Objects {
+                    store,
+                    region: Some(region.clone()),
+                }))
+            }
+        }
+    }
+
+    /// The object `id` of `objects`.
+    async fn get_from(objects: &Objects<E>, id: Hash) -> Result<Option<Stored>, StoreError> {
+        match objects.store.get(id).await {
+            Ok(None) => Ok(None),
+            Ok(Some(urd_segstore::Stored { tag, bytes })) => match ObjectType::from_tag(tag) {
+                Some(ty) => Ok(Some(Stored { ty, bytes })),
+                None => Err(StoreError::failed(CallError::UnknownTag { id, tag })),
+            },
+            Err(error) => Err(objects.failed(error)),
+        }
+    }
+}
+
+/// A store of objects of a repository, the public one or a region's.
+struct Objects<E: Env> {
+    store: SegStore<E>,
+    region: Option<RegionId>,
+}
+
+impl<E: Env> Objects<E> {
+    /// The failure of the store.
+    fn failed(&self, error: urd_segstore::StoreError) -> StoreError {
+        match &self.region {
+            None => objects_failed(error),
+            Some(region) => region_failed(region, error),
         }
     }
 }
@@ -917,7 +1032,8 @@ impl<E: Env> ObjectBackend for Local<E> {
     /// Checks the length of the object, then stores it in the store of objects, which
     /// checks its id before anything reaches the disk, and answers once it is durable there.
     async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
-        self.put_object(ty, id, bytes, None).await
+        self.put_object(Namespace::PUBLIC, ty, id, bytes, None)
+            .await
     }
 
     /// As a put, but the store of objects keeps `frame` as it came if it is a compressed
@@ -929,7 +1045,8 @@ impl<E: Env> ObjectBackend for Local<E> {
         bytes: Vec<u8>,
         frame: Vec<u8>,
     ) -> Result<Put, StoreError> {
-        self.put_object(ty, id, bytes, Some(frame)).await
+        self.put_object(Namespace::PUBLIC, ty, id, bytes, Some(frame))
+            .await
     }
 
     async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
@@ -941,6 +1058,61 @@ impl<E: Env> ObjectBackend for Local<E> {
                 None => Err(StoreError::failed(CallError::UnknownTag { id, tag })),
             },
             Err(error) => Err(objects_failed(error)),
+        }
+    }
+
+    /// In a region, its store, made if it was not.
+    async fn put_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        self.put_object(ns, ty, id, bytes, None).await
+    }
+
+    /// In a region, its store, made if it was not, which may keep the frame as it came.
+    async fn put_frame_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+        frame: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        self.put_object(ns, ty, id, bytes, Some(frame)).await
+    }
+
+    /// In a region whose store was never made, nothing.
+    async fn get_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Stored>, StoreError> {
+        match self.objects_of(ns).await? {
+            Some(objects) => Self::get_from(&objects, id).await,
+            None => Ok(None),
+        }
+    }
+
+    /// In a region whose store was never made, nothing.
+    async fn frame_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        match self.objects_of(ns).await? {
+            Some(objects) => objects
+                .store
+                .frame(id)
+                .await
+                .map_err(|error| objects.failed(error)),
+            None => Ok(None),
+        }
+    }
+
+    /// In a region whose store was never made, nothing.
+    async fn has_in(&self, ns: &Namespace, id: Hash) -> Result<bool, StoreError> {
+        match self.objects_of(ns).await? {
+            Some(objects) => objects
+                .store
+                .contains(id)
+                .await
+                .map_err(|error| objects.failed(error)),
+            None => Ok(false),
         }
     }
 

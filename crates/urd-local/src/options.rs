@@ -106,7 +106,17 @@ impl Options {
     /// The options of the store of objects, whose index is kept in `meta`: the nodes of
     /// trees compressed at [`TREE_LEVEL`], the rest at the store's default level.
     pub(crate) fn objects(&self, meta: &impl MetaBackend) -> urd_segstore::Options {
-        let index = Index::new(meta.clone(), OBJECT_INDEX_PREFIX);
+        self.objects_of(meta, OBJECT_INDEX_PREFIX)
+    }
+
+    /// The options of a store of objects whose index is kept in `meta` under `prefix`: the
+    /// public store's, or a region's.
+    pub(crate) fn objects_of(
+        &self,
+        meta: &impl MetaBackend,
+        prefix: &[u8],
+    ) -> urd_segstore::Options {
+        let index = Index::new(meta.clone(), prefix);
         let options = urd_segstore::Options::default()
             .with_segment_size(self.segment_size)
             .with_index(index)

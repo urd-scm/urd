@@ -43,6 +43,7 @@ fn the_repository_keeps_its_promises_under_the_nemesis() {
         // 10 shared holds taken beside another.
         assert!(
             stats.objects > 30
+                && stats.region_objects > 3
                 && stats.records > 15
                 && stats.conflicts > 2
                 && stats.checks > 3
@@ -98,7 +99,11 @@ fn a_repository_that_defers_keeps_its_promises_under_the_nemesis() {
         );
         let stats = &outcome.stats;
         assert!(
-            stats.objects > 30 && stats.records > 15 && stats.checks > 3 && stats.power_cuts > 3,
+            stats.objects > 30
+                && stats.region_objects > 3
+                && stats.records > 15
+                && stats.checks > 3
+                && stats.power_cuts > 3,
             "seed {seed}: the trial did too little: {stats:?}"
         );
         total += stats;

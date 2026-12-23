@@ -180,6 +180,14 @@ pub enum CallError {
     Objects(urd_segstore::StoreError),
     /// The metadata store failed: its disk, or it stopped after an earlier error.
     Meta(MetaError),
+    /// The store of objects of a region failed, or did not open: its disk, damage it found,
+    /// or it stopped after an earlier error of its disk.
+    Region {
+        /// The region.
+        region: urd_store::RegionId,
+        /// Why.
+        error: urd_segstore::StoreError,
+    },
     /// The store of objects returned an object whose tag is no type's: damage.
     UnknownTag {
         /// The object asked for.
@@ -202,6 +210,9 @@ impl fmt::Display for CallError {
             Self::ReadOnly => f.write_str("the repository was opened for reading only"),
             Self::Objects(error) => write!(f, "the store of objects failed: {error}"),
             Self::Meta(error) => write!(f, "the metadata store failed: {error}"),
+            Self::Region { region, error } => {
+                write!(f, "the store of objects of region {region} failed: {error}")
+            }
             Self::UnknownTag { id, tag } => write!(
                 f,
                 "object {id} is stored with the tag {tag:#04x}, which is no type's: the store \
@@ -219,7 +230,7 @@ impl fmt::Display for CallError {
 impl Error for CallError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Objects(error) => Some(error),
+            Self::Objects(error) | Self::Region { error, .. } => Some(error),
             Self::Meta(error) => Some(error),
             _ => None,
         }

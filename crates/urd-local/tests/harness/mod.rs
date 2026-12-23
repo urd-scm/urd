@@ -30,6 +30,10 @@
 //! `URD_LOCAL_DIR_SYNC` says what a sync of a directory makes durable on the simulated
 //! disk: `journal` (the default) or `own` (see [`DirSync`]).
 //!
+//! Some objects live in the namespace of a region (see [`space`]): their puts make and write
+//! the stores of the regions, and they are checked in their namespace, and absent from the
+//! public one, as the others are in theirs.
+//!
 //! **The setup that defers durability** ([`Setup::Deferred`]) opens the repository to defer
 //! it, and runs beside the clients a task that makes a barrier at moments the seed chooses.
 //! What a session's answers and reads show is acknowledged only once a barrier, or the
@@ -55,7 +59,7 @@ use urd_env::sim::{
 use urd_env::{Env, Fs};
 use urd_local::{Bug, CallError, Local, OpenError, Options};
 use urd_meta::MetaError;
-use urd_store::{MemObjects, ObjectBackend, SetOnce, StoreError, Stored};
+use urd_store::{MemObjects, Namespace, ObjectBackend, RegionId, SetOnce, StoreError, Stored};
 use urd_types::Hash;
 use urd_types::object::ObjectType;
 
@@ -116,6 +120,24 @@ fn object(n: u64) -> (ObjectType, Hash, Vec<u8>) {
     (ty, ty.hash(&bytes), bytes)
 }
 
+/// The namespace of object `n`: contents and chunks of one number in four are in a region,
+/// of two, the others public.
+fn space(n: u64) -> Namespace {
+    let (ty, _, _) = object(n);
+    let region = match n % 8 {
+        1 => "r",
+        5 => "s.2",
+        _ => return Namespace::Public,
+    };
+    if !matches!(ty, ObjectType::Content | ObjectType::Chunk) {
+        return Namespace::Public;
+    }
+    match RegionId::new(region) {
+        Ok(region) => Namespace::Region(region),
+        Err(error) => unreachable!("{region:?} is a region's id: {error}"),
+    }
+}
+
 fn key(k: u64) -> Vec<u8> {
     format!("k/{k}").into_bytes()
 }
@@ -147,6 +169,8 @@ pub(crate) struct TrialOutcome {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Stats {
     pub(crate) objects: usize,
+    /// Of them, those put in a region.
+    pub(crate) region_objects: usize,
     pub(crate) records: usize,
     pub(crate) conflicts: usize,
     pub(crate) reads: usize,
@@ -173,6 +197,7 @@ impl std::ops::AddAssign<&Stats> for Stats {
         self.barriers += other.barriers;
         self.links += other.links;
         self.objects += other.objects;
+        self.region_objects += other.region_objects;
         self.records += other.records;
         self.conflicts += other.conflicts;
         self.reads += other.reads;
@@ -276,7 +301,7 @@ impl Record {
     fn acknowledge_object(&mut self, n: u64) {
         let (ty, id, bytes) = object(n);
         if self.objects.insert(id, n).is_none()
-            && let Err(error) = now(self.model.put(ty, id, bytes))
+            && let Err(error) = now(self.model.put_in(&space(n), ty, id, bytes))
         {
             self.violation(format!("the model refused object {n}: {error}"));
         }
@@ -388,7 +413,7 @@ fn by_the_disk(error: &StoreError) -> bool {
         return false;
     };
     match cause.downcast_ref::<CallError>() {
-        Some(CallError::Objects(error)) => matches!(
+        Some(CallError::Objects(error) | CallError::Region { error, .. }) => matches!(
             error,
             urd_segstore::StoreError::Io(_) | urd_segstore::StoreError::Poisoned(_)
         ),
@@ -859,8 +884,9 @@ async fn check(local: &Local<SimEnv>, record: &Shared) -> bool {
     let read = if last { objects.len() } else { 2 * CLIENTS };
     for (i, (n, id)) in objects.into_iter().enumerate() {
         let (ty, _, bytes) = object(n);
+        let ns = space(n);
         let got = if i < read {
-            match local.get(id).await {
+            match local.get_in(&ns, id).await {
                 Ok(Some(found)) if found.ty == ty && found.bytes == bytes => Ok(true),
                 Ok(Some(found)) => Err(format!("a {:?} of {} bytes", found.ty, found.bytes.len())),
                 Ok(None) => Ok(false),
@@ -870,12 +896,22 @@ async fn check(local: &Local<SimEnv>, record: &Shared) -> bool {
         } else {
             Ok(true)
         };
-        match (got, local.has(id).await) {
+        match (got, local.has_in(&ns, id).await) {
             (Ok(true), Ok(true)) => {}
             (_, Err(error)) if by_the_disk(&error) => return false,
             (got, has) => lock(record).violation(format!(
-                "after opening: acknowledged object {n}: got {got:?}, has {has:?}"
+                "after opening: acknowledged object {n} in {ns}: got {got:?}, has {has:?}"
             )),
+        }
+        // An object of a region is in its region alone.
+        if !ns.is_public() {
+            match local.has(id).await {
+                Ok(false) => {}
+                Err(error) if by_the_disk(&error) => return false,
+                other => lock(record).violation(format!(
+                    "after opening: object {n} of {ns} is public too: {other:?}"
+                )),
+            }
         }
     }
     for key in keys {
@@ -921,7 +957,7 @@ async fn check_link(local: &Local<SimEnv>, record: &Shared, key: &[u8], value: &
         lock(record).violation(format!("the link to object {n} holds {value:?}"));
         return true;
     }
-    match local.get(id).await {
+    match local.get_in(&space(n), id).await {
         Ok(Some(found)) if found == (Stored { ty, bytes }) => {
             lock(record).stats.links += 1;
             true
@@ -993,10 +1029,12 @@ fn failed(record: &Shared, what: &str, error: &StoreError) -> bool {
 
 async fn put(local: &Local<SimEnv>, record: &Shared, n: u64) -> bool {
     let (ty, id, bytes) = object(n);
-    match local.put(ty, id, bytes).await {
+    let ns = space(n);
+    match local.put_in(&ns, ty, id, bytes).await {
         Ok(_) => {
             let mut record = lock(record);
             record.stats.objects += 1;
+            record.stats.region_objects += usize::from(!ns.is_public());
             record.note_object(n);
             true
         }
@@ -1032,7 +1070,7 @@ async fn get(local: &Local<SimEnv>, record: &Shared, n: u64) -> bool {
         let record = lock(record);
         record.objects.contains_key(&id) || record.held_objects.contains(&id)
     };
-    match local.get(id).await {
+    match local.get_in(&space(n), id).await {
         Ok(Some(found)) if found == (Stored { ty, bytes }) => {
             lock(record).note_object(n);
             true
