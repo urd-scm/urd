@@ -26,7 +26,9 @@ use common::{Running, folder_with, raw, run, write_file};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use urd_engine::{RefName, RepoApi};
 use urd_env::{Env, Net, RealEnv};
+use urd_rpc::RemoteClient;
 use urdd::{Config, Options, ServeError, Server, Tls};
 
 /// The file `name` of the fixtures.
@@ -130,6 +132,53 @@ fn a_server_with_a_certificate_serves_over_tls() {
         )
         .await;
         assert!(!plain.contains("200"), "{plain}");
+        server.stop().await;
+    });
+}
+
+/// The fixtures' authority, as roots of trust.
+fn fixture_roots() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    let ca = std::fs::read(fixture("ca.pem")).unwrap();
+    for cert in CertificateDer::pem_slice_iter(&ca) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    roots
+}
+
+#[test]
+fn a_client_of_an_https_url_calls_the_server_once_its_certificate_checks() {
+    run(async {
+        let (_scratch, dir) = folder().await;
+        let server = Running::start(&dir).await;
+        let env = RealEnv::new();
+        let main = RefName::new("main").unwrap();
+        for host in ["localhost", "127.0.0.1"] {
+            let url = format!("https://{host}:{}/mono", server.port);
+            let client = RemoteClient::with_roots(&env, &url, fixture_roots())
+                .unwrap()
+                .with_token(&server.token);
+            assert_eq!(client.reference(&main).await.unwrap(), None, "{url}");
+            assert_eq!(client.has_contents(&[]).await.unwrap(), Vec::<bool>::new());
+        }
+        // An authority it does not trust: no call gets through, and the failure says why.
+        let url = format!("https://localhost:{}/mono", server.port);
+        let untrusting = RemoteClient::with_roots(&env, &url, rustls::RootCertStore::empty())
+            .unwrap()
+            .with_timeout(Duration::from_secs(10))
+            .with_token(&server.token);
+        match untrusting.reference(&main).await {
+            Err(urd_engine::Error::Transport(transport)) => {
+                assert!(transport.detail.contains("certificate"), "{transport:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Plain http to a server of TLS gets nothing either.
+        let plain = server
+            .bare_client("mono")
+            .with_timeout(Duration::from_secs(10))
+            .with_token(&server.token);
+        assert!(plain.reference(&main).await.is_err());
         server.stop().await;
     });
 }
