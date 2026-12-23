@@ -31,6 +31,10 @@ const VIEW: &[&str] = &["urd/view/v1/view.proto"];
 /// with the others.
 const OBJECTS: &[&str] = &["urd/objects/v1/objects.proto"];
 
+/// The definitions of the watch of refs: a package of its own, which shares no message with
+/// the others.
+const WATCH: &[&str] = &["urd/watch/v1/watch.proto"];
+
 /// The definitions of the errors. They are never a call's message, so they are generated
 /// without the borrowed views and the JSON encoding the service needs: a Connect error
 /// carries its detail as protobuf bytes, whatever the encoding of the call. Their code goes
@@ -46,12 +50,16 @@ const VIEW_FILE: &str = "urd.view.v1.rs";
 /// The file the generation of the objects' package writes.
 const OBJECTS_FILE: &str = "urd.objects.v1.rs";
 
+/// The file the generation of the watch's package writes.
+const WATCH_FILE: &str = "urd.watch.v1.rs";
+
 /// The generated files kept in the source tree, and the definitions each is generated from.
 const KEPT: &[(&str, &[&str])] = &[
     ("repo.rs", SERVICE),
     ("error.rs", ERRORS),
     ("view.rs", VIEW),
     ("objects.rs", OBJECTS),
+    ("watch.rs", WATCH),
 ];
 
 /// The descriptors of every definition, written into `out`.
@@ -62,6 +70,7 @@ fn descriptors(out: &Path) -> PathBuf {
         .chain(ERRORS)
         .chain(VIEW)
         .chain(OBJECTS)
+        .chain(WATCH)
         .copied()
         .collect();
     let descriptors = protox::Compiler::new([root.join("proto")])
@@ -135,6 +144,7 @@ fn the_generated_code_is_that_of_the_definitions() {
         generate_errors(&set, &out.join("errors")),
         generate_service(&set, VIEW, &out.join("view"), VIEW_FILE),
         generate_service(&set, OBJECTS, &out.join("objects"), OBJECTS_FILE),
+        generate_service(&set, WATCH, &out.join("watch"), WATCH_FILE),
     ];
     let generated = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("src")
