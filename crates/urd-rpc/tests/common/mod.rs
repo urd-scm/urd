@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use urd_engine::{Engine, Initialised, RepoApi};
 use urd_env::{EntryKind, Env, Fs, Listener, Net, RealEnv};
 use urd_meta::{KeyRange, MemMeta, MetaBackend};
-use urd_rpc::{ObjectStore, RemoteClient, Resolve};
+use urd_rpc::{ObjectStore, RefFeed, RemoteClient, Resolve};
 use urd_store::{MemObjects, ObjectBackend};
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId};
@@ -138,9 +138,10 @@ impl Server {
     }
 }
 
-/// Repositories by name, each with its store of objects, for the service of objects.
+/// Repositories by name, each with its store of objects, for the service of objects, and
+/// the feed of its refs, for the watch of refs.
 pub struct Stores<A> {
-    repos: BTreeMap<String, (Arc<A>, ObjectStore)>,
+    repos: BTreeMap<String, (Arc<A>, ObjectStore, RefFeed)>,
 }
 
 impl<A> Stores<A> {
@@ -148,9 +149,19 @@ impl<A> Stores<A> {
         Self {
             repos: repos
                 .into_iter()
-                .map(|(name, repo, store)| (name.to_owned(), (repo, ObjectStore::new(store))))
+                .map(|(name, repo, store)| {
+                    (
+                        name.to_owned(),
+                        (repo, ObjectStore::new(store), RefFeed::new()),
+                    )
+                })
                 .collect(),
         }
+    }
+
+    /// The feed of the refs of the repository `name`.
+    pub fn feed(&self, name: &str) -> RefFeed {
+        self.repos[name].2.clone()
     }
 }
 
@@ -158,11 +169,15 @@ impl<A: RepoApi + 'static> Resolve for Stores<A> {
     type Repo = A;
 
     fn resolve(&self, name: &str) -> Option<Arc<A>> {
-        self.repos.get(name).map(|(repo, _)| Arc::clone(repo))
+        self.repos.get(name).map(|(repo, _, _)| Arc::clone(repo))
     }
 
     fn objects(&self, name: &str) -> Option<ObjectStore> {
-        self.repos.get(name).map(|(_, store)| store.clone())
+        self.repos.get(name).map(|(_, store, _)| store.clone())
+    }
+
+    fn ref_feed(&self, name: &str) -> Option<RefFeed> {
+        self.repos.get(name).map(|(_, _, feed)| feed.clone())
     }
 }
 
