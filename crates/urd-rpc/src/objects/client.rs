@@ -451,8 +451,9 @@ impl Answer {
     }
 
     /// Whether the server refused to go on because the answer would hold too many
-    /// objects: past [`MAX_EXPANDED`](super::MAX_EXPANDED), for an expansion.
-    pub(crate) fn exhausted(&self) -> bool {
+    /// objects: past [`MAX_EXPANDED`](super::MAX_EXPANDED), for an expansion, after which
+    /// the trees are to be read level by level.
+    pub fn exhausted(&self) -> bool {
         self.exhausted
     }
 

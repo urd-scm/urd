@@ -33,7 +33,6 @@ const FORWARD: RefRules = RefRules {
 
 /// A repository `mono` served with the feed of its refs.
 struct Watched {
-    env: RealEnv,
     server: Server,
     feed: RefFeed,
     client: RemoteClient,
@@ -48,7 +47,6 @@ impl Watched {
         let server = Server::with_router(&env, urd_rpc::router(stores)).await;
         let client = server.client(&env, "mono");
         Self {
-            env,
             server,
             feed,
             client,
@@ -124,7 +122,7 @@ fn a_watch_gives_the_heads_then_every_move_in_order() {
         );
         let mut head = first;
         let mut version = main.version;
-        let mut moves = Vec::new();
+        let mut expected = Vec::new();
         for n in 2..20 {
             let next = watched.known(Some(head), n).await;
             let moved = watched
@@ -132,7 +130,7 @@ fn a_watch_gives_the_heads_then_every_move_in_order() {
                 .move_ref(&name("main"), next, version)
                 .await
                 .unwrap();
-            moves.push(moved);
+            expected.push(moved);
             (head, version) = (next, moved.version);
         }
         let made = watched
@@ -142,17 +140,17 @@ fn a_watch_gives_the_heads_then_every_move_in_order() {
             .unwrap();
         // Every move of `main`, in order: the watch of `main` alone never gives `late`.
         let mut seen = Vec::new();
-        while seen.len() < moves.len() {
+        while seen.len() < expected.len() {
             for (moved, now) in next_move(&mut one).await.refs {
                 assert_eq!(moved, name("main"));
                 seen.push(now.unwrap());
             }
         }
-        assert_eq!(seen, moves);
+        assert_eq!(seen, expected);
         // The watch of every ref may join the moves of a ref it was slow to send: never
         // out of order, and the last one is there.
         let mut last = BTreeMap::new();
-        while last.get(&name("late")) != Some(&made) || last.get(&name("main")) != moves.last() {
+        while last.get(&name("late")) != Some(&made) || last.get(&name("main")) != expected.last() {
             for (moved, now) in next_move(&mut all).await.refs {
                 let now = now.unwrap();
                 if let Some(before) = last.insert(moved, now) {
@@ -187,7 +185,13 @@ fn a_watch_of_a_ref_that_does_not_exist_gives_it_once_made() {
 
 #[test]
 fn a_watcher_too_slow_to_keep_up_is_ended_with_resource_exhausted() {
-    run(async {
+    // On one thread, the server takes no move while the feed is told them: the watcher is
+    // behind by all of them, whatever the speed of the machine.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
         let watched = Watched::start().await;
         let first = watched.known(None, 1).await;
         let made = watched
@@ -198,7 +202,7 @@ fn a_watcher_too_slow_to_keep_up_is_ended_with_resource_exhausted() {
         let mut watch = watched.client.watch_refs(&[]).await.unwrap();
         heads(&mut watch).await;
         // Moves the watcher does not read, past what is kept for it, told to the feed as
-        // the server would: the watch must end, not lose them.
+        // the server would, with no pause between them: the watch must end, not lose them.
         let mut now = made;
         for _ in 0..(MOVES_BEHIND * 8) {
             now.version += 1;
@@ -238,7 +242,7 @@ fn a_silent_watch_gets_a_beat() {
         let start = tokio::time::Instant::now();
         let beat = watch.next().await.unwrap().unwrap();
         assert!(beat.refs.is_empty() && !beat.current);
-        assert!(start.elapsed() >= urd_rpc::WATCH_BEAT - Duration::from_secs(1));
+        assert!(start.elapsed() + Duration::from_secs(1) >= urd_rpc::WATCH_BEAT);
         drop(watch);
         watched.server.stop().await;
     });
@@ -280,7 +284,6 @@ fn a_server_without_a_feed_serves_no_watch() {
             ),
             "{error:?}"
         );
-        drop(env);
         server.stop().await;
     });
 }
@@ -301,7 +304,6 @@ fn a_bad_watch_is_refused() {
             matches!(error, Error::Refused(_) | Error::Transport(_)),
             "{error:?}"
         );
-        drop(watched.env);
         watched.server.stop().await;
     });
 }

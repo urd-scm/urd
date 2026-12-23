@@ -62,34 +62,7 @@ impl<R: Resolve> po::Objects for Handlers<R> {
     ) -> ServiceResult<ServiceStream<po::Frames>> {
         let store = self.objects(&ctx)?;
         let root = wire::hash(request.root, "root")?;
-        let depth = request.depth;
-        let up_to = request.contents_up_to;
-        // The root is read before the answer starts, so that a root that is no tree is
-        // refused as the call's error.
-        let first = store.frame(root).await.map_err(store_failed)?;
-        if let Some(frame) = &first {
-            let tag = frame::decode(frame)
-                .map_err(|error| corrupt(root, &error))?
-                .0
-                .tag;
-            if tag != ObjectType::Tree.tag() {
-                return Err(ConnectError::invalid_argument(format!(
-                    "{root} is not a tree: only a tree expands"
-                )));
-            }
-        }
-        let expansion = Expansion {
-            store,
-            depth,
-            up_to,
-            level: 0,
-            current: VecDeque::new(),
-            next: VecDeque::new(),
-            seen: BTreeSet::from([root]),
-            reads: FuturesOrdered::new(),
-        };
-        let reads = Box::pin(expansion.reads_from(root, first));
-        Response::ok(Box::pin(parts_or_failure(reads)) as ServiceStream<po::Frames>)
+        expanded(store, root, request.depth, request.contents_up_to).await
     }
 
     async fn has(
@@ -152,6 +125,53 @@ impl<R: Resolve> po::Objects for Handlers<R> {
         }
         Response::ok(po::PutResponse::default())
     }
+}
+
+/// The answer of the service of objects to a call of `Expand` of the tree `root`, read
+/// from `store`: every node of the trees under it, down to `depth` levels of directories
+/// below it (all of them for `None`), with the contents of their files of at most
+/// `contents_up_to` bytes (none for `None`), level by level, in parts; what `store` lacks
+/// is named missing.
+///
+/// For a server of objects of its own ([`router_with_objects`](crate::router_with_objects))
+/// that holds the trees it expands.
+///
+/// # Errors
+///
+/// The call's error, before the answer starts, if `root` is no tree or the store fails to
+/// read it; an error later ends the answer.
+pub async fn expanded(
+    store: ObjectStore,
+    root: Hash,
+    depth: Option<u32>,
+    contents_up_to: Option<u64>,
+) -> ServiceResult<ServiceStream<po::Frames>> {
+    // The root is read before the answer starts, so that a root that is no tree is refused
+    // as the call's error.
+    let first = store.frame(root).await.map_err(store_failed)?;
+    if let Some(frame) = &first {
+        let tag = frame::decode(frame)
+            .map_err(|error| corrupt(root, &error))?
+            .0
+            .tag;
+        if tag != ObjectType::Tree.tag() {
+            return Err(ConnectError::invalid_argument(format!(
+                "{root} is not a tree: only a tree expands"
+            )));
+        }
+    }
+    let expansion = Expansion {
+        store,
+        depth,
+        up_to: contents_up_to,
+        level: 0,
+        current: VecDeque::new(),
+        next: VecDeque::new(),
+        seen: BTreeSet::from([root]),
+        reads: FuturesOrdered::new(),
+    };
+    let reads = Box::pin(expansion.reads_from(root, first));
+    Response::ok(Box::pin(parts_or_failure(reads)) as ServiceStream<po::Frames>)
 }
 
 /// The ids of a call, each once in the order of its first mention, and at most
