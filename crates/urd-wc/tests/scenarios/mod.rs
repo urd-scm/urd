@@ -216,6 +216,8 @@ pub(crate) async fn without_links_a_file_where_the_base_has_a_link_is_the_link<E
         ("other", link("d/f")),
         ("plain", file(b"d/f")),
     ]);
+    // Made first: the cache saved in it later changes nothing of the root's entries.
+    wc.mkdir(".urd");
     wc.write("d/f", b"data");
     wc.write("d/l", b"f");
     wc.write("other", b"d/g");
@@ -255,7 +257,6 @@ pub(crate) async fn without_links_a_file_where_the_base_has_a_link_is_the_link<E
     none.settle().await;
     none.status(&old, &ExcludeNothing, &mut cache).await;
     let saved = wc.at(".urd/stat");
-    wc.mkdir(".urd");
     for _ in 0..2 {
         let vouched = none.status(&old, &ExcludeNothing, &mut cache).await;
         assert_eq!(vouched.changes, expected);
