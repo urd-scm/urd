@@ -120,7 +120,7 @@ pub async fn run<E: Env>(
         .unwrap_or_else(|| PathBuf::from(url.name().rsplit('/').next().unwrap_or(url.name())));
     let top: PathBuf = context.cwd().join(dir).components().collect();
     let location = Location::of_top(top.clone());
-    let client = repo::client(context, &url).await?;
+    let clients = repo::clients(context, &url).await?;
     let env = context.env().clone();
     let (fs, at) = (env.fs().clone(), top.clone());
     let empty = env
@@ -150,7 +150,7 @@ pub async fn run<E: Env>(
         env.clone(),
         location.clone(),
         url.to_string(),
-        client,
+        clients,
         local.clone(),
         Checkout::new(reference.clone()),
     );

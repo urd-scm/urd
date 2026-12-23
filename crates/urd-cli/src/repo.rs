@@ -64,6 +64,7 @@ use crate::config::{self, Remotes};
 use crate::context::Context;
 use crate::failure::{Details, Failure, io_kind};
 use crate::git::IgnoreRules;
+use crate::node::Route;
 use crate::remote::Remote;
 use crate::repository::Location;
 use crate::tokens;
@@ -340,7 +341,7 @@ pub async fn connect<E: Env>(
     let env = context.env();
     let text = remotes.remotes.get(server).map_or("", String::as_str);
     let url = RepoUrl::parse(text)?;
-    let client = client(context, &url).await?;
+    let clients = clients(context, &url).await?;
     let checkout = checkout::read(env, location).await?.ok_or_else(|| {
         let path = checkout::file(location);
         Failure::new(
@@ -356,7 +357,7 @@ pub async fn connect<E: Env>(
         env.clone(),
         location.clone(),
         url.to_string(),
-        client,
+        clients,
         cache,
         checkout,
     ))
@@ -369,16 +370,42 @@ pub async fn connect<E: Env>(
 ///
 /// `invalid-url` if the URL may not be reached; the errors of reading the token.
 pub async fn client<E: Env>(context: &Context<E>, url: &RepoUrl) -> Result<RemoteClient, Failure> {
+    Ok(with_token(context, url).await?.0)
+}
+
+/// The client of the repository at `url`, as [`client`] gives it, and the way to it through
+/// the daemon of the machine with the same token, if one runs: for a command that reads the
+/// repository ([`crate::node`]).
+///
+/// # Errors
+///
+/// As [`client`].
+pub async fn clients<E: Env>(
+    context: &Context<E>,
+    url: &RepoUrl,
+) -> Result<(RemoteClient, Option<Route>), Failure> {
+    let (client, token) = with_token(context, url).await?;
+    let route = crate::node::route(context, url, token.as_ref()).await;
+    Ok((client, route))
+}
+
+/// The client of the repository at `url`, with the token the user keeps for its server, and
+/// that token.
+async fn with_token<E: Env>(
+    context: &Context<E>,
+    url: &RepoUrl,
+) -> Result<(RemoteClient, Option<urd_auth::Token>), Failure> {
     let env = context.env();
     url.check_reachable(context.vars())?;
     let file = tokens::file(context.vars(), context.cwd());
     let token = tokens::token(env, context.vars(), file.as_deref(), url).await?;
     let client = RemoteClient::new(env, &url.to_string())
         .map_err(|error| crate::url::invalid_url(&url.to_string(), &error.to_string()))?;
-    Ok(match &token {
+    let client = match &token {
         Some(token) => client.with_token(token),
         None => client,
-    })
+    };
+    Ok((client, token))
 }
 
 impl<E: Env, M> Opened<E, M> {

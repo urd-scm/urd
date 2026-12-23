@@ -114,6 +114,9 @@ pub enum Command {
     Clone(CloneArgs),
     /// Move the working copy to the newest head of the ref it follows on the server
     Sync,
+    /// Run the daemon of this machine: one cache of objects for all its working copies
+    #[command(after_help = NODE_HELP)]
+    Node,
     /// Print the version of urd
     Version,
     /// Print the help of urd or of a command; with --json, the commands as data
@@ -123,6 +126,34 @@ pub enum Command {
         command: Vec<String>,
     },
 }
+
+/// What the help of `urd node` says after its options.
+const NODE_HELP: &str = "\
+The daemon serves the user who runs it, on a free port of the loopback, from the folder
+named by URD_NODE_DIR, else urd/node in the user's folder of caches: $XDG_CACHE_HOME or
+$HOME/.cache on Linux, $HOME/Library/Caches on macOS, %LOCALAPPDATA% on Windows. Commands
+find it there, and read and fetch through it; with URD_NODE=off, or without a daemon,
+they go to the server. Its cache can be deleted while it is stopped.
+
+To keep it running, as a user service of systemd, in ~/.config/systemd/user/urd-node.service:
+  [Unit]
+  Description=urd node
+  [Service]
+  ExecStart=/usr/local/bin/urd node
+  Restart=on-failure
+  [Install]
+  WantedBy=default.target
+then `systemctl --user enable --now urd-node`.
+
+As an agent of launchd, in ~/Library/LaunchAgents/urd.node.plist:
+  <?xml version=\"1.0\" encoding=\"UTF-8\"?>
+  <plist version=\"1.0\"><dict>
+    <key>Label</key><string>urd.node</string>
+    <key>ProgramArguments</key><array><string>/usr/local/bin/urd</string><string>node</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+  </dict></plist>
+then `launchctl load ~/Library/LaunchAgents/urd.node.plist`.";
 
 /// The arguments of `urd log`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Args)]

@@ -18,6 +18,7 @@ pub mod init;
 pub mod log;
 pub mod login;
 pub mod ls;
+pub mod node;
 pub mod publish;
 pub mod refs;
 pub mod remote;

@@ -228,6 +228,16 @@
 //! [`Context::ignore_rules`]), and nothing is guessed from the system: no login name, no
 //! host name.
 //!
+//! # The daemon of the machine
+//!
+//! `urd node` runs the daemon of the machine: one cache of objects for every working copy
+//! and agent of its user, and the refs of the repositories they read, which their servers
+//! push as they move. A command that reads a repository on a server finds the daemon in its
+//! folder, the one `URD_NODE_DIR` names, else `urd/node` in the user's folder of caches, and
+//! reads and fetches through it; it writes to the server. With `URD_NODE=off`, or without a
+//! daemon, a command goes to the server; a daemon that fails a call leaves the rest of the
+//! command to the server (see [`node`]).
+//!
 //! # Revisions
 //!
 //! A command that takes a changeset reads it in this grammar (see [`revision`]; `urd help
@@ -281,6 +291,7 @@ pub mod failure;
 pub mod git;
 pub mod materialize;
 pub mod names;
+pub mod node;
 pub mod output;
 pub mod patch;
 pub mod progress;
@@ -384,15 +395,20 @@ pub async fn run<E: Env>(
 pub fn wants_threads(args: &[OsString]) -> bool {
     // A command's name is one of its arguments: most lines are told by that alone.
     args.iter().any(|arg| {
-        arg == "import" || arg == "export" || arg == "publish" || arg == "clone" || arg == "sync"
+        arg == "import"
+            || arg == "export"
+            || arg == "publish"
+            || arg == "clone"
+            || arg == "sync"
+            || arg == "node"
     }) && matches!(
         cli::command_path(args).first().map(String::as_str),
-        Some("import" | "export" | "publish" | "clone" | "sync")
+        Some("import" | "export" | "publish" | "clone" | "sync" | "node")
     )
 }
 
 /// Runs one of the commands of remote repositories: `remote`, `login`, `logout`,
-/// `publish`, `clone` and `sync`.
+/// `publish`, `clone` and `sync`; and `node`, the daemon that serves them.
 async fn dispatch_remote<E: Env>(
     command: Command,
     context: &mut Context<E>,
@@ -411,6 +427,7 @@ async fn dispatch_remote<E: Env>(
         Command::Publish(args) => reply(commands::publish::run(&args, context, err).await),
         Command::Clone(args) => reply(commands::clone::run(&args, context, err).await),
         Command::Sync => reply(commands::sync::run(context, err).await),
+        Command::Node => reply(commands::node::run(context, err).await),
         _ => Err(Stop::Failed(Failure::new(
             "not a command of remote repositories",
             None,
@@ -514,7 +531,8 @@ async fn dispatch<E: Env>(
             | Command::Logout { .. }
             | Command::Publish(_)
             | Command::Clone(_)
-            | Command::Sync),
+            | Command::Sync
+            | Command::Node),
         ) => Box::pin(dispatch_remote(command, context, err)).await,
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) if commands::help::is_topic(&command) => {
