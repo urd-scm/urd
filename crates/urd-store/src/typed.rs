@@ -8,7 +8,7 @@ use std::future::Future;
 use urd_types::id::{ContentId, Id};
 use urd_types::object::{Object, ObjectType};
 
-use crate::{ObjectBackend, StoreError};
+use crate::{Namespace, ObjectBackend, StoreError};
 
 /// Typed helpers over any [`ObjectBackend`]: put and get objects as values of their types,
 /// and contents by their [`ContentId`].
@@ -112,20 +112,60 @@ pub trait ObjectBackendExt: ObjectBackend {
         id: ContentId,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
         let id = id.hash();
+        async move { content_of(id, self.get(id).await?) }
+    }
+
+    /// Puts the contents of a file in the namespace `ns`, and returns their id: in the
+    /// public namespace, what [`put_content`](Self::put_content) does.
+    ///
+    /// # Errors
+    ///
+    /// What [`put_in`](ObjectBackend::put_in) returns.
+    fn put_content_in(
+        &self,
+        ns: &Namespace,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<ContentId, StoreError>> + Send {
+        let id = ObjectType::Content.hash(&bytes);
         async move {
-            let Some(stored) = self.get(id).await? else {
-                return Ok(None);
-            };
-            if stored.ty != ObjectType::Content {
-                return Err(StoreError::WrongType {
-                    id,
-                    expected: ObjectType::Content,
-                    found: stored.ty,
-                });
-            }
-            Ok(Some(stored.bytes))
+            self.put_in(ns, ObjectType::Content, id, bytes).await?;
+            Ok(ContentId::from_hash(id))
         }
     }
+
+    /// The contents named `id` in the namespace `ns`, or `None` if the store doesn't hold
+    /// them there: in the public namespace, what [`get_content`](Self::get_content) does.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`get_content`](Self::get_content), and of
+    /// [`get_in`](ObjectBackend::get_in).
+    fn get_content_in(
+        &self,
+        ns: &Namespace,
+        id: ContentId,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
+        let id = id.hash();
+        async move { content_of(id, self.get_in(ns, id).await?) }
+    }
+}
+
+/// The bytes of `stored`, the object `id` asked for as contents.
+fn content_of(
+    id: urd_types::Hash,
+    stored: Option<crate::Stored>,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    if stored.ty != ObjectType::Content {
+        return Err(StoreError::WrongType {
+            id,
+            expected: ObjectType::Content,
+            found: stored.ty,
+        });
+    }
+    Ok(Some(stored.bytes))
 }
 
 impl<B: ObjectBackend> ObjectBackendExt for B {}

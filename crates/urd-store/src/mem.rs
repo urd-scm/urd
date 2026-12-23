@@ -1,4 +1,4 @@
-//! The store in memory: two ordered maps behind a lock.
+//! The store in memory: ordered maps behind a lock.
 //!
 //! It is the **reference model** of [`ObjectBackend`]: when the promises and `MemObjects`
 //! disagree, one of them has a bug. So it is as plain as it can be. Every call takes the
@@ -7,6 +7,10 @@
 //! none), so a plain [`std::sync::Mutex`] does, and every call is atomic. Calls made at
 //! once get the answers they would get one at a time, in the order they took the lock.
 //! Objects are hashed before the lock is taken.
+//!
+//! The objects of the public namespace are in one map, those of each region in a map of its
+//! own: so the public namespace costs what it cost before regions, and a region's objects
+//! are keyed by `(namespace, id)`.
 //!
 //! The maps are ordered, so nothing here depends on a hasher seeded at random.
 
@@ -20,11 +24,12 @@ use urd_types::Hash;
 use urd_types::object::ObjectType;
 
 use crate::{
-    ObjectBackend, Put, SetOnce, StoreError, Stored, check_key, check_keys, check_object,
-    check_record,
+    Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored, check_key, check_keys,
+    check_namespace, check_object, check_record,
 };
 
-/// A store in memory, and the reference model of [`ObjectBackend`].
+/// A store in memory, and the reference model of [`ObjectBackend`]. It keeps regions: each
+/// namespace apart.
 ///
 /// Clones share one store. Nothing is ever freed: it is meant for tests, and for as long
 /// as a test needs it.
@@ -48,14 +53,27 @@ pub struct MemObjects {
 
 #[derive(Default)]
 struct Inner {
+    /// The objects of the public namespace.
     objects: BTreeMap<Hash, Stored>,
+    /// The objects of each region.
+    regions: BTreeMap<RegionId, BTreeMap<Hash, Stored>>,
     records: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl Inner {
+    /// The objects of `ns`, if any were ever put there.
+    fn objects(&self, ns: &Namespace) -> Option<&BTreeMap<Hash, Stored>> {
+        match ns {
+            Namespace::Public => Some(&self.objects),
+            Namespace::Region(region) => self.regions.get(region),
+        }
+    }
 }
 
 /// What a [`MemObjects`] holds, as [`MemObjects::counts`] gives it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// The number of objects.
+    /// The number of objects, in every namespace: an object in two namespaces counts twice.
     pub objects: usize,
     /// Their total length, in bytes.
     pub object_bytes: u64,
@@ -76,9 +94,13 @@ impl MemObjects {
     /// It counts everything each time, so it costs as much as the store is large.
     pub fn counts(&self) -> Counts {
         let inner = self.lock();
+        let all = || std::iter::once(&inner.objects).chain(inner.regions.values());
         Counts {
-            objects: inner.objects.len(),
-            object_bytes: inner.objects.values().map(|o| len(&o.bytes)).sum(),
+            objects: all().map(BTreeMap::len).sum(),
+            object_bytes: all()
+                .flat_map(BTreeMap::values)
+                .map(|o| len(&o.bytes))
+                .sum(),
             records: inner.records.len(),
             record_bytes: inner.records.iter().map(|(k, v)| len(k) + len(v)).sum(),
         }
@@ -137,6 +159,39 @@ impl ObjectBackend for MemObjects {
         ready(check_key(key).map(|()| self.lock().records.get(key).cloned()))
     }
 
+    fn put_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
+        ready(self.put_now_in(ns, ty, id, bytes))
+    }
+
+    fn get_in(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+    ) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
+        let inner = self.lock();
+        ready(Ok(inner
+            .objects(ns)
+            .and_then(|objects| objects.get(&id))
+            .cloned()))
+    }
+
+    fn has_in(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let inner = self.lock();
+        ready(Ok(inner
+            .objects(ns)
+            .is_some_and(|objects| objects.contains_key(&id))))
+    }
+
     /// Every key under one lock.
     fn records(
         &self,
@@ -154,11 +209,38 @@ impl ObjectBackend for MemObjects {
 impl MemObjects {
     fn put_now(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
         check_object(ty, id, &bytes)?;
-        match self.lock().objects.entry(id) {
-            Entry::Occupied(_) => Ok(Put::AlreadyThere),
+        Ok(Self::insert(&mut self.lock().objects, ty, id, bytes))
+    }
+
+    fn put_now_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        let Namespace::Region(region) = ns else {
+            return self.put_now(ty, id, bytes);
+        };
+        check_object(ty, id, &bytes)?;
+        check_namespace(ns, ty, id)?;
+        let mut inner = self.lock();
+        let objects = inner.regions.entry(region.clone()).or_default();
+        Ok(Self::insert(objects, ty, id, bytes))
+    }
+
+    /// Puts the object in `objects`, unless it is there.
+    fn insert(
+        objects: &mut BTreeMap<Hash, Stored>,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> Put {
+        match objects.entry(id) {
+            Entry::Occupied(_) => Put::AlreadyThere,
             Entry::Vacant(entry) => {
                 entry.insert(Stored { ty, bytes });
-                Ok(Put::Stored)
+                Put::Stored
             }
         }
     }

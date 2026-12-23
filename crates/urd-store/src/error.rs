@@ -7,6 +7,8 @@ use std::sync::Arc;
 use urd_types::Hash;
 use urd_types::object::{ObjectError, ObjectType};
 
+use crate::RegionId;
+
 /// Why a store did not do what it was asked.
 ///
 /// The variants fall in two groups, so that a caller can tell "you asked for something
@@ -15,7 +17,8 @@ use urd_types::object::{ObjectError, ObjectType};
 /// - **Refusals**: the call broke a rule of the store ([`WrongId`](Self::WrongId),
 ///   [`ObjectTooLong`](Self::ObjectTooLong), [`InvalidKey`](Self::InvalidKey),
 ///   [`ValueTooLong`](Self::ValueTooLong), [`RecordConflict`](Self::RecordConflict),
-///   [`TooManyKeys`](Self::TooManyKeys)).
+///   [`TooManyKeys`](Self::TooManyKeys), [`NotInRegion`](Self::NotInRegion),
+///   [`NoRegions`](Self::NoRegions)).
 ///   Nothing happened, and asking again gives the same refusal.
 ///   [`is_refusal`](Self::is_refusal) is true for these, and only these.
 /// - **A failure** of the store itself ([`Failed`](Self::Failed)): a disk, a network. The
@@ -71,6 +74,21 @@ pub enum StoreError {
         /// The most one call reads.
         max: usize,
     },
+    /// An object of a type that lives only in the public namespace (anything but the bytes
+    /// of files: see [`Namespace::admits`](crate::Namespace::admits)), put in a region's.
+    NotInRegion {
+        /// The type given.
+        ty: ObjectType,
+        /// The id given.
+        id: Hash,
+        /// The region.
+        region: RegionId,
+    },
+    /// A call in the namespace of a region, to a store that keeps no regions.
+    NoRegions {
+        /// The region.
+        region: RegionId,
+    },
     /// The id names an object of another type than the one asked for.
     WrongType {
         /// The id.
@@ -110,7 +128,9 @@ impl StoreError {
             | Self::InvalidKey { .. }
             | Self::ValueTooLong { .. }
             | Self::RecordConflict { .. }
-            | Self::TooManyKeys { .. } => true,
+            | Self::TooManyKeys { .. }
+            | Self::NotInRegion { .. }
+            | Self::NoRegions { .. } => true,
             Self::WrongType { .. } | Self::Undecodable { .. } | Self::Failed(_) => false,
         }
     }
@@ -147,6 +167,13 @@ impl fmt::Display for StoreError {
             ),
             Self::TooManyKeys { count, max } => {
                 write!(f, "{count} record keys read at once, more than {max}")
+            }
+            Self::NotInRegion { ty, id, region } => write!(
+                f,
+                "{ty:?} {id} put in region {region}: only the bytes of files live in a region"
+            ),
+            Self::NoRegions { region } => {
+                write!(f, "region {region} asked of a store that keeps no regions")
             }
             Self::WrongType {
                 id,

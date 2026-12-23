@@ -6,7 +6,7 @@ use urd_types::Hash;
 use urd_types::frame::{self, Codec, Frame, MAX_PAYLOAD_LEN};
 use urd_types::object::ObjectType;
 
-use crate::StoreError;
+use crate::{Namespace, StoreError};
 
 /// The longest record key, in bytes. A key is 1 to `MAX_KEY_LEN` bytes long.
 pub const MAX_KEY_LEN: usize = 1024;
@@ -74,6 +74,29 @@ pub const MAX_RECORDS_READ: usize = 1024;
 /// 9. **Many tasks may call a store at once, and clones share one store.** The answers to
 ///    calls made at once are those the calls would get one at a time, in some order,
 ///    except for which of several equal writes says `Stored` (promises 3 and 6).
+/// 10. **A store that keeps regions keeps each namespace apart** (see [Namespaces](#namespaces)):
+///     an object put in one namespace is found by [`get_in`](Self::get_in) and
+///     [`has_in`](Self::has_in) in that namespace alone; the same object put in two
+///     namespaces is two copies, and the put of each says [`Put::Stored`]; an object that
+///     lives only in the public namespace, put in a region's, is refused with
+///     [`StoreError::NotInRegion`], and stores nothing. Promises 1 to 5 hold in each
+///     namespace.
+///
+/// # Namespaces
+///
+/// Objects live in a [`Namespace`]: the public one, which [`put`](Self::put),
+/// [`get`](Self::get), [`has`](Self::has) and the rest reach, or the namespace of a region,
+/// which only the methods that take a namespace reach ([`put_in`](Self::put_in),
+/// [`put_frame_in`](Self::put_frame_in), [`get_in`](Self::get_in),
+/// [`frame_in`](Self::frame_in), [`has_in`](Self::has_in)). A region holds the bytes of
+/// files only ([`Namespace::admits`]); records are never in a namespace.
+///
+/// Each method that takes a namespace does in the public namespace exactly what the method
+/// without one does, and by default calls it: so a store, or a wrapper of a store, that
+/// overrides the methods without a namespace keeps its behaviour in the public namespace.
+/// By default, a store keeps no regions: every call in a region's namespace is refused with
+/// [`StoreError::NoRegions`]. A store that keeps regions overrides `put_in`, `get_in` and
+/// `has_in`, and may override `put_frame_in` and `frame_in`, whose defaults call those.
 ///
 /// # Why the futures are `Send`
 ///
@@ -212,6 +235,155 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
             }
             Ok(values)
         }
+    }
+
+    /// Stores the object `bytes` of type `ty`, whose id is `id`, in the namespace `ns`
+    /// (promises 1 to 3, and 10): in the public namespace, what [`put`](Self::put) does.
+    ///
+    /// The default calls `put` in the public namespace, and refuses every region's with
+    /// [`StoreError::NoRegions`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`put`](Self::put); [`StoreError::NotInRegion`] for an object of a type
+    /// that lives only in the public namespace, put in a region's;
+    /// [`StoreError::NoRegions`] if the store keeps no regions.
+    fn put_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
+        let put = match no_regions(ns) {
+            None => Ok(self.put(ty, id, bytes)),
+            Some(refused) => Err(refused),
+        };
+        async move { put?.await }
+    }
+
+    /// Stores the object `bytes` of type `ty`, whose id is `id`, given with `frame`, in the
+    /// namespace `ns`: in the public namespace, what [`put_frame`](Self::put_frame) does.
+    ///
+    /// The default calls `put_frame` in the public namespace, and
+    /// [`put_in`](Self::put_in), without the frame, in a region's.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`put_in`](Self::put_in).
+    fn put_frame_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+        frame: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
+        async move {
+            if ns.is_public() {
+                self.put_frame(ty, id, bytes, frame).await
+            } else {
+                drop(frame);
+                self.put_in(ns, ty, id, bytes).await
+            }
+        }
+    }
+
+    /// The object named `id` in the namespace `ns`, or `None` if the store doesn't hold it
+    /// there (promises 4 and 10): in the public namespace, what [`get`](Self::get) does.
+    ///
+    /// The default calls `get` in the public namespace, and refuses every region's with
+    /// [`StoreError::NoRegions`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`get`](Self::get); [`StoreError::NoRegions`] if the store keeps no
+    /// regions.
+    fn get_in(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+    ) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
+        let get = match no_regions(ns) {
+            None => Ok(self.get(id)),
+            Some(refused) => Err(refused),
+        };
+        async move { get?.await }
+    }
+
+    /// The frame of the object named `id` in the namespace `ns`, or `None` if the store
+    /// doesn't hold it there: in the public namespace, what [`frame`](Self::frame) does.
+    ///
+    /// The default calls `frame` in the public namespace, and reads the object with
+    /// [`get_in`](Self::get_in) in a region's, and gives it in a frame of its own, whole.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`get_in`](Self::get_in).
+    fn frame_in(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
+        async move {
+            if ns.is_public() {
+                return self.frame(id).await;
+            }
+            match self.get_in(ns, id).await? {
+                Some(stored) => whole_frame(id, &stored).map(Some),
+                None => Ok(None),
+            }
+        }
+    }
+
+    /// Whether the store holds the object named `id` in the namespace `ns`: exactly when
+    /// [`get_in`](Self::get_in) would return it (promises 5 and 10). In the public
+    /// namespace, what [`has`](Self::has) does.
+    ///
+    /// The default calls `has` in the public namespace, and refuses every region's with
+    /// [`StoreError::NoRegions`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`has`](Self::has); [`StoreError::NoRegions`] if the store keeps no
+    /// regions.
+    fn has_in(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        let has = match no_regions(ns) {
+            None => Ok(self.has(id)),
+            Some(refused) => Err(refused),
+        };
+        async move { has?.await }
+    }
+}
+
+/// The refusal of a call in `ns` by a store that keeps no regions: `None` in the public
+/// namespace.
+fn no_regions(ns: &Namespace) -> Option<StoreError> {
+    ns.region().map(|region| StoreError::NoRegions {
+        region: region.clone(),
+    })
+}
+
+/// Checks that an object of type `ty`, named `id`, may live in the namespace `ns`, as
+/// promise 10 says: every type in the public namespace, only the bytes of files in a
+/// region's. A store that keeps regions calls it before it stores anything in a region.
+///
+/// # Errors
+///
+/// [`StoreError::NotInRegion`] for an object of a type that lives only in the public
+/// namespace, given in a region's.
+pub fn check_namespace(ns: &Namespace, ty: ObjectType, id: Hash) -> Result<(), StoreError> {
+    match ns.region() {
+        Some(region) if !ns.admits(ty) => Err(StoreError::NotInRegion {
+            ty,
+            id,
+            region: region.clone(),
+        }),
+        _ => Ok(()),
     }
 }
 
