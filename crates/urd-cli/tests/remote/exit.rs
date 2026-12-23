@@ -1,6 +1,6 @@
-//! Two people on one server: a repository with history published, cloned by another, who
-//! commits and moves `main`; the first syncs and has the commit. Over the loopback and in
-//! the simulation.
+//! Two people on one server, their working copies following `main`: a repository with
+//! history published, cloned by another, who commits and moves `main`; the first syncs and
+//! has the commit. Over the loopback and in the simulation.
 
 use std::path::Path;
 
@@ -45,7 +45,7 @@ async fn two_people<E: Env>(env: &E, root: &Path, url: &str, token: &Token, plai
     )
     .await;
     assert_eq!(login.exit, Exit::Ok, "{login:?}");
-    ok(env, &a, &vars, &["publish"]).await;
+    ok(env, &a, &vars, &["publish", "--ref", "main"]).await;
     let log = log.replacen(r#""refs":[]"#, r#""refs":["main"]"#, 1);
     assert_eq!(ok(env, &a, &vars, &["log", "--json"]).await, log);
     assert_eq!(
@@ -57,7 +57,13 @@ async fn two_people<E: Env>(env: &E, root: &Path, url: &str, token: &Token, plai
     assert_eq!(ok(env, &a, &vars, &["status"]).await, "no changes\n");
 
     // A second folder clones it, commits, and moves `main`.
-    ok(env, root, &vars, &["clone", "--materialized", url, "b"]).await;
+    ok(
+        env,
+        root,
+        &vars,
+        &["clone", "--materialized", url, "b", "--ref", "main"],
+    )
+    .await;
     assert_eq!(files(env, &b).await, files(env, &a).await);
     assert_eq!(ok(env, &b, &vars, &["status"]).await, "no changes\n");
     assert_eq!(ok(env, &b, &vars, &["log", "--json"]).await, log);

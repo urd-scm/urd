@@ -133,12 +133,19 @@ fn a_sync_across_histories_that_went_separate_ways_is_refused() {
         let (a, b) = (root.join("a"), root.join("b"));
         made(&env, &a, &vars, &server.url()).await;
         login(&env, &a, &vars, &server.write).await;
-        ok(&env, &a, &vars, &["publish"]).await;
+        ok(&env, &a, &vars, &["publish", "--ref", "main"]).await;
         ok(
             &env,
             &root,
             &vars,
-            &["clone", "--materialized", &server.url(), "b"],
+            &[
+                "clone",
+                "--materialized",
+                &server.url(),
+                "b",
+                "--ref",
+                "main",
+            ],
         )
         .await;
         write(&env, &b.join("README"), b"from b\n").await;

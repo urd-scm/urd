@@ -52,8 +52,13 @@ Commands:
   login    Keep a token for a server, read on standard input, never on the command line
   logout   Forget the token kept for a server
   publish  Send the repository to a server, check it there, then work through the server
-  clone    Make a working copy of a repository on a server, with the files of a ref
-  sync     Move the working copy to the newest head of the ref it follows on the server
+  clone    Make a working copy of a repository on a server, in a workspace of its own
+  sync     Move the working copy to the head of the workspace or the ref it follows on the server
+  ws       Make, list, show or delete workspaces, and read their logs
+  switch   Follow another workspace, or a ref, with the files of its head
+  undo     Put the workspace back where it was before its last move, the files with it
+  restore  Put the workspace back to a version of its log, the files with it
+  promote  Move a ref forward to a changeset that descends from its head
   node     Run the daemon of this machine: one cache of objects for all its working copies
   version  Print the version of urd
   help     Print the help of urd or of a command; with --json, the commands as data
@@ -221,11 +226,21 @@ const LOGIN_NODE: &str = r#"{"name":"login","about":"Keep a token for a server, 
 
 const LOGOUT_NODE: &str = r#"{"name":"logout","about":"Forget the token kept for a server","options":[],"arguments":[{"name":"REMOTE|URL","required":true,"repeats":false,"help":"The server: a remote's name, or a URL of a repository on it"}],"commands":[]}"#;
 
-const PUBLISH_NODE: &str = r#"{"name":"publish","about":"Send the repository to a server, check it there, then work through the server","options":[{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The ref the working copy follows on the server, made at its head if the repository has no ref of that name"}],"arguments":[{"name":"REMOTE","required":false,"repeats":false,"help":"The remote to publish to: the only one if none is named"}],"commands":[]}"#;
+const PUBLISH_NODE: &str = r#"{"name":"publish","about":"Send the repository to a server, check it there, then work through the server","options":[{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this ref on the server instead of a workspace, made at the head if the repository has no ref of that name"},{"long":"workspace","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this workspace on the server, made at the head if it is not there, instead of one of the user's own"}],"arguments":[{"name":"REMOTE","required":false,"repeats":false,"help":"The remote to publish to: the only one if none is named"}],"commands":[]}"#;
 
-const CLONE_NODE: &str = r#"{"name":"clone","about":"Make a working copy of a repository on a server, with the files of a ref","options":[{"long":"materialized","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Write the files of the ref in the working copy (the only kind of clone there is)"},{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The ref the working copy follows"}],"arguments":[{"name":"URL","required":true,"repeats":false,"help":"The repository's URL, as in `https://host/name`"},{"name":"DIR","required":false,"repeats":false,"help":"The top of the working copy: the last name of the URL if none is given"}],"commands":[]}"#;
+const CLONE_NODE: &str = r#"{"name":"clone","about":"Make a working copy of a repository on a server, in a workspace of its own","options":[{"long":"materialized","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Write the files of the head in the working copy (the only kind of clone there is)"},{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this ref instead of a workspace"},{"long":"workspace","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this workspace, which must be there, instead of one of the user's own made at the head of `main`"}],"arguments":[{"name":"URL","required":true,"repeats":false,"help":"The repository's URL, as in `https://host/name`"},{"name":"DIR","required":false,"repeats":false,"help":"The top of the working copy: the last name of the URL if none is given"}],"commands":[]}"#;
 
-const SYNC_NODE: &str = r#"{"name":"sync","about":"Move the working copy to the newest head of the ref it follows on the server","options":[],"arguments":[],"commands":[]}"#;
+const SYNC_NODE: &str = r#"{"name":"sync","about":"Move the working copy to the head of the workspace or the ref it follows on the server","options":[],"arguments":[],"commands":[]}"#;
+
+const WS_NODE: &str = r#"{"name":"ws","about":"Make, list, show or delete workspaces, and read their logs","options":[],"arguments":[],"commands":[{"name":"new","about":"Make a workspace, the user's own, at a changeset: @ if none is given","options":[{"long":"from","short":null,"value":"REVISION","required":false,"repeats":false,"global":false,"help":"The changeset it starts at"}],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The workspace's name: lowercase letters, digits, `.`, `_` and `-`"}],"commands":[]},{"name":"list","about":"List the workspaces, each with its owner and its head","options":[{"long":"mine","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"List the user's own only"},{"long":"after","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"List the workspaces after this name only"},{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"List at most N workspaces"}],"arguments":[],"commands":[]},{"name":"show","about":"Show a workspace: the one the working copy follows if none is named","options":[],"arguments":[{"name":"NAME","required":false,"repeats":false,"help":"The workspace"}],"commands":[]},{"name":"log","about":"Show the log of a workspace, its newest version first: every move of its head","options":[{"long":"before","short":null,"value":"VERSION","required":false,"repeats":false,"global":false,"help":"Show the versions before this one only"},{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"Show at most N versions"}],"arguments":[{"name":"NAME","required":false,"repeats":false,"help":"The workspace: the one the working copy follows if none is named"}],"commands":[]},{"name":"delete","about":"Delete a workspace; its changesets and its log stay","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The workspace"}],"commands":[]}]}"#;
+
+const SWITCH_NODE: &str = r#"{"name":"switch","about":"Follow another workspace, or a ref, with the files of its head","options":[{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this ref instead of a workspace"}],"arguments":[{"name":"WORKSPACE","required":false,"repeats":false,"help":"The workspace to follow"}],"commands":[]}"#;
+
+const UNDO_NODE: &str = r#"{"name":"undo","about":"Put the workspace back where it was before its last move, the files with it","options":[],"arguments":[],"commands":[]}"#;
+
+const RESTORE_NODE: &str = r#"{"name":"restore","about":"Put the workspace back to a version of its log, the files with it","options":[],"arguments":[{"name":"VERSION","required":true,"repeats":false,"help":"The version, as `urd ws log` lists it"}],"commands":[]}"#;
+
+const PROMOTE_NODE: &str = r#"{"name":"promote","about":"Move a ref forward to a changeset that descends from its head","options":[],"arguments":[{"name":"REF","required":true,"repeats":false,"help":"The ref"},{"name":"REVISION","required":true,"repeats":false,"help":"The changeset to move it to"}],"commands":[]}"#;
 
 const NODE_NODE: &str = r#"{"name":"node","about":"Run the daemon of this machine: one cache of objects for all its working copies","options":[],"arguments":[],"commands":[]}"#;
 
@@ -239,7 +254,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));

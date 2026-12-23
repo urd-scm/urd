@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use urd_derive::{ContentInfo, NoGitTree};
 use urd_engine::{
-    ChangesPage, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing, Oid, Ref,
-    RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag,
-    TagChangesetsPage, TagsPage, Workspace, WorkspaceName,
+    ChangesPage, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing, LogPage, Oid,
+    Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag,
+    TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
@@ -71,6 +71,46 @@ impl RepoApi for Fails {
         self.fail().await
     }
     async fn put_changesets(&self, _: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
+        self.fail().await
+    }
+    async fn caller(&self) -> Result<Option<String>, Error> {
+        self.fail().await
+    }
+    async fn make_workspace(
+        &self,
+        _: &WorkspaceName,
+        _: Option<ChangesetId>,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.fail().await
+    }
+    async fn workspace_info(&self, _: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
+        self.fail().await
+    }
+    async fn workspaces(
+        &self,
+        _: Option<&str>,
+        _: Option<&WorkspaceName>,
+        _: usize,
+    ) -> Result<WorkspacesPage, Error> {
+        self.fail().await
+    }
+    async fn workspace_log(
+        &self,
+        _: &WorkspaceName,
+        _: Option<u64>,
+        _: usize,
+    ) -> Result<LogPage, Error> {
+        self.fail().await
+    }
+    async fn restore_workspace(
+        &self,
+        _: &WorkspaceName,
+        _: u64,
+        _: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.fail().await
+    }
+    async fn delete_workspace(&self, _: &WorkspaceName, _: u64) -> Result<(), Error> {
         self.fail().await
     }
     async fn reference(&self, _: &RefName) -> Result<Option<Ref>, Error> {

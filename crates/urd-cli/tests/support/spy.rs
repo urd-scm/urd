@@ -1,14 +1,15 @@
 //! A door to the engine that counts the calls through it, and can play tricks on a commit:
 //! another commit that wins the race, contents that never reach the engine, a store that
-//! fails.
+//! fails; and on a move of a ref, another move that wins the race.
 
 use std::io;
 use std::sync::{Arc, Mutex};
 
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, Failure, FilesPage, Found, FoundMapped, HistoryPage,
-    Listing, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceName,
+    Listing, LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId,
+    SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo,
+    WorkspaceName, WorkspacesPage,
 };
 use urd_meta::MetaError;
 use urd_types::Hash;
@@ -33,6 +34,9 @@ pub enum Trick {
     SmallPages,
     /// Contents put fail as a store under the engine fails: its disk refused.
     StoreFails,
+    /// A move of a ref meets another that wins the race: a move past it, to a child of the
+    /// changeset it moves to, made first.
+    RefRace,
 }
 
 /// The calls through a [`Spy`], by method.
@@ -350,6 +354,53 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         self.inner.changed_files(from, to, after, limit).await
     }
 
+    async fn caller(&self) -> Result<Option<String>, Error> {
+        self.inner.caller().await
+    }
+
+    async fn make_workspace(
+        &self,
+        name: &WorkspaceName,
+        base: Option<ChangesetId>,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.inner.make_workspace(name, base).await
+    }
+
+    async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
+        self.inner.workspace_info(name).await
+    }
+
+    async fn workspaces(
+        &self,
+        owner: Option<&str>,
+        after: Option<&WorkspaceName>,
+        limit: usize,
+    ) -> Result<WorkspacesPage, Error> {
+        self.inner.workspaces(owner, after, limit).await
+    }
+
+    async fn workspace_log(
+        &self,
+        name: &WorkspaceName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<LogPage, Error> {
+        self.inner.workspace_log(name, before, limit).await
+    }
+
+    async fn restore_workspace(
+        &self,
+        name: &WorkspaceName,
+        version: u64,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.inner.restore_workspace(name, version, expected).await
+    }
+
+    async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
+        self.inner.delete_workspace(name, expected).await
+    }
+
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
         self.count(|calls| calls.reference += 1);
         self.inner.reference(name).await
@@ -409,6 +460,26 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
     }
 
     async fn move_ref(&self, name: &RefName, to: ChangesetId, expected: u64) -> Result<Ref, Error> {
+        if self.trick == Trick::RefRace {
+            let mut racer = Changeset::new(
+                Person {
+                    name: "Charles Babbage".to_owned(),
+                    email: "charles@example.com".to_owned(),
+                },
+                Timestamp {
+                    millis: 0,
+                    offset_minutes: 0,
+                },
+            );
+            "past it".clone_into(&mut racer.message);
+            racer.parents = vec![to];
+            let ids = self
+                .inner
+                .put_changesets(vec![racer.to_bytes()])
+                .await
+                .unwrap();
+            self.inner.move_ref(name, ids[0], expected).await.unwrap();
+        }
         self.inner.move_ref(name, to, expected).await
     }
 

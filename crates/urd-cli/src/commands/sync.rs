@@ -1,29 +1,33 @@
-//! `urd sync`: the working copy of a remote repository moved to the newest head of the ref
-//! it follows on the server.
+//! `urd sync`: the working copy of a remote repository moved to the head of the workspace,
+//! or the newest head of the ref, it follows on the server.
 //!
 //! 1. A sync that stopped on the way, with the checkout naming its target, finishes first.
 //! 2. Otherwise the working copy must hold no change: a status against the base first, and
 //!    `uncommitted-changes` if it finds any, to commit before.
-//! 3. The ref is read on the server. At the base: nothing to do. Ahead of the base: the
-//!    tree of its head is fetched into the cache, the checkout names it as its target, the
-//!    files that differ are written or removed (see [`materialize`](crate::materialize)),
-//!    then the checkout moves to it. Behind the base, as after a commit whose ref could not
+//! 3. A workspace is read on the server. At the base: nothing to do, but to take its
+//!    version. Elsewhere, wherever it is (another working copy committed on it, or put it
+//!    back to an older version): the tree of its head is fetched into the cache, the
+//!    checkout names it as its target, the files that differ are written or removed (see
+//!    [`materialize`](crate::materialize)), then the checkout moves to it, at its version.
+//!    A workspace no longer there is `no-such-workspace`.
+//! 4. A ref is read on the server. At the base: nothing to do. Ahead of the base: the files
+//!    move to it, as to a workspace. Behind the base, as after a commit whose ref could not
 //!    be moved: the ref is moved forward to the base. Missing: it is made at the base.
 //!    Anywhere else: `diverged`, and nothing changes.
 //!
-//! The answer is the document `urd.sync.v1`: the ref, the changesets the working copy was
-//! and is at, what was done (`up-to-date`, `forward`, `ahead` or `made`), and the files
-//! written and removed.
+//! The answer is the document `urd.sync.v1`: the ref, or the workspace, the changesets the
+//! working copy was and is at, what was done (`up-to-date`, `forward` when the files moved,
+//! `ahead` or `made`), and the files written and removed.
 
 use std::io;
 
 use serde::Serialize;
-use urd_engine::{Error, Moves, RefRules, RepoApi};
+use urd_engine::{Error, Moves, RefName, RefRules, RepoApi, WorkspaceName};
 use urd_env::Env;
 use urd_rpc::FetchProgress;
 use urd_types::id::ChangesetId;
 
-use crate::checkout::Checkout;
+use crate::checkout::{Checkout, Follows};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::git::IgnoreRules;
@@ -37,15 +41,19 @@ use crate::repository::Location;
 /// The answer of `urd sync`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Sync {
-    /// The ref the working copy follows.
-    pub reference: String,
+    /// The ref the working copy follows, if it follows one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The workspace the working copy follows, if it follows one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     /// The changeset it was at, if any.
     pub from: Option<String>,
     /// The changeset it is at, if any.
     pub to: Option<String>,
-    /// What was done: `up-to-date`, `forward` (the files moved to the ref's head), `ahead`
-    /// (the ref moved forward to the working copy's changeset) or `made` (the ref made
-    /// there).
+    /// What was done: `up-to-date`, `forward` (the files moved to the head of the ref or
+    /// the workspace), `ahead` (the ref moved forward to the working copy's changeset) or
+    /// `made` (the ref made there).
     pub action: &'static str,
     /// The files written.
     pub written: u64,
@@ -60,19 +68,20 @@ impl Document for Sync {
 impl Answer for Sync {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let at = self.to.as_deref().unwrap_or("no changeset");
+        let name = self
+            .reference
+            .as_deref()
+            .or(self.workspace.as_deref())
+            .unwrap_or_default();
         match self.action {
             "forward" => writeln!(
                 out,
-                "{}: moved to {at}: {} files written, {} removed",
-                self.reference, self.written, self.removed
+                "{name}: moved to {at}: {} files written, {} removed",
+                self.written, self.removed
             ),
-            "ahead" => writeln!(
-                out,
-                "{}: moved forward on the server to {at}",
-                self.reference
-            ),
-            "made" => writeln!(out, "{}: made on the server at {at}", self.reference),
-            _ => writeln!(out, "{}: up to date at {at}", self.reference),
+            "ahead" => writeln!(out, "{name}: moved forward on the server to {at}"),
+            "made" => writeln!(out, "{name}: made on the server at {at}"),
+            _ => writeln!(out, "{name}: up to date at {at}"),
         }
     }
 }
@@ -82,8 +91,8 @@ impl Answer for Sync {
 /// # Errors
 ///
 /// `not-remote` in a local repository; `uncommitted-changes` if the working copy holds
-/// changes; `diverged` if it and the ref went separate ways; the failures of the server
-/// and of the disk.
+/// changes; `diverged` if it and the ref went separate ways; `no-such-workspace` if the
+/// workspace it follows is gone; the failures of the server and of the disk.
 pub async fn run<E: Env>(
     context: &mut Context<E>,
     err: &mut dyn io::Write,
@@ -140,21 +149,67 @@ pub async fn sync<E: Env>(
     let from = checkout.base;
     let mut moved = Moved::default();
     if let Some(target) = checkout.target {
-        moved = move_to(env, remote, location, &mut checkout, target, line).await?;
+        let version = checkout.version;
+        moved = move_to(
+            env,
+            remote,
+            location,
+            &mut checkout,
+            Some(target),
+            version,
+            line,
+        )
+        .await?;
     } else if let Some(rules) = rules {
         let scanned = repo::scan(env, remote, location, rules, warnings).await?;
-        let changes = scanned.status.changes.len() as u64;
-        if changes > 0 {
-            return Err(Failure::new(
-                format!("the working copy holds {changes} changes, which a sync would overwrite"),
-                Some("commit them first, with `urd commit`".to_owned()),
-                Details::UncommittedChanges { changes },
-            ));
-        }
+        clean(&scanned, "a sync", false)?;
     }
+    let finished = moved != Moved::default();
+    let follows = checkout.follows.clone();
+    let (action, more) = match &follows {
+        Follows::Workspace(name) => {
+            match sync_workspace(env, remote, location, &mut checkout, name, line).await? {
+                Some(more) => ("forward", more),
+                None if finished => ("forward", Moved::default()),
+                None => ("up-to-date", Moved::default()),
+            }
+        }
+        Follows::Ref(name) => {
+            sync_ref(env, remote, location, &mut checkout, name, finished, line).await?
+        }
+    };
+    let id = |id: Option<ChangesetId>| id.map(|id| id.to_string());
+    Ok(Sync {
+        reference: follows.reference().map(ToString::to_string),
+        workspace: follows.workspace().map(ToString::to_string),
+        from: id(from),
+        to: id(checkout.base),
+        action,
+        written: moved.written + more.written,
+        removed: moved.removed + more.removed,
+    })
+}
+
+/// Moves the working copy at `location`, whose checkout is `checkout` and which follows the
+/// ref `name`, as the fourth step of the [module documentation](self) says: what was done,
+/// and the files it moved. `finished` is whether the sync finished a move that stopped,
+/// which makes a ref at the base a move `forward` rather than `up-to-date`.
+///
+/// # Errors
+///
+/// `diverged` if the working copy and the ref went separate ways; the failures of the
+/// server and of the disk.
+async fn sync_ref<E: Env>(
+    env: &E,
+    remote: &Remote<E>,
+    location: &Location,
+    checkout: &mut Checkout,
+    name: &RefName,
+    finished: bool,
+    line: &mut Line<'_>,
+) -> Result<(&'static str, Moved), Failure> {
     let failed = |error: &Error| engine_failure(error, location);
-    let name = checkout.reference.clone();
-    let head = remote.reference(&name).await.map_err(|e| failed(&e))?;
+    let head = remote.reference(name).await.map_err(|e| failed(&e))?;
     let action = match (head, checkout.base) {
         (None, None) => "up-to-date",
         (None, Some(base)) => {
@@ -162,16 +217,16 @@ pub async fn sync<E: Env>(
                 moves: Moves::Forward,
             };
             remote
-                .make_ref(&name, base, rules)
+                .make_ref(name, base, rules)
                 .await
                 .map_err(|e| failed(&e))?;
             "made"
         }
         (Some(now), base) if Some(now.head) == base => {
-            if moved == Moved::default() {
-                "up-to-date"
-            } else {
+            if finished {
                 "forward"
+            } else {
+                "up-to-date"
             }
         }
         (Some(now), base) => {
@@ -183,10 +238,18 @@ pub async fn sync<E: Env>(
                     .map_err(|e| failed(&e))?,
             };
             if forward {
-                let more = move_to(env, remote, location, &mut checkout, now.head, line).await?;
-                moved.written += more.written;
-                moved.removed += more.removed;
-                "forward"
+                let version = checkout.version + 1;
+                let more = move_to(
+                    env,
+                    remote,
+                    location,
+                    checkout,
+                    Some(now.head),
+                    version,
+                    line,
+                )
+                .await?;
+                return Ok(("forward", more));
             } else if let Some(base) = base
                 && remote
                     .is_ancestor(now.head, base)
@@ -194,28 +257,103 @@ pub async fn sync<E: Env>(
                     .map_err(|e| failed(&e))?
             {
                 remote
-                    .move_ref(&name, base, now.version)
+                    .move_ref(name, base, now.version)
                     .await
                     .map_err(|e| failed(&e))?;
                 "ahead"
             } else {
-                return Err(diverged(&checkout, now.head));
+                return Err(diverged(name, checkout, now.head));
             }
         }
     };
-    let id = |id: Option<ChangesetId>| id.map(|id| id.to_string());
-    Ok(Sync {
-        reference: name.to_string(),
-        from: id(from),
-        to: id(checkout.base),
-        action,
-        written: moved.written,
-        removed: moved.removed,
-    })
+    Ok((action, Moved::default()))
 }
 
-/// Moves the working copy at `location` to `target`: its tree fetched into the cache, the
-/// checkout naming it as its target, the files moved, then the checkout at it.
+/// Moves the working copy at `location`, whose checkout is `checkout` and which follows the
+/// workspace `name`, to the workspace's head on the server, wherever it is, as the third
+/// step of the [module documentation](self) says; the files it moved, or `None` if the
+/// working copy was at the head.
+///
+/// # Errors
+///
+/// `no-such-workspace` if the workspace is gone; the failures of the server and of the
+/// disk.
+async fn sync_workspace<E: Env>(
+    env: &E,
+    remote: &Remote<E>,
+    location: &Location,
+    checkout: &mut Checkout,
+    name: &WorkspaceName,
+    line: &mut Line<'_>,
+) -> Result<Option<Moved>, Failure> {
+    let now = remote
+        .client()
+        .workspace(name)
+        .await
+        .map_err(|error| engine_failure(&error, location))?
+        .ok_or_else(|| no_such_workspace(name))?;
+    if now.head != checkout.base {
+        let moved = move_to(env, remote, location, checkout, now.head, now.version, line).await?;
+        return Ok(Some(moved));
+    }
+    if now.version != checkout.version {
+        checkout.version = now.version;
+        remote.set_checkout(checkout.clone()).await?;
+    }
+    Ok(None)
+}
+
+/// Refuses a working copy whose status `scanned` holds changes, which `what` would
+/// overwrite: `uncommitted-changes`, with the paths of the first of them if `named`.
+///
+/// # Errors
+///
+/// `uncommitted-changes` if there are changes.
+pub fn clean(scanned: &repo::Scanned, what: &str, named: bool) -> Result<(), Failure> {
+    let changes = scanned.status.changes.len() as u64;
+    if changes == 0 {
+        return Ok(());
+    }
+    let paths: Vec<String> = if named {
+        scanned
+            .status
+            .changes
+            .iter()
+            .take(SHOWN_PATHS)
+            .map(|change| change.path().as_str().to_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shown = match paths.len() {
+        0 => String::new(),
+        n if n < scanned.status.changes.len() => format!(": {}, …", paths.join(", ")),
+        _ => format!(": {}", paths.join(", ")),
+    };
+    Err(Failure::new(
+        format!("the working copy holds {changes} changes, which {what} would overwrite{shown}"),
+        Some("commit them first, with `urd commit`".to_owned()),
+        Details::UncommittedChanges { changes, paths },
+    ))
+}
+
+/// How many paths of the changes a refusal of a working copy that holds some names.
+const SHOWN_PATHS: usize = 10;
+
+/// The failure of a workspace `name` that is not there.
+pub fn no_such_workspace(name: &WorkspaceName) -> Failure {
+    Failure::new(
+        format!("there is no workspace {name}"),
+        Some("`urd ws list` lists the workspaces".to_owned()),
+        Details::NoSuchWorkspace {
+            workspace: name.to_string(),
+        },
+    )
+}
+
+/// Moves the working copy at `location` to `target` (`None` for no changeset), at
+/// `version`: its tree fetched into the cache, the checkout naming it as its target, the
+/// files moved, then the checkout at it.
 ///
 /// # Errors
 ///
@@ -225,10 +363,24 @@ pub async fn move_to<E: Env>(
     remote: &Remote<E>,
     location: &Location,
     checkout: &mut Checkout,
-    target: ChangesetId,
+    target: Option<ChangesetId>,
+    version: u64,
     line: &mut Line<'_>,
 ) -> Result<Moved, Failure> {
     let failed = |error: Error| engine_failure(&error, location);
+    let before = match checkout.base {
+        Some(base) => Some(remote.root_tree(base).await.map_err(failed)?),
+        None => None,
+    };
+    let Some(target) = target else {
+        // The tree of no file: nothing to fetch, nothing to finish after a stop.
+        let moved = materialize(env, remote, remote.trees(), location, before, None).await?;
+        checkout.base = None;
+        checkout.target = None;
+        checkout.version = version;
+        remote.set_checkout(checkout.clone()).await?;
+        return Ok(moved);
+    };
     let root = remote.root_tree(target).await.map_err(failed)?;
     let progress = FetchProgress::default();
     let fetch = remote.fetch(root, &progress);
@@ -242,33 +394,29 @@ pub async fn move_to<E: Env>(
     let fetched = line.during(fetch, describe).await;
     line.end();
     fetched.map_err(|error| failed(objects_failure(error)))?;
-    let before = match checkout.base {
-        Some(base) => Some(remote.root_tree(base).await.map_err(failed)?),
-        None => None,
-    };
     checkout.target = Some(target);
     remote.set_checkout(checkout.clone()).await?;
-    let moved = materialize(env, remote, location, before, Some(root)).await?;
+    let moved = materialize(env, remote, remote.trees(), location, before, Some(root)).await?;
     checkout.base = Some(target);
     checkout.target = None;
-    checkout.version += 1;
+    checkout.version = version;
     remote.set_checkout(checkout.clone()).await?;
     Ok(moved)
 }
 
-/// The failure of a working copy at `checkout` whose ref went elsewhere, to `head`.
-fn diverged(checkout: &Checkout, head: ChangesetId) -> Failure {
+/// The failure of a working copy at `checkout` whose ref `reference` went elsewhere, to
+/// `head`.
+fn diverged(reference: &RefName, checkout: &Checkout, head: ChangesetId) -> Failure {
     let base = checkout.base.map(|base| base.to_string());
     Failure::new(
         format!(
-            "the working copy and `{}` went separate ways: the ref is at {head} on the server, \
-             and the working copy at {}",
-            checkout.reference,
+            "the working copy and `{reference}` went separate ways: the ref is at {head} on the \
+             server, and the working copy at {}",
             base.as_deref().unwrap_or("no changeset")
         ),
         Some("neither is ahead of the other: nothing was changed".to_owned()),
         Details::Diverged {
-            reference: checkout.reference.to_string(),
+            reference: reference.to_string(),
             base,
             head: head.to_string(),
         },

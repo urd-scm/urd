@@ -519,4 +519,7 @@ fn the_program_gives_threads_to_an_import_and_an_export_only() {
     assert!(!wants(&["-R", "import", "status"]));
     assert!(!wants(&["log", "--", "export"]));
     assert!(!wants(&["help", "import"]));
+    assert!(wants(&["switch", "topic"]));
+    assert!(wants(&["undo"]));
+    assert!(!wants(&["ws", "show", "switch"]));
 }

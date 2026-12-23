@@ -98,7 +98,40 @@ message Refusal {
     MapUnknown map_unknown = 17;
     // An entry of a write of a map gives an id another changeset than its own.
     MapConflict map_conflict = 18;
+    // A workspace made where there is one of that name already.
+    WorkspaceExists workspace_exists = 19;
+    // A version that the log of a workspace does not hold.
+    NoSuchVersion no_such_version = 20;
+    // A write of a workspace by another than its owner, whose token does not administer the
+    // repository either.
+    NotOwner not_owner = 21;
+    // A workspace made for a user whose name is too long.
+    TooManyItems owner_too_long = 22;
   }
+}
+
+// A workspace made where there is one of that name already.
+message WorkspaceExists {
+  // The workspace.
+  string name = 1;
+  // Its owner; absent if it has none.
+  optional string owner = 2;
+}
+
+// A version that the log of a workspace does not hold.
+message NoSuchVersion {
+  // The workspace.
+  string name = 1;
+  // The version asked for.
+  uint64 version = 2;
+}
+
+// A write of a workspace by another than its owner.
+message NotOwner {
+  // The workspace.
+  string name = 1;
+  // Its owner; absent for a workspace of no owner.
+  optional string owner = 2;
 }
 
 // More items in one call than a call may hold.
@@ -534,7 +567,7 @@ message Damage {
     MetaError meta = 7;
     // A key of the index of changesets that is not that of an id.
     bytes index_key = 8;
-    // A key of a ref or a tag that holds no name.
+    // A key of a ref, a tag or a workspace that holds no name.
     bytes name_key = 9;
     // A key that says names are below a directory, with none below it.
     bytes directory = 10;
@@ -542,6 +575,9 @@ message Damage {
     bytes map_key = 11;
     // A comparison of two trees found a node missing or wrong.
     DiffDamage diff = 12;
+    // An entry of the log of a workspace that is named and not there, or a key of a log
+    // that is not its prefix and a version.
+    bytes log_entry = 13;
   }
 }
 

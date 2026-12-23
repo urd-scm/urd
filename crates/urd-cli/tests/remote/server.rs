@@ -37,7 +37,13 @@ pub(crate) async fn data_folder<E: Env>(env: &E, dir: &Path) {
 
 /// A token of the data folder at `dir`, for `op` on every repository, for a day.
 pub(crate) async fn token<E: Env>(env: &E, dir: &Path, op: Op) -> Token {
-    tokens::mint(env, dir, "ada", &Repos::All, op, Duration::from_hours(24))
+    token_of(env, dir, "ada", op).await
+}
+
+/// A token of the data folder at `dir` for the user `user`, for `op` on every repository,
+/// for a day.
+pub(crate) async fn token_of<E: Env>(env: &E, dir: &Path, user: &str, op: Op) -> Token {
+    tokens::mint(env, dir, user, &Repos::All, op, Duration::from_hours(24))
         .await
         .unwrap()
 }

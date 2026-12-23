@@ -138,11 +138,27 @@ pub enum Code {
     Diverged,
     /// A clone into a directory that holds files.
     NotEmpty,
+    /// A workspace named is not there.
+    NoSuchWorkspace,
+    /// A workspace made where one of that name is.
+    WorkspaceExists,
+    /// A ref promoted to a changeset that does not descend from its head.
+    NotForward,
+    /// Another moved the ref while a promotion ran.
+    RefMoved,
+    /// A version that the log of the workspace does not hold.
+    NoSuchVersion,
+    /// An undo of a workspace whose log holds nothing before its making.
+    NothingToUndo,
+    /// A command on the workspace of a working copy that follows a ref.
+    NotAWorkspace,
+    /// A deletion of the workspace the working copy follows.
+    Followed,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 54] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -189,6 +205,14 @@ impl Code {
         Self::UncommittedChanges,
         Self::Diverged,
         Self::NotEmpty,
+        Self::NoSuchWorkspace,
+        Self::WorkspaceExists,
+        Self::NotForward,
+        Self::RefMoved,
+        Self::NoSuchVersion,
+        Self::NothingToUndo,
+        Self::NotAWorkspace,
+        Self::Followed,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -240,6 +264,14 @@ impl Code {
             Self::UncommittedChanges => "uncommitted-changes",
             Self::Diverged => "diverged",
             Self::NotEmpty => "not-empty",
+            Self::NoSuchWorkspace => "no-such-workspace",
+            Self::WorkspaceExists => "workspace-exists",
+            Self::NotForward => "not-forward",
+            Self::RefMoved => "ref-moved",
+            Self::NoSuchVersion => "no-such-version",
+            Self::NothingToUndo => "nothing-to-undo",
+            Self::NotAWorkspace => "not-a-workspace",
+            Self::Followed => "followed",
         }
     }
 
@@ -283,9 +315,17 @@ impl Code {
             | Self::NotRemote
             | Self::NotPublished
             | Self::UncommittedChanges
-            | Self::NotEmpty => Exit::Error,
-            Self::WorkspaceMoved | Self::Diverged => Exit::Conflict,
-            Self::Rejected | Self::OtherConfiguration | Self::Denied => Exit::Rejected,
+            | Self::NotEmpty
+            | Self::NoSuchWorkspace
+            | Self::WorkspaceExists
+            | Self::NoSuchVersion
+            | Self::NothingToUndo
+            | Self::NotAWorkspace
+            | Self::Followed => Exit::Error,
+            Self::WorkspaceMoved | Self::Diverged | Self::RefMoved => Exit::Conflict,
+            Self::Rejected | Self::OtherConfiguration | Self::Denied | Self::NotForward => {
+                Exit::Rejected
+            }
             Self::InUse | Self::ChangedDuringRead | Self::Unreachable => Exit::Retry,
         }
     }
@@ -682,6 +722,9 @@ pub enum Details {
     UncommittedChanges {
         /// How many files differ from the head of the working copy.
         changes: u64,
+        /// The paths of the first of them, for a command that names them.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
     },
     /// Of `diverged`.
     Diverged {
@@ -697,6 +740,56 @@ pub enum Details {
         /// The directory.
         #[serde(serialize_with = "path_text")]
         dir: PathBuf,
+    },
+    /// Of `no-such-workspace`.
+    NoSuchWorkspace {
+        /// The workspace.
+        workspace: String,
+    },
+    /// Of `workspace-exists`.
+    WorkspaceExists {
+        /// The workspace.
+        workspace: String,
+        /// Its owner, if it has one.
+        owner: Option<String>,
+    },
+    /// Of `not-forward`.
+    NotForward {
+        /// The ref.
+        reference: String,
+        /// Its head.
+        head: String,
+        /// The changeset it was to move to.
+        to: String,
+    },
+    /// Of `ref-moved`.
+    RefMoved {
+        /// The ref.
+        reference: String,
+        /// Its head as it is now; `None` if it is gone.
+        head: Option<String>,
+    },
+    /// Of `no-such-version`.
+    NoSuchVersion {
+        /// The workspace.
+        workspace: String,
+        /// The version asked for.
+        version: u64,
+    },
+    /// Of `nothing-to-undo`.
+    NothingToUndo {
+        /// The workspace.
+        workspace: String,
+    },
+    /// Of `not-a-workspace`.
+    NotAWorkspace {
+        /// The ref the working copy follows.
+        reference: String,
+    },
+    /// Of `followed`.
+    Followed {
+        /// The workspace.
+        workspace: String,
     },
 }
 
@@ -792,6 +885,14 @@ impl Details {
             Self::UncommittedChanges { .. } => Code::UncommittedChanges,
             Self::Diverged { .. } => Code::Diverged,
             Self::NotEmpty { .. } => Code::NotEmpty,
+            Self::NoSuchWorkspace { .. } => Code::NoSuchWorkspace,
+            Self::WorkspaceExists { .. } => Code::WorkspaceExists,
+            Self::NotForward { .. } => Code::NotForward,
+            Self::RefMoved { .. } => Code::RefMoved,
+            Self::NoSuchVersion { .. } => Code::NoSuchVersion,
+            Self::NothingToUndo { .. } => Code::NothingToUndo,
+            Self::NotAWorkspace { .. } => Code::NotAWorkspace,
+            Self::Followed { .. } => Code::Followed,
         }
     }
 }

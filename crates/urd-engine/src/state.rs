@@ -7,8 +7,9 @@
 //! | Key | Value |
 //! |---|---|
 //! | [`FORMAT_KEY`], `engine/format` | [`FORMAT`], the ASCII bytes `1` |
-//! | `ws/<name>` ([`workspace_key`]) | the head of the workspace ([`encode_head`]) |
+//! | `ws/<name>` ([`workspace_key`]) | the workspace: its head, owner, base and times ([`encode_workspace`]) |
 //! | `wslog/<name>/`, then 8 bytes ([`log_prefix`]) | one move of the head ([`Move`]) |
+//! | `wsown/`, the length of an owner's name in one byte, the name, then a workspace's ([`owner_key`]) | empty ([`DIR_VALUE`]): the workspace is the owner's |
 //! | `idx/cs/`, then the 32 bytes of an id ([`index_key`]) | empty ([`INDEX_VALUE`]) |
 //! | `ref/<name>` ([`ref_key`]) | the head of the ref and its rules ([`encode_ref`]) |
 //! | `reflog/<name>`, the byte 0, then 8 bytes ([`ref_log_prefix`]) | one move of the ref ([`RefMove`]) |
@@ -19,7 +20,10 @@
 //! | `map/<source>/`, then the bytes of an id ([`map_key`]) | the changeset the id became ([`encode_mapped`]) |
 //!
 //! A workspace's name has no `/` (see [`WorkspaceName`]), so the keys of one workspace
-//! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. Nor does
+//! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. The keys
+//! of an owner's workspaces start with the length of the owner's name, so that the keys of
+//! one owner never start with those of another: `wsown/\x01a` is not a prefix of
+//! `wsown/\x02ab`. Nor does
 //! a source's name, which follows the same rule. The 8 bytes after the prefix of a log are
 //! the revision of the transaction that appended the entry, big-endian, as
 //! [`urd_meta::append_key`] writes them: the entries of a log sort in the order of their
@@ -80,6 +84,13 @@ pub const INDEX_PREFIX: &[u8] = b"idx/cs/";
 /// empty value as a value.
 pub const INDEX_VALUE: &[u8] = b"";
 
+/// What the key that says a workspace is an owner's starts with.
+pub const OWNER_PREFIX: &[u8] = b"wsown/";
+
+/// The longest name of an owner, in bytes: its length is one byte of the keys of its
+/// workspaces.
+pub const MAX_OWNER_LEN: usize = 255;
+
 /// The key of the workspace `name`: `ws/<name>`.
 pub fn workspace_key(name: &WorkspaceName) -> Vec<u8> {
     [WORKSPACE_PREFIX, name.as_str().as_bytes()].concat()
@@ -89,6 +100,20 @@ pub fn workspace_key(name: &WorkspaceName) -> Vec<u8> {
 /// followed by the revision of its transaction in 8 big-endian bytes.
 pub fn log_prefix(name: &WorkspaceName) -> Vec<u8> {
     [LOG_PREFIX, name.as_str().as_bytes(), b"/"].concat()
+}
+
+/// The prefix of the keys of the workspaces of `owner`: `wsown/`, the length of the
+/// owner's name in one byte, then the name. `None` for a name longer than
+/// [`MAX_OWNER_LEN`].
+pub fn owner_prefix(owner: &str) -> Option<Vec<u8>> {
+    let len = u8::try_from(owner.len()).ok()?;
+    Some([OWNER_PREFIX, &[len], owner.as_bytes()].concat())
+}
+
+/// The key that says the workspace `name` is `user`'s: [`owner_prefix`], then the name.
+/// `None` for an owner's name longer than [`MAX_OWNER_LEN`].
+pub fn owner_key(user: &str, name: &WorkspaceName) -> Option<Vec<u8>> {
+    owner_prefix(user).map(|prefix| [&prefix[..], name.as_str().as_bytes()].concat())
 }
 
 /// The key of the entry of changeset `id` in the index of changesets: `idx/cs/`, then the
@@ -578,8 +603,82 @@ pub fn decode_mapped(key: &[u8], bytes: &[u8]) -> Result<ChangesetId, StateError
     Ok(id)
 }
 
-/// The bytes of a workspace whose head is `head`: the map `{0: id}`, with the 32 bytes of
-/// the id, or the empty map when there is no head.
+/// A workspace as its key holds it: its head, and what is known of it besides. The
+/// version is the key's, not in the value.
+///
+/// Its bytes are the map `{0: head, 1: owner, 2: base, 3: made, 4: moved}`: the head and the
+/// base, each the 32 bytes of an id; the owner's name, a text; the times it was made and
+/// last moved, in milliseconds since the Unix epoch. Each field is left out when it has no
+/// value: a workspace made before owners were kept holds its head alone, and reads as a
+/// workspace of no owner, no base and no times.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WorkspaceRecord {
+    /// The changeset it is at: `None` in a repository without history.
+    pub head: Option<ChangesetId>,
+    /// Who owns it: the user who made it. `None` for a workspace made before owners were
+    /// kept, as the workspace a repository starts with.
+    pub owner: Option<String>,
+    /// Where its work started: the changeset it was made at.
+    pub base: Option<ChangesetId>,
+    /// When it was made, in milliseconds since the Unix epoch.
+    pub made: Option<i64>,
+    /// When its head last moved, in milliseconds since the Unix epoch.
+    pub moved: Option<i64>,
+}
+
+/// The bytes of `record`, a workspace: see [`WorkspaceRecord`].
+///
+/// ```
+/// use urd_engine::state::{WorkspaceRecord, encode_workspace};
+///
+/// assert_eq!(encode_workspace(&WorkspaceRecord::default()), [0xa0]);
+/// ```
+pub fn encode_workspace(record: &WorkspaceRecord) -> Vec<u8> {
+    let mut fields = Vec::new();
+    if let Some(head) = record.head {
+        fields.push((0, id_value(head)));
+    }
+    if let Some(user) = &record.owner {
+        fields.push((1, Value::Text(user.clone())));
+    }
+    if let Some(base) = record.base {
+        fields.push((2, id_value(base)));
+    }
+    if let Some(made) = record.made {
+        fields.push((3, Value::int(made)));
+    }
+    if let Some(moved) = record.moved {
+        fields.push((4, Value::int(moved)));
+    }
+    encode(&Value::Map(fields))
+}
+
+/// The workspace whose bytes, at `key`, are `bytes`: the reverse of [`encode_workspace`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_workspace`]
+/// writes.
+pub fn decode_workspace(key: &[u8], bytes: &[u8]) -> Result<WorkspaceRecord, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let head = fields.id(0)?;
+    let owner = fields.text(1)?;
+    let base = fields.id(2)?;
+    let made = fields.optional_millis(3)?;
+    let moved = fields.optional_millis(4)?;
+    fields.finish()?;
+    Ok(WorkspaceRecord {
+        head,
+        owner,
+        base,
+        made,
+        moved,
+    })
+}
+
+/// The bytes of a workspace whose head is `head`, and nothing more: the map `{0: id}`, with
+/// the 32 bytes of the id, or the empty map when there is no head. What a workspace made
+/// before owners were kept holds.
 ///
 /// ```
 /// use urd_engine::state::encode_head;
@@ -587,32 +686,33 @@ pub fn decode_mapped(key: &[u8], bytes: &[u8]) -> Result<ChangesetId, StateError
 /// assert_eq!(encode_head(None), [0xa0]);
 /// ```
 pub fn encode_head(head: Option<ChangesetId>) -> Vec<u8> {
-    let mut fields = Vec::new();
-    if let Some(head) = head {
-        fields.push((0, id_value(head)));
-    }
-    encode(&Value::Map(fields))
+    encode_workspace(&WorkspaceRecord {
+        head,
+        ..WorkspaceRecord::default()
+    })
 }
 
-/// The head of a workspace, from the bytes of its value: the reverse of [`encode_head`].
+/// The head of a workspace, from the bytes of its value: its head, whatever else it holds.
 ///
 /// # Errors
 ///
-/// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_head`] writes.
+/// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_workspace`]
+/// writes.
 pub fn decode_head(key: &[u8], bytes: &[u8]) -> Result<Option<ChangesetId>, StateError> {
-    let mut fields = Fields::decode(key, bytes)?;
-    let head = fields.id(0)?;
-    fields.finish()?;
-    Ok(head)
+    decode_workspace(key, bytes).map(|record| record.head)
 }
 
 /// One move of the head of a workspace: an entry of its log.
 ///
-/// Its bytes are the map `{0: before, 1: after, 2: time, 3: cause}`: the heads before and
-/// after the move, each the 32 bytes of an id and left out when there was none; the time of
-/// the move, in milliseconds since the Unix epoch (an integer, negative before it); and the
-/// cause, `0` for [`Cause::Made`] and `1` for [`Cause::Created`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Its bytes are the map `{0: before, 1: after, 2: time, 3: cause, 4: by, 5: previous, 6:
+/// restored}`: the heads before and after the move, each the 32 bytes of an id and left out
+/// when there was none; the time of the move, in milliseconds since the Unix epoch (an
+/// integer, negative before it); the cause, `0` for [`Cause::Made`], `1` for
+/// [`Cause::Created`], `2` for [`Cause::Restored`] and `3` for [`Cause::Deleted`]; who moved
+/// it, a text, left out when the engine acted for no one; the version of the workspace
+/// before the move, left out when there was none; and for a restore, the version whose head
+/// it restored. A move written before owners were kept has none of the last three.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Move {
     /// The head before the move.
     pub before: Option<ChangesetId>,
@@ -623,16 +723,29 @@ pub struct Move {
     pub millis: i64,
     /// Why it moved.
     pub cause: Cause,
+    /// Who moved it: the user the engine acted for, if any.
+    pub by: Option<String>,
+    /// The version of the workspace before the move: the key of the entry before it in its
+    /// log. `None` for the first entry of a workspace, and for an entry written before the
+    /// versions were kept.
+    pub previous: Option<u64>,
 }
 
 /// Why the head of a workspace moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cause {
-    /// The workspace was made, with no head: the first entry of the log of the workspace a
-    /// repository starts with. Neither head is there.
+    /// The workspace was made: at the head after, or with no head, as the workspace a
+    /// repository starts with. There is no head before.
     Made,
     /// Changesets were created on it: the head after is the last of them.
     Created,
+    /// Its head was put back to that of an entry of its log.
+    Restored {
+        /// The version of the entry whose head it is.
+        version: u64,
+    },
+    /// The workspace was deleted: there is no head after. Its changesets stay.
+    Deleted,
 }
 
 impl Cause {
@@ -640,6 +753,8 @@ impl Cause {
         match self {
             Self::Made => 0,
             Self::Created => 1,
+            Self::Restored { .. } => 2,
+            Self::Deleted => 3,
         }
     }
 }
@@ -656,13 +771,23 @@ impl Move {
         }
         fields.push((2, Value::int(self.millis)));
         fields.push((3, Value::Unsigned(self.cause.code())));
+        if let Some(by) = &self.by {
+            fields.push((4, Value::Text(by.clone())));
+        }
+        if let Some(previous) = self.previous {
+            fields.push((5, Value::Unsigned(previous)));
+        }
+        if let Cause::Restored { version } = self.cause {
+            fields.push((6, Value::Unsigned(version)));
+        }
         encode(&Value::Map(fields))
     }
 
     /// The move whose bytes are `bytes`, at `key`: the reverse of [`encode`](Self::encode).
     ///
-    /// A move made by the start of a repository has no head, before or after; a move of
-    /// created changesets has a head after.
+    /// A move that made the workspace has no head before; one of created changesets has a
+    /// head after; a deletion has none after; a restore, and only a restore, names the
+    /// version it restored.
     ///
     /// # Errors
     ///
@@ -673,15 +798,24 @@ impl Move {
         let before = fields.id(0)?;
         let after = fields.id(1)?;
         let millis = fields.millis(2)?;
-        let cause = match fields.unsigned(3)? {
-            0 => Cause::Made,
-            1 => Cause::Created,
-            code => return Err(fields.error(StateProblem::UnknownCause(code))),
-        };
+        let code = fields.unsigned(3)?;
+        let by = fields.text(4)?;
+        let previous = fields.optional_unsigned(5)?;
+        let restored = fields.optional_unsigned(6)?;
         fields.finish()?;
+        let cause = match (code, restored) {
+            (0, None) => Cause::Made,
+            (1, None) => Cause::Created,
+            (2, Some(version)) => Cause::Restored { version },
+            (3, None) => Cause::Deleted,
+            (0..=3, _) => return Err(fields.error(StateProblem::Inconsistent)),
+            (code, _) => return Err(fields.error(StateProblem::UnknownCause(code))),
+        };
         let consistent = match cause {
-            Cause::Made => before.is_none() && after.is_none(),
+            Cause::Made => before.is_none(),
             Cause::Created => after.is_some(),
+            Cause::Restored { .. } => true,
+            Cause::Deleted => after.is_none(),
         };
         if !consistent {
             return Err(fields.error(StateProblem::Inconsistent));
@@ -691,6 +825,8 @@ impl Move {
             after,
             millis,
             cause,
+            by,
+            previous,
         })
     }
 }
@@ -831,6 +967,29 @@ impl<'a> Fields<'a> {
             Some(_) => None,
         };
         millis.ok_or_else(|| self.error(StateProblem::Malformed(n)))
+    }
+
+    fn optional_millis(&mut self, n: u64) -> Result<Option<i64>, StateError> {
+        if self.fields.peek().is_none_or(|(key, _)| *key != n) {
+            return Ok(None);
+        }
+        self.millis(n).map(Some)
+    }
+
+    fn text(&mut self, n: u64) -> Result<Option<String>, StateError> {
+        match self.take(n) {
+            None => Ok(None),
+            Some(Value::Text(text)) => Ok(Some(text)),
+            Some(_) => Err(self.error(StateProblem::Malformed(n))),
+        }
+    }
+
+    fn optional_unsigned(&mut self, n: u64) -> Result<Option<u64>, StateError> {
+        match self.take(n) {
+            None => Ok(None),
+            Some(Value::Unsigned(value)) => Ok(Some(value)),
+            Some(_) => Err(self.error(StateProblem::Malformed(n))),
+        }
     }
 
     fn unsigned(&mut self, n: u64) -> Result<u64, StateError> {

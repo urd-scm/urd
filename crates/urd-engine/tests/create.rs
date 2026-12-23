@@ -13,7 +13,9 @@ use common::{
     default_ws, encoded, path, put_all, refusal, refused, run, tree_refused, write, ws,
 };
 use urd_derive::{GraphRecord, Refusal as TreeRefusal, RootTree, derive};
-use urd_engine::state::{Cause, Move, encode_head, index_key, log_prefix, workspace_key};
+use urd_engine::state::{
+    Cause, Move, WorkspaceRecord, encode_workspace, index_key, log_prefix, workspace_key,
+};
 use urd_engine::{
     ChangesetRefusal, Created, Damage, Engine, Error, MAX_BATCH, Refusal, RepoApi, Workspace,
     WorkspaceName,
@@ -98,12 +100,21 @@ fn a_creation_stores_and_indexes_its_changeset_and_moves_the_head_with_its_log()
             after: None,
             millis: EPOCH_MILLIS,
             cause: Cause::Made,
+            by: None,
+            previous: None,
         };
         let moved = Move {
             before: None,
             after: Some(id),
             millis: EPOCH_MILLIS,
             cause: Cause::Created,
+            by: None,
+            previous: Some(1),
+        };
+        let record = WorkspaceRecord {
+            head: Some(id),
+            moved: Some(EPOCH_MILLIS),
+            ..WorkspaceRecord::default()
         };
         let state: Vec<_> = repo.dump().await;
         let values: Vec<_> = state
@@ -115,7 +126,7 @@ fn a_creation_stores_and_indexes_its_changeset_and_moves_the_head_with_its_log()
             [
                 (b"engine/format".to_vec(), b"1".to_vec()),
                 (index_key(id), Vec::new()),
-                (workspace_key(&default_ws()), encode_head(Some(id))),
+                (workspace_key(&default_ws()), encode_workspace(&record)),
                 (append_key(b"wslog/default/", 1), made.encode()),
                 (
                     append_key(b"wslog/default/", created.version),
@@ -173,7 +184,9 @@ fn a_batch_moves_the_head_once_to_its_last_changeset() {
                 before: None,
                 after: Some(id_of(&c)),
                 millis: EPOCH_MILLIS,
-                cause: Cause::Created
+                cause: Cause::Created,
+                by: None,
+                previous: Some(1),
             }
             .encode()
         );
@@ -201,7 +214,9 @@ fn the_next_creation_logs_the_head_it_moved_from_and_the_clock() {
                 before: Some(base),
                 after: Some(id_of(&next)),
                 millis: EPOCH_MILLIS + 5,
-                cause: Cause::Created
+                cause: Cause::Created,
+                by: None,
+                previous: Some(created.version),
             }
             .encode()
         );
@@ -372,7 +387,9 @@ fn a_creation_that_expects_version_0_makes_the_workspace() {
                 before: None,
                 after: Some(id_of(&side)),
                 millis: EPOCH_MILLIS,
-                cause: Cause::Created
+                cause: Cause::Created,
+                by: None,
+                previous: None,
             }
             .encode()
         );
@@ -410,7 +427,9 @@ fn the_new_head_need_not_descend_from_the_old_one() {
                 before: Some(base),
                 after: Some(id_of(&amended)),
                 millis: EPOCH_MILLIS,
-                cause: Cause::Created
+                cause: Cause::Created,
+                by: None,
+                previous: Some(created.version),
             }
             .encode()
         );

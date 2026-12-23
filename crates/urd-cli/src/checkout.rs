@@ -1,17 +1,23 @@
-//! The checkout of a working copy of a remote repository: the ref it follows on the server,
-//! and the changeset its files are at. It is the file `.urd/wc/checkout`, text of one key
-//! and its value a line:
+//! The checkout of a working copy of a remote repository: what it follows on the server, a
+//! workspace or a ref, and the changeset its files are at. It is the file
+//! `.urd/wc/checkout`, text of one key and its value a line:
 //!
 //! ```text
-//! ref main
+//! workspace ada-mono
 //! base 6f1c…
 //! version 3
 //! ```
 //!
-//! `base` is `-` before the first changeset. `version` counts the moves of the base, as the
-//! version of a workspace does: a commit made against one version fails once another moved
-//! it. A `target` line names the changeset a sync is moving the files to: a sync that
-//! stopped on the way finishes there when run again.
+//! The first line is `workspace <name>` for a working copy that follows a workspace, or
+//! `ref <name>` for one that follows a ref. `base` is `-` before the first changeset.
+//! `version` is the version of the workspace the files are at, as the server gave it; for a
+//! ref, it counts the moves of the base. Either way a commit made against one version fails
+//! once another moved it. A `target` line names the changeset a sync is moving the files
+//! to: a sync that stopped on the way finishes there when run again.
+//!
+//! A working copy of a local repository follows a workspace of the repository, `default`
+//! unless the file says another: then it holds the line `workspace <name>` alone, as the
+//! repository itself holds the head and the version ([`followed`], [`write_followed`]).
 //!
 //! It is written whole, as a new file renamed over the old one, and the directory synced:
 //! a crash leaves the one or the other.
@@ -19,7 +25,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use urd_engine::RefName;
+use urd_engine::{RefName, WorkspaceName};
 use urd_env::Env;
 use urd_types::Hash;
 use urd_types::id::ChangesetId;
@@ -32,24 +38,61 @@ use crate::repository::Location;
 /// The file of the checkout, in `.urd/wc`.
 pub const CHECKOUT_FILE: &str = "checkout";
 
+/// What a working copy follows on the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Follows {
+    /// A workspace: its commits move it, and only it.
+    Workspace(WorkspaceName),
+    /// A ref: its commits are made on the server, and move the ref forward.
+    Ref(RefName),
+}
+
+impl Follows {
+    /// The ref it is, if it is one.
+    pub fn reference(&self) -> Option<&RefName> {
+        match self {
+            Self::Ref(name) => Some(name),
+            Self::Workspace(_) => None,
+        }
+    }
+
+    /// The workspace it is, if it is one.
+    pub fn workspace(&self) -> Option<&WorkspaceName> {
+        match self {
+            Self::Workspace(name) => Some(name),
+            Self::Ref(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Follows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Workspace(name) => write!(f, "workspace {name}"),
+            Self::Ref(name) => write!(f, "ref {name}"),
+        }
+    }
+}
+
 /// What a working copy of a remote repository is checked out at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkout {
-    /// The ref it follows on the server.
-    pub reference: RefName,
+    /// What it follows on the server.
+    pub follows: Follows,
     /// The changeset its files are at: `None` before the first.
     pub base: Option<ChangesetId>,
-    /// How many times the base moved.
+    /// The version of the workspace it follows at the base, as the server gave it; for a
+    /// ref, how many times the base moved.
     pub version: u64,
     /// The changeset a sync is moving the files to, until it is done.
     pub target: Option<ChangesetId>,
 }
 
 impl Checkout {
-    /// A checkout that follows `reference`, before the first changeset.
-    pub fn new(reference: RefName) -> Self {
+    /// A checkout that follows `follows`, before the first changeset.
+    pub fn new(follows: Follows) -> Self {
         Self {
-            reference,
+            follows,
             base: None,
             version: 0,
             target: None,
@@ -60,8 +103,8 @@ impl Checkout {
     fn text(&self) -> String {
         let id = |id: Option<ChangesetId>| id.map_or_else(|| "-".to_owned(), |id| id.to_string());
         let mut text = format!(
-            "ref {}\nbase {}\nversion {}\n",
-            self.reference,
+            "{}\nbase {}\nversion {}\n",
+            self.follows,
             id(self.base),
             self.version
         );
@@ -73,15 +116,28 @@ impl Checkout {
 
     /// The checkout that `text` writes; or what is wrong with it.
     fn parse(text: &str) -> Result<Self, String> {
-        let (mut reference, mut base, mut version, mut target) = (None, None, None, None);
+        let (mut follows, mut base, mut version, mut target) = (None, None, None, None);
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let (key, value) = line
                 .split_once(' ')
                 .ok_or_else(|| format!("a line without a value: {line:?}"))?;
-            match key {
-                "ref" => {
-                    reference = Some(RefName::new(value).map_err(|error| format!("ref: {error}"))?);
+            let followed = match key {
+                "ref" => Some(Follows::Ref(
+                    RefName::new(value).map_err(|error| format!("ref: {error}"))?,
+                )),
+                "workspace" => Some(Follows::Workspace(
+                    WorkspaceName::new(value).map_err(|error| format!("workspace: {error}"))?,
+                )),
+                _ => None,
+            };
+            if let Some(followed) = followed {
+                if follows.is_some() {
+                    return Err("both a ref and a workspace, or one twice".to_owned());
                 }
+                follows = Some(followed);
+                continue;
+            }
+            match key {
                 "base" => base = Some(changeset(value)?),
                 "version" => {
                     version = Some(
@@ -96,7 +152,7 @@ impl Checkout {
             }
         }
         Ok(Self {
-            reference: reference.ok_or("no ref")?,
+            follows: follows.ok_or("neither a ref nor a workspace")?,
             base: base.ok_or("no base")?,
             version: version.ok_or("no version")?,
             target,
@@ -156,6 +212,50 @@ pub async fn write<E: Env>(
 ) -> Result<(), Failure> {
     let (fs, dir, path) = (env.fs().clone(), wc_dir(location), file(location));
     let text = checkout.text();
+    env.blocking(move || config::write_durably(&fs, &dir, &path, text.as_bytes()))
+        .await
+}
+
+/// The workspace the working copy of the local repository at `location` follows, as its
+/// checkout says: `default` if it has none.
+///
+/// # Errors
+///
+/// `damaged-repository` if the file does not read as a checkout; `io` if it can't be read.
+pub async fn followed<E: Env>(env: &E, location: &Location) -> Result<WorkspaceName, Failure> {
+    let path = file(location);
+    let at = path.clone();
+    let fs = env.fs().clone();
+    let read = env
+        .blocking(move || config::read_capped(&fs, &at))
+        .await
+        .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
+    let bytes = match read {
+        Read::Missing => return Ok(WorkspaceName::default_workspace()),
+        Read::Bytes(bytes) => bytes,
+        Read::TooLarge => return Err(damaged(&path, "it is too large")),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| damaged(&path, "it is not UTF-8"))?;
+    let name = text
+        .lines()
+        .find_map(|line| line.strip_prefix("workspace "))
+        .ok_or_else(|| damaged(&path, "it names no workspace"))?;
+    WorkspaceName::new(name).map_err(|error| damaged(&path, &format!("workspace: {error}")))
+}
+
+/// Writes that the working copy of the local repository at `location` follows the
+/// workspace `name`, durably.
+///
+/// # Errors
+///
+/// `io` if the disk fails: then the file is as it was.
+pub async fn write_followed<E: Env>(
+    env: &E,
+    location: &Location,
+    name: &WorkspaceName,
+) -> Result<(), Failure> {
+    let (fs, dir, path) = (env.fs().clone(), wc_dir(location), file(location));
+    let text = format!("workspace {name}\n");
     env.blocking(move || config::write_durably(&fs, &dir, &path, text.as_bytes()))
         .await
 }

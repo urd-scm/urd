@@ -19,15 +19,19 @@ pub mod log;
 pub mod login;
 pub mod ls;
 pub mod node;
+pub mod promote;
 pub mod publish;
 pub mod refs;
 pub mod remote;
 pub mod show;
 pub mod status;
+pub mod switch;
 pub mod sync;
 pub mod tags;
+pub mod undo;
 pub mod verify;
 pub mod version;
+pub mod ws;
 
 /// How many items a listing for a program gives when `--limit` is absent.
 pub const DEFAULT_LIMIT: usize = 100;

@@ -41,6 +41,21 @@ service Repo {
   rpc CreateChangesets(CreateChangesetsRequest) returns (CreateChangesetsResponse);
   // Makes changesets known, and moves nothing.
   rpc PutChangesets(PutChangesetsRequest) returns (PutChangesetsResponse);
+  // Who the repository takes the caller for.
+  rpc Caller(CallerRequest) returns (CallerResponse);
+  // Makes a workspace at a changeset, owned by the caller.
+  rpc MakeWorkspace(MakeWorkspaceRequest) returns (MakeWorkspaceResponse);
+  // A workspace with its owner, its base and its times, if there is one of that name.
+  rpc WorkspaceInfo(WorkspaceInfoRequest) returns (WorkspaceInfoResponse);
+  // A page of the workspaces, by name: all of them, or one owner's.
+  rpc Workspaces(WorkspacesRequest) returns (WorkspacesResponse);
+  // A page of the log of a workspace, newest first.
+  rpc WorkspaceLog(WorkspaceLogRequest) returns (WorkspaceLogResponse);
+  // Puts the head of a workspace back to that of a version of its log, if it is at the
+  // version expected.
+  rpc RestoreWorkspace(RestoreWorkspaceRequest) returns (RestoreWorkspaceResponse);
+  // Deletes a workspace, if it is at the version expected.
+  rpc DeleteWorkspace(DeleteWorkspaceRequest) returns (DeleteWorkspaceResponse);
   // A ref, if there is one of that name.
   rpc Reference(ReferenceRequest) returns (ReferenceResponse);
   // A page of the refs, by name.
@@ -470,6 +485,112 @@ message PutChangesetsResponse {
   // Their ids, in their order.
   repeated bytes ids = 1;
 }
+
+// What `Caller` is given.
+message CallerRequest {}
+
+// What `Caller` answers.
+message CallerResponse {
+  // The user the repository takes the caller for; absent when it knows no one.
+  optional string user = 1;
+}
+
+// What `MakeWorkspace` is given.
+message MakeWorkspaceRequest {
+  // The name of the workspace.
+  string name = 1;
+  // The changeset it is made at; absent for a workspace with no head.
+  optional bytes base = 2;
+}
+
+// What `MakeWorkspace` answers.
+message MakeWorkspaceResponse {
+  // The workspace.
+  WorkspaceInfo workspace = 1;
+}
+
+// What `WorkspaceInfo` is given.
+message WorkspaceInfoRequest {
+  // The name of the workspace.
+  string name = 1;
+}
+
+// What `WorkspaceInfo` answers.
+message WorkspaceInfoResponse {
+  // The workspace; absent if there is none.
+  WorkspaceInfo workspace = 1;
+}
+
+// A workspace with its name.
+message NamedWorkspace {
+  // The name.
+  string name = 1;
+  // The workspace.
+  WorkspaceInfo workspace = 2;
+}
+
+// What `Workspaces` is given.
+message WorkspacesRequest {
+  // The owner whose workspaces to list; absent for all of them.
+  optional string owner = 1;
+  // The name the page starts after; absent for the first page.
+  optional string after = 2;
+  // The most workspaces the page holds.
+  uint64 limit = 3;
+}
+
+// What `Workspaces` answers.
+message WorkspacesResponse {
+  // The workspaces, in the order of names.
+  repeated NamedWorkspace workspaces = 1;
+  // Whether more workspaces follow the last one.
+  bool more = 2;
+}
+
+// What `WorkspaceLog` is given.
+message WorkspaceLogRequest {
+  // The name of the workspace.
+  string name = 1;
+  // The version the page starts before; absent for the first page.
+  optional uint64 before = 2;
+  // The most entries the page holds.
+  uint64 limit = 3;
+}
+
+// What `WorkspaceLog` answers.
+message WorkspaceLogResponse {
+  // The entries, newest first.
+  repeated WorkspaceMove entries = 1;
+  // Whether older entries follow the last one.
+  bool more = 2;
+}
+
+// What `RestoreWorkspace` is given.
+message RestoreWorkspaceRequest {
+  // The name of the workspace.
+  string name = 1;
+  // The version of its log whose head it goes back to.
+  uint64 version = 2;
+  // The version the workspace must be at.
+  uint64 expected = 3;
+}
+
+// What `RestoreWorkspace` answers.
+message RestoreWorkspaceResponse {
+  // The workspace.
+  WorkspaceInfo workspace = 1;
+}
+
+// What `DeleteWorkspace` is given.
+message DeleteWorkspaceRequest {
+  // The name of the workspace.
+  string name = 1;
+  // The version the workspace must be at.
+  uint64 expected = 2;
+}
+
+// What `DeleteWorkspace` answers.
+message DeleteWorkspaceResponse {}
 
 // What `Reference` is given.
 message ReferenceRequest {

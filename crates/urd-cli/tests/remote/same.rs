@@ -1,15 +1,19 @@
 //! Each command that reads gives the same output on a local repository and once it is
 //! published, and in a clone of it: a repository imported from git, with branches, tags, a
-//! merge and the map of its import.
+//! merge and the map of its import. And each command of workspaces gives the same output on
+//! a local repository and once it is published, but for versions and times.
 
 use std::path::Path;
 
+use serde_json::Value;
+use urd_auth::Op;
 use urd_cli::Exit;
 
 use crate::common::{ok, on_loopback, person, urd, urd_in};
 use crate::node::{Daemon, knows_main};
+use crate::server::token_of;
 use crate::support::git;
-use crate::support::{Ran, mkdir};
+use crate::support::{Ran, mkdir, write};
 
 /// The lines to run, given the directory of the repository of git and its first commit.
 fn lines(source: &Path, first: &str) -> Vec<Vec<String>> {
@@ -155,4 +159,121 @@ fn steady(ran: &Ran) -> Ran {
         out: kept(&ran.out),
         err: kept(&ran.err),
     }
+}
+
+/// The lines of workspaces to run, in order, in a working copy at a changeset that follows
+/// no workspace of these names.
+const WORKSPACE_LINES: &[&[&str]] = &[
+    &["ws", "new", "topic", "--from", "@", "--json"],
+    &["ws", "new", "topic"],
+    &["ws", "show", "topic", "--json"],
+    &["ws", "show", "topic"],
+    &["ws", "log", "topic", "--json"],
+    &["ws", "log", "topic"],
+    &["switch", "topic", "--json"],
+    &["ws", "show", "--json"],
+    &["ws", "list", "--mine", "--json"],
+    &["ws", "list", "--mine"],
+    &["undo", "--json"],
+    &["undo"],
+    &["ws", "new", "side"],
+    &["ws", "delete", "side", "--json"],
+    &["ws", "show", "side", "--json"],
+    &["ws", "delete", "topic", "--json"],
+    &["switch", "nowhere"],
+];
+
+/// `ran` without what differs from one repository to another for the same work: the
+/// versions, which count every write of a repository, and the times. In a document, the
+/// values of those keys; in text, every number, and the spaces that align them.
+fn normalized(ran: &Ran) -> Ran {
+    fn blank(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map.iter_mut() {
+                    if ["version", "made", "moved", "millis", "restored"].contains(&key.as_str()) {
+                        *value = Value::Null;
+                    } else {
+                        blank(value);
+                    }
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(blank),
+            _ => {}
+        }
+    }
+    fn text(text: &str) -> String {
+        if let Ok(mut value) = serde_json::from_str::<Value>(text) {
+            blank(&mut value);
+            return value.to_string();
+        }
+        let mut out = String::new();
+        for c in text.chars() {
+            let c = if c.is_ascii_digit() { '#' } else { c };
+            let repeated = matches!((out.chars().last(), c), (Some('#'), '#') | (Some(' '), ' '));
+            if !repeated {
+                out.push(c);
+            }
+        }
+        out
+    }
+    Ran {
+        exit: ran.exit,
+        out: text(&ran.out),
+        err: text(&ran.err),
+    }
+}
+
+#[test]
+fn each_command_of_workspaces_gives_the_same_output_locally_and_once_published() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let a = root.join("a");
+        mkdir(&env, &a).await;
+        ok(&env, &a, &vars, &["init"]).await;
+        write(&env, &a.join("README"), b"hello\n").await;
+        ok(&env, &a, &vars, &["commit", "-m", "one"]).await;
+
+        let mut local = Vec::new();
+        for line in WORKSPACE_LINES {
+            local.push(urd(&env, &a, &vars, line).await);
+        }
+        let exits: Vec<Exit> = local.iter().map(|ran| ran.exit).collect();
+        let (o, e) = (Exit::Ok, Exit::Error);
+        assert_eq!(
+            exits,
+            [o, e, o, o, o, o, o, o, o, o, e, e, o, o, e, e, e],
+            "{local:#?}"
+        );
+        assert!(
+            local[3].out.contains("owner     Ada Lovelace"),
+            "{local:#?}"
+        );
+        ok(&env, &a, &vars, &["switch", "default"]).await;
+        ok(&env, &a, &vars, &["ws", "new", "side"]).await;
+        ok(&env, &a, &vars, &["ws", "delete", "side"]).await;
+
+        // Published, following `main`, with a token of the same user as the local one.
+        ok(&env, &a, &vars, &["remote", "add", "origin", &server.url()]).await;
+        let token = token_of(&env, &server.dir, "Ada Lovelace", Op::Write).await;
+        let login = urd_in(
+            &env,
+            &a,
+            &vars,
+            &["login", "origin"],
+            token.as_str().as_bytes(),
+        )
+        .await;
+        assert_eq!(login.exit, Exit::Ok, "{login:?}");
+        ok(&env, &a, &vars, &["publish", "--ref", "main"]).await;
+        for (line, before) in WORKSPACE_LINES.iter().zip(&local) {
+            let after = urd(&env, &a, &vars, line).await;
+            assert_eq!(
+                normalized(&after),
+                normalized(before),
+                "urd {line:?} once published"
+            );
+        }
+        server.stop().await;
+    });
 }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
-use urd_engine::RefName;
+use urd_engine::{RefName, WorkspaceName};
 use urd_types::path::RepoPath;
 
 use crate::failure::{Details, Failure};
@@ -110,10 +110,31 @@ pub enum Command {
     },
     /// Send the repository to a server, check it there, then work through the server
     Publish(PublishArgs),
-    /// Make a working copy of a repository on a server, with the files of a ref
+    /// Make a working copy of a repository on a server, in a workspace of its own
     Clone(CloneArgs),
-    /// Move the working copy to the newest head of the ref it follows on the server
+    /// Move the working copy to the head of the workspace or the ref it follows on the server
     Sync,
+    /// Make, list, show or delete workspaces, and read their logs
+    Ws(WsArgs),
+    /// Follow another workspace, or a ref, with the files of its head
+    Switch(SwitchArgs),
+    /// Put the workspace back where it was before its last move, the files with it
+    Undo,
+    /// Put the workspace back to a version of its log, the files with it
+    Restore {
+        /// The version, as `urd ws log` lists it
+        #[arg(value_name = "VERSION")]
+        number: u64,
+    },
+    /// Move a ref forward to a changeset that descends from its head
+    Promote {
+        /// The ref
+        #[arg(value_name = "REF", value_parser = ref_name)]
+        reference: RefName,
+        /// The changeset to move it to
+        #[arg(value_name = "REVISION")]
+        revision: String,
+    },
     /// Run the daemon of this machine: one cache of objects for all its working copies
     #[command(after_help = NODE_HELP)]
     Node,
@@ -295,16 +316,20 @@ pub struct PublishArgs {
     /// The remote to publish to: the only one if none is named
     #[arg(value_name = "REMOTE")]
     pub remote: Option<String>,
-    /// The ref the working copy follows on the server, made at its head if the repository
-    /// has no ref of that name
-    #[arg(long = "ref", value_name = "NAME", default_value = "main")]
-    pub reference: String,
+    /// Follow this ref on the server instead of a workspace, made at the head if the
+    /// repository has no ref of that name
+    #[arg(long = "ref", value_name = "NAME", conflicts_with = "workspace")]
+    pub reference: Option<String>,
+    /// Follow this workspace on the server, made at the head if it is not there, instead of
+    /// one of the user's own
+    #[arg(long, value_name = "NAME", value_parser = workspace_name)]
+    pub workspace: Option<WorkspaceName>,
 }
 
 /// The arguments of `urd clone`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
 pub struct CloneArgs {
-    /// Write the files of the ref in the working copy (the only kind of clone there is)
+    /// Write the files of the head in the working copy (the only kind of clone there is)
     #[arg(long)]
     pub materialized: bool,
     /// The repository's URL, as in `https://host/name`
@@ -313,9 +338,87 @@ pub struct CloneArgs {
     /// The top of the working copy: the last name of the URL if none is given
     #[arg(value_name = "DIR")]
     pub dir: Option<PathBuf>,
-    /// The ref the working copy follows
-    #[arg(long = "ref", value_name = "NAME", default_value = "main")]
-    pub reference: String,
+    /// Follow this ref instead of a workspace
+    #[arg(long = "ref", value_name = "NAME", conflicts_with = "workspace")]
+    pub reference: Option<String>,
+    /// Follow this workspace, which must be there, instead of one of the user's own made
+    /// at the head of `main`
+    #[arg(long, value_name = "NAME", value_parser = workspace_name)]
+    pub workspace: Option<WorkspaceName>,
+}
+
+/// The arguments of `urd ws`.
+#[derive(Debug, Args)]
+pub struct WsArgs {
+    /// What to do with the workspaces
+    #[command(subcommand)]
+    pub command: WsCommand,
+}
+
+/// The commands of `urd ws`.
+#[derive(Debug, Subcommand)]
+pub enum WsCommand {
+    /// Make a workspace, the user's own, at a changeset: @ if none is given
+    New {
+        /// The workspace's name: lowercase letters, digits, `.`, `_` and `-`
+        #[arg(value_name = "NAME", value_parser = workspace_name)]
+        name: WorkspaceName,
+        /// The changeset it starts at
+        #[arg(long, value_name = "REVISION", default_value = "@")]
+        from: String,
+    },
+    /// List the workspaces, each with its owner and its head
+    List {
+        /// List the user's own only
+        #[arg(long)]
+        mine: bool,
+        /// List the workspaces after this name only
+        #[arg(long, value_name = "NAME", value_parser = workspace_name)]
+        after: Option<WorkspaceName>,
+        /// List at most N workspaces
+        #[arg(long, value_name = "N", value_parser = limit)]
+        limit: Option<usize>,
+    },
+    /// Show a workspace: the one the working copy follows if none is named
+    Show {
+        /// The workspace
+        #[arg(value_name = "NAME", value_parser = workspace_name)]
+        name: Option<WorkspaceName>,
+    },
+    /// Show the log of a workspace, its newest version first: every move of its head
+    Log {
+        /// The workspace: the one the working copy follows if none is named
+        #[arg(value_name = "NAME", value_parser = workspace_name)]
+        name: Option<WorkspaceName>,
+        /// Show the versions before this one only
+        #[arg(long, value_name = "VERSION")]
+        before: Option<u64>,
+        /// Show at most N versions
+        #[arg(long, value_name = "N", value_parser = limit)]
+        limit: Option<usize>,
+    },
+    /// Delete a workspace; its changesets and its log stay
+    Delete {
+        /// The workspace
+        #[arg(value_name = "NAME", value_parser = workspace_name)]
+        name: WorkspaceName,
+    },
+}
+
+/// The arguments of `urd switch`.
+#[derive(Clone, Debug, PartialEq, Eq, Args)]
+pub struct SwitchArgs {
+    /// The workspace to follow
+    #[arg(
+        value_name = "WORKSPACE",
+        value_parser = workspace_name,
+        required_unless_present = "reference",
+        conflicts_with = "reference"
+    )]
+    pub workspace: Option<WorkspaceName>,
+    /// Follow this ref instead of a workspace
+    #[arg(long = "ref", value_name = "NAME", value_parser = ref_name)]
+    pub reference: Option<RefName>,
 }
 
 /// The arguments of `urd import`.
@@ -593,6 +696,11 @@ fn limit(text: &str) -> Result<usize, String> {
 /// A path of the repository, from the top.
 fn repo_path(text: &str) -> Result<RepoPath, String> {
     RepoPath::new(text).map_err(|error| format!("not a path of a repository: {error}"))
+}
+
+/// The name of a workspace.
+fn workspace_name(text: &str) -> Result<WorkspaceName, String> {
+    WorkspaceName::new(text).map_err(|error| format!("not a name of a workspace: {error}"))
 }
 
 /// The name of a ref or a tag.

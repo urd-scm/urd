@@ -72,7 +72,8 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::Changeset(_)
             | R::ZeroLimit(_)
             | R::TooWide(_)
-            | R::TagTooLarge(_) => ErrorCode::InvalidArgument,
+            | R::TagTooLarge(_)
+            | R::OwnerTooLong(_) => ErrorCode::InvalidArgument,
             R::UnknownTree(_)
             | R::UnknownChangeset(_)
             | R::RefClash(_)
@@ -82,7 +83,10 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::SourceDeclared(_)
             | R::Undeclared(_)
             | R::MapUnknown(_)
-            | R::MapConflict(_) => ErrorCode::FailedPrecondition,
+            | R::MapConflict(_)
+            | R::WorkspaceExists(_)
+            | R::NoSuchVersion(_) => ErrorCode::FailedPrecondition,
+            R::NotOwner(_) => ErrorCode::PermissionDenied,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
@@ -505,11 +509,45 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
             given: id_bytes(*given),
             ..Default::default()
         })),
+        Refusal::WorkspaceExists { .. }
+        | Refusal::NoSuchVersion { .. }
+        | Refusal::NotOwner { .. }
+        | Refusal::OwnerTooLong { .. } => workspace_refusal_message(refusal)?,
         _ => return None,
     };
     Some(pe::Refusal {
         refusal: Some(refusal),
         ..Default::default()
+    })
+}
+
+/// A refusal of a call on a workspace, for the wire.
+fn workspace_refusal_message(refusal: &Refusal) -> Option<pe::refusal::Refusal> {
+    use pe::refusal::Refusal as R;
+    Some(match refusal {
+        Refusal::WorkspaceExists { name, owner } => {
+            R::WorkspaceExists(Box::new(pe::WorkspaceExists {
+                name: name.as_str().to_owned(),
+                owner: owner.clone(),
+                ..Default::default()
+            }))
+        }
+        Refusal::NoSuchVersion { name, version } => R::NoSuchVersion(Box::new(pe::NoSuchVersion {
+            name: name.as_str().to_owned(),
+            version: *version,
+            ..Default::default()
+        })),
+        Refusal::NotOwner { name, owner } => R::NotOwner(Box::new(pe::NotOwner {
+            name: name.as_str().to_owned(),
+            owner: owner.clone(),
+            ..Default::default()
+        })),
+        Refusal::OwnerTooLong { len, max } => R::OwnerTooLong(Box::new(pe::TooManyItems {
+            count: count(*len),
+            max: count(*max),
+            ..Default::default()
+        })),
+        _ => return None,
     })
 }
 
@@ -583,6 +621,22 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
             id: wire::source_id(&conflict.id, "id")?,
             mapped: id(&conflict.mapped, "mapped")?,
             given: id(&conflict.given, "given")?,
+        },
+        R::WorkspaceExists(exists) => Refusal::WorkspaceExists {
+            name: wire::workspace_name(&exists.name)?,
+            owner: exists.owner.clone(),
+        },
+        R::NoSuchVersion(no) => Refusal::NoSuchVersion {
+            name: wire::workspace_name(&no.name)?,
+            version: no.version,
+        },
+        R::NotOwner(not) => Refusal::NotOwner {
+            name: wire::workspace_name(&not.name)?,
+            owner: not.owner.clone(),
+        },
+        R::OwnerTooLong(too) => Refusal::OwnerTooLong {
+            len: size(too.count),
+            max: size(too.max),
         },
     })
 }
@@ -1041,6 +1095,7 @@ fn damage_message(damage: &Damage) -> Option<pe::Damage> {
         Damage::NameKey { key } => D::NameKey(key.clone()),
         Damage::Directory { key } => D::Directory(key.clone()),
         Damage::MapKey { key } => D::MapKey(key.clone()),
+        Damage::LogEntry { key } => D::LogEntry(key.clone()),
         Damage::Diff {
             before,
             after,
@@ -1080,6 +1135,7 @@ fn damage_from(message: &pe::Damage) -> Read<Damage> {
         D::NameKey(key) => Damage::NameKey { key: key.clone() },
         D::Directory(key) => Damage::Directory { key: key.clone() },
         D::MapKey(key) => Damage::MapKey { key: key.clone() },
+        D::LogEntry(key) => Damage::LogEntry { key: key.clone() },
         D::Diff(diff) => Damage::Diff {
             before: wire::maybe_id(diff.before.as_deref(), "before")?,
             after: wire::maybe_id(diff.after.as_deref(), "after")?,

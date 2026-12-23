@@ -16,6 +16,12 @@
 //!
 //! The caller a token names goes into the extensions of the call, as a
 //! [`Caller`](urd_auth::Caller), for the handlers and the logs.
+//!
+//! A workspace is written by its owner, or with a token that administers the repository;
+//! a workspace with no owner, as the one a repository starts with, by any token that
+//! writes. For the methods that write a workspace, [`OWNED`], the guard checks the token for
+//! administration too, and says what it found in the extensions of the call; the handler
+//! reads the workspace's owner and refuses the others. Other calls pay no second check.
 
 use std::sync::Arc;
 
@@ -51,6 +57,13 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (REPO, "Workspace", Op::Read),
     (REPO, "CreateChangesets", Op::Write),
     (REPO, "PutChangesets", Op::Write),
+    (REPO, "Caller", Op::Read),
+    (REPO, "MakeWorkspace", Op::Write),
+    (REPO, "WorkspaceInfo", Op::Read),
+    (REPO, "Workspaces", Op::Read),
+    (REPO, "WorkspaceLog", Op::Read),
+    (REPO, "RestoreWorkspace", Op::Write),
+    (REPO, "DeleteWorkspace", Op::Write),
     (REPO, "Reference", Op::Read),
     (REPO, "Refs", Op::Read),
     (REPO, "MakeRef", Op::Write),
@@ -87,6 +100,15 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (OBJECTS, "Put", Op::Write),
     (WATCH, "WatchRefs", Op::Read),
 ];
+
+/// The methods of the service of a repository that write a workspace, which only its owner
+/// or a token that administers the repository may call on it, if it has an owner.
+pub const OWNED: &[&str] = &["CreateChangesets", "RestoreWorkspace", "DeleteWorkspace"];
+
+/// Whether the token of a call administers the repository it names: what a guard leaves in
+/// the extensions of a call of a method of [`OWNED`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Administers(pub(crate) bool);
 
 /// What the method `method` of the service `service` needs, as [`CLASSES`] says; `None`
 /// for a method it does not class.
@@ -153,6 +175,7 @@ impl<E: Env> Interceptor for Guard<E> {
                 "the call carries no token: send one in a header `Authorization: Bearer <token>`",
             ));
         };
+        let mut owned = false;
         let call = match self.scope {
             Scope::Repositories => {
                 let (service, method) = head
@@ -165,6 +188,7 @@ impl<E: Env> Interceptor for Guard<E> {
                         "no token allows {service}/{method}, which has no class"
                     ))
                 })?;
+                owned = service == REPO && OWNED.contains(&method);
                 let repo = head
                     .extensions()
                     .get::<RepoName>()
@@ -179,8 +203,17 @@ impl<E: Env> Interceptor for Guard<E> {
                 op,
             },
         };
-        match self.verifier.check(token, &call, self.env.now()) {
+        let now = self.env.now();
+        match self.verifier.check(token, &call, now) {
             Ok(caller) => {
+                if owned {
+                    let admin = Call {
+                        op: Op::Admin,
+                        ..call
+                    };
+                    let administers = self.verifier.check(token, &admin, now).is_ok();
+                    head.extensions_mut().insert(Administers(administers));
+                }
                 head.extensions_mut().insert(caller);
                 Ok(())
             }

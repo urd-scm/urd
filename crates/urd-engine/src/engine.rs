@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use urd_derive::{
@@ -22,14 +23,14 @@ use urd_types::tree::{self, Entry};
 use crate::bug::Breaks;
 use crate::join::join_all;
 use crate::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, Move, decode_head, encode_head, index_key, log_prefix,
-    workspace_key,
+    Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, Move, WorkspaceRecord, decode_workspace, encode_head,
+    index_key, log_prefix, workspace_key,
 };
 use crate::{
     ChangesPage, Created, Damage, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
-    MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules, RefsPage,
-    Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
-    Workspace, WorkspaceName,
+    LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules,
+    RefsPage, Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage,
+    TagsPage, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_types::Hash;
 
@@ -54,6 +55,8 @@ pub struct Engine<E, O, M> {
     /// Git's ids of contents and of plain directories, shared by every question of git's
     /// tree of a changeset ([`RepoApi::git_tree`]).
     git_ids: GitIdCache,
+    /// The user it acts for: who owns the workspaces it makes, and who moved what it moves.
+    actor: Option<Arc<str>>,
     pub(crate) breaks: Breaks,
 }
 
@@ -85,6 +88,7 @@ impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
             objects: self.objects.clone(),
             meta: self.meta.clone(),
             git_ids: self.git_ids.clone(),
+            actor: self.actor.clone(),
             breaks: self.breaks,
         }
     }
@@ -103,8 +107,27 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             objects,
             meta,
             git_ids: GitIdCache::new(GIT_CACHE_BYTES),
+            actor: None,
             breaks: Breaks::default(),
         }
+    }
+
+    /// The same engine, acting for `user`: the workspaces it makes are `user`'s, and each
+    /// move of a workspace it makes says `user` made it. An engine acts for no one unless
+    /// it is told: what it makes then has no owner, and its moves say no one.
+    ///
+    /// The engine does not check who may write what: a server checks a caller first, then
+    /// hands the call to an engine acting for the caller; the command line acts for its
+    /// configured user.
+    #[must_use]
+    pub fn acting_for(mut self, user: impl Into<String>) -> Self {
+        self.actor = Some(Arc::from(user.into()));
+        self
+    }
+
+    /// The user it acts for, if any.
+    pub fn actor(&self) -> Option<&str> {
+        self.actor.as_deref()
     }
 
     /// The same engine, with `cache` as its cache of git's ids, in place of one of
@@ -137,6 +160,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             after: None,
             millis: engine.millis(),
             cause: Cause::Made,
+            by: None,
+            previous: None,
         };
         let txn = Txn::new(
             vec![Cond::Absent(FORMAT_KEY.to_vec())],
@@ -204,15 +229,27 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         &self,
         name: &WorkspaceName,
     ) -> Result<Option<Workspace>, Error> {
+        Ok(self
+            .read_record(name)
+            .await?
+            .map(|(record, version)| Workspace {
+                head: record.head,
+                version,
+            }))
+    }
+
+    /// The workspace `name` as its key holds it, with its version, read from the metadata
+    /// store.
+    pub(crate) async fn read_record(
+        &self,
+        name: &WorkspaceName,
+    ) -> Result<Option<(WorkspaceRecord, u64)>, Error> {
         let key = workspace_key(name);
         let read = self.meta.get(&key).await.map_err(Error::meta)?;
         let Some(entry) = read.value else {
             return Ok(None);
         };
-        Ok(Some(Workspace {
-            head: decode_head(&key, &entry.value)?,
-            version: entry.version,
-        }))
+        Ok(Some((decode_workspace(&key, &entry.value)?, entry.version)))
     }
 
     /// Whether the repository knows changeset `id`: its index entry first, which is written
@@ -565,6 +602,56 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
         check_batch(changesets.len())?;
         crate::create::put(self, changesets).await
+    }
+
+    fn caller(&self) -> impl Future<Output = Result<Option<String>, Error>> + Send {
+        std::future::ready(Ok(self.actor().map(str::to_owned)))
+    }
+
+    async fn make_workspace(
+        &self,
+        name: &WorkspaceName,
+        base: Option<ChangesetId>,
+    ) -> Result<WorkspaceInfo, Error> {
+        crate::workspace::make(self, name, base).await
+    }
+
+    async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
+        Ok(self
+            .read_record(name)
+            .await?
+            .map(|(record, version)| crate::workspace::info(record, version)))
+    }
+
+    async fn workspaces(
+        &self,
+        owner: Option<&str>,
+        after: Option<&WorkspaceName>,
+        limit: usize,
+    ) -> Result<WorkspacesPage, Error> {
+        crate::workspace::list(self, owner, after, limit).await
+    }
+
+    async fn workspace_log(
+        &self,
+        name: &WorkspaceName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<LogPage, Error> {
+        crate::workspace::log(self, name, before, limit).await
+    }
+
+    async fn restore_workspace(
+        &self,
+        name: &WorkspaceName,
+        version: u64,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        crate::workspace::restore(self, name, version, expected).await
+    }
+
+    async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
+        crate::workspace::delete(self, name, expected).await
     }
 
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {

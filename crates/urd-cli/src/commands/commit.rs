@@ -55,6 +55,7 @@ use urd_types::path::RepoPath;
 use urd_types::shard::NewObject;
 use urd_wc::{Change, FileState, VerifyError, read_verified};
 
+use crate::checkout::Follows;
 use crate::commands::status::{problem_entry, problem_line, system_path};
 use crate::context::Context;
 use crate::failure::{Details, Failure, WorkspaceEntry};
@@ -132,6 +133,8 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
         offset: context.utc_offset(),
     };
     let repo = repo::open_api(context, &location, repo::Access::Deferred).await?;
+    let follows = repo.follows();
+    let remote = repo.remote().is_some();
     let mut warnings = Vec::new();
     let made = commit(
         &env,
@@ -143,6 +146,7 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
         &mut warnings,
     )
     .await;
+    let made = made.map_err(|failure| retold(failure, &follows, remote));
     // Durable before it answers: step 8, the close as the barrier.
     let (closed, notes) = repo.finish().await;
     warnings.extend(notes);
@@ -164,6 +168,31 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
         context.warn(warning);
     }
     made
+}
+
+/// `failure` told of the workspace the working copy follows, `follows`, rather than of
+/// `default`, which names it in the commit: a lost race of a working copy of a remote
+/// repository is caught up with by `urd sync`.
+fn retold(mut failure: Failure, follows: &Follows, remote: bool) -> Failure {
+    let Follows::Workspace(name) = follows else {
+        return failure;
+    };
+    if let Details::WorkspaceMoved { workspace, .. } = &mut *failure.details {
+        failure.message = failure.message.replacen(
+            &format!("the workspace {workspace} "),
+            &format!("the workspace {name} "),
+            1,
+        );
+        name.as_str().clone_into(workspace);
+        if remote {
+            failure.hint = Some(
+                "another moved it on the server: bring the working copy to it with `urd sync`, \
+                 then commit again"
+                    .to_owned(),
+            );
+        }
+    }
+    failure
 }
 
 /// The failure of a commit whose close, its barrier, failed: `io`. Its changeset may or may
@@ -523,7 +552,7 @@ fn nothing_to_commit(head: Option<ChangesetId>) -> Failure {
 
 /// The failure of a creation on `workspace` that expected `expected`, where the workspace
 /// is `now`.
-fn moved(workspace: &WorkspaceName, expected: u64, now: Option<Workspace>) -> Failure {
+pub(crate) fn moved(workspace: &WorkspaceName, expected: u64, now: Option<Workspace>) -> Failure {
     let at = match now {
         None => "is gone".to_owned(),
         Some(Workspace {

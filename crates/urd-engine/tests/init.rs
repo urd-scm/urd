@@ -20,6 +20,8 @@ fn init_writes_the_format_the_default_workspace_and_its_first_move() {
             after: None,
             millis: EPOCH_MILLIS,
             cause: Cause::Made,
+            by: None,
+            previous: None,
         };
         assert_eq!(
             repo.dump().await,
@@ -165,6 +167,8 @@ fn a_clock_before_the_epoch_is_written_as_a_negative_time() {
             after: None,
             millis: -1500,
             cause: Cause::Made,
+            by: None,
+            previous: None,
         };
         assert_eq!(state[2].1, made.encode());
         assert_eq!(state[1].1, encode_head(None));

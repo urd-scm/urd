@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
-    NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceName,
+    LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
+    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName,
+    WorkspacesPage,
 };
 use urd_env::Env;
 use urd_rpc::{RemoteClient, Resolve};
@@ -212,6 +213,57 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         rules: RefRules,
     ) -> Result<Ref, Error> {
         self.noted(self.upstream.make_ref(name, head, rules).await)
+    }
+
+    async fn caller(&self) -> Result<Option<String>, Error> {
+        self.noted(self.upstream.caller().await)
+    }
+
+    async fn make_workspace(
+        &self,
+        name: &WorkspaceName,
+        base: Option<ChangesetId>,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.noted(self.upstream.make_workspace(name, base).await)
+    }
+
+    async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
+        self.noted(self.upstream.workspace_info(name).await)
+    }
+
+    async fn workspaces(
+        &self,
+        owner: Option<&str>,
+        after: Option<&WorkspaceName>,
+        limit: usize,
+    ) -> Result<WorkspacesPage, Error> {
+        self.noted(self.upstream.workspaces(owner, after, limit).await)
+    }
+
+    async fn workspace_log(
+        &self,
+        name: &WorkspaceName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<LogPage, Error> {
+        self.noted(self.upstream.workspace_log(name, before, limit).await)
+    }
+
+    async fn restore_workspace(
+        &self,
+        name: &WorkspaceName,
+        version: u64,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.noted(
+            self.upstream
+                .restore_workspace(name, version, expected)
+                .await,
+        )
+    }
+
+    async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
+        self.noted(self.upstream.delete_workspace(name, expected).await)
     }
 
     async fn move_ref(&self, name: &RefName, to: ChangesetId, expected: u64) -> Result<Ref, Error> {

@@ -41,6 +41,7 @@ use urd_proto::view::v1 as pv;
 use urd_proto::watch::v1 as pw;
 
 use crate::MAX_MESSAGE_BYTES;
+use crate::auth::Administers;
 use crate::errors::to_connect;
 use crate::objects::ObjectStore;
 use crate::watch::RefFeed;
@@ -72,7 +73,9 @@ pub trait Resolve: Send + Sync + 'static {
     /// caller is. By default [`resolve`](Self::resolve)'s answer, whoever calls.
     ///
     /// A server that answers each caller with a repository of its own overrides it: one
-    /// that sends the calls on to another server with the caller's token, for one.
+    /// that sends the calls on to another server with the caller's token, or one whose
+    /// repository acts for the caller a [`Guard`](crate::Guard) left (the workspaces it makes
+    /// are the caller's, and the moves it makes say the caller made them).
     fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<Self::Repo>> {
         let _ = extensions;
         self.resolve(name)
@@ -377,6 +380,21 @@ impl<R: Resolve> Handlers<R> {
         }
     }
 
+    /// The repository a call that makes or moves a workspace is for, acting for the caller
+    /// the guard left, and who that caller is.
+    fn repo_for(&self, ctx: &RequestContext) -> Result<(Arc<R::Repo>, Who), ConnectError> {
+        let repo = self.repo(ctx)?;
+        let user = ctx
+            .extensions()
+            .get::<urd_auth::Caller>()
+            .map(|caller| caller.user.clone());
+        let admin = ctx
+            .extensions()
+            .get::<Administers>()
+            .is_some_and(|administers| administers.0);
+        Ok((repo, Who { user, admin }))
+    }
+
     /// The store of objects of the repository a call is for.
     pub(crate) fn objects(&self, ctx: &RequestContext) -> Result<ObjectStore, ConnectError> {
         self.repo(ctx)?;
@@ -401,12 +419,27 @@ impl<R: Resolve> Handlers<R> {
     }
 }
 
+/// Who a call is from, as the guard left it.
+pub(crate) struct Who {
+    /// The user its token names; `None` on a server that checks no token, where every
+    /// caller writes every workspace.
+    user: Option<String>,
+    /// Whether its token administers the repository, which writes every workspace.
+    admin: bool,
+}
+
 /// The trait of the service, one method per call, each handed to the function of the same
-/// name in [`calls`]. A call marked `[moved]` makes or moves the ref its request names, and
-/// its answer holds the ref as it is now: the feed of the repository's refs is told before
-/// the call is answered, so that a watcher hears of the move about when its caller does.
+/// name in [`calls`]: with the repository alone, or for the calls that make or move a
+/// workspace, with the repository acting for the caller and who the caller is. A call marked
+/// `[moved]` makes or moves the ref its request names, and its answer holds the ref as it is
+/// now: the feed of the repository's refs is told before the call is answered, so that a
+/// watcher hears of the move about when its caller does.
 macro_rules! handlers {
-    ($($method:ident: $request:ident => $response:ident $([$moved:ident])?,)*) => {
+    (
+        $($method:ident: $request:ident => $response:ident $([$moved:ident])?,)*
+        ;
+        $($acting:ident: $acting_request:ident => $acting_response:ident,)*
+    ) => {
         #[allow(refining_impl_trait, reason = "each answer is of the call's own message")]
         impl<R: Resolve> pb::Repo for Handlers<R> {
             $(
@@ -425,6 +458,19 @@ macro_rules! handlers {
                     }
                 }
             )*
+            $(
+                fn $acting(
+                    &self,
+                    ctx: RequestContext,
+                    request: ServiceRequest<'_, pb::$acting_request>,
+                ) -> impl Future<Output = ServiceResult<pb::$acting_response>> + Send {
+                    let request = request.to_owned_message();
+                    async move {
+                        let (repo, who) = self.repo_for(&ctx)?;
+                        Response::ok(calls::$acting(&*repo, &who, request).await?)
+                    }
+                }
+            )*
         }
     };
 }
@@ -437,8 +483,10 @@ handlers! {
     content_infos: ContentInfosRequest => ContentInfosResponse,
     contents_of_git_blobs: ContentsOfGitBlobsRequest => ContentsOfGitBlobsResponse,
     workspace: WorkspaceRequest => WorkspaceResponse,
-    create_changesets: CreateChangesetsRequest => CreateChangesetsResponse,
     put_changesets: PutChangesetsRequest => PutChangesetsResponse,
+    workspace_info: WorkspaceInfoRequest => WorkspaceInfoResponse,
+    workspaces: WorkspacesRequest => WorkspacesResponse,
+    workspace_log: WorkspaceLogRequest => WorkspaceLogResponse,
     reference: ReferenceRequest => ReferenceResponse,
     refs: RefsRequest => RefsResponse,
     make_ref: MakeRefRequest => MakeRefResponse [moved],
@@ -465,6 +513,12 @@ handlers! {
     first_parent_ancestor: FirstParentAncestorRequest => FirstParentAncestorResponse,
     file_changes: FileChangesRequest => FileChangesResponse,
     changed_files: ChangedFilesRequest => ChangedFilesResponse,
+    ;
+    caller: CallerRequest => CallerResponse,
+    make_workspace: MakeWorkspaceRequest => MakeWorkspaceResponse,
+    create_changesets: CreateChangesetsRequest => CreateChangesetsResponse,
+    restore_workspace: RestoreWorkspaceRequest => RestoreWorkspaceResponse,
+    delete_workspace: DeleteWorkspaceRequest => DeleteWorkspaceResponse,
 }
 
 impl From<Bad> for ConnectError {
@@ -485,9 +539,10 @@ fn failed(error: Error) -> ConnectError {
 /// Each call: its request read, the repository asked, its answer written.
 mod calls {
     use super::{
-        Bad, ConnectError, RepoApi, encode_tag, failed, id, id_bytes, ids, ids_bytes, pb, size,
-        tag_key, wire,
+        Bad, ConnectError, Error, RepoApi, Who, encode_tag, failed, id, id_bytes, ids, ids_bytes,
+        pb, size, tag_key, wire,
     };
+    use urd_engine::{Refusal, WorkspaceName};
 
     /// What a call gives.
     type Answer<T> = Result<T, ConnectError>;
@@ -596,11 +651,145 @@ mod calls {
         })
     }
 
+    /// Refuses a write of the workspace `name` by `who`, unless `who` owns it or
+    /// administers the repository, or the workspace has no owner (the one a repository
+    /// starts with, or one made before owners were kept: any token that writes writes it),
+    /// or it is not there, or no token was checked.
+    async fn owned<A: RepoApi>(repo: &A, who: &Who, name: &WorkspaceName) -> Answer<()> {
+        let Some(user) = &who.user else {
+            return Ok(());
+        };
+        if who.admin {
+            return Ok(());
+        }
+        let Some(info) = repo.workspace_info(name).await.map_err(failed)? else {
+            return Ok(());
+        };
+        match info.owner {
+            Some(theirs) if theirs != *user => Err(failed(Error::Refused(Refusal::NotOwner {
+                name: name.clone(),
+                owner: Some(theirs),
+            }))),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) async fn caller<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        _request: pb::CallerRequest,
+    ) -> Answer<pb::CallerResponse> {
+        let user = match &who.user {
+            Some(user) => Some(user.clone()),
+            None => repo.caller().await.map_err(failed)?,
+        };
+        Ok(pb::CallerResponse {
+            user,
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn make_workspace<A: RepoApi>(
+        repo: &A,
+        _who: &Who,
+        request: pb::MakeWorkspaceRequest,
+    ) -> Answer<pb::MakeWorkspaceResponse> {
+        let name = wire::workspace_name(&request.name)?;
+        let base = wire::maybe_id(request.base.as_deref(), "base")?;
+        let info = repo.make_workspace(&name, base).await.map_err(failed)?;
+        Ok(pb::MakeWorkspaceResponse {
+            workspace: buffa::MessageField::some(wire::workspace_info_message(&info)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn workspace_info<A: RepoApi>(
+        repo: &A,
+        request: pb::WorkspaceInfoRequest,
+    ) -> Answer<pb::WorkspaceInfoResponse> {
+        let info = repo
+            .workspace_info(&wire::workspace_name(&request.name)?)
+            .await
+            .map_err(failed)?;
+        Ok(pb::WorkspaceInfoResponse {
+            workspace: info
+                .as_ref()
+                .map_or_else(buffa::MessageField::none, |info| {
+                    buffa::MessageField::some(wire::workspace_info_message(info))
+                }),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn workspaces<A: RepoApi>(
+        repo: &A,
+        request: pb::WorkspacesRequest,
+    ) -> Answer<pb::WorkspacesResponse> {
+        let after = request
+            .after
+            .as_deref()
+            .map(wire::workspace_name)
+            .transpose()?;
+        let page = repo
+            .workspaces(
+                request.owner.as_deref(),
+                after.as_ref(),
+                size(request.limit),
+            )
+            .await
+            .map_err(failed)?;
+        Ok(wire::workspaces_message(&page))
+    }
+
+    pub(super) async fn workspace_log<A: RepoApi>(
+        repo: &A,
+        request: pb::WorkspaceLogRequest,
+    ) -> Answer<pb::WorkspaceLogResponse> {
+        let name = wire::workspace_name(&request.name)?;
+        let page = repo
+            .workspace_log(&name, request.before, size(request.limit))
+            .await
+            .map_err(failed)?;
+        Ok(wire::log_message(&page))
+    }
+
+    pub(super) async fn restore_workspace<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::RestoreWorkspaceRequest,
+    ) -> Answer<pb::RestoreWorkspaceResponse> {
+        let name = wire::workspace_name(&request.name)?;
+        owned(repo, who, &name).await?;
+        let info = repo
+            .restore_workspace(&name, request.version, request.expected)
+            .await
+            .map_err(failed)?;
+        Ok(pb::RestoreWorkspaceResponse {
+            workspace: buffa::MessageField::some(wire::workspace_info_message(&info)),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn delete_workspace<A: RepoApi>(
+        repo: &A,
+        who: &Who,
+        request: pb::DeleteWorkspaceRequest,
+    ) -> Answer<pb::DeleteWorkspaceResponse> {
+        let name = wire::workspace_name(&request.name)?;
+        owned(repo, who, &name).await?;
+        repo.delete_workspace(&name, request.expected)
+            .await
+            .map_err(failed)?;
+        Ok(pb::DeleteWorkspaceResponse::default())
+    }
+
     pub(super) async fn create_changesets<A: RepoApi>(
         repo: &A,
+        who: &Who,
         request: pb::CreateChangesetsRequest,
     ) -> Answer<pb::CreateChangesetsResponse> {
         let workspace = wire::workspace_name(&request.workspace)?;
+        owned(repo, who, &workspace).await?;
         let created = repo
             .create_changesets(&workspace, request.changesets, request.expected)
             .await

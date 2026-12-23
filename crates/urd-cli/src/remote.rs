@@ -2,10 +2,18 @@
 //! repository ([`RepoApi`]) that sends each call to the server, but for what the working
 //! copy holds itself and what a cache can answer.
 //!
-//! **What the working copy holds itself** is its checkout ([`Checkout`]): the ref it
-//! follows and the changeset its files are at. The workspace `default` of a remote
-//! repository is that checkout, read from `.urd/wc/checkout` and never from the server, so
-//! that a status asks the server nothing. A commit makes its changeset on the server, moves
+//! **What the working copy holds itself** is its checkout ([`Checkout`]): the workspace or
+//! the ref it follows, and the changeset its files are at. The workspace `default` of a
+//! remote repository is that checkout, read from `.urd/wc/checkout` and never from the
+//! server, so that a status asks the server nothing.
+//!
+//! A commit of a working copy that follows a workspace creates its changeset on the
+//! workspace, on the server, on the condition that the workspace is at the version the
+//! checkout holds; the checkout then takes the workspace's new version. Where another
+//! moved the workspace meanwhile, the commit fails as a lost race, and `urd sync` brings
+//! the working copy to it first.
+//!
+//! A commit of a working copy that follows a ref makes its changeset on the server, moves
 //! the checkout to it, then moves the ref forward on the server if the ref is where the
 //! checkout was, or behind the new changeset; where someone moved the ref elsewhere
 //! meanwhile, the ref stays, and the commit says so in a warning.
@@ -24,9 +32,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, Failure as EngineFailure, FilesPage, Found,
-    FoundMapped, HistoryPage, Listing, MAX_LISTING, Moves, NoGitTree, Oid, Ref, RefName, RefRules,
-    RefsPage, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
-    Transport, TransportKind, Workspace, WorkspaceName,
+    FoundMapped, HistoryPage, Listing, LogPage, MAX_LISTING, Moves, NoGitTree, Oid, Ref, RefName,
+    RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage,
+    TagsPage, Transport, TransportKind, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_env::Env;
 use urd_local::Local;
@@ -40,7 +48,7 @@ use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Fetch;
 use urd_types::tree::{self, Entry};
 
-use crate::checkout::{self, Checkout};
+use crate::checkout::{self, Checkout, Follows};
 use crate::node::Route;
 use crate::repository::Location;
 
@@ -484,6 +492,14 @@ fn not_moved(reference: &RefName, error: &Error) -> String {
     )
 }
 
+/// The error of a checkout that could not be written, after a commit's changeset was made
+/// on the server.
+fn checkout_failure(failure: &crate::failure::Failure) -> Error {
+    store_failure(StoreError::Failed(Arc::new(std::io::Error::other(
+        failure.message.clone(),
+    ))))
+}
+
 /// The error of a cache that failed.
 fn store_failure(error: StoreError) -> Error {
     Error::Failed(EngineFailure::Objects(error))
@@ -602,6 +618,25 @@ impl<E: Env> RepoApi for Remote<E> {
                 }),
             });
         }
+        let reference = match &checkout.follows {
+            Follows::Ref(reference) => reference.clone(),
+            Follows::Workspace(name) => {
+                let created = self
+                    .inner
+                    .client
+                    .create_changesets(name, changesets, expected)
+                    .await?;
+                let moved = Checkout {
+                    base: Some(created.head),
+                    version: created.version,
+                    ..checkout
+                };
+                self.set_checkout(moved)
+                    .await
+                    .map_err(|failure| checkout_failure(&failure))?;
+                return Ok(created);
+            }
+        };
         let made = self.inner.client.put_changesets(changesets).await?;
         let Some(&head) = made.last() else {
             return Err(Error::Refused(urd_engine::Refusal::EmptyBatch));
@@ -612,17 +647,65 @@ impl<E: Env> RepoApi for Remote<E> {
             ..checkout.clone()
         };
         let version = moved.version;
-        if let Err(failure) = self.set_checkout(moved).await {
-            return Err(store_failure(StoreError::Failed(Arc::new(
-                std::io::Error::other(failure.message),
-            ))));
-        }
-        self.follow(&checkout.reference, checkout.base, head).await;
+        self.set_checkout(moved)
+            .await
+            .map_err(|failure| checkout_failure(&failure))?;
+        self.follow(&reference, checkout.base, head).await;
         Ok(Created { head, version })
     }
 
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
         self.inner.client.put_changesets(changesets).await
+    }
+
+    async fn caller(&self) -> Result<Option<String>, Error> {
+        self.inner.client.caller().await
+    }
+
+    async fn make_workspace(
+        &self,
+        name: &WorkspaceName,
+        base: Option<ChangesetId>,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.inner.client.make_workspace(name, base).await
+    }
+
+    async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
+        self.inner.client.workspace_info(name).await
+    }
+
+    async fn workspaces(
+        &self,
+        owner: Option<&str>,
+        after: Option<&WorkspaceName>,
+        limit: usize,
+    ) -> Result<WorkspacesPage, Error> {
+        self.inner.client.workspaces(owner, after, limit).await
+    }
+
+    async fn workspace_log(
+        &self,
+        name: &WorkspaceName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<LogPage, Error> {
+        self.inner.client.workspace_log(name, before, limit).await
+    }
+
+    async fn restore_workspace(
+        &self,
+        name: &WorkspaceName,
+        version: u64,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.inner
+            .client
+            .restore_workspace(name, version, expected)
+            .await
+    }
+
+    async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
+        self.inner.client.delete_workspace(name, expected).await
     }
 
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {

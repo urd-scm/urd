@@ -14,7 +14,7 @@ use urd_types::path::RepoPath;
 use urd_types::shard::{DiffError, ReadError};
 
 use crate::state::StateError;
-use crate::{Ref, RefName, SourceId, SourceName, Tag, Workspace};
+use crate::{Ref, RefName, SourceId, SourceName, Tag, Workspace, WorkspaceName};
 
 /// Why a call of [`RepoApi`](crate::RepoApi) failed.
 ///
@@ -197,6 +197,38 @@ pub enum Refusal {
         /// The changeset the entry gives it.
         given: ChangesetId,
     },
+    /// A workspace made where there is one of that name already.
+    WorkspaceExists {
+        /// The workspace.
+        name: WorkspaceName,
+        /// Its owner, if it has one.
+        owner: Option<String>,
+    },
+    /// A version that the log of a workspace does not hold.
+    NoSuchVersion {
+        /// The workspace.
+        name: WorkspaceName,
+        /// The version asked for.
+        version: u64,
+    },
+    /// A write of a workspace by another than its owner, whose token does not administer
+    /// the repository either: a server's refusal, which an engine in the caller's process
+    /// never gives.
+    NotOwner {
+        /// The workspace.
+        name: WorkspaceName,
+        /// Its owner, if the server named it: a workspace of no owner is written by any
+        /// token that writes.
+        owner: Option<String>,
+    },
+    /// A workspace made for a user whose name is longer than the keys of the metadata store
+    /// hold.
+    OwnerTooLong {
+        /// The length of the name, in bytes.
+        len: usize,
+        /// The most it may be.
+        max: usize,
+    },
 }
 
 /// Why a changeset of a batch is refused. The checks run in the order of the variants
@@ -309,7 +341,8 @@ pub enum Damage {
         /// The key.
         key: Vec<u8>,
     },
-    /// A key of a ref or a tag whose name is not a name ([`RefName`]).
+    /// A key of a ref, a tag or a workspace whose name is not a name ([`RefName`],
+    /// [`WorkspaceName`]).
     NameKey {
         /// The key.
         key: Vec<u8>,
@@ -322,6 +355,13 @@ pub enum Damage {
     /// A key of the map of a source whose id is not an id of a source ([`SourceId`]):
     /// longer than one can be.
     MapKey {
+        /// The key.
+        key: Vec<u8>,
+    },
+    /// An entry of the log of a workspace that the workspace, or the entry after it, names
+    /// as the version before, and that is not there; or a key of a log that is not its
+    /// prefix and a version.
+    LogEntry {
         /// The key.
         key: Vec<u8>,
     },
@@ -599,11 +639,53 @@ impl fmt::Display for Refusal {
                 f,
                 "entry {index} maps {id} to {given}, and it is mapped to {mapped}"
             ),
+            Self::WorkspaceExists { .. }
+            | Self::NoSuchVersion { .. }
+            | Self::NotOwner { .. }
+            | Self::OwnerTooLong { .. } => workspace_text(self, f),
         }
     }
 }
 
 impl StdError for Refusal {}
+
+/// The text of a refusal of a call on a workspace.
+fn workspace_text(refusal: &Refusal, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match refusal {
+        Refusal::WorkspaceExists { name, owner } => {
+            write!(
+                f,
+                "the workspace {name} exists already{}",
+                whose(owner.as_ref(), ", ")
+            )
+        }
+        Refusal::NoSuchVersion { name, version } => {
+            write!(
+                f,
+                "the log of the workspace {name} has no version {version}"
+            )
+        }
+        Refusal::NotOwner { name, owner } => write!(
+            f,
+            "the workspace {name} is {}: only its owner, or a token that administers the \
+             repository, writes it",
+            match owner {
+                Some(_) => whose(owner.as_ref(), ""),
+                None => "another's".to_owned(),
+            }
+        ),
+        Refusal::OwnerTooLong { len, max } => {
+            write!(f, "a workspace's owner of {len} bytes, more than {max}")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `owner`'s, after `before`, for a message that names a workspace's owner; nothing if
+/// there is none.
+fn whose(owner: Option<&String>, before: &str) -> String {
+    owner.map_or_else(String::new, |user| format!("{before}{user}'s"))
+}
 
 impl fmt::Display for ChangesetRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -686,7 +768,7 @@ impl fmt::Display for Damage {
             ),
             Self::NameKey { key } => write!(
                 f,
-                "the key \"{}\" holds no name of a ref or a tag",
+                "the key \"{}\" holds no name of a ref, a tag or a workspace",
                 key.escape_ascii()
             ),
             Self::Directory { key } => write!(
@@ -697,6 +779,11 @@ impl fmt::Display for Damage {
             Self::MapKey { key } => write!(
                 f,
                 "the key \"{}\" of a map holds no id of a source",
+                key.escape_ascii()
+            ),
+            Self::LogEntry { key } => write!(
+                f,
+                "the entry \"{}\" of the log of a workspace is named and not there",
                 key.escape_ascii()
             ),
             Self::Diff {
@@ -725,7 +812,8 @@ impl StdError for Damage {
             Self::IndexKey { .. }
             | Self::NameKey { .. }
             | Self::Directory { .. }
-            | Self::MapKey { .. } => None,
+            | Self::MapKey { .. }
+            | Self::LogEntry { .. } => None,
             Self::Diff { error, .. } => Some(error),
         }
     }
