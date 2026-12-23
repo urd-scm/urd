@@ -112,8 +112,9 @@
 //!    ([`check_file_changes_async`](urd_types::changeset::check_file_changes_async)): every
 //!    node is there, the rules that cross nodes hold, and the layout is the one a build
 //!    gives;
-//! 5. every changed file's contents are there, of the size it states, as the info of the
-//!    contents says (see [Contents](#contents)), looked up once each;
+//! 5. every changed file's contents are there, in the namespace of its path (see
+//!    [Regions](#regions)), of the size it states, as the info of the contents there says
+//!    (see [Contents](#contents)), looked up once each;
 //! 6. every copy's source is a file in the tree of the parent it names;
 //! 7. its changes apply to the tree of its first parent ([`urd_derive::apply`]'s rules).
 //!
@@ -233,6 +234,31 @@
 //! succeeds; the alias stays with the first. A changeset may name either. Nothing in a
 //! repository needs the alias, only what reads from git and what writes to it: they find
 //! the first under that id, and must check it.
+//!
+//! # Regions
+//!
+//! A **region** protects the contents of the files of a folder: they are kept in the
+//! region's namespace of the store of objects ([`urd_store::Namespace`]), and read only from
+//! there, while names, paths, sizes, listings, changesets and their messages stay public.
+//! Ids never depend on regions: a changeset, its tree and their ids are the same with or
+//! without them. An engine knows the regions of its repository from its options
+//! ([`Engine::with_regions`], a [`RegionMap`]), none by default.
+//!
+//! - **Contents in their namespace.** The forms of the content calls that take a namespace
+//!   ([`RepoApi::put_contents_in`] and the rest) put, read and look for contents there, with
+//!   their records there (see [`urd_derive`]); a caller puts the contents of each file in
+//!   the namespace of its path ([`Engine::namespace_of`]). A region the engine does not know
+//!   is refused, [`Refusal::UnknownRegion`].
+//! - **Creating changesets** checks each changed file's contents in the namespace of its
+//!   path (step 5 below): contents put only in the public namespace, for a path in a
+//!   region, are missing ([`ChangesetRefusal::MissingContent`]).
+//! - **Deriving** trees and comparing them reads no content, in a region or not. Git's tree
+//!   of a changeset ([`RepoApi::git_tree`]) reads the records of the public namespace alone:
+//!   it is not yet asked of a changeset with files in a region, whose contents have no
+//!   public records.
+//!
+//! The engine does not check who may read a region: like the check of who may write a
+//! workspace, the server makes it, as it knows the caller.
 //!
 //! # The order of writes, and crashes
 //!
@@ -402,6 +428,7 @@ mod map;
 mod name;
 mod query;
 mod refs;
+mod regions;
 pub mod state;
 mod workspace;
 
@@ -421,6 +448,7 @@ pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,
     InvalidWorkspaceName, RefName, SourceId, SourceIdPrefix, SourceName, WorkspaceName,
 };
+pub use regions::RegionMap;
 /// The info of a content, as [`RepoApi::content_infos`] gives it: re-exported from
 /// `urd-derive`, so that a caller names it through this crate.
 pub use urd_derive::ContentInfo;

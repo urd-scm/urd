@@ -7,12 +7,13 @@ use std::time::UNIX_EPOCH;
 
 use urd_derive::{
     ContentError, ContentInfo, ContentPut, DeriveError, GitIdCache, GitTree, GraphRecord,
-    NoGitTree, RootTree, What, blob_content, content_info, derive_with, derived, heal_info,
+    NoGitTree, RootTree, What, blob_content_in, content_info_in, derive_with, derived,
+    heal_info_in,
 };
 use urd_env::Env;
 use urd_git::oid::Oid;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
-use urd_store::{ObjectBackend, ObjectBackendExt, StoreFetch};
+use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, StoreFetch};
 use urd_types::changeset::{Changeset, FileChangeList};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::object::{Object, ObjectType};
@@ -20,6 +21,7 @@ use urd_types::path::{Name, RepoPath};
 use urd_types::shard::FetchError;
 use urd_types::tree::{self, Entry};
 
+use crate::api::unknown_region;
 use crate::bug::Breaks;
 use crate::join::join_all;
 use crate::state::{
@@ -29,8 +31,8 @@ use crate::state::{
 use crate::{
     ChangesPage, Created, Damage, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
     LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules,
-    RefsPage, Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage,
-    TagsPage, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
+    RefsPage, Refusal, RegionMap, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag,
+    TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_types::Hash;
 
@@ -57,6 +59,8 @@ pub struct Engine<E, O, M> {
     git_ids: GitIdCache,
     /// The user it acts for: who owns the workspaces it makes, and who moved what it moves.
     actor: Option<Arc<str>>,
+    /// The regions of the repository: where the contents of each path are kept.
+    pub(crate) regions: RegionMap,
     pub(crate) breaks: Breaks,
 }
 
@@ -89,6 +93,7 @@ impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
             meta: self.meta.clone(),
             git_ids: self.git_ids.clone(),
             actor: self.actor.clone(),
+            regions: self.regions.clone(),
             breaks: self.breaks,
         }
     }
@@ -108,6 +113,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             meta,
             git_ids: GitIdCache::new(GIT_CACHE_BYTES),
             actor: None,
+            regions: RegionMap::new(),
             breaks: Breaks::default(),
         }
     }
@@ -138,6 +144,35 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     pub fn with_git_cache(mut self, cache: GitIdCache) -> Self {
         self.git_ids = cache;
         self
+    }
+
+    /// The same engine, with `regions` as the regions of its repository: the contents of a
+    /// path in a region are put, checked and read in the region's namespace (see
+    /// [Regions](crate#regions)). An engine knows no region unless it is told: every path is
+    /// public, and every call in a region's namespace is refused.
+    #[must_use]
+    pub fn with_regions(mut self, regions: RegionMap) -> Self {
+        self.regions = regions;
+        self
+    }
+
+    /// The regions of its repository.
+    pub fn regions(&self) -> &RegionMap {
+        &self.regions
+    }
+
+    /// The namespace the contents of the file at `path` are kept in: its region's, or the
+    /// public one.
+    pub fn namespace_of(&self, path: &RepoPath) -> Namespace {
+        self.regions.namespace_of(path)
+    }
+
+    /// Refuses `ns` if it is the namespace of a region the repository does not have.
+    fn check_namespace(&self, ns: &Namespace) -> Result<(), Error> {
+        match ns.region() {
+            Some(region) if !self.regions.contains(region) => Err(unknown_region(region)),
+            _ => Ok(()),
+        }
     }
 
     /// Makes the state of a repository in `meta`, if it has none, and gives the engine
@@ -458,6 +493,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// checked.
     async fn put_all(
         &self,
+        ns: &Namespace,
         contents: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     ) -> Result<Vec<ContentId>, Error> {
         let objects = &self.objects;
@@ -465,7 +501,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         let read = join_all(
             contents
                 .into_iter()
-                .map(|(bytes, frame)| ContentPut::read_framed(objects, bytes, frame)),
+                .map(|(bytes, frame)| ContentPut::read_in(objects, ns, bytes, frame)),
         )
         .await;
         let mut puts = read
@@ -499,8 +535,13 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
 
 impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        self.has_contents_in(Namespace::PUBLIC, ids).await
+    }
+
+    async fn has_contents_in(&self, ns: &Namespace, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
         check_ids(ids.len())?;
-        let answers = join_all(ids.iter().map(|id| self.objects.has(id.hash()))).await;
+        self.check_namespace(ns)?;
+        let answers = join_all(ids.iter().map(|id| self.objects.has_in(ns, id.hash()))).await;
         answers
             .into_iter()
             .map(|answer| answer.map_err(Error::objects))
@@ -508,20 +549,43 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     }
 
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
+        self.put_contents_in(Namespace::PUBLIC, contents).await
+    }
+
+    async fn put_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<Vec<u8>>,
+    ) -> Result<Vec<ContentId>, Error> {
         check_call(contents.len(), contents.iter().map(Vec::len))?;
-        self.put_all(contents.into_iter().map(|bytes| (bytes, None)).collect())
-            .await
+        self.check_namespace(ns)?;
+        self.put_all(
+            ns,
+            contents.into_iter().map(|bytes| (bytes, None)).collect(),
+        )
+        .await
     }
 
     async fn put_framed_contents(
         &self,
         contents: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Vec<ContentId>, Error> {
+        self.put_framed_contents_in(Namespace::PUBLIC, contents)
+            .await
+    }
+
+    async fn put_framed_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<ContentId>, Error> {
         check_call(
             contents.len(),
             contents.iter().map(|(bytes, _)| bytes.len()),
         )?;
+        self.check_namespace(ns)?;
         self.put_all(
+            ns,
             contents
                 .into_iter()
                 .map(|(bytes, frame)| (bytes, Some(frame)))
@@ -553,9 +617,30 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         self.objects.get_content(id).await.map_err(Error::objects)
     }
 
+    async fn read_content_in(
+        &self,
+        ns: &Namespace,
+        id: ContentId,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        self.check_namespace(ns)?;
+        self.objects
+            .get_content_in(ns, id)
+            .await
+            .map_err(Error::objects)
+    }
+
     async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
+        self.content_infos_in(Namespace::PUBLIC, ids).await
+    }
+
+    async fn content_infos_in(
+        &self,
+        ns: &Namespace,
+        ids: &[ContentId],
+    ) -> Result<Vec<Option<ContentInfo>>, Error> {
         check_ids(ids.len())?;
-        let read = join_all(ids.iter().map(|&id| content_info(&self.objects, id))).await;
+        self.check_namespace(ns)?;
+        let read = join_all(ids.iter().map(|&id| content_info_in(&self.objects, ns, id))).await;
         let mut healed = BTreeMap::new();
         let mut infos = Vec::with_capacity(ids.len());
         for (&id, info) in ids.iter().zip(read) {
@@ -566,7 +651,9 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
                 } else {
                     // Healed one at a time: a content is read whole, and a call holds at
                     // most one in memory, whatever their sizes.
-                    let found = heal_info(&self.objects, id).await.map_err(Error::content)?;
+                    let found = heal_info_in(&self.objects, ns, id)
+                        .await
+                        .map_err(Error::content)?;
                     healed.insert(id, found);
                     found
                 };
@@ -577,12 +664,26 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     }
 
     async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
-        check_ids(blobs.len())?;
-        join_all(blobs.iter().map(|&blob| blob_content(&self.objects, blob)))
+        self.contents_of_git_blobs_in(Namespace::PUBLIC, blobs)
             .await
-            .into_iter()
-            .map(|answer| answer.map_err(Error::content))
-            .collect()
+    }
+
+    async fn contents_of_git_blobs_in(
+        &self,
+        ns: &Namespace,
+        blobs: &[Oid],
+    ) -> Result<Vec<Option<ContentId>>, Error> {
+        check_ids(blobs.len())?;
+        self.check_namespace(ns)?;
+        join_all(
+            blobs
+                .iter()
+                .map(|&blob| blob_content_in(&self.objects, ns, blob)),
+        )
+        .await
+        .into_iter()
+        .map(|answer| answer.map_err(Error::content))
+        .collect()
     }
 
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {

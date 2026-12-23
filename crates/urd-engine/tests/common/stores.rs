@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 
 use tokio::sync::Barrier;
 use urd_meta::{Entry, Key, KeyRange, MemMeta, MetaBackend, MetaError, Outcome, Read, Txn, Write};
-use urd_store::{ObjectBackend, Put, SetOnce, StoreError, Stored};
+use urd_store::{Namespace, ObjectBackend, Put, SetOnce, StoreError, Stored};
 use urd_types::Hash;
 use urd_types::object::ObjectType;
 
@@ -18,6 +18,8 @@ use urd_types::object::ObjectType;
 pub struct Log {
     /// The objects read, in order, with the type of what was found.
     pub gets: Vec<(Hash, Option<ObjectType>)>,
+    /// Of them, those read in a region's namespace, with the region.
+    pub region_gets: Vec<(Namespace, Hash)>,
     /// The objects written, in order.
     pub puts: Vec<(ObjectType, Hash)>,
     /// The calls to `has`.
@@ -85,6 +87,37 @@ impl<B: ObjectBackend> ObjectBackend for Counting<B> {
     fn has(&self, id: Hash) -> impl Future<Output = Result<bool, StoreError>> + Send {
         self.log.lock().unwrap().has += 1;
         self.inner.has(id)
+    }
+
+    fn put_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<Put, StoreError>> + Send {
+        self.log.lock().unwrap().puts.push((ty, id));
+        self.inner.put_in(ns, ty, id, bytes)
+    }
+
+    async fn get_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Stored>, StoreError> {
+        let got = self.inner.get_in(ns, id).await;
+        let ty = got.as_ref().ok().and_then(|got| got.as_ref().map(|s| s.ty));
+        let mut log = self.log.lock().unwrap();
+        log.gets.push((id, ty));
+        if !ns.is_public() {
+            log.region_gets.push((ns.clone(), id));
+        }
+        got
+    }
+
+    fn has_in(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.log.lock().unwrap().has += 1;
+        self.inner.has_in(ns, id)
     }
 
     fn set_record(

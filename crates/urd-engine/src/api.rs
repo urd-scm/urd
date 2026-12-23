@@ -6,6 +6,7 @@ use std::future::Future;
 
 use urd_derive::{ContentInfo, NoGitTree};
 use urd_git::oid::Oid;
+use urd_store::Namespace;
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
@@ -13,7 +14,7 @@ use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Change;
 use urd_types::tree::{Entry, File};
 
-use crate::{Error, RefName, SourceId, SourceIdPrefix, SourceName, WorkspaceName};
+use crate::{Error, RefName, Refusal, SourceId, SourceIdPrefix, SourceName, WorkspaceName};
 
 /// The most items one call of [`put_contents`](RepoApi::put_contents),
 /// [`put_change_lists`](RepoApi::put_change_lists), [`has_contents`](RepoApi::has_contents),
@@ -321,6 +322,19 @@ pub struct FilesPage {
 /// 5. A read **at** a changeset, and a question on one, needs a known one: an unknown one
 ///    is [`Error::Unknown`], not an empty answer. A path the tree lacks is `None`, or an
 ///    empty listing.
+/// 6. **Contents live in a namespace** ([`Namespace`]): the public one, or a region's, which
+///    protects the contents of the files of its folders. The methods that move the bytes of
+///    files, or say what a namespace holds of them, have a form that takes the namespace
+///    ([`has_contents_in`](Self::has_contents_in), [`put_contents_in`](Self::put_contents_in),
+///    [`put_framed_contents_in`](Self::put_framed_contents_in),
+///    [`read_content_in`](Self::read_content_in), [`content_infos_in`](Self::content_infos_in),
+///    [`contents_of_git_blobs_in`](Self::contents_of_git_blobs_in)); the forms without one
+///    are the public namespace's. A caller that has a path finds its namespace in the
+///    regions of the repository ([`RegionMap::namespace_of`](crate::RegionMap::namespace_of)).
+///    A region the repository does not have is refused
+///    ([`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion)), and so is every region by
+///    an implementation that keeps none: the default of each form that takes a namespace.
+///    Everything else (changesets, trees, listings, sizes) is public.
 ///
 /// The futures are `Send`, so that a caller may run them on any task.
 pub trait RepoApi: Send + Sync {
@@ -386,6 +400,79 @@ pub trait RepoApi: Send + Sync {
         self.put_contents(contents.into_iter().map(|(bytes, _)| bytes).collect())
     }
 
+    /// Whether the namespace `ns` holds the contents named by each of `ids`, in their order:
+    /// in the public namespace, the answer of [`has_contents`](Self::has_contents).
+    ///
+    /// The default answers in the public namespace with `has_contents`, and refuses every
+    /// region's.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`has_contents`](Self::has_contents);
+    /// [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion) for a region the repository
+    /// does not have.
+    fn has_contents_in(
+        &self,
+        ns: &Namespace,
+        ids: &[ContentId],
+    ) -> impl Future<Output = Result<Vec<bool>, Error>> + Send {
+        async move {
+            match ns {
+                Namespace::Public => self.has_contents(ids).await,
+                Namespace::Region(region) => Err(unknown_region(region)),
+            }
+        }
+    }
+
+    /// Puts `contents` in the namespace `ns`, each with its records there: in the public
+    /// namespace, what [`put_contents`](Self::put_contents) does. The records of a namespace
+    /// say what it holds and nothing of another: the same bytes put in two namespaces are
+    /// stored in each.
+    ///
+    /// The default puts in the public namespace with `put_contents`, and refuses every
+    /// region's.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`put_contents`](Self::put_contents);
+    /// [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion) for a region the repository
+    /// does not have: then nothing is stored.
+    fn put_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<Vec<u8>>,
+    ) -> impl Future<Output = Result<Vec<ContentId>, Error>> + Send {
+        async move {
+            match ns {
+                Namespace::Public => self.put_contents(contents).await,
+                Namespace::Region(region) => Err(unknown_region(region)),
+            }
+        }
+    }
+
+    /// Puts `contents`, each given with a frame of it, in the namespace `ns`: in the public
+    /// namespace, what [`put_framed_contents`](Self::put_framed_contents) does.
+    ///
+    /// The default puts in the public namespace with `put_framed_contents`, and in a
+    /// region's with [`put_contents_in`](Self::put_contents_in), the bytes alone.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`put_contents_in`](Self::put_contents_in).
+    fn put_framed_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> impl Future<Output = Result<Vec<ContentId>, Error>> + Send {
+        async move {
+            if ns.is_public() {
+                return self.put_framed_contents(contents).await;
+            }
+            let bytes = contents.into_iter().map(|(bytes, _)| bytes).collect();
+            self.put_contents_in(ns, bytes).await
+        }
+    }
+
     /// Puts `nodes`, the encoded nodes of sharded lists of file changes
     /// ([`FileChangeList`](urd_types::changeset::FileChangeList)), and gives their ids in
     /// their order. Each must decode as a node, alone; nothing else is checked here: a list
@@ -412,6 +499,81 @@ pub trait RepoApi: Send + Sync {
         &self,
         id: ContentId,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Error>> + Send;
+
+    /// The contents named `id` in the namespace `ns`, or `None` if the repository does not
+    /// hold them there: in the public namespace, the answer of
+    /// [`read_content`](Self::read_content).
+    ///
+    /// The default reads the public namespace with `read_content`, and refuses every
+    /// region's.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`read_content`](Self::read_content);
+    /// [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion) for a region the repository
+    /// does not have.
+    fn read_content_in(
+        &self,
+        ns: &Namespace,
+        id: ContentId,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Error>> + Send {
+        async move {
+            match ns {
+                Namespace::Public => self.read_content(id).await,
+                Namespace::Region(region) => Err(unknown_region(region)),
+            }
+        }
+    }
+
+    /// The info of each of the contents `ids` in the namespace `ns`, from their records
+    /// there: in the public namespace, the answer of [`content_infos`](Self::content_infos).
+    /// `None` for contents the namespace does not hold.
+    ///
+    /// The default reads the public namespace with `content_infos`, and refuses every
+    /// region's.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`content_infos`](Self::content_infos);
+    /// [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion) for a region the repository
+    /// does not have.
+    fn content_infos_in(
+        &self,
+        ns: &Namespace,
+        ids: &[ContentId],
+    ) -> impl Future<Output = Result<Vec<Option<ContentInfo>>, Error>> + Send {
+        async move {
+            match ns {
+                Namespace::Public => self.content_infos(ids).await,
+                Namespace::Region(region) => Err(unknown_region(region)),
+            }
+        }
+    }
+
+    /// The contents of the namespace `ns` whose git blob ids are `blobs`, from their aliases
+    /// there: in the public namespace, the answer of
+    /// [`contents_of_git_blobs`](Self::contents_of_git_blobs).
+    ///
+    /// The default reads the public namespace with `contents_of_git_blobs`, and refuses
+    /// every region's.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`contents_of_git_blobs`](Self::contents_of_git_blobs);
+    /// [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion) for a region the repository
+    /// does not have.
+    fn contents_of_git_blobs_in(
+        &self,
+        ns: &Namespace,
+        blobs: &[Oid],
+    ) -> impl Future<Output = Result<Vec<Option<ContentId>>, Error>> + Send {
+        async move {
+            match ns {
+                Namespace::Public => self.contents_of_git_blobs(blobs).await,
+                Namespace::Region(region) => Err(unknown_region(region)),
+            }
+        }
+    }
 
     /// The info of each of the contents `ids`, in their order: its size and its git blob
     /// id, read from its record, not from the content. `None` for contents the repository
@@ -1106,4 +1268,11 @@ pub trait RepoApi: Send + Sync {
         after: Option<&RepoPath>,
         limit: usize,
     ) -> impl Future<Output = Result<FilesPage, Error>> + Send;
+}
+
+/// The refusal of a call in the namespace of `region`, which the repository does not have.
+pub(crate) fn unknown_region(region: &urd_store::RegionId) -> Error {
+    Error::Refused(Refusal::UnknownRegion {
+        region: region.clone(),
+    })
 }

@@ -543,6 +543,16 @@
 //! the wrong type or length, and an alias that is not 32 bytes, are refused with the key
 //! ([`RecordError`]).
 //!
+//! The records above are those of the public namespace of the store. A content put in the
+//! namespace of a region (see [`urd_store::Namespace`]) has its records there: the same
+//! values, under `content/region/`, the region's id, `/`, then `info/1/` or `git/1/` and the
+//! id ([`info_key_in`], [`alias_key_in`]). So the records of a namespace say what that
+//! namespace holds and no other, and the rules below hold in each: an info names a content
+//! stored in its namespace, and a content put in two namespaces is stored, with its
+//! records, in each. Every function on contents has a form that takes the namespace
+//! ([`put_content_in`], [`content_info_in`], [`healed_info_in`], [`blob_content_in`],
+//! [`ContentPut::read_in`]); the forms without one are those of the public namespace.
+//!
 //! ## The rules
 //!
 //! 1. **Order of writes**: the content, then its info, then its alias, each once the one
@@ -600,9 +610,10 @@ mod kept;
 mod tree;
 
 pub use content::{
-    ALIAS_PREFIX, ContentError, ContentInfo, ContentPut, INFO_PREFIX, RecordError, RecordProblem,
-    alias_key, blob_content, content_info, decode_alias, encode_alias, heal_info, healed_info,
-    info_key, put_content,
+    ALIAS_PREFIX, ContentError, ContentInfo, ContentPut, INFO_PREFIX, REGION_PREFIX, RecordError,
+    RecordProblem, alias_key, alias_key_in, blob_content, blob_content_in, content_info,
+    content_info_in, decode_alias, encode_alias, heal_info, heal_info_in, healed_info,
+    healed_info_in, info_key, info_key_in, put_content, put_content_in,
 };
 pub use derived::{Derived, DerivedWith, derive, derive_with, derived, mapping_key};
 pub use error::{DeriveError, Refusal, What};

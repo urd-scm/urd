@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use urd_derive::{DeriveError, GraphRecord, RootTree, TreeBatch, derive, healed_info};
+use urd_derive::{DeriveError, GraphRecord, RootTree, TreeBatch, derive, healed_info_in};
 use urd_env::Env;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
-use urd_store::{ObjectBackend, StoreError, StoreFetch};
+use urd_store::{Namespace, ObjectBackend, StoreError, StoreFetch};
 use urd_types::changeset::{
     Changeset, FileChange, FileChanges, check_file_changes_async, file_changes_async,
 };
@@ -291,14 +291,15 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         Ok(())
     }
 
-    /// Checks the change of `path`; `sizes` holds the lengths of the contents met so far.
+    /// Checks the change of `path`; `sizes` holds the lengths of the contents met so far,
+    /// in the namespace each was found in.
     async fn check_file(
         &mut self,
         index: usize,
         id: ChangesetId,
         path: &RepoPath,
         change: &FileChange,
-        sizes: &mut BTreeMap<ContentId, u64>,
+        sizes: &mut BTreeMap<(Namespace, ContentId), u64>,
     ) -> Result<(), Error> {
         let FileChange::Change {
             content,
@@ -310,12 +311,14 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             return Ok(());
         };
         let engine = self.engine;
-        let actual = if let Some(&actual) = sizes.get(content) {
+        // The contents of a path in a region are there, and only there.
+        let key = (engine.regions.namespace_of(path), *content);
+        let actual = if let Some(&actual) = sizes.get(&key) {
             actual
         } else {
             // The length is in the info of the contents: they are read, once, only to heal
             // an info that is missing.
-            let Some(info) = healed_info(&engine.objects, *content)
+            let Some(info) = healed_info_in(&engine.objects, &key.0, *content)
                 .await
                 .map_err(Error::content)?
             else {
@@ -328,7 +331,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                     },
                 ));
             };
-            sizes.insert(*content, info.size);
+            sizes.insert(key, info.size);
             info.size
         };
         if actual != *size {
