@@ -63,6 +63,17 @@ async fn stalled(server: &Running, declared: u64) -> tokio::net::TcpStream {
     stream
 }
 
+/// Whether the server answered on `stream`, or closed it: a held call that was refused.
+async fn answered(stream: &mut tokio::net::TcpStream) -> bool {
+    let mut byte = [0];
+    tokio::time::timeout(
+        Duration::from_millis(20),
+        tokio::io::AsyncReadExt::read(stream, &mut byte),
+    )
+    .await
+    .is_ok()
+}
+
 /// Whether `error` is the refusal of a limit.
 fn exhausted(error: &Error) -> bool {
     matches!(
@@ -103,20 +114,30 @@ fn calls_past_the_limit_are_refused_at_once() {
         .await;
         let repo = server.client("mono");
         repo.has_contents(&[]).await.unwrap();
-        let held = [stalled(&server, 100).await, stalled(&server, 100).await];
-        // Once both are in flight, a third call is refused, and at once.
-        let _refused = until(
-            "a call past the limit refused",
-            || async {
-                let start = tokio::time::Instant::now();
-                let answer = repo.has_contents(&[]).await;
-                (answer, start.elapsed())
-            },
-            |(answer, took)| {
-                matches!(answer, Err(error) if exhausted(error)) && *took < Duration::from_secs(2)
-            },
-        )
-        .await;
+        let mut held = [stalled(&server, 100).await, stalled(&server, 100).await];
+        // Once both are in flight, a third call is refused, and at once. A call that asks
+        // before a held one is read takes its place, and the held one is refused: it is sent
+        // again.
+        let deadline = tokio::time::Instant::now() + HANG;
+        loop {
+            let start = tokio::time::Instant::now();
+            let answer = repo.has_contents(&[]).await;
+            if matches!(&answer, Err(error) if exhausted(error))
+                && start.elapsed() < Duration::from_secs(2)
+            {
+                break;
+            }
+            for stream in &mut held {
+                if answered(stream).await {
+                    *stream = stalled(&server, 100).await;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a call past the limit refused: not within {HANG:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         drop(held);
         // Their permits come back with them.
         let _taken = until(
@@ -193,15 +214,21 @@ fn bytes_past_the_limit_are_refused() {
         assert!(answer.contains("resource_exhausted"), "{answer}");
 
         // Three quarters of the bytes held: a request of 600 KiB does not fit, a small one
-        // does.
-        let held = stalled(&server, 768 << 10).await;
+        // does. A large one that comes before the held one is read holds its bytes, and the
+        // held one is refused: it is sent again.
+        let mut held = stalled(&server, 768 << 10).await;
         let large = || repo.put_contents(vec![vec![7; 600 << 10]]);
-        let _refused = until(
-            "a large request refused",
-            large,
-            |answer| matches!(answer, Err(error) if exhausted(error)),
-        )
-        .await;
+        let deadline = tokio::time::Instant::now() + HANG;
+        while !matches!(large().await, Err(error) if exhausted(&error)) {
+            if answered(&mut held).await {
+                held = stalled(&server, 768 << 10).await;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a large request refused: not within {HANG:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         repo.has_contents(&[ContentId::of(b"x")]).await.unwrap();
         drop(held);
         let _taken = until("the bytes taken again", large, Result::is_ok).await;
@@ -415,21 +442,33 @@ fn a_call_that_declares_no_length_is_refused_once_its_bytes_pass_the_limit() {
         drop(held);
         let _taken = until("the bytes taken again", large, Result::is_ok).await;
 
-        let mut stream = chunked(&server).await;
+        let (mut reading, mut writing) = chunked(&server).await.into_split();
+        // The answer is read as it comes, while the body is still being written: a server
+        // that closes a connection with bytes it has not read resets it, and on some
+        // systems a reset drops what the client had not read yet.
+        let answered = tokio::spawn(async move {
+            let mut answer = Vec::new();
+            let _ = tokio::time::timeout(
+                HANG,
+                tokio::io::AsyncReadExt::read_to_end(&mut reading, &mut answer),
+            )
+            .await;
+            String::from_utf8_lossy(&answer).into_owned()
+        });
         // Two MiB, in chunks of 64 KiB: the server stops reading past its MiB. Writes may
         // fail once it has answered and closed.
         let chunk = vec![0x55; 64 << 10];
         for _ in 0..32 {
             let size = format!("{:x}\r\n", chunk.len());
-            if stream.write_all(size.as_bytes()).await.is_err()
-                || stream.write_all(&chunk).await.is_err()
-                || stream.write_all(b"\r\n").await.is_err()
+            if writing.write_all(size.as_bytes()).await.is_err()
+                || writing.write_all(&chunk).await.is_err()
+                || writing.write_all(b"\r\n").await.is_err()
             {
                 break;
             }
         }
-        let _ = stream.write_all(b"0\r\n\r\n").await;
-        let answer = answer(&mut stream).await;
+        let _ = writing.write_all(b"0\r\n\r\n").await;
+        let answer = answered.await.unwrap();
         assert!(answer.starts_with("HTTP/1.1 429"), "{answer}");
         assert!(answer.contains("resource_exhausted"), "{answer}");
         // Its bytes came back.
