@@ -88,7 +88,7 @@ pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, Re
 pub use errors::{RemoteCause, connect_error};
 pub use objects::{
     Answer, BadAnswer, FetchProgress, Fetched, MAX_EXPANDED, MAX_OBJECT_IDS, Object, ObjectStore,
-    ObjectsClient, ObjectsError, PART_BYTES, Part, Trees, Wrong, expanded,
+    ObjectsClient, ObjectsError, PART_BYTES, Part, Trees, Wrong, expanded, expanded_in,
 };
 pub use server::{
     Resolve, ServiceOptions, called_repo, router, router_with, router_with_objects, serve,

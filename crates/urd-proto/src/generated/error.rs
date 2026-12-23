@@ -1446,6 +1446,9 @@ impl ::buffa::Message for Refusal {
                         += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::refusal::Refusal::UnknownRegion(x) => {
+                    size += 2u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -1620,6 +1623,9 @@ impl ::buffa::Message for Refusal {
                         buf,
                     );
                     x.write_to(__cache, buf);
+                }
+                __buffa::oneof::refusal::Refusal::UnknownRegion(x) => {
+                    ::buffa::types::put_string_field(23u32, x, buf);
                 }
             }
         }
@@ -2048,6 +2054,17 @@ impl ::buffa::Message for Refusal {
                         ),
                     );
                 }
+            }
+            23u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.refusal = ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::UnknownRegion(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -14568,6 +14585,7 @@ pub mod __buffa {
                 OwnerTooLong(
                     ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
                 ),
+                UnknownRegion(::buffa::alloc::string::String),
             }
             impl ::buffa::Oneof for Refusal {}
             impl From<super::super::super::TooManyBytes> for Refusal {

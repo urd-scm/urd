@@ -6,10 +6,15 @@
 //! only when the client has taken what was sent. An expansion walks the trees level by
 //! level, the root's level first, so that each directory is first met at its smallest depth,
 //! and so expanded as far as the depth asked allows.
+//!
+//! In a repository with regions, an expansion follows the path of each node: the contents
+//! of a file are read from the namespace of its path, if the call may read it, and a node
+//! met at two paths is walked at each, and sent once.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use connectrpc::{
     ConnectError, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
@@ -17,13 +22,14 @@ use connectrpc::{
 use futures_util::stream::{self, FuturesOrdered, Stream, StreamExt};
 use urd_engine::{Error, Failure, MAX_CALL_BYTES, MAX_ITEMS, Refusal, RepoApi};
 use urd_proto::objects::v1 as po;
-use urd_store::StoreError;
+use urd_store::{Namespace, RegionId, StoreError};
 use urd_types::Hash;
 use urd_types::changeset::FileChangeList;
 use urd_types::frame;
 use urd_types::object::{Object as _, ObjectType};
+use urd_types::path::RepoPath;
 
-use super::{MAX_EXPANDED, MAX_OBJECT_IDS, ObjectStore, PART_BYTES, READS_AHEAD, node};
+use super::{MAX_EXPANDED, MAX_OBJECT_IDS, ObjectStore, PART_BYTES, READS_AHEAD, named_node, node};
 use crate::errors::to_connect;
 use crate::server::{Handlers, Resolve};
 use crate::wire::{self, Bad};
@@ -43,11 +49,13 @@ impl<R: Resolve> po::Objects for Handlers<R> {
     ) -> impl Future<Output = ServiceResult<ServiceStream<po::Frames>>> + Send {
         // Nothing is read before the answer starts: its stream reads as it is polled.
         let answer = self.objects(&ctx).and_then(|store| {
+            let ns = store.namespace(request.region)?;
             let ids = asked(request.ids.iter().copied())?;
             let reads = stream::iter(ids)
                 .map(move |id| {
-                    let read = store.frame(id);
-                    async move { (id, read.await) }
+                    let read = store.frame_in(&ns, id);
+                    let ns = ns.clone();
+                    async move { (id, ns, read.await) }
                 })
                 .buffered(READS_AHEAD);
             Response::ok(Box::pin(parts(reads)) as ServiceStream<po::Frames>)
@@ -62,7 +70,12 @@ impl<R: Resolve> po::Objects for Handlers<R> {
     ) -> ServiceResult<ServiceStream<po::Frames>> {
         let store = self.objects(&ctx)?;
         let root = wire::hash(request.root, "root")?;
-        expanded(store, root, request.depth, request.contents_up_to).await
+        let regions = request
+            .regions
+            .iter()
+            .map(|region| store.region(region))
+            .collect::<Result<Vec<_>, _>>()?;
+        expanded_in(store, root, request.depth, request.contents_up_to, regions).await
     }
 
     async fn has(
@@ -71,9 +84,10 @@ impl<R: Resolve> po::Objects for Handlers<R> {
         request: ServiceRequest<'_, po::HasRequest>,
     ) -> ServiceResult<po::HasResponse> {
         let store = self.objects(&ctx)?;
+        let ns = store.namespace(request.region)?;
         let ids = asked_all(request.ids.iter().copied())?;
         let found: Vec<Result<bool, StoreError>> = stream::iter(ids.iter().copied())
-            .map(|id| store.has(id))
+            .map(|id| store.has_in(&ns, id))
             .buffered(LOOKUPS)
             .collect()
             .await;
@@ -96,7 +110,8 @@ impl<R: Resolve> po::Objects for Handlers<R> {
     ) -> ServiceResult<po::PutResponse> {
         let repo = self.repo(&ctx)?;
         let store = self.objects(&ctx)?;
-        let objects = checked_puts(request.frames.iter().copied())?;
+        let ns = store.namespace(request.region)?;
+        let objects = checked_puts(request.frames.iter().copied(), &ns)?;
         let mut contents = Vec::new();
         let mut lists = Vec::new();
         let mut chunks = Vec::new();
@@ -107,14 +122,14 @@ impl<R: Resolve> po::Objects for Handlers<R> {
                 // again here.
                 ObjectType::Content => contents.push((bytes, frame.to_vec())),
                 ObjectType::FileChangeList => lists.push(bytes),
-                _ => chunks.push(store.put(ty, id, bytes)),
+                _ => chunks.push(store.put_in(&ns, ty, id, bytes)),
             }
         }
         for put in futures_util::future::join_all(chunks).await {
             put.map_err(store_failed)?;
         }
         if !contents.is_empty() {
-            repo.put_framed_contents(contents)
+            repo.put_framed_contents_in(&ns, contents)
                 .await
                 .map_err(|error| to_connect(&error))?;
         }
@@ -146,9 +161,33 @@ pub async fn expanded(
     depth: Option<u32>,
     contents_up_to: Option<u64>,
 ) -> ServiceResult<ServiceStream<po::Frames>> {
+    expanded_in(store, root, depth, contents_up_to, Vec::new()).await
+}
+
+/// The answer to a call of `Expand` that lists `regions`: as [`expanded`], with the
+/// contents of the files of those regions too. In a repository with regions
+/// ([`ObjectStore::with_regions`]), the contents of each file are read from the namespace of
+/// its path, if it is the public one or one of `regions`, and named missing otherwise.
+///
+/// # Errors
+///
+/// As [`expanded`]; `not_found` for a region the store's repository does not have.
+pub async fn expanded_in(
+    store: ObjectStore,
+    root: Hash,
+    depth: Option<u32>,
+    contents_up_to: Option<u64>,
+    regions: Vec<RegionId>,
+) -> ServiceResult<ServiceStream<po::Frames>> {
+    for region in &regions {
+        store.region(region.as_str())?;
+    }
     // The root is read before the answer starts, so that a root that is no tree is refused
     // as the call's error.
-    let first = store.frame(root).await.map_err(store_failed)?;
+    let first = store
+        .frame_in(Namespace::PUBLIC, root)
+        .await
+        .map_err(store_failed)?;
     if let Some(frame) = &first {
         let tag = frame::decode(frame)
             .map_err(|error| corrupt(root, &error))?
@@ -160,7 +199,14 @@ pub async fn expanded(
             )));
         }
     }
+    // Paths are followed only in a repository with regions.
+    let place = if store.regions().is_empty() {
+        Place::Anywhere
+    } else {
+        Place::Dir(Arc::from(""))
+    };
     let expansion = Expansion {
+        allowed: regions.into_iter().collect(),
         store,
         depth,
         up_to: contents_up_to,
@@ -168,9 +214,11 @@ pub async fn expanded(
         current: VecDeque::new(),
         next: VecDeque::new(),
         seen: BTreeSet::from([root]),
+        walked: BTreeSet::new(),
+        withheld: BTreeSet::new(),
         reads: FuturesOrdered::new(),
     };
-    let reads = Box::pin(expansion.reads_from(root, first));
+    let reads = Box::pin(expansion.reads_from(root, place, first));
     Response::ok(Box::pin(parts_or_failure(reads)) as ServiceStream<po::Frames>)
 }
 
@@ -194,11 +242,12 @@ fn asked_all<'a>(ids: impl ExactSizeIterator<Item = &'a [u8]>) -> Result<Vec<Has
         .collect()
 }
 
-/// The objects of the frames of a call of `Put`, each checked: a frame that does not
-/// decode, whose payload does not unpack, whose bytes don't hash to its id, or of an object
-/// a client may not store, refuses the call.
+/// The objects of the frames of a call of `Put` in the namespace `ns`, each checked: a frame
+/// that does not decode, whose payload does not unpack, whose bytes don't hash to its id, or
+/// of an object a client may not store, or not in `ns`, refuses the call.
 fn checked_puts<'a>(
     frames: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
+    ns: &Namespace,
 ) -> Result<Vec<(ObjectType, Hash, Vec<u8>)>, ConnectError> {
     if frames.len() > MAX_ITEMS {
         return Err(to_connect(&Error::Refused(Refusal::TooManyItems {
@@ -234,6 +283,12 @@ fn checked_puts<'a>(
             }
             None => return Err(refused(index, format!("an unknown tag {}", frame.tag))),
         };
+        if !ns.admits(ty) {
+            return Err(refused(
+                index,
+                format!("an object of type {ty:?}, which is not kept in {ns}"),
+            ));
+        }
         let unpacked = frame.unpack().map_err(|error| refused(index, error))?;
         if ty.hash(&unpacked) != frame.id {
             return Err(refused(
@@ -266,72 +321,138 @@ fn corrupt(id: Hash, why: &dyn std::fmt::Display) -> ConnectError {
     ConnectError::internal(format!("the frame the store holds of {id} is wrong: {why}"))
 }
 
+/// A frame read, or an id the store lacks (`None`), in a namespace: an item of an answer.
+type Item = (Hash, Namespace, Option<Vec<u8>>);
+
 /// The frames of `reads`, in parts of about [`PART_BYTES`], with the ids the store lacks.
 fn parts<S>(reads: S) -> impl Stream<Item = Result<po::Frames, ConnectError>> + Send
 where
-    S: Stream<Item = (Hash, Result<Option<Vec<u8>>, StoreError>)> + Send + Unpin,
+    S: Stream<Item = (Hash, Namespace, Result<Option<Vec<u8>>, StoreError>)> + Send + Unpin,
 {
-    parts_or_failure(reads.map(|(id, read)| read.map(|frame| (id, frame)).map_err(store_failed)))
+    parts_or_failure(
+        reads.map(|(id, ns, read)| read.map(|frame| (id, ns, frame)).map_err(store_failed)),
+    )
 }
 
 /// The frames of `reads`, in parts of about [`PART_BYTES`], with the ids the store lacks;
-/// the first failure ends the answer.
+/// the first failure ends the answer. The frames of a part are of one namespace, which the
+/// part names: a frame of another starts the next part.
 fn parts_or_failure<S>(reads: S) -> impl Stream<Item = Result<po::Frames, ConnectError>> + Send
 where
-    S: Stream<Item = Result<(Hash, Option<Vec<u8>>), ConnectError>> + Send + Unpin,
+    S: Stream<Item = Result<Item, ConnectError>> + Send + Unpin,
 {
-    stream::unfold(Some(reads), |state| async move {
-        let mut reads = state?;
+    stream::unfold(Some((reads, None)), |state| async move {
+        let (mut reads, mut held): (S, Option<Item>) = state?;
         let mut part = po::Frames::default();
+        // The namespace of the part, once an item names it.
+        let mut space: Option<Namespace> = None;
         let mut bytes = 0;
         loop {
-            match reads.next().await {
-                None if part.frames.is_empty() && part.missing.is_empty() => return None,
-                None => return Some((Ok(part), None)),
-                Some(Ok((id, None))) => part.missing.push(wire::hash_bytes(id)),
-                Some(Ok((_, Some(frame)))) => {
+            let item = match held.take() {
+                Some(item) => Ok(item),
+                None => match reads.next().await {
+                    None if part.frames.is_empty() && part.missing.is_empty() => return None,
+                    None => return Some((Ok(part), None)),
+                    Some(item) => item,
+                },
+            };
+            let (id, ns, frame) = match item {
+                Ok(item) => item,
+                Err(error) => return Some((Err(error), None)),
+            };
+            match (&space, frame) {
+                (_, None) => part.missing.push(wire::hash_bytes(id)),
+                (Some(space), Some(frame)) if *space != ns && !part.frames.is_empty() => {
+                    held = Some((id, ns, Some(frame)));
+                    return Some((Ok(part), Some((reads, held))));
+                }
+                (_, Some(frame)) => {
+                    if space.as_ref() != Some(&ns) {
+                        part.region = ns.region().map(|region| region.as_str().to_owned());
+                        space = Some(ns);
+                    }
                     bytes += frame.len();
                     part.frames.push(frame);
                     if bytes >= PART_BYTES {
-                        return Some((Ok(part), Some(reads)));
+                        return Some((Ok(part), Some((reads, None))));
                     }
                 }
-                Some(Err(error)) => return Some((Err(error), None)),
             }
         }
     })
 }
 
-/// A read of the frame of an object, of the type it was named as.
-type FrameRead =
-    Pin<Box<dyn Future<Output = (Hash, ObjectType, Result<Option<Vec<u8>>, StoreError>)> + Send>>;
+/// Where an object of an expansion was named: what decides the namespace of the contents
+/// it names, or holds.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Place {
+    /// Anywhere: the repository has no regions, and every content is public.
+    Anywhere,
+    /// A node of the directory at this path, `""` for the root.
+    Dir(Arc<str>),
+    /// A content, read from this namespace.
+    In(Namespace),
+}
+
+/// An object to read in an expansion: its id, the type it was named as, where, and whether
+/// its frame is sent, or only what it names noted, as for a node sent already when met at
+/// another path.
+#[derive(Debug)]
+struct Named {
+    id: Hash,
+    ty: ObjectType,
+    place: Place,
+    send: bool,
+}
+
+/// A read of the frame of an object named in an expansion.
+type FrameRead = Pin<Box<dyn Future<Output = (Named, Result<Option<Vec<u8>>, StoreError>)> + Send>>;
 
 /// An expansion under way: the walk of the trees under a root, level by level.
 struct Expansion {
     store: ObjectStore,
+    /// The regions whose contents the call reads.
+    allowed: BTreeSet<RegionId>,
     depth: Option<u32>,
     up_to: Option<u64>,
     /// The level of the nodes read now: the root's is 0.
     level: u32,
     /// The objects of this level not read yet: its nodes, and the contents they name.
-    current: VecDeque<(Hash, ObjectType)>,
+    current: VecDeque<Named>,
     /// The directories of the next level.
-    next: VecDeque<(Hash, ObjectType)>,
-    /// Every object named so far.
+    next: VecDeque<Named>,
+    /// Every object named so far, to be sent.
     seen: BTreeSet<Hash>,
+    /// In a repository with regions, every node walked so far, with the path it was met
+    /// at: a node met at two paths is walked at each, as the namespaces of its files'
+    /// contents depend on their paths.
+    walked: BTreeSet<(Hash, Arc<str>)>,
+    /// The contents named at a path of a region the call does not read: named missing at
+    /// the end, unless met at a path it reads.
+    withheld: BTreeSet<Hash>,
     /// The reads under way, in the order of the answer.
     reads: FuturesOrdered<FrameRead>,
 }
 
 impl Expansion {
-    /// The frames of the expansion from the tree `root`, whose frame `first` was read, in
-    /// order.
+    /// The frames of the expansion from the tree `root`, at `place`, whose frame `first`
+    /// was read, in order.
     fn reads_from(
         mut self,
         root: Hash,
+        place: Place,
         first: Option<Vec<u8>>,
-    ) -> impl Stream<Item = Result<(Hash, Option<Vec<u8>>), ConnectError>> + Send {
-        let first = self.named(root, ObjectType::Tree, first);
+    ) -> impl Stream<Item = Result<Item, ConnectError>> + Send {
+        if let Place::Dir(path) = &place {
+            self.walked.insert((root, Arc::clone(path)));
+        }
+        let named = Named {
+            id: root,
+            ty: ObjectType::Tree,
+            place,
+            send: true,
+        };
+        let first = self.named(&named, first);
         let failed = first.is_err();
         let rest = stream::unfold((!failed).then_some(self), |state| async move {
             let mut expansion = state?;
@@ -340,58 +461,80 @@ impl Expansion {
                 Err(error) => (Err(error), None),
             })
         });
-        stream::once(async move { first }).chain(rest)
+        stream::once(
+            async move { first.map(|first| first.unwrap_or((root, Namespace::Public, None))) },
+        )
+        .chain(rest)
     }
 
-    /// The next frame read, with what it names noted; none at the end.
-    async fn next_read(&mut self) -> Option<Result<(Hash, Option<Vec<u8>>), ConnectError>> {
+    /// The next item of the answer, with what it names noted; none at the end.
+    async fn next_read(&mut self) -> Option<Result<Item, ConnectError>> {
         loop {
             while self.reads.len() < READS_AHEAD
-                && let Some((id, ty)) = self.current.pop_front()
+                && let Some(named) = self.current.pop_front()
             {
-                let read = self.store.frame(id);
+                let ns = match &named.place {
+                    Place::In(ns) => ns.clone(),
+                    Place::Anywhere | Place::Dir(_) => Namespace::Public,
+                };
+                let read = self.store.frame_in(&ns, named.id);
                 self.reads
-                    .push_back(Box::pin(async move { (id, ty, read.await) }));
+                    .push_back(Box::pin(async move { (named, read.await) }));
             }
-            if let Some((id, ty, read)) = self.reads.next().await {
-                return Some(match read {
-                    Ok(frame) => self.named(id, ty, frame),
-                    Err(error) => Err(store_failed(error)),
-                });
+            if let Some((named, read)) = self.reads.next().await {
+                match read
+                    .map_err(store_failed)
+                    .and_then(|frame| self.named(&named, frame))
+                {
+                    Ok(None) => continue,
+                    Ok(Some(item)) => return Some(Ok(item)),
+                    Err(error) => return Some(Err(error)),
+                }
             }
             // The level is read whole, and nothing more of it can be named: the next one.
             if self.next.is_empty() {
-                return None;
+                // The contents withheld and never met where the call reads them: missing.
+                return self
+                    .withheld
+                    .pop_first()
+                    .map(|id| Ok((id, Namespace::Public, None)));
             }
             self.level += 1;
             self.current = std::mem::take(&mut self.next);
         }
     }
 
-    /// The frame `frame` of the object `id`, named as one of type `ty`, with what it names
-    /// noted, to be read.
+    /// The item of the answer for `named`, whose frame is `frame`, with what it names noted,
+    /// to be read: none for a node walked again and not sent.
     fn named(
         &mut self,
-        id: Hash,
-        ty: ObjectType,
+        named: &Named,
         frame: Option<Vec<u8>>,
-    ) -> Result<(Hash, Option<Vec<u8>>), ConnectError> {
-        let Some(frame) = frame else {
-            return Ok((id, None));
+    ) -> Result<Option<Item>, ConnectError> {
+        let ns = match &named.place {
+            Place::In(ns) => ns.clone(),
+            Place::Anywhere | Place::Dir(_) => Namespace::Public,
         };
-        if ty != ObjectType::Content {
-            self.note(id, ty, &frame)?;
+        let Some(frame) = frame else {
+            return Ok(named.send.then_some((named.id, ns, None)));
+        };
+        if named.ty != ObjectType::Content {
+            self.note(named, &frame)?;
         }
-        Ok((id, Some(frame)))
+        Ok(named.send.then_some((named.id, ns, Some(frame))))
     }
 
-    /// Notes what the node `id`, of type `ty`, whose frame is `frame`, names.
-    fn note(&mut self, id: Hash, ty: ObjectType, frame: &[u8]) -> Result<(), ConnectError> {
+    /// Notes what the node `named`, whose frame is `frame`, names.
+    fn note(&mut self, named: &Named, frame: &[u8]) -> Result<(), ConnectError> {
+        let (id, ty) = (named.id, named.ty);
         let (frame, _) = frame::decode(frame).map_err(|error| corrupt(id, &error))?;
         if frame.tag != ty.tag() {
             return Err(corrupt(id, &format!("a frame of tag {}", frame.tag)));
         }
         let bytes = frame.unpack().map_err(|error| corrupt(id, &error))?;
+        if let Place::Dir(path) = &named.place {
+            return self.note_at(id, ty, path, &bytes);
+        }
         let node = node(ty, &bytes).map_err(|why| corrupt(id, &why))?;
         let deeper = self.depth.is_none_or(|depth| self.level < depth);
         let shards = node
@@ -412,18 +555,120 @@ impl Expansion {
             if self.seen.contains(&named) {
                 continue;
             }
-            if self.seen.len() >= MAX_EXPANDED {
-                return Err(ConnectError::resource_exhausted(format!(
-                    "more than {MAX_EXPANDED} objects to expand: read the trees level by level"
-                )));
-            }
+            check_size(self.seen.len())?;
             self.seen.insert(named);
+            let named = Named {
+                id: named,
+                ty,
+                place: Place::Anywhere,
+                send: true,
+            };
             if ty == ObjectType::Tree {
-                self.next.push_back((named, ty));
+                self.next.push_back(named);
             } else {
-                self.current.push_back((named, ty));
+                self.current.push_back(named);
             }
         }
         Ok(())
+    }
+
+    /// Notes what the node `id`, of type `ty`, of the directory at `path`, whose bytes are
+    /// `bytes`, names: in a repository with regions.
+    fn note_at(
+        &mut self,
+        id: Hash,
+        ty: ObjectType,
+        path: &Arc<str>,
+        bytes: &[u8],
+    ) -> Result<(), ConnectError> {
+        let node = named_node(ty, bytes).map_err(|why| corrupt(id, &why))?;
+        let deeper = self.depth.is_none_or(|depth| self.level < depth);
+        for shard in node.shards {
+            self.walk(shard, ObjectType::TreeShard, Arc::clone(path))?;
+        }
+        if deeper {
+            for (name, dir) in node.dirs {
+                self.walk(
+                    dir,
+                    ObjectType::Tree,
+                    Arc::from(joined(path, name.as_str())),
+                )?;
+            }
+        }
+        let Some(up_to) = self.up_to else {
+            return Ok(());
+        };
+        for (name, content, size) in node.files {
+            if size > up_to {
+                continue;
+            }
+            let file =
+                RepoPath::new(joined(path, name.as_str())).map_err(|why| corrupt(id, &why))?;
+            let ns = self.store.regions().namespace_of(&file);
+            let reads = ns
+                .region()
+                .is_none_or(|region| self.allowed.contains(region));
+            if !reads {
+                if !self.seen.contains(&content) {
+                    self.withheld.insert(content);
+                }
+                continue;
+            }
+            if self.seen.contains(&content) {
+                continue;
+            }
+            check_size(self.seen.len())?;
+            self.seen.insert(content);
+            self.withheld.remove(&content);
+            self.current.push_back(Named {
+                id: content,
+                ty: ObjectType::Content,
+                place: Place::In(ns),
+                send: true,
+            });
+        }
+        Ok(())
+    }
+
+    /// Notes the node `id`, of type `ty`, of the directory at `path`, to be walked there, if
+    /// it was not, and sent, if it was not.
+    fn walk(&mut self, id: Hash, ty: ObjectType, path: Arc<str>) -> Result<(), ConnectError> {
+        if self.walked.contains(&(id, Arc::clone(&path))) {
+            return Ok(());
+        }
+        check_size(self.walked.len().max(self.seen.len()))?;
+        self.walked.insert((id, Arc::clone(&path)));
+        let send = self.seen.insert(id);
+        let named = Named {
+            id,
+            ty,
+            place: Place::Dir(path),
+            send,
+        };
+        if ty == ObjectType::Tree {
+            self.next.push_back(named);
+        } else {
+            self.current.push_back(named);
+        }
+        Ok(())
+    }
+}
+
+/// Fails if `count` objects are as many as an expansion gives.
+fn check_size(count: usize) -> Result<(), ConnectError> {
+    if count >= MAX_EXPANDED {
+        return Err(ConnectError::resource_exhausted(format!(
+            "more than {MAX_EXPANDED} objects to expand: read the trees level by level"
+        )));
+    }
+    Ok(())
+}
+
+/// The path of the entry `name` of the directory at `dir`, `""` for the root.
+fn joined(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
     }
 }

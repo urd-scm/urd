@@ -6829,13 +6829,21 @@ pub struct HasContentsRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec"
     )]
     pub ids: ::buffa::alloc::vec::Vec<::buffa::alloc::vec::Vec<u8>>,
+    /// The region whose namespace they are looked for in; absent for the public namespace.
+    ///
+    /// Field 2: `region`
+    #[serde(rename = "region", skip_serializing_if = "::core::option::Option::is_none")]
+    pub region: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for HasContentsRequest {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("HasContentsRequest").field("ids", &self.ids).finish()
+        f.debug_struct("HasContentsRequest")
+            .field("ids", &self.ids)
+            .field("region", &self.region)
+            .finish()
     }
 }
 impl HasContentsRequest {
@@ -6844,6 +6852,18 @@ impl HasContentsRequest {
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.HasContentsRequest";
+}
+impl HasContentsRequest {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::region`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_region(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.region = Some(value.into());
+        self
+    }
 }
 ::buffa::impl_default_instance!(HasContentsRequest);
 impl ::buffa::MessageName for HasContentsRequest {
@@ -6868,6 +6888,9 @@ impl ::buffa::Message for HasContentsRequest {
         for v in &self.ids {
             size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
         }
+        if let Some(ref v) = self.region {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -6880,6 +6903,9 @@ impl ::buffa::Message for HasContentsRequest {
         use ::buffa::Enumeration as _;
         for v in &self.ids {
             ::buffa::types::put_shared_bytes_field(1u32, v, buf);
+        }
+        if let Some(ref v) = self.region {
+            ::buffa::types::put_string_field(2u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -6905,6 +6931,16 @@ impl ::buffa::Message for HasContentsRequest {
                 )?;
                 self.ids.push(__elem);
             }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.region.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -6914,6 +6950,7 @@ impl ::buffa::Message for HasContentsRequest {
     }
     fn clear(&mut self) {
         self.ids.clear();
+        self.region = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -7127,13 +7164,22 @@ pub struct PutContentsRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec"
     )]
     pub contents: ::buffa::alloc::vec::Vec<::buffa::alloc::vec::Vec<u8>>,
+    /// The region whose namespace they are put in, with their records; absent for the public
+    /// namespace.
+    ///
+    /// Field 2: `region`
+    #[serde(rename = "region", skip_serializing_if = "::core::option::Option::is_none")]
+    pub region: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for PutContentsRequest {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("PutContentsRequest").field("contents", &self.contents).finish()
+        f.debug_struct("PutContentsRequest")
+            .field("contents", &self.contents)
+            .field("region", &self.region)
+            .finish()
     }
 }
 impl PutContentsRequest {
@@ -7142,6 +7188,18 @@ impl PutContentsRequest {
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.PutContentsRequest";
+}
+impl PutContentsRequest {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::region`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_region(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.region = Some(value.into());
+        self
+    }
 }
 ::buffa::impl_default_instance!(PutContentsRequest);
 impl ::buffa::MessageName for PutContentsRequest {
@@ -7166,6 +7224,9 @@ impl ::buffa::Message for PutContentsRequest {
         for v in &self.contents {
             size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
         }
+        if let Some(ref v) = self.region {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -7178,6 +7239,9 @@ impl ::buffa::Message for PutContentsRequest {
         use ::buffa::Enumeration as _;
         for v in &self.contents {
             ::buffa::types::put_shared_bytes_field(1u32, v, buf);
+        }
+        if let Some(ref v) = self.region {
+            ::buffa::types::put_string_field(2u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -7203,6 +7267,16 @@ impl ::buffa::Message for PutContentsRequest {
                 )?;
                 self.contents.push(__elem);
             }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.region.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -7212,6 +7286,7 @@ impl ::buffa::Message for PutContentsRequest {
     }
     fn clear(&mut self) {
         self.contents.clear();
+        self.region = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -7651,13 +7726,21 @@ pub struct ReadContentRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
     )]
     pub id: ::buffa::alloc::vec::Vec<u8>,
+    /// The region whose namespace they are read from; absent for the public namespace.
+    ///
+    /// Field 2: `region`
+    #[serde(rename = "region", skip_serializing_if = "::core::option::Option::is_none")]
+    pub region: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for ReadContentRequest {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("ReadContentRequest").field("id", &self.id).finish()
+        f.debug_struct("ReadContentRequest")
+            .field("id", &self.id)
+            .field("region", &self.region)
+            .finish()
     }
 }
 impl ReadContentRequest {
@@ -7666,6 +7749,18 @@ impl ReadContentRequest {
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.ReadContentRequest";
+}
+impl ReadContentRequest {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::region`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_region(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.region = Some(value.into());
+        self
+    }
 }
 ::buffa::impl_default_instance!(ReadContentRequest);
 impl ::buffa::MessageName for ReadContentRequest {
@@ -7690,6 +7785,9 @@ impl ::buffa::Message for ReadContentRequest {
         if !self.id.is_empty() {
             size += 1u64 + ::buffa::types::bytes_encoded_len(&self.id) as u64;
         }
+        if let Some(ref v) = self.region {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -7702,6 +7800,9 @@ impl ::buffa::Message for ReadContentRequest {
         use ::buffa::Enumeration as _;
         if !self.id.is_empty() {
             ::buffa::types::put_shared_bytes_field(1u32, &self.id, buf);
+        }
+        if let Some(ref v) = self.region {
+            ::buffa::types::put_string_field(2u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -7723,6 +7824,16 @@ impl ::buffa::Message for ReadContentRequest {
                 )?;
                 ::buffa::types::merge_bytes(&mut self.id, buf)?;
             }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.region.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -7732,6 +7843,7 @@ impl ::buffa::Message for ReadContentRequest {
     }
     fn clear(&mut self) {
         self.id.clear();
+        self.region = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -7920,13 +8032,21 @@ pub struct ContentInfosRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec"
     )]
     pub ids: ::buffa::alloc::vec::Vec<::buffa::alloc::vec::Vec<u8>>,
+    /// The region whose records are read; absent for the public namespace.
+    ///
+    /// Field 2: `region`
+    #[serde(rename = "region", skip_serializing_if = "::core::option::Option::is_none")]
+    pub region: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for ContentInfosRequest {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("ContentInfosRequest").field("ids", &self.ids).finish()
+        f.debug_struct("ContentInfosRequest")
+            .field("ids", &self.ids)
+            .field("region", &self.region)
+            .finish()
     }
 }
 impl ContentInfosRequest {
@@ -7935,6 +8055,18 @@ impl ContentInfosRequest {
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.ContentInfosRequest";
+}
+impl ContentInfosRequest {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::region`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_region(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.region = Some(value.into());
+        self
+    }
 }
 ::buffa::impl_default_instance!(ContentInfosRequest);
 impl ::buffa::MessageName for ContentInfosRequest {
@@ -7959,6 +8091,9 @@ impl ::buffa::Message for ContentInfosRequest {
         for v in &self.ids {
             size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
         }
+        if let Some(ref v) = self.region {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -7971,6 +8106,9 @@ impl ::buffa::Message for ContentInfosRequest {
         use ::buffa::Enumeration as _;
         for v in &self.ids {
             ::buffa::types::put_shared_bytes_field(1u32, v, buf);
+        }
+        if let Some(ref v) = self.region {
+            ::buffa::types::put_string_field(2u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -7996,6 +8134,16 @@ impl ::buffa::Message for ContentInfosRequest {
                 )?;
                 self.ids.push(__elem);
             }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.region.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -8005,6 +8153,7 @@ impl ::buffa::Message for ContentInfosRequest {
     }
     fn clear(&mut self) {
         self.ids.clear();
+        self.region = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -8193,13 +8342,21 @@ pub struct ContentsOfGitBlobsRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec"
     )]
     pub blobs: ::buffa::alloc::vec::Vec<::buffa::alloc::vec::Vec<u8>>,
+    /// The region whose records are read; absent for the public namespace.
+    ///
+    /// Field 2: `region`
+    #[serde(rename = "region", skip_serializing_if = "::core::option::Option::is_none")]
+    pub region: ::core::option::Option<::buffa::alloc::string::String>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
 impl ::core::fmt::Debug for ContentsOfGitBlobsRequest {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("ContentsOfGitBlobsRequest").field("blobs", &self.blobs).finish()
+        f.debug_struct("ContentsOfGitBlobsRequest")
+            .field("blobs", &self.blobs)
+            .field("region", &self.region)
+            .finish()
     }
 }
 impl ContentsOfGitBlobsRequest {
@@ -8208,6 +8365,18 @@ impl ContentsOfGitBlobsRequest {
     ///
     /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
     pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.ContentsOfGitBlobsRequest";
+}
+impl ContentsOfGitBlobsRequest {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::region`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_region(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.region = Some(value.into());
+        self
+    }
 }
 ::buffa::impl_default_instance!(ContentsOfGitBlobsRequest);
 impl ::buffa::MessageName for ContentsOfGitBlobsRequest {
@@ -8232,6 +8401,9 @@ impl ::buffa::Message for ContentsOfGitBlobsRequest {
         for v in &self.blobs {
             size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
         }
+        if let Some(ref v) = self.region {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -8244,6 +8416,9 @@ impl ::buffa::Message for ContentsOfGitBlobsRequest {
         use ::buffa::Enumeration as _;
         for v in &self.blobs {
             ::buffa::types::put_shared_bytes_field(1u32, v, buf);
+        }
+        if let Some(ref v) = self.region {
+            ::buffa::types::put_string_field(2u32, v, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -8269,6 +8444,16 @@ impl ::buffa::Message for ContentsOfGitBlobsRequest {
                 )?;
                 self.blobs.push(__elem);
             }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.region.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -8278,6 +8463,7 @@ impl ::buffa::Message for ContentsOfGitBlobsRequest {
     }
     fn clear(&mut self) {
         self.blobs.clear();
+        self.region = ::core::option::Option::None;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -30794,6 +30980,10 @@ pub mod __buffa {
             ///
             /// Field 1: `ids`
             pub ids: ::buffa::RepeatedView<'a, &'a [u8]>,
+            /// The region whose namespace they are looked for in; absent for the public namespace.
+            ///
+            /// Field 2: `region`
+            pub region: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for HasContentsRequestView<'a> {
@@ -30832,6 +31022,13 @@ pub mod __buffa {
                 let view = self;
                 let mut cur = cur;
                 match tag.field_number() {
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.region = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     1u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -30873,6 +31070,7 @@ pub mod __buffa {
                 let _ = __buffa_src;
                 ::core::result::Result::Ok(super::super::HasContentsRequest {
                     ids: self.ids.iter().map(|b| (b).to_vec()).collect(),
+                    region: self.region.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -30890,6 +31088,9 @@ pub mod __buffa {
                 for v in &self.ids {
                     size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
                 }
+                if let Some(ref v) = self.region {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -30903,6 +31104,9 @@ pub mod __buffa {
                 use ::buffa::Enumeration as _;
                 for v in &self.ids {
                     ::buffa::types::put_shared_bytes_field(1u32, v, buf);
+                }
+                if let Some(ref v) = self.region {
+                    ::buffa::types::put_string_field(2u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -30931,6 +31135,9 @@ pub mod __buffa {
                             "ids",
                             &::buffa::json_helpers::BytesSeqJson(&self.ids),
                         )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.region {
+                    __map.serialize_entry("region", __v)?;
                 }
                 __map.end()
             }
@@ -31033,6 +31240,13 @@ pub mod __buffa {
             #[must_use]
             pub fn ids(&self) -> &::buffa::RepeatedView<'_, &'_ [u8]> {
                 &self.0.reborrow().ids
+            }
+            /// The region whose namespace they are looked for in; absent for the public namespace.
+            ///
+            /// Field 2: `region`
+            #[must_use]
+            pub fn region(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().region
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<HasContentsRequestView<'static>>>
@@ -31368,6 +31582,11 @@ pub mod __buffa {
             ///
             /// Field 1: `contents`
             pub contents: ::buffa::RepeatedView<'a, &'a [u8]>,
+            /// The region whose namespace they are put in, with their records; absent for the public
+            /// namespace.
+            ///
+            /// Field 2: `region`
+            pub region: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for PutContentsRequestView<'a> {
@@ -31406,6 +31625,13 @@ pub mod __buffa {
                 let view = self;
                 let mut cur = cur;
                 match tag.field_number() {
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.region = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     1u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -31447,6 +31673,7 @@ pub mod __buffa {
                 let _ = __buffa_src;
                 ::core::result::Result::Ok(super::super::PutContentsRequest {
                     contents: self.contents.iter().map(|b| (b).to_vec()).collect(),
+                    region: self.region.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -31464,6 +31691,9 @@ pub mod __buffa {
                 for v in &self.contents {
                     size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
                 }
+                if let Some(ref v) = self.region {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -31477,6 +31707,9 @@ pub mod __buffa {
                 use ::buffa::Enumeration as _;
                 for v in &self.contents {
                     ::buffa::types::put_shared_bytes_field(1u32, v, buf);
+                }
+                if let Some(ref v) = self.region {
+                    ::buffa::types::put_string_field(2u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -31505,6 +31738,9 @@ pub mod __buffa {
                             "contents",
                             &::buffa::json_helpers::BytesSeqJson(&self.contents),
                         )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.region {
+                    __map.serialize_entry("region", __v)?;
                 }
                 __map.end()
             }
@@ -31607,6 +31843,14 @@ pub mod __buffa {
             #[must_use]
             pub fn contents(&self) -> &::buffa::RepeatedView<'_, &'_ [u8]> {
                 &self.0.reborrow().contents
+            }
+            /// The region whose namespace they are put in, with their records; absent for the public
+            /// namespace.
+            ///
+            /// Field 2: `region`
+            #[must_use]
+            pub fn region(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().region
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<PutContentsRequestView<'static>>>
@@ -32492,6 +32736,10 @@ pub mod __buffa {
             ///
             /// Field 1: `id`
             pub id: &'a [u8],
+            /// The region whose namespace they are read from; absent for the public namespace.
+            ///
+            /// Field 2: `region`
+            pub region: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for ReadContentRequestView<'a> {
@@ -32537,6 +32785,13 @@ pub mod __buffa {
                         )?;
                         view.id = ::buffa::types::borrow_bytes(&mut cur)?;
                     }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.region = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -32567,6 +32822,7 @@ pub mod __buffa {
                 let _ = __buffa_src;
                 ::core::result::Result::Ok(super::super::ReadContentRequest {
                     id: (self.id).to_vec(),
+                    region: self.region.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -32584,6 +32840,9 @@ pub mod __buffa {
                 if !self.id.is_empty() {
                     size += 1u64 + ::buffa::types::bytes_encoded_len(&self.id) as u64;
                 }
+                if let Some(ref v) = self.region {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -32597,6 +32856,9 @@ pub mod __buffa {
                 use ::buffa::Enumeration as _;
                 if !self.id.is_empty() {
                     ::buffa::types::put_shared_bytes_field(1u32, &self.id, buf);
+                }
+                if let Some(ref v) = self.region {
+                    ::buffa::types::put_string_field(2u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -32625,6 +32887,9 @@ pub mod __buffa {
                             "id",
                             &::buffa::json_helpers::BytesJson(self.id),
                         )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.region {
+                    __map.serialize_entry("region", __v)?;
                 }
                 __map.end()
             }
@@ -32727,6 +32992,13 @@ pub mod __buffa {
             #[must_use]
             pub fn id(&self) -> &'_ [u8] {
                 self.0.reborrow().id
+            }
+            /// The region whose namespace they are read from; absent for the public namespace.
+            ///
+            /// Field 2: `region`
+            #[must_use]
+            pub fn region(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().region
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<ReadContentRequestView<'static>>>
@@ -33042,6 +33314,10 @@ pub mod __buffa {
             ///
             /// Field 1: `ids`
             pub ids: ::buffa::RepeatedView<'a, &'a [u8]>,
+            /// The region whose records are read; absent for the public namespace.
+            ///
+            /// Field 2: `region`
+            pub region: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for ContentInfosRequestView<'a> {
@@ -33080,6 +33356,13 @@ pub mod __buffa {
                 let view = self;
                 let mut cur = cur;
                 match tag.field_number() {
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.region = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     1u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -33121,6 +33404,7 @@ pub mod __buffa {
                 let _ = __buffa_src;
                 ::core::result::Result::Ok(super::super::ContentInfosRequest {
                     ids: self.ids.iter().map(|b| (b).to_vec()).collect(),
+                    region: self.region.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -33138,6 +33422,9 @@ pub mod __buffa {
                 for v in &self.ids {
                     size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
                 }
+                if let Some(ref v) = self.region {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -33151,6 +33438,9 @@ pub mod __buffa {
                 use ::buffa::Enumeration as _;
                 for v in &self.ids {
                     ::buffa::types::put_shared_bytes_field(1u32, v, buf);
+                }
+                if let Some(ref v) = self.region {
+                    ::buffa::types::put_string_field(2u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -33179,6 +33469,9 @@ pub mod __buffa {
                             "ids",
                             &::buffa::json_helpers::BytesSeqJson(&self.ids),
                         )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.region {
+                    __map.serialize_entry("region", __v)?;
                 }
                 __map.end()
             }
@@ -33281,6 +33574,13 @@ pub mod __buffa {
             #[must_use]
             pub fn ids(&self) -> &::buffa::RepeatedView<'_, &'_ [u8]> {
                 &self.0.reborrow().ids
+            }
+            /// The region whose records are read; absent for the public namespace.
+            ///
+            /// Field 2: `region`
+            #[must_use]
+            pub fn region(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().region
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<ContentInfosRequestView<'static>>>
@@ -33630,6 +33930,10 @@ pub mod __buffa {
             ///
             /// Field 1: `blobs`
             pub blobs: ::buffa::RepeatedView<'a, &'a [u8]>,
+            /// The region whose records are read; absent for the public namespace.
+            ///
+            /// Field 2: `region`
+            pub region: ::core::option::Option<&'a str>,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for ContentsOfGitBlobsRequestView<'a> {
@@ -33668,6 +33972,13 @@ pub mod __buffa {
                 let view = self;
                 let mut cur = cur;
                 match tag.field_number() {
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.region = Some(::buffa::types::borrow_str(&mut cur)?);
+                    }
                     1u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -33709,6 +34020,7 @@ pub mod __buffa {
                 let _ = __buffa_src;
                 ::core::result::Result::Ok(super::super::ContentsOfGitBlobsRequest {
                     blobs: self.blobs.iter().map(|b| (b).to_vec()).collect(),
+                    region: self.region.map(|s| s.to_string()),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -33726,6 +34038,9 @@ pub mod __buffa {
                 for v in &self.blobs {
                     size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
                 }
+                if let Some(ref v) = self.region {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -33739,6 +34054,9 @@ pub mod __buffa {
                 use ::buffa::Enumeration as _;
                 for v in &self.blobs {
                     ::buffa::types::put_shared_bytes_field(1u32, v, buf);
+                }
+                if let Some(ref v) = self.region {
+                    ::buffa::types::put_string_field(2u32, v, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -33767,6 +34085,9 @@ pub mod __buffa {
                             "blobs",
                             &::buffa::json_helpers::BytesSeqJson(&self.blobs),
                         )?;
+                }
+                if let ::core::option::Option::Some(__v) = self.region {
+                    __map.serialize_entry("region", __v)?;
                 }
                 __map.end()
             }
@@ -33873,6 +34194,13 @@ pub mod __buffa {
             #[must_use]
             pub fn blobs(&self) -> &::buffa::RepeatedView<'_, &'_ [u8]> {
                 &self.0.reborrow().blobs
+            }
+            /// The region whose records are read; absent for the public namespace.
+            ///
+            /// Field 2: `region`
+            #[must_use]
+            pub fn region(&self) -> ::core::option::Option<&'_ str> {
+                self.0.reborrow().region
             }
         }
         impl ::core::convert::From<

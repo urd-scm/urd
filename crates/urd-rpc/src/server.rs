@@ -551,8 +551,9 @@ mod calls {
         repo: &A,
         request: pb::HasContentsRequest,
     ) -> Answer<pb::HasContentsResponse> {
+        let ns = wire::namespace(request.region.as_deref())?;
         let ids = ids(&request.ids, "ids")?;
-        let held = repo.has_contents(&ids).await.map_err(failed)?;
+        let held = repo.has_contents_in(&ns, &ids).await.map_err(failed)?;
         Ok(pb::HasContentsResponse {
             held,
             ..Default::default()
@@ -563,7 +564,11 @@ mod calls {
         repo: &A,
         request: pb::PutContentsRequest,
     ) -> Answer<pb::PutContentsResponse> {
-        let ids = repo.put_contents(request.contents).await.map_err(failed)?;
+        let ns = wire::namespace(request.region.as_deref())?;
+        let ids = repo
+            .put_contents_in(&ns, request.contents)
+            .await
+            .map_err(failed)?;
         Ok(pb::PutContentsResponse {
             ids: ids_bytes(&ids),
             ..Default::default()
@@ -585,8 +590,9 @@ mod calls {
         repo: &A,
         request: pb::ReadContentRequest,
     ) -> Answer<pb::ReadContentResponse> {
+        let ns = wire::namespace(request.region.as_deref())?;
         let content = repo
-            .read_content(id(&request.id, "id")?)
+            .read_content_in(&ns, id(&request.id, "id")?)
             .await
             .map_err(failed)?;
         Ok(pb::ReadContentResponse {
@@ -599,8 +605,9 @@ mod calls {
         repo: &A,
         request: pb::ContentInfosRequest,
     ) -> Answer<pb::ContentInfosResponse> {
+        let ns = wire::namespace(request.region.as_deref())?;
         let ids = ids(&request.ids, "ids")?;
-        let infos = repo.content_infos(&ids).await.map_err(failed)?;
+        let infos = repo.content_infos_in(&ns, &ids).await.map_err(failed)?;
         Ok(pb::ContentInfosResponse {
             infos: infos
                 .iter()
@@ -626,7 +633,11 @@ mod calls {
             .iter()
             .map(|blob| wire::oid(blob, "blobs"))
             .collect::<Result<Vec<_>, Bad>>()?;
-        let contents = repo.contents_of_git_blobs(&blobs).await.map_err(failed)?;
+        let ns = wire::namespace(request.region.as_deref())?;
+        let contents = repo
+            .contents_of_git_blobs_in(&ns, &blobs)
+            .await
+            .map_err(failed)?;
         Ok(pb::ContentsOfGitBlobsResponse {
             contents: contents.into_iter().map(wire::maybe_id_message).collect(),
             ..Default::default()

@@ -23,6 +23,15 @@
 //
 // Ids are 32 bytes. A request that does not read (an id of another length, more ids than a
 // call takes) is refused with `invalid_argument`.
+//
+// The contents of files, and their chunks, live in a namespace: the public one, or the
+// namespace of a region, which protects the contents of the files of its folders. A call
+// names the region it reads or writes in (`region`), absent for the public namespace, and
+// gets only what that namespace holds: an object held in a region alone is missing from the
+// public namespace and from every other region. Nodes of trees, nodes of lists of file
+// changes and changesets are public. A region the repository does not have is refused with
+// `not_found`, naming it; so is any region on a server that keeps none. A client that never
+// names a region reads and writes the public namespace.
 
 syntax = "proto3";
 
@@ -52,6 +61,8 @@ service Objects {
 message GetRequest {
   // Their ids.
   repeated bytes ids = 1;
+  // The region whose namespace they are read from; absent for the public namespace.
+  optional string region = 2;
 }
 
 // A part of the answer of `Get` or `Expand`: frames, and ids the repository lacks. A part
@@ -59,8 +70,11 @@ message GetRequest {
 message Frames {
   // Frames, as the repository stores them.
   repeated bytes frames = 1;
-  // Ids of objects the repository lacks.
+  // Ids of objects the repository lacks, in the namespace they were asked in.
   repeated bytes missing = 2;
+  // The region whose namespace the contents and chunks of these frames were read from;
+  // absent for the public namespace. Every frame of a part is of one namespace.
+  optional string region = 3;
 }
 
 // The trees to expand.
@@ -74,12 +88,18 @@ message ExpandRequest {
   // Also the contents of the files, in the directories expanded, whose size is at most this
   // many bytes; absent for no contents.
   optional uint64 contents_up_to = 3;
+  // The regions whose contents are expanded too: the contents of a file in a region are
+  // read from the region's namespace, and only if it is listed here; those of a region not
+  // listed are named missing. Empty for the public namespace alone.
+  repeated string regions = 4;
 }
 
 // The objects to look for.
 message HasRequest {
   // Their ids.
   repeated bytes ids = 1;
+  // The region whose namespace they are looked for in; absent for the public namespace.
+  optional string region = 2;
 }
 
 // Which objects the repository holds.
@@ -93,6 +113,10 @@ message HasResponse {
 message PutRequest {
   // Their frames.
   repeated bytes frames = 1;
+  // The region whose namespace they are stored in; absent for the public namespace. Only
+  // contents and chunks are stored in a region's: a frame of a list of file changes is
+  // refused there.
+  optional string region = 2;
 }
 
 // What a put answers: nothing past its success, once every object is stored.

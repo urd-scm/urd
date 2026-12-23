@@ -14,6 +14,10 @@
 //
 // A call that fails answers with a Connect error whose detail is a `RepoError`
 // (`error.proto`): what failed, as values a caller acts on without reading text.
+//
+// The calls on contents take the region whose namespace they work in (`region`), absent
+// for the public namespace, as the calls of `urd.objects.v1.Objects` do: a region the
+// repository does not have is refused with `not_found`, naming it.
 
 syntax = "proto3";
 
@@ -376,6 +380,8 @@ message KeptProblem {
 message HasContentsRequest {
   // The ids of the contents.
   repeated bytes ids = 1;
+  // The region whose namespace they are looked for in; absent for the public namespace.
+  optional string region = 2;
 }
 
 // What `HasContents` answers.
@@ -388,6 +394,9 @@ message HasContentsResponse {
 message PutContentsRequest {
   // The bytes of files.
   repeated bytes contents = 1;
+  // The region whose namespace they are put in, with their records; absent for the public
+  // namespace.
+  optional string region = 2;
 }
 
 // What `PutContents` answers.
@@ -412,6 +421,8 @@ message PutChangeListsResponse {
 message ReadContentRequest {
   // The id of the contents.
   bytes id = 1;
+  // The region whose namespace they are read from; absent for the public namespace.
+  optional string region = 2;
 }
 
 // What `ReadContent` answers.
@@ -424,6 +435,8 @@ message ReadContentResponse {
 message ContentInfosRequest {
   // The ids of the contents.
   repeated bytes ids = 1;
+  // The region whose records are read; absent for the public namespace.
+  optional string region = 2;
 }
 
 // What `ContentInfos` answers.
@@ -436,6 +449,8 @@ message ContentInfosResponse {
 message ContentsOfGitBlobsRequest {
   // The git blob ids.
   repeated bytes blobs = 1;
+  // The region whose records are read; absent for the public namespace.
+  optional string region = 2;
 }
 
 // What `ContentsOfGitBlobs` answers.

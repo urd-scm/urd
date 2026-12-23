@@ -326,6 +326,9 @@ fn refusals() -> Vec<Refusal> {
             owner: None,
         },
         Refusal::OwnerTooLong { len: 300, max: 255 },
+        Refusal::UnknownRegion {
+            region: urd_store::RegionId::new("hr.pay").unwrap(),
+        },
     ];
     refusals.extend(
         objects()
