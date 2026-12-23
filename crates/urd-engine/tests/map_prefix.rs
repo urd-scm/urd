@@ -340,3 +340,55 @@ fn a_wrong_key_or_entry_of_the_map_is_damage() {
         ));
     });
 }
+
+#[test]
+fn the_sources_and_the_whole_of_a_map_read_a_page_at_a_time() {
+    run(async {
+        let (engine, _) = Engine::init(Clock::new(), MemObjects::new(), MemMeta::new())
+            .await
+            .unwrap();
+        assert!(engine.sources().await.unwrap().is_empty());
+        let (git, other) = (source("git"), source("git-other"));
+        let ids: Vec<SourceId> = (0..2_500_u32).map(|n| sid(&n.to_be_bytes())).collect();
+        let entries = mapped(&engine, &git, &ids, 0).await;
+        // A source whose name starts as the other's: none of its entries in the other's map.
+        let others = mapped(&engine, &other, &ids[..3], 10_000).await;
+        engine
+            .declare_source(&source("empty"), Hash::from_bytes([2; 32]))
+            .await
+            .unwrap();
+        let sources = engine.sources().await.unwrap();
+        assert_eq!(
+            sources,
+            vec![
+                (source("empty"), Hash::from_bytes([2; 32])),
+                (git.clone(), Hash::from_bytes([1; 32])),
+                (other.clone(), Hash::from_bytes([1; 32])),
+            ]
+        );
+
+        for limit in [1, 7, MAX_ENTRIES, MAX_ENTRIES + 5] {
+            let mut read = Vec::new();
+            let mut after: Option<SourceId> = None;
+            loop {
+                let (page, more) = engine.map_page(&git, after.as_ref(), limit).await.unwrap();
+                assert!(page.len() <= limit.min(MAX_ENTRIES));
+                after = page.last().map(|(id, _)| id.clone());
+                read.extend(page);
+                if !more {
+                    break;
+                }
+            }
+            assert_eq!(read, entries, "a page of {limit}");
+        }
+        let (page, more) = engine.map_page(&other, None, 10).await.unwrap();
+        assert_eq!((page, more), (others, false));
+        let (page, more) = engine.map_page(&source("empty"), None, 10).await.unwrap();
+        assert_eq!((page.len(), more), (0, false));
+        let (page, more) = engine
+            .map_page(&git, Some(&entries[2_498].0), 10)
+            .await
+            .unwrap();
+        assert_eq!((page, more), (vec![entries[2_499].clone()], false));
+    });
+}
