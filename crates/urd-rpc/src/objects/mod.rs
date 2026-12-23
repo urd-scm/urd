@@ -32,6 +32,8 @@ mod client;
 mod fetch;
 mod serve;
 
+pub use serve::expanded;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;

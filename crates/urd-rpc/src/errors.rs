@@ -105,9 +105,36 @@ pub(crate) fn to_connect(error: &Error) -> ConnectError {
         }
         // The repository behind this server is itself across a network, and it failed
         // there; or the error is of a kind this server can't say. Neither is the
-        // repository's own answer, so no detail claims it is.
-        None => ConnectError::new(ErrorCode::Unavailable, message),
+        // repository's own answer, so no detail claims it is. A refusal of the caller's
+        // token there, or a repository missing there, keeps its code: the caller's next
+        // step is the same as if it had called that server itself.
+        None => ConnectError::new(behind(error), message),
     }
+}
+
+/// The code of a failure of the network behind a server: the code the server behind gave,
+/// where the caller can act on it, else `unavailable`.
+fn behind(error: &Error) -> ErrorCode {
+    match error {
+        Error::Transport(Transport { kind, .. }) => match kind {
+            TransportKind::Unauthenticated => ErrorCode::Unauthenticated,
+            TransportKind::Denied => ErrorCode::PermissionDenied,
+            TransportKind::NoRepository => ErrorCode::NotFound,
+            TransportKind::TimedOut => ErrorCode::DeadlineExceeded,
+            _ => ErrorCode::Unavailable,
+        },
+        _ => ErrorCode::Unavailable,
+    }
+}
+
+/// What a server answers for a call that failed with `error`: for a server of its own
+/// whose repositories are not those of [`router`](crate::router), as a cache in front of
+/// another server. A repository's error carries itself as its detail, with the code of its
+/// class, as [`router`](crate::router)'s answers do; a failure of the network behind keeps
+/// the code of a refused token, a missing repository or a time limit, and is `unavailable`
+/// otherwise.
+pub fn connect_error(error: &Error) -> ConnectError {
+    to_connect(error)
 }
 
 /// The error a client gives for a call whose answer is the Connect error `error`.

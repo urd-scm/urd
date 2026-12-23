@@ -40,6 +40,15 @@
 //! client reaches it with [`RemoteClient::objects`], and fetches a tree and its contents into
 //! a store with [`ObjectsClient::fetch`]. Each side checks every frame the other sends.
 //!
+//! # Refs as they move
+//!
+//! For the repositories whose feed of refs its [`Resolve`] gives ([`Resolve::ref_feed`]),
+//! the server offers `urd.watch.v1.Watch` too (`/mono/urd.watch.v1.Watch/WatchRefs`): the
+//! heads of refs as they are, then each move, as the server makes it. The server tells the
+//! feed of every ref it makes or moves before it answers the call that did, so a watcher,
+//! such as the daemon of a machine that keeps refs for its commands
+//! ([`RemoteClient::watch_refs`]), hears of a move about when the mover does.
+//!
 //! # Connections
 //!
 //! Both sides reach the network through the environment ([`urd_env::Env::net`]): a server
@@ -71,17 +80,21 @@ mod errors;
 mod objects;
 mod server;
 mod view;
+mod watch;
 mod wire;
 
 pub use auth::{CLASSES, Guard, class};
 pub use client::{DEFAULT_TIMEOUT, Encoding, HeaderHook, InvalidUrl, Protocol, RemoteClient};
-pub use errors::RemoteCause;
+pub use errors::{RemoteCause, connect_error};
 pub use objects::{
     Answer, BadAnswer, FetchProgress, Fetched, MAX_EXPANDED, MAX_OBJECT_IDS, Object, ObjectStore,
-    ObjectsClient, ObjectsError, PART_BYTES, Part, Trees, Wrong,
+    ObjectsClient, ObjectsError, PART_BYTES, Part, Trees, Wrong, expanded,
 };
-pub use server::{Resolve, ServiceOptions, router, router_with, serve};
+pub use server::{
+    Resolve, ServiceOptions, called_repo, router, router_with, router_with_objects, serve,
+};
 pub use view::DEFAULT_PAGE;
+pub use watch::{MOVES_BEHIND, RefFeed, RefPart, RefWatch, WATCH_BEAT, WATCH_SILENCE};
 
 /// The most bytes a server reads of a request, and a client of an answer: twice the most
 /// bytes of a call of a repository ([`MAX_CALL_BYTES`](urd_engine::MAX_CALL_BYTES)), and

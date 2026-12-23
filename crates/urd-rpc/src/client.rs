@@ -218,7 +218,21 @@ impl RemoteClient {
     /// [`InvalidUrl`] if `url` is not an `http` or `https` URL with a host and a
     /// repository's name.
     pub fn new<E: Env>(env: &E, url: &str) -> Result<Self, InvalidUrl> {
-        Self::build(env, url, Roots::System)
+        Self::build(env, url, Roots::System, None)
+    }
+
+    /// The repository at `url`, as [`new`](Self::new) gives it, whose connection is kept
+    /// checked while a call is under way: a ping every `every`, and the connection closed if
+    /// the server does not answer one within `every` again, so that the next call opens
+    /// another. For a client that lives long, and holds calls open, such as a watch of refs:
+    /// a connection the network dropped in silence is found out, where a call would
+    /// otherwise wait on it until its time limit.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new).
+    pub fn kept_alive<E: Env>(env: &E, url: &str, every: Duration) -> Result<Self, InvalidUrl> {
+        Self::build(env, url, Roots::System, Some(every))
     }
 
     /// The repository at `url`, as [`new`](Self::new) gives it, whose server's certificate
@@ -233,11 +247,17 @@ impl RemoteClient {
         url: &str,
         roots: rustls::RootCertStore,
     ) -> Result<Self, InvalidUrl> {
-        Self::build(env, url, Roots::Given(roots))
+        Self::build(env, url, Roots::Given(roots), None)
     }
 
-    /// The client of the repository at `url`, its certificates checked against `roots`.
-    fn build<E: Env>(env: &E, url: &str, roots: Roots) -> Result<Self, InvalidUrl> {
+    /// The client of the repository at `url`, its certificates checked against `roots`, its
+    /// connection checked every `keep_alive` if given.
+    fn build<E: Env>(
+        env: &E,
+        url: &str,
+        roots: Roots,
+        keep_alive: Option<Duration>,
+    ) -> Result<Self, InvalidUrl> {
         let invalid = |why| InvalidUrl {
             url: url.to_owned(),
             why,
@@ -294,8 +314,11 @@ impl RemoteClient {
                 Ok::<_, io::Error>(TokioIo::new(stream))
             }
         });
-        let connection = Http2Connection::builder()
-            .establishment_timeout(DEFAULT_TIMEOUT)
+        let mut builder = Http2Connection::builder().establishment_timeout(DEFAULT_TIMEOUT);
+        if let Some(every) = keep_alive {
+            builder = builder.keep_alive_interval(every).keep_alive_timeout(every);
+        }
+        let connection = builder
             .lazy_with_connector(connector, authority)
             .shared(QUEUE);
         let mut client = Self {
@@ -357,6 +380,39 @@ impl RemoteClient {
                 value
             });
         self
+    }
+
+    /// The client of the repository `name` of the same server: the same connection,
+    /// protocol, encoding, timeout, headers and token, the calls' paths starting with
+    /// `name` in place of this client's repository.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidUrl`] if `name` is empty, or makes no URL's path.
+    pub fn at(&self, name: &str) -> Result<Self, InvalidUrl> {
+        let invalid = |why| InvalidUrl {
+            url: name.to_owned(),
+            why,
+        };
+        let name = name.trim_matches('/');
+        if name.is_empty() {
+            return Err(invalid("no repository's name"));
+        }
+        if name.contains(['?', '#']) {
+            return Err(invalid("not a repository's name"));
+        }
+        let scheme = self.base.scheme_str().unwrap_or("http");
+        let authority = self
+            .base
+            .authority()
+            .map_or("", http::uri::Authority::as_str);
+        let base: Uri = format!("{scheme}://{authority}/{name}")
+            .parse()
+            .map_err(|_| invalid("not a repository's name"))?;
+        let mut client = self.clone();
+        client.base = base;
+        client.rebuild();
+        Ok(client)
     }
 
     /// Builds the generated client from the connection, the URL, the protocol and the

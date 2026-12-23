@@ -38,10 +38,12 @@ use urd_env::Listener;
 use urd_proto::objects::v1 as po;
 use urd_proto::v1 as pb;
 use urd_proto::view::v1 as pv;
+use urd_proto::watch::v1 as pw;
 
 use crate::MAX_MESSAGE_BYTES;
 use crate::errors::to_connect;
 use crate::objects::ObjectStore;
+use crate::watch::RefFeed;
 use crate::wire::{self, Bad, id, id_bytes, ids, ids_bytes, size};
 
 /// What finds the repositories a server serves, by the names their URLs give.
@@ -61,6 +63,29 @@ pub trait Resolve: Send + Sync + 'static {
     /// service of objects reads frames from this store as it holds them, and checks what it
     /// stores here as the repository would.
     fn objects(&self, name: &str) -> Option<ObjectStore> {
+        let _ = name;
+        None
+    }
+
+    /// The repository named `name`, for a call whose request carries `extensions`: what
+    /// the server's interceptors put there before the call was read, such as who the
+    /// caller is. By default [`resolve`](Self::resolve)'s answer, whoever calls.
+    ///
+    /// A server that answers each caller with a repository of its own overrides it: one
+    /// that sends the calls on to another server with the caller's token, for one.
+    fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<Self::Repo>> {
+        let _ = extensions;
+        self.resolve(name)
+    }
+
+    /// The feed of the moves of the refs of the repository named `name`, for the watch of
+    /// refs (`urd.watch.v1.Watch`); by default none, and the watch answers
+    /// `unimplemented`.
+    ///
+    /// The server tells it each ref it makes or moves through
+    /// [`resolve`](Self::resolve)'s repository, before it answers the call that did; so it
+    /// must be the only way the repository's refs move while it is served.
+    fn ref_feed(&self, name: &str) -> Option<RefFeed> {
         let _ = name;
         None
     }
@@ -92,17 +117,62 @@ pub fn router<R: Resolve>(resolver: R) -> axum::Router {
 /// As [`router`], with what a server adds to each call of the service: see
 /// [`ServiceOptions`].
 pub fn router_with<R: Resolve>(resolver: R, options: &ServiceOptions) -> axum::Router {
-    let limits = Limits::default()
-        .with_max_message_size(MAX_MESSAGE_BYTES)
-        .with_max_request_body_size(MAX_MESSAGE_BYTES);
     let handlers = Arc::new(Handlers { resolver });
     let services = Chain(
         Chain(
-            pb::RepoServer::from_arc(Arc::clone(&handlers)),
-            pv::ViewServer::from_arc(Arc::clone(&handlers)),
+            Chain(
+                pb::RepoServer::from_arc(Arc::clone(&handlers)),
+                pv::ViewServer::from_arc(Arc::clone(&handlers)),
+            ),
+            pw::WatchServer::from_arc(Arc::clone(&handlers)),
         ),
         po::ObjectsServer::from_arc(handlers),
     );
+    routed(services, options)
+}
+
+/// As [`router_with`], with the service of objects answered by `objects` in place of the
+/// stores [`Resolve::objects`] gives: for a server whose objects are not a store's, as a
+/// cache that fetches what it lacks from another server. It finds the repository of each
+/// call with [`called_repo`].
+pub fn router_with_objects<R, O>(
+    resolver: R,
+    objects: Arc<O>,
+    options: &ServiceOptions,
+) -> axum::Router
+where
+    R: Resolve,
+    O: po::Objects,
+{
+    let handlers = Arc::new(Handlers { resolver });
+    let services = Chain(
+        Chain(
+            Chain(
+                pb::RepoServer::from_arc(Arc::clone(&handlers)),
+                pv::ViewServer::from_arc(Arc::clone(&handlers)),
+            ),
+            pw::WatchServer::from_arc(handlers),
+        ),
+        po::ObjectsServer::from_arc(objects),
+    );
+    routed(services, options)
+}
+
+/// The name of the repository a call is for, from the extensions of its request, where the
+/// server puts it before any interceptor sees the call; `None` for a call whose path names
+/// none.
+pub fn called_repo(extensions: &http::Extensions) -> Option<&str> {
+    extensions
+        .get::<RepoName>()
+        .map(|name| name.0.as_str())
+        .filter(|name| !name.is_empty())
+}
+
+/// The router of `services`, with the server's limits and `options`.
+fn routed<D: connectrpc::Dispatcher>(services: D, options: &ServiceOptions) -> axum::Router {
+    let limits = Limits::default()
+        .with_max_message_size(MAX_MESSAGE_BYTES)
+        .with_max_request_body_size(MAX_MESSAGE_BYTES);
     let mut service = ConnectRpcService::new(services).with_limits(limits);
     if let Some(limit) = options.time_limit {
         service = service.with_deadline_policy(
@@ -252,6 +322,7 @@ fn split_path(uri: &Uri) -> Option<(String, PathAndQuery)> {
         urd_proto::SERVICE,
         urd_proto::VIEW_SERVICE,
         urd_proto::OBJECTS_SERVICE,
+        urd_proto::WATCH_SERVICE,
     ]
     .iter()
     .filter_map(|service| path.find(&format!("/{service}/")))
@@ -275,8 +346,35 @@ impl<R: Resolve> Handlers<R> {
     pub(crate) fn repo(&self, ctx: &RequestContext) -> Result<Arc<R::Repo>, ConnectError> {
         let name = Self::name(ctx)?;
         self.resolver
-            .resolve(name)
+            .resolve_for(name, ctx.extensions())
             .ok_or_else(|| ConnectError::not_found(format!("no repository named {name:?}")))
+    }
+
+    /// The feed of the moves of the refs of the repository a call is for.
+    pub(crate) fn ref_feed(&self, ctx: &RequestContext) -> Result<RefFeed, ConnectError> {
+        self.repo(ctx)?;
+        let name = Self::name(ctx)?;
+        self.resolver.ref_feed(name).ok_or_else(|| {
+            ConnectError::unimplemented(format!(
+                "the refs of the repository {name:?} are not watched here"
+            ))
+        })
+    }
+
+    /// Tells the feed of the repository a call is for, if it has one, that the ref `name`
+    /// is now `now`, as the call that made or moved it answers.
+    fn moved(&self, ctx: &RequestContext, name: &str, now: Option<&pb::Ref>) {
+        let Ok(repo) = Self::name(ctx) else {
+            return;
+        };
+        let Some(feed) = self.resolver.ref_feed(repo) else {
+            return;
+        };
+        // What the repository answered reads: it is written from its own values.
+        if let (Ok(name), Some(Ok(now))) = (wire::ref_name(name, "name"), now.map(wire::reference))
+        {
+            feed.moved(&name, now);
+        }
     }
 
     /// The store of objects of the repository a call is for.
@@ -304,9 +402,11 @@ impl<R: Resolve> Handlers<R> {
 }
 
 /// The trait of the service, one method per call, each handed to the function of the same
-/// name in [`calls`].
+/// name in [`calls`]. A call marked `[moved]` makes or moves the ref its request names, and
+/// its answer holds the ref as it is now: the feed of the repository's refs is told before
+/// the call is answered, so that a watcher hears of the move about when its caller does.
 macro_rules! handlers {
-    ($($method:ident: $request:ident => $response:ident,)*) => {
+    ($($method:ident: $request:ident => $response:ident $([$moved:ident])?,)*) => {
         #[allow(refining_impl_trait, reason = "each answer is of the call's own message")]
         impl<R: Resolve> pb::Repo for Handlers<R> {
             $(
@@ -318,7 +418,10 @@ macro_rules! handlers {
                     let request = request.to_owned_message();
                     async move {
                         let repo = self.repo(&ctx)?;
-                        Response::ok(calls::$method(&*repo, request).await?)
+                        $( let $moved = request.name.clone(); )?
+                        let answer = calls::$method(&*repo, request).await?;
+                        $( self.moved(&ctx, &$moved, answer.r#ref.as_option()); )?
+                        Response::ok(answer)
                     }
                 }
             )*
@@ -338,8 +441,8 @@ handlers! {
     put_changesets: PutChangesetsRequest => PutChangesetsResponse,
     reference: ReferenceRequest => ReferenceResponse,
     refs: RefsRequest => RefsResponse,
-    make_ref: MakeRefRequest => MakeRefResponse,
-    move_ref: MoveRefRequest => MoveRefResponse,
+    make_ref: MakeRefRequest => MakeRefResponse [moved],
+    move_ref: MoveRefRequest => MoveRefResponse [moved],
     tag: TagRequest => TagResponse,
     tags: TagsRequest => TagsResponse,
     tag_changesets: TagChangesetsRequest => TagChangesetsResponse,
