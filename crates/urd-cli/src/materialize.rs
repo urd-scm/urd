@@ -264,68 +264,106 @@ fn remove_all<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
+    use std::cell::RefCell;
     use std::ffi::OsString;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
-    use urd_env::real::RealFs;
+    use urd_env::sim::{SimBuilder, SimEnv};
     use urd_env::{DirEntry, LockKind, Metadata, RealEnv};
 
     use super::*;
     use crate::failure::{Code, Details};
     use crate::testing::{make, repository};
 
+    /// Runs `test` as the one client of a simulation, and returns what it returned.
+    fn in_sim<T, F, Fut>(test: F) -> T
+    where
+        T: 'static,
+        F: FnOnce(SimEnv) -> Fut,
+        Fut: Future<Output = T> + 'static,
+    {
+        let mut sim = SimBuilder::new(7)
+            .tick(Duration::from_millis(100))
+            .duration(Duration::from_secs(3600))
+            .build();
+        let out = Rc::new(RefCell::new(None));
+        let result = Rc::clone(&out);
+        sim.client("test", move |env| {
+            let run = test(env);
+            async move {
+                *result.borrow_mut() = Some(run.await);
+                Ok(())
+            }
+        })
+        .unwrap();
+        sim.run().unwrap();
+        out.borrow_mut().take().unwrap()
+    }
+
     fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The real file system, but for the paths whose metadata it can't read, and the error
+    /// The file system `fs`, but for the paths whose metadata it can't read, and the error
     /// of the system that each link's creation fails with, if one is set.
-    #[derive(Clone, Default)]
-    struct Faulty {
+    #[derive(Clone)]
+    struct Faulty<F> {
+        fs: F,
         unreadable: Arc<Mutex<Vec<PathBuf>>>,
         link_error: Arc<Mutex<Option<i32>>>,
     }
 
-    impl Fs for Faulty {
-        type File = <RealFs as Fs>::File;
-        type Lock = <RealFs as Fs>::Lock;
+    impl<F> Faulty<F> {
+        fn new(fs: F) -> Self {
+            Self {
+                fs,
+                unreadable: Arc::default(),
+                link_error: Arc::default(),
+            }
+        }
+    }
+
+    impl<F: Fs> Fs for Faulty<F> {
+        type File = F::File;
+        type Lock = F::Lock;
 
         fn open(&self, path: &Path, options: &OpenOptions) -> io::Result<Self::File> {
-            RealFs.open(path, options)
+            self.fs.open(path, options)
         }
 
         fn create_dir_all(&self, path: &Path) -> io::Result<()> {
-            RealFs.create_dir_all(path)
+            self.fs.create_dir_all(path)
         }
 
         fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
-            RealFs.read_dir(path)
+            self.fs.read_dir(path)
         }
 
         fn read_dir_with_metadata(&self, path: &Path) -> io::Result<Vec<(OsString, Metadata)>> {
-            RealFs.read_dir_with_metadata(path)
+            self.fs.read_dir_with_metadata(path)
         }
 
         fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-            RealFs.rename(from, to)
+            self.fs.rename(from, to)
         }
 
         fn remove_file(&self, path: &Path) -> io::Result<()> {
-            RealFs.remove_file(path)
+            self.fs.remove_file(path)
         }
 
         fn remove_dir(&self, path: &Path) -> io::Result<()> {
-            RealFs.remove_dir(path)
+            self.fs.remove_dir(path)
         }
 
         fn sync_dir(&self, path: &Path) -> io::Result<()> {
-            RealFs.sync_dir(path)
+            self.fs.sync_dir(path)
         }
 
         fn sync_fs(&self, path: &Path) -> io::Result<()> {
-            RealFs.sync_fs(path)
+            self.fs.sync_fs(path)
         }
 
         fn metadata(&self, path: &Path) -> io::Result<Metadata> {
@@ -335,41 +373,39 @@ mod tests {
                     "refused on purpose",
                 ));
             }
-            RealFs.metadata(path)
+            self.fs.metadata(path)
         }
 
         fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
-            RealFs.read_link(path)
+            self.fs.read_link(path)
         }
 
         fn symlink(&self, target: &Path, link: &Path) -> io::Result<()> {
             match *lock(&self.link_error) {
                 Some(code) => Err(io::Error::from_raw_os_error(code)),
-                None => RealFs.symlink(target, link),
+                None => self.fs.symlink(target, link),
             }
         }
 
         fn set_executable(&self, path: &Path, executable: bool) -> io::Result<()> {
-            RealFs.set_executable(path, executable)
+            self.fs.set_executable(path, executable)
         }
 
         fn try_lock(&self, path: &Path, kind: LockKind) -> io::Result<Option<Self::Lock>> {
-            RealFs.try_lock(path, kind)
+            self.fs.try_lock(path, kind)
         }
     }
 
-    /// The real world, with a [`Faulty`] file system, counting the pieces of blocking work
-    /// it is given.
-    #[derive(Clone, Default)]
-    struct Counting {
-        env: RealEnv,
-        fs: Faulty,
+    /// The world `env`, counting the pieces of blocking work it is given.
+    #[derive(Clone)]
+    struct Counting<E> {
+        env: E,
         blocking: Arc<AtomicUsize>,
     }
 
-    impl Env for Counting {
-        type Fs = Faulty;
-        type Net = <RealEnv as Env>::Net;
+    impl<E: Env> Env for Counting<E> {
+        type Fs = E::Fs;
+        type Net = E::Net;
 
         fn now(&self) -> SystemTime {
             self.env.now()
@@ -380,7 +416,7 @@ mod tests {
         }
 
         fn fs(&self) -> &Self::Fs {
-            &self.fs
+            self.env.fs()
         }
 
         fn net(&self) -> &Self::Net {
@@ -401,233 +437,206 @@ mod tests {
         }
     }
 
-    /// A new, empty directory under the system's temporary directory, removed when dropped.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            let name = format!(
-                "urd-materialize-{:016x}",
-                RealEnv::new().random_u64().unwrap()
-            );
-            let dir = std::env::temp_dir().join(name);
-            RealFs.create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            fn remove_tree(dir: &Path) {
-                for entry in RealFs.read_dir(dir).unwrap_or_default() {
-                    let path = dir.join(&entry.name);
-                    if entry.kind == EntryKind::Dir {
-                        remove_tree(&path);
-                    } else {
-                        let _ = RealFs.remove_file(&path);
-                    }
-                }
-                let _ = RealFs.remove_dir(dir);
-            }
-            remove_tree(&self.0);
-        }
+    /// The top of the working copies of the tests.
+    fn top() -> PathBuf {
+        Path::new("/").join("w")
     }
 
     /// Writes `bytes` at `path`, making its directories.
-    fn put(path: &Path, bytes: &[u8]) {
-        RealFs.create_dir_all(path.parent().unwrap()).unwrap();
-        let file = RealFs.open(path, &OpenOptions::create_new()).unwrap();
+    fn put<F: Fs>(fs: &F, path: &Path, bytes: &[u8]) {
+        fs.create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs.open(path, &OpenOptions::create_new()).unwrap();
         file.write_all_at(bytes, 0).unwrap();
     }
 
     /// What the file at `path` holds; `None` if there is no file there.
-    fn held(path: &Path) -> Option<Vec<u8>> {
-        match RealFs.metadata(path) {
+    fn held<F: Fs>(fs: &F, path: &Path) -> Option<Vec<u8>> {
+        match fs.metadata(path) {
             Ok(found) if found.kind == EntryKind::File => {}
             _ => return None,
         }
-        let file = RealFs.open(path, &OpenOptions::read_only()).unwrap();
+        let file = fs.open(path, &OpenOptions::read_only()).unwrap();
         let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
         file.read_exact_at(&mut bytes, 0).unwrap();
         Some(bytes)
     }
 
-    fn there(path: &Path) -> bool {
-        RealFs.metadata(path).is_ok()
+    fn there<F: Fs>(fs: &F, path: &Path) -> bool {
+        fs.metadata(path).is_ok()
     }
 
     #[test]
     fn a_file_is_written_whole_in_place_of_what_was_there() {
-        let scratch = Scratch::new();
-        let top = &scratch.0;
-        // Over a directory and all it holds.
-        put(&top.join("d").join("e").join("f"), b"deep");
-        put(&top.join("d").join("g"), b"g");
-        write(
-            &RealFs,
-            &top.join("d"),
-            FileKind::Regular,
-            b"was a directory",
-        )
-        .unwrap();
-        assert_eq!(held(&top.join("d")).unwrap(), b"was a directory");
-        // Over a longer file.
-        put(&top.join("f"), b"a longer file than the one written");
-        write(&RealFs, &top.join("f"), FileKind::Regular, b"short").unwrap();
-        assert_eq!(held(&top.join("f")).unwrap(), b"short");
-        // Where its directories are missing.
-        let deep = top.join("a").join("b").join("c");
-        write(&RealFs, &deep, FileKind::Executable, b"#!/bin/sh\n").unwrap();
-        assert_eq!(held(&deep).unwrap(), b"#!/bin/sh\n");
-        let executable = RealFs.metadata(&deep).unwrap().executable;
-        assert_eq!(executable, cfg!(unix).then_some(true));
-        if cfg!(unix) {
+        in_sim(|env| async move {
+            let (fs, top) = (env.fs(), top());
+            // Over a directory and all it holds.
+            put(fs, &top.join("d").join("e").join("f"), b"deep");
+            put(fs, &top.join("d").join("g"), b"g");
+            write(fs, &top.join("d"), FileKind::Regular, b"was a directory").unwrap();
+            assert_eq!(held(fs, &top.join("d")).unwrap(), b"was a directory");
+            // Over a longer file.
+            put(fs, &top.join("f"), b"a longer file than the one written");
+            write(fs, &top.join("f"), FileKind::Regular, b"short").unwrap();
+            assert_eq!(held(fs, &top.join("f")).unwrap(), b"short");
+            // Where its directories are missing.
+            let deep = top.join("a").join("b").join("c");
+            write(fs, &deep, FileKind::Executable, b"#!/bin/sh\n").unwrap();
+            assert_eq!(held(fs, &deep).unwrap(), b"#!/bin/sh\n");
+            assert_eq!(fs.metadata(&deep).unwrap().executable, Some(true));
+            // A link, with the system's separators.
             let link = top.join("a").join("link");
-            write(&RealFs, &link, FileKind::Symlink, b"b/c").unwrap();
-            assert_eq!(RealFs.read_link(&link).unwrap(), Path::new("b/c"));
-        }
+            write(fs, &link, FileKind::Symlink, b"b/c").unwrap();
+            let target = if cfg!(windows) { "b\\c" } else { "b/c" };
+            assert_eq!(fs.read_link(&link).unwrap(), Path::new(target));
+        });
     }
 
     #[test]
     fn what_is_there_must_be_known_before_it_is_replaced_or_removed() {
-        let scratch = Scratch::new();
-        let fs = Faulty::default();
-        let path = scratch.0.join("d").join("f");
-        lock(&fs.unreadable).push(path.clone());
-        for written in [
-            write(&fs, &path, FileKind::Regular, b"x"),
-            remove(&fs, &scratch.0, &path),
-        ] {
-            let error = written.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-            assert_eq!(error.to_string(), "refused on purpose");
-        }
-        assert!(!there(&scratch.0.join("d")));
+        in_sim(|env| async move {
+            let (fs, top) = (Faulty::new(env.fs().clone()), top());
+            let path = top.join("d").join("f");
+            lock(&fs.unreadable).push(path.clone());
+            for written in [
+                write(&fs, &path, FileKind::Regular, b"x"),
+                remove(&fs, &top, &path),
+            ] {
+                let error = written.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(error.to_string(), "refused on purpose");
+            }
+            assert!(!there(&fs, &top.join("d")));
+        });
     }
 
     #[test]
     fn a_link_the_system_refuses_is_written_as_a_file_on_windows_alone() {
-        let scratch = Scratch::new();
-        let fs = Faulty::default();
-        // Error 1314 of Windows: the user lacks the privilege to make links.
-        *lock(&fs.link_error) = Some(1314);
-        let link = scratch.0.join("link");
-        let written = write(&fs, &link, FileKind::Symlink, b"dir/target");
-        if cfg!(windows) {
-            written.unwrap();
-            assert_eq!(held(&link).unwrap(), b"dir/target");
-        } else {
-            assert_eq!(written.unwrap_err().raw_os_error(), Some(1314));
-            assert!(!there(&link));
-        }
-        *lock(&fs.link_error) = Some(5);
-        let link = scratch.0.join("other");
-        let written = write(&fs, &link, FileKind::Symlink, b"dir/target");
-        assert_eq!(written.unwrap_err().raw_os_error(), Some(5));
-        assert!(!there(&link));
+        in_sim(|env| async move {
+            let (fs, top) = (Faulty::new(env.fs().clone()), top());
+            // Error 1314 of Windows: the user lacks the privilege to make links.
+            *lock(&fs.link_error) = Some(1314);
+            let link = top.join("link");
+            let written = write(&fs, &link, FileKind::Symlink, b"dir/target");
+            if cfg!(windows) {
+                written.unwrap();
+                assert_eq!(held(&fs, &link).unwrap(), b"dir/target");
+            } else {
+                assert_eq!(written.unwrap_err().raw_os_error(), Some(1314));
+                assert!(!there(&fs, &link));
+            }
+            *lock(&fs.link_error) = Some(5);
+            let link = top.join("other");
+            let written = write(&fs, &link, FileKind::Symlink, b"dir/target");
+            assert_eq!(written.unwrap_err().raw_os_error(), Some(5));
+            assert!(!there(&fs, &link));
+        });
     }
 
     #[test]
     fn a_file_removed_takes_the_directories_it_leaves_empty_up_to_the_top() {
-        let scratch = Scratch::new();
-        let top = scratch.0.join("top");
-        put(&top.join("a").join("b").join("c").join("f"), b"f");
-        put(&top.join("a").join("b").join("kept"), b"kept");
-        remove(&RealFs, &top, &top.join("a").join("b").join("c").join("f")).unwrap();
-        assert!(!there(&top.join("a").join("b").join("c")));
-        assert_eq!(
-            held(&top.join("a").join("b").join("kept")).unwrap(),
-            b"kept"
-        );
+        in_sim(|env| async move {
+            let (fs, top) = (env.fs(), top());
+            let (a, b) = (top.join("a"), top.join("a").join("b"));
+            put(fs, &b.join("c").join("f"), b"f");
+            put(fs, &b.join("kept"), b"kept");
+            remove(fs, &top, &b.join("c").join("f")).unwrap();
+            assert!(!there(fs, &b.join("c")));
+            assert_eq!(held(fs, &b.join("kept")).unwrap(), b"kept");
 
-        // A directory, whole.
-        put(&top.join("a").join("d").join("e").join("f"), b"f");
-        remove(&RealFs, &top, &top.join("a").join("d")).unwrap();
-        assert!(!there(&top.join("a").join("d")));
-        assert!(there(&top.join("a").join("b")));
+            // A directory, whole.
+            put(fs, &a.join("d").join("e").join("f"), b"f");
+            remove(fs, &top, &a.join("d")).unwrap();
+            assert!(!there(fs, &a.join("d")));
+            assert!(there(fs, &b));
 
-        // A file that is not there.
-        remove(&RealFs, &top, &top.join("missing").join("f")).unwrap();
+            // A file that is not there.
+            remove(fs, &top, &top.join("missing").join("f")).unwrap();
 
-        // The top stays, emptied.
-        remove(&RealFs, &top, &top.join("a").join("b").join("kept")).unwrap();
-        assert!(!there(&top.join("a")));
-        assert_eq!(RealFs.read_dir(&top).unwrap().len(), 0);
+            // The top stays, emptied.
+            remove(fs, &top, &b.join("kept")).unwrap();
+            assert!(!there(fs, &a));
+            assert_eq!(fs.read_dir(&top).unwrap().len(), 0);
+        });
     }
 
     #[test]
     fn the_steps_made_are_counted() {
-        let scratch = Scratch::new();
-        let top = &scratch.0;
-        put(&top.join("old"), b"old");
-        let steps = vec![
-            Step::Write {
-                path: top.join("a"),
-                kind: FileKind::Regular,
-                bytes: b"a".to_vec(),
-            },
-            Step::Remove {
-                path: top.join("old"),
-            },
-            Step::Write {
-                path: top.join("b"),
-                kind: FileKind::Regular,
-                bytes: b"b".to_vec(),
-            },
-        ];
-        let moved = apply(&RealFs, top, steps).unwrap();
-        assert_eq!(
-            moved,
-            Moved {
-                written: 2,
-                removed: 1
-            }
-        );
-        assert!(!there(&top.join("old")));
+        in_sim(|env| async move {
+            let (fs, top) = (env.fs(), top());
+            put(fs, &top.join("old"), b"old");
+            let steps = vec![
+                Step::Write {
+                    path: top.join("a"),
+                    kind: FileKind::Regular,
+                    bytes: b"a".to_vec(),
+                },
+                Step::Remove {
+                    path: top.join("old"),
+                },
+                Step::Write {
+                    path: top.join("b"),
+                    kind: FileKind::Regular,
+                    bytes: b"b".to_vec(),
+                },
+            ];
+            let moved = apply(fs, &top, steps).unwrap();
+            assert_eq!(
+                moved,
+                Moved {
+                    written: 2,
+                    removed: 1
+                }
+            );
+            assert!(!there(fs, &top.join("old")));
+        });
     }
 
-    #[tokio::test]
-    async fn the_files_are_written_and_removed_in_batches() {
-        let scratch = Scratch::new();
-        let (engine, objects) = repository().await;
-        let files: Vec<String> = (0..BATCH + 44).map(|n| format!("f{n:04}")).collect();
-        let written: Vec<(&str, &[u8])> = files
-            .iter()
-            .map(|name| (name.as_str(), name.as_bytes()))
-            .collect();
-        let made = make(&engine, &[], &written).await;
-        let root = engine.root_tree(made).await.unwrap();
-        let env = Counting::default();
-        let location = Location::of_top(scratch.0.clone());
-        let trees = || StoreTrees(StoreFetch::new(&objects));
+    #[test]
+    fn the_files_are_written_and_removed_in_batches() {
+        in_sim(|env| async move {
+            let env = Counting {
+                env,
+                blocking: Arc::default(),
+            };
+            let (engine, objects) = repository().await;
+            let files: Vec<String> = (0..BATCH + 44).map(|n| format!("f{n:04}")).collect();
+            let written: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|name| (name.as_str(), name.as_bytes()))
+                .collect();
+            let made = make(&engine, &[], &written).await;
+            let root = engine.root_tree(made).await.unwrap();
+            let location = Location::of_top(top());
+            let trees = || StoreTrees(StoreFetch::new(&objects));
 
-        let moved = materialize(&env, &engine, trees(), &location, None, Some(root))
-            .await
-            .unwrap();
-        assert_eq!(
-            moved,
-            Moved {
-                written: files.len() as u64,
-                removed: 0
+            let moved = materialize(&env, &engine, trees(), &location, None, Some(root))
+                .await
+                .unwrap();
+            assert_eq!(
+                moved,
+                Moved {
+                    written: files.len() as u64,
+                    removed: 0
+                }
+            );
+            assert_eq!(env.blocking.swap(0, Ordering::SeqCst), 2);
+            for name in &files {
+                assert_eq!(held(env.fs(), &top().join(name)).unwrap(), name.as_bytes());
             }
-        );
-        assert_eq!(env.blocking.swap(0, Ordering::SeqCst), 2);
-        for name in &files {
-            assert_eq!(held(&scratch.0.join(name)).unwrap(), name.as_bytes());
-        }
 
-        let moved = materialize(&env, &engine, trees(), &location, Some(root), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            moved,
-            Moved {
-                written: 0,
-                removed: files.len() as u64
-            }
-        );
-        assert_eq!(env.blocking.load(Ordering::SeqCst), 2);
-        assert_eq!(RealFs.read_dir(&scratch.0).unwrap().len(), 0);
+            let moved = materialize(&env, &engine, trees(), &location, Some(root), None)
+                .await
+                .unwrap();
+            assert_eq!(
+                moved,
+                Moved {
+                    written: 0,
+                    removed: files.len() as u64
+                }
+            );
+            assert_eq!(env.blocking.load(Ordering::SeqCst), 2);
+            assert_eq!(env.fs().read_dir(&top()).unwrap().len(), 0);
+        });
     }
 
     /// A store that holds no object.
@@ -648,7 +657,7 @@ mod tests {
     async fn a_tree_missing_from_the_store_is_a_damaged_repository() {
         let (engine, _) = repository().await;
         let root = TreeId::from_hash(Hash::from_bytes([7; Hash::LEN]));
-        let location = Location::of_top(PathBuf::from("/w"));
+        let location = Location::of_top(top());
         let expected = tree::diff_files_async(None, Some(root), Empty)
             .next()
             .await
