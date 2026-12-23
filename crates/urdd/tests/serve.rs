@@ -386,6 +386,44 @@ fn moves_of_a_ref_stay_compare_and_swap() {
 }
 
 #[test]
+fn a_watch_of_refs_sees_each_move_and_ends_at_the_stop() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let server = Running::start(&dir).await;
+        let repo = server.client("mono");
+        let (base, version) = commit(&repo, None, 1, "f", b"0\n", 0).await;
+        let main = RefName::new("main").unwrap();
+        let mut watch = repo.watch_refs(&[]).await.unwrap();
+        let heads = watch.next().await.unwrap().unwrap();
+        assert!(heads.current && heads.refs.is_empty(), "{heads:?}");
+        let made = repo
+            .make_ref(&main, base, RefRules::default())
+            .await
+            .unwrap();
+        let (child, _) = commit(&repo, Some(base), version, "f", b"1\n", 1).await;
+        let moved = repo.move_ref(&main, child, made.version).await.unwrap();
+        let mut seen = Vec::new();
+        while seen.last() != Some(&moved) {
+            let part = watch.next().await.unwrap().unwrap();
+            seen.extend(part.refs.into_iter().map(|(_, now)| now.unwrap()));
+        }
+        assert_eq!(seen, [made, moved]);
+        // A watch lasts until it is ended: the server's stop ends it, and does not wait
+        // for it as long as it waits for a call under way.
+        let start = tokio::time::Instant::now();
+        server.stop().await;
+        assert!(
+            start.elapsed() < Config::default().limits.stop_time,
+            "the stop waited {:?} for the watch",
+            start.elapsed()
+        );
+        while let Ok(Some(part)) = watch.next().await {
+            assert!(part.refs.is_empty(), "{part:?}");
+        }
+    });
+}
+
+#[test]
 fn a_local_command_on_a_served_repository_is_refused_with_a_clear_message() {
     run(async {
         let (scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
