@@ -157,6 +157,33 @@ fn every_operation_follows_links_in_the_middle_of_a_path() {
 }
 
 #[test]
+fn a_system_that_refuses_links_fails_as_windows_does_without_the_privilege() {
+    client(SimBuilder::new(1), |env| async move {
+        let fs = env.fs();
+        fs.create_dir_all(Path::new("/d"))?;
+        // Links are made, unless a test says otherwise.
+        fs.symlink(Path::new("t"), Path::new("/d/made"))?;
+        fs.refuse_links(true)?;
+        let err = fs
+            .symlink(Path::new("t"), Path::new("/d/refused"))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(1314), "{err}");
+        assert_eq!(
+            kind_at(&env, "/d/refused").unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        // What is there stays, and everything else works.
+        assert_eq!(fs.read_link(Path::new("/d/made"))?, PathBuf::from("t"));
+        fs.open(Path::new("/d/refused"), &OpenOptions::create_new())?;
+        assert_eq!(kind_at(&env, "/d/refused")?, EntryKind::File);
+        fs.refuse_links(false)?;
+        fs.symlink(Path::new("t"), Path::new("/d/again"))?;
+        assert_eq!(kind_at(&env, "/d/again")?, EntryKind::Symlink);
+        Ok(())
+    });
+}
+
+#[test]
 fn a_link_at_the_end_of_a_path_is_followed_where_the_system_follows_it() {
     client(SimBuilder::new(1), |env| async move {
         let fs = env.fs();

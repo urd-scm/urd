@@ -533,6 +533,8 @@ pub(crate) struct Disk {
     mounted: BTreeMap<NodeId, u64>,
     /// How many file systems were mounted.
     mounts: u64,
+    /// Whether the system refuses to make links: see [`Disk::refuse_links`].
+    links_refused: bool,
 }
 
 fn error(kind: io::ErrorKind, message: &'static str) -> io::Error {
@@ -674,6 +676,7 @@ impl Disk {
             sync_fs: syncs.file_system,
             mounted: BTreeMap::new(),
             mounts: 0,
+            links_refused: false,
         }
     }
 
@@ -1172,6 +1175,17 @@ impl Disk {
         self.mounts += 1;
         self.mounted.insert(id, self.mounts);
         Ok(())
+    }
+
+    /// From now on, refuses to make links if `refused`, as Windows does for a user without
+    /// the privilege to make them, or makes them again.
+    pub(crate) fn refuse_links(&mut self, refused: bool) {
+        self.links_refused = refused;
+    }
+
+    /// Whether the system refuses to make links.
+    pub(crate) fn refuses_links(&self) -> bool {
+        self.links_refused
     }
 
     /// Whether a sync of a whole file system is supported.
