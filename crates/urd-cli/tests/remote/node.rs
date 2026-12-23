@@ -237,7 +237,10 @@ impl Process {
             .unwrap();
         let mut process = Self(child);
         for _ in 0..30_000 {
-            if let Some(found) = urd_node::find(env, dir).await.unwrap() {
+            // Found, and listening: the port of a file is served once the daemon answers on it.
+            if let Some(found) = urd_node::find(env, dir).await.unwrap()
+                && env.net().connect("127.0.0.1", found.port).await.is_ok()
+            {
                 return (process, found);
             }
             if let Some(status) = process.0.try_wait().unwrap() {

@@ -191,7 +191,18 @@ impl<E: Env> Node<E> {
         let lock = env
             .blocking(move || {
                 fs.create_dir_all(&at.join(CACHE_DIR))?;
-                fs.try_lock(&at.join(LOCK_FILE), LockKind::Exclusive)
+                let lock = fs.try_lock(&at.join(LOCK_FILE), LockKind::Exclusive)?;
+                if lock.is_some() {
+                    // A daemon that died left its file, which names a port nothing serves: once
+                    // the lock is held, a client would read it as this daemon's until the new
+                    // one is written. It goes first.
+                    match fs.remove_file(&at.join(DAEMON_FILE)) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(lock)
             })
             .await
             .map_err(io_error(format!("taking the lock of {}", dir.display())))?;
