@@ -347,7 +347,7 @@ fn the_sources_and_the_whole_of_a_map_read_a_page_at_a_time() {
         let (engine, _) = Engine::init(Clock::new(), MemObjects::new(), MemMeta::new())
             .await
             .unwrap();
-        assert!(engine.sources().await.unwrap().is_empty());
+        assert_eq!(engine.sources().await.unwrap(), []);
         let (git, other) = (source("git"), source("git-other"));
         let ids: Vec<SourceId> = (0..2_500_u32).map(|n| sid(&n.to_be_bytes())).collect();
         let entries = mapped(&engine, &git, &ids, 0).await;
