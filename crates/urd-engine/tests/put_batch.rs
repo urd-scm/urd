@@ -150,6 +150,63 @@ fn rewrite(file: File, copy: Option<(RepoPath, ChangesetId)>) -> FileChange {
     }
 }
 
+/// The changes of a changeset on `files`, the files of its first parent `parent`, drawn
+/// with `rng`: each change kept if the changes still apply.
+fn draw(rng: &mut Rng, files: &Files, parent: ChangesetId) -> BTreeMap<RepoPath, FileChange> {
+    let mut changes = BTreeMap::new();
+    for _ in 0..=rng.below(6) {
+        let mut candidate = changes.clone();
+        match rng.below(6) {
+            0 => {
+                let at = PATHS[rng.below(PATHS.len())];
+                candidate.insert(path(at), write(rng.next()));
+            }
+            1 => {
+                if let Some(at) = pick(rng, files) {
+                    candidate.insert(at, FileChange::Delete);
+                }
+            }
+            2 => {
+                // Renamed: deleted, and written again elsewhere, the same.
+                if let Some(from) = pick(rng, files) {
+                    let to = path(PATHS[rng.below(PATHS.len())]);
+                    candidate.insert(to, rewrite(files[&from], None));
+                    candidate.insert(from, FileChange::Delete);
+                }
+            }
+            3 => {
+                // A copy from the parent, which may be earlier in the batch.
+                if let Some(from) = pick(rng, files) {
+                    let to = path(PATHS[rng.below(PATHS.len())]);
+                    candidate.insert(to, rewrite(files[&from], Some((from, parent))));
+                }
+            }
+            4 => {
+                // A run of the large directory, written or deleted.
+                let start = rng.next() % (BIG + 200);
+                let delete = rng.chance(40);
+                for i in start..start + 1 + rng.next() % 50 {
+                    if delete {
+                        if files.contains_key(&big(i)) {
+                            candidate.insert(big(i), FileChange::Delete);
+                        }
+                    } else {
+                        candidate.insert(big(i), write(rng.next()));
+                    }
+                }
+            }
+            _ => {
+                let at = big(rng.next() % (BIG + 200));
+                candidate.insert(at, write(rng.next()));
+            }
+        }
+        if apply(files, &candidate).is_ok() {
+            changes = candidate;
+        }
+    }
+    changes
+}
+
 /// The encoded changesets of a history drawn from `seed`, parents first, and the nodes of
 /// their sharded lists; with a changeset refused for its tree after `refused` of them, when
 /// it is given, and three more after it.
@@ -194,57 +251,7 @@ fn story(seed: u64, steps: usize, refused: Option<usize>) -> (Vec<Vec<u8>>, Vec<
             rng.below(made.len())
         };
         let (parent, files) = made[base].clone();
-        let mut changes = BTreeMap::new();
-        for _ in 0..1 + rng.below(6) {
-            let mut candidate = changes.clone();
-            match rng.below(6) {
-                0 => {
-                    let at = PATHS[rng.below(PATHS.len())];
-                    candidate.insert(path(at), write(rng.next()));
-                }
-                1 => {
-                    if let Some(at) = pick(&mut rng, &files) {
-                        candidate.insert(at, FileChange::Delete);
-                    }
-                }
-                2 => {
-                    // Renamed: deleted, and written again elsewhere, the same.
-                    if let Some(from) = pick(&mut rng, &files) {
-                        let to = path(PATHS[rng.below(PATHS.len())]);
-                        candidate.insert(to, rewrite(files[&from], None));
-                        candidate.insert(from, FileChange::Delete);
-                    }
-                }
-                3 => {
-                    // A copy from the parent, which may be earlier in the batch.
-                    if let Some(from) = pick(&mut rng, &files) {
-                        let to = path(PATHS[rng.below(PATHS.len())]);
-                        candidate.insert(to, rewrite(files[&from], Some((from, parent))));
-                    }
-                }
-                4 => {
-                    // A run of the large directory, written or deleted.
-                    let start = rng.next() % (BIG + 200);
-                    let delete = rng.chance(40);
-                    for i in start..start + 1 + rng.next() % 50 {
-                        if delete {
-                            if files.contains_key(&big(i)) {
-                                candidate.insert(big(i), FileChange::Delete);
-                            }
-                        } else {
-                            candidate.insert(big(i), write(rng.next()));
-                        }
-                    }
-                }
-                _ => {
-                    let at = big(rng.next() % (BIG + 200));
-                    candidate.insert(at, write(rng.next()));
-                }
-            }
-            if apply(&files, &candidate).is_ok() {
-                changes = candidate;
-            }
-        }
+        let changes = draw(&mut rng, &files, parent);
         let after = apply(&files, &changes).unwrap();
         // Sometimes a merge of the tip with a changeset of another line.
         let mut parents = vec![parent];

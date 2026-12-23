@@ -467,9 +467,11 @@ pub trait RepoApi: Send + Sync {
     /// earlier in the batch; it is not a snapshot; its sharded list of file changes, if it
     /// has one, is whole and right; every changed file's contents are there with the size
     /// it states; every copy's source is a file of the parent it names; its changes apply
-    /// to the tree of its first parent. Then it is stored and made known. When every
-    /// changeset passed, one transaction moves the head. A batch whose last changeset is
-    /// the head already, at version `expected`, moves nothing.
+    /// to the tree of its first parent. Then it is stored and made known, its tree derived
+    /// with those of the batch and the objects of the batch written together (see [the crate
+    /// documentation](crate#creating-changesets)). When every changeset passed, one
+    /// transaction moves the head. A batch whose last changeset is the head already, at
+    /// version `expected`, moves nothing.
     ///
     /// The size of each changed file is checked against the info of its contents, which
     /// says it without reading them: a creation reads no content, unless one has no info
@@ -477,7 +479,9 @@ pub trait RepoApi: Send + Sync {
     ///
     /// **All or nothing for the head**: after a refusal or an error, the head did not
     /// move. The changesets made known before it stay known, and nothing names them: that
-    /// is harmless.
+    /// is harmless. A refusal makes the changesets before it known first; after a failure,
+    /// those checked before it may not be known yet, and the same call again makes them
+    /// known.
     ///
     /// **Sent twice**: when the version is no longer `expected` but the head is the last
     /// changeset of the batch, the answer is the workspace as it is. So a creation whose
@@ -507,7 +511,9 @@ pub trait RepoApi: Send + Sync {
     /// is taken as it is: sent again, the call gives the same ids.
     ///
     /// **Not all or nothing**: after a refusal or an error, the changesets made known before
-    /// it stay known, and nothing names them, as after a creation refused.
+    /// it stay known, and nothing names them, as after a creation refused. A refusal makes
+    /// the changesets before it known first; after a failure, those checked before it may
+    /// not be known yet, and the same call again makes them known.
     ///
     /// # Errors
     ///
