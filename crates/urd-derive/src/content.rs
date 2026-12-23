@@ -6,7 +6,7 @@ use std::error::Error;
 use std::fmt;
 
 use urd_git::oid::{Hasher, Kind, Oid};
-use urd_store::{ObjectBackend, ObjectBackendExt, StoreError};
+use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, StoreError};
 use urd_types::Hash;
 use urd_types::cbor::{self, DecodeError, Value};
 use urd_types::id::ContentId;
@@ -17,6 +17,10 @@ pub const INFO_PREFIX: &[u8] = b"content/info/1/";
 
 /// What the key of the alias of a git blob id starts with: the 20 bytes of the id follow.
 pub const ALIAS_PREFIX: &[u8] = b"content/git/1/";
+
+/// What the keys of the records of the contents of a region start with: the region's id
+/// follows, then `/`, then [`INFO_PREFIX`] or [`ALIAS_PREFIX`] without their `content/`.
+pub const REGION_PREFIX: &[u8] = b"content/region/";
 
 /// The pieces the one pass over a content reads: each is hashed by both hashes while it is
 /// in the cache.
@@ -114,6 +118,31 @@ pub fn alias_key(blob: Oid) -> Vec<u8> {
     [ALIAS_PREFIX, blob.as_bytes()].concat()
 }
 
+/// The key of the info of `content` in the namespace `ns`: [`info_key`] in the public
+/// namespace; in a region's, [`REGION_PREFIX`], the region's id, `/info/1/`, then the 32
+/// bytes of the id.
+pub fn info_key_in(ns: &Namespace, content: ContentId) -> Vec<u8> {
+    match ns.region() {
+        None => info_key(content),
+        Some(region) => key_in(region, &INFO_PREFIX[8..], content.hash().as_bytes()),
+    }
+}
+
+/// The key of the alias of the git blob id `blob` in the namespace `ns`: [`alias_key`] in
+/// the public namespace; in a region's, [`REGION_PREFIX`], the region's id, `/git/1/`, then
+/// its 20 bytes.
+pub fn alias_key_in(ns: &Namespace, blob: Oid) -> Vec<u8> {
+    match ns.region() {
+        None => alias_key(blob),
+        Some(region) => key_in(region, &ALIAS_PREFIX[8..], blob.as_bytes()),
+    }
+}
+
+/// The key of a record of `region`: [`REGION_PREFIX`], its id, `/`, `table`, `id`.
+fn key_in(region: &urd_store::RegionId, table: &[u8], id: &[u8]) -> Vec<u8> {
+    [REGION_PREFIX, region.as_str().as_bytes(), b"/", table, id].concat()
+}
+
 /// The value of an alias to `content`: the 32 bytes of its id.
 pub fn encode_alias(content: ContentId) -> Vec<u8> {
     content.hash().as_bytes().to_vec()
@@ -146,7 +175,21 @@ pub async fn content_info<B: ObjectBackend>(
     store: &B,
     content: ContentId,
 ) -> Result<Option<ContentInfo>, ContentError> {
-    let key = info_key(content);
+    content_info_in(store, Namespace::PUBLIC, content).await
+}
+
+/// The info of `content` in the namespace `ns`, from its record alone: as [`content_info`],
+/// whose answer it is in the public namespace.
+///
+/// # Errors
+///
+/// Those of [`content_info`].
+pub async fn content_info_in<B: ObjectBackend>(
+    store: &B,
+    ns: &Namespace,
+    content: ContentId,
+) -> Result<Option<ContentInfo>, ContentError> {
+    let key = info_key_in(ns, content);
     match store.record(&key).await.map_err(ContentError::Store)? {
         None => Ok(None),
         Some(bytes) => ContentInfo::decode(&key, &bytes)
@@ -166,9 +209,23 @@ pub async fn healed_info<B: ObjectBackend>(
     store: &B,
     content: ContentId,
 ) -> Result<Option<ContentInfo>, ContentError> {
-    match content_info(store, content).await? {
+    healed_info_in(store, Namespace::PUBLIC, content).await
+}
+
+/// The info of `content` in the namespace `ns`: as [`healed_info`], whose answer it is in
+/// the public namespace. `None` only if the store does not hold the content in `ns`.
+///
+/// # Errors
+///
+/// Those of [`healed_info`].
+pub async fn healed_info_in<B: ObjectBackend>(
+    store: &B,
+    ns: &Namespace,
+    content: ContentId,
+) -> Result<Option<ContentInfo>, ContentError> {
+    match content_info_in(store, ns, content).await? {
         Some(info) => Ok(Some(info)),
-        None => heal_info(store, content).await,
+        None => heal_info_in(store, ns, content).await,
     }
 }
 
@@ -189,8 +246,22 @@ pub async fn heal_info<B: ObjectBackend>(
     store: &B,
     content: ContentId,
 ) -> Result<Option<ContentInfo>, ContentError> {
+    heal_info_in(store, Namespace::PUBLIC, content).await
+}
+
+/// Reads `content` in the namespace `ns`, which has no info there, and writes its info,
+/// then its alias, there: as [`heal_info`], whose work it is in the public namespace.
+///
+/// # Errors
+///
+/// Those of [`heal_info`].
+pub async fn heal_info_in<B: ObjectBackend>(
+    store: &B,
+    ns: &Namespace,
+    content: ContentId,
+) -> Result<Option<ContentInfo>, ContentError> {
     let Some(bytes) = store
-        .get_content(content)
+        .get_content_in(ns, content)
         .await
         .map_err(ContentError::Store)?
     else {
@@ -201,9 +272,9 @@ pub async fn heal_info<B: ObjectBackend>(
     if found != content {
         return Err(ContentError::WrongBytes { content, found });
     }
-    write_info(store, content, info).await?;
+    write_info(store, ns, content, info).await?;
     if let Some(blob) = info.git {
-        match write_alias(store, blob, content).await {
+        match write_alias(store, ns, blob, content).await {
             Ok(()) | Err(ContentError::GitCollision { .. }) => {}
             Err(error) => return Err(error),
         }
@@ -225,7 +296,21 @@ pub async fn blob_content<B: ObjectBackend>(
     store: &B,
     blob: Oid,
 ) -> Result<Option<ContentId>, ContentError> {
-    let key = alias_key(blob);
+    blob_content_in(store, Namespace::PUBLIC, blob).await
+}
+
+/// The content that the git blob id `blob` names in the namespace `ns`, from its alias
+/// there: as [`blob_content`], whose answer it is in the public namespace.
+///
+/// # Errors
+///
+/// Those of [`blob_content`].
+pub async fn blob_content_in<B: ObjectBackend>(
+    store: &B,
+    ns: &Namespace,
+    blob: Oid,
+) -> Result<Option<ContentId>, ContentError> {
+    let key = alias_key_in(ns, blob);
     match store.record(&key).await.map_err(ContentError::Store)? {
         None => Ok(None),
         Some(bytes) => decode_alias(&key, &bytes)
@@ -251,7 +336,21 @@ pub async fn put_content<B: ObjectBackend>(
     store: &B,
     bytes: Vec<u8>,
 ) -> Result<ContentId, ContentError> {
-    let mut put = ContentPut::read(store, bytes).await?;
+    put_content_in(store, Namespace::PUBLIC, bytes).await
+}
+
+/// Puts the content `bytes` with its records in the namespace `ns`: as [`put_content`],
+/// whose work it is in the public namespace.
+///
+/// # Errors
+///
+/// Those of [`put_content`].
+pub async fn put_content_in<B: ObjectBackend>(
+    store: &B,
+    ns: &Namespace,
+    bytes: Vec<u8>,
+) -> Result<ContentId, ContentError> {
+    let mut put = ContentPut::read_in(store, ns, bytes, None).await?;
     put.put_object(store).await?;
     put.put_info(store).await?;
     put.put_alias(store).await?;
@@ -268,6 +367,8 @@ pub async fn put_content<B: ObjectBackend>(
 /// caller's to keep: each step starts once the step before ended, for every content.
 #[derive(Debug)]
 pub struct ContentPut {
+    /// The namespace it is put in, and its records written in.
+    ns: Namespace,
     id: ContentId,
     info: ContentInfo,
     /// The bytes, until they are put: none when the content has its info, which says it is
@@ -310,8 +411,26 @@ impl ContentPut {
         bytes: Vec<u8>,
         frame: Option<Vec<u8>>,
     ) -> Result<Self, ContentError> {
+        Self::read_in(store, Namespace::PUBLIC, bytes, frame).await
+    }
+
+    /// As [`read_framed`](Self::read_framed), for a content put in the namespace `ns`: its
+    /// records are read there, and the next steps write the content and its records there.
+    /// The records of a namespace say what that namespace holds, and no other: the same
+    /// bytes put in two namespaces are put, with their records, in each.
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Self::read).
+    pub async fn read_in<B: ObjectBackend>(
+        store: &B,
+        ns: &Namespace,
+        bytes: Vec<u8>,
+        frame: Option<Vec<u8>>,
+    ) -> Result<Self, ContentError> {
         let (id, info) = ContentInfo::of(&bytes);
         let mut put = Self {
+            ns: ns.clone(),
             id,
             info,
             bytes: None,
@@ -320,7 +439,7 @@ impl ContentPut {
             alias_missing: false,
             holder: None,
         };
-        match content_info(store, id).await? {
+        match content_info_in(store, ns, id).await? {
             None => {
                 put.bytes = Some(bytes);
                 put.frame = frame;
@@ -337,7 +456,7 @@ impl ContentPut {
             // The info names only a stored content: only its alias may be missing.
             Some(_) => {
                 if let Some(blob) = info.git {
-                    match blob_content(store, blob).await? {
+                    match blob_content_in(store, ns, blob).await? {
                         None => put.alias_missing = true,
                         Some(holder) if holder == id => {}
                         Some(holder) => put.holder = Some(holder),
@@ -366,13 +485,14 @@ impl ContentPut {
     /// [`ContentError::Store`] if the store fails.
     pub async fn put_object<B: ObjectBackend>(&mut self, store: &B) -> Result<(), ContentError> {
         if let Some(bytes) = self.bytes.take() {
+            let (ns, id) = (&self.ns, self.id.hash());
             let put = match self.frame.take() {
                 Some(frame) => {
                     store
-                        .put_frame(ObjectType::Content, self.id.hash(), bytes, frame)
+                        .put_frame_in(ns, ObjectType::Content, id, bytes, frame)
                         .await
                 }
-                None => store.put(ObjectType::Content, self.id.hash(), bytes).await,
+                None => store.put_in(ns, ObjectType::Content, id, bytes).await,
             };
             put.map_err(ContentError::Store)?;
         }
@@ -387,7 +507,7 @@ impl ContentPut {
     /// info was written for the content meanwhile.
     pub async fn put_info<B: ObjectBackend>(&self, store: &B) -> Result<(), ContentError> {
         if self.info_missing {
-            write_info(store, self.id, self.info).await?;
+            write_info(store, &self.ns, self.id, self.info).await?;
         }
         Ok(())
     }
@@ -411,7 +531,7 @@ impl ContentPut {
             });
         }
         if self.alias_missing {
-            write_alias(store, blob, self.id).await?;
+            write_alias(store, &self.ns, blob, self.id).await?;
         }
         Ok(())
     }
@@ -420,10 +540,14 @@ impl ContentPut {
 /// Sets the record of the info `info` of `content`.
 async fn write_info<B: ObjectBackend>(
     store: &B,
+    ns: &Namespace,
     content: ContentId,
     info: ContentInfo,
 ) -> Result<(), ContentError> {
-    match store.set_record(info_key(content), info.to_bytes()).await {
+    match store
+        .set_record(info_key_in(ns, content), info.to_bytes())
+        .await
+    {
         Ok(_) => Ok(()),
         Err(StoreError::RecordConflict { key, existing }) => {
             let stored = ContentInfo::decode(&key, &existing).map_err(ContentError::Record)?;
@@ -440,11 +564,12 @@ async fn write_info<B: ObjectBackend>(
 /// Sets the record of the alias of `blob` to `content`.
 async fn write_alias<B: ObjectBackend>(
     store: &B,
+    ns: &Namespace,
     blob: Oid,
     content: ContentId,
 ) -> Result<(), ContentError> {
     match store
-        .set_record(alias_key(blob), encode_alias(content))
+        .set_record(alias_key_in(ns, blob), encode_alias(content))
         .await
     {
         Ok(_) => Ok(()),

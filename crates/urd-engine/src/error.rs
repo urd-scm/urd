@@ -6,7 +6,7 @@ use std::fmt;
 
 use urd_derive::{ContentError, DeriveError};
 use urd_meta::MetaError;
-use urd_store::StoreError;
+use urd_store::{RegionId, StoreError};
 use urd_types::Hash;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, TreeId};
 use urd_types::object::ObjectError;
@@ -108,6 +108,12 @@ pub enum Refusal {
     UnknownTree {
         /// The tree asked for.
         tree: TreeId,
+    },
+    /// A call in the namespace of a region the repository does not have: no folder of it is
+    /// protected by that region.
+    UnknownRegion {
+        /// The region asked for.
+        region: RegionId,
     },
     /// The rest of a page of history would name more changesets on a side than a range may
     /// ([`MAX_RANGE`](crate::MAX_RANGE)): the history is too wide there to be read in pages.
@@ -578,6 +584,9 @@ impl fmt::Display for Refusal {
             }
             Self::ZeroLimit => f.write_str("a limit of 0: a page holds at least one item"),
             Self::UnknownTree { tree } => write!(f, "no tree {tree} to list"),
+            Self::UnknownRegion { region } => {
+                write!(f, "no region {region} in the repository")
+            }
             Self::TooWide {
                 include,
                 exclude,
