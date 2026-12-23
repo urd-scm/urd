@@ -9,6 +9,11 @@
 //! Opening reads the disk, and the [`Resolve`] of `urd-rpc` that finds a repository for each
 //! call does not wait: so an interceptor ([`Opener`]) opens the repository of a call before
 //! the call is read, and the resolver only looks it up.
+//!
+//! Each repository held has a feed of the moves of its refs, for the watches of its refs:
+//! the server's calls are the only way its refs move while it is held, as its lock keeps
+//! every other program out. The feeds end at the start of the stop, so that the watches,
+//! which last until then, don't hold the stop up.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -21,7 +26,7 @@ use connectrpc::{ConnectError, Interceptor, RequestHead};
 use urd_engine::{OpenError as EngineOpenError, RepoApi};
 use urd_env::{Env, Fs, LockKind, LockOf};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
-use urd_rpc::{ObjectStore, Resolve};
+use urd_rpc::{ObjectStore, RefFeed, Resolve};
 
 use crate::folder::{self, CreateError, SERVED_FILE, STORE_DIR};
 use crate::log::CallName;
@@ -40,6 +45,8 @@ pub(crate) struct Repos<E: Env, A> {
     one: tokio::sync::Mutex<()>,
     /// Set at the stop: nothing opens after it.
     stopping: AtomicBool,
+    /// Set at the start of the stop: the feed of a repository opened after is closed.
+    watches_ended: AtomicBool,
     /// Opens the engine over a store.
     engine: fn(E, Local<E>) -> Opening<A>,
 }
@@ -50,6 +57,8 @@ struct Held<E: Env, A> {
     local: Local<E>,
     /// Its store of objects, for the service of objects.
     objects: ObjectStore,
+    /// The moves of its refs, for the watches of its refs.
+    feed: RefFeed,
     /// The lock of `served`, held as long as the repository is.
     _served: LockOf<E>,
 }
@@ -77,6 +86,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             open: Mutex::default(),
             one: tokio::sync::Mutex::new(()),
             stopping: AtomicBool::new(false),
+            watches_ended: AtomicBool::new(false),
             engine,
         }
     }
@@ -97,6 +107,25 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
             .map(|held| held.objects.clone())
+    }
+
+    /// The feed of the moves of the refs of the repository `name`, if it is open.
+    pub(crate) fn ref_feed(&self, name: &str) -> Option<RefFeed> {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .map(|held| held.feed.clone())
+    }
+
+    /// Ends the watches of the refs of every repository, and every one that starts after:
+    /// at the start of the stop.
+    pub(crate) fn end_watches(&self) {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        self.watches_ended.store(true, Ordering::SeqCst);
+        for held in open.values() {
+            held.feed.close();
+        }
     }
 
     /// Opens the repository `name`, unless it is open.
@@ -146,18 +175,21 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             }
         };
         tracing::info!(repo = name.as_str(), "opened");
-        self.open
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                name.as_str().to_owned(),
-                Arc::new(Held {
-                    engine: Arc::new(engine),
-                    objects: ObjectStore::new(local.clone()),
-                    local,
-                    _served: held,
-                }),
-            );
+        let feed = RefFeed::new();
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.watches_ended.load(Ordering::SeqCst) {
+            feed.close();
+        }
+        open.insert(
+            name.as_str().to_owned(),
+            Arc::new(Held {
+                engine: Arc::new(engine),
+                objects: ObjectStore::new(local.clone()),
+                feed,
+                local,
+                _served: held,
+            }),
+        );
         Ok(())
     }
 
@@ -181,6 +213,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         self.stopping.store(true, Ordering::SeqCst);
         let held = std::mem::take(&mut *self.open.lock().unwrap_or_else(PoisonError::into_inner));
         for (name, held) in held {
+            held.feed.close();
             match held.local.close().await {
                 Ok(()) => tracing::info!(repo = name.as_str(), "closed"),
                 Err(error) => {
@@ -203,6 +236,10 @@ impl<E: Env, A: RepoApi + 'static> Resolve for Resolver<E, A> {
 
     fn objects(&self, name: &str) -> Option<ObjectStore> {
         self.0.objects(name)
+    }
+
+    fn ref_feed(&self, name: &str) -> Option<RefFeed> {
+        self.0.ref_feed(name)
     }
 }
 

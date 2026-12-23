@@ -332,6 +332,8 @@ impl<E: Env> Server<E> {
         }
         accepting.store(false, Ordering::SeqCst);
         drop((listener, admin));
+        // A watch of refs lasts until it is ended: ended now, it holds up no connection.
+        repos.end_watches();
         tracing::info!(
             connections = connections.len(),
             "stopping: no new connection, waiting for the calls in flight"
