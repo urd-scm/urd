@@ -1,8 +1,11 @@
 //! The time of a publish, of a clone and of a status in a clone, beside git's: a history of
 //! 1,000 changesets over 10,000 files, made by urd and by git in two working directories, then
 //! published to a server on the loopback and pushed to a bare repository over `file://`,
-//! then cloned from each. Printed, not asserted, since a machine shared with other work
-//! gives times that vary. Run it in a release build:
+//! then cloned from each. And the time of the work in a workspace on the server: a commit
+//! of 100 files, a switch between two workspaces whose heads differ in 1,000 files beside
+//! `git switch` between two branches, and a page of the list of 10,000 workspaces. Printed,
+//! not asserted, since a machine shared with other work gives times that vary. Run it in a
+//! release build:
 //!
 //! ```sh
 //! cargo test --release -p urd-cli --test remote speed -- --ignored --nocapture
@@ -18,6 +21,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use urd_cli::Exit;
+use urd_engine::{RepoApi, WorkspaceName};
 use urd_env::RealEnv;
 
 use crate::common::{ok, on_loopback, person, urd, urd_in};
@@ -177,6 +181,127 @@ fn speed_of_publish_clone_and_status_beside_git() {
         let remote_status = status_time(&env, &root.join("b"), &vars, 21).await;
         println!(
             "status with nothing changed: local {local_status:?}, in a clone {remote_status:?}"
+        );
+        server.stop().await;
+    });
+}
+
+/// The files of the repository the work in workspaces is measured in.
+const WS_FILES: usize = 5_000;
+
+/// The files a commit into a workspace changes.
+const COMMITTED: usize = 100;
+
+/// The files the heads of two workspaces differ in.
+const SWITCHED: usize = 1_000;
+
+/// The workspaces of the list.
+const LISTED: usize = 10_000;
+
+/// Writes each file `n` of `files` at `version` in each of `tops`.
+fn write_files(tops: &[&Path], files: &[usize], version: usize) {
+    for top in tops {
+        for &n in files {
+            let at = path(top, n);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, text(n, version)).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "a measurement: run it in a release build"]
+fn speed_of_commit_switch_and_list_in_workspaces_on_a_server() {
+    if !git::available() {
+        return;
+    }
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let scratch = root.join("git");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let repo = git::init(&scratch, "g");
+        let a = root.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        ok(&env, &a, &vars, &["init"]).await;
+        write_files(&[&a, &repo.dir], &(0..WS_FILES).collect::<Vec<_>>(), 0);
+        ok(&env, &a, &vars, &["commit", "-m", "one"]).await;
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "one"]);
+        ok(&env, &a, &vars, &["remote", "add", "origin", &server.url()]).await;
+        let login = urd_in(
+            &env,
+            &a,
+            &vars,
+            &["login", "origin"],
+            server.write.as_str().as_bytes(),
+        )
+        .await;
+        assert_eq!(login.exit, Exit::Ok);
+        ok(&env, &a, &vars, &["publish"]).await;
+
+        // Commits of 100 changed files into the workspace on the server.
+        let mut times = Vec::new();
+        for round in 1..=11 {
+            let files: Vec<_> = (0..COMMITTED)
+                .map(|k| (round * COMMITTED + k) % WS_FILES)
+                .collect();
+            write_files(&[&a], &files, round);
+            let message = format!("round {round}");
+            let start = Instant::now();
+            ok(&env, &a, &vars, &["commit", "-m", &message]).await;
+            times.push(start.elapsed());
+        }
+        println!(
+            "commit of {COMMITTED} files into a workspace on the server: p50 {:?} (budget 500 ms)",
+            median(times)
+        );
+
+        // Two workspaces whose heads differ in 1,000 files, and two branches of git.
+        ok(&env, &a, &vars, &["ws", "new", "other"]).await;
+        ok(&env, &a, &vars, &["switch", "other"]).await;
+        repo.git(&["switch", "-q", "-c", "other"]);
+        write_files(&[&a, &repo.dir], &(0..SWITCHED).collect::<Vec<_>>(), 100);
+        ok(&env, &a, &vars, &["commit", "-m", "other"]).await;
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "other"]);
+        let (mut urd_times, mut git_times) = (Vec::new(), Vec::new());
+        for round in 0..11 {
+            let (workspace, branch) = if round % 2 == 0 {
+                ("ada-a", "master")
+            } else {
+                ("other", "other")
+            };
+            let start = Instant::now();
+            ok(&env, &a, &vars, &["switch", workspace]).await;
+            urd_times.push(start.elapsed());
+            let (_, took) = time(|| repo.git(&["switch", "-q", branch]));
+            git_times.push(took);
+        }
+        let (switch, git_switch) = (median(urd_times), median(git_times));
+        println!(
+            "switch across {SWITCHED} files: urd {switch:?}, git {git_switch:?}, {:.2}× (budget 1.5×)",
+            switch.as_secs_f64() / git_switch.as_secs_f64()
+        );
+
+        // A page of the list of 10,000 workspaces.
+        let client = server.client();
+        for n in 0..LISTED {
+            let name = WorkspaceName::new(format!("w{n:05}")).unwrap();
+            client.make_workspace(&name, None).await.unwrap();
+        }
+        let (mut documents, mut pages) = (Vec::new(), Vec::new());
+        for _ in 0..11 {
+            let start = Instant::now();
+            ok(&env, &a, &vars, &["ws", "list", "--json"]).await;
+            documents.push(start.elapsed());
+            let start = Instant::now();
+            ok(&env, &a, &vars, &["ws", "list", "--limit", "100"]).await;
+            pages.push(start.elapsed());
+        }
+        println!(
+            "a page of {LISTED} workspaces: document {:?}, text {:?} (budget 50 ms)",
+            median(documents),
+            median(pages)
         );
         server.stop().await;
     });

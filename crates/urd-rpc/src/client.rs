@@ -30,10 +30,10 @@ use rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 use urd_derive::{ContentInfo, NoGitTree};
 use urd_engine::{
-    ChangesPage, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing, MAX_BATCH,
-    MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_RANGE, Oid, Ref, RefName, RefRules, RefsPage,
-    Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
-    TransportKind, Workspace, WorkspaceName,
+    ChangesPage, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing, LogPage,
+    MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_RANGE, Oid, Ref, RefName, RefRules,
+    RefsPage, Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage,
+    TagsPage, TransportKind, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_env::{Env, Net};
 use urd_proto::v1 as pb;
@@ -763,6 +763,133 @@ impl RepoApi for RemoteClient {
         self::answer(wire::maybe_reference(answer.r#ref.as_option()))
     }
 
+    async fn caller(&self) -> Result<Option<String>, Error> {
+        let answer = self
+            .call(
+                self.client
+                    .caller_with_options(pb::CallerRequest::default(), self.options()),
+            )
+            .await?
+            .into_owned();
+        Ok(answer.user)
+    }
+
+    async fn make_workspace(
+        &self,
+        name: &WorkspaceName,
+        base: Option<ChangesetId>,
+    ) -> Result<WorkspaceInfo, Error> {
+        let request = pb::MakeWorkspaceRequest {
+            name: name.as_str().to_owned(),
+            base: base.map(id_bytes),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .make_workspace_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(required_workspace(&answer.workspace))
+    }
+
+    async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
+        let request = pb::WorkspaceInfoRequest {
+            name: name.as_str().to_owned(),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .workspace_info_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        answer
+            .workspace
+            .as_option()
+            .map(|info| self::answer(wire::workspace_info(info)))
+            .transpose()
+    }
+
+    async fn workspaces(
+        &self,
+        owner: Option<&str>,
+        after: Option<&WorkspaceName>,
+        limit: usize,
+    ) -> Result<WorkspacesPage, Error> {
+        let request = pb::WorkspacesRequest {
+            owner: owner.map(str::to_owned),
+            after: after.map(|name| name.as_str().to_owned()),
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(self.client.workspaces_with_options(request, self.options()))
+            .await?
+            .into_owned();
+        self::answer(wire::workspaces(&answer))
+    }
+
+    async fn workspace_log(
+        &self,
+        name: &WorkspaceName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<LogPage, Error> {
+        let request = pb::WorkspaceLogRequest {
+            name: name.as_str().to_owned(),
+            before,
+            limit: count(limit),
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .workspace_log_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(wire::log(&answer))
+    }
+
+    async fn restore_workspace(
+        &self,
+        name: &WorkspaceName,
+        version: u64,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        let request = pb::RestoreWorkspaceRequest {
+            name: name.as_str().to_owned(),
+            version,
+            expected,
+            ..Default::default()
+        };
+        let answer = self
+            .call(
+                self.client
+                    .restore_workspace_with_options(request, self.options()),
+            )
+            .await?
+            .into_owned();
+        self::answer(required_workspace(&answer.workspace))
+    }
+
+    async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
+        let request = pb::DeleteWorkspaceRequest {
+            name: name.as_str().to_owned(),
+            expected,
+            ..Default::default()
+        };
+        self.call(
+            self.client
+                .delete_workspace_with_options(request, self.options()),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn refs(&self, after: Option<&RefName>, limit: usize) -> Result<RefsPage, Error> {
         let request = pb::RefsRequest {
             after: after.map(|name| name.as_str().to_owned()),
@@ -1226,6 +1353,17 @@ impl RepoApi for RemoteClient {
             .into_owned();
         self::answer(wire::files(&answer))
     }
+}
+
+/// The workspace a write of one answers with, which it must hold.
+fn required_workspace<P: buffa::ProtoBox<pb::WorkspaceInfo>>(
+    field: &buffa::MessageField<pb::WorkspaceInfo, P>,
+) -> Read<WorkspaceInfo> {
+    wire::workspace_info(
+        field
+            .as_option()
+            .ok_or_else(|| wire::Bad::missing("workspace"))?,
+    )
 }
 
 /// A ref that an answer must hold.

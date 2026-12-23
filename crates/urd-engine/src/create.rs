@@ -19,7 +19,10 @@ use urd_types::shard::{FetchError, ReadError};
 use urd_types::tree::Entry;
 
 use crate::engine::{Engine, Known};
-use crate::state::{Cause, Move, encode_head, log_prefix, workspace_key};
+use crate::state::{
+    Cause, DIR_VALUE, Move, WorkspaceRecord, encode_workspace, log_prefix, workspace_key,
+};
+use crate::workspace::made_by;
 use crate::{ChangesetRefusal, Created, Damage, Error, Refusal, Workspace, WorkspaceName};
 
 /// Creates `changesets`, a batch neither empty nor too long, and moves the head of
@@ -39,7 +42,8 @@ pub(crate) async fn create<E: Env, O: ObjectBackend, M: MetaBackend>(
     let Some(last) = last else {
         return Err(Error::Refused(Refusal::EmptyBatch));
     };
-    let moved = move_head(engine, workspace, last, expected).await;
+    let base = batch.first_parent;
+    let moved = move_head(engine, workspace, last, base, expected).await;
     batch.after_head().await?;
     moved
 }
@@ -74,6 +78,9 @@ struct Batch<'a, E, O, M> {
     /// With a deliberate bug, the changesets whose index entries are written after the head
     /// moves.
     late_index: Vec<ChangesetId>,
+    /// The first parent of the first changeset of the batch, once it is decoded: the base
+    /// of a workspace that the creation makes.
+    first_parent: Option<ChangesetId>,
 }
 
 /// The refusal of changeset `index` of the batch, whose id is `id`, for `why`.
@@ -94,6 +101,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             trees: BTreeMap::new(),
             late_trees: Vec::new(),
             late_index: Vec::new(),
+            first_parent: None,
         }
     }
 
@@ -109,6 +117,9 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         }
         let changeset = Changeset::from_bytes(&bytes)
             .map_err(|error| refuse(ChangesetRefusal::Undecodable(error)))?;
+        if index == 0 {
+            self.first_parent = changeset.parents.first().copied();
+        }
 
         // Known already: it passed every check when it was made known, and would again.
         if self.known.contains(&id) {
@@ -340,14 +351,21 @@ fn list_error(
 }
 
 /// Moves the head of `workspace` to `last`, if it is at version `expected` (absent, for
-/// 0): one transaction that puts the head and appends the entry of the log.
+/// 0): one transaction that puts the workspace and appends the entry of the log. A
+/// workspace it makes is the engine's user's, with `base` as its base; one it moves keeps
+/// its owner, base and time of making.
 async fn move_head<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     workspace: &WorkspaceName,
     last: ChangesetId,
+    base: Option<ChangesetId>,
     expected: u64,
 ) -> Result<Created, Error> {
-    let now = engine.read_workspace(workspace).await?;
+    let found = engine.read_record(workspace).await?;
+    let now = found.as_ref().map(|(record, version)| Workspace {
+        head: record.head,
+        version: *version,
+    });
     let at_expected = match now {
         None => expected == 0,
         Some(now) => expected != 0 && now.version == expected,
@@ -366,21 +384,37 @@ async fn move_head<E: Env, O: ObjectBackend, M: MetaBackend>(
     } else {
         vec![Cond::VersionEq(key.clone(), expected)]
     };
+    let millis = engine.millis();
+    let (record, note) = match found {
+        Some((record, _)) => (
+            WorkspaceRecord {
+                head: Some(last),
+                moved: Some(millis),
+                ..record
+            },
+            None,
+        ),
+        None => made_by(engine, workspace, Some(last), base, millis)?,
+    };
     let entry = Move {
         before: now.and_then(|now| now.head),
         after: Some(last),
-        millis: engine.millis(),
+        millis,
         cause: Cause::Created,
+        by: engine.actor().map(str::to_owned),
+        previous: now.map(|now| now.version),
     };
-    let head = Write::Put(key, encode_head(Some(last)));
+    let head = Write::Put(key, encode_workspace(&record));
     let log = Write::Append {
         prefix: log_prefix(workspace),
         value: entry.encode(),
     };
     let outcome = if planted!(engine, LogApart) {
+        let mut writes = vec![head];
+        writes.extend(note.map(|note| Write::Put(note, DIR_VALUE.to_vec())));
         let outcome = engine
             .meta
-            .txn(Txn::new(conditions, vec![head]))
+            .txn(Txn::new(conditions, writes))
             .await
             .map_err(Error::meta)?;
         if let Outcome::Committed { .. } = outcome {
@@ -392,9 +426,12 @@ async fn move_head<E: Env, O: ObjectBackend, M: MetaBackend>(
         }
         outcome
     } else {
+        let mut writes = vec![head];
+        writes.extend(note.map(|note| Write::Put(note, DIR_VALUE.to_vec())));
+        writes.push(log);
         engine
             .meta
-            .txn(Txn::new(conditions, vec![head, log]))
+            .txn(Txn::new(conditions, writes))
             .await
             .map_err(Error::meta)?
     };

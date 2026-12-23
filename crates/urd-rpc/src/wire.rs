@@ -10,11 +10,12 @@ use std::fmt;
 use std::str::FromStr;
 
 use urd_derive::{KeptDamage, KeptKey, KeptProblem};
-use urd_engine::state::{decode_tag, encode_tag};
+use urd_engine::state::{Cause, Move, decode_tag, encode_tag};
 use urd_engine::{
     ChangesPage, ContentInfo, FilesPage, Found, FoundMapped, HistoryPage, HistoryRange, Listing,
-    Moves, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, SourceId, SourceIdPrefix, SourceName,
-    Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceName,
+    LogEntry, LogPage, Moves, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, SourceId,
+    SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo,
+    WorkspaceName, WorkspacesPage,
 };
 use urd_proto::v1 as pb;
 use urd_proto::v1::__buffa::view;
@@ -252,6 +253,141 @@ pub(crate) fn workspace(message: &pb::Workspace) -> Read<Workspace> {
     Ok(Workspace {
         head: maybe_id(message.head.as_deref(), "head")?,
         version: message.version,
+    })
+}
+
+/// A workspace with its owner, its base and its times, for the wire.
+pub(crate) fn workspace_info_message(info: &WorkspaceInfo) -> pb::WorkspaceInfo {
+    pb::WorkspaceInfo {
+        head: info.head.map(id_bytes),
+        version: info.version,
+        owner: info.owner.clone(),
+        base: info.base.map(id_bytes),
+        made: info.made,
+        moved: info.moved,
+        ..Default::default()
+    }
+}
+
+/// A workspace with its owner, its base and its times, from the wire.
+pub(crate) fn workspace_info(message: &pb::WorkspaceInfo) -> Read<WorkspaceInfo> {
+    Ok(WorkspaceInfo {
+        head: maybe_id(message.head.as_deref(), "head")?,
+        version: message.version,
+        owner: message.owner.clone(),
+        base: maybe_id(message.base.as_deref(), "base")?,
+        made: message.made,
+        moved: message.moved,
+    })
+}
+
+/// A page of workspaces, for the wire.
+pub(crate) fn workspaces_message(page: &WorkspacesPage) -> pb::WorkspacesResponse {
+    pb::WorkspacesResponse {
+        workspaces: page
+            .workspaces
+            .iter()
+            .map(|(name, info)| pb::NamedWorkspace {
+                name: name.as_str().to_owned(),
+                workspace: buffa::MessageField::some(workspace_info_message(info)),
+                ..Default::default()
+            })
+            .collect(),
+        more: page.more,
+        ..Default::default()
+    }
+}
+
+/// A page of workspaces, from the wire.
+pub(crate) fn workspaces(message: &pb::WorkspacesResponse) -> Read<WorkspacesPage> {
+    let workspaces = message
+        .workspaces
+        .iter()
+        .map(|named| {
+            let info = named
+                .workspace
+                .as_option()
+                .ok_or_else(|| Bad::missing("workspace"))?;
+            Ok((workspace_name(&named.name)?, workspace_info(info)?))
+        })
+        .collect::<Read<_>>()?;
+    Ok(WorkspacesPage {
+        workspaces,
+        more: message.more,
+    })
+}
+
+/// One entry of the log of a workspace, for the wire.
+pub(crate) fn log_entry_message(entry: &LogEntry) -> pb::WorkspaceMove {
+    let moved = &entry.moved;
+    let (cause, restored) = match moved.cause {
+        Cause::Made => (pb::Cause::CAUSE_MADE, None),
+        Cause::Created => (pb::Cause::CAUSE_CREATED, None),
+        Cause::Restored { version } => (pb::Cause::CAUSE_RESTORED, Some(version)),
+        Cause::Deleted => (pb::Cause::CAUSE_DELETED, None),
+    };
+    pb::WorkspaceMove {
+        version: entry.version,
+        before: moved.before.map(id_bytes),
+        after: moved.after.map(id_bytes),
+        millis: moved.millis,
+        cause: buffa::EnumValue::Known(cause),
+        by: moved.by.clone(),
+        previous: moved.previous,
+        restored,
+        ..Default::default()
+    }
+}
+
+/// One entry of the log of a workspace, from the wire.
+pub(crate) fn log_entry(message: &pb::WorkspaceMove) -> Read<LogEntry> {
+    let cause = match (message.cause, message.restored) {
+        (buffa::EnumValue::Known(pb::Cause::CAUSE_MADE), None) => Cause::Made,
+        (buffa::EnumValue::Known(pb::Cause::CAUSE_CREATED), None) => Cause::Created,
+        (buffa::EnumValue::Known(pb::Cause::CAUSE_RESTORED), Some(version)) => {
+            Cause::Restored { version }
+        }
+        (buffa::EnumValue::Known(pb::Cause::CAUSE_DELETED), None) => Cause::Deleted,
+        (buffa::EnumValue::Known(pb::Cause::CAUSE_UNSPECIFIED), _) => {
+            return Err(Bad::missing("cause"));
+        }
+        (buffa::EnumValue::Unknown(value), _) => {
+            return Err(Bad::new("cause", format!("unknown value {value}")));
+        }
+        (buffa::EnumValue::Known(_), _) => {
+            return Err(Bad::new(
+                "restored",
+                "given with a cause other than a restore, or missing",
+            ));
+        }
+    };
+    Ok(LogEntry {
+        version: message.version,
+        moved: Move {
+            before: maybe_id(message.before.as_deref(), "before")?,
+            after: maybe_id(message.after.as_deref(), "after")?,
+            millis: message.millis,
+            cause,
+            by: message.by.clone(),
+            previous: message.previous,
+        },
+    })
+}
+
+/// A page of the log of a workspace, for the wire.
+pub(crate) fn log_message(page: &LogPage) -> pb::WorkspaceLogResponse {
+    pb::WorkspaceLogResponse {
+        entries: page.entries.iter().map(log_entry_message).collect(),
+        more: page.more,
+        ..Default::default()
+    }
+}
+
+/// A page of the log of a workspace, from the wire.
+pub(crate) fn log(message: &pb::WorkspaceLogResponse) -> Read<LogPage> {
+    Ok(LogPage {
+        entries: message.entries.iter().map(log_entry).collect::<Read<_>>()?,
+        more: message.more,
     })
 }
 

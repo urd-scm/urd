@@ -13,22 +13,28 @@
 //! 4. The sources of imports are declared, and their maps written, but for the entries
 //!    the server has already.
 //! 5. Each ref is made on the server, or moved forward there, by the version read; each tag
-//!    is made. The ref the working copy follows (`main` unless `--ref` names another) is
-//!    made at the head of the working copy if the repository has no ref of that name.
+//!    is made. `main`, or the ref `--ref` names, is made at the head of the working copy if
+//!    the repository has no ref of that name.
 //! 6. The check: every ref's head on the server must be the same changeset, with the same
 //!    root tree, as here, and every tag the same; `not-published` otherwise, and the
 //!    repository stays local.
-//! 7. Only then does it become remote: the checkout of the working copy is written (the
-//!    ref, at the head of the working copy), then the configuration names the remote as
-//!    the repository's server. The store stays, as the cache: everything in it is on the
-//!    server.
+//! 7. The workspace the working copy follows from then on is made on the server, at the
+//!    head of the working copy: one of the user's own, named `<user>-<folder>` (numbered if
+//!    a workspace has the name), or the one `--workspace` names, followed as it is if it is
+//!    there at that head (`workspace-exists` at another). With `--ref`, the working copy
+//!    follows the ref instead.
+//! 8. Only then does it become remote: the checkout of the working copy is written (the
+//!    workspace or the ref, at the head of the working copy), then the configuration names
+//!    the remote as the repository's server. The store stays, as the cache: everything in
+//!    it is on the server.
 //!
 //! A publish that stopped anywhere is finished by running it again: what the server holds
 //! is not sent again.
 //!
 //! The answer is the document `urd.publish.v1`: the remote and its URL, the changesets
-//! (all of them, and those sent), the objects sent and their bytes, the refs and tags, and
-//! the ref the working copy follows with its changeset.
+//! (all of them, and those sent), the objects sent and their bytes, the refs and tags, the
+//! ref made at the head, the workspace the working copy follows if it follows one, and the
+//! changeset it is at.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -49,9 +55,10 @@ use urd_types::frame;
 use urd_types::id::ChangesetId;
 use urd_types::object::{Object as _, ObjectType};
 
-use crate::checkout::{self, Checkout};
+use crate::checkout::{self, Checkout, Follows};
 use crate::cli::PublishArgs;
 use crate::commands::remote::{remotes_of, unknown_remote, write_remotes};
+use crate::commands::ws::{personal, workspace_failure};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::output::{Answer, Document};
@@ -96,8 +103,12 @@ pub struct Published {
     pub refs: u64,
     /// The tags on the server, checked.
     pub tags: u64,
-    /// The ref the working copy follows.
+    /// The ref made at the head of the working copy if missing: the one the working copy
+    /// follows when it follows a ref.
     pub reference: String,
+    /// The workspace the working copy follows, if it follows one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     /// The changeset the working copy is at, if any.
     pub at: Option<String>,
 }
@@ -121,11 +132,15 @@ impl Answer for Published {
         if self.mapped > 0 {
             writeln!(out, "mapped {} commits of imports", self.mapped)?;
         }
+        let following = match &self.workspace {
+            Some(workspace) => format!("workspace {workspace}"),
+            None => self.reference.clone(),
+        };
         writeln!(
             out,
             "checked {} refs and {} tags on the server: the repository works through it now, \
-             following {}",
-            self.refs, self.tags, self.reference
+             following {following}",
+            self.refs, self.tags
         )
     }
 }
@@ -166,18 +181,21 @@ pub async fn run<E: Env>(
         return Err(unknown_remote(Some(&name), &remotes));
     };
     let url = RepoUrl::parse(text)?;
-    let reference = RefName::new(args.reference.as_str()).map_err(|error| {
+    let given = args.reference.as_deref().unwrap_or(MAIN);
+    let reference = RefName::new(given).map_err(|error| {
         Failure::new(
-            format!("{:?} is not a ref's name: {error}", args.reference),
+            format!("{given:?} is not a ref's name: {error}"),
             Some("`urd help publish` tells what it accepts".to_owned()),
             Details::Usage {
                 problem: "invalid-value",
                 argument: Some("--ref".to_owned()),
-                value: Some(args.reference.clone()),
+                value: Some(given.to_owned()),
                 suggestions: Vec::new(),
             },
         )
     })?;
+    let fallback = context.identity().await.ok().map(|person| person.name);
+    let followed = checkout::followed(&env, &location).await?;
     let client = repo::client(context, &url).await?;
     let terminal = context.stderr_is_terminal();
     let repo = repo::open(&env, &location).await?;
@@ -187,17 +205,32 @@ pub async fn run<E: Env>(
         &repo.local,
         &client,
         &reference,
+        &followed,
         &location,
         &mut line,
     )
     .await;
     line.end();
     let finished = match sent {
-        Ok(sent) => finish(&env, &repo, &location, &name, &remotes, &reference, sent).await,
+        Ok(sent) => {
+            let wanted = Wanted {
+                reference: args.reference.is_some().then(|| reference.clone()),
+                workspace: args.workspace.clone(),
+                fallback,
+            };
+            let follows = following(&client, &location, &wanted, sent.base).await;
+            match follows {
+                Ok((follows, version)) => {
+                    let at = At { follows, version };
+                    finish(&env, &repo, &location, &name, &remotes, at, sent).await
+                }
+                Err(failure) => Err(failure),
+            }
+        }
         Err(failure) => Err(failure),
     };
     repo.close(context).await;
-    let (sent, base) = finished?;
+    let (sent, base, follows) = finished?;
     if sent.unmapped > 0 {
         context.warn(format!(
             "{} entries of the maps of imports name changesets that no ref, tag or the working \
@@ -216,8 +249,90 @@ pub async fn run<E: Env>(
         refs: sent.refs,
         tags: sent.tags,
         reference: reference.to_string(),
+        workspace: follows.workspace().map(ToString::to_string),
         at: base.map(|base| base.to_string()),
     })
+}
+
+/// The ref made at the head of the working copy when the repository has none of that name,
+/// unless `--ref` names another.
+const MAIN: &str = "main";
+
+/// What the working copy is to follow once published, as the line asks.
+struct Wanted {
+    /// The ref `--ref` names, if it names one.
+    reference: Option<RefName>,
+    /// The workspace `--workspace` names, if it names one.
+    workspace: Option<WorkspaceName>,
+    /// The user of a workspace of the user's own, if the server knows no one.
+    fallback: Option<String>,
+}
+
+/// What the published working copy follows, and its checkout's version.
+struct At {
+    /// The workspace or the ref.
+    follows: Follows,
+    /// The version of the workspace at the head, or 0 for a ref.
+    version: u64,
+}
+
+/// What the working copy at `location`, published through `client` at `base`, follows, as
+/// `wanted` says, with the version its checkout starts at: the workspace made or found on
+/// the server at `base`, or the ref.
+///
+/// # Errors
+///
+/// `workspace-exists` for a workspace `--workspace` names that is at another head; the
+/// failures of the server.
+async fn following(
+    client: &RemoteClient,
+    location: &Location,
+    wanted: &Wanted,
+    base: Option<ChangesetId>,
+) -> Result<(Follows, u64), Failure> {
+    if let Some(reference) = &wanted.reference {
+        return Ok((Follows::Ref(reference.clone()), 0));
+    }
+    let Some(name) = &wanted.workspace else {
+        let (name, info) = personal(client, location, wanted.fallback.clone(), base, true).await?;
+        return Ok((Follows::Workspace(name), info.version));
+    };
+    let info = match client.make_workspace(name, base).await {
+        Ok(info) => info,
+        Err(Error::Refused(Refusal::WorkspaceExists { owner, .. })) => {
+            let info = client
+                .workspace_info(name)
+                .await
+                .map_err(|error| engine_failure(&error, location))?;
+            match info {
+                Some(info) if info.head == base => info,
+                _ => {
+                    let at = info
+                        .and_then(|info| info.head)
+                        .map_or_else(|| "no changeset".to_owned(), |head| head.to_string());
+                    let whose = owner
+                        .as_deref()
+                        .map_or_else(String::new, |owner| format!(", {owner}'s,"));
+                    return Err(Failure::new(
+                        format!(
+                            "there is a workspace {name} already{whose} at {at}, and the \
+                             working copy is elsewhere"
+                        ),
+                        Some(
+                            "publish to a workspace of another name; the repository stays local"
+                                .to_owned(),
+                        ),
+                        Details::WorkspaceExists {
+                            workspace: name.to_string(),
+                            owner,
+                        },
+                    ));
+                }
+            }
+        }
+        Err(error) => return Err(workspace_failure(&error, name, location)),
+    };
+    Ok((Follows::Workspace(name.clone()), info.version))
 }
 
 /// What a publish sent and checked.
@@ -249,17 +364,17 @@ pub struct Sent {
 }
 
 /// Makes the repository at `location` remote, once published: the root trees of its heads
-/// recorded in the cache, its checkout written, then its configuration naming the remote
-/// `name` as its server.
+/// recorded in the cache, its checkout written, at `at`, then its configuration naming the
+/// remote `name` as its server.
 async fn finish<E: Env, M: MetaBackend>(
     env: &E,
     repo: &repo::Repo<E, M>,
     location: &Location,
     name: &str,
     remotes: &crate::config::Remotes,
-    reference: &RefName,
+    at: At,
     sent: Sent,
-) -> Result<(Sent, Option<ChangesetId>), Failure> {
+) -> Result<(Sent, Option<ChangesetId>, Follows), Failure> {
     let failed = |error: Error| engine_failure(&error, location);
     for &head in &sent.heads {
         let tree = repo.engine.root_tree(head).await.map_err(failed)?;
@@ -280,17 +395,19 @@ async fn finish<E: Env, M: MetaBackend>(
     let base = sent.base;
     let checkout = Checkout {
         base,
-        ..Checkout::new(reference.clone())
+        version: at.version,
+        ..Checkout::new(at.follows.clone())
     };
     checkout::write(env, location, &checkout).await?;
     let mut remotes = remotes.clone();
     remotes.server = Some(name.to_owned());
     write_remotes(env, location, remotes).await?;
-    Ok((sent, base))
+    Ok((sent, base, at.follows))
 }
 
 /// Sends the repository whose engine is `api` and whose store is `local` through `client`,
-/// and checks it there, as the steps 2 to 6 of the [module documentation](self) say.
+/// and checks it there, as the steps 2 to 6 of the [module documentation](self) say; the
+/// head of the working copy is that of the workspace `followed`.
 ///
 /// # Errors
 ///
@@ -300,6 +417,7 @@ pub async fn publish<E: Env, B: ObjectBackend, M: MetaBackend>(
     local: &B,
     client: &RemoteClient,
     reference: &RefName,
+    followed: &WorkspaceName,
     location: &Location,
     line: &mut Line<'_>,
 ) -> Result<Sent, Failure> {
@@ -311,7 +429,7 @@ pub async fn publish<E: Env, B: ObjectBackend, M: MetaBackend>(
     let mut refs = all_refs(api).await.map_err(failed)?;
     let tags = all_tags(api).await.map_err(failed)?;
     let base = api
-        .workspace(&WorkspaceName::default_workspace())
+        .workspace(followed)
         .await
         .map_err(failed)?
         .and_then(|workspace| workspace.head);

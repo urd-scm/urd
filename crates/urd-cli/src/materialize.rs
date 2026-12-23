@@ -1,4 +1,5 @@
-//! The files of a working copy moved from one tree to another: what a clone and a sync do.
+//! The files of a working copy moved from one tree to another: what a clone, a sync, a
+//! switch, an undo and a restore do.
 //!
 //! Only the paths whose file differs between the two trees are touched, in the order of
 //! paths: a file written or changed is written whole, as its kind says (a file, an
@@ -19,8 +20,11 @@ use urd_types::path::RepoPath;
 use urd_types::shard::{Change, DiffError};
 use urd_types::tree::{self, File};
 
+use urd_store::{ObjectBackend, StoreFetch};
+use urd_types::Hash;
+use urd_types::shard::Fetch;
+
 use crate::failure::Failure;
-use crate::remote::Remote;
 use crate::repo::engine_failure;
 use crate::repository::Location;
 
@@ -48,22 +52,40 @@ enum Step {
     Remove { path: PathBuf },
 }
 
+/// The objects of a store of objects, for a reader of trees, with the errors of a
+/// repository: the trees of a local repository.
+pub struct StoreTrees<'a, B>(pub StoreFetch<'a, B>);
+
+impl<B: ObjectBackend> Fetch for StoreTrees<'_, B> {
+    type Error = Error;
+
+    fn fetch(&mut self, hash: Hash) -> impl Future<Output = Result<Option<Vec<u8>>, Error>> + Send {
+        let fetch = self.0.fetch(hash);
+        async move {
+            fetch
+                .await
+                .map_err(|error| Error::Failed(urd_engine::Failure::Objects(error)))
+        }
+    }
+}
+
 /// Moves the files of the working copy at `location` from the tree `before` to the tree
-/// `after` (`None` for the tree of no file), reading both, and the contents, through
-/// `remote`.
+/// `after` (`None` for the tree of no file), reading both through `trees`, and the
+/// contents through `api`.
 ///
 /// # Errors
 ///
-/// `io` if the disk fails; the failures of the calls of `remote`.
-pub async fn materialize<E: Env>(
+/// `io` if the disk fails; the failures of the calls of `api` and of `trees`.
+pub async fn materialize<E: Env, A: RepoApi, F: Fetch<Error = Error> + Send>(
     env: &E,
-    remote: &Remote<E>,
+    api: &A,
+    trees: F,
     location: &Location,
     before: Option<TreeId>,
     after: Option<TreeId>,
 ) -> Result<Moved, Failure> {
     let mut moved = Moved::default();
-    let mut diff = tree::diff_files_async(before, after, remote.trees());
+    let mut diff = tree::diff_files_async(before, after, trees);
     let mut steps = Vec::new();
     loop {
         let next = diff.next().await;
@@ -73,7 +95,7 @@ pub async fn materialize<E: Env>(
             let at = on_disk(&location.top, &path);
             match change {
                 Change::Added(file) | Change::Changed { after: file, .. } => {
-                    let bytes = content(remote, &file, &path, location).await?;
+                    let bytes = content(api, &file, &path, location).await?;
                     steps.push(Step::Write {
                         path: at,
                         kind: file.kind,
@@ -96,14 +118,14 @@ pub async fn materialize<E: Env>(
     }
 }
 
-/// The bytes of `file`, at `path`, read through `remote`.
-async fn content<E: Env>(
-    remote: &Remote<E>,
+/// The bytes of `file`, at `path`, read through `api`.
+async fn content<A: RepoApi>(
+    api: &A,
     file: &File,
     path: &RepoPath,
     location: &Location,
 ) -> Result<Vec<u8>, Failure> {
-    match remote.read_content(file.content).await {
+    match api.read_content(file.content).await {
         Ok(Some(bytes)) => Ok(bytes),
         Ok(None) => Err(engine_failure(
             &Error::Transport(urd_engine::Transport {

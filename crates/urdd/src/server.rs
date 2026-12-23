@@ -203,7 +203,12 @@ impl<E: Env> Server<E> {
         M: Listener,
         F: Future<Output = ()> + Send,
     {
-        let repos = Arc::new(Repos::new(self.env.clone(), &self.dir, open_engine::<E>));
+        let repos = Arc::new(Repos::new(
+            self.env.clone(),
+            &self.dir,
+            open_engine::<E>,
+            acting,
+        ));
         self.serve(repos, listener, admin, stop).await
     }
 
@@ -391,6 +396,14 @@ fn open_engine<E: Env>(
 ) -> Opening<Engine<E, Local<E>, impl MetaBackend + use<E>>> {
     let meta = local.meta().clone();
     Box::pin(async move { Engine::open(env, local, meta).await })
+}
+
+/// The engine `engine`, acting for `user`: the caller a token named.
+fn acting<E: Env, M: MetaBackend>(
+    engine: &Engine<E, Local<E>, M>,
+    user: &str,
+) -> Engine<E, Local<E>, M> {
+    engine.clone().acting_for(user)
 }
 
 /// Serves one connection with `service`, after the handshake of TLS if `tls` is given, until

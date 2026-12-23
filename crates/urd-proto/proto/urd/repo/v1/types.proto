@@ -24,6 +24,56 @@ message Workspace {
   uint64 version = 2;
 }
 
+// A workspace with what a reader is shown of it.
+message WorkspaceInfo {
+  // The changeset it is at; absent in a repository without history.
+  optional bytes head = 1;
+  // The version of its key in the metadata store.
+  uint64 version = 2;
+  // Who owns it; absent for a workspace of no owner.
+  optional string owner = 3;
+  // Where its work started; absent if it has no base.
+  optional bytes base = 4;
+  // When it was made, in milliseconds since the Unix epoch; absent if not known.
+  optional int64 made = 5;
+  // When its head last moved, in milliseconds since the Unix epoch; absent if not known.
+  optional int64 moved = 6;
+}
+
+// Why the head of a workspace moved.
+enum Cause {
+  // Not given: never sent.
+  CAUSE_UNSPECIFIED = 0;
+  // The workspace was made.
+  CAUSE_MADE = 1;
+  // Changesets were created on it.
+  CAUSE_CREATED = 2;
+  // Its head was put back to that of a version of its log.
+  CAUSE_RESTORED = 3;
+  // The workspace was deleted.
+  CAUSE_DELETED = 4;
+}
+
+// One version of a workspace, as its log keeps it: the move that made it.
+message WorkspaceMove {
+  // The version.
+  uint64 version = 1;
+  // The head before the move; absent when there was none.
+  optional bytes before = 2;
+  // The head after the move; absent when there is none.
+  optional bytes after = 3;
+  // When it moved, in milliseconds since the Unix epoch.
+  int64 millis = 4;
+  // Why it moved.
+  Cause cause = 5;
+  // Who moved it; absent when no one is known.
+  optional string by = 6;
+  // The version before the move; absent for the first entry, or one that does not say.
+  optional uint64 previous = 7;
+  // For a restore, the version whose head it put back.
+  optional uint64 restored = 8;
+}
+
 // How a ref moves.
 enum Moves {
   // Only forward: the new head descends from the current one.

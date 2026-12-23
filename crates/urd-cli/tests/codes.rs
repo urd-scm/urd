@@ -98,10 +98,18 @@ fn all_holds_every_code() {
             | Code::NotPublished
             | Code::UncommittedChanges
             | Code::Diverged
-            | Code::NotEmpty => {}
+            | Code::NotEmpty
+            | Code::NoSuchWorkspace
+            | Code::WorkspaceExists
+            | Code::NotForward
+            | Code::RefMoved
+            | Code::NoSuchVersion
+            | Code::NothingToUndo
+            | Code::NotAWorkspace
+            | Code::Followed => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 46);
+    assert_eq!(Code::ALL.len(), 54);
 }
 
 #[test]

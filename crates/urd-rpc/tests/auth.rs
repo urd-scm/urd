@@ -20,7 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use urd_auth::{Grant, Narrowing, Op, Repos, Revoked, RootKey, Token, Verifier};
 use urd_engine::{Error, RefName, RepoApi, Transport, TransportKind};
 use urd_env::{Env, File as _, Fs, Net, OpenOptions, RealEnv};
-use urd_rpc::{CLASSES, Guard, RemoteClient, ServiceOptions};
+use urd_rpc::{CLASSES, Guard, OWNED, RemoteClient, ServiceOptions};
 use urd_types::id::ContentId;
 
 /// A server of two repositories, `mono` and `web`, that checks the tokens of `key`.
@@ -334,7 +334,15 @@ fn every_method_of_every_service_has_a_class() {
         .iter()
         .filter(|(service, _, _)| *service == urd_proto::SERVICE)
         .count();
-    assert_eq!(repo, 35);
+    assert_eq!(repo, 42);
+    // A method that writes a workspace, whose owner it checks, is a write of the service.
+    for method in OWNED {
+        let class = CLASSES
+            .iter()
+            .find(|(service, name, _)| *service == urd_proto::SERVICE && name == method)
+            .map(|(_, _, op)| *op);
+        assert_eq!(class, Some(Op::Write), "{method}");
+    }
     // The views read, and only read.
     let views: Vec<Op> = CLASSES
         .iter()
@@ -367,7 +375,10 @@ fn every_method_of_every_service_has_a_class() {
             .take_while(|(i, c)| *i == 0 || c.is_lowercase())
             .map(|(_, c)| c)
             .collect();
-        let writes = ["Put", "Create", "Make", "Move", "Declare", "Map"].contains(&verb.as_str());
+        let writes = [
+            "Put", "Create", "Make", "Move", "Declare", "Map", "Restore", "Delete",
+        ]
+        .contains(&verb.as_str());
         assert_eq!(
             *op,
             if writes { Op::Write } else { Op::Read },

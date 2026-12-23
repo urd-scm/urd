@@ -27,11 +27,12 @@
 //! file changes of a changeset, and the files that differ between two; and what an import
 //! needs to record a history no workspace is on: changesets made known without moving a
 //! head, refs and tags, the map from the ids a source gave its commits to the changesets
-//! they became, and git's tree id of a changeset, which proves an import by ids. Not here
-//! yet: landing, rebasing, merging, who may move a ref,
-//! removing one, undo (the logs of workspaces and refs are written, nothing reads them back
-//! yet), snapshots, policies on paths, signatures (stored as given, never verified), access
-//! control.
+//! they became, and git's tree id of a changeset, which proves an import by ids. A
+//! workspace has an owner, the user its engine acts for ([`Engine::acting_for`]), and a log
+//! of every move of its head, which a reader reads back a page at a time and a restore puts
+//! the head back to. Not here yet: landing, rebasing, merging, who may move a ref, removing
+//! one, snapshots, policies on paths, signatures (stored as given, never verified), the
+//! check of who may write a workspace (the server makes it, as it knows the caller).
 //!
 //! # The model
 //!
@@ -46,7 +47,14 @@
 //!   its key: the revision of the transaction that last wrote it. A head moves only by a
 //!   transaction conditional on that version.
 //! - A repository starts with one workspace, [`default`](WorkspaceName::DEFAULT), with no
-//!   head. A creation that expects version 0 makes a workspace of another name.
+//!   head and no owner. [`RepoApi::make_workspace`] makes a workspace of another name at a
+//!   changeset; a creation that expects version 0 makes one too, at the parent of its first
+//!   changeset. Either way its owner is the user the engine acts for, if any.
+//! - Every move of a workspace's head is a **version** of its log, kept: who moved it,
+//!   when, from where to where, and why (made, changesets created, restored, deleted).
+//!   [`RepoApi::restore_workspace`] puts the head back to the head of any version, as a
+//!   new version; [`RepoApi::delete_workspace`] deletes the workspace, whose changesets and
+//!   log stay.
 //!
 //! # The state
 //!
@@ -57,8 +65,9 @@
 //! | Key | Value | Written |
 //! |---|---|---|
 //! | `engine/format` | the ASCII bytes `1` | once, by [`Engine::init`] |
-//! | `ws/<name>` | the workspace: canonical CBOR, the map `{0: head}` with the 32 bytes of the head's id, the empty map (`a0`) when there is none | by `init`, and by each move |
-//! | `wslog/<name>/`, then 8 bytes: the revision of the transaction, big-endian | one move: the map `{0: head before, 1: head after, 2: time in milliseconds since the Unix epoch, 3: cause}`, a head left out when there was none; cause `0` = made, `1` = changesets created | in the transaction of each move |
+//! | `ws/<name>` | the workspace: canonical CBOR, the map `{0: head, 1: owner, 2: base, 3: made, 4: moved}` with the 32 bytes of the ids, the owner as text and the times in milliseconds since the Unix epoch, each left out when there is none (the empty map, `a0`, for `default` as `init` makes it) | by `init`, by its making, and by each move |
+//! | `wsown/`, a byte: the length of the owner, the owner, then the name | empty: the workspace is the owner's | in the transaction that makes the workspace, deleted with it |
+//! | `wslog/<name>/`, then 8 bytes: the revision of the transaction, big-endian | one move: the map `{0: head before, 1: head after, 2: time in milliseconds since the Unix epoch, 3: cause, 4: by, 5: previous, 6: restored}`, a head left out when there was none; cause `0` = made, `1` = changesets created, `2` = restored (with `6`, the version whose head it took), `3` = deleted; `4` the user who moved it, `5` the version before, left out for the first entry of a life of the name | in the transaction of each move |
 //! | `idx/cs/`, then the 32 bytes of a changeset's id | empty | once the changeset is known, before a head moves to it or past it, and before a ref, a tag or an entry names it |
 //! | `ref/<name>` | the ref: the map `{0: head, 1: rules}`, the rules the map `{0: how it moves}`, `0` only forward, `1` anywhere | by its making, and by each move |
 //! | `reflog/<name>`, the byte 0, then 8 bytes: the revision, big-endian | one move, as a workspace's: `{0: head before, 1: head after, 2: time, 3: cause}`, the head before left out when the ref was made; cause `0` = made, `1` = moved | in the transaction of each making and move |
@@ -81,8 +90,10 @@
 //!   caller that made the stores and stopped before `init` runs `init` again); any other
 //!   value than `1` is refused with what was found.
 //! - The log of a workspace is the truth about its past: its entries, in the order of their
-//!   keys, form a chain (each "before" is the "after" of the entry before it), and the last
-//!   "after" is the head.
+//!   keys, form a chain (each "before" is the "after" of the entry before it, and each
+//!   "previous" the version of the entry before it), and the last "after" is the head. A
+//!   deletion ends a life of the name; a making starts the next. Entries written before
+//!   "by" and "previous" were kept have neither, and read as they were.
 //! - The index `idx/cs/` lists every changeset the repository knows, by id. An entry may
 //!   name a changeset that no workspace reaches (the batch of a lost race), never the
 //!   reverse: every changeset a head reaches has its entry.
@@ -381,12 +392,13 @@ mod name;
 mod query;
 mod refs;
 pub mod state;
+mod workspace;
 
 pub use api::{
     Annotation, ChangesPage, Created, FilesPage, Found, FoundMapped, HistoryPage, HistoryRange,
-    Listing, MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING, MAX_MATCHES, MAX_PAGE,
-    MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag, TagChangesetsPage, Tagger, TagsPage,
-    Workspace,
+    Listing, LogEntry, LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_LISTING,
+    MAX_MATCHES, MAX_PAGE, MAX_RANGE, Moves, Ref, RefRules, RefsPage, RepoApi, Tag,
+    TagChangesetsPage, Tagger, TagsPage, Workspace, WorkspaceInfo, WorkspacesPage,
 };
 #[cfg(feature = "bugs")]
 pub use bug::Bug;

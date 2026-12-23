@@ -150,6 +150,64 @@ pub struct Workspace {
     pub version: u64,
 }
 
+/// A workspace with what a reader is shown of it: its head and version, as [`Workspace`]
+/// gives them, and who owns it, where its work started, when it was made and last moved.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WorkspaceInfo {
+    /// The changeset it is at: `None` in a repository without history.
+    pub head: Option<ChangesetId>,
+    /// The version of its key in the metadata store, as [`Workspace::version`].
+    pub version: u64,
+    /// Who owns it: the user who made it. `None` for a workspace made before owners were
+    /// kept, as the workspace a repository starts with, or made by an engine that acted for
+    /// no one.
+    pub owner: Option<String>,
+    /// Where its work started: the changeset it was made at, or the parent of the first
+    /// changeset of the creation that made it.
+    pub base: Option<ChangesetId>,
+    /// When it was made, in milliseconds since the Unix epoch, if that is known.
+    pub made: Option<i64>,
+    /// When its head last moved, in milliseconds since the Unix epoch, if that is known.
+    pub moved: Option<i64>,
+}
+
+impl WorkspaceInfo {
+    /// Its head and its version.
+    pub fn workspace(&self) -> Workspace {
+        Workspace {
+            head: self.head,
+            version: self.version,
+        }
+    }
+}
+
+/// A page of workspaces, by name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspacesPage {
+    /// The workspaces, in the order of names.
+    pub workspaces: Vec<(WorkspaceName, WorkspaceInfo)>,
+    /// Whether more workspaces follow the last one: the next page starts after its name.
+    pub more: bool,
+}
+
+/// One version of a workspace, as its log keeps it: the move that made it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LogEntry {
+    /// The version: the revision of the transaction that moved the head.
+    pub version: u64,
+    /// The move.
+    pub moved: crate::state::Move,
+}
+
+/// A page of the log of a workspace, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogPage {
+    /// The entries, each before the one that came before it.
+    pub entries: Vec<LogEntry>,
+    /// Whether older entries follow the last one: the next page starts before its version.
+    pub more: bool,
+}
+
 /// What a creation of changesets gives: the workspace after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Created {
@@ -461,6 +519,117 @@ pub trait RepoApi: Send + Sync {
         &self,
         changesets: Vec<Vec<u8>>,
     ) -> impl Future<Output = Result<Vec<ChangesetId>, Error>> + Send;
+
+    /// Who the repository takes the caller for: the user an engine acts for
+    /// ([`Engine::acting_for`](crate::Engine::acting_for)), the user of the token a server
+    /// checked; `None` when it knows no one.
+    ///
+    /// # Errors
+    ///
+    /// None from an engine; a client gives the failures of the network.
+    fn caller(&self) -> impl Future<Output = Result<Option<String>, Error>> + Send;
+
+    /// Makes the workspace `name` at the known changeset `base` (`None` for a workspace
+    /// with no head, in a repository without history), owned by the caller, and gives it.
+    ///
+    /// One transaction, on the condition that there is no workspace `name`: it puts the
+    /// workspace, notes it among its owner's, and appends the first entry of its log.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::UnknownChangeset`](crate::Refusal::UnknownChangeset) if `base` is not
+    /// known; [`Refusal::WorkspaceExists`](crate::Refusal::WorkspaceExists), with its
+    /// owner, if there is a workspace `name`;
+    /// [`Refusal::OwnerTooLong`](crate::Refusal::OwnerTooLong) if the caller's name is
+    /// longer than a key holds; [`Error::Failed`] if the store fails.
+    fn make_workspace(
+        &self,
+        name: &WorkspaceName,
+        base: Option<ChangesetId>,
+    ) -> impl Future<Output = Result<WorkspaceInfo, Error>> + Send;
+
+    /// The workspace `name` with its owner, its base and its times, or `None` if there is
+    /// none. One read of the metadata store.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails, [`Error::Damaged`] if its value does not
+    /// decode.
+    fn workspace_info(
+        &self,
+        name: &WorkspaceName,
+    ) -> impl Future<Output = Result<Option<WorkspaceInfo>, Error>> + Send;
+
+    /// A page of the workspaces whose names come after `after`, if given, in the order of
+    /// names: all of them, or those of `owner` only; at most `limit`, cut to [`MAX_PAGE`];
+    /// and whether more follow. One scan of the metadata store, of the page and one more
+    /// key; for one owner's, the reads of the page's workspaces besides, at once.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Failed`] if the store fails, [`Error::Damaged`] if a key or a value is not
+    /// a workspace's.
+    fn workspaces(
+        &self,
+        owner: Option<&str>,
+        after: Option<&WorkspaceName>,
+        limit: usize,
+    ) -> impl Future<Output = Result<WorkspacesPage, Error>> + Send;
+
+    /// A page of the log of the workspace `name`, newest first: the entries of versions
+    /// below `before`, if given, else from its version; at most `limit`, cut to
+    /// [`MAX_PAGE`]. The log is read from the newest entry back, each entry naming the
+    /// version before it: one read per entry. It stops at the entry that made the
+    /// workspace: a workspace deleted and made again shows its new log.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Moved`] with none if there is no workspace `name`;
+    /// [`Refusal::NoSuchVersion`](crate::Refusal::NoSuchVersion) if `before` is not a
+    /// version of its log; [`Error::Failed`] if the store fails, [`Error::Damaged`] if an
+    /// entry does not decode.
+    fn workspace_log(
+        &self,
+        name: &WorkspaceName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> impl Future<Output = Result<LogPage, Error>> + Send;
+
+    /// Puts the head of the workspace `name` back to that of the entry of its log of
+    /// version `version`, if the workspace is at version `expected`, as a new version: one
+    /// transaction, which puts the workspace and appends the entry of the restore. Nothing
+    /// is lost: the restore is itself an entry of the log, which a restore can undo.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Moved`] with the workspace as it is if it is not at version `expected`, or
+    /// with none if there is no workspace `name`;
+    /// [`Refusal::NoSuchVersion`](crate::Refusal::NoSuchVersion) if its log has no entry
+    /// of version `version`; [`Error::Failed`] if the store fails; [`Error::Damaged`] if
+    /// something stored is wrong.
+    fn restore_workspace(
+        &self,
+        name: &WorkspaceName,
+        version: u64,
+        expected: u64,
+    ) -> impl Future<Output = Result<WorkspaceInfo, Error>> + Send;
+
+    /// Deletes the workspace `name`, if it is at version `expected`: one transaction, which
+    /// removes it and its note among its owner's, and appends the entry of the deletion to
+    /// its log. Its changesets and its log stay.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Moved`] with the workspace as it is if it is not at version `expected`, or
+    /// with none if there is no workspace `name`; [`Error::Failed`] if the store fails;
+    /// [`Error::Damaged`] if its value does not decode.
+    fn delete_workspace(
+        &self,
+        name: &WorkspaceName,
+        expected: u64,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 
     /// The ref `name`, or `None` if there is none. One read of the metadata store.
     ///

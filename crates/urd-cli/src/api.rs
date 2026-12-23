@@ -1,11 +1,18 @@
 //! The interface a command reads and writes the repository through: the engine over the
 //! local store, or the client of the repository's server ([`Remote`](crate::remote::Remote)).
 //! A command is written once against [`RepoApi`], and runs on either.
+//!
+//! In a command, the workspace `default` is the one the working copy follows: a status, a
+//! commit and the revision `@` read and move it. Of a local repository, it is the workspace
+//! the checkout names ([`crate::checkout::followed`]); of a remote one, the checkout itself.
+//! The calls that name workspaces to list or show them, as `urd ws` does, take each name
+//! as it is.
 
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
-    NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceName,
+    LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
+    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName,
+    WorkspacesPage,
 };
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
@@ -19,23 +26,36 @@ use urd_types::tree::Entry;
 /// small enough for the stack of a thread.
 #[derive(Clone, Debug)]
 pub enum Api<L, R> {
-    /// A local repository.
-    Local(L),
+    /// A local repository, and the workspace its working copy follows: the one a command
+    /// reads and moves as `default`.
+    Local(L, WorkspaceName),
     /// A repository on a server.
     Remote(R),
+}
+
+impl<L, R> Api<L, R> {
+    /// The workspace that `name` is in a call of a local repository: the one the working
+    /// copy follows for `default`, `name` itself otherwise.
+    fn local_name<'a>(name: &'a WorkspaceName, followed: &'a WorkspaceName) -> &'a WorkspaceName {
+        if name.as_str() == WorkspaceName::DEFAULT {
+            followed
+        } else {
+            name
+        }
+    }
 }
 
 impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
     async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
         match self {
-            Self::Local(api) => api.has_contents(ids).await,
+            Self::Local(api, _) => api.has_contents(ids).await,
             Self::Remote(api) => Box::pin(api.has_contents(ids)).await,
         }
     }
 
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
         match self {
-            Self::Local(api) => api.put_contents(contents).await,
+            Self::Local(api, _) => api.put_contents(contents).await,
             Self::Remote(api) => Box::pin(api.put_contents(contents)).await,
         }
     }
@@ -45,42 +65,42 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         contents: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Vec<ContentId>, Error> {
         match self {
-            Self::Local(api) => api.put_framed_contents(contents).await,
+            Self::Local(api, _) => api.put_framed_contents(contents).await,
             Self::Remote(api) => Box::pin(api.put_framed_contents(contents)).await,
         }
     }
 
     async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
         match self {
-            Self::Local(api) => api.put_change_lists(nodes).await,
+            Self::Local(api, _) => api.put_change_lists(nodes).await,
             Self::Remote(api) => Box::pin(api.put_change_lists(nodes)).await,
         }
     }
 
     async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
         match self {
-            Self::Local(api) => api.read_content(id).await,
+            Self::Local(api, _) => api.read_content(id).await,
             Self::Remote(api) => Box::pin(api.read_content(id)).await,
         }
     }
 
     async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
         match self {
-            Self::Local(api) => api.content_infos(ids).await,
+            Self::Local(api, _) => api.content_infos(ids).await,
             Self::Remote(api) => Box::pin(api.content_infos(ids)).await,
         }
     }
 
     async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
         match self {
-            Self::Local(api) => api.contents_of_git_blobs(blobs).await,
+            Self::Local(api, _) => api.contents_of_git_blobs(blobs).await,
             Self::Remote(api) => Box::pin(api.contents_of_git_blobs(blobs)).await,
         }
     }
 
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
         match self {
-            Self::Local(api) => api.workspace(name).await,
+            Self::Local(api, followed) => api.workspace(Self::local_name(name, followed)).await,
             Self::Remote(api) => Box::pin(api.workspace(name)).await,
         }
     }
@@ -92,7 +112,10 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         expected: u64,
     ) -> Result<Created, Error> {
         match self {
-            Self::Local(api) => api.create_changesets(workspace, changesets, expected).await,
+            Self::Local(api, followed) => {
+                api.create_changesets(Self::local_name(workspace, followed), changesets, expected)
+                    .await
+            }
             Self::Remote(api) => {
                 Box::pin(api.create_changesets(workspace, changesets, expected)).await
             }
@@ -101,21 +124,89 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
 
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
         match self {
-            Self::Local(api) => api.put_changesets(changesets).await,
+            Self::Local(api, _) => api.put_changesets(changesets).await,
             Self::Remote(api) => Box::pin(api.put_changesets(changesets)).await,
+        }
+    }
+
+    async fn caller(&self) -> Result<Option<String>, Error> {
+        match self {
+            Self::Local(api, _) => api.caller().await,
+            Self::Remote(api) => Box::pin(api.caller()).await,
+        }
+    }
+
+    async fn make_workspace(
+        &self,
+        name: &WorkspaceName,
+        base: Option<ChangesetId>,
+    ) -> Result<WorkspaceInfo, Error> {
+        match self {
+            Self::Local(api, _) => api.make_workspace(name, base).await,
+            Self::Remote(api) => Box::pin(api.make_workspace(name, base)).await,
+        }
+    }
+
+    async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
+        match self {
+            Self::Local(api, _) => api.workspace_info(name).await,
+            Self::Remote(api) => Box::pin(api.workspace_info(name)).await,
+        }
+    }
+
+    async fn workspaces(
+        &self,
+        owner: Option<&str>,
+        after: Option<&WorkspaceName>,
+        limit: usize,
+    ) -> Result<WorkspacesPage, Error> {
+        match self {
+            Self::Local(api, _) => api.workspaces(owner, after, limit).await,
+            Self::Remote(api) => Box::pin(api.workspaces(owner, after, limit)).await,
+        }
+    }
+
+    async fn workspace_log(
+        &self,
+        name: &WorkspaceName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<LogPage, Error> {
+        match self {
+            Self::Local(api, _) => api.workspace_log(name, before, limit).await,
+            Self::Remote(api) => Box::pin(api.workspace_log(name, before, limit)).await,
+        }
+    }
+
+    async fn restore_workspace(
+        &self,
+        name: &WorkspaceName,
+        version: u64,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        match self {
+            Self::Local(api, _) => api.restore_workspace(name, version, expected).await,
+            Self::Remote(api) => Box::pin(api.restore_workspace(name, version, expected)).await,
+        }
+    }
+
+    async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
+        match self {
+            Self::Local(api, _) => api.delete_workspace(name, expected).await,
+            Self::Remote(api) => Box::pin(api.delete_workspace(name, expected)).await,
         }
     }
 
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
         match self {
-            Self::Local(api) => api.reference(name).await,
+            Self::Local(api, _) => api.reference(name).await,
             Self::Remote(api) => Box::pin(api.reference(name)).await,
         }
     }
 
     async fn refs(&self, after: Option<&RefName>, limit: usize) -> Result<RefsPage, Error> {
         match self {
-            Self::Local(api) => api.refs(after, limit).await,
+            Self::Local(api, _) => api.refs(after, limit).await,
             Self::Remote(api) => Box::pin(api.refs(after, limit)).await,
         }
     }
@@ -127,28 +218,28 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         rules: RefRules,
     ) -> Result<Ref, Error> {
         match self {
-            Self::Local(api) => api.make_ref(name, head, rules).await,
+            Self::Local(api, _) => api.make_ref(name, head, rules).await,
             Self::Remote(api) => Box::pin(api.make_ref(name, head, rules)).await,
         }
     }
 
     async fn move_ref(&self, name: &RefName, to: ChangesetId, expected: u64) -> Result<Ref, Error> {
         match self {
-            Self::Local(api) => api.move_ref(name, to, expected).await,
+            Self::Local(api, _) => api.move_ref(name, to, expected).await,
             Self::Remote(api) => Box::pin(api.move_ref(name, to, expected)).await,
         }
     }
 
     async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
         match self {
-            Self::Local(api) => api.tag(name).await,
+            Self::Local(api, _) => api.tag(name).await,
             Self::Remote(api) => Box::pin(api.tag(name)).await,
         }
     }
 
     async fn tags(&self, after: Option<&RefName>, limit: usize) -> Result<TagsPage, Error> {
         match self {
-            Self::Local(api) => api.tags(after, limit).await,
+            Self::Local(api, _) => api.tags(after, limit).await,
             Self::Remote(api) => Box::pin(api.tags(after, limit)).await,
         }
     }
@@ -159,28 +250,28 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         limit: usize,
     ) -> Result<TagChangesetsPage, Error> {
         match self {
-            Self::Local(api) => api.tag_changesets(after, limit).await,
+            Self::Local(api, _) => api.tag_changesets(after, limit).await,
             Self::Remote(api) => Box::pin(api.tag_changesets(after, limit)).await,
         }
     }
 
     async fn make_tag(&self, name: &RefName, tag: Tag) -> Result<(), Error> {
         match self {
-            Self::Local(api) => api.make_tag(name, tag).await,
+            Self::Local(api, _) => api.make_tag(name, tag).await,
             Self::Remote(api) => Box::pin(api.make_tag(name, tag)).await,
         }
     }
 
     async fn declare_source(&self, source: &SourceName, config: Hash) -> Result<(), Error> {
         match self {
-            Self::Local(api) => api.declare_source(source, config).await,
+            Self::Local(api, _) => api.declare_source(source, config).await,
             Self::Remote(api) => Box::pin(api.declare_source(source, config)).await,
         }
     }
 
     async fn declaration(&self, source: &SourceName) -> Result<Option<Hash>, Error> {
         match self {
-            Self::Local(api) => api.declaration(source).await,
+            Self::Local(api, _) => api.declaration(source).await,
             Self::Remote(api) => Box::pin(api.declaration(source)).await,
         }
     }
@@ -191,7 +282,7 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         entries: Vec<(SourceId, ChangesetId)>,
     ) -> Result<(), Error> {
         match self {
-            Self::Local(api) => api.map_ids(source, entries).await,
+            Self::Local(api, _) => api.map_ids(source, entries).await,
             Self::Remote(api) => Box::pin(api.map_ids(source, entries)).await,
         }
     }
@@ -202,7 +293,7 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         ids: &[SourceId],
     ) -> Result<Vec<Option<ChangesetId>>, Error> {
         match self {
-            Self::Local(api) => api.mapped_ids(source, ids).await,
+            Self::Local(api, _) => api.mapped_ids(source, ids).await,
             Self::Remote(api) => Box::pin(api.mapped_ids(source, ids)).await,
         }
     }
@@ -213,21 +304,21 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         prefix: &SourceIdPrefix,
     ) -> Result<FoundMapped, Error> {
         match self {
-            Self::Local(api) => api.find_mapped_ids(source, prefix).await,
+            Self::Local(api, _) => api.find_mapped_ids(source, prefix).await,
             Self::Remote(api) => Box::pin(api.find_mapped_ids(source, prefix)).await,
         }
     }
 
     async fn changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>, Error> {
         match self {
-            Self::Local(api) => api.changesets(ids).await,
+            Self::Local(api, _) => api.changesets(ids).await,
             Self::Remote(api) => Box::pin(api.changesets(ids)).await,
         }
     }
 
     async fn entry(&self, at: ChangesetId, path: &RepoPath) -> Result<Option<Entry>, Error> {
         match self {
-            Self::Local(api) => api.entry(at, path).await,
+            Self::Local(api, _) => api.entry(at, path).await,
             Self::Remote(api) => Box::pin(api.entry(at, path)).await,
         }
     }
@@ -240,21 +331,21 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         limit: usize,
     ) -> Result<Listing, Error> {
         match self {
-            Self::Local(api) => api.list_dir(at, dir, after, limit).await,
+            Self::Local(api, _) => api.list_dir(at, dir, after, limit).await,
             Self::Remote(api) => Box::pin(api.list_dir(at, dir, after, limit)).await,
         }
     }
 
     async fn root_tree(&self, at: ChangesetId) -> Result<TreeId, Error> {
         match self {
-            Self::Local(api) => api.root_tree(at).await,
+            Self::Local(api, _) => api.root_tree(at).await,
             Self::Remote(api) => Box::pin(api.root_tree(at)).await,
         }
     }
 
     async fn git_tree(&self, at: ChangesetId) -> Result<Result<Oid, NoGitTree>, Error> {
         match self {
-            Self::Local(api) => api.git_tree(at).await,
+            Self::Local(api, _) => api.git_tree(at).await,
             Self::Remote(api) => Box::pin(api.git_tree(at)).await,
         }
     }
@@ -266,14 +357,14 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         limit: usize,
     ) -> Result<Listing, Error> {
         match self {
-            Self::Local(api) => api.list_tree(tree, after, limit).await,
+            Self::Local(api, _) => api.list_tree(tree, after, limit).await,
             Self::Remote(api) => Box::pin(api.list_tree(tree, after, limit)).await,
         }
     }
 
     async fn find_changesets(&self, prefix: &IdPrefix) -> Result<Found, Error> {
         match self {
-            Self::Local(api) => api.find_changesets(prefix).await,
+            Self::Local(api, _) => api.find_changesets(prefix).await,
             Self::Remote(api) => Box::pin(api.find_changesets(prefix)).await,
         }
     }
@@ -285,21 +376,21 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         limit: usize,
     ) -> Result<HistoryPage, Error> {
         match self {
-            Self::Local(api) => api.history(include, exclude, limit).await,
+            Self::Local(api, _) => api.history(include, exclude, limit).await,
             Self::Remote(api) => Box::pin(api.history(include, exclude, limit)).await,
         }
     }
 
     async fn is_ancestor(&self, ancestor: ChangesetId, of: ChangesetId) -> Result<bool, Error> {
         match self {
-            Self::Local(api) => api.is_ancestor(ancestor, of).await,
+            Self::Local(api, _) => api.is_ancestor(ancestor, of).await,
             Self::Remote(api) => Box::pin(api.is_ancestor(ancestor, of)).await,
         }
     }
 
     async fn merge_bases(&self, a: ChangesetId, b: ChangesetId) -> Result<Vec<ChangesetId>, Error> {
         match self {
-            Self::Local(api) => api.merge_bases(a, b).await,
+            Self::Local(api, _) => api.merge_bases(a, b).await,
             Self::Remote(api) => Box::pin(api.merge_bases(a, b)).await,
         }
     }
@@ -310,7 +401,7 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         n: u64,
     ) -> Result<Option<ChangesetId>, Error> {
         match self {
-            Self::Local(api) => api.first_parent_ancestor(of, n).await,
+            Self::Local(api, _) => api.first_parent_ancestor(of, n).await,
             Self::Remote(api) => Box::pin(api.first_parent_ancestor(of, n)).await,
         }
     }
@@ -322,7 +413,7 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         limit: usize,
     ) -> Result<ChangesPage, Error> {
         match self {
-            Self::Local(api) => api.file_changes(of, after, limit).await,
+            Self::Local(api, _) => api.file_changes(of, after, limit).await,
             Self::Remote(api) => Box::pin(api.file_changes(of, after, limit)).await,
         }
     }
@@ -335,7 +426,7 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         limit: usize,
     ) -> Result<FilesPage, Error> {
         match self {
-            Self::Local(api) => api.changed_files(from, to, after, limit).await,
+            Self::Local(api, _) => api.changed_files(from, to, after, limit).await,
             Self::Remote(api) => Box::pin(api.changed_files(from, to, after, limit)).await,
         }
     }

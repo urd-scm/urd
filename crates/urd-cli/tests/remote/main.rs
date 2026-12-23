@@ -19,3 +19,4 @@ mod node_speed;
 mod same;
 mod server;
 mod speed;
+mod workspaces;

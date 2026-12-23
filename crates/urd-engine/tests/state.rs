@@ -6,12 +6,14 @@
 use std::collections::BTreeMap;
 
 use urd_engine::state::{
-    Cause, DIR_VALUE, FORMAT, FORMAT_KEY, INDEX_PREFIX, INDEX_VALUE, LOG_PREFIX, MAP_PREFIX, Move,
-    NAME_END, REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause, RefMove, SOURCE_PREFIX,
-    StateError, StateProblem, TAG_DIR_PREFIX, TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration,
-    decode_head, decode_mapped, decode_ref, decode_tag, encode_declaration, encode_head,
-    encode_mapped, encode_ref, encode_tag, index_key, log_prefix, map_key, map_prefix, ref_dir_key,
-    ref_key, ref_log_prefix, source_key, tag_dir_key, tag_key, workspace_key,
+    Cause, DIR_VALUE, FORMAT, FORMAT_KEY, INDEX_PREFIX, INDEX_VALUE, LOG_PREFIX, MAP_PREFIX,
+    MAX_OWNER_LEN, Move, NAME_END, OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX,
+    RefCause, RefMove, SOURCE_PREFIX, StateError, StateProblem, TAG_DIR_PREFIX, TAG_PREFIX,
+    WORKSPACE_PREFIX, WorkspaceRecord, decode_declaration, decode_head, decode_mapped, decode_ref,
+    decode_tag, decode_workspace, encode_declaration, encode_head, encode_mapped, encode_ref,
+    encode_tag, encode_workspace, index_key, log_prefix, map_key, map_prefix, owner_key,
+    owner_prefix, ref_dir_key, ref_key, ref_log_prefix, source_key, tag_dir_key, tag_key,
+    workspace_key,
 };
 use urd_engine::{
     Annotation, InvalidWorkspaceName, Moves, RefName, RefRules, SourceId, SourceName, Tag, Tagger,
@@ -101,6 +103,29 @@ fn the_keys_are_frozen() {
     assert_eq!(log_prefix(&fix), b"wslog/fix-42/");
     assert_eq!(index_key(id(7)), [&b"idx/cs/"[..], &[7; 32]].concat());
     assert_eq!(INDEX_VALUE, b"");
+    assert_eq!(OWNER_PREFIX, b"wsown/");
+    assert_eq!(MAX_OWNER_LEN, 255);
+    assert_eq!(owner_prefix("ada"), Some(b"wsown/\x03ada".to_vec()));
+    assert_eq!(
+        owner_key("ada", &fix),
+        Some(b"wsown/\x03adafix-42".to_vec())
+    );
+    let longest = "a".repeat(255);
+    assert_eq!(
+        owner_prefix(&longest),
+        Some([&b"wsown/\xff"[..], longest.as_bytes()].concat())
+    );
+    assert_eq!(owner_prefix(&"a".repeat(256)), None);
+    assert_eq!(owner_key(&"a".repeat(256), &fix), None);
+}
+
+#[test]
+fn the_workspaces_of_one_owner_never_hold_those_of_another() {
+    // The length comes first, so no owner's prefix starts another's.
+    let ada = owner_prefix("ada").unwrap();
+    for other in ["adam", "ad", "ada.b", "ada "] {
+        assert!(!owner_prefix(other).unwrap().starts_with(&ada), "{other}");
+    }
 }
 
 #[test]
@@ -127,17 +152,68 @@ fn the_bytes_of_a_workspace_are_frozen() {
         decode_head(b"ws/a", &encode_head(Some(id(7)))),
         Ok(Some(id(7)))
     );
+
+    // A workspace made before owners were kept reads as one of no owner.
+    assert_eq!(
+        decode_workspace(b"ws/a", &[&[0xa1, 0x00][..], &id_bytes(7)].concat()),
+        Ok(WorkspaceRecord {
+            head: Some(id(7)),
+            ..WorkspaceRecord::default()
+        })
+    );
+    assert_eq!(
+        decode_workspace(b"ws/a", &[0xa0]),
+        Ok(WorkspaceRecord::default())
+    );
+
+    // 2026-01-01, 1_767_225_600_000 ms: 0x0000_019b_76da_a800.
+    let time = [0x1b, 0x00, 0x00, 0x01, 0x9b, 0x76, 0xda, 0xa8, 0x00];
+    let whole = WorkspaceRecord {
+        head: Some(id(7)),
+        owner: Some("ada".to_owned()),
+        base: Some(id(1)),
+        made: Some(1_767_225_600_000),
+        moved: Some(-5),
+    };
+    let whole_bytes = [
+        &[0xa5, 0x00][..],
+        &id_bytes(7),
+        &[0x01, 0x63, b'a', b'd', b'a', 0x02],
+        &id_bytes(1),
+        &[0x03],
+        &time,
+        // -5 is the negative integer 4.
+        &[0x04, 0x24],
+    ]
+    .concat();
+    assert_eq!(encode_workspace(&whole), whole_bytes);
+    assert_eq!(decode_workspace(b"ws/a", &whole_bytes), Ok(whole.clone()));
+    assert_eq!(decode_head(b"ws/a", &whole_bytes), Ok(Some(id(7))));
+
+    // Made with no head, by an owner: {1: "b", 3: 0, 4: 0}.
+    let empty = WorkspaceRecord {
+        owner: Some("b".to_owned()),
+        made: Some(0),
+        moved: Some(0),
+        ..WorkspaceRecord::default()
+    };
+    let empty_bytes = [0xa3, 0x01, 0x61, b'b', 0x03, 0x00, 0x04, 0x00];
+    assert_eq!(encode_workspace(&empty), empty_bytes);
+    assert_eq!(decode_workspace(b"ws/a", &empty_bytes), Ok(empty));
 }
 
 #[test]
 fn the_bytes_of_a_move_are_frozen() {
     // 2026-01-01, 1_767_225_600_000 ms: 0x0000_019b_76da_a800.
     let time = [0x1b, 0x00, 0x00, 0x01, 0x9b, 0x76, 0xda, 0xa8, 0x00];
+    // The moves written before owners were kept: no one, no version before.
     let made = Move {
         before: None,
         after: None,
         millis: 1_767_225_600_000,
         cause: Cause::Made,
+        by: None,
+        previous: None,
     };
     let made_bytes = [&[0xa2, 0x02][..], &time, &[0x03, 0x00]].concat();
     assert_eq!(made.encode(), made_bytes);
@@ -148,6 +224,8 @@ fn the_bytes_of_a_move_are_frozen() {
         after: Some(id(2)),
         millis: 1_767_225_600_000,
         cause: Cause::Created,
+        by: None,
+        previous: None,
     };
     let first_bytes = [
         &[0xa3, 0x01][..],
@@ -165,6 +243,8 @@ fn the_bytes_of_a_move_are_frozen() {
         after: Some(id(2)),
         millis: -5,
         cause: Cause::Created,
+        by: None,
+        previous: None,
     };
     let next_bytes = [
         &[0xa4, 0x00][..],
@@ -176,12 +256,113 @@ fn the_bytes_of_a_move_are_frozen() {
     ]
     .concat();
     assert_eq!(next.encode(), next_bytes);
-    assert_eq!(Move::decode(b"k", &next_bytes), Ok(next));
+    assert_eq!(Move::decode(b"k", &next_bytes), Ok(next.clone()));
 
     for millis in [0, 1, i64::MAX, -1, i64::MIN] {
-        let moved = Move { millis, ..next };
+        let moved = Move {
+            millis,
+            ..next.clone()
+        };
         assert_eq!(Move::decode(b"k", &moved.encode()), Ok(moved));
     }
+}
+
+#[test]
+fn the_bytes_of_a_move_by_a_user_after_a_version_are_frozen() {
+    let next = Move {
+        before: Some(id(1)),
+        after: Some(id(2)),
+        millis: -5,
+        cause: Cause::Created,
+        by: None,
+        previous: None,
+    };
+
+    // Made at a head, by a user.
+    let made_at = Move {
+        before: None,
+        after: Some(id(2)),
+        millis: 0,
+        cause: Cause::Made,
+        by: Some("ada".to_owned()),
+        previous: None,
+    };
+    let made_at_bytes = [
+        &[0xa4, 0x01][..],
+        &id_bytes(2),
+        &[0x02, 0x00, 0x03, 0x00, 0x04, 0x63, b'a', b'd', b'a'],
+    ]
+    .concat();
+    assert_eq!(made_at.encode(), made_at_bytes);
+    assert_eq!(Move::decode(b"k", &made_at_bytes), Ok(made_at));
+
+    // Created by a user, after version 9.
+    let created = Move {
+        previous: Some(9),
+        by: Some("b".to_owned()),
+        ..next.clone()
+    };
+    let created_bytes = [
+        &[0xa6, 0x00][..],
+        &id_bytes(1),
+        &[0x01],
+        &id_bytes(2),
+        &[0x02, 0x24, 0x03, 0x01, 0x04, 0x61, b'b', 0x05, 0x09],
+    ]
+    .concat();
+    assert_eq!(created.encode(), created_bytes);
+    assert_eq!(Move::decode(b"k", &created_bytes), Ok(created));
+
+    // Put back to the head of version 3, after version 24, by no one.
+    let restored = Move {
+        before: Some(id(2)),
+        after: Some(id(1)),
+        millis: 0,
+        cause: Cause::Restored { version: 3 },
+        by: None,
+        previous: Some(24),
+    };
+    let restored_bytes = [
+        &[0xa6, 0x00][..],
+        &id_bytes(2),
+        &[0x01],
+        &id_bytes(1),
+        &[0x02, 0x00, 0x03, 0x02, 0x05, 0x18, 0x18, 0x06, 0x03],
+    ]
+    .concat();
+    assert_eq!(restored.encode(), restored_bytes);
+    assert_eq!(Move::decode(b"k", &restored_bytes), Ok(restored));
+
+    // A restore to a version of no head.
+    let emptied = Move {
+        before: Some(id(2)),
+        after: None,
+        millis: 0,
+        cause: Cause::Restored { version: 1 },
+        by: None,
+        previous: Some(2),
+    };
+    assert_eq!(Move::decode(b"k", &emptied.encode()), Ok(emptied));
+
+    // Deleted.
+    let deleted = Move {
+        before: Some(id(2)),
+        after: None,
+        millis: 0,
+        cause: Cause::Deleted,
+        by: Some("ada".to_owned()),
+        previous: Some(4),
+    };
+    let deleted_bytes = [
+        &[0xa5, 0x00][..],
+        &id_bytes(2),
+        &[
+            0x02, 0x00, 0x03, 0x03, 0x04, 0x63, b'a', b'd', b'a', 0x05, 0x04,
+        ],
+    ]
+    .concat();
+    assert_eq!(deleted.encode(), deleted_bytes);
+    assert_eq!(Move::decode(b"k", &deleted_bytes), Ok(deleted));
 }
 
 fn wrong(key: &[u8], problem: StateProblem) -> Result<(), StateError> {
@@ -208,12 +389,28 @@ fn a_workspace_decodes_strictly_and_names_its_key() {
         assert_eq!(head(bytes), wrong(key, StateProblem::Cbor(error)));
     }
     assert_eq!(head(&[0x80]), wrong(key, StateProblem::NotAMap));
-    // {1: id}: unknown.
-    let unknown = [&[0xa1, 0x01][..], &id_bytes(1)].concat();
-    assert_eq!(head(&unknown), wrong(key, StateProblem::UnknownField(1)));
-    // {0: id, 1: 0}: unknown after a known field.
-    let after = [&[0xa2, 0x00][..], &id_bytes(1), &[0x01, 0x00]].concat();
-    assert_eq!(head(&after), wrong(key, StateProblem::UnknownField(1)));
+    // {5: id}: unknown.
+    let unknown = [&[0xa1, 0x05][..], &id_bytes(1)].concat();
+    assert_eq!(head(&unknown), wrong(key, StateProblem::UnknownField(5)));
+    // {0: id, 5: 0}: unknown after a known field.
+    let after = [&[0xa2, 0x00][..], &id_bytes(1), &[0x05, 0x00]].concat();
+    assert_eq!(head(&after), wrong(key, StateProblem::UnknownField(5)));
+    // {1: 0}: an owner not a text; {2: "a"}: a base not an id; {3: "a"}, {4: 2^63}: times
+    // not times.
+    assert_eq!(
+        head(&[0xa1, 0x01, 0x00]),
+        wrong(key, StateProblem::Malformed(1))
+    );
+    assert_eq!(
+        head(&[0xa1, 0x02, 0x61, b'a']),
+        wrong(key, StateProblem::Malformed(2))
+    );
+    assert_eq!(
+        head(&[0xa1, 0x03, 0x61, b'a']),
+        wrong(key, StateProblem::Malformed(3))
+    );
+    let past = [&[0xa1, 0x04, 0x1b, 0x80][..], &[0; 7]].concat();
+    assert_eq!(head(&past), wrong(key, StateProblem::Malformed(4)));
     // {0: 31 bytes}, {0: "a"}.
     let short = [&[0xa1, 0x00, 0x58, 0x1f][..], &[1; 31]].concat();
     assert_eq!(head(&short), wrong(key, StateProblem::Malformed(0)));
@@ -243,15 +440,44 @@ fn a_move_decodes_strictly_and_names_its_key() {
         moved(&[0xa1, 0x02, 0x00]),
         wrong(key, StateProblem::MissingField(3))
     );
-    // {2: 0, 3: 2}: an unknown cause.
+    // {2: 0, 3: 4}: an unknown cause.
     assert_eq!(
-        moved(&[0xa2, 0x02, 0x00, 0x03, 0x02]),
-        wrong(key, StateProblem::UnknownCause(2))
+        moved(&[0xa2, 0x02, 0x00, 0x03, 0x04]),
+        wrong(key, StateProblem::UnknownCause(4))
     );
-    // {2: 0, 3: 0, 4: 0}: an unknown field.
+    // {2: 0, 3: 0, 7: 0}: an unknown field.
+    assert_eq!(
+        moved(&[0xa3, 0x02, 0x00, 0x03, 0x00, 0x07, 0x00]),
+        wrong(key, StateProblem::UnknownField(7))
+    );
+    // {2: 0, 3: 0, 4: 0}: who moved it, not a text; {2: 0, 3: 1, 5: "a"}: a version before,
+    // not one; {2: 0, 3: 2, 6: -1}: a version restored, not one.
     assert_eq!(
         moved(&[0xa3, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00]),
-        wrong(key, StateProblem::UnknownField(4))
+        wrong(key, StateProblem::Malformed(4))
+    );
+    assert_eq!(
+        moved(&[0xa3, 0x02, 0x00, 0x03, 0x00, 0x05, 0x61, b'a']),
+        wrong(key, StateProblem::Malformed(5))
+    );
+    assert_eq!(
+        moved(&[0xa3, 0x02, 0x00, 0x03, 0x02, 0x06, 0x20]),
+        wrong(key, StateProblem::Malformed(6))
+    );
+    // A restore names the version it restored, and only a restore does.
+    assert_eq!(
+        moved(&[0xa2, 0x02, 0x00, 0x03, 0x02]),
+        wrong(key, StateProblem::Inconsistent)
+    );
+    assert_eq!(
+        moved(&[0xa3, 0x02, 0x00, 0x03, 0x00, 0x06, 0x01]),
+        wrong(key, StateProblem::Inconsistent)
+    );
+    // A deletion leaves no head.
+    let deleted_with_head = [&[0xa3, 0x01][..], &id_bytes(1), &time, &[0x03, 0x03]].concat();
+    assert_eq!(
+        moved(&deleted_with_head),
+        wrong(key, StateProblem::Inconsistent)
     );
     // {2: 2^63, 3: 0}: past an i64; {2: "a", 3: 0}; {2: 0, 3: -1}.
     let past = [&[0xa2, 0x02, 0x1b, 0x80][..], &[0; 7], &[0x03, 0x00]].concat();
@@ -264,12 +490,8 @@ fn a_move_decodes_strictly_and_names_its_key() {
         moved(&[0xa2, 0x02, 0x00, 0x03, 0x20]),
         wrong(key, StateProblem::Malformed(3))
     );
-    // A move that made the workspace has no head; one of created changesets has one after.
-    let made_with_head = [&[0xa3, 0x01][..], &id_bytes(1), &time, &[0x03, 0x00]].concat();
-    assert_eq!(
-        moved(&made_with_head),
-        wrong(key, StateProblem::Inconsistent)
-    );
+    // A move that made the workspace has no head before; one of created changesets has one
+    // after.
     let made_with_before = [&[0xa3, 0x00][..], &id_bytes(1), &time, &[0x03, 0x00]].concat();
     assert_eq!(
         moved(&made_with_before),

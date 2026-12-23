@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
-    NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceName,
+    LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
+    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName,
+    WorkspacesPage,
 };
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
@@ -156,6 +157,53 @@ impl<A: RepoApi> RepoApi for Probe<A> {
             on_put(count);
         }
         Ok(put)
+    }
+
+    async fn caller(&self) -> Result<Option<String>, Error> {
+        self.inner.caller().await
+    }
+
+    async fn make_workspace(
+        &self,
+        name: &WorkspaceName,
+        base: Option<ChangesetId>,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.inner.make_workspace(name, base).await
+    }
+
+    async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
+        self.inner.workspace_info(name).await
+    }
+
+    async fn workspaces(
+        &self,
+        owner: Option<&str>,
+        after: Option<&WorkspaceName>,
+        limit: usize,
+    ) -> Result<WorkspacesPage, Error> {
+        self.inner.workspaces(owner, after, limit).await
+    }
+
+    async fn workspace_log(
+        &self,
+        name: &WorkspaceName,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<LogPage, Error> {
+        self.inner.workspace_log(name, before, limit).await
+    }
+
+    async fn restore_workspace(
+        &self,
+        name: &WorkspaceName,
+        version: u64,
+        expected: u64,
+    ) -> Result<WorkspaceInfo, Error> {
+        self.inner.restore_workspace(name, version, expected).await
+    }
+
+    async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
+        self.inner.delete_workspace(name, expected).await
     }
 
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {

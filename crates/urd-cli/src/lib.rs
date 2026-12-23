@@ -140,9 +140,17 @@
 //! | `already-remote` | 1 | `urd publish` in a repository that has a server already |
 //! | `not-remote` | 1 | `urd sync` in a repository without a server |
 //! | `not-published` | 1 | the check that ends `urd publish` found a ref whose head or tree differ on the server: the repository stays local |
-//! | `uncommitted-changes` | 1 | `urd sync` of a working copy that holds changes: commit them first |
+//! | `uncommitted-changes` | 1 | `urd sync`, `urd switch`, `urd undo` or `urd restore` of a working copy that holds changes: commit them first |
 //! | `diverged` | 2 | `urd sync` where the working copy and the ref it follows went separate ways, neither ahead of the other |
 //! | `not-empty` | 1 | `urd clone` into a directory that holds files |
+//! | `no-such-workspace` | 1 | a workspace named is not there, or the one the working copy follows is gone |
+//! | `workspace-exists` | 1 | `urd ws new` of a name a workspace has |
+//! | `not-forward` | 3 | `urd promote` to a changeset that does not descend from the ref's head |
+//! | `ref-moved` | 2 | another moved the ref while `urd promote` ran: the ref is named as it is |
+//! | `no-such-version` | 1 | `urd restore` of a version the log of the workspace does not hold |
+//! | `nothing-to-undo` | 1 | `urd undo` of a workspace whose log holds nothing before its making |
+//! | `not-a-workspace` | 1 | `urd undo` or `urd restore` in a working copy that follows a ref |
+//! | `followed` | 1 | `urd ws delete` of the workspace the working copy follows |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -307,7 +315,9 @@ pub use context::{Context, Stdin, System, Vars};
 pub use failure::{Code, Details, Exit, Failure};
 pub use output::{Answer, Document, Parts, Stop};
 
-use cli::{Cli, Command, ExportArgs, ExportCommand, ImportCommand, RemoteCommand, VerifyCommand};
+use cli::{
+    Cli, Command, ExportArgs, ExportCommand, ImportCommand, RemoteCommand, VerifyCommand, WsCommand,
+};
 use output::{Json, Reply};
 
 /// What the process was given. The library reads nothing else of the process.
@@ -389,22 +399,22 @@ pub async fn run<E: Env>(
     }
 }
 
+/// The commands that run their work on several threads at once: an import, an export, and
+/// the commands that send or fetch many objects, or move many files.
+const THREADED: &[&str] = &[
+    "import", "export", "publish", "clone", "sync", "switch", "undo", "restore", "node",
+];
+
 /// Whether the command of the arguments `args` runs its work on several threads at once,
 /// as an import and an export do: the program then gives it a runtime of several threads,
 /// and every other command one thread, which starts faster.
 pub fn wants_threads(args: &[OsString]) -> bool {
     // A command's name is one of its arguments: most lines are told by that alone.
-    args.iter().any(|arg| {
-        arg == "import"
-            || arg == "export"
-            || arg == "publish"
-            || arg == "clone"
-            || arg == "sync"
-            || arg == "node"
-    }) && matches!(
-        cli::command_path(args).first().map(String::as_str),
-        Some("import" | "export" | "publish" | "clone" | "sync" | "node")
-    )
+    args.iter()
+        .any(|arg| THREADED.iter().any(|command| arg == command))
+        && cli::command_path(args)
+            .first()
+            .is_some_and(|command| THREADED.contains(&command.as_str()))
 }
 
 /// Runs one of the commands of remote repositories: `remote`, `login`, `logout`,
@@ -441,6 +451,82 @@ async fn dispatch_remote<E: Env>(
     }
 }
 
+/// Runs one of the commands of workspaces, for a program if `json`; a listing for a person
+/// writes to `out`, progress to `err`. Boxed by its caller, as their futures are large.
+async fn dispatch_workspaces<E: Env>(
+    command: Command,
+    json: bool,
+    context: &mut Context<E>,
+    out: &mut dyn io::Write,
+    err: &mut dyn io::Write,
+) -> Result<Given, Stop> {
+    let command = match command {
+        Command::Ws(args) => args.command,
+        Command::Switch(args) => return reply(commands::switch::run(&args, context, err).await),
+        Command::Undo => return reply(commands::undo::undo(context, err).await),
+        Command::Restore { number } => {
+            return reply(commands::undo::restore(number, context, err).await);
+        }
+        Command::Promote {
+            reference,
+            revision,
+        } => return reply(commands::promote::run(&reference, &revision, context).await),
+        _ => {
+            return Err(Stop::Failed(Failure::new(
+                "not a command of workspaces",
+                None,
+                Details::Usage {
+                    problem: "other",
+                    argument: None,
+                    value: None,
+                    suggestions: Vec::new(),
+                },
+            )));
+        }
+    };
+    dispatch_ws(command, json, context, out).await
+}
+
+/// Runs one of the commands of `urd ws`, for a program if `json`; a listing for a person
+/// writes to `out`.
+async fn dispatch_ws<E: Env>(
+    command: WsCommand,
+    json: bool,
+    context: &mut Context<E>,
+    out: &mut dyn io::Write,
+) -> Result<Given, Stop> {
+    use commands::ws;
+    match command {
+        WsCommand::New { name, from } => reply(ws::new(&name, &from, context).await),
+        WsCommand::List { mine, after, limit } => {
+            let args = ws::ListArgs { mine, after, limit };
+            if json {
+                document(ws::list_document(&args, context).await)
+            } else {
+                written(ws::list_text(&args, context, &mut Parts::new(out)).await)
+            }
+        }
+        WsCommand::Show { name } => reply(ws::show(name.as_ref(), context).await),
+        WsCommand::Log {
+            name,
+            before,
+            limit,
+        } => {
+            let args = ws::LogArgs {
+                name,
+                before,
+                limit,
+            };
+            if json {
+                document(ws::log_document(&args, context).await)
+            } else {
+                written(ws::log_text(&args, context, &mut Parts::new(out)).await)
+            }
+        }
+        WsCommand::Delete { name } => reply(ws::delete(&name, context).await),
+    }
+}
+
 /// What a command gave.
 enum Given {
     /// An answer built whole, to print for a person or for a program.
@@ -452,6 +538,7 @@ enum Given {
 }
 
 /// Runs the command of a line that parsed. A command that writes in parts writes to `out`.
+#[allow(clippy::too_many_lines, reason = "one arm per command")]
 async fn dispatch<E: Env>(
     line: Cli,
     context: &mut Context<E>,
@@ -534,6 +621,13 @@ async fn dispatch<E: Env>(
             | Command::Sync
             | Command::Node),
         ) => Box::pin(dispatch_remote(command, context, err)).await,
+        Some(
+            command @ (Command::Ws(_)
+            | Command::Switch(_)
+            | Command::Undo
+            | Command::Restore { .. }
+            | Command::Promote { .. }),
+        ) => Box::pin(dispatch_workspaces(command, json, context, out, err)).await,
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) if commands::help::is_topic(&command) => {
             reply(commands::help::topic(&command, context).await)

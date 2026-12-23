@@ -59,7 +59,7 @@ use urd_wc::{
 };
 
 use crate::api::Api;
-use crate::checkout;
+use crate::checkout::{self, Follows};
 use crate::config::{self, Remotes};
 use crate::context::Context;
 use crate::failure::{Details, Failure, io_kind};
@@ -294,9 +294,9 @@ pub async fn open_api<E: Env>(
     let local = open_store(&env, location, access).await?;
     let meta = local.meta().clone();
     let engine = match &remotes.server {
-        None => match Engine::open(env.clone(), local.clone(), meta).await {
-            Ok(engine) => Ok(Api::Local(engine)),
-            Err(error) => Err(engine_open_failure(&error, location)),
+        None => match local_api(context, location, &local, meta).await {
+            Ok(engine) => Ok(engine),
+            Err(failure) => Err(failure),
         },
         Some(server) => connect(context, location, &remotes, server, local.clone())
             .await
@@ -316,6 +316,29 @@ pub async fn open_api<E: Env>(
             Err(failure)
         }
     }
+}
+
+/// The interface of the local repository at `location`, over its store `local`: the engine,
+/// acting for the configured user if there is one, and the workspace its working copy
+/// follows.
+async fn local_api<E: Env, M: MetaBackend>(
+    context: &mut Context<E>,
+    location: &Location,
+    local: &Local<E>,
+    meta: M,
+) -> Result<RepoOf<E, M>, Failure> {
+    let env = context.env().clone();
+    let followed = checkout::followed(&env, location).await?;
+    let engine = Engine::open(env, local.clone(), meta)
+        .await
+        .map_err(|error| engine_open_failure(&error, location))?;
+    // Who makes and moves its workspaces, if the configuration says: a command that reads
+    // needs no one.
+    let engine = match context.identity().await {
+        Ok(person) => engine.acting_for(person.name),
+        Err(_) => engine,
+    };
+    Ok(Api::Local(engine, followed))
 }
 
 /// `remote` as the interface of a repository whose local engine would be over a store
@@ -409,10 +432,19 @@ async fn with_token<E: Env>(
 }
 
 impl<E: Env, M> Opened<E, M> {
+    /// What its working copy follows: a workspace of a local repository; the workspace or
+    /// the ref its checkout names, for a repository on a server.
+    pub fn follows(&self) -> Follows {
+        match &self.engine {
+            Api::Local(_, followed) => Follows::Workspace(followed.clone()),
+            Api::Remote(remote) => remote.checkout().follows,
+        }
+    }
+
     /// The repository on a server it is, if it is one.
     pub fn remote(&self) -> Option<&Remote<E>> {
         match &self.engine {
-            Api::Local(_) => None,
+            Api::Local(..) => None,
             Api::Remote(remote) => Some(remote),
         }
     }
@@ -721,9 +753,10 @@ fn base_entry(entry: Entry) -> BaseEntry {
 }
 
 /// What a failure of a call of the engine on the repository at `location` is, but a lost
-/// race, which only a creation meets and handles: `io` if a store failed, `rejected` if the
-/// engine refused the call, the failures of [`transport_failure`] for a call to a server
-/// that failed on the way, `damaged-repository` otherwise.
+/// race, which only a creation meets and handles: `io` if a store failed, `denied` for a
+/// write of a workspace of another, `rejected` if the engine refused the call otherwise,
+/// the failures of [`transport_failure`] for a call to a server that failed on the way,
+/// `damaged-repository` otherwise.
 pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failure {
     match error {
         EngineError::Failed(_) => Failure::system(
@@ -731,10 +764,38 @@ pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failur
             &store_dir(location),
             error,
         ),
+        EngineError::Refused(Refusal::NotOwner { name, owner }) => {
+            not_owner(name, owner.as_deref())
+        }
         EngineError::Refused(refusal) => rejected(refusal),
         EngineError::Transport(transport) => transport_failure(transport),
         _ => damaged(error, store_dir(location)),
     }
+}
+
+/// The failure of a write of the workspace `name`, whose owner is `owner`, by another:
+/// `denied`, naming the owner.
+fn not_owner(name: &WorkspaceName, owner: Option<&str>) -> Failure {
+    let message = match owner {
+        Some(user) => format!(
+            "the workspace {name} is {user}'s: only its owner writes it, or a token that \
+             administers the repository"
+        ),
+        None => format!(
+            "the workspace {name} is another's: only its owner writes it, or a token that \
+             administers the repository"
+        ),
+    };
+    Failure::new(
+        message,
+        Some(format!(
+            "make a workspace of your own, as with `urd ws new NAME --from {name}`, and switch \
+             to it"
+        )),
+        Details::Denied {
+            detail: format!("not the owner of {name}"),
+        },
+    )
 }
 
 /// What a call to a server that failed on the way, as `transport` says, is: `unreachable`

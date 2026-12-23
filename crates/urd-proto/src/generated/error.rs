@@ -1414,6 +1414,38 @@ impl ::buffa::Message for Refusal {
                         += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::refusal::Refusal::WorkspaceExists(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::refusal::Refusal::NoSuchVersion(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::refusal::Refusal::NotOwner(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::refusal::Refusal::OwnerTooLong(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -1552,6 +1584,38 @@ impl ::buffa::Message for Refusal {
                 __buffa::oneof::refusal::Refusal::MapConflict(x) => {
                     ::buffa::types::put_len_delimited_header(
                         18u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::refusal::Refusal::WorkspaceExists(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        19u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::refusal::Refusal::NoSuchVersion(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        20u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::refusal::Refusal::NotOwner(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        21u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::refusal::Refusal::OwnerTooLong(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        22u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -1905,6 +1969,86 @@ impl ::buffa::Message for Refusal {
                     );
                 }
             }
+            19u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::WorkspaceExists(ref mut existing),
+                ) = self.refusal
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.refusal = ::core::option::Option::Some(
+                        __buffa::oneof::refusal::Refusal::WorkspaceExists(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            20u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::NoSuchVersion(ref mut existing),
+                ) = self.refusal
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.refusal = ::core::option::Option::Some(
+                        __buffa::oneof::refusal::Refusal::NoSuchVersion(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            21u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::NotOwner(ref mut existing),
+                ) = self.refusal
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.refusal = ::core::option::Option::Some(
+                        __buffa::oneof::refusal::Refusal::NotOwner(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            22u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::OwnerTooLong(ref mut existing),
+                ) = self.refusal
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.refusal = ::core::option::Option::Some(
+                        __buffa::oneof::refusal::Refusal::OwnerTooLong(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1931,6 +2075,396 @@ pub mod refusal {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::refusal::Refusal;
+}
+/// A workspace made where there is one of that name already.
+#[derive(Clone, PartialEq, Default)]
+pub struct WorkspaceExists {
+    /// The workspace.
+    ///
+    /// Field 1: `name`
+    pub name: ::buffa::alloc::string::String,
+    /// Its owner; absent if it has none.
+    ///
+    /// Field 2: `owner`
+    pub owner: ::core::option::Option<::buffa::alloc::string::String>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for WorkspaceExists {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("WorkspaceExists")
+            .field("name", &self.name)
+            .field("owner", &self.owner)
+            .finish()
+    }
+}
+impl WorkspaceExists {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.WorkspaceExists";
+}
+impl WorkspaceExists {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::owner`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_owner(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.owner = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(WorkspaceExists);
+impl ::buffa::MessageName for WorkspaceExists {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "WorkspaceExists";
+    const FULL_NAME: &'static str = "urd.repo.v1.WorkspaceExists";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.WorkspaceExists";
+}
+impl ::buffa::Message for WorkspaceExists {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.name.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
+        }
+        if let Some(ref v) = self.owner {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.name.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.name, buf);
+        }
+        if let Some(ref v) = self.owner {
+            ::buffa::types::put_string_field(2u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.name, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.owner.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.name.clear();
+        self.owner = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for WorkspaceExists {
+    const PROTO_FQN: &'static str = "urd.repo.v1.WorkspaceExists";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// A version that the log of a workspace does not hold.
+#[derive(Clone, PartialEq, Default)]
+pub struct NoSuchVersion {
+    /// The workspace.
+    ///
+    /// Field 1: `name`
+    pub name: ::buffa::alloc::string::String,
+    /// The version asked for.
+    ///
+    /// Field 2: `version`
+    pub version: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for NoSuchVersion {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("NoSuchVersion")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .finish()
+    }
+}
+impl NoSuchVersion {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.NoSuchVersion";
+}
+::buffa::impl_default_instance!(NoSuchVersion);
+impl ::buffa::MessageName for NoSuchVersion {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "NoSuchVersion";
+    const FULL_NAME: &'static str = "urd.repo.v1.NoSuchVersion";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.NoSuchVersion";
+}
+impl ::buffa::Message for NoSuchVersion {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.name.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
+        }
+        if self.version != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.version) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.name.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.name, buf);
+        }
+        if self.version != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.version, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.name, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.version = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.name.clear();
+        self.version = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for NoSuchVersion {
+    const PROTO_FQN: &'static str = "urd.repo.v1.NoSuchVersion";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+/// A write of a workspace by another than its owner.
+#[derive(Clone, PartialEq, Default)]
+pub struct NotOwner {
+    /// The workspace.
+    ///
+    /// Field 1: `name`
+    pub name: ::buffa::alloc::string::String,
+    /// Its owner; absent for a workspace of no owner.
+    ///
+    /// Field 2: `owner`
+    pub owner: ::core::option::Option<::buffa::alloc::string::String>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for NotOwner {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("NotOwner")
+            .field("name", &self.name)
+            .field("owner", &self.owner)
+            .finish()
+    }
+}
+impl NotOwner {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.NotOwner";
+}
+impl NotOwner {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::owner`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_owner(
+        mut self,
+        value: impl Into<::buffa::alloc::string::String>,
+    ) -> Self {
+        self.owner = Some(value.into());
+        self
+    }
+}
+::buffa::impl_default_instance!(NotOwner);
+impl ::buffa::MessageName for NotOwner {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "NotOwner";
+    const FULL_NAME: &'static str = "urd.repo.v1.NotOwner";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.NotOwner";
+}
+impl ::buffa::Message for NotOwner {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.name.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.name) as u64;
+        }
+        if let Some(ref v) = self.owner {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.name.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.name, buf);
+        }
+        if let Some(ref v) = self.owner {
+            ::buffa::types::put_string_field(2u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.name, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(
+                    self.owner.get_or_insert_with(::buffa::alloc::string::String::new),
+                    buf,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.name.clear();
+        self.owner = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for NotOwner {
+    const PROTO_FQN: &'static str = "urd.repo.v1.NotOwner";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
 }
 /// More items in one call than a call may hold.
 #[derive(Clone, PartialEq, Default)]
@@ -7360,6 +7894,9 @@ impl ::buffa::Message for Damage {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::damage::Damage::LogEntry(x) => {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(x) as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -7449,6 +7986,9 @@ impl ::buffa::Message for Damage {
                         buf,
                     );
                     x.write_to(__cache, buf);
+                }
+                __buffa::oneof::damage::Damage::LogEntry(x) => {
+                    ::buffa::types::put_shared_bytes_field(13u32, x, buf);
                 }
             }
         }
@@ -7668,6 +8208,17 @@ impl ::buffa::Message for Damage {
                         ),
                     );
                 }
+            }
+            13u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.damage = ::core::option::Option::Some(
+                    __buffa::oneof::damage::Damage::LogEntry(
+                        ::buffa::types::decode_bytes(buf)?,
+                    ),
+                );
             }
             _ => {
                 self.__buffa_unknown_fields
@@ -14007,19 +14558,18 @@ pub mod __buffa {
                 MapConflict(
                     ::buffa::alloc::boxed::Box<super::super::super::MapConflict>,
                 ),
+                WorkspaceExists(
+                    ::buffa::alloc::boxed::Box<super::super::super::WorkspaceExists>,
+                ),
+                NoSuchVersion(
+                    ::buffa::alloc::boxed::Box<super::super::super::NoSuchVersion>,
+                ),
+                NotOwner(::buffa::alloc::boxed::Box<super::super::super::NotOwner>),
+                OwnerTooLong(
+                    ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
+                ),
             }
             impl ::buffa::Oneof for Refusal {}
-            impl From<super::super::super::TooManyItems> for Refusal {
-                fn from(v: super::super::super::TooManyItems) -> Self {
-                    Self::TooManyItems(::buffa::alloc::boxed::Box::new(v))
-                }
-            }
-            impl From<super::super::super::TooManyItems>
-            for ::core::option::Option<Refusal> {
-                fn from(v: super::super::super::TooManyItems) -> Self {
-                    Self::Some(Refusal::from(v))
-                }
-            }
             impl From<super::super::super::TooManyBytes> for Refusal {
                 fn from(v: super::super::super::TooManyBytes) -> Self {
                     Self::TooManyBytes(::buffa::alloc::boxed::Box::new(v))
@@ -14126,6 +14676,39 @@ pub mod __buffa {
             impl From<super::super::super::MapConflict>
             for ::core::option::Option<Refusal> {
                 fn from(v: super::super::super::MapConflict) -> Self {
+                    Self::Some(Refusal::from(v))
+                }
+            }
+            impl From<super::super::super::WorkspaceExists> for Refusal {
+                fn from(v: super::super::super::WorkspaceExists) -> Self {
+                    Self::WorkspaceExists(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::WorkspaceExists>
+            for ::core::option::Option<Refusal> {
+                fn from(v: super::super::super::WorkspaceExists) -> Self {
+                    Self::Some(Refusal::from(v))
+                }
+            }
+            impl From<super::super::super::NoSuchVersion> for Refusal {
+                fn from(v: super::super::super::NoSuchVersion) -> Self {
+                    Self::NoSuchVersion(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::NoSuchVersion>
+            for ::core::option::Option<Refusal> {
+                fn from(v: super::super::super::NoSuchVersion) -> Self {
+                    Self::Some(Refusal::from(v))
+                }
+            }
+            impl From<super::super::super::NotOwner> for Refusal {
+                fn from(v: super::super::super::NotOwner) -> Self {
+                    Self::NotOwner(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::NotOwner>
+            for ::core::option::Option<Refusal> {
+                fn from(v: super::super::super::NotOwner) -> Self {
                     Self::Some(Refusal::from(v))
                 }
             }
@@ -14508,6 +15091,7 @@ pub mod __buffa {
                 Directory(::buffa::alloc::vec::Vec<u8>),
                 MapKey(::buffa::alloc::vec::Vec<u8>),
                 Diff(::buffa::alloc::boxed::Box<super::super::super::DiffDamage>),
+                LogEntry(::buffa::alloc::vec::Vec<u8>),
             }
             impl ::buffa::Oneof for Damage {}
             impl From<super::super::super::StateError> for Damage {

@@ -29,7 +29,7 @@ use urd_derive::{
 use urd_engine::state::{StateError, StateProblem};
 use urd_engine::{
     ChangesetRefusal, Damage, Error, Failure, Moves, Oid, Ref, RefName, RefRules, Refusal, RepoApi,
-    SourceId, SourceName, Tag, Transport, TransportKind, Workspace,
+    SourceId, SourceName, Tag, Transport, TransportKind, Workspace, WorkspaceName,
 };
 use urd_env::RealEnv;
 use urd_meta::{InvalidTxn, MetaError, Part};
@@ -241,6 +241,7 @@ fn changeset_refusals() -> Vec<ChangesetRefusal> {
     whys
 }
 
+#[allow(clippy::too_many_lines, reason = "one refusal after another")]
 fn refusals() -> Vec<Refusal> {
     let mut refusals = vec![
         Refusal::TooManyItems {
@@ -304,6 +305,27 @@ fn refusals() -> Vec<Refusal> {
             mapped: changeset(18),
             given: changeset(19),
         },
+        Refusal::WorkspaceExists {
+            name: WorkspaceName::new("work").unwrap(),
+            owner: Some("ada".to_owned()),
+        },
+        Refusal::WorkspaceExists {
+            name: WorkspaceName::default_workspace(),
+            owner: None,
+        },
+        Refusal::NoSuchVersion {
+            name: WorkspaceName::new("work").unwrap(),
+            version: 41,
+        },
+        Refusal::NotOwner {
+            name: WorkspaceName::new("work").unwrap(),
+            owner: Some("ada".to_owned()),
+        },
+        Refusal::NotOwner {
+            name: WorkspaceName::default_workspace(),
+            owner: None,
+        },
+        Refusal::OwnerTooLong { len: 300, max: 255 },
     ];
     refusals.extend(
         objects()
@@ -561,6 +583,7 @@ fn damages() -> Vec<Damage> {
         Damage::NameKey { key: b"n".to_vec() },
         Damage::Directory { key: b"d".to_vec() },
         Damage::MapKey { key: b"m".to_vec() },
+        Damage::LogEntry { key: b"l".to_vec() },
     ];
     damages.extend(state_problems().into_iter().map(|problem| {
         Damage::State(StateError {

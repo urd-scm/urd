@@ -49,6 +49,8 @@ pub(crate) struct Repos<E: Env, A> {
     watches_ended: AtomicBool,
     /// Opens the engine over a store.
     engine: fn(E, Local<E>) -> Opening<A>,
+    /// The engine given, acting for a user.
+    acting: fn(&A, &str) -> A,
 }
 
 /// A repository held open.
@@ -78,8 +80,13 @@ pub(crate) enum OpenFailure {
 
 impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
     /// The repositories of the data folder `dir`, none open yet, whose engines `engine`
-    /// opens.
-    pub(crate) fn new(env: E, dir: &Path, engine: fn(E, Local<E>) -> Opening<A>) -> Self {
+    /// opens, and `acting` gives acting for a caller.
+    pub(crate) fn new(
+        env: E,
+        dir: &Path,
+        engine: fn(E, Local<E>) -> Opening<A>,
+        acting: fn(&A, &str) -> A,
+    ) -> Self {
         Self {
             env,
             dir: dir.to_path_buf(),
@@ -88,7 +95,14 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             stopping: AtomicBool::new(false),
             watches_ended: AtomicBool::new(false),
             engine,
+            acting,
         }
+    }
+
+    /// The repository `name`, if it is open, acting for `user`.
+    pub(crate) fn get_for(&self, name: &str, user: &str) -> Option<Arc<A>> {
+        self.get(name)
+            .map(|engine| Arc::new((self.acting)(&engine, user)))
     }
 
     /// The repository `name`, if it is open.
@@ -232,6 +246,13 @@ impl<E: Env, A: RepoApi + 'static> Resolve for Resolver<E, A> {
 
     fn resolve(&self, name: &str) -> Option<Arc<A>> {
         self.0.get(name)
+    }
+
+    fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<A>> {
+        match extensions.get::<urd_auth::Caller>() {
+            Some(caller) => self.0.get_for(name, &caller.user),
+            None => self.0.get(name),
+        }
     }
 
     fn objects(&self, name: &str) -> Option<ObjectStore> {

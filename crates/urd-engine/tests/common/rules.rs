@@ -9,10 +9,10 @@ use urd_derive::{
     StoredRecords, alias_key, content_info, decode_alias, derived, info_key,
 };
 use urd_engine::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, LOG_PREFIX, MAP_PREFIX, Move, NAME_END,
+    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, LOG_PREFIX, MAP_PREFIX, Move, NAME_END, OWNER_PREFIX,
     REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause, RefMove, SOURCE_PREFIX, TAG_DIR_PREFIX,
-    TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration, decode_head, decode_mapped, decode_ref,
-    decode_tag,
+    TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration, decode_mapped, decode_ref, decode_tag,
+    decode_workspace,
 };
 use urd_engine::{Moves, Oid, RefName, RefRules, Tag};
 use urd_meta::{APPEND_SUFFIX_LEN, Entry, KeyRange, MetaBackend, MetaError};
@@ -72,6 +72,10 @@ impl From<DeriveError> for Problem {
 pub struct State {
     /// Each workspace by name: its head and its version.
     pub workspaces: BTreeMap<String, (Option<ChangesetId>, u64)>,
+    /// The owner of each workspace that has one, by name.
+    pub owners: BTreeMap<String, String>,
+    /// The notes that a workspace is an owner's: the owner and the workspace.
+    pub notes: BTreeSet<(String, String)>,
     /// The log of each workspace by name: the revision of each entry, and the entry.
     pub logs: BTreeMap<String, Vec<(u64, Move)>>,
     /// The changesets of the index.
@@ -138,8 +142,22 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
             }
             format = true;
         } else if let Some(name) = key.strip_prefix(WORKSPACE_PREFIX) {
-            let head = decode_head(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
-            state.workspaces.insert(text(name)?, (head, entry.version));
+            let record = decode_workspace(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
+            let name = text(name)?;
+            if let Some(user) = record.owner {
+                state.owners.insert(name.clone(), user);
+            }
+            state.workspaces.insert(name, (record.head, entry.version));
+        } else if let Some(rest) = key.strip_prefix(OWNER_PREFIX) {
+            empty(&shown, &entry.value)?;
+            let (&len, rest) = rest
+                .split_first()
+                .ok_or_else(|| broken(format!("{shown}: no owner")))?;
+            if rest.len() <= usize::from(len) {
+                return Err(broken(format!("{shown}: an owner and no workspace")));
+            }
+            let (user, name) = rest.split_at(usize::from(len));
+            state.notes.insert((text(user)?, text(name)?));
         } else if let Some(rest) = key.strip_prefix(LOG_PREFIX) {
             let split = rest
                 .len()
@@ -245,49 +263,99 @@ fn read_named(state: &mut State, key: &[u8], entry: &Entry) -> Result<bool, Prob
     Ok(true)
 }
 
-/// Checks the logs of `state`: each a chain that starts with no head and ends at its
-/// workspace's head, whose last entry was written by the transaction that wrote the head.
-/// Gives every changeset a head or a log names.
+/// Checks the logs of `state`. Each is a chain of lives of a workspace: a life starts with
+/// an entry that names no version before it and has no head before it, each entry after
+/// it names the one before and starts at its head, and it ends with a deletion, or at its
+/// workspace, whose head is that of its last entry, written by the same transaction. A log
+/// whose last life ended has no workspace; every workspace has a log. And every workspace's
+/// owner has a note of it, every note a workspace of that owner. Gives every changeset a
+/// head or a log names.
 pub fn check_logs(state: &State) -> Result<BTreeSet<ChangesetId>, String> {
     let mut named = BTreeSet::new();
-    for (name, (head, version)) in &state.workspaces {
-        let log = state
-            .logs
-            .get(name)
-            .ok_or_else(|| format!("workspace {name} has no log"))?;
+    for (name, log) in &state.logs {
         let mut at = None;
+        let mut last = None;
         for (revision, moved) in log {
+            let first = moved.previous.is_none() && moved.before.is_none();
+            if first && last.is_some() {
+                return Err(format!(
+                    "the log of {name} starts again at {revision}, while its workspace lives"
+                ));
+            }
+            if !first && last.is_none() && moved.previous.is_some() {
+                return Err(format!(
+                    "the log of {name} names a version before {revision}, of a workspace not \
+                     there"
+                ));
+            }
             if moved.before != at {
                 return Err(format!(
                     "the log of {name} breaks at {revision}: from {:?}, after {at:?}",
                     moved.before
                 ));
             }
-            if moved.cause == Cause::Made && name != "default" {
-                return Err(format!("workspace {name} made as the first"));
+            if moved.previous.is_some() && moved.previous != last {
+                return Err(format!(
+                    "the log of {name} at {revision} names version {:?} before it, and it \
+                     is {last:?}",
+                    moved.previous
+                ));
             }
-            at = moved.after;
+            if let Cause::Restored { version } = moved.cause {
+                let restored = log
+                    .iter()
+                    .find(|(r, _)| *r == version)
+                    .ok_or_else(|| format!("the log of {name} restores {version}, not in it"))?;
+                if restored.1.after != moved.after {
+                    return Err(format!(
+                        "the log of {name} restores {version} to {:?}, which was at {:?}",
+                        moved.after, restored.1.after
+                    ));
+                }
+            }
             named.extend(moved.after);
+            if moved.cause == Cause::Deleted {
+                (at, last) = (None, None);
+            } else {
+                (at, last) = (moved.after, Some(*revision));
+            }
         }
-        if at != *head {
-            return Err(format!(
-                "the log of {name} ends at {at:?}, its head is {head:?}"
-            ));
+        match (state.workspaces.get(name), last) {
+            (None, None) => {}
+            (None, Some(_)) => return Err(format!("the log of {name} lives, its workspace not")),
+            (Some(_), None) => {
+                return Err(format!("workspace {name} lives, its log ended"));
+            }
+            (Some((head, version)), Some(last)) => {
+                if at != *head {
+                    return Err(format!(
+                        "the log of {name} ends at {at:?}, its head is {head:?}"
+                    ));
+                }
+                if last != *version {
+                    return Err(format!(
+                        "the head of {name} is of version {version}, its last move of {last}"
+                    ));
+                }
+            }
         }
-        let last = log.last().map(|(revision, _)| *revision);
-        if last != Some(*version) {
-            return Err(format!(
-                "the head of {name} is of version {version}, its last move of {last:?}"
-            ));
+    }
+    for (name, (head, _)) in &state.workspaces {
+        if !state.logs.contains_key(name) {
+            return Err(format!("workspace {name} has no log"));
         }
         named.extend(*head);
     }
-    if let Some(name) = state
-        .logs
-        .keys()
-        .find(|n| !state.workspaces.contains_key(*n))
-    {
-        return Err(format!("a log of {name}, which is no workspace"));
+    let noted: BTreeSet<_> = state
+        .owners
+        .iter()
+        .map(|(name, owner)| (owner.clone(), name.clone()))
+        .collect();
+    if noted != state.notes {
+        return Err(format!(
+            "the owners of the workspaces {noted:?} are not those noted {:?}",
+            state.notes
+        ));
     }
     Ok(named)
 }
@@ -367,7 +435,6 @@ pub async fn check_refs<O: ObjectBackend>(
                 }
             }
             at = Some(moved.after);
-            named.extend(moved.before);
             named.insert(moved.after);
         }
         if at != Some(head) {

@@ -162,7 +162,14 @@ fn commands_through_a_daemon_answer_as_straight_from_the_server() {
             &env,
             &root,
             &off,
-            &["clone", "--materialized", &server.url(), "d"],
+            &[
+                "clone",
+                "--materialized",
+                "--ref",
+                "main",
+                &server.url(),
+                "d",
+            ],
         )
         .await;
         let held = daemon.view.refs(&origin(&server), "mono");
@@ -171,7 +178,14 @@ fn commands_through_a_daemon_answer_as_straight_from_the_server() {
             &env,
             &root,
             &through,
-            &["clone", "--materialized", &server.url(), "n"],
+            &[
+                "clone",
+                "--materialized",
+                "--ref",
+                "main",
+                &server.url(),
+                "n",
+            ],
         )
         .await;
         let (d, n) = (root.join("d"), root.join("n"));
@@ -198,7 +212,8 @@ fn commands_through_a_daemon_answer_as_straight_from_the_server() {
         let main = knows_main(&daemon.view, &server, None).await;
         assert!(daemon.view.holds(&origin(&server), main.head.hash()).await);
 
-        // A move on the server reaches the daemon, and a sync through it moves the files.
+        // Both clones follow `main`: a commit in one moves it on the server, the move
+        // reaches the daemon, and a sync through it moves the other's files.
         write(&env, &d.join("dir1/new.txt"), b"a new file\n").await;
         ok(&env, &d, &off, &["commit", "-m", "a new file"]).await;
         let moved = server

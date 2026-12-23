@@ -1,34 +1,40 @@
-//! `urd clone --materialized URL [DIR]`: a working copy of a repository on a server, with
-//! the files of the head of a ref (`main` unless `--ref` names another).
+//! `urd clone --materialized URL [DIR]`: a working copy of a repository on a server, in a
+//! workspace of the user's own made at the head of `main`, with its files.
+//!
+//! The workspace is named `<user>-<folder>`, the user the server takes the token for, the
+//! folder the last name of the working copy's top; numbered (`-2`, `-3`, …) if a workspace
+//! has the name. `--workspace NAME` follows a workspace that is there instead, and
+//! `--ref NAME` follows a ref, whose commits move it forward on the server.
 //!
 //! It makes the directory, which must be missing or empty (`not-empty` otherwise), then
 //! `.urd` in it: the store, as the cache of what is read from the server; the
 //! configuration, which names the URL as the remote `origin` and makes it the repository's
-//! server; and the checkout, which follows the ref. Then it does what `urd sync` does: the
-//! tree of the ref's head fetched into the cache, every file written. Every command in the
-//! working copy then works through the server.
+//! server; and the checkout, which follows the workspace or the ref. Then it does what
+//! `urd sync` does: the tree of the head fetched into the cache, every file written. Every
+//! command in the working copy then works through the server.
 //!
 //! A clone that stopped once `.urd` was made is finished by `urd sync` in the working copy.
 //! A clone of a repository with no such ref is a working copy with no file, at no
 //! changeset; its first commit makes the ref.
 //!
 //! The answer is the document `urd.clone.v1`: the URL, the top of the working copy, the
-//! ref, the changeset it is at, and the files written.
+//! ref or the workspace it follows, the changeset it is at, and the files written.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 
 use serde::Serialize;
-use urd_engine::{Engine, RefName};
+use urd_engine::{Engine, RefName, RepoApi};
 use urd_env::{Env, Fs};
 use urd_local::Local;
 
-use crate::checkout::{self, Checkout};
+use crate::checkout::{self, Checkout, Follows};
 use crate::cli::CloneArgs;
 use crate::commands::init::make_dirs;
 use crate::commands::remote::write_remotes;
-use crate::commands::sync;
+use crate::commands::sync::{self, no_such_workspace};
+use crate::commands::ws::personal;
 use crate::config::Remotes;
 use crate::context::Context;
 use crate::failure::{Details, Failure};
@@ -50,8 +56,12 @@ pub struct Cloned {
     /// The top of the working copy: an absolute path.
     #[serde(serialize_with = "crate::failure::path_text")]
     pub top: PathBuf,
-    /// The ref it follows.
-    pub reference: String,
+    /// The ref it follows, if it follows one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The workspace it follows, if it follows one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     /// The changeset it is at, if any.
     pub at: Option<String>,
     /// The files written.
@@ -64,25 +74,33 @@ impl Document for Cloned {
 
 impl Answer for Cloned {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
-        match &self.at {
-            Some(at) => writeln!(
+        let (url, top) = (&self.url, self.top.display());
+        match (&self.reference, &self.workspace, &self.at) {
+            (Some(reference), _, Some(at)) => writeln!(
                 out,
-                "cloned {} into {}: {} at {at}, {} files",
-                self.url,
-                self.top.display(),
-                self.reference,
+                "cloned {url} into {top}: {reference} at {at}, {} files",
                 self.written
             ),
-            None => writeln!(
+            (Some(reference), _, None) => {
+                writeln!(out, "cloned {url} into {top}: it has no {reference} yet")
+            }
+            (None, workspace, Some(at)) => writeln!(
                 out,
-                "cloned {} into {}: it has no {} yet",
-                self.url,
-                self.top.display(),
-                self.reference
+                "cloned {url} into {top}: workspace {} at {at}, {} files",
+                workspace.as_deref().unwrap_or_default(),
+                self.written
+            ),
+            (None, workspace, None) => writeln!(
+                out,
+                "cloned {url} into {top}: workspace {}, with no changeset yet",
+                workspace.as_deref().unwrap_or_default()
             ),
         }
     }
 }
+
+/// The ref whose head a workspace of the user's own starts at.
+const MAIN: &str = "main";
 
 /// Runs `urd clone`, a line of progress on `err` at a terminal.
 ///
@@ -98,22 +116,15 @@ pub async fn run<E: Env>(
 ) -> Result<Cloned, Failure> {
     if !args.materialized {
         return Err(usage(
-            "a clone writes the files of a ref: say so with --materialized, the only kind of \
-             clone there is",
+            "a clone writes the files of its head: say so with --materialized, the only kind \
+             of clone there is",
             "missing-argument",
             "--materialized",
             None,
         ));
     }
     let url = RepoUrl::parse(&args.url)?;
-    let reference = RefName::new(args.reference.as_str()).map_err(|error| {
-        usage(
-            &format!("{:?} is not a ref's name: {error}", args.reference),
-            "invalid-value",
-            "--ref",
-            Some(args.reference.clone()),
-        )
-    })?;
+    let reference = reference_of(args)?;
     let dir = args
         .dir
         .clone()
@@ -138,10 +149,12 @@ pub async fn run<E: Env>(
             Details::NotEmpty { dir: top },
         ));
     }
+    let fallback = context.identity().await.ok().map(|person| person.name);
+    let follows = follows(&clients.0, &location, args, reference, fallback).await?;
     let (fs, made) = (env.fs().clone(), location.clone());
     env.blocking(move || make_dirs(&fs, &made)).await?;
     let local = make_store(&env, &location).await?;
-    let made = prepare(&env, &location, &url, &reference).await;
+    let made = prepare(&env, &location, &url, &follows).await;
     if let Err(failure) = made {
         repo::close_local(&local, &location, context).await;
         return Err(failure);
@@ -152,7 +165,7 @@ pub async fn run<E: Env>(
         url.to_string(),
         clients,
         local.clone(),
-        Checkout::new(reference.clone()),
+        Checkout::new(follows.clone()),
     );
     let mut warnings = Vec::new();
     let terminal = context.stderr_is_terminal();
@@ -185,10 +198,69 @@ pub async fn run<E: Env>(
     Ok(Cloned {
         url: url.to_string(),
         top,
-        reference: reference.to_string(),
+        reference: follows.reference().map(ToString::to_string),
+        workspace: follows.workspace().map(ToString::to_string),
         at: synced.to,
         written: synced.written,
     })
+}
+
+/// The ref `--ref` names, if it names one.
+///
+/// # Errors
+///
+/// `usage` for a name that is not a ref's.
+fn reference_of(args: &CloneArgs) -> Result<Option<RefName>, Failure> {
+    let Some(text) = args.reference.as_deref() else {
+        return Ok(None);
+    };
+    RefName::new(text).map(Some).map_err(|error| {
+        usage(
+            &format!("{text:?} is not a ref's name: {error}"),
+            "invalid-value",
+            "--ref",
+            Some(text.to_owned()),
+        )
+    })
+}
+
+/// What the working copy at `location`, cloned as `args` says through `client`, follows:
+/// the ref `reference` if given; the workspace `--workspace` names, which must be there;
+/// else a workspace of the user's own made at the head of `main`, the user the server takes
+/// the token for, or `fallback`.
+///
+/// # Errors
+///
+/// `no-such-workspace`; the failures of the server.
+async fn follows(
+    client: &urd_rpc::RemoteClient,
+    location: &Location,
+    args: &CloneArgs,
+    reference: Option<RefName>,
+    fallback: Option<String>,
+) -> Result<Follows, Failure> {
+    let failed = |error: &urd_engine::Error| repo::engine_failure(error, location);
+    if let Some(reference) = reference {
+        return Ok(Follows::Ref(reference));
+    }
+    if let Some(name) = &args.workspace {
+        client
+            .workspace(name)
+            .await
+            .map_err(|e| failed(&e))?
+            .ok_or_else(|| no_such_workspace(name))?;
+        return Ok(Follows::Workspace(name.clone()));
+    }
+    let base = match RefName::new(MAIN) {
+        Ok(main) => client
+            .reference(&main)
+            .await
+            .map_err(|e| failed(&e))?
+            .map(|found| found.head),
+        Err(_) => None,
+    };
+    let (name, _) = personal(client, location, fallback, base, false).await?;
+    Ok(Follows::Workspace(name))
 }
 
 /// Makes the store of the working copy at `location`, with the engine's state in it, so
@@ -208,14 +280,14 @@ async fn make_store<E: Env>(env: &E, location: &Location) -> Result<Local<E>, Fa
 }
 
 /// Writes the configuration of the working copy at `location`, whose server is `url`, and
-/// its checkout, which follows `reference`.
+/// its checkout, which follows `follows`.
 async fn prepare<E: Env>(
     env: &E,
     location: &Location,
     url: &RepoUrl,
-    reference: &RefName,
+    follows: &Follows,
 ) -> Result<(), Failure> {
-    checkout::write(env, location, &Checkout::new(reference.clone())).await?;
+    checkout::write(env, location, &Checkout::new(follows.clone())).await?;
     let remotes = Remotes {
         remotes: BTreeMap::from([(ORIGIN.to_owned(), url.to_string())]),
         server: Some(ORIGIN.to_owned()),
