@@ -7,6 +7,7 @@ use std::path::Path;
 use urd_cli::Exit;
 
 use crate::common::{ok, on_loopback, person, urd, urd_in};
+use crate::node::{Daemon, knows_main};
 use crate::support::git;
 use crate::support::{Ran, mkdir};
 
@@ -52,6 +53,17 @@ fn lines(source: &Path, first: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn each_command_gives_the_same_output_on_a_repository_once_published_and_in_a_clone() {
+    same_output(false);
+}
+
+#[test]
+fn each_command_gives_the_same_output_in_a_clone_through_the_daemon_of_the_machine() {
+    same_output(true);
+}
+
+/// Runs each line on a repository, once published, and in a clone; the clone's commands
+/// through a daemon of the machine if `through_daemon`.
+fn same_output(through_daemon: bool) {
     if !git::available() {
         return;
     }
@@ -95,6 +107,14 @@ fn each_command_gives_the_same_output_on_a_repository_once_published_and_in_a_cl
             assert_eq!(&after, before, "urd {line:?} once published");
         }
 
+        let node_dir = root.join("node");
+        let daemon = if through_daemon {
+            Some(Daemon::start(&env, &node_dir).await)
+        } else {
+            None
+        };
+        let mut vars = vars;
+        vars.insert("URD_NODE_DIR".to_owned(), node_dir.into_os_string());
         ok(
             &env,
             &root,
@@ -107,6 +127,10 @@ fn each_command_gives_the_same_output_on_a_repository_once_published_and_in_a_cl
             let args: Vec<&str> = line.iter().map(String::as_str).collect();
             let after = urd(&env, &b, &vars, &args).await;
             assert_eq!(&after, before, "urd {line:?} in a clone");
+        }
+        if let Some(daemon) = daemon {
+            knows_main(&daemon.view, &server, None).await;
+            daemon.stop().await;
         }
         server.stop().await;
     });

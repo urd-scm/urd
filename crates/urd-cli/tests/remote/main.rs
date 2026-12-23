@@ -14,6 +14,8 @@ mod common;
 mod exit;
 mod guards;
 mod interrupted;
+mod node;
+mod node_speed;
 mod same;
 mod server;
 mod speed;
