@@ -19,6 +19,7 @@
 //! ([`Remote::take_fetched`]).
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use urd_engine::{
@@ -29,7 +30,7 @@ use urd_engine::{
 };
 use urd_env::Env;
 use urd_local::Local;
-use urd_rpc::{ObjectsClient, ObjectsError, RemoteClient};
+use urd_rpc::{FetchProgress, ObjectsClient, ObjectsError, RemoteClient, Trees};
 use urd_store::{ObjectBackend, StoreError};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
@@ -40,6 +41,7 @@ use urd_types::shard::Fetch;
 use urd_types::tree::{self, Entry};
 
 use crate::checkout::{self, Checkout};
+use crate::node::Route;
 use crate::repository::Location;
 
 /// The prefix of the records of the cache that hold the root tree of a changeset: the
@@ -82,6 +84,8 @@ struct Inner<E: Env> {
     url: String,
     client: RemoteClient,
     objects: ObjectsClient,
+    /// The way through the daemon of the machine, if one runs: for the reads and the fetches.
+    node: Option<Route>,
     cache: Local<E>,
     checkout: Mutex<Checkout>,
     fetched: Mutex<Fetched>,
@@ -138,12 +142,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl<E: Env> Remote<E> {
     /// The repository at `url` through `client`, for the working copy at `location`, whose
-    /// checkout is `checkout` and whose cache is `cache`.
+    /// checkout is `checkout` and whose cache is `cache`; its reads and fetches through the
+    /// daemon of the machine first, if `node` is the way to it ([`crate::node`]).
     pub fn new(
         env: E,
         location: Location,
         url: String,
-        client: RemoteClient,
+        (client, node): (RemoteClient, Option<Route>),
         cache: Local<E>,
         checkout: Checkout,
     ) -> Self {
@@ -155,6 +160,7 @@ impl<E: Env> Remote<E> {
                 url,
                 client,
                 objects,
+                node,
                 cache,
                 checkout: Mutex::new(checkout),
                 fetched: Mutex::new(Fetched::default()),
@@ -176,6 +182,53 @@ impl<E: Env> Remote<E> {
     /// The client of the repository's objects.
     pub fn objects(&self) -> &ObjectsClient {
         &self.inner.objects
+    }
+
+    /// The way through the daemon of the machine, while the daemon is to be asked.
+    fn route(&self) -> Option<&Route> {
+        self.inner.node.as_ref().filter(|route| route.up())
+    }
+
+    /// The answer of `call`, made through the daemon of the machine if one is on the way;
+    /// made straight to the server if none is, or if the daemon failed it.
+    async fn read<T, F, Fut>(&self, call: F) -> Result<T, Error>
+    where
+        F: Fn(RemoteClient) -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        if let Some(route) = self.route() {
+            match call(route.client.clone()).await {
+                Err(error) if route.failed(&error) => {}
+                answer => return answer,
+            }
+        }
+        call(self.inner.client.clone()).await
+    }
+
+    /// Fetches the trees under `root`, with their contents, into the cache: through the
+    /// daemon of the machine if one is on the way, then straight from the server for what is
+    /// left if the daemon failed. Counts what it fetched in `progress`.
+    ///
+    /// # Errors
+    ///
+    /// The fetch's, from the server.
+    pub async fn fetch(&self, root: TreeId, progress: &FetchProgress) -> Result<(), ObjectsError> {
+        let cache = &self.inner.cache;
+        if let Some(route) = self.route() {
+            match route
+                .objects
+                .fetch_with_progress(root, cache, Trees::Auto, progress)
+                .await
+            {
+                Err(error) if route.failed_objects(&error) => {}
+                fetched => return fetched.map(drop),
+            }
+        }
+        self.inner
+            .objects
+            .fetch_with_progress(root, cache, Trees::Auto, progress)
+            .await
+            .map(drop)
     }
 
     /// The objects of the repository's trees, read through the cache, for a reader of
@@ -249,14 +302,27 @@ impl<E: Env> Remote<E> {
         if let Some((_, bytes)) = self.cached(id).await? {
             return Ok(Some(bytes));
         }
-        let mut answer = self
-            .inner
-            .objects
-            .get(&[id])
+        if let Some(route) = self.route() {
+            match self.get(&route.objects, id).await {
+                Err(error) if route.failed_objects(&error) => {}
+                found => return found.map_err(objects_failure),
+            }
+        }
+        self.get(&self.inner.objects, id)
             .await
-            .map_err(objects_failure)?;
+            .map_err(objects_failure)
+    }
+
+    /// The bytes of the object `id`, asked of `objects`, kept to write to the cache with
+    /// what else came; `None` if the server lacks it.
+    async fn get(
+        &self,
+        objects: &ObjectsClient,
+        id: Hash,
+    ) -> Result<Option<Vec<u8>>, ObjectsError> {
+        let mut answer = objects.get(&[id]).await?;
         let mut found = None;
-        while let Some(part) = answer.next().await.map_err(objects_failure)? {
+        while let Some(part) = answer.next().await? {
             for object in part.objects {
                 if object.id == id {
                     found = Some(object.bytes.clone());
@@ -280,7 +346,9 @@ impl<E: Env> Remote<E> {
         {
             return Ok(TreeId::from_hash(Hash::from_bytes(bytes)));
         }
-        let tree = self.inner.client.root_tree(at).await?;
+        let tree = self
+            .read(|client| async move { client.root_tree(at).await })
+            .await?;
         self.keep_record(key, tree.hash().as_bytes().to_vec());
         Ok(tree)
     }
@@ -482,7 +550,9 @@ impl<E: Env> RepoApi for Remote<E> {
         if let Some((ObjectType::Content, bytes)) = self.cached(id.hash()).await? {
             return Ok(Some(bytes));
         }
-        let read = self.inner.client.read_content(id).await?;
+        let read = self
+            .read(|client| async move { client.read_content(id).await })
+            .await?;
         if let Some(bytes) = &read
             && ObjectType::Content.hash(bytes) == id.hash()
         {
@@ -556,11 +626,13 @@ impl<E: Env> RepoApi for Remote<E> {
     }
 
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
-        self.inner.client.reference(name).await
+        self.read(|client| async move { client.reference(name).await })
+            .await
     }
 
     async fn refs(&self, after: Option<&RefName>, limit: usize) -> Result<RefsPage, Error> {
-        self.inner.client.refs(after, limit).await
+        self.read(|client| async move { client.refs(after, limit).await })
+            .await
     }
 
     async fn make_ref(
@@ -639,7 +711,11 @@ impl<E: Env> RepoApi for Remote<E> {
         if missing.is_empty() {
             return Ok(found);
         }
-        let mut asked = self.inner.client.changesets(&missing).await?.into_iter();
+        let missing = &missing;
+        let mut asked = self
+            .read(|client| async move { client.changesets(missing).await })
+            .await?
+            .into_iter();
         for (id, slot) in ids.iter().zip(found.iter_mut()) {
             if slot.is_some() {
                 continue;

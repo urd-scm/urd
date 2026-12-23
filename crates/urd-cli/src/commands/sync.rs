@@ -20,7 +20,7 @@ use std::io;
 use serde::Serialize;
 use urd_engine::{Error, Moves, RefRules, RepoApi};
 use urd_env::Env;
-use urd_rpc::{FetchProgress, Trees};
+use urd_rpc::FetchProgress;
 use urd_types::id::ChangesetId;
 
 use crate::checkout::Checkout;
@@ -231,9 +231,7 @@ pub async fn move_to<E: Env>(
     let failed = |error: Error| engine_failure(&error, location);
     let root = remote.root_tree(target).await.map_err(failed)?;
     let progress = FetchProgress::default();
-    let fetch = remote
-        .objects()
-        .fetch_with_progress(root, remote.cache(), Trees::Auto, &progress);
+    let fetch = remote.fetch(root, &progress);
     let describe = || {
         format!(
             "fetched {} objects, {}",

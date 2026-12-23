@@ -18,8 +18,9 @@ jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `rt-multi-thread` for the import and the export, `macros` for the select of an import
-# and its progress, `sync` for the channel of its progress, `time` for its clock.
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+# and its progress, `sync` for the channel of its progress, `time` for its clock, `signal`
+# for the stop of `urd node`.
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 toml.workspace = true
 # The tokens a remote repository's commands send.
 urd-auth = { path = "../urd-auth" }
@@ -32,6 +33,8 @@ urd-git = { path = "../urd-git" }
 urd-import = { path = "../urd-import" }
 urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
+# The daemon of the machine: `urd node`, and the reads and fetches through it.
+urd-node = { path = "../urd-node" }
 # The client of a repository on a server.
 urd-rpc = { path = "../urd-rpc" }
 # The objects a remote repository's cache keeps.
