@@ -21,6 +21,8 @@ serde_json.workspace = true
 # and its progress, `sync` for the channel of its progress, `time` for its clock.
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 toml.workspace = true
+# The tokens a remote repository's commands send.
+urd-auth = { path = "../urd-auth" }
 urd-derive = { path = "../urd-derive" }
 urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true
@@ -30,6 +32,10 @@ urd-git = { path = "../urd-git" }
 urd-import = { path = "../urd-import" }
 urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
+# The client of a repository on a server.
+urd-rpc = { path = "../urd-rpc" }
+# The objects a remote repository's cache keeps.
+urd-store.workspace = true
 urd-text = { path = "../urd-text" }
 urd-types.workspace = true
 # Revisions resolved and diffs, as the server shows them too.
@@ -43,12 +49,8 @@ axum.workspace = true
 base64.workspace = true
 proptest.workspace = true
 tower = { workspace = true, features = ["util"] }
-# The tokens a server mints, which the commands of a remote repository send.
-urd-auth = { path = "../urd-auth" }
 urd-env = { workspace = true, features = ["sim"] }
 urd-graph = { path = "../urd-graph" }
-urd-rpc = { path = "../urd-rpc" }
-urd-store.workspace = true
 # A server of repositories in the test's process, to publish to and clone from.
 urdd = { path = "../urdd" }
 

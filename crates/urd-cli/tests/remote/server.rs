@@ -20,11 +20,11 @@ use urd_rpc::RemoteClient;
 use urdd::{Config, Options, Server, admin, folder, tokens};
 
 /// The repository every test publishes to and clones from.
-pub const REPO: &str = "mono";
+pub(crate) const REPO: &str = "mono";
 
 /// A data folder of one repository, [`REPO`], made at `dir` on `env`'s disk; a folder
 /// there already is taken as it is.
-pub async fn data_folder<E: Env>(env: &E, dir: &Path) {
+pub(crate) async fn data_folder<E: Env>(env: &E, dir: &Path) {
     match folder::init(env, dir, &Config::default()).await {
         Ok(()) | Err(urdd::FolderError::Exists { .. }) => {}
         Err(error) => panic!("can't make the data folder: {error}"),
@@ -36,7 +36,7 @@ pub async fn data_folder<E: Env>(env: &E, dir: &Path) {
 }
 
 /// A token of the data folder at `dir`, for `op` on every repository, for a day.
-pub async fn token<E: Env>(env: &E, dir: &Path, op: Op) -> Token {
+pub(crate) async fn token<E: Env>(env: &E, dir: &Path, op: Op) -> Token {
     tokens::mint(env, dir, "ada", &Repos::All, op, Duration::from_hours(24))
         .await
         .unwrap()
@@ -44,15 +44,15 @@ pub async fn token<E: Env>(env: &E, dir: &Path, op: Op) -> Token {
 
 /// A server of a data folder on the loopback of the real network, until it is stopped or
 /// dropped.
-pub struct Running {
+pub(crate) struct Running {
     /// The port it serves on.
-    pub port: u16,
+    pub(crate) port: u16,
     /// The data folder.
-    pub dir: PathBuf,
+    pub(crate) dir: PathBuf,
     /// A token that writes every repository.
-    pub write: Token,
+    pub(crate) write: Token,
     /// A token that only reads.
-    pub read: Token,
+    pub(crate) read: Token,
     stop: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<Result<(), urdd::ServeError>>>,
 }
@@ -60,7 +60,7 @@ pub struct Running {
 impl Running {
     /// Makes a data folder of [`REPO`] in `dir`, and serves it on free ports of the loopback.
     /// Runs on the current runtime, which must be able to run it while the test waits.
-    pub async fn start(dir: &Path) -> Self {
+    pub(crate) async fn start(dir: &Path) -> Self {
         let env = RealEnv::new();
         data_folder(&env, dir).await;
         let write = token(&env, dir, Op::Write).await;
@@ -86,19 +86,19 @@ impl Running {
     }
 
     /// The URL of [`REPO`].
-    pub fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("http://127.0.0.1:{}/{REPO}", self.port)
     }
 
     /// A client of [`REPO`], with the token that writes.
-    pub fn client(&self) -> RemoteClient {
+    pub(crate) fn client(&self) -> RemoteClient {
         RemoteClient::new(&RealEnv::new(), &self.url())
             .unwrap()
             .with_token(&self.write)
     }
 
     /// Stops the server, and waits for its stop to end.
-    pub async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         self.stop.take().unwrap().send(()).ok();
         self.task.take().unwrap().await.unwrap().unwrap();
     }
@@ -113,26 +113,26 @@ impl Drop for Running {
 }
 
 /// The name of the server's host in a simulation.
-pub const HOST: &str = "server";
+pub(crate) const HOST: &str = "server";
 
 /// The port the server serves on in a simulation.
-pub const PORT: u16 = 7700;
+pub(crate) const PORT: u16 = 7700;
 
 /// The port of its admin service in a simulation.
-pub const ADMIN_PORT: u16 = 7701;
+pub(crate) const ADMIN_PORT: u16 = 7701;
 
 /// The URL of [`REPO`] in a simulation.
-pub fn sim_url() -> String {
+pub(crate) fn sim_url() -> String {
     format!("http://{HOST}:{PORT}/{REPO}")
 }
 
 /// What the server's host of a simulation shares with the test: the tokens it minted.
 #[derive(Clone, Default)]
-pub struct Minted(Arc<Mutex<Option<(Token, Token)>>>);
+pub(crate) struct Minted(Arc<Mutex<Option<(Token, Token)>>>);
 
 impl Minted {
     /// The tokens that write and that read, once the server minted them.
-    pub async fn wait(&self) -> (Token, Token) {
+    pub(crate) async fn wait(&self) -> (Token, Token) {
         loop {
             if let Some(tokens) = self.0.lock().unwrap().clone() {
                 return tokens;
@@ -145,7 +145,7 @@ impl Minted {
 /// The software of the server's host of a simulation, at each boot: makes the data folder
 /// and its repository the first time, mints the tokens once, and serves until the host
 /// stops.
-pub async fn sim_server<E: Env>(env: E, minted: Minted) -> std::io::Result<()> {
+pub(crate) async fn sim_server<E: Env>(env: E, minted: Minted) -> std::io::Result<()> {
     let dir = PathBuf::from("/data");
     data_folder(&env, &dir).await;
     let none = minted.0.lock().unwrap().is_none();

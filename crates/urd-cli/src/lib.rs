@@ -129,6 +129,20 @@
 //! | `export-failed` | 1 | a changeset can't be written in the stream of an export, or to a repository of git: a tree written is not its changeset's, or a reference set is moved before it is read again |
 //! | `stream-refused` | 1 | a stream says what an import can't take: its line and command are named; what was imported before its batch stays |
 //! | `invalid-marks` | 1 | a file given to `--import-marks` does not read as marks: its line is named |
+//! | `invalid-url` | 1 | a URL can't name a repository on a server: not `http` or `https`, no host, no repository's name; or plain `http` to a host off the loopback, unless `URD_INSECURE_PLAIN` is set |
+//! | `unknown-remote` | 1 | a remote named is not one the repository's configuration gives; or none is named, and the repository has no remote, or several |
+//! | `remote-exists` | 1 | `urd remote add` of a name given already |
+//! | `invalid-token` | 1 | `urd login` found no token on standard input, or text that does not read as one |
+//! | `unreachable` | 4 | the server could not be reached, the connection broke during a call, or no answer came in time |
+//! | `unauthenticated` | 1 | the server takes no call without a good token, and the command had none: none kept for the server, or one expired, revoked or of another server |
+//! | `denied` | 3 | the token is good, and does not allow the call: a write with a token that reads, a call of another repository |
+//! | `server-failed` | 1 | the server has no repository of the URL's name, refused the call for a reason of its own, or gave an answer the command can't read |
+//! | `already-remote` | 1 | `urd publish` in a repository that has a server already |
+//! | `not-remote` | 1 | `urd sync` in a repository without a server |
+//! | `not-published` | 1 | the check that ends `urd publish` found a ref whose head or tree differ on the server: the repository stays local |
+//! | `uncommitted-changes` | 1 | `urd sync` of a working copy that holds changes: commit them first |
+//! | `diverged` | 2 | `urd sync` where the working copy and the ref it follows went separate ways, neither ahead of the other |
+//! | `not-empty` | 1 | `urd clone` into a directory that holds files |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -256,26 +270,33 @@ use std::path::PathBuf;
 use clap::error::ErrorKind;
 use urd_env::Env;
 
+pub mod api;
 pub mod changeset;
+pub mod checkout;
 pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod context;
 pub mod failure;
 pub mod git;
+pub mod materialize;
 pub mod names;
 pub mod output;
 pub mod patch;
+pub mod progress;
+pub mod remote;
 pub mod repo;
 pub mod repository;
 pub mod resolve;
 pub mod revision;
+pub mod tokens;
+pub mod url;
 
 pub use context::{Context, Stdin, System, Vars};
 pub use failure::{Code, Details, Exit, Failure};
 pub use output::{Answer, Document, Parts, Stop};
 
-use cli::{Cli, Command, ExportArgs, ExportCommand, ImportCommand, VerifyCommand};
+use cli::{Cli, Command, ExportArgs, ExportCommand, ImportCommand, RemoteCommand, VerifyCommand};
 use output::{Json, Reply};
 
 /// What the process was given. The library reads nothing else of the process.
@@ -362,11 +383,45 @@ pub async fn run<E: Env>(
 /// and every other command one thread, which starts faster.
 pub fn wants_threads(args: &[OsString]) -> bool {
     // A command's name is one of its arguments: most lines are told by that alone.
-    args.iter().any(|arg| arg == "import" || arg == "export")
-        && matches!(
-            cli::command_path(args).first().map(String::as_str),
-            Some("import" | "export")
-        )
+    args.iter().any(|arg| {
+        arg == "import" || arg == "export" || arg == "publish" || arg == "clone" || arg == "sync"
+    }) && matches!(
+        cli::command_path(args).first().map(String::as_str),
+        Some("import" | "export" | "publish" | "clone" | "sync")
+    )
+}
+
+/// Runs one of the commands of remote repositories: `remote`, `login`, `logout`,
+/// `publish`, `clone` and `sync`.
+async fn dispatch_remote<E: Env>(
+    command: Command,
+    context: &mut Context<E>,
+    err: &mut dyn io::Write,
+) -> Result<Given, Stop> {
+    match command {
+        Command::Remote(args) => match args.command {
+            RemoteCommand::Add { name, url } => {
+                reply(commands::remote::add(&name, &url, context).await)
+            }
+            RemoteCommand::Remove { name } => reply(commands::remote::remove(&name, context).await),
+            RemoteCommand::List => reply(commands::remote::list(context).await),
+        },
+        Command::Login { server } => reply(commands::login::login(&server, context).await),
+        Command::Logout { server } => reply(commands::login::logout(&server, context).await),
+        Command::Publish(args) => reply(commands::publish::run(&args, context, err).await),
+        Command::Clone(args) => reply(commands::clone::run(&args, context, err).await),
+        Command::Sync => reply(commands::sync::run(context, err).await),
+        _ => Err(Stop::Failed(Failure::new(
+            "not a command of remote repositories",
+            None,
+            Details::Usage {
+                problem: "other",
+                argument: None,
+                value: None,
+                suggestions: Vec::new(),
+            },
+        ))),
+    }
 }
 
 /// What a command gave.
@@ -453,6 +508,14 @@ async fn dispatch<E: Env>(
         Some(Command::Export(args)) => {
             written(commands::export::text(&args, context, out, err).await)
         }
+        Some(
+            command @ (Command::Remote(_)
+            | Command::Login { .. }
+            | Command::Logout { .. }
+            | Command::Publish(_)
+            | Command::Clone(_)
+            | Command::Sync),
+        ) => Box::pin(dispatch_remote(command, context, err)).await,
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) if commands::help::is_topic(&command) => {
             reply(commands::help::topic(&command, context).await)

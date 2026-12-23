@@ -110,11 +110,39 @@ pub enum Code {
     StreamRefused,
     /// A file of marks does not read as marks.
     InvalidMarks,
+    /// A URL can't name a repository on a server.
+    InvalidUrl,
+    /// A remote named is not one the repository's configuration gives.
+    UnknownRemote,
+    /// A remote is added under a name given already.
+    RemoteExists,
+    /// Standard input holds no token to keep.
+    InvalidToken,
+    /// The server could not be reached, or the connection broke, or no answer came in time.
+    Unreachable,
+    /// The server takes no call without a good token, and the call had none.
+    Unauthenticated,
+    /// The token is good, and does not allow the call.
+    Denied,
+    /// The server has no such repository, refused the call for a reason of its own, or gave an answer the command can't read.
+    ServerFailed,
+    /// A repository that has a server already is published.
+    AlreadyRemote,
+    /// A command that works through a server, in a repository that has none.
+    NotRemote,
+    /// The check that ends a publish found a ref the server does not hold as here.
+    NotPublished,
+    /// The working copy holds changes, which a sync would overwrite.
+    UncommittedChanges,
+    /// The working copy and the ref it follows went separate ways.
+    Diverged,
+    /// A clone into a directory that holds files.
+    NotEmpty,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 46] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -147,6 +175,20 @@ impl Code {
         Self::ExportFailed,
         Self::StreamRefused,
         Self::InvalidMarks,
+        Self::InvalidUrl,
+        Self::UnknownRemote,
+        Self::RemoteExists,
+        Self::InvalidToken,
+        Self::Unreachable,
+        Self::Unauthenticated,
+        Self::Denied,
+        Self::ServerFailed,
+        Self::AlreadyRemote,
+        Self::NotRemote,
+        Self::NotPublished,
+        Self::UncommittedChanges,
+        Self::Diverged,
+        Self::NotEmpty,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -184,6 +226,20 @@ impl Code {
             Self::ExportFailed => "export-failed",
             Self::StreamRefused => "stream-refused",
             Self::InvalidMarks => "invalid-marks",
+            Self::InvalidUrl => "invalid-url",
+            Self::UnknownRemote => "unknown-remote",
+            Self::RemoteExists => "remote-exists",
+            Self::InvalidToken => "invalid-token",
+            Self::Unreachable => "unreachable",
+            Self::Unauthenticated => "unauthenticated",
+            Self::Denied => "denied",
+            Self::ServerFailed => "server-failed",
+            Self::AlreadyRemote => "already-remote",
+            Self::NotRemote => "not-remote",
+            Self::NotPublished => "not-published",
+            Self::UncommittedChanges => "uncommitted-changes",
+            Self::Diverged => "diverged",
+            Self::NotEmpty => "not-empty",
         }
     }
 
@@ -216,10 +272,21 @@ impl Code {
             | Self::NotExact
             | Self::ExportFailed
             | Self::StreamRefused
-            | Self::InvalidMarks => Exit::Error,
-            Self::WorkspaceMoved => Exit::Conflict,
-            Self::Rejected | Self::OtherConfiguration => Exit::Rejected,
-            Self::InUse | Self::ChangedDuringRead => Exit::Retry,
+            | Self::InvalidMarks
+            | Self::InvalidUrl
+            | Self::UnknownRemote
+            | Self::RemoteExists
+            | Self::InvalidToken
+            | Self::Unauthenticated
+            | Self::ServerFailed
+            | Self::AlreadyRemote
+            | Self::NotRemote
+            | Self::NotPublished
+            | Self::UncommittedChanges
+            | Self::NotEmpty => Exit::Error,
+            Self::WorkspaceMoved | Self::Diverged => Exit::Conflict,
+            Self::Rejected | Self::OtherConfiguration | Self::Denied => Exit::Rejected,
+            Self::InUse | Self::ChangedDuringRead | Self::Unreachable => Exit::Retry,
         }
     }
 }
@@ -539,6 +606,98 @@ pub enum Details {
         /// The line that does not read, from 1.
         line: u64,
     },
+    /// Of `invalid-url`.
+    InvalidUrl {
+        /// The URL, as given.
+        url: String,
+        /// What is wrong with it, for a person.
+        why: String,
+    },
+    /// Of `unknown-remote`.
+    UnknownRemote {
+        /// The name, as given; `None` where none was given and the repository has no remote,
+        /// or several of which none is its server.
+        name: Option<String>,
+        /// The remotes the configuration gives, in the order of names.
+        known: Vec<String>,
+    },
+    /// Of `remote-exists`.
+    RemoteExists {
+        /// The name.
+        name: String,
+        /// The URL it has.
+        url: String,
+    },
+    /// Of `invalid-token`.
+    InvalidToken {
+        /// What is wrong, as a word: `empty` (nothing on standard input) or `not-a-token`
+        /// (text that does not read as a token).
+        problem: &'static str,
+    },
+    /// Of `unreachable`.
+    Unreachable {
+        /// What failed, as a word: `unreachable` (no connection could be made: the call
+        /// did not happen), `broken` (the connection broke during the call) or `timed-out`
+        /// (no answer came in time); after the last two, the call may or may not have
+        /// happened.
+        kind: &'static str,
+        /// What the network said, after the server's URL: for a person, not to act on.
+        detail: String,
+    },
+    /// Of `unauthenticated`.
+    Unauthenticated {
+        /// What the server said, after its URL.
+        detail: String,
+    },
+    /// Of `denied`.
+    Denied {
+        /// What the server said, after its URL.
+        detail: String,
+    },
+    /// Of `server-failed`.
+    ServerFailed {
+        /// What failed, as a word: `no-repository` (the server has no repository of the
+        /// name of the URL), `rejected` (the server refused the call before a repository
+        /// saw it) or `malformed` (an answer the command can't read: a server of another
+        /// version, or no server of repositories).
+        kind: &'static str,
+        /// What the server said, after its URL.
+        detail: String,
+    },
+    /// Of `already-remote`.
+    AlreadyRemote {
+        /// The remote that is the repository's server.
+        remote: String,
+        /// Its URL.
+        url: String,
+    },
+    /// Of `not-remote`: nothing.
+    NotRemote {},
+    /// Of `not-published`.
+    NotPublished {
+        /// The refs whose head or tree differ on the server, in the order of names.
+        refs: Vec<String>,
+    },
+    /// Of `uncommitted-changes`.
+    UncommittedChanges {
+        /// How many files differ from the head of the working copy.
+        changes: u64,
+    },
+    /// Of `diverged`.
+    Diverged {
+        /// The ref the working copy follows.
+        reference: String,
+        /// The changeset the working copy is at.
+        base: Option<String>,
+        /// The ref's head on the server.
+        head: String,
+    },
+    /// Of `not-empty`.
+    NotEmpty {
+        /// The directory.
+        #[serde(serialize_with = "path_text")]
+        dir: PathBuf,
+    },
 }
 
 /// A commit that does not verify, as a document writes it.
@@ -619,6 +778,20 @@ impl Details {
             Self::ExportFailed { .. } => Code::ExportFailed,
             Self::StreamRefused { .. } => Code::StreamRefused,
             Self::InvalidMarks { .. } => Code::InvalidMarks,
+            Self::InvalidUrl { .. } => Code::InvalidUrl,
+            Self::UnknownRemote { .. } => Code::UnknownRemote,
+            Self::RemoteExists { .. } => Code::RemoteExists,
+            Self::InvalidToken { .. } => Code::InvalidToken,
+            Self::Unreachable { .. } => Code::Unreachable,
+            Self::Unauthenticated { .. } => Code::Unauthenticated,
+            Self::Denied { .. } => Code::Denied,
+            Self::ServerFailed { .. } => Code::ServerFailed,
+            Self::AlreadyRemote { .. } => Code::AlreadyRemote,
+            Self::NotRemote {} => Code::NotRemote,
+            Self::NotPublished { .. } => Code::NotPublished,
+            Self::UncommittedChanges { .. } => Code::UncommittedChanges,
+            Self::Diverged { .. } => Code::Diverged,
+            Self::NotEmpty { .. } => Code::NotEmpty,
         }
     }
 }

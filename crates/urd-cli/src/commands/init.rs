@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use urd_engine::{Engine, Initialised, OpenError as EngineOpenError};
-use urd_env::{Env, File, Fs, OpenOptions};
+use urd_env::{Env, Fs};
 use urd_local::{Local, OpenError as LocalOpenError};
 
 use crate::config::{self, IGNORE_GIT, Read};
@@ -153,7 +153,7 @@ fn top_of<E: Env>(dir: Option<PathBuf>, context: &Context<E>) -> PathBuf {
 /// Makes the top of the working copy at `location` if missing, with its parents, then
 /// `.urd` and `.urd/wc` in it; and syncs each directory that may have gained an entry, from
 /// the nearest that was there down to `.urd`, so that a crash after can't lose them.
-fn make_dirs<F: Fs>(fs: &F, location: &Location) -> Result<(), Failure> {
+pub(crate) fn make_dirs<F: Fs>(fs: &F, location: &Location) -> Result<(), Failure> {
     let wc = wc_dir(location);
     // The directories to sync: those made, and the one above the highest of them.
     let mut synced = vec![location.dir.clone()];
@@ -275,26 +275,8 @@ fn record_git_rules<F: Fs>(
             }
         }
     };
-    write_durably(fs, &location.dir, &path, text.as_bytes())?;
+    config::write_durably(fs, &location.dir, &path, text.as_bytes())?;
     Ok(true)
-}
-
-/// Writes `bytes` as the file `path` in the directory `dir`: a new file beside it, synced,
-/// renamed over it, and the directory synced.
-fn write_durably<F: Fs>(fs: &F, dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let new = dir.join(format!("{}.new", config::FILE_NAME));
-    let options = OpenOptions {
-        truncate: true,
-        ..OpenOptions::create()
-    };
-    fs.open(&new, &options)
-        .and_then(|file| {
-            file.write_all_at(bytes, 0)?;
-            file.sync_data()
-        })
-        .and_then(|()| fs.rename(&new, path))
-        .and_then(|()| fs.sync_dir(dir))
-        .map_err(|error| Failure::io("can't write", Some(path), &error))
 }
 
 /// The failure of `init` where a whole repository is.

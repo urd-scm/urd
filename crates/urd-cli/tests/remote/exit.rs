@@ -33,18 +33,27 @@ async fn two_people<E: Env>(env: &E, root: &Path, url: &str, token: &Token, plai
     let log = ok(env, &a, &vars, &["log", "--json"]).await;
     let tree = ok(env, &a, &vars, &["ls", "--recursive", "--json"]).await;
 
-    // Published: the same ids and the same trees, now read from the server.
+    // Published: the same ids and the same trees, now read from the server, with `main`
+    // made at the head.
     ok(env, &a, &vars, &["remote", "add", "origin", url]).await;
-    let login = urd_in(env, &a, &vars, &["login", "origin"], token.as_str().as_bytes()).await;
+    let login = urd_in(
+        env,
+        &a,
+        &vars,
+        &["login", "origin"],
+        token.as_str().as_bytes(),
+    )
+    .await;
     assert_eq!(login.exit, Exit::Ok, "{login:?}");
     ok(env, &a, &vars, &["publish"]).await;
+    let log = log.replacen(r#""refs":[]"#, r#""refs":["main"]"#, 1);
     assert_eq!(ok(env, &a, &vars, &["log", "--json"]).await, log);
     assert_eq!(
         ok(env, &a, &vars, &["ls", "--recursive", "--json"]).await,
         tree
     );
     let refs = ok(env, &a, &vars, &["refs"]).await;
-    assert!(refs.starts_with("main "), "{refs}");
+    assert!(refs.trim_end().ends_with(" main"), "{refs}");
     assert_eq!(ok(env, &a, &vars, &["status"]).await, "no changes\n");
 
     // A second folder clones it, commits, and moves `main`.

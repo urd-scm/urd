@@ -1,0 +1,768 @@
+//! A repository on a server, seen from a working copy: [`Remote`], the interface of the
+//! repository ([`RepoApi`]) that sends each call to the server, but for what the working
+//! copy holds itself and what a cache can answer.
+//!
+//! **What the working copy holds itself** is its checkout ([`Checkout`]): the ref it
+//! follows and the changeset its files are at. The workspace `default` of a remote
+//! repository is that checkout, read from `.urd/wc/checkout` and never from the server, so
+//! that a status asks the server nothing. A commit makes its changeset on the server, moves
+//! the checkout to it, then moves the ref forward on the server if the ref is where the
+//! checkout was, or behind the new changeset; where someone moved the ref elsewhere
+//! meanwhile, the ref stays, and the commit says so in a warning.
+//!
+//! **The cache** is the store in `.urd/store`: the objects read from the server that never
+//! change (nodes of trees, contents and changesets), and the root tree of each changeset
+//! whose tree was read. A second read of any of them asks the server nothing. Refs, tags
+//! and the graph of history are always asked of the server, which alone knows where they
+//! are now. A command that only reads opens the cache for reading: what it fetched is kept
+//! in memory, and written to the cache when the command closes the repository
+//! ([`Remote::take_fetched`]).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use urd_engine::{
+    ChangesPage, ContentInfo, Created, Error, Failure as EngineFailure, FilesPage, Found,
+    FoundMapped, HistoryPage, Listing, MAX_LISTING, Moves, NoGitTree, Oid, Ref, RefName, RefRules,
+    RefsPage, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
+    Transport, TransportKind, Workspace, WorkspaceName,
+};
+use urd_env::Env;
+use urd_local::Local;
+use urd_rpc::{ObjectsClient, ObjectsError, RemoteClient};
+use urd_store::{ObjectBackend, StoreError};
+use urd_types::Hash;
+use urd_types::changeset::Changeset;
+use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
+use urd_types::object::{Object as _, ObjectType};
+use urd_types::path::{Name, RepoPath};
+use urd_types::shard::Fetch;
+use urd_types::tree::{self, Entry};
+
+use crate::checkout::{self, Checkout};
+use crate::repository::Location;
+
+/// The prefix of the records of the cache that hold the root tree of a changeset: the
+/// changeset's id follows it, and the tree's id is the value.
+pub const ROOT_TREE_RECORD: &[u8] = b"urd-cli/root-tree/";
+
+/// The key of the record of the root tree of `changeset`.
+pub fn root_tree_key(changeset: ChangesetId) -> Vec<u8> {
+    let mut key = ROOT_TREE_RECORD.to_vec();
+    key.extend_from_slice(changeset.hash().as_bytes());
+    key
+}
+
+/// A repository on a server, through its client, with the checkout of the working copy and
+/// the cache in `.urd/store`. Clones share everything.
+pub struct Remote<E: Env> {
+    inner: Arc<Inner<E>>,
+}
+
+impl<E: Env> Clone for Remote<E> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<E: Env> std::fmt::Debug for Remote<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Remote")
+            .field("url", &self.inner.url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a [`Remote`] holds.
+struct Inner<E: Env> {
+    env: E,
+    location: Location,
+    url: String,
+    client: RemoteClient,
+    objects: ObjectsClient,
+    cache: Local<E>,
+    checkout: Mutex<Checkout>,
+    fetched: Mutex<Fetched>,
+    notes: Mutex<Vec<String>>,
+}
+
+/// An object fetched: its type, its bytes, and the frame it came in, if it came in one.
+pub type FetchedObject = (ObjectType, Vec<u8>, Option<Vec<u8>>);
+
+/// What a [`Remote`] fetched from the server that the cache did not hold, to write to it:
+/// objects, each with the frame it came in if it came in one, and records of root trees.
+#[derive(Debug, Default)]
+pub struct Fetched {
+    /// The objects, by id: type, bytes, frame.
+    pub objects: BTreeMap<Hash, FetchedObject>,
+    /// The records, by key.
+    pub records: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl Fetched {
+    /// Whether it holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.records.is_empty()
+    }
+
+    /// Writes it to `store`: each object with its frame if it has one, each record once.
+    ///
+    /// # Errors
+    ///
+    /// If the store fails. A record the store holds already is no failure.
+    pub async fn write<B: ObjectBackend>(self, store: &B) -> Result<(), StoreError> {
+        for (id, (ty, bytes, frame)) in self.objects {
+            match frame {
+                Some(frame) => store.put_frame(ty, id, bytes, frame).await?,
+                None => store.put(ty, id, bytes).await?,
+            };
+        }
+        for (key, value) in self.records {
+            match store.set_record(key, value).await {
+                Ok(_) | Err(StoreError::RecordConflict { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Locks `mutex`, whatever a panic left in it: what it holds stays whole between calls.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl<E: Env> Remote<E> {
+    /// The repository at `url` through `client`, for the working copy at `location`, whose
+    /// checkout is `checkout` and whose cache is `cache`.
+    pub fn new(
+        env: E,
+        location: Location,
+        url: String,
+        client: RemoteClient,
+        cache: Local<E>,
+        checkout: Checkout,
+    ) -> Self {
+        let objects = client.objects();
+        Self {
+            inner: Arc::new(Inner {
+                env,
+                location,
+                url,
+                client,
+                objects,
+                cache,
+                checkout: Mutex::new(checkout),
+                fetched: Mutex::new(Fetched::default()),
+                notes: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// The URL of the repository.
+    pub fn url(&self) -> &str {
+        &self.inner.url
+    }
+
+    /// The client of the repository.
+    pub fn client(&self) -> &RemoteClient {
+        &self.inner.client
+    }
+
+    /// The client of the repository's objects.
+    pub fn objects(&self) -> &ObjectsClient {
+        &self.inner.objects
+    }
+
+    /// The objects of the repository's trees, read through the cache, for a reader of
+    /// trees: an object the cache lacks is fetched, and kept to write to it.
+    pub fn trees(&self) -> impl Fetch<Error = Error> + Send + '_ {
+        Through(self)
+    }
+
+    /// The cache.
+    pub fn cache(&self) -> &Local<E> {
+        &self.inner.cache
+    }
+
+    /// The checkout of the working copy, as it is now.
+    pub fn checkout(&self) -> Checkout {
+        lock(&self.inner.checkout).clone()
+    }
+
+    /// Writes `checkout` as the checkout of the working copy, durably, and holds it.
+    ///
+    /// # Errors
+    ///
+    /// `io` if the disk fails: then the checkout is as it was.
+    pub async fn set_checkout(&self, checkout: Checkout) -> Result<(), crate::failure::Failure> {
+        checkout::write(&self.inner.env, &self.inner.location, &checkout).await?;
+        *lock(&self.inner.checkout) = checkout;
+        Ok(())
+    }
+
+    /// What it fetched that the cache did not hold, taken: for the close, which writes it
+    /// to the cache.
+    pub fn take_fetched(&self) -> Fetched {
+        std::mem::take(&mut *lock(&self.inner.fetched))
+    }
+
+    /// The warnings of its calls, taken: what a command tells besides its answer.
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.inner.notes))
+    }
+
+    /// Notes a warning.
+    fn note(&self, note: String) {
+        lock(&self.inner.notes).push(note);
+    }
+
+    /// Keeps the record `key` to write to the cache.
+    fn keep_record(&self, key: Vec<u8>, value: Vec<u8>) {
+        lock(&self.inner.fetched).records.insert(key, value);
+    }
+
+    /// Keeps an object to write to the cache.
+    fn keep_object(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>, frame: Option<Vec<u8>>) {
+        lock(&self.inner.fetched)
+            .objects
+            .insert(id, (ty, bytes, frame));
+    }
+
+    /// The bytes of the object `id` that the cache holds, or that this command fetched; or
+    /// `None`.
+    async fn cached(&self, id: Hash) -> Result<Option<(ObjectType, Vec<u8>)>, Error> {
+        if let Some((ty, bytes, _)) = lock(&self.inner.fetched).objects.get(&id) {
+            return Ok(Some((*ty, bytes.clone())));
+        }
+        let stored = self.inner.cache.get(id).await.map_err(store_failure)?;
+        Ok(stored.map(|stored| (stored.ty, stored.bytes)))
+    }
+
+    /// The bytes of the object `id`: from the cache, else from the server, kept to write to
+    /// the cache. `None` if the server lacks it.
+    async fn object(&self, id: Hash) -> Result<Option<Vec<u8>>, Error> {
+        if let Some((_, bytes)) = self.cached(id).await? {
+            return Ok(Some(bytes));
+        }
+        let mut answer = self
+            .inner
+            .objects
+            .get(&[id])
+            .await
+            .map_err(objects_failure)?;
+        let mut found = None;
+        while let Some(part) = answer.next().await.map_err(objects_failure)? {
+            for object in part.objects {
+                if object.id == id {
+                    found = Some(object.bytes.clone());
+                }
+                self.keep_object(object.ty, object.id, object.bytes, Some(object.frame));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The root tree of `at`: from the cache, else from the server, kept to write to it.
+    async fn root(&self, at: ChangesetId) -> Result<TreeId, Error> {
+        let key = root_tree_key(at);
+        let held = lock(&self.inner.fetched).records.get(&key).cloned();
+        let held = match held {
+            Some(value) => Some(value),
+            None => self.inner.cache.record(&key).await.map_err(store_failure)?,
+        };
+        if let Some(value) = held
+            && let Ok(bytes) = <[u8; Hash::LEN]>::try_from(value.as_slice())
+        {
+            return Ok(TreeId::from_hash(Hash::from_bytes(bytes)));
+        }
+        let tree = self.inner.client.root_tree(at).await?;
+        self.keep_record(key, tree.hash().as_bytes().to_vec());
+        Ok(tree)
+    }
+
+    /// The entry at `path` in the tree `root`, read through the cache; `None` if missing,
+    /// or if a node is missing everywhere.
+    async fn entry_in(&self, root: TreeId, path: &RepoPath) -> Result<Option<Entry>, Error> {
+        let mut tree = root;
+        let mut names = path.as_str().split('/').peekable();
+        while let Some(name) = names.next() {
+            let found = tree::lookup_async(tree, name, Through(self))
+                .await
+                .map_err(|error| fetch_failure(tree, error))?;
+            match found {
+                Some(entry) if names.peek().is_none() => return Ok(Some(entry)),
+                Some(Entry::Dir { tree: below, .. }) => tree = below,
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// A page of the tree `tree`, read through the cache: as the server would give it, if
+    /// its top node is to be found.
+    async fn listing(
+        &self,
+        tree: TreeId,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Option<Listing>, Error> {
+        if self.object(tree.hash()).await?.is_none() {
+            return Ok(None);
+        }
+        let mut entries = match after {
+            Some(name) => tree::entries_after_async(tree, name, Through(self)),
+            None => tree::entries_async(tree, Through(self)),
+        };
+        let mut listing = Listing::default();
+        while let Some(entry) = entries.next().await {
+            let entry = entry.map_err(|error| fetch_failure(tree, error))?;
+            if listing.entries.len() == limit {
+                listing.more = true;
+                break;
+            }
+            listing.entries.push(entry);
+        }
+        Ok(Some(listing))
+    }
+
+    /// The changesets `ids` that the cache holds, decoded; `None` for the others.
+    async fn cached_changesets(
+        &self,
+        ids: &[ChangesetId],
+    ) -> Result<Vec<Option<Changeset>>, Error> {
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            let changeset = match self.cached(id.hash()).await? {
+                Some((ObjectType::Changeset, bytes)) => Changeset::from_bytes(&bytes).ok(),
+                _ => None,
+            };
+            found.push(changeset);
+        }
+        Ok(found)
+    }
+
+    /// Moves the ref the checkout follows, `reference`, from where the checkout was,
+    /// `from`, to `to`, on the server: made if missing, moved if it is at `from` or behind
+    /// `to`, left where it is otherwise, with a warning. Every failure is a warning: the
+    /// changeset is on the server already, and `urd sync` moves the ref later.
+    async fn follow(&self, reference: &RefName, from: Option<ChangesetId>, to: ChangesetId) {
+        // A ref moved by someone else between the read and the move is read again.
+        for _ in 0..8 {
+            let moved = match self.inner.client.reference(reference).await {
+                Ok(None) => self
+                    .inner
+                    .client
+                    .make_ref(
+                        reference,
+                        to,
+                        RefRules {
+                            moves: Moves::Forward,
+                        },
+                    )
+                    .await
+                    .map(|_| ()),
+                Ok(Some(now)) if now.head == to => Ok(()),
+                Ok(Some(now)) => {
+                    let behind = Some(now.head) == from
+                        || match self.inner.client.is_ancestor(now.head, to).await {
+                            Ok(behind) => behind,
+                            Err(error) => {
+                                self.note(not_moved(reference, &error));
+                                return;
+                            }
+                        };
+                    if !behind {
+                        self.note(format!(
+                            "`{reference}` moved on the server to {}, which this commit is not \
+                             on: the ref stays there, and the working copy at the commit",
+                            now.head
+                        ));
+                        return;
+                    }
+                    self.inner
+                        .client
+                        .move_ref(reference, to, now.version)
+                        .await
+                        .map(|_| ())
+                }
+                Err(error) => Err(error),
+            };
+            match moved {
+                Ok(()) => return,
+                Err(Error::RefMoved { .. }) => {}
+                Err(error) => {
+                    self.note(not_moved(reference, &error));
+                    return;
+                }
+            }
+        }
+        self.note(format!(
+            "`{reference}` kept moving on the server: it was not moved to the commit; `urd sync` \
+             moves it"
+        ));
+    }
+}
+
+/// The warning of a ref that could not be moved to a commit.
+fn not_moved(reference: &RefName, error: &Error) -> String {
+    format!(
+        "the commit is on the server, but `{reference}` could not be moved to it: {error}; \
+         `urd sync` moves it"
+    )
+}
+
+/// The error of a cache that failed.
+fn store_failure(error: StoreError) -> Error {
+    Error::Failed(EngineFailure::Objects(error))
+}
+
+/// The error of a call of the service of objects that failed.
+pub fn objects_failure(error: ObjectsError) -> Error {
+    match error {
+        ObjectsError::Remote(error) => error,
+        ObjectsError::Store(error) => store_failure(error),
+        ObjectsError::Missing(ids) => Error::Transport(Transport {
+            kind: TransportKind::Malformed,
+            detail: format!("the server lacks {} objects it named", ids.len()),
+        }),
+        other => Error::Transport(Transport {
+            kind: TransportKind::Malformed,
+            detail: other.to_string(),
+        }),
+    }
+}
+
+/// The error of a reader of the tree `root` through the cache.
+fn fetch_failure(root: TreeId, error: urd_types::shard::FetchError<Error>) -> Error {
+    match error {
+        urd_types::shard::FetchError::Fetch(error) => error,
+        urd_types::shard::FetchError::Read(error) => {
+            Error::Damaged(Box::new(urd_engine::Damage::Tree { root, error }))
+        }
+    }
+}
+
+/// The objects of a [`Remote`], read through its cache.
+struct Through<'a, E: Env>(&'a Remote<E>);
+
+impl<E: Env> Fetch for Through<'_, E> {
+    type Error = Error;
+
+    fn fetch(&mut self, hash: Hash) -> impl Future<Output = Result<Option<Vec<u8>>, Error>> + Send {
+        self.0.object(hash)
+    }
+}
+
+impl<E: Env> RepoApi for Remote<E> {
+    async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        self.inner.client.has_contents(ids).await
+    }
+
+    async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
+        self.inner.client.put_contents(contents).await
+    }
+
+    async fn put_framed_contents(
+        &self,
+        contents: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<ContentId>, Error> {
+        self.inner.client.put_framed_contents(contents).await
+    }
+
+    async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
+        self.inner.client.put_change_lists(nodes).await
+    }
+
+    async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
+        if let Some((ObjectType::Content, bytes)) = self.cached(id.hash()).await? {
+            return Ok(Some(bytes));
+        }
+        let read = self.inner.client.read_content(id).await?;
+        if let Some(bytes) = &read
+            && ObjectType::Content.hash(bytes) == id.hash()
+        {
+            self.keep_object(ObjectType::Content, id.hash(), bytes.clone(), None);
+        }
+        Ok(read)
+    }
+
+    async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
+        self.inner.client.content_infos(ids).await
+    }
+
+    async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
+        self.inner.client.contents_of_git_blobs(blobs).await
+    }
+
+    async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
+        if *name != WorkspaceName::default_workspace() {
+            return self.inner.client.workspace(name).await;
+        }
+        let checkout = self.checkout();
+        Ok(Some(Workspace {
+            head: checkout.base,
+            version: checkout.version,
+        }))
+    }
+
+    async fn create_changesets(
+        &self,
+        workspace: &WorkspaceName,
+        changesets: Vec<Vec<u8>>,
+        expected: u64,
+    ) -> Result<Created, Error> {
+        if *workspace != WorkspaceName::default_workspace() {
+            return self
+                .inner
+                .client
+                .create_changesets(workspace, changesets, expected)
+                .await;
+        }
+        let checkout = self.checkout();
+        if checkout.version != expected {
+            return Err(Error::Moved {
+                now: Some(Workspace {
+                    head: checkout.base,
+                    version: checkout.version,
+                }),
+            });
+        }
+        let made = self.inner.client.put_changesets(changesets).await?;
+        let Some(&head) = made.last() else {
+            return Err(Error::Refused(urd_engine::Refusal::EmptyBatch));
+        };
+        let moved = Checkout {
+            base: Some(head),
+            version: checkout.version + 1,
+            ..checkout.clone()
+        };
+        let version = moved.version;
+        if let Err(failure) = self.set_checkout(moved).await {
+            return Err(store_failure(StoreError::Failed(Arc::new(
+                std::io::Error::other(failure.message),
+            ))));
+        }
+        self.follow(&checkout.reference, checkout.base, head).await;
+        Ok(Created { head, version })
+    }
+
+    async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
+        self.inner.client.put_changesets(changesets).await
+    }
+
+    async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
+        self.inner.client.reference(name).await
+    }
+
+    async fn refs(&self, after: Option<&RefName>, limit: usize) -> Result<RefsPage, Error> {
+        self.inner.client.refs(after, limit).await
+    }
+
+    async fn make_ref(
+        &self,
+        name: &RefName,
+        head: ChangesetId,
+        rules: RefRules,
+    ) -> Result<Ref, Error> {
+        self.inner.client.make_ref(name, head, rules).await
+    }
+
+    async fn move_ref(&self, name: &RefName, to: ChangesetId, expected: u64) -> Result<Ref, Error> {
+        self.inner.client.move_ref(name, to, expected).await
+    }
+
+    async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
+        self.inner.client.tag(name).await
+    }
+
+    async fn tags(&self, after: Option<&RefName>, limit: usize) -> Result<TagsPage, Error> {
+        self.inner.client.tags(after, limit).await
+    }
+
+    async fn tag_changesets(
+        &self,
+        after: Option<&RefName>,
+        limit: usize,
+    ) -> Result<TagChangesetsPage, Error> {
+        self.inner.client.tag_changesets(after, limit).await
+    }
+
+    async fn make_tag(&self, name: &RefName, tag: Tag) -> Result<(), Error> {
+        self.inner.client.make_tag(name, tag).await
+    }
+
+    async fn declare_source(&self, source: &SourceName, config: Hash) -> Result<(), Error> {
+        self.inner.client.declare_source(source, config).await
+    }
+
+    async fn declaration(&self, source: &SourceName) -> Result<Option<Hash>, Error> {
+        self.inner.client.declaration(source).await
+    }
+
+    async fn map_ids(
+        &self,
+        source: &SourceName,
+        entries: Vec<(SourceId, ChangesetId)>,
+    ) -> Result<(), Error> {
+        self.inner.client.map_ids(source, entries).await
+    }
+
+    async fn mapped_ids(
+        &self,
+        source: &SourceName,
+        ids: &[SourceId],
+    ) -> Result<Vec<Option<ChangesetId>>, Error> {
+        self.inner.client.mapped_ids(source, ids).await
+    }
+
+    async fn find_mapped_ids(
+        &self,
+        source: &SourceName,
+        prefix: &SourceIdPrefix,
+    ) -> Result<FoundMapped, Error> {
+        self.inner.client.find_mapped_ids(source, prefix).await
+    }
+
+    async fn changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>, Error> {
+        let mut found = self.cached_changesets(ids).await?;
+        let missing: Vec<ChangesetId> = ids
+            .iter()
+            .zip(&found)
+            .filter(|(_, changeset)| changeset.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        if missing.is_empty() {
+            return Ok(found);
+        }
+        let mut asked = self.inner.client.changesets(&missing).await?.into_iter();
+        for (id, slot) in ids.iter().zip(found.iter_mut()) {
+            if slot.is_some() {
+                continue;
+            }
+            let Some(changeset) = asked.next().flatten() else {
+                continue;
+            };
+            let bytes = changeset.to_bytes();
+            if ObjectType::Changeset.hash(&bytes) == id.hash() {
+                self.keep_object(ObjectType::Changeset, id.hash(), bytes, None);
+            }
+            *slot = Some(changeset);
+        }
+        Ok(found)
+    }
+
+    async fn entry(&self, at: ChangesetId, path: &RepoPath) -> Result<Option<Entry>, Error> {
+        let root = self.root(at).await?;
+        self.entry_in(root, path).await
+    }
+
+    async fn list_dir(
+        &self,
+        at: ChangesetId,
+        dir: Option<&RepoPath>,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Listing, Error> {
+        if limit <= MAX_LISTING {
+            let root = self.root(at).await?;
+            let tree = match dir {
+                None => Some(root),
+                Some(dir) => match self.entry_in(root, dir).await? {
+                    Some(Entry::Dir { tree, .. }) => Some(tree),
+                    _ => None,
+                },
+            };
+            if let Some(tree) = tree
+                && let Some(listing) = self.listing(tree, after, limit).await?
+            {
+                return Ok(listing);
+            }
+        }
+        // What the server says of a directory that is not one, or of a limit too large.
+        self.inner.client.list_dir(at, dir, after, limit).await
+    }
+
+    async fn root_tree(&self, at: ChangesetId) -> Result<TreeId, Error> {
+        self.root(at).await
+    }
+
+    async fn git_tree(&self, at: ChangesetId) -> Result<Result<Oid, NoGitTree>, Error> {
+        self.inner.client.git_tree(at).await
+    }
+
+    async fn list_tree(
+        &self,
+        tree: TreeId,
+        after: Option<&Name>,
+        limit: usize,
+    ) -> Result<Listing, Error> {
+        if limit <= MAX_LISTING
+            && let Some(listing) = self.listing(tree, after, limit).await?
+        {
+            return Ok(listing);
+        }
+        self.inner.client.list_tree(tree, after, limit).await
+    }
+
+    async fn find_changesets(&self, prefix: &IdPrefix) -> Result<Found, Error> {
+        if prefix.digits() == IdPrefix::MAX_DIGITS {
+            let id = ChangesetId::from_hash(prefix.first());
+            if let [Some(_)] = self.cached_changesets(&[id]).await?.as_slice() {
+                return Ok(Found::One(id));
+            }
+        }
+        self.inner.client.find_changesets(prefix).await
+    }
+
+    async fn history(
+        &self,
+        include: &[ChangesetId],
+        exclude: &[ChangesetId],
+        limit: usize,
+    ) -> Result<HistoryPage, Error> {
+        self.inner.client.history(include, exclude, limit).await
+    }
+
+    async fn is_ancestor(&self, ancestor: ChangesetId, of: ChangesetId) -> Result<bool, Error> {
+        self.inner.client.is_ancestor(ancestor, of).await
+    }
+
+    async fn merge_bases(&self, a: ChangesetId, b: ChangesetId) -> Result<Vec<ChangesetId>, Error> {
+        self.inner.client.merge_bases(a, b).await
+    }
+
+    async fn first_parent_ancestor(
+        &self,
+        of: ChangesetId,
+        n: u64,
+    ) -> Result<Option<ChangesetId>, Error> {
+        self.inner.client.first_parent_ancestor(of, n).await
+    }
+
+    async fn file_changes(
+        &self,
+        of: ChangesetId,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<ChangesPage, Error> {
+        self.inner.client.file_changes(of, after, limit).await
+    }
+
+    async fn changed_files(
+        &self,
+        from: Option<ChangesetId>,
+        to: Option<ChangesetId>,
+        after: Option<&RepoPath>,
+        limit: usize,
+    ) -> Result<FilesPage, Error> {
+        self.inner
+            .client
+            .changed_files(from, to, after, limit)
+            .await
+    }
+}

@@ -462,7 +462,7 @@ pub async fn run<E: Env>(
     let chosen = choose(args, &references, &proposal)?;
     let repository = git.git_dir().to_path_buf();
 
-    let opened = repo::open_deferred(&env, &location).await?;
+    let opened = repo::open_api(context, &location, repo::Access::Deferred).await?;
     let barrier = {
         let local = opened.local.clone();
         move || {
@@ -496,7 +496,10 @@ pub async fn run<E: Env>(
     };
     shown.end();
     // Durable before it answers: the close is a barrier.
-    let closed = opened.local.close().await;
+    let (closed, notes) = opened.finish().await;
+    for note in notes {
+        context.warn(note);
+    }
     let report = match report {
         Ok(report) => {
             closed.map_err(|error| durability_failure(&error, &location))?;

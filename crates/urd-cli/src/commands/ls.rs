@@ -106,8 +106,7 @@ pub struct Listed {
 /// engine; `no-such-path`; `usage` for an `--after` outside the directory.
 pub async fn document<E: Env>(args: &LsArgs, context: &mut Context<E>) -> Result<Ls, Failure> {
     let location = context.repository().await?;
-    let env = context.env().clone();
-    let repo = repo::open_reading(&env, &location).await?;
+    let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let page = page(&repo.engine, &location, args).await;
     repo.close(context).await;
     page
@@ -124,9 +123,8 @@ pub async fn text<E: Env>(
     parts: &mut Parts<'_>,
 ) -> Result<(), Stop> {
     let location = context.repository().await?;
-    let env = context.env().clone();
     let cwd = context.cwd().to_path_buf();
-    let repo = repo::open_reading(&env, &location).await?;
+    let repo = repo::open_api(context, &location, repo::Access::Reading).await?;
     let mut warnings = Vec::new();
     let written = write(&repo.engine, &location, &cwd, args, parts, &mut warnings).await;
     repo.close(context).await;

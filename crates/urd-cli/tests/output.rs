@@ -48,6 +48,12 @@ Commands:
   tags     List the tags, each with its changeset, and who made an annotated one, when and why
   import   Import a history from another system, or check an import again
   export   Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects
+  remote   Name the servers the repository is on: add, remove or list its remotes
+  login    Keep a token for a server, read on standard input, never on the command line
+  logout   Forget the token kept for a server
+  publish  Send the repository to a server, check it there, then work through the server
+  clone    Make a working copy of a repository on a server, with the files of a ref
+  sync     Move the working copy to the newest head of the ref it follows on the server
   version  Print the version of urd
   help     Print the help of urd or of a command; with --json, the commands as data
 
@@ -208,6 +214,18 @@ const EXPORT_NODE: &str = concat!(
     r#""arguments":[{"name":"PATH","required":true,"repeats":false,"help":"The repository of git: the top of its working directory, or a bare repository, made bare if nothing is there"}],"commands":[]}]}"#,
 );
 
+const REMOTE_NODE: &str = r#"{"name":"remote","about":"Name the servers the repository is on: add, remove or list its remotes","options":[],"arguments":[],"commands":[{"name":"add","about":"Name a repository on a server: its base URL, as in `https://host/name`","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The remote's name: letters, digits, `-` and `_`"},{"name":"URL","required":true,"repeats":false,"help":"The repository's URL"}],"commands":[]},{"name":"remove","about":"Forget a remote","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The remote's name"}],"commands":[]},{"name":"list","about":"List the remotes, and which is the repository's server","options":[],"arguments":[],"commands":[]}]}"#;
+
+const LOGIN_NODE: &str = r#"{"name":"login","about":"Keep a token for a server, read on standard input, never on the command line","options":[],"arguments":[{"name":"REMOTE|URL","required":true,"repeats":false,"help":"The server: a remote's name, or a URL of a repository on it"}],"commands":[]}"#;
+
+const LOGOUT_NODE: &str = r#"{"name":"logout","about":"Forget the token kept for a server","options":[],"arguments":[{"name":"REMOTE|URL","required":true,"repeats":false,"help":"The server: a remote's name, or a URL of a repository on it"}],"commands":[]}"#;
+
+const PUBLISH_NODE: &str = r#"{"name":"publish","about":"Send the repository to a server, check it there, then work through the server","options":[{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The ref the working copy follows on the server, made at its head if the repository has no ref of that name"}],"arguments":[{"name":"REMOTE","required":false,"repeats":false,"help":"The remote to publish to: the only one if none is named"}],"commands":[]}"#;
+
+const CLONE_NODE: &str = r#"{"name":"clone","about":"Make a working copy of a repository on a server, with the files of a ref","options":[{"long":"materialized","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Write the files of the ref in the working copy (the only kind of clone there is)"},{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"The ref the working copy follows"}],"arguments":[{"name":"URL","required":true,"repeats":false,"help":"The repository's URL, as in `https://host/name`"},{"name":"DIR","required":false,"repeats":false,"help":"The top of the working copy: the last name of the URL if none is given"}],"commands":[]}"#;
+
+const SYNC_NODE: &str = r#"{"name":"sync","about":"Move the working copy to the newest head of the ref it follows on the server","options":[],"arguments":[],"commands":[]}"#;
+
 const VERSION_NODE: &str = r#"{"name":"version","about":"Print the version of urd","options":[],"arguments":[],"commands":[]}"#;
 
 const HELP_NODE: &str = concat!(
@@ -218,7 +236,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));

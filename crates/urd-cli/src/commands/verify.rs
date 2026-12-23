@@ -263,15 +263,18 @@ async fn check<E: Env>(
         }
         each(checked);
     };
-    let opened = repo::open_reading(&env, &location).await?;
+    let opened = repo::open_api(context, &location, repo::Access::Reading).await?;
     let first = attempt(&env, git.clone(), &opened.engine, &how, &mut on_check).await;
     opened.close(context).await;
     let verified = match first {
         Err(VerifyError::Repository { error, .. }) if refused_read_only(&error) => {
             given.set(seen.replace(0));
-            let opened = repo::open_deferred(&env, &location).await?;
+            let opened = repo::open_api(context, &location, repo::Access::Deferred).await?;
             let second = attempt(&env, git, &opened.engine, &how, &mut on_check).await;
-            let closed = opened.local.close().await;
+            let (closed, notes) = opened.finish().await;
+            for note in notes {
+                context.warn(note);
+            }
             let verified = second.map_err(|error| verify_failure(error, &args.path, &location))?;
             closed.map_err(|error| {
                 Failure::system(
