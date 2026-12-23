@@ -104,7 +104,11 @@ fn same_output(through_daemon: bool) {
         for (line, before) in lines.iter().zip(&local) {
             let args: Vec<&str> = line.iter().map(String::as_str).collect();
             let after = urd(&env, &a, &vars, &args).await;
-            assert_eq!(&after, before, "urd {line:?} once published");
+            assert_eq!(
+                steady(&after),
+                steady(before),
+                "urd {line:?} once published"
+            );
         }
 
         let node_dir = root.join("node");
@@ -126,7 +130,7 @@ fn same_output(through_daemon: bool) {
         for (line, before) in lines.iter().zip(&local) {
             let args: Vec<&str> = line.iter().map(String::as_str).collect();
             let after = urd(&env, &b, &vars, &args).await;
-            assert_eq!(&after, before, "urd {line:?} in a clone");
+            assert_eq!(steady(&after), steady(before), "urd {line:?} in a clone");
         }
         if let Some(daemon) = daemon {
             knows_main(&daemon.view, &server, None).await;
@@ -134,4 +138,21 @@ fn same_output(through_daemon: bool) {
         }
         server.stop().await;
     });
+}
+
+/// `ran` without the lines that say how long the command took, which change from run to run.
+fn steady(ran: &Ran) -> Ran {
+    let kept = |text: &str| {
+        let mut kept = String::new();
+        for line in text.lines().filter(|line| !line.starts_with("took ")) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        kept
+    };
+    Ran {
+        exit: ran.exit,
+        out: kept(&ran.out),
+        err: kept(&ran.err),
+    }
 }
