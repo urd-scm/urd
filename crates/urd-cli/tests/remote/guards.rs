@@ -198,3 +198,47 @@ fn without_its_server_a_repository_still_reads_what_its_cache_holds() {
         assert!(ran.out.contains("cache"), "{ran:?}");
     });
 }
+
+#[test]
+fn a_commit_whose_ref_cant_be_made_stays_on_the_server_and_says_why() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let (a, b) = (root.join("a"), root.join("b"));
+        made(&env, &a, &vars, &server.url()).await;
+        login(&env, &a, &vars, &server.write).await;
+        ok(&env, &a, &vars, &["publish", "--ref", "topic/x"]).await;
+        let out = ok(
+            &env,
+            &root,
+            &vars,
+            &[
+                "clone",
+                "--materialized",
+                "--ref",
+                "topic",
+                &server.url(),
+                "b",
+            ],
+        )
+        .await;
+        assert!(out.contains("it has no topic yet"), "{out}");
+
+        // A ref `topic` can't be made beside `topic/x`.
+        write(&env, &b.join("README"), b"from b\n").await;
+        let ran = urd(&env, &b, &vars, &["commit", "-m", "two"]).await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        let warning = ran
+            .err
+            .lines()
+            .find(|line| line.starts_with("warning: "))
+            .unwrap_or_default();
+        assert!(
+            warning.starts_with(
+                "warning: the commit is on the server, but `topic` could not be moved to it: "
+            ) && warning.contains("topic/x")
+                && warning.ends_with("; `urd sync` moves it"),
+            "{ran:?}"
+        );
+        server.stop().await;
+    });
+}

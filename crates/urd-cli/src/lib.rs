@@ -308,6 +308,8 @@ pub mod repo;
 pub mod repository;
 pub mod resolve;
 pub mod revision;
+#[cfg(test)]
+mod testing;
 pub mod tokens;
 pub mod url;
 
