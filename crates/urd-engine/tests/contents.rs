@@ -103,6 +103,62 @@ fn a_call_holds_at_most_the_bytes_of_the_largest_object() {
     });
 }
 
+#[test]
+fn contents_put_with_their_frames_are_put_as_without() {
+    run(async {
+        let repo = Repo::new().await;
+        let contents = [content(1), content(2), Vec::new(), content(1)];
+        let ids: Vec<_> = contents.iter().map(|c| ContentId::of(c)).collect();
+        let framed: Vec<(Vec<u8>, Vec<u8>)> = contents
+            .iter()
+            .map(|bytes| (bytes.clone(), plain_frame(bytes)))
+            .collect();
+        assert_eq!(
+            repo.engine
+                .put_framed_contents(framed.clone())
+                .await
+                .unwrap(),
+            ids
+        );
+        assert_eq!(repo.engine.has_contents(&ids).await.unwrap(), [true; 4]);
+        assert_eq!(
+            repo.engine.read_content(ids[1]).await.unwrap(),
+            Some(content(2))
+        );
+        let infos = repo.engine.content_infos(&ids).await.unwrap();
+        assert!(infos.iter().all(Option::is_some), "{infos:?}");
+        assert_eq!(repo.engine.put_framed_contents(framed).await.unwrap(), ids);
+        // The bounds of a call of contents.
+        let past: Vec<(Vec<u8>, Vec<u8>)> = (0..=MAX_ITEMS as u64)
+            .map(|n| (content(n), plain_frame(&content(n))))
+            .collect();
+        assert_eq!(
+            refusal(repo.engine.put_framed_contents(past).await),
+            Refusal::TooManyItems {
+                count: 1025,
+                max: 1024
+            }
+        );
+    });
+}
+
+/// The frame of the content `bytes`, uncompressed.
+fn plain_frame(bytes: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    urd_types::frame::encode(
+        &urd_types::frame::Frame {
+            id: ContentId::of(bytes).hash(),
+            tag: urd_types::object::ObjectType::Content.tag(),
+            codec: urd_types::frame::Codec::None,
+            raw_len: u32::try_from(bytes.len()).unwrap(),
+            payload: bytes,
+        },
+        &mut frame,
+    )
+    .unwrap();
+    frame
+}
+
 /// The nodes of a sharded list of `n` changes, the top one last, with the contents they
 /// name.
 fn nodes(n: u64) -> Vec<Vec<u8>> {
