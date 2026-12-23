@@ -37,6 +37,7 @@ use urd_engine::{
 };
 use urd_env::{Env, Net};
 use urd_proto::v1 as pb;
+use urd_store::Namespace;
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
@@ -574,9 +575,14 @@ impl RemoteClient {
 
 impl RepoApi for RemoteClient {
     async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        self.has_contents_in(Namespace::PUBLIC, ids).await
+    }
+
+    async fn has_contents_in(&self, ns: &Namespace, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
         check_ids(ids.len())?;
         let request = pb::HasContentsRequest {
             ids: ids_bytes(ids),
+            region: wire::region_of(ns),
             ..Default::default()
         };
         let answer = self
@@ -593,10 +599,19 @@ impl RepoApi for RemoteClient {
     }
 
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
+        self.put_contents_in(Namespace::PUBLIC, contents).await
+    }
+
+    async fn put_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<Vec<u8>>,
+    ) -> Result<Vec<ContentId>, Error> {
         check_call(&contents)?;
         let asked = contents.len();
         let request = pb::PutContentsRequest {
             contents,
+            region: wire::region_of(ns),
             ..Default::default()
         };
         let answer = self
@@ -627,8 +642,17 @@ impl RepoApi for RemoteClient {
     }
 
     async fn read_content(&self, content: ContentId) -> Result<Option<Vec<u8>>, Error> {
+        self.read_content_in(Namespace::PUBLIC, content).await
+    }
+
+    async fn read_content_in(
+        &self,
+        ns: &Namespace,
+        content: ContentId,
+    ) -> Result<Option<Vec<u8>>, Error> {
         let request = pb::ReadContentRequest {
             id: id_bytes(content),
+            region: wire::region_of(ns),
             ..Default::default()
         };
         let answer = self
@@ -642,9 +666,18 @@ impl RepoApi for RemoteClient {
     }
 
     async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
+        self.content_infos_in(Namespace::PUBLIC, ids).await
+    }
+
+    async fn content_infos_in(
+        &self,
+        ns: &Namespace,
+        ids: &[ContentId],
+    ) -> Result<Vec<Option<ContentInfo>>, Error> {
         check_ids(ids.len())?;
         let request = pb::ContentInfosRequest {
             ids: ids_bytes(ids),
+            region: wire::region_of(ns),
             ..Default::default()
         };
         let answer = self
@@ -670,9 +703,19 @@ impl RepoApi for RemoteClient {
     }
 
     async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
+        self.contents_of_git_blobs_in(Namespace::PUBLIC, blobs)
+            .await
+    }
+
+    async fn contents_of_git_blobs_in(
+        &self,
+        ns: &Namespace,
+        blobs: &[Oid],
+    ) -> Result<Vec<Option<ContentId>>, Error> {
         check_ids(blobs.len())?;
         let request = pb::ContentsOfGitBlobsRequest {
             blobs: blobs.iter().map(|blob| blob.as_bytes().to_vec()).collect(),
+            region: wire::region_of(ns),
             ..Default::default()
         };
         let answer = self

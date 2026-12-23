@@ -5,6 +5,10 @@
 //! to `Expand` must give the root, then each object a node it gave names, down to the depth
 //! and up to the size asked, each after the node that names it, the trees level by level.
 //! Anything else is a [`BadAnswer`], and the answer ends there.
+//!
+//! Each part of an answer names the namespace its frames were read from: the one a `Get`
+//! asked, or, for an `Expand`, the public one or a region it listed, and only for contents
+//! and chunks. A part of another namespace is a [`BadAnswer`] too.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,7 +18,7 @@ use connectrpc::client::{ClientTransport, ServerStream, SharedHttp2Connection};
 use connectrpc::{ConnectError, ErrorCode, StreamMessage};
 use urd_engine::{Error, MAX_CALL_BYTES, MAX_ITEMS, Refusal, TransportKind};
 use urd_proto::objects::v1 as po;
-use urd_store::StoreError;
+use urd_store::{Namespace, RegionId, StoreError};
 use urd_types::Hash;
 use urd_types::frame::{self, MAX_PAYLOAD_LEN};
 use urd_types::id::TreeId;
@@ -88,8 +92,12 @@ impl fmt::Debug for Object {
 pub struct Part {
     /// The objects, in the order the server gave them.
     pub objects: Vec<Object>,
-    /// Ids asked, or named by a node given, that the repository lacks.
+    /// Ids asked, or named by a node given, that the repository lacks, in the namespace
+    /// they were asked in.
     pub missing: Vec<Hash>,
+    /// The namespace its contents and chunks were read from: the public one, or a region's.
+    /// Nodes of trees are public, and come in parts of the public namespace.
+    pub namespace: Namespace,
 }
 
 /// Why a call of the service of objects, or a fetch, failed.
@@ -180,6 +188,9 @@ pub enum Wrong {
     Order,
     /// An object asked for, or named, that the answer neither gave nor named missing.
     LeftOut,
+    /// A part of a namespace the call did not ask for, or an object other than a content
+    /// or a chunk in a part of a region's: the region, if it names one.
+    Namespace(Option<String>),
 }
 
 impl fmt::Display for Wrong {
@@ -194,6 +205,13 @@ impl fmt::Display for Wrong {
             Self::Node(why) => write!(f, "a node of a tree that does not read: {why}"),
             Self::Order => f.write_str("a node of the trees out of the order of their levels"),
             Self::LeftOut => f.write_str("an object neither given nor named missing"),
+            Self::Namespace(None) => f.write_str("a part of the public namespace not asked for"),
+            Self::Namespace(Some(region)) => {
+                write!(
+                    f,
+                    "a part of the region {region:?}, not asked for or not of contents"
+                )
+            }
         }
     }
 }
@@ -210,9 +228,11 @@ type Body = <SharedHttp2Connection as ClientTransport>::ResponseBody;
 pub struct Answer {
     stream: ServerStream<Body, po::__buffa::view::FramesView<'static>>,
     expect: Expect,
+    /// The namespaces its parts may be of.
+    spaces: Spaces,
     timeout: Duration,
-    /// The message being given out, and the place of its next frame.
-    current: Option<(StreamMessage<po::Frames>, usize)>,
+    /// The message being given out, the place of its next frame, and its namespace.
+    current: Option<(StreamMessage<po::Frames>, usize, Namespace)>,
     /// Whether the answer ended, or failed.
     ended: bool,
     /// Whether the server refused to go on for the size of the answer.
@@ -224,6 +244,31 @@ impl fmt::Debug for Answer {
         f.debug_struct("Answer")
             .field("ended", &self.ended)
             .finish_non_exhaustive()
+    }
+}
+
+/// The namespaces the parts of an answer may be of.
+enum Spaces {
+    /// This one alone: that of a `Get`.
+    Only(Namespace),
+    /// The public one, and these regions: those of an `Expand`.
+    Public(Vec<RegionId>),
+}
+
+impl Spaces {
+    /// The namespace of a part that names `region`, if the answer may hold it.
+    fn of(&self, region: Option<&str>) -> Result<Namespace, ObjectsError> {
+        let wrong = || bad(None, Wrong::Namespace(region.map(str::to_owned)));
+        let ns = match region {
+            None => Namespace::Public,
+            Some(region) => Namespace::Region(RegionId::new(region).map_err(|_| wrong())?),
+        };
+        let asked = match (self, &ns) {
+            (Self::Only(asked), ns) => asked == ns,
+            (Self::Public(_), Namespace::Public) => true,
+            (Self::Public(listed), Namespace::Region(region)) => listed.contains(region),
+        };
+        if asked { Ok(ns) } else { Err(wrong()) }
     }
 }
 
@@ -263,9 +308,24 @@ impl ObjectsClient {
     /// [`ObjectsError::Remote`] if the call fails before its answer starts, or names more
     /// than [`MAX_OBJECT_IDS`] ids, which it refuses before sending.
     pub async fn get(&self, ids: &[Hash]) -> Result<Answer, ObjectsError> {
+        self.get_in(Namespace::PUBLIC, ids).await
+    }
+
+    /// The objects `ids` names in the namespace `ns`, as an answer to read: as
+    /// [`get`](Self::get), whose answer it is in the public namespace. An object the
+    /// repository holds in another namespace alone is missing.
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get); a region the repository does not have is refused with
+    /// [`Refusal::UnknownRegion`].
+    pub async fn get_in(&self, ns: &Namespace, ids: &[Hash]) -> Result<Answer, ObjectsError> {
         check_ids(ids.len())?;
         let mut asked = BTreeMap::new();
-        let mut request = po::GetRequest::default();
+        let mut request = po::GetRequest {
+            region: wire::region_of(ns),
+            ..Default::default()
+        };
         for id in ids {
             if asked.insert(*id, false).is_none() {
                 request.ids.push(wire::hash_bytes(*id));
@@ -276,7 +336,7 @@ impl ObjectsClient {
             .call(self.client.get_with_options(request, self.remote.options()))
             .await
             .map_err(ObjectsError::Remote)?;
-        Ok(self.answer(stream, Expect::Get(asked)))
+        Ok(self.answer(stream, Expect::Get(asked), Spaces::Only(ns.clone())))
     }
 
     /// Every node of the trees under `root`, down to `depth` levels of directories below it
@@ -293,10 +353,32 @@ impl ObjectsClient {
         depth: Option<u32>,
         contents_up_to: Option<u64>,
     ) -> Result<Answer, ObjectsError> {
+        self.expand_in(root, depth, contents_up_to, &[]).await
+    }
+
+    /// As [`expand`](Self::expand), with the contents of the files of `regions` too, read
+    /// from their namespaces; the contents of a file of a region not listed are named
+    /// missing.
+    ///
+    /// # Errors
+    ///
+    /// As [`expand`](Self::expand); a region the repository does not have is refused with
+    /// [`Refusal::UnknownRegion`].
+    pub async fn expand_in(
+        &self,
+        root: TreeId,
+        depth: Option<u32>,
+        contents_up_to: Option<u64>,
+        regions: &[RegionId],
+    ) -> Result<Answer, ObjectsError> {
         let request = po::ExpandRequest {
             root: wire::id_bytes(root),
             depth,
             contents_up_to,
+            regions: regions
+                .iter()
+                .map(|region| region.as_str().to_owned())
+                .collect(),
             ..Default::default()
         };
         let stream = self
@@ -323,6 +405,7 @@ impl ObjectsClient {
                 named,
                 level: 0,
             }),
+            Spaces::Public(regions.to_vec()),
         ))
     }
 
@@ -334,9 +417,21 @@ impl ObjectsClient {
     /// [`ObjectsError::Remote`] if the call fails, or names more than [`MAX_OBJECT_IDS`]
     /// ids, which it refuses before sending.
     pub async fn has(&self, ids: &[Hash]) -> Result<Vec<bool>, ObjectsError> {
+        self.has_in(Namespace::PUBLIC, ids).await
+    }
+
+    /// Which of the objects `ids` names the namespace `ns` holds, in their order: as
+    /// [`has`](Self::has), whose answer it is in the public namespace.
+    ///
+    /// # Errors
+    ///
+    /// As [`has`](Self::has); a region the repository does not have is refused with
+    /// [`Refusal::UnknownRegion`].
+    pub async fn has_in(&self, ns: &Namespace, ids: &[Hash]) -> Result<Vec<bool>, ObjectsError> {
         check_ids(ids.len())?;
         let request = po::HasRequest {
             ids: ids.iter().map(|id| wire::hash_bytes(*id)).collect(),
+            region: wire::region_of(ns),
             ..Default::default()
         };
         let answer = self
@@ -367,6 +462,18 @@ impl ObjectsClient {
     /// [`ObjectsError::Remote`] if the call fails, or is refused: for one, if a frame is
     /// wrong, or of a tree or a changeset, in which case nothing of it is stored.
     pub async fn put(&self, frames: Vec<Vec<u8>>) -> Result<(), ObjectsError> {
+        self.put_in(Namespace::PUBLIC, frames).await
+    }
+
+    /// Stores the objects of `frames` in the namespace `ns`: as [`put`](Self::put), which
+    /// stores them in the public namespace. Only contents and chunks are stored in a
+    /// region's: a frame of a list of file changes is refused there.
+    ///
+    /// # Errors
+    ///
+    /// As [`put`](Self::put); a region the repository does not have is refused with
+    /// [`Refusal::UnknownRegion`].
+    pub async fn put_in(&self, ns: &Namespace, frames: Vec<Vec<u8>>) -> Result<(), ObjectsError> {
         if frames.len() > MAX_ITEMS {
             return Err(ObjectsError::Remote(Error::Refused(
                 Refusal::TooManyItems {
@@ -390,6 +497,7 @@ impl ObjectsClient {
         }
         let request = po::PutRequest {
             frames,
+            region: wire::region_of(ns),
             ..Default::default()
         };
         self.remote
@@ -403,10 +511,12 @@ impl ObjectsClient {
         &self,
         stream: ServerStream<Body, po::__buffa::view::FramesView<'static>>,
         expect: Expect,
+        spaces: Spaces,
     ) -> Answer {
         Answer {
             stream,
             expect,
+            spaces,
             timeout: self.remote.timeout(),
             current: None,
             ended: false,
@@ -459,28 +569,36 @@ impl Answer {
 
     async fn read(&mut self) -> Result<Option<Part>, ObjectsError> {
         loop {
-            if let Some((message, at)) = self.current.take() {
-                let mut part = Part::default();
-                if at == 0 {
-                    for id in message.missing() {
-                        let id = wire::hash(id, "missing")
-                            .map_err(|why| bad(None, Wrong::Undecodable(why.to_string())))?;
-                        self.expect.missing(id)?;
-                        part.missing.push(id);
-                    }
-                }
+            if let Some((message, at, namespace)) = self.current.take() {
+                let mut part = Part {
+                    namespace,
+                    ..Part::default()
+                };
                 let mut bytes = 0;
                 let mut at = at;
                 while bytes < PART_OBJECT_BYTES
                     && let Some(frame) = message.frames().get(at)
                 {
                     let object = self.expect.object(frame)?;
+                    if !part.namespace.admits(object.ty) {
+                        let region = part.namespace.region().map(|r| r.as_str().to_owned());
+                        return Err(bad(Some(object.id), Wrong::Namespace(region)));
+                    }
                     bytes += object.bytes.len();
                     part.objects.push(object);
                     at += 1;
                 }
                 if at < message.frames().len() {
-                    self.current = Some((message, at));
+                    self.current = Some((message, at, part.namespace.clone()));
+                } else {
+                    // The ids named missing once the frames before them are given: a node of
+                    // the message may name them.
+                    for id in message.missing() {
+                        let id = wire::hash(id, "missing")
+                            .map_err(|why| bad(None, Wrong::Undecodable(why.to_string())))?;
+                        self.expect.missing(id)?;
+                        part.missing.push(id);
+                    }
                 }
                 return Ok(Some(part));
             }
@@ -499,7 +617,8 @@ impl Answer {
                 self.expect.complete()?;
                 return Ok(None);
             };
-            self.current = Some((message, 0));
+            let namespace = self.spaces.of(message.region())?;
+            self.current = Some((message, 0, namespace));
         }
     }
 

@@ -163,6 +163,13 @@ impl<A> Stores<A> {
     pub fn feed(&self, name: &str) -> RefFeed {
         self.repos[name].2.clone()
     }
+
+    /// The same, with `regions` the regions of the store of the repository `name`.
+    pub fn with_regions(mut self, name: &str, regions: urd_engine::RegionMap) -> Self {
+        let (_, store, _) = self.repos.get_mut(name).unwrap();
+        *store = store.clone().with_regions(regions);
+        self
+    }
 }
 
 impl<A: RepoApi + 'static> Resolve for Stores<A> {

@@ -107,6 +107,9 @@ message Refusal {
     NotOwner not_owner = 21;
     // A workspace made for a user whose name is too long.
     TooManyItems owner_too_long = 22;
+    // A call in the namespace of a region the repository does not have: the region's id.
+    // Its code is `not_found`.
+    string unknown_region = 23;
   }
 }
 

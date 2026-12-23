@@ -13,9 +13,9 @@
 //!
 //! The Connect code of a failed call says its class, so that a client that reads only codes
 //! still acts right: `invalid_argument` for a call that can never succeed as it is,
-//! `failed_precondition` for one the state refuses, `not_found` for an unknown changeset,
-//! `aborted` for a lost race, `unavailable` for a store that failed, `data_loss` for a
-//! damaged repository. A client checks that the code is the one its detail has.
+//! `failed_precondition` for one the state refuses, `not_found` for an unknown changeset or
+//! region, `aborted` for a lost race, `unavailable` for a store that failed, `data_loss` for
+//! a damaged repository. A client checks that the code is the one its detail has.
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
@@ -87,6 +87,7 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::WorkspaceExists(_)
             | R::NoSuchVersion(_) => ErrorCode::FailedPrecondition,
             R::NotOwner(_) => ErrorCode::PermissionDenied,
+            R::UnknownRegion(_) => ErrorCode::NotFound,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
@@ -450,6 +451,7 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         })),
         Refusal::ZeroLimit => R::ZeroLimit(empty()),
         Refusal::UnknownTree { tree } => R::UnknownTree(id_bytes(*tree)),
+        Refusal::UnknownRegion { region } => R::UnknownRegion(region.as_str().to_owned()),
         Refusal::TooWide {
             include,
             exclude,
@@ -576,6 +578,9 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
         R::ZeroLimit(_) => Refusal::ZeroLimit,
         R::UnknownTree(tree) => Refusal::UnknownTree {
             tree: id(tree, "tree")?,
+        },
+        R::UnknownRegion(region) => Refusal::UnknownRegion {
+            region: wire::region(region)?,
         },
         R::TooWide(too) => Refusal::TooWide {
             include: size(too.include),

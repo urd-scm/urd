@@ -163,6 +163,21 @@ pub(crate) fn maybe_ref_name(text: Option<&str>, what: &'static str) -> Read<Opt
     text.map(|text| ref_name(text, what)).transpose()
 }
 
+/// The id of a region.
+pub(crate) fn region(text: &str) -> Read<urd_store::RegionId> {
+    urd_store::RegionId::new(text).map_err(|error| Bad::new("region", error))
+}
+
+/// The namespace a call names with `region`: the public one for `None`.
+pub(crate) fn namespace(text: Option<&str>) -> Read<urd_store::Namespace> {
+    text.map(region).transpose().map(urd_store::Namespace::of)
+}
+
+/// What a call sends as the region of the namespace `ns`: nothing for the public one.
+pub(crate) fn region_of(ns: &urd_store::Namespace) -> Option<String> {
+    ns.region().map(|region| region.as_str().to_owned())
+}
+
 /// The name of a source.
 pub(crate) fn source_name(text: &str) -> Read<SourceName> {
     SourceName::new(text).map_err(|error| Bad::new("source", error))

@@ -628,3 +628,68 @@ fn the_objects_of_a_repository_are_served_as_stored_and_fetched_whole() {
         server.stop().await;
     });
 }
+
+#[test]
+fn a_server_without_regions_refuses_every_call_that_names_one() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let server = Running::start(&dir).await;
+        let repo = server.client("mono");
+        let (first, _) = commit(&repo, None, 1, "people/a.txt", b"one\n", 1).await;
+        let root = repo.root_tree(first).await.unwrap();
+        let content = urd_types::id::ContentId::of(b"one\n");
+        let hr = urd_store::Namespace::Region(urd_store::RegionId::new("hr").unwrap());
+        let unknown = |error: &Error| {
+            matches!(
+                error,
+                Error::Refused(urd_engine::Refusal::UnknownRegion { region })
+                    if region.as_str() == "hr"
+            )
+        };
+        let refused = |result: Result<Vec<urd_rpc::Part>, urd_rpc::ObjectsError>| match result {
+            Err(urd_rpc::ObjectsError::Remote(error)) => {
+                assert!(error.to_string().contains("hr"), "{error}");
+                unknown(&error)
+            }
+            other => panic!("{other:?}"),
+        };
+        let objects = repo.objects();
+        let parts = |answer: Result<urd_rpc::Answer, urd_rpc::ObjectsError>| async move {
+            let mut answer = answer?;
+            let mut parts = Vec::new();
+            while let Some(part) = answer.next().await? {
+                parts.push(part);
+            }
+            Ok(parts)
+        };
+        assert!(refused(
+            parts(objects.get_in(&hr, &[content.hash()]).await).await
+        ));
+        let region = urd_store::RegionId::new("hr").unwrap();
+        assert!(refused(
+            parts(objects.expand_in(root, None, Some(100), &[region]).await).await
+        ));
+        let has = objects.has_in(&hr, &[content.hash()]).await;
+        assert!(matches!(&has, Err(urd_rpc::ObjectsError::Remote(e)) if unknown(e)));
+        let put = objects.put_in(&hr, Vec::new()).await;
+        assert!(matches!(&put, Err(urd_rpc::ObjectsError::Remote(e)) if unknown(e)));
+        for error in [
+            repo.read_content_in(&hr, content).await.unwrap_err(),
+            repo.has_contents_in(&hr, &[content]).await.unwrap_err(),
+            repo.put_contents_in(&hr, vec![b"two\n".to_vec()])
+                .await
+                .unwrap_err(),
+            repo.content_infos_in(&hr, &[content]).await.unwrap_err(),
+            repo.contents_of_git_blobs_in(&hr, &[]).await.unwrap_err(),
+        ] {
+            assert!(unknown(&error), "{error:?}");
+        }
+        // The public namespace as before: the contents are there.
+        assert_eq!(
+            repo.read_content(content).await.unwrap().as_deref(),
+            Some(&b"one\n"[..])
+        );
+        assert_eq!(objects.has(&[content.hash()]).await.unwrap(), [true]);
+        server.stop().await;
+    });
+}
