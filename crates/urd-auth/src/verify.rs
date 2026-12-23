@@ -383,3 +383,62 @@ fn seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use urd_env::RealEnv;
+
+    use super::{ANSWERS, Call, Refusal, Target, Verifier};
+    use crate::{Grant, Op, Repos, RootKey};
+
+    /// The second `verifier` keeps the answers of `token` for, and how many it keeps.
+    fn kept(verifier: &Verifier, token: &str) -> (u64, usize) {
+        let cache = verifier.cache.lock().unwrap();
+        let answers = cache.tokens[token].answers.lock().unwrap();
+        (answers.second, answers.calls.len())
+    }
+
+    #[test]
+    fn the_answers_of_a_second_are_kept_up_to_their_bound_and_given_again() {
+        let env = RealEnv::new();
+        let key = RootKey::generate(&env).unwrap();
+        let second = 1_800_000_000;
+        let now = UNIX_EPOCH + Duration::from_secs(second);
+        let grant = Grant {
+            user: "ada".to_owned(),
+            repos: Repos::All,
+            op: Op::Write,
+            expires: now + Duration::from_hours(1),
+        };
+        let token = key.mint(&env, &grant).unwrap();
+        let token = token.as_str();
+        let verifier = Verifier::new(key.public());
+        let call = |repo| Call {
+            target: Target::Repo(repo),
+            op: Op::Read,
+        };
+        let repos: Vec<String> = (0..=ANSWERS).map(|n| format!("r{n}")).collect();
+        // The answer of each call is kept for its second, up to the bound.
+        for (n, repo) in repos.iter().enumerate() {
+            verifier.check(token, &call(repo), now).unwrap();
+            assert_eq!(kept(&verifier, token), (second, (n + 1).min(ANSWERS)));
+        }
+        // An answer kept is given again within its second, without a check: one changed
+        // where it is kept is the one given.
+        {
+            let cache = verifier.cache.lock().unwrap();
+            let mut answers = cache.tokens[token].answers.lock().unwrap();
+            answers.calls[0].2 = Err(Refusal::Denied("as kept".to_owned()));
+        }
+        let given = verifier.check(token, &call("r0"), now).unwrap_err();
+        assert_eq!(given, Refusal::Denied("as kept".to_owned()));
+        // The one past the bound was not kept, and is checked again.
+        verifier.check(token, &call(&repos[ANSWERS]), now).unwrap();
+        // The next second forgets them all.
+        let next = now + Duration::from_secs(1);
+        verifier.check(token, &call("r0"), next).unwrap();
+        assert_eq!(kept(&verifier, token), (second + 1, 1));
+    }
+}

@@ -304,6 +304,81 @@ fn the_list_of_revoked_tokens_reads_as_the_file_holds_it() {
     let error = Revoked::parse("zz\n").unwrap_err();
     assert_eq!(error.line, 1);
     assert!(Revoked::parse("").unwrap().is_empty());
+    assert!(!listed.is_empty());
+}
+
+#[test]
+fn values_and_errors_say_what_they_are() {
+    assert_eq!(Op::Write.to_string(), "write");
+    assert_eq!(Repos::All.to_string(), "*");
+    assert_eq!(mono().to_string(), "mono");
+    let error = "delete".parse::<Op>().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "\"delete\" is not an operation: read, write or admin"
+    );
+    let error = "a b".parse::<Token>().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the token does not read: ' ' is not a letter of URL-safe base64"
+    );
+    let error = "ed25519/zz".parse::<PublicKey>().unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the key does not read: 2 hexadecimal digits, where a key has 64"
+    );
+    let error = Revoked::parse("0102\nabc\n").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "line 2: \"abc\" has an odd number of hexadecimal digits"
+    );
+    // A refusal says why, and names the call.
+    let (_, verifier, token) = setup(&grant("ada", mono(), Op::Read));
+    let refused = verifier
+        .check(token.as_str(), &call("web", Op::Write), now())
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "the token does not allow a call that writes \"web\""
+    );
+    let refused = verifier
+        .check(token.as_str(), &server(Op::Admin), now())
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "the token does not allow a call that needs admin of the server"
+    );
+    let refused = verifier
+        .check(
+            token.as_str(),
+            &call("mono", Op::Read),
+            now() + Duration::from_hours(2),
+        )
+        .unwrap_err();
+    assert_eq!(refused.to_string(), "the token has expired");
+}
+
+#[test]
+fn a_token_is_read_up_to_sixteen_kibibytes() {
+    let env = RealEnv::new();
+    let (_, verifier, token) = setup(&grant("ada", Repos::All, Op::Write));
+    // A narrowing to a repository of a long name makes a long token, which is read whole.
+    let within = "r".repeat(14_000);
+    let long = token
+        .narrow(&env, &[Narrowing::Repo(within.clone())])
+        .unwrap();
+    verifier
+        .check(long.as_str(), &call(&within, Op::Read), now())
+        .unwrap();
+    let checked = verifier.check(long.as_str(), &call("mono", Op::Read), now());
+    assert!(is_denied(&checked), "{checked:?}");
+    // Past the bound, it is not read at all.
+    let past = "r".repeat(17_000);
+    let too_long = token
+        .narrow(&env, &[Narrowing::Repo(past.clone())])
+        .unwrap();
+    let checked = verifier.check(too_long.as_str(), &call(&past, Op::Read), now());
+    assert!(is_unauthenticated(&checked), "{checked:?}");
 }
 
 #[test]
