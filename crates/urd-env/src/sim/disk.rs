@@ -503,6 +503,10 @@ impl MetaOp {
 }
 
 /// One host's disk.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent settings, each of something a real system may lack"
+)]
 pub(crate) struct Disk {
     nodes: BTreeMap<NodeId, Node>,
     next_id: NodeId,
