@@ -1,7 +1,8 @@
 //! The client of the service of objects against what a server answers: an answer comes in
 //! parts of about 8 MiB of objects; an object of the largest size comes, one larger is
 //! refused; an answer that leaves out an object asked for, or gives the nodes of a tree out
-//! of the order of their levels, is refused; an answer cut for its size says so. A fetch
+//! of the order of their levels, is refused; an object two nodes name as of two types is
+//! of the type and level it was first named with; an answer cut for its size says so. A fetch
 //! reads the trees level by level when an expansion is cut for its size, and fails when it
 //! fails otherwise; it asks for contents in calls of at most a call's ids and about 16 MiB;
 //! a panic on its way is the caller's. What the client refuses before sending, and what
@@ -42,10 +43,11 @@ use urd_store::{Call, Fault, Faulty, MemObjects, ObjectBackend, StoreError};
 use urd_types::Hash;
 use urd_types::changeset::{FileChange, FileChanges, FileKind};
 use urd_types::frame::{self, Codec, Frame, MAX_PAYLOAD_LEN};
-use urd_types::id::{ChangesetId, ContentId, TreeId};
-use urd_types::object::ObjectType;
+use urd_types::id::{ChangesetId, ContentId, TreeId, TreeShardId};
+use urd_types::object::{Object as _, ObjectType};
 use urd_types::path::Name;
-use urd_types::tree::{Entry, Tree};
+use urd_types::shard::NewObject;
+use urd_types::tree::{Entry, Tree, TreeRoot};
 
 /// A server of objects that answers as it is told, from a store of its own.
 struct Scripted {
@@ -361,6 +363,98 @@ fn an_expansion_that_gives_a_node_after_one_of_a_deeper_level_is_refused() {
             }
             server.stop().await;
         }
+    });
+}
+
+/// The frames of an expansion in which two nodes name one tree, `x`, as of two types: a
+/// directory names it as a directory, of the level below; then a sharded directory of its
+/// own level names it as one of its shards. Then the frames of the nodes of that level, of
+/// another directory below, `y`, and of `x`; and the root's id.
+fn named_as_two_types() -> (Vec<Vec<u8>>, TreeId) {
+    /// Builds `tree`, keeping the frames of its nodes in `frames`: its id, and its nodes.
+    fn build(tree: &Tree, frames: &mut BTreeMap<Hash, Vec<u8>>) -> (TreeId, Vec<NewObject>) {
+        let mut built = Vec::new();
+        let id = tree.build(|object| built.push(object));
+        for object in &built {
+            frames.insert(object.hash, whole(object.hash, object.ty, &object.bytes));
+        }
+        (id, built)
+    }
+    let file = |n: usize| Entry::File {
+        content: ContentId::of(&n.to_le_bytes()),
+        size: 8,
+        kind: FileKind::Regular,
+    };
+    let mut frames: BTreeMap<Hash, Vec<u8>> = BTreeMap::new();
+    let dir = |id: TreeId, tree: &Tree| Entry::Dir {
+        tree: id,
+        rollup: tree.rollup(),
+    };
+    let mut x = Tree::default();
+    x.entries.insert(Name::new("in-x").unwrap(), file(1));
+    let (x_id, _) = build(&x, &mut frames);
+    let mut y = Tree::default();
+    y.entries.insert(Name::new("in-y").unwrap(), file(2));
+    let (y_id, _) = build(&y, &mut frames);
+    let mut d = Tree::default();
+    d.entries.insert(Name::new("x").unwrap(), dir(x_id, &x));
+    d.entries.insert(Name::new("y").unwrap(), dir(y_id, &y));
+    let (d_id, _) = build(&d, &mut frames);
+    // A large directory, cut into shards; its first shard's pointer then names `x`.
+    let mut large = Tree::default();
+    for n in 0..400 {
+        large
+            .entries
+            .insert(Name::new(format!("f{n:03}")).unwrap(), file(n));
+    }
+    let (large_id, built) = build(&large, &mut frames);
+    let TreeRoot::Sharded {
+        level,
+        mut pointers,
+    } = TreeRoot::from_bytes(&built.last().unwrap().bytes).unwrap()
+    else {
+        panic!("a directory of 400 files is not cut into shards");
+    };
+    assert_eq!(built.last().unwrap().hash, large_id.hash());
+    pointers[0].shard = TreeShardId::from_hash(x_id.hash());
+    let shards: Vec<Hash> = pointers[1..]
+        .iter()
+        .map(|pointer| pointer.shard.hash())
+        .collect();
+    let t = TreeRoot::Sharded { level, pointers };
+    let t_bytes = t.to_bytes();
+    let t_id = TreeId::from_hash(ObjectType::Tree.hash(&t_bytes));
+    frames.insert(t_id.hash(), whole(t_id.hash(), ObjectType::Tree, &t_bytes));
+    let mut root = Tree::default();
+    root.entries.insert(Name::new("d").unwrap(), dir(d_id, &d));
+    root.entries.insert(
+        Name::new("t").unwrap(),
+        Entry::Dir {
+            tree: t_id,
+            rollup: t.rollup(),
+        },
+    );
+    let (root_id, _) = build(&root, &mut frames);
+    let mut order = vec![root_id.hash(), d_id.hash(), t_id.hash()];
+    order.extend(shards);
+    order.extend([y_id.hash(), x_id.hash()]);
+    (order.iter().map(|id| frames[id].clone()).collect(), root_id)
+}
+
+#[test]
+fn an_object_two_nodes_name_as_of_two_types_is_of_the_type_and_level_first_named() {
+    run(async {
+        let env = RealEnv::new();
+        let (frames, root) = named_as_two_types();
+        let mut scripted = Scripted::new(MemObjects::new());
+        scripted.expansion = Some(frames.clone());
+        let (server, client) = serve(&env, &Arc::new(scripted)).await;
+        let parts = all(client.expand(root, None, None).await.unwrap())
+            .await
+            .unwrap();
+        let given: usize = parts.iter().map(|part| part.objects.len()).sum();
+        assert_eq!(given, frames.len());
+        server.stop().await;
     });
 }
 
