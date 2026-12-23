@@ -1,10 +1,10 @@
-//! Creating changesets: each checked and made known in order, then one transaction that
-//! moves the head. A put of changesets is the same, without the head: the same code checks
-//! both.
+//! Creating changesets: each checked in order, its tree derived with the others of the batch,
+//! all made known in order, then one transaction that moves the head. A put of changesets is
+//! the same, without the head: the same code checks both.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use urd_derive::{DeriveError, GraphRecord, RootTree, derive, healed_info};
+use urd_derive::{DeriveError, GraphRecord, RootTree, TreeBatch, derive, healed_info};
 use urd_env::Env;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
 use urd_store::{ObjectBackend, StoreError, StoreFetch};
@@ -42,6 +42,7 @@ pub(crate) async fn create<E: Env, O: ObjectBackend, M: MetaBackend>(
     let Some(last) = last else {
         return Err(Error::Refused(Refusal::EmptyBatch));
     };
+    batch.make_known().await?;
     let base = batch.first_parent;
     let moved = move_head(engine, workspace, last, base, expected).await;
     batch.after_head().await?;
@@ -59,19 +60,29 @@ pub(crate) async fn put<E: Env, O: ObjectBackend, M: MetaBackend>(
     for (index, bytes) in changesets.into_iter().enumerate() {
         ids.push(batch.add(index, bytes).await?);
     }
+    batch.make_known().await?;
     // With a deliberate bug, what a creation does once its head moved.
     batch.after_head().await?;
     Ok(ids)
 }
 
+/// The most bytes of objects a batch holds, the changesets checked and the nodes of their
+/// trees, before it makes them known and goes on: what bounds its memory.
+const HELD_BYTES: usize = 16 << 20;
+
 /// The changesets of a batch, as they are checked and made known.
 struct Batch<'a, E, O, M> {
     engine: &'a Engine<E, O, M>,
-    /// The changesets known so far: those of the batch made known, and the parents found
-    /// known.
+    /// The changesets known so far: those of the batch checked, made known or waiting to
+    /// be, and the parents found known.
     known: BTreeSet<ChangesetId>,
     /// The trees of the parents that copies were read from.
     trees: BTreeMap<ChangesetId, TreeId>,
+    /// The trees of the changesets checked, derived together, with the objects of those
+    /// changesets and of their trees, held until they are made known.
+    derived: TreeBatch<'a, O>,
+    /// The changesets checked and not made known yet, in order.
+    waiting: Vec<ChangesetId>,
     /// With a deliberate bug, the changesets whose trees are derived after the head moves,
     /// with their places in the batch.
     late_trees: Vec<(usize, ChangesetId)>,
@@ -99,15 +110,34 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             engine,
             known: BTreeSet::new(),
             trees: BTreeMap::new(),
+            derived: TreeBatch::new(&engine.objects),
+            waiting: Vec::new(),
             late_trees: Vec::new(),
             late_index: Vec::new(),
             first_parent: None,
         }
     }
 
-    /// Checks changeset `index` of the batch, whose bytes are `bytes`, and makes it known:
-    /// stored, with its tree, its graph record and its index entry.
+    /// Checks changeset `index` of the batch, whose bytes are `bytes`, and derives its tree
+    /// with the others of the batch: it waits to be made known ([`make_known`]), as those
+    /// before it. A changeset refused makes those before it known first, as if each had come
+    /// alone.
+    ///
+    /// [`make_known`]: Self::make_known
     async fn add(&mut self, index: usize, bytes: Vec<u8>) -> Result<ChangesetId, Error> {
+        match self.check(index, bytes).await {
+            Err(Error::Refused(refusal)) => {
+                self.make_known().await?;
+                Err(Error::Refused(refusal))
+            }
+            checked => checked,
+        }
+    }
+
+    /// Checks changeset `index` of the batch, whose bytes are `bytes`, and derives its tree
+    /// in the batch, holding its object with those of its tree; or, known already, takes it
+    /// as it is.
+    async fn check(&mut self, index: usize, bytes: Vec<u8>) -> Result<ChangesetId, Error> {
         let engine = self.engine;
         let id = ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes));
         let refuse = |why| refusal(index, id, why);
@@ -164,29 +194,65 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
 
         self.check_files(index, id, &changeset).await?;
 
-        // Stored, then derived: the tree, which may refuse the changes, then the graph
-        // record. A changeset whose tree is refused stays stored and unknown, as harmless as
-        // contents that no changeset names.
-        engine
-            .objects
-            .put(ObjectType::Changeset, id.hash(), bytes)
-            .await
-            .map_err(Error::objects)?;
         if planted!(engine, HeadBeforeTree) {
+            // Stored, with its graph record and its index entry, and its tree only once the
+            // head moved.
+            engine
+                .objects
+                .put(ObjectType::Changeset, id.hash(), bytes)
+                .await
+                .map_err(Error::objects)?;
             self.late_trees.push((index, id));
-        } else {
-            derive_tree(engine, index, id).await?;
-        }
-        derive::<GraphRecord, O>(&engine.objects, id)
-            .await
-            .map_err(Error::derive)?;
-        if planted!(engine, IndexAfterHead) {
-            self.late_index.push(id);
-        } else {
+            derive::<GraphRecord, O>(&engine.objects, id)
+                .await
+                .map_err(Error::derive)?;
             engine.index(&[id]).await?;
+            self.known.insert(id);
+            return Ok(id);
         }
+
+        // The tree, which may refuse the changes, derived in memory with those of the batch
+        // before it. A changeset whose tree is refused is stored all the same, and stays
+        // unknown, as harmless as contents that no changeset names.
+        match self.derived.add(id, &changeset).await {
+            Ok(_) => {}
+            Err(DeriveError::Refused(why)) => {
+                engine
+                    .objects
+                    .put(ObjectType::Changeset, id.hash(), bytes)
+                    .await
+                    .map_err(Error::objects)?;
+                return Err(refusal(index, id, ChangesetRefusal::Tree(why)));
+            }
+            Err(error) => return Err(Error::derive(error)),
+        }
+        self.derived.hold(ObjectType::Changeset, id.hash(), bytes);
+        self.waiting.push(id);
         self.known.insert(id);
+        if self.derived.held_bytes() >= HELD_BYTES {
+            self.make_known().await?;
+        }
         Ok(id)
+    }
+
+    /// Makes the changesets waiting known, in order: the objects of the changesets and of
+    /// their trees written together, then the mappings of their trees one after the other;
+    /// then, for each in turn, its graph record and its index entry, so that the entry of
+    /// each is written before the next is known.
+    async fn make_known(&mut self) -> Result<(), Error> {
+        let engine = self.engine;
+        self.derived.write().await.map_err(Error::derive)?;
+        for id in std::mem::take(&mut self.waiting) {
+            derive::<GraphRecord, O>(&engine.objects, id)
+                .await
+                .map_err(Error::derive)?;
+            if planted!(engine, IndexAfterHead) {
+                self.late_index.push(id);
+            } else {
+                engine.index(&[id]).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Checks the changed files of the changeset `id`, at `index` in the batch, in the
@@ -278,6 +344,11 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             ));
         }
         if let Some((from, parent)) = copy_from {
+            // A parent waiting in the batch is made known first: its tree is read as any
+            // known changeset's.
+            if self.waiting.contains(parent) {
+                self.make_known().await?;
+            }
             let tree = if let Some(&tree) = self.trees.get(parent) {
                 tree
             } else {

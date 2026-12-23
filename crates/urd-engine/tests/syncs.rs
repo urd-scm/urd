@@ -119,7 +119,7 @@ const TREE: u64 = 1_000;
 
 /// The path of file `n` of the tree.
 fn file(n: u64) -> RepoPath {
-    RepoPath::new(&format!("d{:02}/f{n:04}", n % 50)).unwrap()
+    RepoPath::new(format!("d{:02}/f{n:04}", n % 50)).unwrap()
 }
 
 /// The change that writes `bytes`.
@@ -156,7 +156,7 @@ fn history() -> (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
         .map(|n| format!("contents {n}\n").into_bytes())
         .collect();
     let first: BTreeMap<_, _> = (0..TREE)
-        .map(|n| (file(n), write(&contents[n as usize])))
+        .map(|n| (file(n), write(&contents[usize::try_from(n).unwrap()])))
         .collect();
     let (first, mut tip) = made(None, first, 0);
     let mut batch = Vec::new();

@@ -121,16 +121,23 @@
 //! the one refused; a sharded list is read one node at a time, never whole. A changeset
 //! known already passed every check once, and is taken as it is.
 //!
-//! Then it is made known, in the order the rules of derived values need: its object is
-//! stored, its tree derived (the tree is where step 7 refuses), its graph record derived;
-//! then its index entry is written. When every changeset of the batch is known, one
-//! transaction moves the head: "if `ws/<name>` is at version `expected` (absent, for 0): put
-//! the last changeset of the batch, append the log entry".
+//! Its tree is derived then, in memory, with those of the changesets of the batch before it
+//! ([`TreeBatch`](urd_derive::TreeBatch)): the tree is where step 7 refuses. The changesets
+//! checked are then made known together, in the order the rules of derived values need: the
+//! objects of the changesets and of their trees are written at the same time; then the
+//! mappings of their trees, one after the other; then, for each in turn, its graph record and
+//! its index entry. They are made known at the end of the batch, before a refusal (so that
+//! the changesets before it are known, as if each had come alone), before a copy reads the
+//! tree of one of them, and whenever the objects held pass 16 MiB. When every changeset of
+//! the batch is known, one transaction moves the head: "if `ws/<name>` is at version
+//! `expected` (absent, for 0): put the last changeset of the batch, append the log entry".
 //!
 //! - **All or nothing for the head.** After a refusal or any error the head did not move.
 //!   What was made known before stays known, and nothing names it: harmless, as contents
 //!   that no changeset names are. The object of a changeset whose tree is refused stays
-//!   stored, unknown: harmless too.
+//!   stored, unknown: harmless too. After a failure of a store, the changesets checked
+//!   before it may not be known yet, and some of their objects may be stored: the same call
+//!   again makes them known.
 //! - **Sent twice.** When the version no longer matches but the head is the last changeset
 //!   of the batch, the answer is the workspace as it is: a creation whose answer was lost
 //!   succeeds again, with the same head. Any other mismatch is the lost race,
@@ -261,14 +268,18 @@
 //! - the info of each contents its changes name, once: one record, never the contents,
 //!   unless they have no info, which they are read once to heal;
 //! - the tree nodes its changes touch, in proportion to `k` and to the depth of the tree,
-//!   and it writes as many;
+//!   and it writes as many; those that a changeset earlier in the batch made are read from
+//!   memory, not from the store;
 //! - a sharded list three times, one node at a time: to check it, to check its files, and
 //!   to derive the tree;
 //! - a few records of derived values, its parents' among them, and a few keys of the state.
 //!
-//! Never a number that grows with the tree or with the history. Besides the objects and
-//! derived values, it writes one transaction per changeset of the batch, for its index
-//! entry, and one that moves the head. A listing reads one node per level to find its
+//! Never a number that grows with the tree or with the history. The objects of the
+//! changesets of a batch and of their trees are written at the same time: a store that
+//! groups its writes, as `urd-local` does, makes a few syncs for a batch, where written one
+//! after the other each object would wait for one of its own. Besides the objects, it
+//! writes the mappings of each changeset's tree and graph record, one after the other, one
+//! transaction per changeset for its index entry, and one that moves the head. A listing reads one node per level to find its
 //! place: [`RepoApi::list_dir`] from the top of the changeset's tree, after reading its
 //! records, and [`RepoApi::list_tree`] from the directory whose id a listing gave, so that
 //! a walk of a whole tree, as a status takes, reads each node of it once.
