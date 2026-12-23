@@ -5,7 +5,8 @@ Usage: slices.py BASE OUTPUT
 
 Lists the mutants of what changed in `crates/` between BASE and HEAD (`cargo mutants
 --in-diff`), groups them by package and by the tests that cover their files
-(`mutants-tests.txt`), and cuts each group into slices of about `PER_SLICE` mutants. Writes
+(`mutants-tests.txt`), and cuts each group into slices of about `PER_SLICE` mutants, fewer
+for a package whose mutants are slow to test (`SLOW`). Writes
 `mutants=<json>` and `fuzz=<json>` to OUTPUT, the file `$GITHUB_OUTPUT` names, and the diff to
 `gate.diff`, which each slice makes again from the same commits.
 """
@@ -18,6 +19,9 @@ import subprocess
 import sys
 
 PER_SLICE = 40
+# Packages whose mutants each take minutes (each builds and runs many slow test programs), and
+# how many of them a slice holds, so that a slice ends well within the job's time limit.
+SLOW = {"urd-cli": 12}
 HERE = pathlib.Path(__file__).resolve().parent
 
 
@@ -59,7 +63,7 @@ def main():
 
     slices = []
     for (package, args), (files, count) in sorted(groups.items()):
-        n = max(1, math.ceil(count / PER_SLICE))
+        n = max(1, math.ceil(count / SLOW.get(package, PER_SLICE)))
         for k in range(n):
             slices.append({
                 "name": f"{package} {k + 1}/{n} ({count})",
