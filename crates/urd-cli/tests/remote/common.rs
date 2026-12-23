@@ -97,20 +97,31 @@ where
     F: FnOnce(RealEnv, PathBuf, Running) -> Fut,
     Fut: Future<Output = T>,
 {
+    // Made before the runtime, so that it is dropped after it, as a failed test unwinds too.
+    let env = RealEnv::new();
+    let scratch = Scratch(scratch_dir(&env));
+    let dir = scratch.0.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .unwrap();
-    let env = RealEnv::new();
-    let dir = scratch_dir(&env);
     let value = runtime.block_on(async {
         let server = Running::start(&dir.join("data")).await;
         test(env.clone(), dir.join("w"), server).await
     });
     drop(runtime);
-    remove_tree(&env, &dir);
+    drop(scratch);
     value
+}
+
+/// A scratch directory, removed when dropped: after the test, or as a failed test unwinds.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        remove_tree(&RealEnv::new(), &self.0);
+    }
 }
 
 /// Runs `test` as the client `test` of a simulation of `seed`, beside the host

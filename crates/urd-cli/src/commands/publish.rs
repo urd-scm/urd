@@ -64,6 +64,16 @@ use crate::url::RepoUrl;
 /// How many calls of `Put` run at once.
 const PUTS_AT_ONCE: usize = 4;
 
+/// How many objects a task reads from the store before it hands them on.
+const READ_CHUNK: usize = 128;
+
+/// How many tasks read objects from the store at once.
+const READS_AT_ONCE: usize = 8;
+
+/// How many changesets a wave holds: the objects of the next wave are sent while the server
+/// makes one known.
+const WAVE: usize = 128;
+
 /// The answer of `urd publish`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Published {
@@ -221,6 +231,8 @@ pub struct Sent {
     pub objects_sent: AtomicU64,
     /// The bytes of their frames.
     pub bytes_sent: AtomicU64,
+    /// The changesets made known so far.
+    pub made: AtomicU64,
     /// The refs checked.
     pub refs: u64,
     /// The tags checked.
@@ -337,40 +349,22 @@ pub async fn publish<E: Env, B: ObjectBackend, M: MetaBackend>(
         .map(|(changeset, _)| changeset)
         .collect();
 
-    // Their objects.
+    // Their objects and them, a wave at a time: the objects of a wave are sent while the
+    // server makes the wave before known.
     line.show(&format!("reading what {} changesets hold", missing.len()));
-    let mut wanted: BTreeSet<Hash> = BTreeSet::new();
-    for (_, changeset) in &missing {
-        objects_of(local, changeset, &mut wanted)
-            .await
-            .map_err(failed)?;
-    }
-    let wanted: Vec<Hash> = wanted.into_iter().collect();
-    let held = has_all(&objects, &wanted)
-        .await
-        .map_err(|e| failed(objects_failure(e)))?;
-    let to_send: Vec<Hash> = wanted
-        .iter()
-        .zip(&held)
-        .filter(|(_, held)| !**held)
-        .map(|(id, _)| *id)
-        .collect();
-    let total = to_send.len();
+    let waves = waves_of(local, &objects, &missing).await.map_err(failed)?;
+    let total: usize = waves.iter().map(|(_, ids)| ids.len()).sum();
     let describe = || {
         format!(
-            "sent {} of {total} objects, {}",
+            "sent {} of {total} objects, {}; made {} of {} changesets known",
             sent.objects_sent.load(Ordering::Relaxed),
-            progress::size(sent.bytes_sent.load(Ordering::Relaxed))
+            progress::size(sent.bytes_sent.load(Ordering::Relaxed)),
+            sent.made.load(Ordering::Relaxed),
+            missing.len()
         )
     };
-    let sending = send_objects(local, &objects, &to_send, &sent);
+    let sending = send_waves(client, local, &objects, &waves, &sent);
     line.during(sending, describe).await.map_err(failed)?;
-
-    // The changesets.
-    line.show(&format!("making {} changesets known", missing.len()));
-    send_changesets(client, local, &missing)
-        .await
-        .map_err(failed)?;
     sent.changesets_sent = missing.len() as u64;
 
     // The sources and their maps.
@@ -672,57 +666,155 @@ fn missing_object(id: Hash) -> Error {
     )))
 }
 
+/// Changesets to make known, parents first, with the objects to send before them.
+type Wave<'a> = (&'a [&'a (ChangesetId, Changeset)], Vec<Hash>);
+
+/// The changesets `missing` in waves of at most [`WAVE`], parents first, each with the
+/// objects it names first that the server lacks.
+async fn waves_of<'a, B: ObjectBackend>(
+    local: &B,
+    objects: &ObjectsClient,
+    missing: &'a [&'a (ChangesetId, Changeset)],
+) -> Result<Vec<Wave<'a>>, Error> {
+    let mut seen: BTreeSet<Hash> = BTreeSet::new();
+    let mut named = Vec::new();
+    for wave in missing.chunks(WAVE) {
+        let mut wanted = BTreeSet::new();
+        for (_, changeset) in wave {
+            objects_of(local, changeset, &mut wanted).await?;
+        }
+        wanted.retain(|id| seen.insert(*id));
+        named.push((wave, wanted));
+    }
+    let all: Vec<Hash> = seen.into_iter().collect();
+    let held = has_all(objects, &all).await.map_err(objects_failure)?;
+    let held: BTreeSet<Hash> = all
+        .into_iter()
+        .zip(held)
+        .filter_map(|(id, held)| held.then_some(id))
+        .collect();
+    Ok(named
+        .into_iter()
+        .map(|(wave, wanted)| {
+            let ids = wanted.into_iter().filter(|id| !held.contains(id)).collect();
+            (wave, ids)
+        })
+        .collect())
+}
+
+/// Sends `waves`: the objects of the first, then the changesets of each while the objects
+/// of the next go, so that a changeset goes only once the objects it names are on the
+/// server.
+async fn send_waves<B: ObjectBackend>(
+    client: &RemoteClient,
+    local: &B,
+    objects: &ObjectsClient,
+    waves: &[Wave<'_>],
+    sent: &Sent,
+) -> Result<(), Error> {
+    let Some((_, first)) = waves.first() else {
+        return Ok(());
+    };
+    send_objects(local, objects, first, sent).await?;
+    for (at, (changesets, _)) in waves.iter().enumerate() {
+        let next = waves.get(at + 1).map_or(&[][..], |(_, ids)| ids.as_slice());
+        let (objects_sent, made) = tokio::join!(
+            send_objects(local, objects, next, sent),
+            send_changesets(client, local, changesets),
+        );
+        made?;
+        objects_sent?;
+        sent.made
+            .fetch_add(changesets.len() as u64, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 /// Sends the objects `ids` from `local` through `objects`, each as the frame the store
 /// holds, in batches within the bounds of a call, at most [`PUTS_AT_ONCE`] at once, counted
-/// in `sent` as each batch is answered.
+/// in `sent` as each batch is answered. The frames are read [`READ_CHUNK`] at a time by at
+/// most [`READS_AT_ONCE`] tasks, while the calls before them run.
 async fn send_objects<B: ObjectBackend>(
     local: &B,
     objects: &ObjectsClient,
     ids: &[Hash],
     sent: &Sent,
 ) -> Result<(), Error> {
+    let mut reading = tokio::task::JoinSet::new();
     let mut running = tokio::task::JoinSet::new();
+    let mut chunks = ids.chunks(READ_CHUNK);
     let mut batch: Vec<Vec<u8>> = Vec::new();
     let mut raw = 0_u64;
-    let mut ids = ids.iter();
     loop {
-        let next = ids.next();
-        if let Some(&id) = next {
-            let frame = local
-                .frame(id)
-                .await
-                .map_err(store_error)?
-                .ok_or_else(|| missing_object(id))?;
-            let len = frame::decode(&frame)
-                .map(|(frame, _)| u64::from(frame.raw_len))
-                .map_err(|_| missing_object(id))?;
+        while reading.len() < READS_AT_ONCE {
+            let Some(chunk) = chunks.next() else {
+                break;
+            };
+            let (local, chunk) = (local.clone(), chunk.to_vec());
+            reading.spawn(async move { read_frames(&local, &chunk).await });
+        }
+        let Some(read) = reading.join_next().await else {
+            break;
+        };
+        for (frame, len) in read.map_err(|error| joined(&error))?? {
             if !batch.is_empty() && (batch.len() == MAX_ITEMS || raw + len > MAX_CALL_BYTES) {
                 spawn_put(&mut running, objects, std::mem::take(&mut batch));
                 raw = 0;
+                while running.len() >= PUTS_AT_ONCE {
+                    put_done(&mut running, sent).await?;
+                }
             }
             batch.push(frame);
             raw += len;
         }
-        if next.is_none() && !batch.is_empty() {
-            spawn_put(&mut running, objects, std::mem::take(&mut batch));
-        }
-        // At most so many at once; all of them at the end.
-        while running.len() >= PUTS_AT_ONCE || (next.is_none() && !running.is_empty()) {
-            let Some(done) = running.join_next().await else {
-                break;
-            };
-            let (count, bytes) = done.map_err(|error| {
-                store_error(urd_store::StoreError::Failed(std::sync::Arc::new(
-                    io::Error::other(error.to_string()),
-                )))
-            })??;
-            sent.objects_sent.fetch_add(count, Ordering::Relaxed);
-            sent.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
-        }
-        if next.is_none() {
-            return Ok(());
-        }
     }
+    if !batch.is_empty() {
+        spawn_put(&mut running, objects, batch);
+    }
+    while !running.is_empty() {
+        put_done(&mut running, sent).await?;
+    }
+    Ok(())
+}
+
+/// The frames of the objects `ids` in `local`, each with the length of its object whole.
+async fn read_frames<B: ObjectBackend>(
+    local: &B,
+    ids: &[Hash],
+) -> Result<Vec<(Vec<u8>, u64)>, Error> {
+    let mut frames = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let frame = local
+            .frame(id)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(|| missing_object(id))?;
+        let len = frame::decode(&frame)
+            .map(|(frame, _)| u64::from(frame.raw_len))
+            .map_err(|_| missing_object(id))?;
+        frames.push((frame, len));
+    }
+    Ok(frames)
+}
+
+/// Waits for one of the calls `running`, and counts what it sent in `sent`.
+async fn put_done(
+    running: &mut tokio::task::JoinSet<Result<(u64, u64), Error>>,
+    sent: &Sent,
+) -> Result<(), Error> {
+    if let Some(done) = running.join_next().await {
+        let (count, bytes) = done.map_err(|error| joined(&error))??;
+        sent.objects_sent.fetch_add(count, Ordering::Relaxed);
+        sent.bytes_sent.fetch_add(bytes, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// The error of a task that panicked or was cancelled.
+fn joined(error: &tokio::task::JoinError) -> Error {
+    store_error(urd_store::StoreError::Failed(std::sync::Arc::new(
+        io::Error::other(error.to_string()),
+    )))
 }
 
 /// Starts a call of `Put` of `frames` in `running`: it gives how many objects it sent, and
