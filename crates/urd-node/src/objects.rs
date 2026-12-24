@@ -27,7 +27,7 @@ use connectrpc::{
 use futures_util::stream::{self, Stream, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 use urd_auth::Token;
-use urd_engine::{Error, Transport, TransportKind};
+use urd_engine::{Error, Refusal, Transport, TransportKind};
 use urd_env::Env;
 use urd_proto::objects::v1 as po;
 use urd_rpc::{MAX_OBJECT_IDS, ObjectStore, ObjectsError, PART_BYTES};
@@ -229,7 +229,11 @@ impl<E: Env> po::Objects for NodeObjects<E> {
         let frames: Vec<Vec<u8>> = request.frames.iter().map(|frame| frame.to_vec()).collect();
         let client = caller.origin.client(&repo, caller.token.as_ref())?;
         let put = client.objects().put_in(&ns, frames).await;
-        noted(&self.shared, &repo, &ns, &caller, put).map_err(|error| relayed(&error))?;
+        // A put the server took trusts the token for nothing: only its refusal is noted.
+        if let Err(error) = &put {
+            note(&self.shared, &repo, &ns, caller.key(), Some(error));
+        }
+        put.map_err(|error| relayed(&error))?;
         Response::ok(po::PutResponse::default())
     }
 }
@@ -383,14 +387,15 @@ fn note<E: Env>(
     }
 }
 
-/// Whether `error` is the server's refusal of a token, for its repository.
+/// Whether `error` is the server's refusal of a token, for its repository, or of its user,
+/// for a region it no longer reads.
 pub(crate) fn refusal(error: &Error) -> bool {
     matches!(
         error,
         Error::Transport(Transport {
             kind: TransportKind::Unauthenticated | TransportKind::Denied,
             ..
-        })
+        }) | Error::Refused(Refusal::NotReader { .. })
     )
 }
 

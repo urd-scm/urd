@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use urd_env::{Env, File as _, Fs, LockKind, OpenOptions};
+use urd_env::{EntryKind, Env, File as _, Fs, LockKind, OpenOptions};
 
 /// The file that says where the daemon listens, and its secret.
 pub const DAEMON_FILE: &str = "daemon";
@@ -235,6 +235,80 @@ pub fn cache_dir(dir: &Path, origin: &str) -> PathBuf {
 /// repositories share one, and none shares what the daemon holds of another.
 pub fn repo_cache_dir(dir: &Path, origin: &str, repo: &str) -> PathBuf {
     cache_dir(dir, origin).join(folder_name(repo))
+}
+
+/// The entries of a store of `urd-local` other than its format mark, which goes last, so
+/// that a removal stopped half way is found and finished at the next opening.
+const OLD_STORE: [&str; 6] = [
+    urd_local::OBJECTS_DIR,
+    urd_local::META_DIR,
+    urd_local::REGIONS_DIR,
+    urd_local::LOCK_FILE,
+    urd_local::INTENT_FILE,
+    urd_local::FORMAT_DRAFT,
+];
+
+/// Removes from the folder of caches `cache` each cache of an older daemon: a store of
+/// `urd-local` directly in the folder of a server, its format mark there, which nothing
+/// reads since the caches are kept per repository. The caches of repositories beside it,
+/// in folders of their own, are kept.
+///
+/// # Errors
+///
+/// The failure of the disk; what was removed stays removed, and the next opening finishes.
+pub(crate) fn remove_old_caches<F: Fs>(fs: &F, cache: &Path) -> io::Result<()> {
+    let servers = match fs.read_dir(cache) {
+        Ok(servers) => servers,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for server in servers {
+        if server.kind != EntryKind::Dir {
+            continue;
+        }
+        let dir = cache.join(&server.name);
+        let mark = dir.join(urd_local::FORMAT_FILE);
+        match fs.metadata(&mark) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+        for name in OLD_STORE {
+            remove_tree(fs, &dir.join(name))?;
+        }
+        remove_tree(fs, &mark)?;
+        fs.sync_dir(&dir)?;
+    }
+    Ok(())
+}
+
+/// Removes `path`, a file or a directory with all it holds, if it is there.
+fn remove_tree<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
+    match fs.metadata(path) {
+        Ok(found) if found.kind == EntryKind::Dir => {}
+        Ok(_) => {
+            return match fs.remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    for entry in fs.read_dir(path)? {
+        let inner = path.join(&entry.name);
+        match entry.kind {
+            EntryKind::Dir => remove_tree(fs, &inner)?,
+            _ => match fs.remove_file(&inner) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            },
+        }
+    }
+    match fs.remove_dir(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// A name of a folder for `text`: its letters, digits, dots and dashes, the others as
