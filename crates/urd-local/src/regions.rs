@@ -143,6 +143,96 @@ impl<E: Env> Regions<E> {
         first
     }
 
+    /// The regions whose folders are in `regions/`: each folder named by a region's id, and
+    /// each a drop set aside and did not remove (`.` and the id, see [`set_aside`]), in the
+    /// order of their ids, each once.
+    ///
+    /// [`set_aside`]: Self::set_aside
+    pub(crate) async fn on_disk(&self) -> Result<Vec<RegionId>, StoreError> {
+        let (fs, at) = (self.env.fs().clone(), self.dir.join(REGIONS_DIR));
+        let found = self
+            .env
+            .blocking(move || match fs.read_dir(&at) {
+                Ok(entries) => Ok(entries),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => Err(error),
+            })
+            .await
+            .map_err(|error| StoreError::failed(CallError::RegionsDir(Arc::new(error))))?;
+        let mut held = std::collections::BTreeSet::new();
+        for entry in found {
+            if !matches!(entry.kind, EntryKind::Dir) {
+                continue;
+            }
+            let Some(name) = entry.name.to_str() else {
+                continue;
+            };
+            let id = name.strip_prefix(ASIDE).unwrap_or(name);
+            if let Ok(region) = RegionId::new(id) {
+                held.insert(region);
+            }
+        }
+        Ok(held.into_iter().collect())
+    }
+
+    /// Closes the store of `region` if it is open, and moves its folder out of the way, to
+    /// `.` and the id beside it (a name no region's id takes), durably: from then on, the
+    /// region holds nothing on disk that a call reads, and the folder is removed by
+    /// [`remove_aside`](Self::remove_aside). A folder a drop set aside before is removed
+    /// first.
+    pub(crate) async fn set_aside(&self, region: &RegionId) -> Result<(), StoreError> {
+        let closed = self.opening.lock().await;
+        if *closed {
+            return Err(StoreError::failed(CallError::Closed));
+        }
+        let store = self
+            .open
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(region);
+        if let Some(store) = store {
+            store.close().await;
+        }
+        let (fs, dir, aside) = (
+            self.env.fs().clone(),
+            self.dir_of(region),
+            self.aside_of(region),
+        );
+        let moved = self
+            .env
+            .blocking(move || {
+                remove_tree(&fs, &aside)?;
+                if !is_dir(&fs, &dir)? {
+                    return Ok(());
+                }
+                fs.rename(&dir, &aside)?;
+                fs.sync_dir(dir.parent().unwrap_or(&dir))
+            })
+            .await;
+        drop(closed);
+        moved.map_err(|error| region_failed(region, urd_segstore::StoreError::Io(Arc::new(error))))
+    }
+
+    /// Removes the folder of `region` that [`set_aside`](Self::set_aside) moved, if it is
+    /// there, durably.
+    pub(crate) async fn remove_aside(&self, region: &RegionId) -> Result<(), StoreError> {
+        let (fs, aside) = (self.env.fs().clone(), self.aside_of(region));
+        self.env
+            .blocking(move || {
+                remove_tree(&fs, &aside)?;
+                fs.sync_dir(aside.parent().unwrap_or(&aside))
+            })
+            .await
+            .map_err(|error| region_failed(region, urd_segstore::StoreError::Io(Arc::new(error))))
+    }
+
+    /// The folder a drop moves the store of `region` to: `.` and the id, beside the others.
+    fn aside_of(&self, region: &RegionId) -> PathBuf {
+        self.dir
+            .join(REGIONS_DIR)
+            .join(format!("{ASIDE}{}", region.as_str()))
+    }
+
     /// Closes every store open, and opens none after: each writes the entries of its index
     /// as it closes, so they close before the metadata store.
     pub(crate) async fn close(&self) {
@@ -153,6 +243,33 @@ impl<E: Env> Regions<E> {
         for store in all.into_values() {
             store.close().await;
         }
+    }
+}
+
+/// What the name of the folder of a store a drop set aside starts with: no region's id
+/// starts with it.
+const ASIDE: &str = ".";
+
+/// Removes `path` and everything in it, if it is there.
+fn remove_tree<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
+    let entries = match fs.read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let inner = path.join(&entry.name);
+        match entry.kind {
+            EntryKind::Dir => remove_tree(fs, &inner)?,
+            _ => match fs.remove_file(&inner) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            },
+        }
+    }
+    match fs.remove_dir(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 

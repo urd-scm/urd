@@ -212,6 +212,13 @@
 //! a crash, a region's store recovers what follows its index's mark when it is next opened
 //! for writing; one opened for reading scans it, and writes nothing.
 //!
+//! A region is dropped whole ([`ObjectBackend::drop_region`]) in three steps, each durable
+//! before the next: its store is closed and its directory renamed to `regions/.<id>` (no
+//! region's id starts with `.`), so that no call reads it any more; the keys of its index
+//! and its records ([`urd_store::region_records_prefix`]) are deleted from the metadata
+//! store; the renamed directory is removed. A drop stopped anywhere leaves a directory or
+//! keys that [`ObjectBackend::regions_held`] names, and the same drop again finishes it.
+//!
 //! An older version of this crate ignores `regions/` and the keys of their indexes, as it
 //! ignores every name it does not own: it sees the public namespace alone.
 //!
@@ -296,7 +303,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::sync::{RwLock, mpsc, oneshot};
 use urd_env::{Env, LockKind, LockOf};
-use urd_meta::{Cond, LocalMeta, MetaBackend, Outcome, Txn, Write};
+use urd_meta::{Cond, KeyRange, LocalMeta, MetaBackend, Outcome, Txn, Write};
 use urd_segstore::SegStore;
 use urd_store::{
     Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored, check_key, check_keys,
@@ -318,7 +325,7 @@ pub use options::{Options, TREE_LEVEL};
 
 use layout::MAX_FOUND;
 use lock::Refused;
-use regions::{Regions, region_failed};
+use regions::{Regions, index_prefix, region_failed};
 
 /// What the key of a set-once record starts with in the metadata store.
 pub const RECORD_PREFIX: &[u8] = b"once/";
@@ -898,6 +905,63 @@ fn record_key(key: &[u8]) -> Vec<u8> {
     [RECORD_PREFIX, key].concat()
 }
 
+/// The most keys a transaction of a drop of a region deletes.
+const DELETES: usize = 1000;
+
+/// Deletes every key of `meta` that starts with `prefix`, a transaction of at most
+/// [`DELETES`] keys at a time.
+async fn delete_prefix<E: Env>(meta: &LocalMeta<E>, prefix: &[u8]) -> Result<(), StoreError> {
+    loop {
+        let found = meta
+            .scan(KeyRange::prefix(prefix), DELETES)
+            .await
+            .map_err(meta_failed)?
+            .value;
+        if found.is_empty() {
+            return Ok(());
+        }
+        let deletes = found
+            .into_iter()
+            .map(|(key, _)| Write::Delete(key))
+            .collect();
+        meta.txn(Txn::new(Vec::new(), deletes))
+            .await
+            .map_err(meta_failed)?;
+    }
+}
+
+/// The regions named by the keys of `meta` that start with `prefix`, followed by a region's
+/// id and `/`: one read of a key per region, whatever the number of keys of each.
+async fn regions_under<E: Env>(
+    meta: &LocalMeta<E>,
+    prefix: &[u8],
+    held: &mut std::collections::BTreeSet<RegionId>,
+) -> Result<(), StoreError> {
+    let mut range = KeyRange::prefix(prefix);
+    loop {
+        let found = meta
+            .scan(range.clone(), 1)
+            .await
+            .map_err(meta_failed)?
+            .value;
+        let Some((key, _)) = found.into_iter().next() else {
+            return Ok(());
+        };
+        let rest = &key[prefix.len()..];
+        let id = rest.split(|&byte| byte == b'/').next().unwrap_or_default();
+        if let Some(region) = std::str::from_utf8(id)
+            .ok()
+            .and_then(|id| RegionId::new(id).ok())
+        {
+            held.insert(region);
+        }
+        // The keys of the next region start after every key of this one: after the id
+        // and `/` comes `0`, the byte after `/`.
+        let next = [prefix, id, b"0"].concat();
+        range = KeyRange::new(std::ops::Bound::Included(next), range.end);
+    }
+}
+
 fn objects_failed(error: urd_segstore::StoreError) -> StoreError {
     StoreError::failed(CallError::Objects(error))
 }
@@ -1174,6 +1238,40 @@ impl<E: Env> ObjectBackend for Local<E> {
             .await
             .map_err(meta_failed)?;
         Ok(read.value.map(|entry| entry.value))
+    }
+
+    /// The folders of `regions/`, and the regions named by the keys of the indexes of
+    /// their stores and by their records, which a drop stopped half way may leave without a
+    /// folder.
+    async fn regions_held(&self) -> Result<Vec<RegionId>, StoreError> {
+        self.check_open()?;
+        let stores = &self.inner.stores;
+        let mut held: std::collections::BTreeSet<RegionId> =
+            stores.regions.on_disk().await?.into_iter().collect();
+        regions_under(&stores.meta, REGION_INDEX_PREFIX, &mut held).await?;
+        regions_under(
+            &stores.meta,
+            &record_key(urd_store::REGION_RECORDS_PREFIX),
+            &mut held,
+        )
+        .await?;
+        Ok(held.into_iter().collect())
+    }
+
+    /// Closes the region's store and moves its folder aside, durably; deletes the keys of
+    /// its index and its records; then removes the folder. Stopped anywhere, what is left
+    /// is named by [`regions_held`](Self::regions_held), and the drop done again finishes.
+    async fn drop_region(&self, region: &RegionId) -> Result<(), StoreError> {
+        self.check_writable()?;
+        let stores = &self.inner.stores;
+        stores.regions.set_aside(region).await?;
+        delete_prefix(&stores.meta, &index_prefix(region)).await?;
+        delete_prefix(
+            &stores.meta,
+            &record_key(&urd_store::region_records_prefix(region)),
+        )
+        .await?;
+        stores.regions.remove_aside(region).await
     }
 
     /// One read of the metadata store for every key: one blocking work, one read

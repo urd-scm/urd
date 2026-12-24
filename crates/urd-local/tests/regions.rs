@@ -305,3 +305,92 @@ fn a_repository_that_defers_makes_a_region_durable_at_its_barrier() {
         })
     );
 }
+
+#[test]
+fn a_dropped_region_leaves_no_folder_no_index_and_no_record() {
+    let mut machine = Machine::new(8);
+    machine.run(|env| async move {
+        let local = init(&env).await.unwrap();
+        let (a, b) = (region("a"), region("b"));
+        let Namespace::Region(id_a) = a.clone() else {
+            unreachable!()
+        };
+        let objects: Vec<_> = (0..6).map(|n| content(n, 1500)).collect();
+        for (id, bytes) in &objects {
+            for ns in [&a, &b] {
+                local
+                    .put_in(ns, ObjectType::Content, *id, bytes.clone())
+                    .await
+                    .unwrap();
+            }
+        }
+        let record = [&urd_store::region_records_prefix(&id_a)[..], b"info/1/x"].concat();
+        local
+            .set_record(record.clone(), b"held".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            local.regions_held().await.unwrap(),
+            [RegionId::new("a").unwrap(), RegionId::new("b").unwrap()]
+        );
+        local.drop_region(&id_a).await.unwrap();
+        let dir = repo().join(REGIONS_DIR);
+        assert!(!is_dir(&env, &dir.join("a")));
+        assert!(!is_dir(&env, &dir.join(".a")));
+        assert!(is_dir(&env, &dir.join("b")));
+        let meta = local.meta();
+        assert_eq!(
+            keys_under(meta, &[REGION_INDEX_PREFIX, b"a/"].concat()).await,
+            0
+        );
+        assert_eq!(local.record(&record).await.unwrap(), None);
+        local.close().await.unwrap();
+
+        let local = open(&env).await.unwrap();
+        assert_eq!(
+            local.regions_held().await.unwrap(),
+            [RegionId::new("b").unwrap()]
+        );
+        for (id, _) in &objects {
+            assert!(!local.has_in(&a, *id).await.unwrap());
+            assert!(local.has_in(&b, *id).await.unwrap());
+        }
+        // Made again by a put, empty but for it.
+        let (id, bytes) = &objects[0];
+        local
+            .put_in(&a, ObjectType::Content, *id, bytes.clone())
+            .await
+            .unwrap();
+        assert!(!local.has_in(&a, objects[1].0).await.unwrap());
+        local.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_drop_stopped_half_way_is_named_held_and_finished_by_a_drop_again() {
+    let mut machine = Machine::new(9);
+    machine.run(|env| async move {
+        let local = init(&env).await.unwrap();
+        let (a, id_a) = (region("a"), RegionId::new("a").unwrap());
+        let (id, bytes) = content(4, 2000);
+        local
+            .put_in(&a, ObjectType::Content, id, bytes)
+            .await
+            .unwrap();
+        local.close().await.unwrap();
+        // Stopped once the folder was set aside: named by the folder and the keys.
+        let dir = repo().join(REGIONS_DIR);
+        env.fs().rename(&dir.join("a"), &dir.join(".a")).unwrap();
+        let local = open(&env).await.unwrap();
+        assert_eq!(local.regions_held().await.unwrap(), std::slice::from_ref(&id_a));
+        assert!(!local.has_in(&a, id).await.unwrap());
+        local.drop_region(&id_a).await.unwrap();
+        assert!(!is_dir(&env, &dir.join(".a")));
+        assert_eq!(
+            keys_under(local.meta(), &[REGION_INDEX_PREFIX, b"a/"].concat()).await,
+            0
+        );
+        assert_eq!(local.regions_held().await.unwrap(), Vec::<RegionId>::new());
+        local.close().await.unwrap();
+    });
+}
