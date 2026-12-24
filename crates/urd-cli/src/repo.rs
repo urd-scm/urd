@@ -772,6 +772,7 @@ pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failur
         EngineError::Refused(
             refusal @ (Refusal::NotReader { region } | Refusal::NotWriter { region }),
         ) => not_of_region(region, refusal),
+        EngineError::Refused(Refusal::ChangedDuringCall) => changed_during_call(),
         EngineError::Refused(refusal) => rejected(refusal),
         EngineError::Transport(transport) => transport_failure(transport),
         _ => damaged(error, store_dir(location)),
@@ -800,6 +801,16 @@ fn not_owner(name: &WorkspaceName, owner: Option<&str>) -> Failure {
         Details::Denied {
             detail: format!("not the owner of {name}"),
         },
+    )
+}
+
+/// The failure of a call under which the repository changed each time it was tried:
+/// `changed-during-call`, which a run again goes through.
+fn changed_during_call() -> Failure {
+    Failure::new(
+        "the repository changed while the call ran, each time it was tried: nothing was written",
+        Some("run the command again".to_owned()),
+        Details::ChangedDuringCall {},
     )
 }
 
@@ -1106,4 +1117,30 @@ pub fn for_person(cwd: &Path, target: &Path) -> PathBuf {
         path.push(".");
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::failure::{Code, Exit};
+
+    #[test]
+    fn a_call_the_repository_changed_under_is_worth_running_again_and_a_region_denies() {
+        let location = Location::of_top(PathBuf::from("w"));
+        let changed = engine_failure(&EngineError::Refused(Refusal::ChangedDuringCall), &location);
+        assert_eq!(changed.code, Code::ChangedDuringCall);
+        assert_eq!(changed.code.exit(), Exit::Retry);
+        let region = RegionId::new("hr").unwrap();
+        for refusal in [
+            Refusal::NotReader {
+                region: region.clone(),
+            },
+            Refusal::NotWriter { region },
+        ] {
+            let denied = engine_failure(&EngineError::Refused(refusal), &location);
+            assert_eq!(denied.code, Code::Denied);
+        }
+    }
 }

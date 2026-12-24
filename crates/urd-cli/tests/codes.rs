@@ -107,10 +107,11 @@ fn all_holds_every_code() {
             | Code::NothingToUndo
             | Code::NotAWorkspace
             | Code::Followed
-            | Code::NoSuchRegion => {}
+            | Code::NoSuchRegion
+            | Code::ChangedDuringCall => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 55);
+    assert_eq!(Code::ALL.len(), 56);
 }
 
 #[test]
