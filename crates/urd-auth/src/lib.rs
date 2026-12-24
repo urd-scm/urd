@@ -19,7 +19,7 @@
 //!
 //! | Fact | What it says |
 //! |---|---|
-//! | `user($name)` | who the token was made for: a name for the logs, never checked against anything else |
+//! | `user($name)` | who the token was made for: the name the logs give, and the name a server checks against the people of each region of a repository |
 //! | `repo($name)` | the repository it is for; `repo("*")` for every repository of the server |
 //! | `op($op)` | the most it allows, `"read"`, `"write"` or `"admin"`: each allows what those before it allow |
 //! | `expires($date)` | when it expires; the block also checks it itself, with `check if time($time), $time <= $date` |
@@ -27,6 +27,13 @@
 //!
 //! A token has one of each, but `path`: the rights it gives are those of its `repo` facts
 //! with its `op` facts, so a token with two of either gives every pair.
+//!
+//! The `user` of a token is a name its server's admin chose when the token was minted, and
+//! the same name is what the admin writes in a region of a repository: a folder whose files
+//! only its readers read and only its writers write. A server lets a call read or write in a
+//! region only if the token's user is of its people, whatever the token's `op`: a token
+//! that administers the repository changes the regions, and has no access to a region its
+//! user is not in. A name stands for one user: there are no groups.
 //!
 //! # The facts of a call
 //!

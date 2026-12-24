@@ -20,7 +20,9 @@ pub enum Op {
     Read,
     /// Writes: contents, changesets, workspaces, refs, tags, the maps of imports.
     Write,
-    /// Runs the server or a repository: makes repositories, and every call.
+    /// Runs the server or a repository: makes repositories, sets and removes the regions
+    /// of a repository, and every call; but a read or a write in a region only for a user
+    /// of its people, as every other token.
     Admin,
 }
 
@@ -108,7 +110,7 @@ pub(crate) const ALL_REPOS: &str = "*";
 /// What a token grants: the facts of its first block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
-    /// Who it is for: a name for the logs.
+    /// Who it is for: the name the logs give, and the regions of a repository name.
     pub user: String,
     /// The repositories it is for.
     pub repos: Repos,
