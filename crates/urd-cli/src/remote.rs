@@ -20,7 +20,9 @@
 //!
 //! **The cache** is the store in `.urd/store`: the objects read from the server that never
 //! change (nodes of trees, contents and changesets), and the root tree of each changeset
-//! whose tree was read. A second read of any of them asks the server nothing. Refs, tags
+//! whose tree was read. A second read of any of them asks the server nothing. Each object is
+//! kept in the namespace it was read from, as the server keeps it: a content read in a
+//! region is in the cache's store of that region, and never read for another. Refs, tags
 //! and the graph of history are always asked of the server, which alone knows where they
 //! are now. A command that only reads opens the cache for reading: what it fetched is kept
 //! in memory, and written to the cache when the command closes the repository
@@ -39,7 +41,7 @@ use urd_engine::{
 use urd_env::Env;
 use urd_local::Local;
 use urd_rpc::{FetchProgress, ObjectsClient, ObjectsError, RemoteClient, Trees};
-use urd_store::{ObjectBackend, StoreError};
+use urd_store::{Namespace, ObjectBackend, StoreError};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
@@ -107,8 +109,8 @@ pub type FetchedObject = (ObjectType, Vec<u8>, Option<Vec<u8>>);
 /// objects, each with the frame it came in if it came in one, and records of root trees.
 #[derive(Debug, Default)]
 pub struct Fetched {
-    /// The objects, by id: type, bytes, frame.
-    pub objects: BTreeMap<Hash, FetchedObject>,
+    /// The objects, by the namespace they were read from and their id: type, bytes, frame.
+    pub objects: BTreeMap<(Namespace, Hash), FetchedObject>,
     /// The records, by key.
     pub records: BTreeMap<Vec<u8>, Vec<u8>>,
 }
@@ -119,16 +121,17 @@ impl Fetched {
         self.objects.is_empty() && self.records.is_empty()
     }
 
-    /// Writes it to `store`: each object with its frame if it has one, each record once.
+    /// Writes it to `store`: each object in its namespace, with its frame if it has one;
+    /// each record once.
     ///
     /// # Errors
     ///
     /// If the store fails. A record the store holds already is no failure.
     pub async fn write<B: ObjectBackend>(self, store: &B) -> Result<(), StoreError> {
-        for (id, (ty, bytes, frame)) in self.objects {
+        for ((ns, id), (ty, bytes, frame)) in self.objects {
             match frame {
-                Some(frame) => store.put_frame(ty, id, bytes, frame).await?,
-                None => store.put(ty, id, bytes).await?,
+                Some(frame) => store.put_frame_in(&ns, ty, id, bytes, frame).await?,
+                None => store.put_in(&ns, ty, id, bytes).await?,
             };
         }
         for (key, value) in self.records {
@@ -287,27 +290,42 @@ impl<E: Env> Remote<E> {
         lock(&self.inner.fetched).records.insert(key, value);
     }
 
-    /// Keeps an object to write to the cache.
-    fn keep_object(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>, frame: Option<Vec<u8>>) {
+    /// Keeps an object read from the namespace `ns`, to write to the cache in it.
+    fn keep_object(
+        &self,
+        ns: Namespace,
+        (ty, id): (ObjectType, Hash),
+        bytes: Vec<u8>,
+        frame: Option<Vec<u8>>,
+    ) {
         lock(&self.inner.fetched)
             .objects
-            .insert(id, (ty, bytes, frame));
+            .insert((ns, id), (ty, bytes, frame));
     }
 
-    /// The bytes of the object `id` that the cache holds, or that this command fetched; or
-    /// `None`.
-    async fn cached(&self, id: Hash) -> Result<Option<(ObjectType, Vec<u8>)>, Error> {
-        if let Some((ty, bytes, _)) = lock(&self.inner.fetched).objects.get(&id) {
+    /// The bytes of the object `id` that the cache holds in the namespace `ns`, or that this
+    /// command fetched from it; or `None`.
+    async fn cached(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+    ) -> Result<Option<(ObjectType, Vec<u8>)>, Error> {
+        if let Some((ty, bytes, _)) = lock(&self.inner.fetched).objects.get(&(ns.clone(), id)) {
             return Ok(Some((*ty, bytes.clone())));
         }
-        let stored = self.inner.cache.get(id).await.map_err(store_failure)?;
+        let stored = self
+            .inner
+            .cache
+            .get_in(ns, id)
+            .await
+            .map_err(store_failure)?;
         Ok(stored.map(|stored| (stored.ty, stored.bytes)))
     }
 
-    /// The bytes of the object `id`: from the cache, else from the server, kept to write to
-    /// the cache. `None` if the server lacks it.
+    /// The bytes of the object `id`, of the public namespace: from the cache, else from the
+    /// server, kept to write to the cache. `None` if the server lacks it.
     async fn object(&self, id: Hash) -> Result<Option<Vec<u8>>, Error> {
-        if let Some((_, bytes)) = self.cached(id).await? {
+        if let Some((_, bytes)) = self.cached(Namespace::PUBLIC, id).await? {
             return Ok(Some(bytes));
         }
         if let Some(route) = self.route() {
@@ -335,7 +353,12 @@ impl<E: Env> Remote<E> {
                 if object.id == id {
                     found = Some(object.bytes.clone());
                 }
-                self.keep_object(object.ty, object.id, object.bytes, Some(object.frame));
+                self.keep_object(
+                    part.namespace.clone(),
+                    (object.ty, object.id),
+                    object.bytes,
+                    Some(object.frame),
+                );
             }
         }
         Ok(found)
@@ -413,7 +436,7 @@ impl<E: Env> Remote<E> {
     ) -> Result<Vec<Option<Changeset>>, Error> {
         let mut found = Vec::with_capacity(ids.len());
         for id in ids {
-            let changeset = match self.cached(id.hash()).await? {
+            let changeset = match self.cached(Namespace::PUBLIC, id.hash()).await? {
                 Some((ObjectType::Changeset, bytes)) => Changeset::from_bytes(&bytes).ok(),
                 _ => None,
             };
@@ -547,8 +570,20 @@ impl<E: Env> RepoApi for Remote<E> {
         self.inner.client.has_contents(ids).await
     }
 
+    async fn has_contents_in(&self, ns: &Namespace, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        self.inner.client.has_contents_in(ns, ids).await
+    }
+
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
         self.inner.client.put_contents(contents).await
+    }
+
+    async fn put_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<Vec<u8>>,
+    ) -> Result<Vec<ContentId>, Error> {
+        self.inner.client.put_contents_in(ns, contents).await
     }
 
     async fn put_framed_contents(
@@ -558,21 +593,42 @@ impl<E: Env> RepoApi for Remote<E> {
         self.inner.client.put_framed_contents(contents).await
     }
 
+    async fn put_framed_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<ContentId>, Error> {
+        self.inner.client.put_framed_contents_in(ns, contents).await
+    }
+
     async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
         self.inner.client.put_change_lists(nodes).await
     }
 
     async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
-        if let Some((ObjectType::Content, bytes)) = self.cached(id.hash()).await? {
+        self.read_content_in(Namespace::PUBLIC, id).await
+    }
+
+    async fn read_content_in(
+        &self,
+        ns: &Namespace,
+        id: ContentId,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if let Some((ObjectType::Content, bytes)) = self.cached(ns, id.hash()).await? {
             return Ok(Some(bytes));
         }
         let read = self
-            .read(|client| async move { client.read_content(id).await })
+            .read(|client| async move { client.read_content_in(ns, id).await })
             .await?;
         if let Some(bytes) = &read
             && ObjectType::Content.hash(bytes) == id.hash()
         {
-            self.keep_object(ObjectType::Content, id.hash(), bytes.clone(), None);
+            self.keep_object(
+                ns.clone(),
+                (ObjectType::Content, id.hash()),
+                bytes.clone(),
+                None,
+            );
         }
         Ok(read)
     }
@@ -581,8 +637,24 @@ impl<E: Env> RepoApi for Remote<E> {
         self.inner.client.content_infos(ids).await
     }
 
+    async fn content_infos_in(
+        &self,
+        ns: &Namespace,
+        ids: &[ContentId],
+    ) -> Result<Vec<Option<ContentInfo>>, Error> {
+        self.inner.client.content_infos_in(ns, ids).await
+    }
+
     async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
         self.inner.client.contents_of_git_blobs(blobs).await
+    }
+
+    async fn contents_of_git_blobs_in(
+        &self,
+        ns: &Namespace,
+        blobs: &[Oid],
+    ) -> Result<Vec<Option<ContentId>>, Error> {
+        self.inner.client.contents_of_git_blobs_in(ns, blobs).await
     }
 
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
@@ -808,7 +880,12 @@ impl<E: Env> RepoApi for Remote<E> {
             };
             let bytes = changeset.to_bytes();
             if ObjectType::Changeset.hash(&bytes) == id.hash() {
-                self.keep_object(ObjectType::Changeset, id.hash(), bytes, None);
+                self.keep_object(
+                    Namespace::Public,
+                    (ObjectType::Changeset, id.hash()),
+                    bytes,
+                    None,
+                );
             }
             *slot = Some(changeset);
         }
@@ -923,5 +1000,40 @@ impl<E: Env> RepoApi for Remote<E> {
             .client
             .changed_files(from, to, after, limit)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use urd_store::{MemObjects, RegionId};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn what_was_fetched_is_written_in_the_namespace_it_came_from() {
+        let hr = Namespace::Region(RegionId::new("hr").unwrap());
+        let (both, alone) = (b"in both".to_vec(), b"in hr alone".to_vec());
+        let (both_id, alone_id) = (
+            ObjectType::Content.hash(&both),
+            ObjectType::Content.hash(&alone),
+        );
+        let mut fetched = Fetched::default();
+        for (ns, id, bytes) in [
+            (Namespace::Public, both_id, &both),
+            (hr.clone(), both_id, &both),
+            (hr.clone(), alone_id, &alone),
+        ] {
+            fetched
+                .objects
+                .insert((ns, id), (ObjectType::Content, bytes.clone(), None));
+        }
+        let store = MemObjects::new();
+        fetched.write(&store).await.unwrap();
+        assert!(store.has(both_id).await.unwrap());
+        assert!(store.has_in(&hr, both_id).await.unwrap());
+        assert!(store.has_in(&hr, alone_id).await.unwrap());
+        assert!(!store.has(alone_id).await.unwrap());
     }
 }

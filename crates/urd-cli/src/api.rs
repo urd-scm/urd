@@ -14,6 +14,7 @@ use urd_engine::{
     SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName,
     WorkspacesPage,
 };
+use urd_store::Namespace;
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
@@ -53,10 +54,28 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
+    async fn has_contents_in(&self, ns: &Namespace, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        match self {
+            Self::Local(api, _) => api.has_contents_in(ns, ids).await,
+            Self::Remote(api) => Box::pin(api.has_contents_in(ns, ids)).await,
+        }
+    }
+
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
         match self {
             Self::Local(api, _) => api.put_contents(contents).await,
             Self::Remote(api) => Box::pin(api.put_contents(contents)).await,
+        }
+    }
+
+    async fn put_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<Vec<u8>>,
+    ) -> Result<Vec<ContentId>, Error> {
+        match self {
+            Self::Local(api, _) => api.put_contents_in(ns, contents).await,
+            Self::Remote(api) => Box::pin(api.put_contents_in(ns, contents)).await,
         }
     }
 
@@ -67,6 +86,17 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         match self {
             Self::Local(api, _) => api.put_framed_contents(contents).await,
             Self::Remote(api) => Box::pin(api.put_framed_contents(contents)).await,
+        }
+    }
+
+    async fn put_framed_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<ContentId>, Error> {
+        match self {
+            Self::Local(api, _) => api.put_framed_contents_in(ns, contents).await,
+            Self::Remote(api) => Box::pin(api.put_framed_contents_in(ns, contents)).await,
         }
     }
 
@@ -84,6 +114,17 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
+    async fn read_content_in(
+        &self,
+        ns: &Namespace,
+        id: ContentId,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        match self {
+            Self::Local(api, _) => api.read_content_in(ns, id).await,
+            Self::Remote(api) => Box::pin(api.read_content_in(ns, id)).await,
+        }
+    }
+
     async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
         match self {
             Self::Local(api, _) => api.content_infos(ids).await,
@@ -91,10 +132,32 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         }
     }
 
+    async fn content_infos_in(
+        &self,
+        ns: &Namespace,
+        ids: &[ContentId],
+    ) -> Result<Vec<Option<ContentInfo>>, Error> {
+        match self {
+            Self::Local(api, _) => api.content_infos_in(ns, ids).await,
+            Self::Remote(api) => Box::pin(api.content_infos_in(ns, ids)).await,
+        }
+    }
+
     async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
         match self {
             Self::Local(api, _) => api.contents_of_git_blobs(blobs).await,
             Self::Remote(api) => Box::pin(api.contents_of_git_blobs(blobs)).await,
+        }
+    }
+
+    async fn contents_of_git_blobs_in(
+        &self,
+        ns: &Namespace,
+        blobs: &[Oid],
+    ) -> Result<Vec<Option<ContentId>>, Error> {
+        match self {
+            Self::Local(api, _) => api.contents_of_git_blobs_in(ns, blobs).await,
+            Self::Remote(api) => Box::pin(api.contents_of_git_blobs_in(ns, blobs)).await,
         }
     }
 
@@ -437,6 +500,8 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
 
     use super::*;
+    use urd_store::ObjectBackend as _;
+
     use crate::testing::{Mem, make, repository};
 
     #[tokio::test]
@@ -468,6 +533,49 @@ mod tests {
             let paths: Vec<&str> = page.changes.iter().map(|(path, _)| path.as_str()).collect();
             assert_eq!(paths, ["g"]);
             assert!(!page.more);
+        }
+    }
+
+    #[tokio::test]
+    async fn each_call_on_contents_goes_to_the_namespace_it_names() {
+        let hr = Namespace::Region(urd_store::RegionId::new("hr").unwrap());
+        let regions = urd_engine::RegionMap::new().with(
+            &RepoPath::new("people").unwrap(),
+            urd_store::RegionId::new("hr").unwrap(),
+        );
+        for remote in [false, true] {
+            let (engine, objects) = repository().await;
+            let engine = engine.with_regions(regions.clone());
+            let api: Api<Mem, Mem> = if remote {
+                Api::Remote(engine)
+            } else {
+                Api::Local(engine, WorkspaceName::default_workspace())
+            };
+            let put = api
+                .put_contents_in(&hr, vec![b"secret".to_vec()])
+                .await
+                .unwrap();
+            let framed = api
+                .put_framed_contents_in(&hr, vec![(b"framed".to_vec(), b"its frame".to_vec())])
+                .await
+                .unwrap();
+            for id in [put[0], framed[0]] {
+                assert!(objects.has_in(&hr, id.hash()).await.unwrap());
+                assert!(!objects.has(id.hash()).await.unwrap());
+                assert_eq!(api.has_contents_in(&hr, &[id]).await.unwrap(), [true]);
+                assert_eq!(api.has_contents(&[id]).await.unwrap(), [false]);
+                assert_eq!(api.read_content(id).await.unwrap(), None);
+                assert!(api.content_infos(&[id]).await.unwrap()[0].is_none());
+                assert!(api.content_infos_in(&hr, &[id]).await.unwrap()[0].is_some());
+            }
+            assert_eq!(
+                api.read_content_in(&hr, put[0]).await.unwrap().as_deref(),
+                Some(&b"secret"[..])
+            );
+            assert_eq!(
+                api.contents_of_git_blobs_in(&hr, &[]).await.unwrap(),
+                Vec::new()
+            );
         }
     }
 }
