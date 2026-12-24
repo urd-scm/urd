@@ -726,11 +726,13 @@ impl fmt::Display for Refusal {
             | Self::OwnerTooLong { .. } => workspace_text(self, f),
             Self::NotReader { region } => write!(
                 f,
-                "the contents of region {region} are read only by its readers, and you are                  not one"
+                "the contents of region {region} are read only by its readers, and you are \
+                 not one"
             ),
             Self::NotWriter { region } => write!(
                 f,
-                "the contents of region {region} are written only by its writers, and you are                  not one"
+                "the contents of region {region} are written only by its writers, and you are \
+                 not one"
             ),
             Self::Region { region, why } => write!(f, "region {region}: {why}"),
             Self::RegionsChanged => f.write_str(
@@ -748,15 +750,18 @@ impl fmt::Display for RegionRefusal {
             }
             Self::FolderInHistory { changeset } => write!(
                 f,
-                "its folder has files in history (in changeset {changeset}), and a region is                  declared over a folder with none"
+                "its folder has files in history (in changeset {changeset}), and a region is \
+                 declared over a folder with none"
             ),
             Self::FolderFixed { folder } => write!(
                 f,
-                "its folder is `{folder}`, and a region keeps its folder: remove it and make                  another"
+                "its folder is `{folder}`, and a region keeps its folder: remove it and make \
+                 another"
             ),
             Self::BadUser { user } => write!(
                 f,
-                "{user:?} can't be a user of a region: a name is 1 to {} bytes, with no comma                  and no control character",
+                "{user:?} can't be a user of a region: a name is 1 to {} bytes, with no comma \
+                 and no control character",
                 crate::MAX_USER_LEN
             ),
             Self::TooLarge { len, max } => {

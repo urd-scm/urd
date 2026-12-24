@@ -358,6 +358,31 @@ impl<A: RepoApi> RepoApi for Spy<'_, A> {
         self.inner.caller().await
     }
 
+    async fn regions(&self) -> Result<urd_engine::RegionMap, Error> {
+        self.inner.regions().await
+    }
+
+    async fn region(&self, id: &urd_store::RegionId) -> Result<Option<urd_engine::Region>, Error> {
+        self.inner.region(id).await
+    }
+
+    async fn set_region(&self, region: &urd_engine::Region) -> Result<urd_engine::Region, Error> {
+        self.inner.set_region(region).await
+    }
+
+    async fn remove_region(&self, id: &urd_store::RegionId) -> Result<(), Error> {
+        self.inner.remove_region(id).await
+    }
+
+    async fn region_log(
+        &self,
+        region: Option<&urd_store::RegionId>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<urd_engine::RegionLogPage, Error> {
+        self.inner.region_log(region, after, limit).await
+    }
+
     async fn make_workspace(
         &self,
         name: &WorkspaceName,
