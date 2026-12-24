@@ -53,7 +53,7 @@ pub struct Call<'a> {
 /// Who made a call a token allowed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
-    /// The user the token was made for.
+    /// The user the token was made for: whom the regions of a repository are checked for.
     pub user: String,
     /// The id of the token's first block, in hexadecimal: what revokes it.
     pub token: String,
