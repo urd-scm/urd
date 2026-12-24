@@ -106,8 +106,7 @@ impl Served {
         let stores = Stores::new(vec![
             ("mono", Arc::clone(&engine), objects.clone()),
             ("plain", Arc::clone(&plain), plain_objects),
-        ])
-        .with_regions("mono", regions());
+        ]);
         let server = Server::with_router(&env, urd_rpc::router(stores)).await;
         Self {
             env,
@@ -477,4 +476,94 @@ fn a_part_of_a_namespace_not_asked_for_is_a_wrong_answer() {
         Wrong::Namespace(None).to_string(),
         "a part of the public namespace not asked for"
     );
+}
+
+/// Stores the nodes of `tree` in `store`: its id.
+async fn stored<B: ObjectBackend>(store: &B, tree: &urd_types::tree::Tree) -> TreeId {
+    let mut built = Vec::new();
+    let id = tree.build(|object| built.push(object));
+    for object in built {
+        store
+            .put(object.ty, object.hash, object.bytes)
+            .await
+            .unwrap();
+    }
+    id
+}
+
+#[test]
+fn a_directory_that_touches_no_region_is_walked_once_wherever_it_is_met() {
+    use futures_util::StreamExt as _;
+    use urd_types::changeset::FileKind;
+    use urd_types::path::Name;
+    use urd_types::tree::{Entry, Tree};
+
+    run(async {
+        let store = common::trees::Counting::new(MemObjects::new());
+        let bytes = content(7);
+        store
+            .put(
+                ObjectType::Content,
+                ContentId::of(&bytes).hash(),
+                bytes.clone(),
+            )
+            .await
+            .unwrap();
+        let dir = |tree: TreeId, of: &Tree| Entry::Dir {
+            tree,
+            rollup: of.rollup(),
+        };
+        // `lib/a/b/f`, one tree met at twenty public paths, `dir00/lib` to `dir19/lib`.
+        let mut b = Tree::default();
+        b.entries.insert(
+            Name::new("f").unwrap(),
+            Entry::File {
+                content: ContentId::of(&bytes),
+                size: bytes.len() as u64,
+                kind: FileKind::Regular,
+            },
+        );
+        let b_id = stored(&store, &b).await;
+        let mut a = Tree::default();
+        a.entries.insert(Name::new("b").unwrap(), dir(b_id, &b));
+        let a_id = stored(&store, &a).await;
+        let mut lib = Tree::default();
+        lib.entries.insert(Name::new("a").unwrap(), dir(a_id, &a));
+        let lib_id = stored(&store, &lib).await;
+        let mut root = Tree::default();
+        for n in 0..20 {
+            let mut d = Tree::default();
+            d.entries
+                .insert(Name::new("lib").unwrap(), dir(lib_id, &lib));
+            // Each `dirNN` its own tree: an empty file of its own name beside `lib`.
+            d.entries.insert(
+                Name::new(format!("own{n:02}")).unwrap(),
+                Entry::File {
+                    content: ContentId::of(b""),
+                    size: 0,
+                    kind: FileKind::Regular,
+                },
+            );
+            let d_id = stored(&store, &d).await;
+            root.entries
+                .insert(Name::new(format!("dir{n:02}")).unwrap(), dir(d_id, &d));
+        }
+        let root = stored(&store, &root).await;
+        store.take();
+
+        // A repository with a region elsewhere: every node is still read once.
+        let objects = urd_rpc::ObjectStore::new(store.clone()).with_regions(regions());
+        let mut answer = urd_rpc::expanded(objects, root.hash(), None, Some(1 << 20))
+            .await
+            .unwrap()
+            .body;
+        while let Some(frames) = answer.next().await {
+            frames.unwrap();
+        }
+        let read = store.take();
+        let distinct: std::collections::BTreeSet<_> = read.iter().collect();
+        // The root, the twenty `dirNN`, `lib`, `a`, `b` and the one content of `f`.
+        assert_eq!(distinct.len(), 25);
+        assert_eq!(read.len(), distinct.len(), "a node read twice");
+    });
 }

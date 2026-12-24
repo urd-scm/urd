@@ -12,6 +12,8 @@ publish.workspace = true
 # The ref and the tag of a name, asked at the same time.
 tokio = { workspace = true, features = ["macros"] }
 urd-engine = { path = "../urd-engine" }
+# The namespace of a file's contents, which its path gives.
+urd-store.workspace = true
 # The line diff and its hunks.
 urd-text = { path = "../urd-text" }
 urd-types.workspace = true
@@ -21,7 +23,6 @@ proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 urd-env = { workspace = true, features = ["sim"] }
 urd-meta.workspace = true
-urd-store.workspace = true
 
 [lints]
 workspace = true

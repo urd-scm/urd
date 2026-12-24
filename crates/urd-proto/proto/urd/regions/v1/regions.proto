@@ -1,0 +1,123 @@
+// The regions of a repository: the folders whose files' contents only their readers read
+// and only their writers write, and the log of every change of them.
+//
+// A repository is named by the path of the URL before the service, as for
+// `urd.repo.v1.Repo`: the regions of the repository `mono` of `https://host` are listed with
+// `POST https://host/mono/urd.regions.v1.Regions/List`.
+//
+// The map of the regions is public: any reader of the repository lists them, and sees who
+// reads and writes each. Changing them, and reading their log, needs a token that
+// administers the repository; such a token reads and writes a region only if its user is in
+// it. A user is the `user` fact of a token.
+//
+// A failed call carries a `urd.repo.v1.RepoError` as the detail of its error, as the calls
+// of `urd.repo.v1.Repo` do.
+
+syntax = "proto3";
+
+package urd.regions.v1;
+
+// The regions of a repository.
+service Regions {
+  // Every region of the repository.
+  rpc List(ListRequest) returns (ListResponse);
+  // One region, if the repository has it.
+  rpc Show(ShowRequest) returns (ShowResponse);
+  // Makes a region, or changes the people of one: its folder never changes. A region is
+  // made only over a folder that no file of any changeset is in. Needs `admin`.
+  rpc Set(SetRequest) returns (SetResponse);
+  // Removes a region: its contents are copied where its files fall without it (the region
+  // around it, or the public namespace), then it is removed, then its namespace is
+  // dropped. Needs `admin`.
+  rpc Remove(RemoveRequest) returns (RemoveResponse);
+  // A page of the log of the regions, the oldest change first. Needs `admin`.
+  rpc Log(LogRequest) returns (LogResponse);
+}
+
+// A region: one folder, who reads its files' contents, who writes them.
+message Region {
+  // Its id: 1 to 64 bytes of `a-z`, `0-9`, `.`, `_` and `-`, as a component of a ref's name.
+  string id = 1;
+  // The folder it protects, a path of the repository.
+  string folder = 2;
+  // Who reads its files' contents, in increasing order: every writer is among them.
+  repeated string readers = 3;
+  // Who writes its files, in increasing order.
+  repeated string writers = 4;
+}
+
+// Every region.
+message ListRequest {}
+
+// Every region of the repository, in the order of their ids.
+message ListResponse {
+  // The regions.
+  repeated Region regions = 1;
+}
+
+// One region.
+message ShowRequest {
+  // Its id.
+  string id = 1;
+}
+
+// One region.
+message ShowResponse {
+  // The region; absent if the repository has none of that id.
+  Region region = 1;
+}
+
+// A region to make, or new people for one.
+message SetRequest {
+  // The region. Its writers are added to its readers.
+  Region region = 1;
+}
+
+// The region as the repository keeps it.
+message SetResponse {
+  // The region.
+  Region region = 1;
+}
+
+// A region to remove.
+message RemoveRequest {
+  // Its id.
+  string id = 1;
+}
+
+// A region removed.
+message RemoveResponse {}
+
+// A page of the log.
+message LogRequest {
+  // The region whose changes to give; absent for every region's.
+  optional string id = 1;
+  // The sequence of the change after which the page starts; absent to start at the first.
+  optional uint64 after = 2;
+  // The most changes the page holds: at least 1, cut to the largest page.
+  uint64 limit = 3;
+}
+
+// One change of a region.
+message Change {
+  // Its place in the log: the changes of the log grow with it.
+  uint64 sequence = 1;
+  // When it was made, in milliseconds since the Unix epoch.
+  int64 millis = 2;
+  // Who made it; absent if no one was known.
+  optional string by = 3;
+  // The region's id.
+  string id = 4;
+  // The region before; absent when the change made it.
+  Region before = 5;
+  // The region after; absent when the change removed it.
+  Region after = 6;
+}
+
+// A page of the log.
+message LogResponse {
+  // The changes, the oldest first.
+  repeated Change changes = 1;
+  // Whether more follow: ask again after the sequence of the last.
+  bool more = 2;
+}

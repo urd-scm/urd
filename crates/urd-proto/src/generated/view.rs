@@ -377,6 +377,9 @@ pub enum Omitted {
     /// Reading its sides would take the page past its limit of bytes. Every file after it
     /// whose sides differ is left out for the same reason, unless a side is too large.
     OMITTED_PAGE_BYTES = 6i32,
+    /// A side is in a region the caller does not read: its path, sizes and ids are given, its
+    /// bytes are not.
+    OMITTED_RESTRICTED = 7i32,
 }
 impl Omitted {
     ///Idiomatic alias for [`Self::OMITTED_NONE`]; `Debug` prints the variant name.
@@ -400,6 +403,9 @@ impl Omitted {
     ///Idiomatic alias for [`Self::OMITTED_PAGE_BYTES`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const PageBytes: Self = Self::OMITTED_PAGE_BYTES;
+    ///Idiomatic alias for [`Self::OMITTED_RESTRICTED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Restricted: Self = Self::OMITTED_RESTRICTED;
 }
 impl ::core::default::Default for Omitted {
     fn default() -> Self {
@@ -502,6 +508,7 @@ impl ::buffa::Enumeration for Omitted {
             4i32 => ::core::option::Option::Some(Self::OMITTED_PAGE_FILES),
             5i32 => ::core::option::Option::Some(Self::OMITTED_PAGE_LINES),
             6i32 => ::core::option::Option::Some(Self::OMITTED_PAGE_BYTES),
+            7i32 => ::core::option::Option::Some(Self::OMITTED_RESTRICTED),
             _ => ::core::option::Option::None,
         }
     }
@@ -517,6 +524,7 @@ impl ::buffa::Enumeration for Omitted {
             Self::OMITTED_PAGE_FILES => "OMITTED_PAGE_FILES",
             Self::OMITTED_PAGE_LINES => "OMITTED_PAGE_LINES",
             Self::OMITTED_PAGE_BYTES => "OMITTED_PAGE_BYTES",
+            Self::OMITTED_RESTRICTED => "OMITTED_RESTRICTED",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -536,6 +544,9 @@ impl ::buffa::Enumeration for Omitted {
             "OMITTED_PAGE_BYTES" => {
                 ::core::option::Option::Some(Self::OMITTED_PAGE_BYTES)
             }
+            "OMITTED_RESTRICTED" => {
+                ::core::option::Option::Some(Self::OMITTED_RESTRICTED)
+            }
             _ => ::core::option::Option::None,
         }
     }
@@ -548,6 +559,7 @@ impl ::buffa::Enumeration for Omitted {
             Self::OMITTED_PAGE_FILES,
             Self::OMITTED_PAGE_LINES,
             Self::OMITTED_PAGE_BYTES,
+            Self::OMITTED_RESTRICTED,
         ]
     }
 }

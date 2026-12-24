@@ -7,9 +7,11 @@
 //! level, the root's level first, so that each directory is first met at its smallest depth,
 //! and so expanded as far as the depth asked allows.
 //!
-//! In a repository with regions, an expansion follows the path of each node: the contents
-//! of a file are read from the namespace of its path, if the call may read it, and a node
-//! met at two paths is walked at each, and sent once.
+//! In a repository with regions, an expansion follows the path of each node of a directory
+//! that is a region's folder, inside one or around one: the contents of a file are read
+//! from the namespace of its path, if the call may read it, and such a node met at two paths
+//! is walked at each, and sent once. Every other directory holds public files alone, and is
+//! walked once, as in a repository without regions.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
@@ -42,25 +44,22 @@ const LOOKUPS: usize = 64;
     reason = "each answer is of the call's own message"
 )]
 impl<R: Resolve> po::Objects for Handlers<R> {
-    fn get(
+    async fn get(
         &self,
         ctx: RequestContext,
         request: ServiceRequest<'_, po::GetRequest>,
-    ) -> impl Future<Output = ServiceResult<ServiceStream<po::Frames>>> + Send {
-        // Nothing is read before the answer starts: its stream reads as it is polled.
-        let answer = self.objects(&ctx).and_then(|store| {
-            let ns = store.namespace(request.region)?;
-            let ids = asked(request.ids.iter().copied())?;
-            let reads = stream::iter(ids)
-                .map(move |id| {
-                    let read = store.frame_in(&ns, id);
-                    let ns = ns.clone();
-                    async move { (id, ns, read.await) }
-                })
-                .buffered(READS_AHEAD);
-            Response::ok(Box::pin(parts(reads)) as ServiceStream<po::Frames>)
-        });
-        std::future::ready(answer)
+    ) -> ServiceResult<ServiceStream<po::Frames>> {
+        let ids = asked(request.ids.iter().copied())?;
+        let (store, ns) = self.store_in(&ctx, request.region, Access::Read).await?;
+        // Nothing more is read before the answer starts: its stream reads as it is polled.
+        let reads = stream::iter(ids)
+            .map(move |id| {
+                let read = store.frame_in(&ns, id);
+                let ns = ns.clone();
+                async move { (id, ns, read.await) }
+            })
+            .buffered(READS_AHEAD);
+        Response::ok(Box::pin(parts(reads)) as ServiceStream<po::Frames>)
     }
 
     async fn expand(
@@ -68,13 +67,17 @@ impl<R: Resolve> po::Objects for Handlers<R> {
         ctx: RequestContext,
         request: ServiceRequest<'_, po::ExpandRequest>,
     ) -> ServiceResult<ServiceStream<po::Frames>> {
-        let store = self.objects(&ctx)?;
         let root = wire::hash(request.root, "root")?;
-        let regions = request
-            .regions
-            .iter()
-            .map(|region| store.region(region))
-            .collect::<Result<Vec<_>, _>>()?;
+        let repo = self.repo(&ctx)?;
+        let map = repo.regions().await.map_err(|error| to_connect(&error))?;
+        let store = self.objects(&ctx)?.with_regions(map);
+        let user = caller(&ctx);
+        let mut regions = Vec::with_capacity(request.regions.len());
+        for region in &request.regions {
+            let region = store.region(region)?;
+            check_access(&store, user.as_deref(), &region, Access::Read)?;
+            regions.push(region);
+        }
         expanded_in(store, root, request.depth, request.contents_up_to, regions).await
     }
 
@@ -83,9 +86,8 @@ impl<R: Resolve> po::Objects for Handlers<R> {
         ctx: RequestContext,
         request: ServiceRequest<'_, po::HasRequest>,
     ) -> ServiceResult<po::HasResponse> {
-        let store = self.objects(&ctx)?;
-        let ns = store.namespace(request.region)?;
         let ids = asked_all(request.ids.iter().copied())?;
+        let (store, ns) = self.store_in(&ctx, request.region, Access::Read).await?;
         let found: Vec<Result<bool, StoreError>> = stream::iter(ids.iter().copied())
             .map(|id| store.has_in(&ns, id))
             .buffered(LOOKUPS)
@@ -109,8 +111,7 @@ impl<R: Resolve> po::Objects for Handlers<R> {
         request: ServiceRequest<'_, po::PutRequest>,
     ) -> ServiceResult<po::PutResponse> {
         let repo = self.repo(&ctx)?;
-        let store = self.objects(&ctx)?;
-        let ns = store.namespace(request.region)?;
+        let (store, ns) = self.store_in(&ctx, request.region, Access::Write).await?;
         let objects = checked_puts(request.frames.iter().copied(), &ns)?;
         let mut contents = Vec::new();
         let mut lists = Vec::new();
@@ -142,6 +143,78 @@ impl<R: Resolve> po::Objects for Handlers<R> {
     }
 }
 
+/// What a call does in a namespace: what the caller must be of its region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Access {
+    /// Reads it: a reader of the region and of every region around it.
+    Read,
+    /// Puts in it: a writer of the region and of every region around it.
+    Write,
+}
+
+/// The user the token of a call names, as the guard left it; `None` on a server that checks
+/// no token, which checks no region either.
+fn caller(ctx: &RequestContext) -> Option<String> {
+    ctx.extensions()
+        .get::<urd_auth::Caller>()
+        .map(|caller| caller.user.clone())
+}
+
+/// Refuses a call of `user` that reads or writes `region` of the repository of `store`, if
+/// `user` is not a reader (or a writer) of it and of every region around it.
+fn check_access(
+    store: &ObjectStore,
+    user: Option<&str>,
+    region: &RegionId,
+    access: Access,
+) -> Result<(), ConnectError> {
+    let Some(user) = user else {
+        return Ok(());
+    };
+    let refusal = match access {
+        Access::Read => {
+            store
+                .regions()
+                .may_read(user, region)
+                .map_err(|denied| Refusal::NotReader {
+                    region: denied.id.clone(),
+                })
+        }
+        Access::Write => {
+            store
+                .regions()
+                .may_write(user, region)
+                .map_err(|denied| Refusal::NotWriter {
+                    region: denied.id.clone(),
+                })
+        }
+    };
+    refusal.map_err(|refusal| to_connect(&Error::Refused(refusal)))
+}
+
+impl<R: Resolve> Handlers<R> {
+    /// The store of objects of the repository a call is for, and the namespace the call
+    /// names with `region`: for a region, with the repository's regions, read now, and the
+    /// call refused if its caller may not read (or write) the region.
+    async fn store_in(
+        &self,
+        ctx: &RequestContext,
+        region: Option<&str>,
+        access: Access,
+    ) -> Result<(ObjectStore, Namespace), ConnectError> {
+        let store = self.objects(ctx)?;
+        let Some(region) = region else {
+            return Ok((store, Namespace::Public));
+        };
+        let repo = self.repo(ctx)?;
+        let map = repo.regions().await.map_err(|error| to_connect(&error))?;
+        let store = store.with_regions(map);
+        let region = store.region(region)?;
+        check_access(&store, caller(ctx).as_deref(), &region, access)?;
+        Ok((store, Namespace::Region(region)))
+    }
+}
+
 /// The answer of the service of objects to a call of `Expand` of the tree `root`, read
 /// from `store`: every node of the trees under it, down to `depth` levels of directories
 /// below it (all of them for `None`), with the contents of their files of at most
@@ -167,7 +240,8 @@ pub async fn expanded(
 /// The answer to a call of `Expand` that lists `regions`: as [`expanded`], with the
 /// contents of the files of those regions too. In a repository with regions
 /// ([`ObjectStore::with_regions`]), the contents of each file are read from the namespace of
-/// its path, if it is the public one or one of `regions`, and named missing otherwise.
+/// its path, if it is the public one or one of `regions`, and named missing otherwise. It
+/// checks no caller: the service checks that its caller reads each of `regions` first.
 ///
 /// # Errors
 ///
@@ -424,8 +498,9 @@ struct Expansion {
     /// Every object named so far, to be sent.
     seen: BTreeSet<Hash>,
     /// In a repository with regions, every node walked so far, with the path it was met
-    /// at: a node met at two paths is walked at each, as the namespaces of its files'
-    /// contents depend on their paths.
+    /// at: a node met at two paths that touch a region is walked at each, as the
+    /// namespaces of its files' contents depend on their paths. A node of a directory that
+    /// touches no region is walked once, as [`ANYWHERE`].
     walked: BTreeSet<(Hash, Arc<str>)>,
     /// The contents named at a path of a region the call does not read: named missing at
     /// the end, unless met at a path it reads.
@@ -551,17 +626,30 @@ impl Expansion {
             .into_iter()
             .filter(|(_, size)| self.up_to.is_some_and(|up_to| *size <= up_to))
             .map(|(content, _)| (content, ObjectType::Content));
+        // With regions, a node walked at a path that touches one may be met here again:
+        // it is walked here once more, as its files are public here, and not sent again.
+        let paths = !self.store.regions().is_empty();
         for (named, ty) in shards.chain(dirs).chain(files) {
-            if self.seen.contains(&named) {
-                continue;
-            }
-            check_size(self.seen.len())?;
-            self.seen.insert(named);
+            let send = if paths && ty != ObjectType::Content {
+                if !self.walked.insert((named, Arc::from(ANYWHERE))) {
+                    continue;
+                }
+                check_size(self.walked.len().max(self.seen.len()))?;
+                self.seen.insert(named)
+            } else {
+                if self.seen.contains(&named) {
+                    continue;
+                }
+                check_size(self.seen.len())?;
+                // Public here, though perhaps withheld where it was met first.
+                self.withheld.remove(&named);
+                self.seen.insert(named)
+            };
             let named = Named {
                 id: named,
                 ty,
                 place: Place::Anywhere,
-                send: true,
+                send,
             };
             if ty == ObjectType::Tree {
                 self.next.push_back(named);
@@ -588,11 +676,14 @@ impl Expansion {
         }
         if deeper {
             for (name, dir) in node.dirs {
-                self.walk(
-                    dir,
-                    ObjectType::Tree,
-                    Arc::from(joined(path, name.as_str())),
-                )?;
+                let inner = joined(path, name.as_str());
+                if self.store.regions().touches(&inner) {
+                    self.walk(dir, ObjectType::Tree, Arc::from(inner))?;
+                } else {
+                    // No region at it, around it or inside it: every file below is public,
+                    // and the directory is walked once, wherever it is met.
+                    self.walk_anywhere(dir)?;
+                }
             }
         }
         let Some(up_to) = self.up_to else {
@@ -653,6 +744,29 @@ impl Expansion {
         Ok(())
     }
 }
+
+impl Expansion {
+    /// Notes the root `id` of a directory that touches no region, to be walked once as one
+    /// of a repository without regions, if it was not, and sent, if it was not.
+    fn walk_anywhere(&mut self, id: Hash) -> Result<(), ConnectError> {
+        if !self.walked.insert((id, Arc::from(ANYWHERE))) {
+            return Ok(());
+        }
+        check_size(self.walked.len().max(self.seen.len()))?;
+        let send = self.seen.insert(id);
+        self.next.push_back(Named {
+            id,
+            ty: ObjectType::Tree,
+            place: Place::Anywhere,
+            send,
+        });
+        Ok(())
+    }
+}
+
+/// The path a node walked as one of a repository without regions is noted at: no path of
+/// a repository starts with `/`.
+const ANYWHERE: &str = "/";
 
 /// Fails if `count` objects are as many as an expansion gives.
 fn check_size(count: usize) -> Result<(), ConnectError> {

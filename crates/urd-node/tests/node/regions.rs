@@ -73,7 +73,7 @@ async fn served(env: &RealEnv) -> (Server, TreeId) {
         .await
         .unwrap();
     let root = engine.root_tree(head).await.unwrap();
-    let stores = Stores::new(vec![("mono", engine, objects)]).with_regions("mono", regions);
+    let stores = Stores::new(vec![("mono", engine, objects)]);
     (
         Server::with_router(env, urd_rpc::router(stores)).await,
         root,

@@ -579,3 +579,88 @@ fn the_copies_of_a_sharded_list_are_read_as_far_as_the_last_file_of_the_page() {
         assert_eq!(counting.take().file_changes, 5);
     });
 }
+
+#[test]
+fn a_file_in_a_region_the_caller_does_not_read_is_restricted_and_the_rest_is_shown() {
+    use common::make_with;
+    use urd_engine::Region;
+    use urd_store::{Namespace, RegionId};
+
+    run(async {
+        let repo = Repo::new().await;
+        let owner = &*repo.engine;
+        let hr = RegionId::new("hr").unwrap();
+        owner
+            .set_region(&Region::new(hr.clone(), path("people")).reading(["ada"]))
+            .await
+            .unwrap();
+        let ns = Namespace::Region(hr);
+        let mut parent = None;
+        let mut made = Vec::new();
+        for version in ["one\n", "two\n"] {
+            let open = format!("readme {version}").into_bytes();
+            let secret = format!("wage {version}").into_bytes();
+            owner.put_contents(vec![open.clone()]).await.unwrap();
+            owner
+                .put_contents_in(&ns, vec![secret.clone()])
+                .await
+                .unwrap();
+            let changes = vec![
+                (path("README"), file(&open, FileKind::Regular, None)),
+                (
+                    path("people/ada.txt"),
+                    file(&secret, FileKind::Regular, None),
+                ),
+            ];
+            let id = make_with(owner, parent.as_slice(), changes).await;
+            made.push((open, secret));
+            parent = Some(id);
+        }
+        let asked = Asked {
+            old: Old::FirstParent,
+            new: parent.unwrap(),
+            after: None,
+            limit: 10,
+            context: 3,
+            limits: diff::LIMITS,
+        };
+        let shown = |page: &diff::Page| -> Vec<(String, usize, Option<Omitted>)> {
+            page.files
+                .iter()
+                .map(|file| (file.path.to_string(), file.hunks.len(), file.omitted))
+                .collect()
+        };
+
+        // Each side read in the namespace of its path: a reader of the region sees all, as
+        // does the command line's engine, which checks nothing.
+        let ada = owner.clone().checked_for("ada");
+        for api in [owner, &ada] {
+            let page = diff::page(api, &asked).await.unwrap();
+            assert_eq!(
+                shown(&page),
+                [
+                    ("README".to_owned(), 1, None),
+                    ("people/ada.txt".to_owned(), 1, None)
+                ]
+            );
+        }
+
+        // Anyone else: the public file's hunks, and the other named with its sides alone.
+        let bob = owner.clone().checked_for("bob");
+        let page = diff::page(&bob, &asked).await.unwrap();
+        assert_eq!(
+            shown(&page),
+            [
+                ("README".to_owned(), 1, None),
+                ("people/ada.txt".to_owned(), 0, Some(Omitted::Restricted))
+            ]
+        );
+        let restricted = &page.files[1];
+        assert_eq!(restricted.kind, Kind::Modified);
+        assert_eq!(
+            restricted.after.map(|side| (side.content, side.size)),
+            Some((ContentId::of(&made[1].1), made[1].1.len() as u64))
+        );
+        assert_eq!((restricted.added, restricted.removed), (0, 0));
+    });
+}

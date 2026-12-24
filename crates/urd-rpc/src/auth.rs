@@ -44,6 +44,10 @@ const OBJECTS: &str = urd_proto::OBJECTS_SERVICE;
 /// The watch of refs, which reads alone.
 const WATCH: &str = urd_proto::WATCH_SERVICE;
 
+/// The service of regions: their map is read by any reader, and changed and logged by an
+/// admin.
+const REGIONS: &str = urd_proto::REGIONS_SERVICE;
+
 /// Every method of every service of a repository, with what it needs: `(service, method,
 /// operation)`. A read gives what the repository holds; a write adds to it or moves what
 /// names it (a workspace, a ref, a tag, the map of an import).
@@ -99,6 +103,11 @@ pub const CLASSES: &[(&str, &str, Op)] = &[
     (OBJECTS, "Has", Op::Read),
     (OBJECTS, "Put", Op::Write),
     (WATCH, "WatchRefs", Op::Read),
+    (REGIONS, "List", Op::Read),
+    (REGIONS, "Show", Op::Read),
+    (REGIONS, "Set", Op::Admin),
+    (REGIONS, "Remove", Op::Admin),
+    (REGIONS, "Log", Op::Admin),
 ];
 
 /// The methods of the service of a repository that write a workspace, which only its owner

@@ -311,6 +311,7 @@ fn file_diff_message(file: &FileDiff) -> pv::FileDiff {
             Some(Omitted::PageFiles) => pv::Omitted::OMITTED_PAGE_FILES,
             Some(Omitted::PageLines) => pv::Omitted::OMITTED_PAGE_LINES,
             Some(Omitted::PageBytes) => pv::Omitted::OMITTED_PAGE_BYTES,
+            Some(Omitted::Restricted) => pv::Omitted::OMITTED_RESTRICTED,
         }),
         hunks: file.hunks.iter().map(hunk_message).collect(),
         added_lines: file.added,

@@ -17,6 +17,9 @@
 //! - `urd.watch.v1.Watch`, the refs of a repository as they move: their heads as they are,
 //!   then each move, pushed by the server as it makes it, so that a reader that keeps refs
 //!   (the daemon of a machine) never asks for them again.
+//! - `urd.regions.v1.Regions`, the regions of a repository: the folders whose files'
+//!   contents only their readers read, listed by any reader, changed by an admin, with the
+//!   log of every change.
 //!
 //! They say what goes over the wire and nothing of how a repository answers: the crate that
 //! serves a repository converts between these messages and the repository's own values,
@@ -42,10 +45,12 @@
 //! - `objects.rs`: the service of objects and its messages, in the package
 //!   `urd.objects.v1`.
 //! - `watch.rs`: the watch of refs and its messages, in the package `urd.watch.v1`.
+//! - `regions.rs`: the service of regions and its messages, in the package
+//!   `urd.regions.v1`.
 //!
 //! The first two are of the package `urd.repo.v1`: the first is [`v1`], the second
 //! [`v1::error`]. The third is [`view::v1`], the fourth [`objects::v1`], the fifth
-//! [`watch::v1`].
+//! [`watch::v1`], the sixth [`regions::v1`].
 
 /// The package `urd.repo.v1`: the service and its messages.
 #[allow(
@@ -118,6 +123,23 @@ pub mod watch {
     }
 }
 
+/// The package `urd.regions.v1`: the regions of a repository.
+pub mod regions {
+    /// The package `urd.regions.v1`: the service of regions and its messages.
+    #[allow(
+        missing_docs,
+        unreachable_pub,
+        unused_qualifications,
+        non_camel_case_types,
+        clippy::all,
+        clippy::pedantic,
+        reason = "generated code"
+    )]
+    pub mod v1 {
+        include!("generated/regions.rs");
+    }
+}
+
 /// The name of the service, as it appears in the path of a call.
 pub const SERVICE: &str = "urd.repo.v1.Repo";
 
@@ -129,6 +151,9 @@ pub const OBJECTS_SERVICE: &str = "urd.objects.v1.Objects";
 
 /// The name of the watch of refs, as it appears in the path of a call.
 pub const WATCH_SERVICE: &str = "urd.watch.v1.Watch";
+
+/// The name of the service of regions, as it appears in the path of a call.
+pub const REGIONS_SERVICE: &str = "urd.regions.v1.Regions";
 
 /// The full name of the message every failed call carries as the detail of its error.
 pub const ERROR_DETAIL: &str = "urd.repo.v1.RepoError";

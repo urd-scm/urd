@@ -78,6 +78,7 @@ mod auth;
 mod client;
 mod errors;
 mod objects;
+mod regions;
 mod server;
 mod view;
 mod watch;

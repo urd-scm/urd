@@ -1449,6 +1449,28 @@ impl ::buffa::Message for Refusal {
                 __buffa::oneof::refusal::Refusal::UnknownRegion(x) => {
                     size += 2u64 + ::buffa::types::string_encoded_len(x) as u64;
                 }
+                __buffa::oneof::refusal::Refusal::NotReader(x) => {
+                    size += 2u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+                __buffa::oneof::refusal::Refusal::NotWriter(x) => {
+                    size += 2u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+                __buffa::oneof::refusal::Refusal::Region(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+                __buffa::oneof::refusal::Refusal::RegionsChanged(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -1626,6 +1648,28 @@ impl ::buffa::Message for Refusal {
                 }
                 __buffa::oneof::refusal::Refusal::UnknownRegion(x) => {
                     ::buffa::types::put_string_field(23u32, x, buf);
+                }
+                __buffa::oneof::refusal::Refusal::NotReader(x) => {
+                    ::buffa::types::put_string_field(24u32, x, buf);
+                }
+                __buffa::oneof::refusal::Refusal::NotWriter(x) => {
+                    ::buffa::types::put_string_field(25u32, x, buf);
+                }
+                __buffa::oneof::refusal::Refusal::Region(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        26u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::refusal::Refusal::RegionsChanged(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        27u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
                 }
             }
         }
@@ -2066,6 +2110,68 @@ impl ::buffa::Message for Refusal {
                     ),
                 );
             }
+            24u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.refusal = ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::NotReader(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            25u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.refusal = ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::NotWriter(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            26u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::Region(ref mut existing),
+                ) = self.refusal
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.refusal = ::core::option::Option::Some(
+                        __buffa::oneof::refusal::Refusal::Region(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            27u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::refusal::Refusal::RegionsChanged(ref mut existing),
+                ) = self.refusal
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.refusal = ::core::option::Option::Some(
+                        __buffa::oneof::refusal::Refusal::RegionsChanged(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2092,6 +2198,228 @@ pub mod refusal {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::refusal::Refusal;
+}
+/// A change of the regions that breaks a rule of regions.
+#[derive(Clone, PartialEq, Default)]
+pub struct RegionRefused {
+    /// The region to change.
+    ///
+    /// Field 1: `region`
+    pub region: ::buffa::alloc::string::String,
+    pub why: ::core::option::Option<__buffa::oneof::region_refused::Why>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for RegionRefused {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("RegionRefused")
+            .field("region", &self.region)
+            .field("why", &self.why)
+            .finish()
+    }
+}
+impl RegionRefused {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.RegionRefused";
+}
+::buffa::impl_default_instance!(RegionRefused);
+impl ::buffa::MessageName for RegionRefused {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "RegionRefused";
+    const FULL_NAME: &'static str = "urd.repo.v1.RegionRefused";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.RegionRefused";
+}
+impl ::buffa::Message for RegionRefused {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.region.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.region) as u64;
+        }
+        if let ::core::option::Option::Some(ref v) = self.why {
+            match v {
+                __buffa::oneof::region_refused::Why::FolderTaken(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+                __buffa::oneof::region_refused::Why::FolderInHistory(x) => {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(x) as u64;
+                }
+                __buffa::oneof::region_refused::Why::FolderFixed(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+                __buffa::oneof::region_refused::Why::BadUser(x) => {
+                    size += 1u64 + ::buffa::types::string_encoded_len(x) as u64;
+                }
+                __buffa::oneof::region_refused::Why::TooLarge(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.region.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.region, buf);
+        }
+        if let ::core::option::Option::Some(ref v) = self.why {
+            match v {
+                __buffa::oneof::region_refused::Why::FolderTaken(x) => {
+                    ::buffa::types::put_string_field(2u32, x, buf);
+                }
+                __buffa::oneof::region_refused::Why::FolderInHistory(x) => {
+                    ::buffa::types::put_shared_bytes_field(3u32, x, buf);
+                }
+                __buffa::oneof::region_refused::Why::FolderFixed(x) => {
+                    ::buffa::types::put_string_field(4u32, x, buf);
+                }
+                __buffa::oneof::region_refused::Why::BadUser(x) => {
+                    ::buffa::types::put_string_field(5u32, x, buf);
+                }
+                __buffa::oneof::region_refused::Why::TooLarge(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        6u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.region, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::region_refused::Why::FolderTaken(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::region_refused::Why::FolderInHistory(
+                        ::buffa::types::decode_bytes(buf)?,
+                    ),
+                );
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::region_refused::Why::FolderFixed(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.why = ::core::option::Option::Some(
+                    __buffa::oneof::region_refused::Why::BadUser(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::region_refused::Why::TooLarge(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::region_refused::Why::TooLarge(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.region.clear();
+        self.why = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for RegionRefused {
+    const PROTO_FQN: &'static str = "urd.repo.v1.RegionRefused";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod region_refused {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::region_refused::Why;
 }
 /// A workspace made where there is one of that name already.
 #[derive(Clone, PartialEq, Default)]
@@ -4172,6 +4500,14 @@ impl ::buffa::Message for ChangesetRefusal {
                         += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
+                __buffa::oneof::changeset_refusal::Why::NotWriter(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner as u64) as u64
+                            + inner as u64;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
@@ -4246,6 +4582,14 @@ impl ::buffa::Message for ChangesetRefusal {
                 __buffa::oneof::changeset_refusal::Why::Tree(x) => {
                     ::buffa::types::put_len_delimited_header(
                         10u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::changeset_refusal::Why::NotWriter(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        11u32,
                         u64::from(__cache.consume_next()),
                         buf,
                     );
@@ -4441,6 +4785,26 @@ impl ::buffa::Message for ChangesetRefusal {
                     );
                 }
             }
+            11u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::changeset_refusal::Why::NotWriter(ref mut existing),
+                ) = self.why
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.why = ::core::option::Option::Some(
+                        __buffa::oneof::changeset_refusal::Why::NotWriter(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -4467,6 +4831,126 @@ pub mod changeset_refusal {
     use super::*;
     #[doc(inline)]
     pub use super::__buffa::oneof::changeset_refusal::Why;
+}
+/// A changeset changes a path that its maker does not write.
+#[derive(Clone, PartialEq, Default)]
+pub struct NotWriter {
+    /// The path changed.
+    ///
+    /// Field 1: `path`
+    pub path: ::buffa::alloc::string::String,
+    /// A region its maker does not write: the outermost, if there are several.
+    ///
+    /// Field 2: `region`
+    pub region: ::buffa::alloc::string::String,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for NotWriter {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("NotWriter")
+            .field("path", &self.path)
+            .field("region", &self.region)
+            .finish()
+    }
+}
+impl NotWriter {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.NotWriter";
+}
+::buffa::impl_default_instance!(NotWriter);
+impl ::buffa::MessageName for NotWriter {
+    const PACKAGE: &'static str = "urd.repo.v1";
+    const NAME: &'static str = "NotWriter";
+    const FULL_NAME: &'static str = "urd.repo.v1.NotWriter";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.repo.v1.NotWriter";
+}
+impl ::buffa::Message for NotWriter {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.path.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+        }
+        if !self.region.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.region) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.path.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.path, buf);
+        }
+        if !self.region.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.region, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.path, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.region, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.path.clear();
+        self.region.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for NotWriter {
+    const PROTO_FQN: &'static str = "urd.repo.v1.NotWriter";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
 }
 /// A file whose contents are not in the repository.
 #[derive(Clone, PartialEq, Default)]
@@ -14586,6 +15070,10 @@ pub mod __buffa {
                     ::buffa::alloc::boxed::Box<super::super::super::TooManyItems>,
                 ),
                 UnknownRegion(::buffa::alloc::string::String),
+                NotReader(::buffa::alloc::string::String),
+                NotWriter(::buffa::alloc::string::String),
+                Region(::buffa::alloc::boxed::Box<super::super::super::RegionRefused>),
+                RegionsChanged(::buffa::alloc::boxed::Box<crate::v1::Empty>),
             }
             impl ::buffa::Oneof for Refusal {}
             impl From<super::super::super::TooManyBytes> for Refusal {
@@ -14730,6 +15218,42 @@ pub mod __buffa {
                     Self::Some(Refusal::from(v))
                 }
             }
+            impl From<super::super::super::RegionRefused> for Refusal {
+                fn from(v: super::super::super::RegionRefused) -> Self {
+                    Self::Region(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::RegionRefused>
+            for ::core::option::Option<Refusal> {
+                fn from(v: super::super::super::RegionRefused) -> Self {
+                    Self::Some(Refusal::from(v))
+                }
+            }
+        }
+        pub mod region_refused {
+            #[allow(unused_imports)]
+            use super::*;
+            /// Which rule.
+            #[derive(Clone, PartialEq, Debug)]
+            pub enum Why {
+                FolderTaken(::buffa::alloc::string::String),
+                FolderInHistory(::buffa::alloc::vec::Vec<u8>),
+                FolderFixed(::buffa::alloc::string::String),
+                BadUser(::buffa::alloc::string::String),
+                TooLarge(::buffa::alloc::boxed::Box<super::super::super::TooManyItems>),
+            }
+            impl ::buffa::Oneof for Why {}
+            impl From<super::super::super::TooManyItems> for Why {
+                fn from(v: super::super::super::TooManyItems) -> Self {
+                    Self::TooLarge(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::TooManyItems>
+            for ::core::option::Option<Why> {
+                fn from(v: super::super::super::TooManyItems) -> Self {
+                    Self::Some(Why::from(v))
+                }
+            }
         }
         pub mod changeset_refusal {
             #[allow(unused_imports)]
@@ -14751,6 +15275,7 @@ pub mod __buffa {
                 WrongSize(::buffa::alloc::boxed::Box<super::super::super::WrongSize>),
                 CopySource(::buffa::alloc::boxed::Box<super::super::super::CopySource>),
                 Tree(::buffa::alloc::boxed::Box<super::super::super::TreeRefusal>),
+                NotWriter(::buffa::alloc::boxed::Box<super::super::super::NotWriter>),
             }
             impl ::buffa::Oneof for Why {}
             impl From<super::super::super::ObjectError> for Why {
@@ -14821,6 +15346,16 @@ pub mod __buffa {
             }
             impl From<super::super::super::TreeRefusal> for ::core::option::Option<Why> {
                 fn from(v: super::super::super::TreeRefusal) -> Self {
+                    Self::Some(Why::from(v))
+                }
+            }
+            impl From<super::super::super::NotWriter> for Why {
+                fn from(v: super::super::super::NotWriter) -> Self {
+                    Self::NotWriter(::buffa::alloc::boxed::Box::new(v))
+                }
+            }
+            impl From<super::super::super::NotWriter> for ::core::option::Option<Why> {
+                fn from(v: super::super::super::NotWriter) -> Self {
                     Self::Some(Why::from(v))
                 }
             }

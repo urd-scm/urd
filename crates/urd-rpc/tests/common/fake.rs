@@ -67,6 +67,23 @@ impl RepoApi for Fails {
     async fn read_content(&self, _: ContentId) -> Result<Option<Vec<u8>>, Error> {
         self.fail().await
     }
+    async fn regions(&self) -> Result<urd_engine::RegionMap, Error> {
+        self.fail().await
+    }
+    async fn set_region(&self, _: &urd_engine::Region) -> Result<urd_engine::Region, Error> {
+        self.fail().await
+    }
+    async fn remove_region(&self, _: &urd_store::RegionId) -> Result<(), Error> {
+        self.fail().await
+    }
+    async fn region_log(
+        &self,
+        _: Option<&urd_store::RegionId>,
+        _: Option<u64>,
+        _: usize,
+    ) -> Result<urd_engine::RegionLogPage, Error> {
+        self.fail().await
+    }
     async fn content_infos(&self, _: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
         self.fail().await
     }

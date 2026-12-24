@@ -32,12 +32,13 @@ use urd_derive::{ContentInfo, NoGitTree};
 use urd_engine::{
     ChangesPage, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing, LogPage,
     MAX_BATCH, MAX_CALL_BYTES, MAX_ENTRIES, MAX_ITEMS, MAX_RANGE, Oid, Ref, RefName, RefRules,
-    RefsPage, Refusal, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage,
-    TagsPage, TransportKind, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
+    RefsPage, Refusal, Region, RegionLogPage, RegionMap, RepoApi, SourceId, SourceIdPrefix,
+    SourceName, Tag, TagChangesetsPage, TagsPage, TransportKind, Workspace, WorkspaceInfo,
+    WorkspaceName, WorkspacesPage,
 };
 use urd_env::{Env, Net};
 use urd_proto::v1 as pb;
-use urd_store::Namespace;
+use urd_store::{Namespace, RegionId};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
@@ -815,6 +816,31 @@ impl RepoApi for RemoteClient {
             .await?
             .into_owned();
         Ok(answer.user)
+    }
+
+    async fn regions(&self) -> Result<RegionMap, Error> {
+        self.list_regions().await
+    }
+
+    async fn region(&self, id: &RegionId) -> Result<Option<Region>, Error> {
+        self.show_region(id).await
+    }
+
+    async fn set_region(&self, region: &Region) -> Result<Region, Error> {
+        self.set_region_remotely(region).await
+    }
+
+    async fn remove_region(&self, id: &RegionId) -> Result<(), Error> {
+        self.remove_region_remotely(id).await
+    }
+
+    async fn region_log(
+        &self,
+        region: Option<&RegionId>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<RegionLogPage, Error> {
+        self.region_log_remotely(region, after, limit).await
     }
 
     async fn make_workspace(

@@ -271,6 +271,9 @@ enum Omitted {
   // Reading its sides would take the page past its limit of bytes. Every file after it
   // whose sides differ is left out for the same reason, unless a side is too large.
   OMITTED_PAGE_BYTES = 6;
+  // A side is in a region the caller does not read: its path, sizes and ids are given, its
+  // bytes are not.
+  OMITTED_RESTRICTED = 7;
 }
 
 // One side of a file that differs: what a changeset holds at the path.

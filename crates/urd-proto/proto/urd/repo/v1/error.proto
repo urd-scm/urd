@@ -110,6 +110,39 @@ message Refusal {
     // A call in the namespace of a region the repository does not have: the region's id.
     // Its code is `not_found`.
     string unknown_region = 23;
+    // A read in the namespace of a region by a user who does not read it, or a region
+    // around it: the region's id, the outermost the user does not read. Its code is
+    // `permission_denied`.
+    string not_reader = 24;
+    // A put in the namespace of a region by a user who does not write it, or a region around
+    // it: the region's id, the outermost the user does not write. Its code is
+    // `permission_denied`.
+    string not_writer = 25;
+    // A change of the regions that breaks a rule of regions.
+    RegionRefused region = 26;
+    // The regions changed while the call ran, each time it tried: nothing was written that
+    // they refuse, and the call may be sent again. Its code is `aborted`.
+    Empty regions_changed = 27;
+  }
+}
+
+// A change of the regions that breaks a rule of regions.
+message RegionRefused {
+  // The region to change.
+  string region = 1;
+  // Which rule.
+  oneof why {
+    // Its folder is the folder of another region: that region's id.
+    string folder_taken = 2;
+    // Its folder has a file in the tree of a changeset: that changeset's id.
+    bytes folder_in_history = 3;
+    // Another folder for a region that exists: the region's folder, which never changes.
+    string folder_fixed = 4;
+    // A user whose name breaks the rules of a user of a region: the name.
+    string bad_user = 5;
+    // The regions would be larger than the repository keeps: their length in bytes, and the
+    // most they may be.
+    TooManyItems too_large = 6;
   }
 }
 
@@ -270,7 +303,18 @@ message ChangesetRefusal {
     CopySource copy_source = 9;
     // Its changes do not apply to the tree of its first parent.
     TreeRefusal tree = 10;
+    // It changes a path, and its maker does not write a region that holds the path, or
+    // whose folder the path holds. Its code is `permission_denied`.
+    NotWriter not_writer = 11;
   }
+}
+
+// A changeset changes a path that its maker does not write.
+message NotWriter {
+  // The path changed.
+  string path = 1;
+  // A region its maker does not write: the outermost, if there are several.
+  string region = 2;
 }
 
 // A file whose contents are not in the repository.

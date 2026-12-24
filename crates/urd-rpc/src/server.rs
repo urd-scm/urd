@@ -3,7 +3,8 @@
 //!
 //! The repository a call is for is the start of the path of its URL: a call of the method
 //! `Method` of the repository `mono` posts to `/mono/urd.repo.v1.Repo/Method`, or to
-//! `/mono/urd.view.v1.View/Method` for a view. A
+//! `/mono/urd.view.v1.View/Method` for a view (and so for the watch of refs, the regions and
+//! the objects). A
 //! [`Resolve`] finds each repository by that name; a name it does not know is answered
 //! with Connect's `not_found`, without the detail a repository's error carries.
 //!
@@ -36,6 +37,7 @@ use urd_engine::state::{encode_tag, tag_key};
 use urd_engine::{Error, RepoApi};
 use urd_env::Listener;
 use urd_proto::objects::v1 as po;
+use urd_proto::regions::v1 as pr;
 use urd_proto::v1 as pb;
 use urd_proto::view::v1 as pv;
 use urd_proto::watch::v1 as pw;
@@ -124,10 +126,13 @@ pub fn router_with<R: Resolve>(resolver: R, options: &ServiceOptions) -> axum::R
     let services = Chain(
         Chain(
             Chain(
-                pb::RepoServer::from_arc(Arc::clone(&handlers)),
-                pv::ViewServer::from_arc(Arc::clone(&handlers)),
+                Chain(
+                    pb::RepoServer::from_arc(Arc::clone(&handlers)),
+                    pv::ViewServer::from_arc(Arc::clone(&handlers)),
+                ),
+                pw::WatchServer::from_arc(Arc::clone(&handlers)),
             ),
-            pw::WatchServer::from_arc(Arc::clone(&handlers)),
+            pr::RegionsServer::from_arc(Arc::clone(&handlers)),
         ),
         po::ObjectsServer::from_arc(handlers),
     );
@@ -151,10 +156,13 @@ where
     let services = Chain(
         Chain(
             Chain(
-                pb::RepoServer::from_arc(Arc::clone(&handlers)),
-                pv::ViewServer::from_arc(Arc::clone(&handlers)),
+                Chain(
+                    pb::RepoServer::from_arc(Arc::clone(&handlers)),
+                    pv::ViewServer::from_arc(Arc::clone(&handlers)),
+                ),
+                pw::WatchServer::from_arc(Arc::clone(&handlers)),
             ),
-            pw::WatchServer::from_arc(handlers),
+            pr::RegionsServer::from_arc(handlers),
         ),
         po::ObjectsServer::from_arc(objects),
     );
@@ -326,6 +334,7 @@ fn split_path(uri: &Uri) -> Option<(String, PathAndQuery)> {
         urd_proto::VIEW_SERVICE,
         urd_proto::OBJECTS_SERVICE,
         urd_proto::WATCH_SERVICE,
+        urd_proto::REGIONS_SERVICE,
     ]
     .iter()
     .filter_map(|service| path.find(&format!("/{service}/")))
