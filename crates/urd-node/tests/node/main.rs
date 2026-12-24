@@ -15,6 +15,8 @@ mod rpc;
 
 mod common;
 mod flights;
+mod regions;
+mod repos;
 mod secret;
 mod spoilt;
 mod trust;

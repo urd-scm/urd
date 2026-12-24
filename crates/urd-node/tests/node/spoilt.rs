@@ -95,7 +95,7 @@ fn a_frame_spoilt_upstream_is_refused_never_kept_and_never_served() {
                 assert!(answer.next().await.is_err(), "{spoil:?}: served");
             }
             daemon.stop().await;
-            let cache = urd_node::cache_dir(dir, &format!("http://server:{PORT}"));
+            let cache = urd_node::repo_cache_dir(dir, &format!("http://server:{PORT}"), "mono");
             let local = Local::open_reading(env.clone(), &cache, urd_local::Options::default())
                 .await
                 .unwrap();

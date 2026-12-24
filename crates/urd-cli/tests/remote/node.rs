@@ -17,7 +17,7 @@ use urd_store::MemObjects;
 use urd_types::id::ChangesetId;
 
 use crate::common::{files, ok, on_loopback, person, urd_in};
-use crate::server::Running;
+use crate::server::{REPO, Running};
 use crate::support::{mkdir, write};
 
 /// A daemon in the test's process, serving on the loopback until it is stopped or dropped.
@@ -210,7 +210,12 @@ fn commands_through_a_daemon_answer_as_straight_from_the_server() {
         }
         // The daemon watches the refs the commands read, and holds what they read.
         let main = knows_main(&daemon.view, &server, None).await;
-        assert!(daemon.view.holds(&origin(&server), main.head.hash()).await);
+        assert!(
+            daemon
+                .view
+                .holds(&origin(&server), REPO, main.head.hash())
+                .await
+        );
 
         // Both clones follow `main`: a commit in one moves it on the server, the move
         // reaches the daemon, and a sync through it moves the other's files.
