@@ -13,7 +13,7 @@ use urd_derive::{
 use urd_env::Env;
 use urd_git::oid::Oid;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
-use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, StoreFetch};
+use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, RegionId, StoreFetch};
 use urd_types::changeset::{Changeset, FileChangeList};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
 use urd_types::object::{Object, ObjectType};
@@ -25,14 +25,15 @@ use crate::api::unknown_region;
 use crate::bug::Breaks;
 use crate::join::join_all;
 use crate::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, Move, WorkspaceRecord, decode_workspace, encode_head,
-    index_key, log_prefix, workspace_key,
+    Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, Move, REGIONS_KEY, WorkspaceRecord, decode_regions,
+    decode_workspace, encode_head, index_key, log_prefix, workspace_key,
 };
 use crate::{
     ChangesPage, Created, Damage, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
     LogPage, MAX_BATCH, MAX_CALL_BYTES, MAX_ITEMS, MAX_LISTING, OpenError, Ref, RefName, RefRules,
-    RefsPage, Refusal, RegionMap, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag,
-    TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
+    RefsPage, Refusal, Region, RegionLogPage, RegionMap, RepoApi, SourceId, SourceIdPrefix,
+    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName,
+    WorkspacesPage,
 };
 use urd_types::Hash;
 
@@ -59,8 +60,8 @@ pub struct Engine<E, O, M> {
     git_ids: GitIdCache,
     /// The user it acts for: who owns the workspaces it makes, and who moved what it moves.
     actor: Option<Arc<str>>,
-    /// The regions of the repository: where the contents of each path are kept.
-    pub(crate) regions: RegionMap,
+    /// Whether it checks that its user may read and write each region it reads and writes.
+    checked: bool,
     pub(crate) breaks: Breaks,
 }
 
@@ -93,7 +94,7 @@ impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
             meta: self.meta.clone(),
             git_ids: self.git_ids.clone(),
             actor: self.actor.clone(),
-            regions: self.regions.clone(),
+            checked: self.checked,
             breaks: self.breaks,
         }
     }
@@ -113,7 +114,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             meta,
             git_ids: GitIdCache::new(GIT_CACHE_BYTES),
             actor: None,
-            regions: RegionMap::new(),
+            checked: false,
             breaks: Breaks::default(),
         }
     }
@@ -146,33 +147,85 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         self
     }
 
-    /// The same engine, with `regions` as the regions of its repository: the contents of a
-    /// path in a region are put, checked and read in the region's namespace (see
-    /// [Regions](crate#regions)). An engine knows no region unless it is told: every path is
-    /// public, and every call in a region's namespace is refused.
+    /// The same engine, acting for `user` as [`acting_for`](Self::acting_for) does, and
+    /// checking that `user` may read and write the regions it reads and writes: a server's
+    /// engine for a caller its token names (see [Regions](crate#regions)).
+    ///
+    /// - A read in a region's namespace needs `user` among the readers of the region and of
+    ///   every region whose folder holds its folder ([`Refusal::NotReader`]); a put there,
+    ///   among their writers ([`Refusal::NotWriter`]).
+    /// - A changeset made known that changes a path needs `user` among the writers of every
+    ///   region that holds the path, and of every region inside it
+    ///   ([`ChangesetRefusal::NotWriter`](crate::ChangesetRefusal::NotWriter)).
+    ///
+    /// The map is public: listing the regions needs nothing. A repository with no region
+    /// checks nothing more.
     #[must_use]
-    pub fn with_regions(mut self, regions: RegionMap) -> Self {
-        self.regions = regions;
-        self
+    pub fn checked_for(self, user: impl Into<String>) -> Self {
+        let mut engine = self.acting_for(user);
+        engine.checked = true;
+        engine
     }
 
-    /// The regions of its repository.
-    pub fn regions(&self) -> &RegionMap {
-        &self.regions
+    /// Finishes each removal of a region that stopped before the region's namespace was
+    /// dropped ([`RepoApi::remove_region`]): for each region whose namespace the store of
+    /// objects holds and that the repository does not have, copies its contents where its
+    /// files fall without it, as the log says where its folder was, then drops the
+    /// namespace. Gives the regions dropped. A server runs it when it opens a repository.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if a store fails: what was done stays done, and running it again
+    /// finishes.
+    pub async fn finish_region_removals(&self) -> Result<Vec<RegionId>, Error> {
+        crate::region_ops::finish(self).await
     }
 
-    /// The namespace the contents of the file at `path` are kept in: its region's, or the
-    /// public one.
-    pub fn namespace_of(&self, path: &RepoPath) -> Namespace {
-        self.regions.namespace_of(path)
+    /// The user whose access to regions it checks, if it checks it.
+    pub(crate) fn checked_user(&self) -> Option<&str> {
+        if self.checked { self.actor() } else { None }
     }
 
-    /// Refuses `ns` if it is the namespace of a region the repository does not have.
-    fn check_namespace(&self, ns: &Namespace) -> Result<(), Error> {
-        match ns.region() {
-            Some(region) if !self.regions.contains(region) => Err(unknown_region(region)),
-            _ => Ok(()),
+    /// The regions of the repository, with the version of their key: `None` while there
+    /// was never a region.
+    pub(crate) async fn read_regions(&self) -> Result<(RegionMap, Option<u64>), Error> {
+        let read = self.meta.get(REGIONS_KEY).await.map_err(Error::meta)?;
+        match read.value {
+            None => Ok((RegionMap::new(), None)),
+            Some(entry) => Ok((
+                decode_regions(REGIONS_KEY, &entry.value)?,
+                Some(entry.version),
+            )),
         }
+    }
+
+    /// Refuses `ns` if it is the namespace of a region the repository does not have, or,
+    /// for a checked engine, one its user may not read (or write, if `write`).
+    async fn check_namespace(&self, ns: &Namespace, write: bool) -> Result<(), Error> {
+        let Some(region) = ns.region() else {
+            return Ok(());
+        };
+        let (regions, _) = self.read_regions().await?;
+        if !regions.contains(region) {
+            return Err(unknown_region(region));
+        }
+        let Some(user) = self.checked_user() else {
+            return Ok(());
+        };
+        let denied = if write {
+            regions
+                .may_write(user, region)
+                .map_err(|denied| Refusal::NotWriter {
+                    region: denied.id.clone(),
+                })
+        } else {
+            regions
+                .may_read(user, region)
+                .map_err(|denied| Refusal::NotReader {
+                    region: denied.id.clone(),
+                })
+        };
+        denied.map_err(Error::Refused)
     }
 
     /// Makes the state of a repository in `meta`, if it has none, and gives the engine
@@ -338,6 +391,37 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         Ok(())
     }
 
+    /// Writes the index entries of `ids`, which are known and were checked against the
+    /// regions at `regions`, their version (`None`: there was never a region): one
+    /// transaction, on the condition that the regions are still at that version.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::RegionsChanged`] if they are not: nothing is written.
+    pub(crate) async fn index_under(
+        &self,
+        ids: &[ChangesetId],
+        regions: Option<u64>,
+    ) -> Result<(), Error> {
+        let condition = match regions {
+            None => Cond::Absent(REGIONS_KEY.to_vec()),
+            Some(version) => Cond::VersionEq(REGIONS_KEY.to_vec(), version),
+        };
+        let writes = ids
+            .iter()
+            .map(|&id| Write::Put(index_key(id), INDEX_VALUE.to_vec()))
+            .collect();
+        match self
+            .meta
+            .txn(Txn::new(vec![condition], writes))
+            .await
+            .map_err(Error::meta)?
+        {
+            Outcome::Committed { .. } => Ok(()),
+            Outcome::Conflict { .. } => Err(Error::Refused(Refusal::RegionsChanged)),
+        }
+    }
+
     /// The tree of changeset `id`, which is known.
     pub(crate) async fn tree_of(&self, id: ChangesetId) -> Result<TreeId, Error> {
         match derived::<RootTree, O>(&self.objects, id).await {
@@ -491,7 +575,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     /// Puts `contents`, each with a frame of it if one is given: the work of
     /// [`RepoApi::put_contents`] and [`RepoApi::put_framed_contents`], once their bounds are
     /// checked.
-    async fn put_all(
+    pub(crate) async fn put_all(
         &self,
         ns: &Namespace,
         contents: Vec<(Vec<u8>, Option<Vec<u8>>)>,
@@ -540,7 +624,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
 
     async fn has_contents_in(&self, ns: &Namespace, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
         check_ids(ids.len())?;
-        self.check_namespace(ns)?;
+        self.check_namespace(ns, false).await?;
         let answers = join_all(ids.iter().map(|id| self.objects.has_in(ns, id.hash()))).await;
         answers
             .into_iter()
@@ -558,7 +642,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         contents: Vec<Vec<u8>>,
     ) -> Result<Vec<ContentId>, Error> {
         check_call(contents.len(), contents.iter().map(Vec::len))?;
-        self.check_namespace(ns)?;
+        self.check_namespace(ns, true).await?;
         self.put_all(
             ns,
             contents.into_iter().map(|bytes| (bytes, None)).collect(),
@@ -583,7 +667,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
             contents.len(),
             contents.iter().map(|(bytes, _)| bytes.len()),
         )?;
-        self.check_namespace(ns)?;
+        self.check_namespace(ns, true).await?;
         self.put_all(
             ns,
             contents
@@ -622,7 +706,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         ns: &Namespace,
         id: ContentId,
     ) -> Result<Option<Vec<u8>>, Error> {
-        self.check_namespace(ns)?;
+        self.check_namespace(ns, false).await?;
         self.objects
             .get_content_in(ns, id)
             .await
@@ -639,7 +723,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         ids: &[ContentId],
     ) -> Result<Vec<Option<ContentInfo>>, Error> {
         check_ids(ids.len())?;
-        self.check_namespace(ns)?;
+        self.check_namespace(ns, false).await?;
         let read = join_all(ids.iter().map(|&id| content_info_in(&self.objects, ns, id))).await;
         let mut healed = BTreeMap::new();
         let mut infos = Vec::with_capacity(ids.len());
@@ -674,7 +758,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         blobs: &[Oid],
     ) -> Result<Vec<Option<ContentId>>, Error> {
         check_ids(blobs.len())?;
-        self.check_namespace(ns)?;
+        self.check_namespace(ns, false).await?;
         join_all(
             blobs
                 .iter()
@@ -707,6 +791,27 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
 
     fn caller(&self) -> impl Future<Output = Result<Option<String>, Error>> + Send {
         std::future::ready(Ok(self.actor().map(str::to_owned)))
+    }
+
+    async fn regions(&self) -> Result<RegionMap, Error> {
+        Ok(self.read_regions().await?.0)
+    }
+
+    async fn set_region(&self, region: &Region) -> Result<Region, Error> {
+        crate::region_ops::set(self, region).await
+    }
+
+    async fn remove_region(&self, id: &RegionId) -> Result<(), Error> {
+        crate::region_ops::remove(self, id).await
+    }
+
+    async fn region_log(
+        &self,
+        region: Option<&RegionId>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<RegionLogPage, Error> {
+        crate::region_ops::log(self, region, after, limit).await
     }
 
     async fn make_workspace(

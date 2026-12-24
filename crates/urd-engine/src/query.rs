@@ -67,7 +67,7 @@ pub(crate) async fn find_changesets<E: Env, O: ObjectBackend, M: MetaBackend>(
 }
 
 /// The changeset whose entry of the index has the key `key`, if it is the key of one.
-fn index_id(key: &[u8]) -> Option<ChangesetId> {
+pub(crate) fn index_id(key: &[u8]) -> Option<ChangesetId> {
     let bytes = key.strip_prefix(INDEX_PREFIX)?;
     let bytes = <[u8; Hash::LEN]>::try_from(bytes).ok()?;
     Some(ChangesetId::from_hash(Hash::from_bytes(bytes)))

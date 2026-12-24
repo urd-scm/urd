@@ -382,7 +382,10 @@ fn a_drop_stopped_half_way_is_named_held_and_finished_by_a_drop_again() {
         let dir = repo().join(REGIONS_DIR);
         env.fs().rename(&dir.join("a"), &dir.join(".a")).unwrap();
         let local = open(&env).await.unwrap();
-        assert_eq!(local.regions_held().await.unwrap(), std::slice::from_ref(&id_a));
+        assert_eq!(
+            local.regions_held().await.unwrap(),
+            std::slice::from_ref(&id_a)
+        );
         assert!(!local.has_in(&a, id).await.unwrap());
         local.drop_region(&id_a).await.unwrap();
         assert!(!is_dir(&env, &dir.join(".a")));

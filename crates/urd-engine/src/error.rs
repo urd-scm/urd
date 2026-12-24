@@ -235,6 +235,67 @@ pub enum Refusal {
         /// The most it may be.
         max: usize,
     },
+    /// A read in the namespace of a region by a user who does not read it, or does not read
+    /// a region whose folder holds its folder: nested regions are read by who reads them
+    /// all. An engine checks it only for a caller ([`Engine::checked_for`]).
+    ///
+    /// [`Engine::checked_for`]: crate::Engine::checked_for
+    NotReader {
+        /// The region the user does not read: the outermost, if there are several.
+        region: RegionId,
+    },
+    /// A put in the namespace of a region by a user who does not write it, or does not
+    /// write a region whose folder holds its folder.
+    NotWriter {
+        /// The region the user does not write: the outermost, if there are several.
+        region: RegionId,
+    },
+    /// A change of the regions that breaks a rule of regions.
+    Region {
+        /// The region to change.
+        region: RegionId,
+        /// Which rule.
+        why: RegionRefusal,
+    },
+    /// The regions changed while the call ran, each time it tried: nothing was written that
+    /// the regions refuse, and the call may be sent again.
+    RegionsChanged,
+}
+
+/// Why a change of the regions is refused
+/// ([`RepoApi::set_region`](crate::RepoApi::set_region)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RegionRefusal {
+    /// Its folder is the folder of another region: a folder has one region.
+    FolderTaken {
+        /// The region over the folder.
+        other: RegionId,
+    },
+    /// Its folder has a file in the tree of a changeset the repository knows: a region is
+    /// declared over a folder with no file in history.
+    FolderInHistory {
+        /// A changeset whose tree has a file in the folder.
+        changeset: ChangesetId,
+    },
+    /// Another folder for a region that exists: a region keeps its folder.
+    FolderFixed {
+        /// The folder of the region.
+        folder: RepoPath,
+    },
+    /// A user whose name breaks the rules of a user of a region (see
+    /// [`is_user_name`](crate::is_user_name)).
+    BadUser {
+        /// The name.
+        user: String,
+    },
+    /// The regions would be larger than a value of the metadata store holds.
+    TooLarge {
+        /// Their length, in bytes.
+        len: usize,
+        /// The most they may be.
+        max: usize,
+    },
 }
 
 /// Why a changeset of a batch is refused. The checks run in the order of the variants
@@ -295,6 +356,17 @@ pub enum ChangesetRefusal {
     /// Its changes do not apply to the tree of its first parent, by the rules of the tree
     /// of a changeset (see [`urd_derive`]).
     Tree(urd_derive::Refusal),
+    /// It changes `path`, and its maker does not write `region`, which holds the path, or
+    /// whose folder the path holds (a file written at a directory replaces what is in it).
+    /// An engine checks it only for a caller ([`Engine::checked_for`]).
+    ///
+    /// [`Engine::checked_for`]: crate::Engine::checked_for
+    NotWriter {
+        /// The path changed.
+        path: RepoPath,
+        /// A region the maker does not write: the outermost, if there are several.
+        region: RegionId,
+    },
 }
 
 /// A store that failed or is busy. The call may or may not have happened in part (see
@@ -652,9 +724,49 @@ impl fmt::Display for Refusal {
             | Self::NoSuchVersion { .. }
             | Self::NotOwner { .. }
             | Self::OwnerTooLong { .. } => workspace_text(self, f),
+            Self::NotReader { region } => write!(
+                f,
+                "the contents of region {region} are read only by its readers, and you are                  not one"
+            ),
+            Self::NotWriter { region } => write!(
+                f,
+                "the contents of region {region} are written only by its writers, and you are                  not one"
+            ),
+            Self::Region { region, why } => write!(f, "region {region}: {why}"),
+            Self::RegionsChanged => f.write_str(
+                "the regions of the repository changed while the call ran: send it again",
+            ),
         }
     }
 }
+
+impl fmt::Display for RegionRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FolderTaken { other } => {
+                write!(f, "its folder is the folder of region {other}")
+            }
+            Self::FolderInHistory { changeset } => write!(
+                f,
+                "its folder has files in history (in changeset {changeset}), and a region is                  declared over a folder with none"
+            ),
+            Self::FolderFixed { folder } => write!(
+                f,
+                "its folder is `{folder}`, and a region keeps its folder: remove it and make                  another"
+            ),
+            Self::BadUser { user } => write!(
+                f,
+                "{user:?} can't be a user of a region: a name is 1 to {} bytes, with no comma                  and no control character",
+                crate::MAX_USER_LEN
+            ),
+            Self::TooLarge { len, max } => {
+                write!(f, "the regions would take {len} bytes, more than {max}")
+            }
+        }
+    }
+}
+
+impl StdError for RegionRefusal {}
 
 impl StdError for Refusal {}
 
@@ -716,6 +828,10 @@ impl fmt::Display for ChangesetRefusal {
                     "its list of file changes is not whole and right: {error}"
                 )
             }
+            Self::NotWriter { path, region } => write!(
+                f,
+                "`{path}` is written only by the writers of region {region}, and you are not one"
+            ),
             Self::MissingContent { path, content } => {
                 write!(f, "`{path}` names contents {content}, which are missing")
             }

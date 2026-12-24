@@ -260,8 +260,9 @@ fn a_creation_reads_what_its_changes_touch_not_the_tree_nor_the_history() {
             assert!(cost.graph_records <= 4, "{name}: {cost:?}");
             assert!(cost.tree_records <= 4, "{name}: {cost:?}");
             assert!(cost.changesets <= 4, "{name}: {cost:?}");
-            // The state: a few reads, the index entry and the move of the head.
-            assert!(cost.meta_reads <= 4, "{name}: {cost:?}");
+            // The state: a few reads, the regions among them, the index entry and the move
+            // of the head.
+            assert!(cost.meta_reads <= 5, "{name}: {cost:?}");
             assert_eq!(cost.meta_txns, 2, "{name}: {cost:?}");
         }
     });

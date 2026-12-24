@@ -1,6 +1,6 @@
 //! An engine with regions: the contents of a path in a region put, checked and read in the
-//! region's namespace, and missing for it elsewhere; a region it does not know refused; and
-//! the changesets, trees and their ids the same with regions or without.
+//! region's namespace, and missing for it elsewhere; a region the repository does not have
+//! refused; and the changesets, trees and their ids the same with regions or without.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
@@ -12,7 +12,7 @@ use common::{
     refused, run, write,
 };
 use urd_derive::ContentInfo;
-use urd_engine::{ChangesetRefusal, Engine, Initialised, Refusal, RegionMap, RepoApi};
+use urd_engine::{ChangesetRefusal, Engine, Initialised, Refusal, Region, RegionMap, RepoApi};
 use urd_meta::MemMeta;
 use urd_store::{MemObjects, Namespace, ObjectBackend, ObjectBackendExt, RegionId};
 use urd_types::changeset::Changeset;
@@ -30,14 +30,22 @@ fn region(text: &str) -> Namespace {
 /// The regions of the tests: `hr` protects `people`, `pay` protects `people/pay`, inside it.
 fn regions() -> RegionMap {
     RegionMap::new()
-        .with(&path("people"), id("hr"))
-        .with(&path("people/pay"), id("pay"))
+        .with(Region::new(id("hr"), path("people")))
+        .with(Region::new(id("pay"), path("people/pay")))
 }
 
-/// A repository in memory whose engine has `map` for its regions.
+/// Sets each region of `map` in the repository of `engine`.
+async fn set_regions<A: RepoApi>(engine: &A, map: &RegionMap) {
+    for region in map.regions() {
+        engine.set_region(region).await.unwrap();
+    }
+}
+
+/// A repository in memory with the regions of `map`.
 async fn repo_with(map: RegionMap) -> Repo {
-    let mut repo = Repo::new().await;
-    repo.engine = repo.engine.with_regions(map);
+    let repo = Repo::new().await;
+    set_regions(&repo.engine, &map).await;
+    assert_eq!(repo.engine.regions().await.unwrap(), map);
     repo
 }
 
@@ -53,20 +61,24 @@ fn the_innermost_region_holds_a_path() {
     assert_eq!(map.namespace_of(&path("people/payroll.txt")), region("hr"));
     assert_eq!(map.namespace_of(&path("peoples/a.txt")), Namespace::Public);
     assert_eq!(map.namespace_of(&path("README")), Namespace::Public);
+    let ids = |found: Vec<&Region>| {
+        found
+            .into_iter()
+            .map(|region| region.id.clone())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        map.regions_of(&path("people/pay/2026.csv")),
-        [&id("hr"), &id("pay")]
+        ids(map.regions_of(&path("people/pay/2026.csv"))),
+        [id("hr"), id("pay")]
     );
-    assert_eq!(map.regions_of(&path("people/a")), [&id("hr")]);
-    assert_eq!(map.regions_of(&path("src/a")), Vec::<&RegionId>::new());
+    assert_eq!(ids(map.regions_of(&path("people/a"))), [id("hr")]);
+    assert_eq!(ids(map.regions_of(&path("src/a"))), Vec::<RegionId>::new());
     assert!(map.contains(&id("pay")) && !map.contains(&id("ops")));
     assert_eq!(
         RegionMap::new().namespace_of(&path("people/a")),
         Namespace::Public
     );
-    let collected: RegionMap = [(path("people"), id("hr")), (path("people/pay"), id("pay"))]
-        .into_iter()
-        .collect();
+    let collected: RegionMap = map.regions().into_iter().cloned().collect();
     assert_eq!(collected, map);
 }
 
@@ -76,7 +88,7 @@ fn a_changeset_in_a_region_has_its_contents_there_and_reads_them_back() {
         let repo = repo_with(regions()).await;
         let engine = &repo.engine;
         let (secret, pay, open) = (content(1), content(2), content(3));
-        let hr = engine.namespace_of(&path("people/ada.txt"));
+        let hr = regions().namespace_of(&path("people/ada.txt"));
         assert_eq!(hr, region("hr"));
         let ids = engine
             .put_contents_in(&hr, vec![secret.clone()])
@@ -135,7 +147,7 @@ fn a_changeset_in_a_region_has_its_contents_there_and_reads_them_back() {
                 panic!("no file {file}");
             };
             assert_eq!(size, bytes.len() as u64);
-            let ns = engine.namespace_of(&file);
+            let ns = regions().namespace_of(&file);
             assert_eq!(
                 engine.read_content_in(&ns, content).await.unwrap().as_ref(),
                 Some(bytes)
@@ -257,7 +269,7 @@ fn a_content_of_a_region_put_without_its_records_is_healed_there_when_met() {
 }
 
 #[test]
-fn a_region_the_engine_does_not_know_is_refused() {
+fn a_region_the_repository_does_not_have_is_refused() {
     run(async {
         let repo = repo_with(regions()).await;
         let plain = Repo::new().await;
@@ -291,7 +303,7 @@ fn a_region_the_engine_does_not_know_is_refused() {
                 unknown
             );
         }
-        // An engine without regions knows none.
+        // A repository without regions has none.
         assert_eq!(
             refusal(
                 plain
@@ -370,7 +382,7 @@ fn creating_a_changeset_in_a_region_reads_no_content() {
             .await
             .unwrap();
         assert_eq!(made, Initialised::Made);
-        let engine = engine.with_regions(regions());
+        set_regions(&engine, &regions()).await;
         let (secret, pay) = (content(1), content(2));
         engine
             .put_contents_in(&region("hr"), vec![secret.clone()])
