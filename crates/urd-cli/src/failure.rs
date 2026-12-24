@@ -156,11 +156,13 @@ pub enum Code {
     Followed,
     /// A region named is not there.
     NoSuchRegion,
+    /// The repository changed under a call each time it was tried.
+    ChangedDuringCall,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 56] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -216,6 +218,7 @@ impl Code {
         Self::NotAWorkspace,
         Self::Followed,
         Self::NoSuchRegion,
+        Self::ChangedDuringCall,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -276,6 +279,7 @@ impl Code {
             Self::NotAWorkspace => "not-a-workspace",
             Self::Followed => "followed",
             Self::NoSuchRegion => "no-such-region",
+            Self::ChangedDuringCall => "changed-during-call",
         }
     }
 
@@ -331,7 +335,9 @@ impl Code {
             Self::Rejected | Self::OtherConfiguration | Self::Denied | Self::NotForward => {
                 Exit::Rejected
             }
-            Self::InUse | Self::ChangedDuringRead | Self::Unreachable => Exit::Retry,
+            Self::InUse | Self::ChangedDuringRead | Self::Unreachable | Self::ChangedDuringCall => {
+                Exit::Retry
+            }
         }
     }
 }
@@ -801,6 +807,8 @@ pub enum Details {
         /// The region.
         region: String,
     },
+    /// Of `changed-during-call`.
+    ChangedDuringCall {},
 }
 
 /// A commit that does not verify, as a document writes it.
@@ -904,6 +912,7 @@ impl Details {
             Self::NotAWorkspace { .. } => Code::NotAWorkspace,
             Self::Followed { .. } => Code::Followed,
             Self::NoSuchRegion { .. } => Code::NoSuchRegion,
+            Self::ChangedDuringCall {} => Code::ChangedDuringCall,
         }
     }
 }

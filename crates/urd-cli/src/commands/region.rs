@@ -160,12 +160,6 @@ fn region_failure(
             // A rule of a later server.
             _ => ("other", FAULT_HINT.to_owned(), None, None),
         },
-        Refusal::ChangedDuringCall => (
-            "changed-during-call",
-            "run the command again".to_owned(),
-            None,
-            None,
-        ),
         _ => return engine_failure(error, location),
     };
     let what = match refusal {
