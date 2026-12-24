@@ -397,3 +397,28 @@ fn a_drop_stopped_half_way_is_named_held_and_finished_by_a_drop_again() {
         local.close().await.unwrap();
     });
 }
+
+#[test]
+fn a_region_never_put_into_is_dropped_as_it_is_whether_or_not_another_was() {
+    let mut machine = Machine::new(10);
+    machine.run(|env| async move {
+        // No region was ever made: there is no folder of regions.
+        let local = init(&env).await.unwrap();
+        let (id_a, id_b) = (RegionId::new("a").unwrap(), RegionId::new("b").unwrap());
+        local.drop_region(&id_a).await.unwrap();
+        assert!(!is_dir(&env, &repo().join(REGIONS_DIR)));
+        // Another was: its store stays.
+        let (id, bytes) = content(5, 1000);
+        local
+            .put_in(&region("b"), ObjectType::Content, id, bytes)
+            .await
+            .unwrap();
+        local.drop_region(&id_a).await.unwrap();
+        assert_eq!(
+            local.regions_held().await.unwrap(),
+            std::slice::from_ref(&id_b)
+        );
+        assert!(local.has_in(&region("b"), id).await.unwrap());
+        local.close().await.unwrap();
+    });
+}
