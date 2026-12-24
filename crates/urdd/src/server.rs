@@ -389,21 +389,38 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
     })
 }
 
-/// The engine over the store `local`, opening.
+/// The engine over the store `local`, opening: with each removal of a region that stopped
+/// half way finished first, or left for the next opening if the store fails.
 fn open_engine<E: Env>(
     env: E,
     local: Local<E>,
 ) -> Opening<Engine<E, Local<E>, impl MetaBackend + use<E>>> {
     let meta = local.meta().clone();
-    Box::pin(async move { Engine::open(env, local, meta).await })
+    Box::pin(async move {
+        let engine = Engine::open(env, local, meta).await?;
+        match engine.finish_region_removals().await {
+            Ok(dropped) => {
+                for region in dropped {
+                    tracing::info!(%region, "finished the removal of a region");
+                }
+            }
+            Err(error) => tracing::warn!(
+                "the removal of a region stopped half way, and is finished at the next \
+                 opening: {error}"
+            ),
+        }
+        Ok(engine)
+    })
 }
 
-/// The engine `engine`, acting for `user`: the caller a token named.
+/// The engine `engine`, acting for `user`, the caller a token named: the workspaces it
+/// makes are the user's, the moves it makes say the user made them, and it reads and
+/// writes a region's contents only for the region's people.
 fn acting<E: Env, M: MetaBackend>(
     engine: &Engine<E, Local<E>, M>,
     user: &str,
 ) -> Engine<E, Local<E>, M> {
-    engine.clone().acting_for(user)
+    engine.clone().checked_for(user)
 }
 
 /// Serves one connection with `service`, after the handshake of TLS if `tls` is given, until
