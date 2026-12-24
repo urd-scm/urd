@@ -19,8 +19,10 @@ pub const INFO_PREFIX: &[u8] = b"content/info/1/";
 pub const ALIAS_PREFIX: &[u8] = b"content/git/1/";
 
 /// What the keys of the records of the contents of a region start with: the region's id
-/// follows, then `/`, then [`INFO_PREFIX`] or [`ALIAS_PREFIX`] without their `content/`.
-pub const REGION_PREFIX: &[u8] = b"content/region/";
+/// follows, then `/`, then [`INFO_PREFIX`] or [`ALIAS_PREFIX`] without their `content/`. The
+/// store's prefix of the records of a region ([`urd_store::REGION_RECORDS_PREFIX`]), so that
+/// they go with the region when it is dropped.
+pub const REGION_PREFIX: &[u8] = urd_store::REGION_RECORDS_PREFIX;
 
 /// The pieces the one pass over a content reads: each is hashed by both hashes while it is
 /// in the cache.
@@ -140,7 +142,7 @@ pub fn alias_key_in(ns: &Namespace, blob: Oid) -> Vec<u8> {
 
 /// The key of a record of `region`: [`REGION_PREFIX`], its id, `/`, `table`, `id`.
 fn key_in(region: &urd_store::RegionId, table: &[u8], id: &[u8]) -> Vec<u8> {
-    [REGION_PREFIX, region.as_str().as_bytes(), b"/", table, id].concat()
+    [&urd_store::region_records_prefix(region)[..], table, id].concat()
 }
 
 /// The value of an alias to `content`: the 32 bytes of its id.

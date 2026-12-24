@@ -6,7 +6,7 @@ use urd_types::Hash;
 use urd_types::frame::{self, Codec, Frame, MAX_PAYLOAD_LEN};
 use urd_types::object::ObjectType;
 
-use crate::{Namespace, StoreError};
+use crate::{Namespace, RegionId, StoreError};
 
 /// The longest record key, in bytes. A key is 1 to `MAX_KEY_LEN` bytes long.
 pub const MAX_KEY_LEN: usize = 1024;
@@ -23,8 +23,9 @@ pub const MAX_RECORDS_READ: usize = 1024;
 ///
 /// A store holds **objects**, `(type, bytes)` named by their hash
 /// [`ty.hash(bytes)`](ObjectType::hash), and **records**, `key → value` byte strings
-/// written once. Nothing is ever removed or changed. See the [crate
-/// documentation](crate) for the model.
+/// written once. Nothing is ever removed or changed, but the namespace of a region dropped
+/// whole ([`drop_region`](Self::drop_region)). See the [crate documentation](crate) for the
+/// model.
 ///
 /// # The promises
 ///
@@ -81,6 +82,10 @@ pub const MAX_RECORDS_READ: usize = 1024;
 ///     lives only in the public namespace, put in a region's, is refused with
 ///     [`StoreError::NotInRegion`], and stores nothing. Promises 1 to 5 hold in each
 ///     namespace.
+/// 11. **A region dropped holds nothing** ([`drop_region`](Self::drop_region)): no object
+///     of its namespace, no record under its prefix, and [`regions_held`](Self::regions_held)
+///     no longer names it; the other namespaces and the other records are as they were. A
+///     put in it afterwards stores again.
 ///
 /// # Namespaces
 ///
@@ -357,6 +362,44 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
             Some(refused) => Err(refused),
         };
         async move { has?.await }
+    }
+
+    /// The regions whose namespaces hold something: an object, a record of the region
+    /// ([`region_records_prefix`](crate::region_records_prefix)), or what a drop of the
+    /// region stopped half way left. In the order of their ids, each once.
+    ///
+    /// The default holds none: a store that keeps no regions.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails.
+    fn regions_held(&self) -> impl Future<Output = Result<Vec<RegionId>, StoreError>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
+
+    /// Drops the namespace of `region`, whole: every object put in it, and every record whose
+    /// key starts with [`region_records_prefix`](crate::region_records_prefix)`(region)`.
+    /// Afterwards the region holds nothing, as if nothing had ever been put in it, and
+    /// [`regions_held`](Self::regions_held) no longer names it. The only removal a store
+    /// makes: for a region removed from its repository, once its contents were copied where
+    /// they belong.
+    ///
+    /// Done again, it finishes a drop that stopped half way, and changes nothing after one
+    /// that ended. Calls in the region's namespace while it is dropped may find its objects
+    /// or not.
+    ///
+    /// The default drops nothing: a store that keeps no regions holds none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Failed`] if the store fails: then the drop may have happened in part,
+    /// and doing it again finishes it.
+    fn drop_region(
+        &self,
+        region: &RegionId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = region;
+        std::future::ready(Ok(()))
     }
 }
 

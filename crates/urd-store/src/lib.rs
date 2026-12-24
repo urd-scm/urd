@@ -12,7 +12,7 @@
 //! # The model
 //!
 //! A store is **one keyspace** with two kinds of things in it. Nothing is ever removed or
-//! changed.
+//! changed, but the namespace of a region dropped whole (see [Namespaces](#namespaces)).
 //!
 //! - **Objects.** An object is `(type, bytes)`, named by its id,
 //!   [`type.hash(bytes)`](urd_types::object::ObjectType::hash). Types hash in separate
@@ -45,9 +45,13 @@
 //! By default a store keeps no regions, and refuses every call in a region's namespace
 //! ([`StoreError::NoRegions`]); [`MemObjects`] keeps them.
 //!
+//! A region removed from its repository goes whole: once its contents are copied where they
+//! belong, [`ObjectBackend::drop_region`] drops its objects, and the records that say what it
+//! holds (those under [`region_records_prefix`]). It is the one removal a store makes.
+//!
 //! # The promises
 //!
-//! Every [`ObjectBackend`] keeps ten promises, which its documentation spells out:
+//! Every [`ObjectBackend`] keeps eleven promises, which its documentation spells out:
 //!
 //! 1. `put` returns once the object is durable: every later `get` finds it. A store opened
 //!    to defer durability answers once the object is applied, and its barrier makes it
@@ -67,6 +71,7 @@
 //! 9. Many tasks may call a store at once, and clones share one store.
 //! 10. A store that keeps regions keeps each namespace apart, and only the bytes of files in
 //!     a region's.
+//! 11. A region dropped holds nothing, and the rest is as it was.
 //!
 //! [`MemObjects`] is the reference model: when it and the promises disagree, one of them
 //! has a bug.
@@ -155,5 +160,7 @@ pub use error::StoreError;
 pub use faulty::{Call, Fault, Faulty, InjectedFault};
 pub use fetch::StoreFetch;
 pub use mem::{Counts, MemObjects};
-pub use namespace::{InvalidRegionId, Namespace, RegionId};
+pub use namespace::{
+    InvalidRegionId, Namespace, REGION_RECORDS_PREFIX, RegionId, region_records_prefix,
+};
 pub use typed::ObjectBackendExt;

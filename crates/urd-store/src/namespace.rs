@@ -105,6 +105,19 @@ impl fmt::Display for Namespace {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RegionId(Arc<str>);
 
+/// What the keys of the records of the namespace of a region start with: the region's id
+/// follows, then `/` ([`region_records_prefix`]).
+pub const REGION_RECORDS_PREFIX: &[u8] = b"content/region/";
+
+/// What the keys of the records of the namespace of `region` start with:
+/// [`REGION_RECORDS_PREFIX`], the region's id, then `/`. Records are not in a namespace, but
+/// those under this prefix say what the region holds, and go with it when it is dropped
+/// ([`ObjectBackend::drop_region`](crate::ObjectBackend::drop_region)). An id holds no
+/// `/`, so the records of one region never start with those of another.
+pub fn region_records_prefix(region: &RegionId) -> Vec<u8> {
+    [REGION_RECORDS_PREFIX, region.as_str().as_bytes(), b"/"].concat()
+}
+
 /// Why a string is not a [`RegionId`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InvalidRegionId {

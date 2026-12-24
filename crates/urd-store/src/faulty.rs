@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use urd_types::Hash;
 use urd_types::object::ObjectType;
 
-use crate::{Namespace, ObjectBackend, Put, SetOnce, StoreError, Stored};
+use crate::{Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored};
 
 /// A store that fails on purpose: it wraps the store `B`, and fails the calls a test
 /// chooses.
@@ -353,5 +353,15 @@ impl<B: ObjectBackend> ObjectBackend for Faulty<B> {
     async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let fault = self.decide(&Call::Record { key });
         apply(fault, || self.inner.record(key)).await
+    }
+
+    /// Never faulted: what the store holds is the inner store's.
+    async fn regions_held(&self) -> Result<Vec<RegionId>, StoreError> {
+        self.inner.regions_held().await
+    }
+
+    /// Never faulted: what the store holds is the inner store's.
+    async fn drop_region(&self, region: &RegionId) -> Result<(), StoreError> {
+        self.inner.drop_region(region).await
     }
 }
