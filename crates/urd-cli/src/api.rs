@@ -10,11 +10,11 @@
 
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
-    LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName,
-    WorkspacesPage,
+    LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, Region, RegionLogPage, RegionMap,
+    RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Workspace,
+    WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
-use urd_store::Namespace;
+use urd_store::{Namespace, RegionId};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
@@ -196,6 +196,46 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         match self {
             Self::Local(api, _) => api.caller().await,
             Self::Remote(api) => Box::pin(api.caller()).await,
+        }
+    }
+
+    async fn regions(&self) -> Result<RegionMap, Error> {
+        match self {
+            Self::Local(api, _) => api.regions().await,
+            Self::Remote(api) => Box::pin(api.regions()).await,
+        }
+    }
+
+    async fn region(&self, id: &RegionId) -> Result<Option<Region>, Error> {
+        match self {
+            Self::Local(api, _) => api.region(id).await,
+            Self::Remote(api) => Box::pin(api.region(id)).await,
+        }
+    }
+
+    async fn set_region(&self, region: &Region) -> Result<Region, Error> {
+        match self {
+            Self::Local(api, _) => api.set_region(region).await,
+            Self::Remote(api) => Box::pin(api.set_region(region)).await,
+        }
+    }
+
+    async fn remove_region(&self, id: &RegionId) -> Result<(), Error> {
+        match self {
+            Self::Local(api, _) => api.remove_region(id).await,
+            Self::Remote(api) => Box::pin(api.remove_region(id)).await,
+        }
+    }
+
+    async fn region_log(
+        &self,
+        region: Option<&RegionId>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<RegionLogPage, Error> {
+        match self {
+            Self::Local(api, _) => api.region_log(region, after, limit).await,
+            Self::Remote(api) => Box::pin(api.region_log(region, after, limit)).await,
         }
     }
 
@@ -538,9 +578,9 @@ mod tests {
 
     #[tokio::test]
     async fn each_call_on_contents_goes_to_the_namespace_it_names() {
-        let hr = Namespace::Region(urd_store::RegionId::new("hr").unwrap());
-        let region = urd_engine::Region::new(
-            urd_store::RegionId::new("hr").unwrap(),
+        let hr = Namespace::Region(RegionId::new("hr").unwrap());
+        let region = Region::new(
+            RegionId::new("hr").unwrap(),
             RepoPath::new("people").unwrap(),
         );
         for remote in [false, true] {
@@ -576,6 +616,28 @@ mod tests {
                 api.contents_of_git_blobs_in(&hr, &[]).await.unwrap(),
                 Vec::new()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn each_call_on_regions_goes_to_the_repository_it_is() {
+        let id = RegionId::new("hr").unwrap();
+        let region = Region::new(id.clone(), RepoPath::new("people").unwrap()).writing(["ada"]);
+        for remote in [false, true] {
+            let (engine, _) = repository().await;
+            let api: Api<Mem, Mem> = if remote {
+                Api::Remote(engine)
+            } else {
+                Api::Local(engine, WorkspaceName::default_workspace())
+            };
+            let kept = api.set_region(&region).await.unwrap();
+            assert_eq!(kept.readers, kept.writers);
+            assert_eq!(api.region(&id).await.unwrap(), Some(kept.clone()));
+            assert_eq!(api.regions().await.unwrap().regions(), [&kept]);
+            api.remove_region(&id).await.unwrap();
+            assert!(api.regions().await.unwrap().is_empty());
+            let log = api.region_log(Some(&id), None, 10).await.unwrap();
+            assert_eq!(log.changes.len(), 2);
         }
     }
 }

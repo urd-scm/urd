@@ -22,6 +22,7 @@ pub mod node;
 pub mod promote;
 pub mod publish;
 pub mod refs;
+pub mod region;
 pub mod remote;
 pub mod show;
 pub mod status;

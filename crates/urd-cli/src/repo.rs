@@ -49,6 +49,7 @@ use urd_env::{Env, Fs, LockKind};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
 use urd_meta::MetaBackend;
 use urd_rpc::RemoteClient;
+use urd_store::RegionId;
 use urd_types::Hash;
 use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::{Name, RepoPath};
@@ -768,6 +769,9 @@ pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failur
         EngineError::Refused(Refusal::NotOwner { name, owner }) => {
             not_owner(name, owner.as_deref())
         }
+        EngineError::Refused(
+            refusal @ (Refusal::NotReader { region } | Refusal::NotWriter { region }),
+        ) => not_of_region(region, refusal),
         EngineError::Refused(refusal) => rejected(refusal),
         EngineError::Transport(transport) => transport_failure(transport),
         _ => damaged(error, store_dir(location)),
@@ -795,6 +799,21 @@ fn not_owner(name: &WorkspaceName, owner: Option<&str>) -> Failure {
         )),
         Details::Denied {
             detail: format!("not the owner of {name}"),
+        },
+    )
+}
+
+/// The failure of a read or a write of the region `region` by a user who is not of its
+/// people, as `refusal` says: `denied`, naming it.
+fn not_of_region(region: &RegionId, refusal: &Refusal) -> Failure {
+    Failure::new(
+        refusal.to_string(),
+        Some(format!(
+            "`urd region show {region}` names its people: an admin of the repository adds \
+             users to them"
+        )),
+        Details::Denied {
+            detail: format!("not of the people of the region {region}"),
         },
     )
 }
