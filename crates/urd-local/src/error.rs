@@ -201,6 +201,8 @@ pub enum CallError {
         /// The record's key.
         key: Vec<u8>,
     },
+    /// The folder of the stores of the regions could not be read.
+    RegionsDir(Arc<io::Error>),
 }
 
 impl fmt::Display for CallError {
@@ -223,6 +225,12 @@ impl fmt::Display for CallError {
                 "record \"{}\" was taken, then removed",
                 key.escape_ascii()
             ),
+            Self::RegionsDir(error) => {
+                write!(
+                    f,
+                    "the folder of the stores of the regions can't be read: {error}"
+                )
+            }
         }
     }
 }
@@ -232,6 +240,7 @@ impl Error for CallError {
         match self {
             Self::Objects(error) | Self::Region { error, .. } => Some(error),
             Self::Meta(error) => Some(error),
+            Self::RegionsDir(error) => Some(&**error),
             _ => None,
         }
     }
