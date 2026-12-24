@@ -207,8 +207,21 @@ pub(crate) async fn map_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
             .map(|(_, changeset)| *changeset)
             .collect();
         let found = join_all(unseen.iter().map(|&id| engine.known(id))).await;
+        let mut unindexed = Vec::new();
         for (id, found) in unseen.into_iter().zip(found) {
-            known.insert(id, found?);
+            let found = found?;
+            if found == Known::Unindexed {
+                unindexed.push(id);
+            }
+            known.insert(id, found);
+        }
+        // A changeset an entry names has its index entry, as one a head names; one stored
+        // without it that the regions now refuse is not known.
+        if !unindexed.is_empty() {
+            let passed = engine.index(&unindexed).await?;
+            for (id, passed) in unindexed.into_iter().zip(passed) {
+                known.insert(id, if passed { Known::Indexed } else { Known::No });
+            }
         }
 
         // Each entry in order: one mapped already, by the map or earlier in the call, must
@@ -238,18 +251,6 @@ pub(crate) async fn map_ids<E: Env, O: ObjectBackend, M: MetaBackend>(
         if new.is_empty() {
             return Ok(());
         }
-        // A changeset an entry names has its index entry, as one a head names.
-        let unindexed: BTreeSet<ChangesetId> = new
-            .values()
-            .copied()
-            .filter(|changeset| known.get(changeset) == Some(&Known::Unindexed))
-            .collect();
-        if !unindexed.is_empty() {
-            let unindexed: Vec<_> = unindexed.into_iter().collect();
-            engine.index(&unindexed).await?;
-            known.extend(unindexed.into_iter().map(|id| (id, Known::Indexed)));
-        }
-
         let mut writes = vec![Write::Put(key.clone(), declared.value)];
         writes.extend(
             new.iter()

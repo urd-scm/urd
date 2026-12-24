@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use urd_derive::{DeriveError, GraphRecord, RootTree, TreeBatch, derive, healed_info_in};
+use urd_derive::{DeriveError, GraphRecord, RootTree, TreeBatch, What, derive, healed_info_in};
 use urd_env::Env;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
-use urd_store::{Namespace, ObjectBackend, StoreError, StoreFetch};
+use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
 use urd_types::changeset::{
     Changeset, FileChange, FileChanges, check_file_changes_async, file_changes_async,
 };
@@ -38,7 +38,7 @@ pub(crate) async fn create<E: Env, O: ObjectBackend, M: MetaBackend>(
 ) -> Result<Created, Error> {
     for _ in 1..ATTEMPTS {
         match create_once(engine, workspace, changesets.clone(), expected).await {
-            Err(Error::Refused(Refusal::RegionsChanged)) => {}
+            Err(Error::Refused(Refusal::ChangedDuringCall)) => {}
             done => return done,
         }
     }
@@ -53,7 +53,7 @@ pub(crate) async fn put<E: Env, O: ObjectBackend, M: MetaBackend>(
 ) -> Result<Vec<ChangesetId>, Error> {
     for _ in 1..ATTEMPTS {
         match put_once(engine, changesets.clone()).await {
-            Err(Error::Refused(Refusal::RegionsChanged)) => {}
+            Err(Error::Refused(Refusal::ChangedDuringCall)) => {}
             done => return done,
         }
     }
@@ -207,12 +207,9 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                 self.known.insert(id);
                 return Ok(id);
             }
-            Known::Unindexed => {
-                engine.index(&[id]).await?;
-                self.known.insert(id);
-                return Ok(id);
-            }
-            Known::No => {}
+            // Stored, without its entry: it was checked against regions that may have
+            // changed since, so it is checked again, as a new one.
+            Known::Unindexed | Known::No => {}
         }
 
         for &parent in &changeset.parents {
@@ -222,9 +219,12 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             match engine.known(parent).await? {
                 Known::Indexed => {}
                 // Its index entry is written before anything names it: so every ancestor
-                // of a known changeset has its entry.
-                Known::Unindexed => engine.index(&[parent]).await?,
-                Known::No => return Err(refuse(ChangesetRefusal::UnknownParent(parent))),
+                // of a known changeset has its entry. One the regions now refuse is not
+                // known.
+                Known::Unindexed if engine.index(&[parent]).await? == [true] => {}
+                Known::Unindexed | Known::No => {
+                    return Err(refuse(ChangesetRefusal::UnknownParent(parent)));
+                }
             }
             self.known.insert(parent);
         }
@@ -445,6 +445,64 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         }
         Ok(())
     }
+}
+
+/// Whether the contents of each file that changeset `id` changes in a region are in the
+/// region's namespace, as `regions` place them: what a creation checks of a changeset
+/// against the regions, checked again for one stored without its index entry.
+pub(crate) async fn contents_in_regions<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    id: ChangesetId,
+    regions: &RegionMap,
+) -> Result<bool, Error> {
+    let changeset = match engine.objects.get_object::<Changeset>(id).await {
+        Ok(Some(changeset)) => changeset,
+        // A changeset with derived values is stored.
+        Ok(None) => {
+            return Err(Error::damaged(Damage::Derived(DeriveError::Missing {
+                what: What::Changeset,
+                id: id.hash(),
+            })));
+        }
+        Err(error) => return Err(Error::objects(error)),
+    };
+    let held = |path: &RepoPath, change: &FileChange| match (regions.namespace_of(path), change) {
+        (ns @ Namespace::Region(_), FileChange::Change { content, .. }) => Some((ns, *content)),
+        _ => None,
+    };
+    let mut wanted = Vec::new();
+    match &changeset.file_changes {
+        FileChanges::Inline(changes) => {
+            wanted.extend(
+                changes
+                    .iter()
+                    .filter_map(|(path, change)| held(path, change)),
+            );
+        }
+        FileChanges::Sharded(top) => {
+            let mut changes = file_changes_async(*top, StoreFetch::new(&engine.objects));
+            while let Some(next) = changes.next().await {
+                let (path, change) = next.map_err(|error| match error {
+                    FetchError::Fetch(error) => Error::objects(error),
+                    FetchError::Read(error) => {
+                        Error::damaged(Damage::ChangeList { top: *top, error })
+                    }
+                })?;
+                wanted.extend(held(&path, &change));
+            }
+        }
+    }
+    for (ns, content) in wanted {
+        if !engine
+            .objects
+            .has_in(&ns, content.hash())
+            .await
+            .map_err(Error::objects)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Derives the tree of changeset `id`, at `index` in the batch.

@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, oneshot};
 use urd_meta::{Entry, Key, KeyRange, MemMeta, MetaBackend, MetaError, Outcome, Read, Txn, Write};
 use urd_store::{Namespace, ObjectBackend, Put, SetOnce, StoreError, Stored};
 use urd_types::Hash;
@@ -379,6 +379,75 @@ impl MetaBackend for Gated {
         async move {
             if moves {
                 barrier.wait().await;
+            }
+            inner.txn(txn).await
+        }
+    }
+
+    fn get(
+        &self,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Read<Option<Entry>>, MetaError>> + Send {
+        self.inner.get(key)
+    }
+
+    fn scan(
+        &self,
+        range: KeyRange,
+        limit: usize,
+    ) -> impl Future<Output = Result<Read<Vec<(Key, Entry)>>, MetaError>> + Send {
+        self.inner.scan(range, limit)
+    }
+}
+
+/// What tells a test that a paused transaction is reached, and what lets it go.
+type Gate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+/// A metadata store in memory whose first transaction that puts a key starting with a
+/// prefix waits, once it is reached, until the test lets it go: what another caller does
+/// meanwhile falls between the reads of the call and its write.
+#[derive(Clone)]
+pub struct Paused {
+    pub inner: MemMeta,
+    prefix: &'static [u8],
+    /// Told when the transaction is reached, then waited on: taken by the first.
+    gate: Arc<Mutex<Option<Gate>>>,
+}
+
+impl Paused {
+    /// A store whose first transaction that puts a key under `prefix` waits; with the
+    /// receiver told when it is reached and the sender that lets it go.
+    pub fn on(
+        inner: MemMeta,
+        prefix: &'static [u8],
+    ) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, told) = oneshot::channel();
+        let (go, gone) = oneshot::channel();
+        let paused = Self {
+            inner,
+            prefix,
+            gate: Arc::new(Mutex::new(Some((reached, gone)))),
+        };
+        (paused, told, go)
+    }
+}
+
+impl MetaBackend for Paused {
+    fn txn(&self, txn: Txn) -> impl Future<Output = Result<Outcome, MetaError>> + Send {
+        let puts = txn.writes.iter().any(|write| match write {
+            Write::Put(key, _) => key.starts_with(self.prefix),
+            _ => false,
+        });
+        let gate = if puts {
+            self.gate.lock().unwrap().take()
+        } else {
+            None
+        };
+        let inner = self.inner.clone();
+        async move {
+            if let Some((reached, go)) = gate {
+                reached.send(()).unwrap();
+                go.await.unwrap();
             }
             inner.txn(txn).await
         }

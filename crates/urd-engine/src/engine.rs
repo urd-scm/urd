@@ -23,10 +23,11 @@ use urd_types::tree::{self, Entry};
 
 use crate::api::unknown_region;
 use crate::bug::Breaks;
+use crate::create::contents_in_regions;
 use crate::join::join_all;
 use crate::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, Move, REGIONS_KEY, WorkspaceRecord, decode_regions,
-    decode_workspace, encode_head, index_key, log_prefix, workspace_key,
+    Cause, FORMAT, FORMAT_KEY, INDEX_VALUE, KNOWN_KEY, Move, REGIONS_KEY, WorkspaceRecord,
+    decode_regions, decode_workspace, encode_head, index_key, log_prefix, workspace_key,
 };
 use crate::{
     ChangesPage, Created, Damage, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
@@ -36,6 +37,10 @@ use crate::{
     WorkspacesPage,
 };
 use urd_types::Hash;
+
+/// How many times [`Engine::index`] checks changesets again and writes their entries while
+/// the regions change under it.
+const INDEX_ATTEMPTS: usize = 3;
 
 /// The most bytes of an unknown format that [`OpenError::UnknownFormat`] carries.
 const MAX_FOUND: usize = 64;
@@ -370,34 +375,51 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     pub(crate) async fn known_named(&self, id: ChangesetId) -> Result<bool, Error> {
         match self.known(id).await? {
             Known::Indexed => Ok(true),
-            Known::Unindexed => {
-                self.index(&[id]).await?;
-                Ok(true)
-            }
+            Known::Unindexed => Ok(self.index(&[id]).await? == [true]),
             Known::No => Ok(false),
         }
     }
 
-    /// Writes the index entries of `ids`, which are known: one transaction.
-    pub(crate) async fn index(&self, ids: &[ChangesetId]) -> Result<(), Error> {
-        let writes = ids
-            .iter()
-            .map(|&id| Write::Put(index_key(id), INDEX_VALUE.to_vec()))
-            .collect();
-        self.meta
-            .txn(Txn::new(Vec::new(), writes))
-            .await
-            .map_err(Error::meta)?;
-        Ok(())
+    /// Writes the index entries of `ids`, whose objects and derived values are stored but
+    /// that have no entry (a creation stopped between the two, or lost a race to a change
+    /// of the regions): each is checked again against the regions as they are now, which
+    /// may have changed since it was checked. Gives whether each is known after: one whose
+    /// contents are not where the regions want them stays without its entry, unknown.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ChangedDuringCall`] if the regions changed under each try.
+    pub(crate) async fn index(&self, ids: &[ChangesetId]) -> Result<Vec<bool>, Error> {
+        for _ in 0..INDEX_ATTEMPTS {
+            let (regions, version) = self.read_regions().await?;
+            let mut passed = Vec::with_capacity(ids.len());
+            for &id in ids {
+                passed.push(regions.is_empty() || contents_in_regions(self, id, &regions).await?);
+            }
+            let indexed: Vec<ChangesetId> = ids
+                .iter()
+                .zip(&passed)
+                .filter_map(|(&id, &passed)| passed.then_some(id))
+                .collect();
+            if indexed.is_empty() {
+                return Ok(passed);
+            }
+            match self.index_under(&indexed, version).await {
+                Err(Error::Refused(Refusal::ChangedDuringCall)) => {}
+                done => return done.map(|()| passed),
+            }
+        }
+        Err(Error::Refused(Refusal::ChangedDuringCall))
     }
 
     /// Writes the index entries of `ids`, which are known and were checked against the
     /// regions at `regions`, their version (`None`: there was never a region): one
-    /// transaction, on the condition that the regions are still at that version.
+    /// transaction, on the condition that the regions are still at that version. It puts
+    /// [`KNOWN_KEY`] too, whose version a new region is made on the condition of.
     ///
     /// # Errors
     ///
-    /// [`Refusal::RegionsChanged`] if they are not: nothing is written.
+    /// [`Refusal::ChangedDuringCall`] if they are not: nothing is written.
     pub(crate) async fn index_under(
         &self,
         ids: &[ChangesetId],
@@ -410,6 +432,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         let writes = ids
             .iter()
             .map(|&id| Write::Put(index_key(id), INDEX_VALUE.to_vec()))
+            .chain([Write::Put(KNOWN_KEY.to_vec(), Vec::new())])
             .collect();
         match self
             .meta
@@ -418,8 +441,15 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             .map_err(Error::meta)?
         {
             Outcome::Committed { .. } => Ok(()),
-            Outcome::Conflict { .. } => Err(Error::Refused(Refusal::RegionsChanged)),
+            Outcome::Conflict { .. } => Err(Error::Refused(Refusal::ChangedDuringCall)),
         }
+    }
+
+    /// The version of [`KNOWN_KEY`]: it moves with every batch of changesets made known.
+    /// `None` while none was.
+    pub(crate) async fn known_generation(&self) -> Result<Option<u64>, Error> {
+        let read = self.meta.get(KNOWN_KEY).await.map_err(Error::meta)?;
+        Ok(read.value.map(|entry| entry.version))
     }
 
     /// The tree of changeset `id`, which is known.

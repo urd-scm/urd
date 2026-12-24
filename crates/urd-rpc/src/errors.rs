@@ -93,7 +93,7 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::Region(_) => ErrorCode::FailedPrecondition,
             R::NotOwner(_) | R::NotReader(_) | R::NotWriter(_) => ErrorCode::PermissionDenied,
             R::UnknownRegion(_) => ErrorCode::NotFound,
-            R::RegionsChanged(_) => ErrorCode::Aborted,
+            R::ChangedDuringCall(_) => ErrorCode::Aborted,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
@@ -541,7 +541,7 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         Refusal::NotReader { .. }
         | Refusal::NotWriter { .. }
         | Refusal::Region { .. }
-        | Refusal::RegionsChanged => region_refusal_message(refusal)?,
+        | Refusal::ChangedDuringCall => region_refusal_message(refusal)?,
         _ => return None,
     };
     Some(pe::Refusal {
@@ -559,7 +559,7 @@ fn region_refusal_message(refusal: &Refusal) -> Option<pe::refusal::Refusal> {
         Refusal::Region { region, why } => {
             R::Region(Box::new(region_refused_message(region, why)?))
         }
-        Refusal::RegionsChanged => R::RegionsChanged(empty()),
+        Refusal::ChangedDuringCall => R::ChangedDuringCall(empty()),
         _ => return None,
     })
 }
@@ -741,7 +741,7 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
             region: wire::region(region)?,
         },
         R::Region(refused) => region_refused(refused)?,
-        R::RegionsChanged(_) => Refusal::RegionsChanged,
+        R::ChangedDuringCall(_) => Refusal::ChangedDuringCall,
     })
 }
 

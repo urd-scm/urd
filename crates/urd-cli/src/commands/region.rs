@@ -160,8 +160,8 @@ fn region_failure(
             // A rule of a later server.
             _ => ("other", FAULT_HINT.to_owned(), None, None),
         },
-        Refusal::RegionsChanged => (
-            "regions-changed",
+        Refusal::ChangedDuringCall => (
+            "changed-during-call",
             "run the command again".to_owned(),
             None,
             None,

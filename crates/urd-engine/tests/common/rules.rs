@@ -9,10 +9,10 @@ use urd_derive::{
     StoredRecords, alias_key, content_info, decode_alias, derived, info_key,
 };
 use urd_engine::state::{
-    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, LOG_PREFIX, MAP_PREFIX, Move, NAME_END, OWNER_PREFIX,
-    REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause, RefMove, SOURCE_PREFIX, TAG_DIR_PREFIX,
-    TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration, decode_mapped, decode_ref, decode_tag,
-    decode_workspace,
+    Cause, FORMAT, FORMAT_KEY, INDEX_PREFIX, KNOWN_KEY, LOG_PREFIX, MAP_PREFIX, Move, NAME_END,
+    OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX, RefCause, RefMove, SOURCE_PREFIX,
+    TAG_DIR_PREFIX, TAG_PREFIX, WORKSPACE_PREFIX, decode_declaration, decode_mapped, decode_ref,
+    decode_tag, decode_workspace,
 };
 use urd_engine::{Moves, Oid, RefName, RefRules, Tag};
 use urd_meta::{APPEND_SUFFIX_LEN, Entry, KeyRange, MetaBackend, MetaError};
@@ -134,6 +134,8 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
         .value;
     let mut state = State::default();
     let mut format = false;
+    // The version of the generation of the changesets known, and the latest of the index.
+    let (mut generation, mut latest) = (None, None);
     for (key, entry) in all {
         let shown = key.escape_ascii().to_string();
         if key == FORMAT_KEY {
@@ -141,6 +143,9 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
                 return Err(broken(format!("format {:?}", entry.value)));
             }
             format = true;
+        } else if key == KNOWN_KEY {
+            empty(&shown, &entry.value)?;
+            generation = Some(entry.version);
         } else if let Some(name) = key.strip_prefix(WORKSPACE_PREFIX) {
             let record = decode_workspace(&key, &entry.value).map_err(|e| broken(e.to_string()))?;
             let name = text(name)?;
@@ -186,6 +191,7 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
             if !entry.value.is_empty() {
                 return Err(broken(format!("{shown}: a value in the index")));
             }
+            latest = latest.max(Some(entry.version));
             state.index.insert(id);
         } else if !read_named(&mut state, &key, &entry)?
             && !OTHERS.iter().any(|prefix| key.starts_with(prefix))
@@ -195,6 +201,12 @@ pub async fn read_state<M: MetaBackend>(meta: &M) -> Result<State, Problem> {
     }
     if !format {
         return Err(broken("no format"));
+    }
+    // Each entry of the index is written with the generation: it is at least as late.
+    if generation < latest {
+        return Err(broken(format!(
+            "the generation of the changesets at {generation:?}, an entry of the index at {latest:?}"
+        )));
     }
     Ok(state)
 }

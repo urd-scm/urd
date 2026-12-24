@@ -120,9 +120,11 @@ message Refusal {
     string not_writer = 25;
     // A change of the regions that breaks a rule of regions.
     RegionRefused region = 26;
-    // The regions changed while the call ran, each time it tried: nothing was written that
-    // they refuse, and the call may be sent again. Its code is `aborted`.
-    Empty regions_changed = 27;
+    // The repository changed under the call each time it tried: the regions, while
+    // changesets were made known against them, or the changesets known, while a region's
+    // history was scanned. Nothing was written that the regions refuse, and the call may be
+    // sent again. Its code is `aborted`.
+    Empty changed_during_call = 27;
   }
 }
 

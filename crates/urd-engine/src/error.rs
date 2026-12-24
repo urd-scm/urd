@@ -257,9 +257,11 @@ pub enum Refusal {
         /// Which rule.
         why: RegionRefusal,
     },
-    /// The regions changed while the call ran, each time it tried: nothing was written that
-    /// the regions refuse, and the call may be sent again.
-    RegionsChanged,
+    /// The repository changed under the call each time it tried: the regions, while
+    /// changesets were made known against them, or the changesets known, while a region's
+    /// history was scanned. Nothing was written that the regions refuse, and the call may be
+    /// sent again.
+    ChangedDuringCall,
 }
 
 /// Why a change of the regions is refused
@@ -735,8 +737,8 @@ impl fmt::Display for Refusal {
                  not one"
             ),
             Self::Region { region, why } => write!(f, "region {region}: {why}"),
-            Self::RegionsChanged => f.write_str(
-                "the regions of the repository changed while the call ran: send it again",
+            Self::ChangedDuringCall => f.write_str(
+                "the repository changed while the call ran, each time it tried: send it again",
             ),
         }
     }
