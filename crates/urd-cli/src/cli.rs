@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand};
 use urd_engine::{RefName, WorkspaceName};
+use urd_store::RegionId;
 use urd_types::path::RepoPath;
 
 use crate::failure::{Details, Failure};
@@ -135,6 +136,10 @@ pub enum Command {
         #[arg(value_name = "REVISION")]
         revision: String,
     },
+    /// Set, list, show or remove regions, folders only their people read and write, and read
+    /// their log
+    #[command(after_help = REGION_HELP)]
+    Region(RegionArgs),
     /// Run the daemon of this machine: one cache of objects for all its working copies
     #[command(after_help = NODE_HELP)]
     Node,
@@ -402,6 +407,70 @@ pub enum WsCommand {
         /// The workspace
         #[arg(value_name = "NAME", value_parser = workspace_name)]
         name: WorkspaceName,
+    },
+}
+
+/// What the help of `urd region` says after its commands.
+const REGION_HELP: &str = "\
+A region is a folder of a repository on a server whose files only its readers read and
+only its writers write; a writer is a reader too. A region inside another is read and
+written by the people of both. Its record names users as the server's tokens do, and a
+token that administers the repository has no access to a region its user is not in. Only
+such a token sets or removes a region; any token lists, shows and logs them. A region is
+set over a folder with no file in the history yet; removed, its files are public.";
+
+/// The arguments of `urd region`.
+#[derive(Debug, Args)]
+pub struct RegionArgs {
+    /// What to do with the regions
+    #[command(subcommand)]
+    pub command: RegionCommand,
+}
+
+/// The commands of `urd region`.
+#[derive(Debug, Subcommand)]
+pub enum RegionCommand {
+    /// Make a region over a folder, or set who reads and writes one
+    Set {
+        /// The region's id: lowercase letters, digits, `.`, `_` and `-`, from a letter or a
+        /// digit
+        #[arg(value_name = "ID", value_parser = region_id)]
+        id: RegionId,
+        /// The folder it keeps, a path from the top: a region keeps its folder
+        #[arg(long, value_name = "PATH", value_parser = repo_path)]
+        folder: RepoPath,
+        /// Who reads its files: users, with commas between
+        #[arg(long = "read", value_name = "USERS", value_delimiter = ',', action = ArgAction::Append)]
+        readers: Vec<String>,
+        /// Who writes its files, and reads them: users, with commas between
+        #[arg(long = "write", value_name = "USERS", value_delimiter = ',', action = ArgAction::Append)]
+        writers: Vec<String>,
+    },
+    /// List the regions, each with its folder and its people
+    List,
+    /// Show a region: its folder, its readers and its writers
+    Show {
+        /// The region
+        #[arg(value_name = "ID", value_parser = region_id)]
+        id: RegionId,
+    },
+    /// Show the log of the regions, its oldest change first: who changed which, and how
+    Log {
+        /// Show the changes of this region only
+        #[arg(value_name = "ID", value_parser = region_id)]
+        id: Option<RegionId>,
+        /// Show the changes after this one only
+        #[arg(long, value_name = "SEQUENCE")]
+        after: Option<u64>,
+        /// Show at most N changes
+        #[arg(long, value_name = "N", value_parser = limit)]
+        limit: Option<usize>,
+    },
+    /// Remove a region: the files of its folder become public
+    Remove {
+        /// The region
+        #[arg(value_name = "ID", value_parser = region_id)]
+        id: RegionId,
     },
 }
 
@@ -696,6 +765,11 @@ fn limit(text: &str) -> Result<usize, String> {
 /// A path of the repository, from the top.
 fn repo_path(text: &str) -> Result<RepoPath, String> {
     RepoPath::new(text).map_err(|error| format!("not a path of a repository: {error}"))
+}
+
+/// The id of a region.
+fn region_id(text: &str) -> Result<RegionId, String> {
+    RegionId::new(text).map_err(|error| format!("not an id of a region: {error}"))
 }
 
 /// The name of a workspace.

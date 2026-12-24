@@ -117,7 +117,7 @@
 //! | `nothing-to-commit` | 1 | no file differs from the head |
 //! | `changed-during-read` | 4 | a file changed while a command read it: run the command again |
 //! | `workspace-moved` | 2 | another command moved the workspace while a commit ran |
-//! | `rejected` | 3 | the repository refused what a command sent it |
+//! | `rejected` | 3 | the repository refused what a command sent it: a changeset that breaks its rules, a region over a folder with files in history |
 //! | `not-a-git-repository` | 1 | the path given as a repository of git is none, or not its top |
 //! | `git-failed` | 1 | git could not be run, is too old, refuses the repository or can't read it whole, or failed while reading it |
 //! | `other-configuration` | 3 | the source of an import was imported with another configuration: nothing was written |
@@ -135,10 +135,10 @@
 //! | `invalid-token` | 1 | `urd login` found no token on standard input, or text that does not read as one |
 //! | `unreachable` | 4 | the server could not be reached, the connection broke during a call, or no answer came in time |
 //! | `unauthenticated` | 1 | the server takes no call without a good token, and the command had none: none kept for the server, or one expired, revoked or of another server |
-//! | `denied` | 3 | the token is good, and does not allow the call: a write with a token that reads, a call of another repository |
+//! | `denied` | 3 | the token is good, and does not allow the call: a write with a token that reads, a call of another repository, a change of the regions without a token that administers the repository, a read of a region by a user who is not of its readers, a write by one not of its writers |
 //! | `server-failed` | 1 | the server has no repository of the URL's name, refused the call for a reason of its own, or gave an answer the command can't read |
 //! | `already-remote` | 1 | `urd publish` in a repository that has a server already |
-//! | `not-remote` | 1 | `urd sync` in a repository without a server |
+//! | `not-remote` | 1 | `urd sync` or `urd region` in a repository without a server |
 //! | `not-published` | 1 | the check that ends `urd publish` found a ref whose head or tree differ on the server: the repository stays local |
 //! | `uncommitted-changes` | 1 | `urd sync`, `urd switch`, `urd undo` or `urd restore` of a working copy that holds changes: commit them first |
 //! | `diverged` | 2 | `urd sync` where the working copy and the ref it follows went separate ways, neither ahead of the other |
@@ -151,6 +151,7 @@
 //! | `nothing-to-undo` | 1 | `urd undo` of a workspace whose log holds nothing before its making |
 //! | `not-a-workspace` | 1 | `urd undo` or `urd restore` in a working copy that follows a ref |
 //! | `followed` | 1 | `urd ws delete` of the workspace the working copy follows |
+//! | `no-such-region` | 1 | `urd region show` or `urd region remove` of a region the repository does not have |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -321,7 +322,8 @@ pub use failure::{Code, Details, Exit, Failure};
 pub use output::{Answer, Document, Parts, Stop};
 
 use cli::{
-    Cli, Command, ExportArgs, ExportCommand, ImportCommand, RemoteCommand, VerifyCommand, WsCommand,
+    Cli, Command, ExportArgs, ExportCommand, ImportCommand, RegionCommand, RemoteCommand,
+    VerifyCommand, WsCommand,
 };
 use output::{Json, Reply};
 
@@ -532,6 +534,44 @@ async fn dispatch_ws<E: Env>(
     }
 }
 
+/// Runs one of the commands of `urd region`, for a program if `json`; the log for a person
+/// writes to `out`.
+async fn dispatch_region<E: Env>(
+    command: RegionCommand,
+    json: bool,
+    context: &mut Context<E>,
+    out: &mut dyn io::Write,
+) -> Result<Given, Stop> {
+    use commands::region;
+    match command {
+        RegionCommand::Set {
+            id,
+            folder,
+            readers,
+            writers,
+        } => {
+            let args = region::SetArgs {
+                id,
+                folder,
+                readers,
+                writers,
+            };
+            reply(region::set(&args, context).await)
+        }
+        RegionCommand::List => reply(region::list(context).await),
+        RegionCommand::Show { id } => reply(region::show(&id, context).await),
+        RegionCommand::Log { id, after, limit } => {
+            let args = region::LogArgs { id, after, limit };
+            if json {
+                document(region::log_document(&args, context).await)
+            } else {
+                written(region::log_text(&args, context, &mut Parts::new(out)).await)
+            }
+        }
+        RegionCommand::Remove { id } => reply(region::remove(&id, context).await),
+    }
+}
+
 /// What a command gave.
 enum Given {
     /// An answer built whole, to print for a person or for a program.
@@ -633,6 +673,9 @@ async fn dispatch<E: Env>(
             | Command::Restore { .. }
             | Command::Promote { .. }),
         ) => Box::pin(dispatch_workspaces(command, json, context, out, err)).await,
+        Some(Command::Region(args)) => {
+            Box::pin(dispatch_region(args.command, json, context, out)).await
+        }
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) if commands::help::is_topic(&command) => {
             reply(commands::help::topic(&command, context).await)

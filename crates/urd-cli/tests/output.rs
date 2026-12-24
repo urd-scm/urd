@@ -59,6 +59,7 @@ Commands:
   undo     Put the workspace back where it was before its last move, the files with it
   restore  Put the workspace back to a version of its log, the files with it
   promote  Move a ref forward to a changeset that descends from its head
+  region   Set, list, show or remove regions, folders only their people read and write, and read their log
   node     Run the daemon of this machine: one cache of objects for all its working copies
   version  Print the version of urd
   help     Print the help of urd or of a command; with --json, the commands as data
@@ -242,6 +243,8 @@ const RESTORE_NODE: &str = r#"{"name":"restore","about":"Put the workspace back 
 
 const PROMOTE_NODE: &str = r#"{"name":"promote","about":"Move a ref forward to a changeset that descends from its head","options":[],"arguments":[{"name":"REF","required":true,"repeats":false,"help":"The ref"},{"name":"REVISION","required":true,"repeats":false,"help":"The changeset to move it to"}],"commands":[]}"#;
 
+const REGION_NODE: &str = r#"{"name":"region","about":"Set, list, show or remove regions, folders only their people read and write, and read their log","options":[],"arguments":[],"commands":[{"name":"set","about":"Make a region over a folder, or set who reads and writes one","options":[{"long":"folder","short":null,"value":"PATH","required":true,"repeats":false,"global":false,"help":"The folder it keeps, a path from the top: a region keeps its folder"},{"long":"read","short":null,"value":"USERS","required":false,"repeats":true,"global":false,"help":"Who reads its files: users, with commas between"},{"long":"write","short":null,"value":"USERS","required":false,"repeats":true,"global":false,"help":"Who writes its files, and reads them: users, with commas between"}],"arguments":[{"name":"ID","required":true,"repeats":false,"help":"The region's id: lowercase letters, digits, `.`, `_` and `-`, from a letter or a digit"}],"commands":[]},{"name":"list","about":"List the regions, each with its folder and its people","options":[],"arguments":[],"commands":[]},{"name":"show","about":"Show a region: its folder, its readers and its writers","options":[],"arguments":[{"name":"ID","required":true,"repeats":false,"help":"The region"}],"commands":[]},{"name":"log","about":"Show the log of the regions, its oldest change first: who changed which, and how","options":[{"long":"after","short":null,"value":"SEQUENCE","required":false,"repeats":false,"global":false,"help":"Show the changes after this one only"},{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"Show at most N changes"}],"arguments":[{"name":"ID","required":false,"repeats":false,"help":"Show the changes of this region only"}],"commands":[]},{"name":"remove","about":"Remove a region: the files of its folder become public","options":[],"arguments":[{"name":"ID","required":true,"repeats":false,"help":"The region"}],"commands":[]}]}"#;
+
 const NODE_NODE: &str = r#"{"name":"node","about":"Run the daemon of this machine: one cache of objects for all its working copies","options":[],"arguments":[],"commands":[]}"#;
 
 const VERSION_NODE: &str = r#"{"name":"version","about":"Print the version of urd","options":[],"arguments":[],"commands":[]}"#;
@@ -254,7 +257,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));
@@ -296,11 +299,11 @@ fn an_unknown_command() {
     );
     // A suggestion, when one is close.
     let err =
-        "urd: unrecognized subcommand 'versoin'\nhint: a similar subcommand exists: 'version'\n";
+        "urd: unrecognized subcommand 'versin'\nhint: a similar subcommand exists: 'version'\n";
     assert_eq!(
-        run(&["--json", "versoin"]),
+        run(&["--json", "versin"]),
         failed_json(
-            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"unrecognized subcommand 'versoin'","hint":"a similar subcommand exists: 'version'","details":{"problem":"unknown-command","argument":"versoin","value":null,"suggestions":["version"]}}"#,
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"unrecognized subcommand 'versin'","hint":"a similar subcommand exists: 'version'","details":{"problem":"unknown-command","argument":"versin","value":null,"suggestions":["version"]}}"#,
             err
         )
     );

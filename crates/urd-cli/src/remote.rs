@@ -35,13 +35,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, Failure as EngineFailure, FilesPage, Found,
     FoundMapped, HistoryPage, Listing, LogPage, MAX_LISTING, Moves, NoGitTree, Oid, Ref, RefName,
-    RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage,
-    TagsPage, Transport, TransportKind, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
+    RefRules, RefsPage, Region, RegionLogPage, RegionMap, RepoApi, SourceId, SourceIdPrefix,
+    SourceName, Tag, TagChangesetsPage, TagsPage, Transport, TransportKind, Workspace,
+    WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_env::Env;
 use urd_local::Local;
 use urd_rpc::{FetchProgress, ObjectsClient, ObjectsError, RemoteClient, Trees};
-use urd_store::{Namespace, ObjectBackend, StoreError};
+use urd_store::{Namespace, ObjectBackend, RegionId, StoreError};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
@@ -732,6 +733,31 @@ impl<E: Env> RepoApi for Remote<E> {
 
     async fn caller(&self) -> Result<Option<String>, Error> {
         self.inner.client.caller().await
+    }
+
+    async fn regions(&self) -> Result<RegionMap, Error> {
+        self.inner.client.regions().await
+    }
+
+    async fn region(&self, id: &RegionId) -> Result<Option<Region>, Error> {
+        self.inner.client.region(id).await
+    }
+
+    async fn set_region(&self, region: &Region) -> Result<Region, Error> {
+        self.inner.client.set_region(region).await
+    }
+
+    async fn remove_region(&self, id: &RegionId) -> Result<(), Error> {
+        self.inner.client.remove_region(id).await
+    }
+
+    async fn region_log(
+        &self,
+        region: Option<&RegionId>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<RegionLogPage, Error> {
+        self.inner.client.region_log(region, after, limit).await
     }
 
     async fn make_workspace(
