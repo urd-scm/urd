@@ -459,6 +459,49 @@ async fn dispatch_remote<E: Env>(
     }
 }
 
+/// Runs `urd import` or `urd export`, for a program if `json`; a listing for a person
+/// writes to `out`, progress to `err`. Boxed by its caller, as their futures are large.
+async fn dispatch_import_export<E: Env>(
+    command: Command,
+    json: bool,
+    context: &mut Context<E>,
+    out: &mut dyn io::Write,
+    err: &mut dyn io::Write,
+) -> Result<Given, Stop> {
+    match command {
+        Command::Import(args) => match args.command {
+            ImportCommand::Git(args) => reply(commands::import::run(&args, context, err).await),
+            ImportCommand::Stream(args) => {
+                reply(commands::import_stream::run(&args, context, err).await)
+            }
+            ImportCommand::Verify(args) => match args.command {
+                VerifyCommand::Git(args) if json => {
+                    document(commands::verify::document(&args, context).await)
+                }
+                VerifyCommand::Git(args) => {
+                    written(commands::verify::text(&args, context, &mut Parts::new(out)).await)
+                }
+            },
+        },
+        Command::Export(ExportArgs {
+            command: Some(ExportCommand::Git(args)),
+            ..
+        }) => reply(commands::export_git::run(&args, context).await),
+        Command::Export(args) if json => document(commands::export::document(&args, context).await),
+        Command::Export(args) => written(commands::export::text(&args, context, out, err).await),
+        _ => Err(Stop::Failed(Failure::new(
+            "not a command of imports or exports",
+            None,
+            Details::Usage {
+                problem: "other",
+                argument: None,
+                value: None,
+                suggestions: Vec::new(),
+            },
+        ))),
+    }
+}
+
 /// Runs one of the commands of workspaces, for a program if `json`; a listing for a person
 /// writes to `out`, progress to `err`. Boxed by its caller, as their futures are large.
 async fn dispatch_workspaces<E: Env>(
@@ -634,29 +677,8 @@ async fn dispatch<E: Env>(
         Some(Command::Tags(args)) => {
             written(commands::tags::text(&args, context, &mut Parts::new(out)).await)
         }
-        Some(Command::Import(args)) => match args.command {
-            ImportCommand::Git(args) => reply(commands::import::run(&args, context, err).await),
-            ImportCommand::Stream(args) => {
-                reply(commands::import_stream::run(&args, context, err).await)
-            }
-            ImportCommand::Verify(args) => match args.command {
-                VerifyCommand::Git(args) if json => {
-                    document(commands::verify::document(&args, context).await)
-                }
-                VerifyCommand::Git(args) => {
-                    written(commands::verify::text(&args, context, &mut Parts::new(out)).await)
-                }
-            },
-        },
-        Some(Command::Export(ExportArgs {
-            command: Some(ExportCommand::Git(args)),
-            ..
-        })) => reply(commands::export_git::run(&args, context).await),
-        Some(Command::Export(args)) if json => {
-            document(commands::export::document(&args, context).await)
-        }
-        Some(Command::Export(args)) => {
-            written(commands::export::text(&args, context, out, err).await)
+        Some(command @ (Command::Import(_) | Command::Export(_))) => {
+            Box::pin(dispatch_import_export(command, json, context, out, err)).await
         }
         Some(
             command @ (Command::Remote(_)
@@ -752,4 +774,45 @@ pub fn report(
         let _ = output::write_failure_json(failure, out).and_then(|()| out.flush());
     }
     failure.code.exit()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use urd_env::sim::SimEnv;
+
+    use super::*;
+
+    /// The size of the future a function of two arguments gives: the function is not
+    /// called.
+    fn size2<A, B, F: Future>(_: impl FnOnce(A, B) -> F) -> usize {
+        size_of::<F>()
+    }
+
+    /// The size of the future a function of four arguments gives: the function is not
+    /// called.
+    fn size4<A, B, C, D, F: Future>(_: impl FnOnce(A, B, C, D) -> F) -> usize {
+        size_of::<F>()
+    }
+
+    /// A command's future is held by each frame of the stack that polls it, in a build for
+    /// tests several times over: one that grows, as when a call of the engine grows inline,
+    /// can overflow a thread's stack, first where frames are larger, as on Windows. The
+    /// bounds are the sizes measured when they were set, and an eighth more, rounded up to
+    /// 256 bytes. A future over its bound is made smaller by boxing the large future inside
+    /// it that grew, not by raising the bound.
+    #[test]
+    fn the_futures_of_the_commands_stay_small() {
+        for (name, size, bound) in [
+            ("run", size4(run::<SimEnv>), 8_704),
+            ("dispatch", size4(dispatch::<SimEnv>), 7_680),
+            ("commit", size2(commands::commit::run::<SimEnv>), 6_144),
+        ] {
+            assert!(
+                size <= bound,
+                "the future of {name} has {size} bytes, over its bound of {bound}"
+            );
+        }
+    }
 }
