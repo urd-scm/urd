@@ -365,7 +365,7 @@ fn refusals() -> Vec<Refusal> {
         Refusal::NotWriter {
             region: region("pay"),
         },
-        Refusal::RegionsChanged,
+        Refusal::ChangedDuringCall,
     ];
     refusals.extend(region_refusals().into_iter().map(|why| Refusal::Region {
         region: region("ops"),

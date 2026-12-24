@@ -1463,7 +1463,7 @@ impl ::buffa::Message for Refusal {
                         += 2u64 + ::buffa::encoding::varint_len(inner as u64) as u64
                             + inner as u64;
                 }
-                __buffa::oneof::refusal::Refusal::RegionsChanged(x) => {
+                __buffa::oneof::refusal::Refusal::ChangedDuringCall(x) => {
                     let __slot = __cache.reserve();
                     let inner = x.compute_size(__cache);
                     __cache.set(__slot, inner);
@@ -1663,7 +1663,7 @@ impl ::buffa::Message for Refusal {
                     );
                     x.write_to(__cache, buf);
                 }
-                __buffa::oneof::refusal::Refusal::RegionsChanged(x) => {
+                __buffa::oneof::refusal::Refusal::ChangedDuringCall(x) => {
                     ::buffa::types::put_len_delimited_header(
                         27u32,
                         u64::from(__cache.consume_next()),
@@ -2158,7 +2158,7 @@ impl ::buffa::Message for Refusal {
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
                 if let ::core::option::Option::Some(
-                    __buffa::oneof::refusal::Refusal::RegionsChanged(ref mut existing),
+                    __buffa::oneof::refusal::Refusal::ChangedDuringCall(ref mut existing),
                 ) = self.refusal
                 {
                     ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
@@ -2166,7 +2166,7 @@ impl ::buffa::Message for Refusal {
                     let mut val = ::core::default::Default::default();
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.refusal = ::core::option::Option::Some(
-                        __buffa::oneof::refusal::Refusal::RegionsChanged(
+                        __buffa::oneof::refusal::Refusal::ChangedDuringCall(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -15073,7 +15073,7 @@ pub mod __buffa {
                 NotReader(::buffa::alloc::string::String),
                 NotWriter(::buffa::alloc::string::String),
                 Region(::buffa::alloc::boxed::Box<super::super::super::RegionRefused>),
-                RegionsChanged(::buffa::alloc::boxed::Box<crate::v1::Empty>),
+                ChangedDuringCall(::buffa::alloc::boxed::Box<crate::v1::Empty>),
             }
             impl ::buffa::Oneof for Refusal {}
             impl From<super::super::super::TooManyBytes> for Refusal {

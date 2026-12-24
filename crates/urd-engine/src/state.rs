@@ -7,6 +7,7 @@
 //! | Key | Value |
 //! |---|---|
 //! | [`FORMAT_KEY`], `engine/format` | [`FORMAT`], the ASCII bytes `1` |
+//! | [`KNOWN_KEY`], `engine/known` | empty: put by every transaction that writes entries of the index |
 //! | `ws/<name>` ([`workspace_key`]) | the workspace: its head, owner, base and times ([`encode_workspace`]) |
 //! | `wslog/<name>/`, then 8 bytes ([`log_prefix`]) | one move of the head ([`Move`]) |
 //! | `wsown/`, the length of an owner's name in one byte, the name, then a workspace's ([`owner_key`]) | empty ([`DIR_VALUE`]): the workspace is the owner's |
@@ -53,7 +54,9 @@
 //! The regions are one value, so that one version covers them all: each changeset is made
 //! known on the condition of the version of the regions it was checked against, and each
 //! change of the regions is made on the condition of the version it read; it appends the
-//! entry of the log in the same transaction.
+//! entry of the log in the same transaction. A new region is made on the condition, too,
+//! that [`KNOWN_KEY`] is at the version read before its history was scanned: no changeset
+//! was made known that the scan may have missed.
 //!
 //! Values are canonical CBOR (see [`urd_types::cbor`]): maps with small unsigned keys, a
 //! field left out when it has no value. Decoding is strict: bytes that are not canonical,
@@ -94,6 +97,10 @@ pub const INDEX_PREFIX: &[u8] = b"idx/cs/";
 
 /// The key of the regions of the repository.
 pub const REGIONS_KEY: &[u8] = b"regionmap";
+
+/// The key of the generation of the changesets known: put, empty, by every transaction that
+/// writes entries of the index, so that its version moves with every batch made known.
+pub const KNOWN_KEY: &[u8] = b"engine/known";
 
 /// What the key of an entry of the log of the regions starts with: the revision of its
 /// transaction follows, in 8 big-endian bytes.

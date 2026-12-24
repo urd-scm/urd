@@ -6,14 +6,14 @@
 use std::collections::BTreeMap;
 
 use urd_engine::state::{
-    Cause, DIR_VALUE, FORMAT, FORMAT_KEY, INDEX_PREFIX, INDEX_VALUE, LOG_PREFIX, MAP_PREFIX,
-    MAX_OWNER_LEN, Move, NAME_END, OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX, REF_PREFIX,
-    RefCause, RefMove, SOURCE_PREFIX, StateError, StateProblem, TAG_DIR_PREFIX, TAG_PREFIX,
-    WORKSPACE_PREFIX, WorkspaceRecord, decode_declaration, decode_head, decode_mapped, decode_ref,
-    decode_tag, decode_workspace, encode_declaration, encode_head, encode_mapped, encode_ref,
-    encode_tag, encode_workspace, index_key, log_prefix, map_key, map_prefix, owner_key,
-    owner_prefix, ref_dir_key, ref_key, ref_log_prefix, source_key, tag_dir_key, tag_key,
-    workspace_key,
+    Cause, DIR_VALUE, FORMAT, FORMAT_KEY, INDEX_PREFIX, INDEX_VALUE, KNOWN_KEY, LOG_PREFIX,
+    MAP_PREFIX, MAX_OWNER_LEN, Move, NAME_END, OWNER_PREFIX, REF_DIR_PREFIX, REF_LOG_PREFIX,
+    REF_PREFIX, RefCause, RefMove, SOURCE_PREFIX, StateError, StateProblem, TAG_DIR_PREFIX,
+    TAG_PREFIX, WORKSPACE_PREFIX, WorkspaceRecord, decode_declaration, decode_head, decode_mapped,
+    decode_ref, decode_tag, decode_workspace, encode_declaration, encode_head, encode_mapped,
+    encode_ref, encode_tag, encode_workspace, index_key, log_prefix, map_key, map_prefix,
+    owner_key, owner_prefix, ref_dir_key, ref_key, ref_log_prefix, source_key, tag_dir_key,
+    tag_key, workspace_key,
 };
 use urd_engine::{
     Annotation, InvalidWorkspaceName, Moves, RefName, RefRules, SourceId, SourceName, Tag, Tagger,
@@ -95,6 +95,7 @@ fn the_default_workspace_and_text() {
 fn the_keys_are_frozen() {
     let fix = name("fix-42").unwrap();
     assert_eq!(FORMAT_KEY, b"engine/format");
+    assert_eq!(KNOWN_KEY, b"engine/known");
     assert_eq!(FORMAT, b"1");
     assert_eq!(WORKSPACE_PREFIX, b"ws/");
     assert_eq!(LOG_PREFIX, b"wslog/");

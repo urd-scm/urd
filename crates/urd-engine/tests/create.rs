@@ -125,6 +125,7 @@ fn a_creation_stores_and_indexes_its_changeset_and_moves_the_head_with_its_log()
             values,
             [
                 (b"engine/format".to_vec(), b"1".to_vec()),
+                (b"engine/known".to_vec(), Vec::new()),
                 (index_key(id), Vec::new()),
                 (workspace_key(&default_ws()), encode_workspace(&record)),
                 (append_key(b"wslog/default/", 1), made.encode()),
@@ -134,10 +135,12 @@ fn a_creation_stores_and_indexes_its_changeset_and_moves_the_head_with_its_log()
                 ),
             ]
         );
-        // The head and its log entry are written by one transaction, after the index entry.
-        assert!(state[1].2 < created.version);
-        assert_eq!(state[2].2, created.version);
-        assert_eq!(state[4].2, created.version);
+        // The head and its log entry are written by one transaction, after the index entry
+        // and the generation of the changesets known, written together.
+        assert_eq!(state[1].2, state[2].2);
+        assert!(state[2].2 < created.version);
+        assert_eq!(state[3].2, created.version);
+        assert_eq!(state[5].2, created.version);
 
         assert_eq!(
             repo.engine.changesets(&[id]).await.unwrap(),
@@ -170,7 +173,7 @@ fn a_batch_moves_the_head_once_to_its_last_changeset() {
             index_key(id_of(&c)),
         ];
         indexed.sort();
-        let mut expected = vec![b"engine/format".to_vec()];
+        let mut expected = vec![b"engine/format".to_vec(), b"engine/known".to_vec()];
         expected.extend(indexed);
         expected.extend([
             workspace_key(&default_ws()),
@@ -179,7 +182,7 @@ fn a_batch_moves_the_head_once_to_its_last_changeset() {
         ]);
         assert_eq!(keys, expected);
         assert_eq!(
-            state[6].1,
+            state[7].1,
             Move {
                 before: None,
                 after: Some(id_of(&c)),

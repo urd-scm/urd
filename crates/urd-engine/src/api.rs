@@ -742,8 +742,8 @@ pub trait RepoApi: Send + Sync {
     /// ([`RegionRefusal`](crate::RegionRefusal)): a folder taken by another region, a
     /// folder with files in history, another folder for a region that exists, a user name
     /// that breaks the rules, regions too large to keep;
-    /// [`Refusal::RegionsChanged`](crate::Refusal::RegionsChanged) if the regions changed
-    /// under it each time it ran; [`Error::Failed`] if a store fails. The default refuses
+    /// [`Refusal::ChangedDuringCall`](crate::Refusal::ChangedDuringCall) if the regions,
+    /// or the changesets known, changed under it each time it ran; [`Error::Failed`] if a store fails. The default refuses
     /// every region as [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion): an
     /// implementation that keeps no regions.
     fn set_region(&self, region: &Region) -> impl Future<Output = Result<Region, Error>> + Send {
@@ -762,7 +762,7 @@ pub trait RepoApi: Send + Sync {
     /// # Errors
     ///
     /// [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion) if the repository has no
-    /// region `id`; [`Refusal::RegionsChanged`](crate::Refusal::RegionsChanged) as
+    /// region `id`; [`Refusal::ChangedDuringCall`](crate::Refusal::ChangedDuringCall) as
     /// [`set_region`](Self::set_region); [`Error::Failed`] if a store fails. The default
     /// has no region to remove.
     fn remove_region(&self, id: &RegionId) -> impl Future<Output = Result<(), Error>> + Send {

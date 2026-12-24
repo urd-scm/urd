@@ -14,8 +14,8 @@ use urd_types::tree::{self, Entry};
 use crate::engine::{Engine, tree_error};
 use crate::query::{index_id, page_limit};
 use crate::state::{
-    INDEX_PREFIX, REGION_LOG_PREFIX, REGIONS_KEY, decode_region_change, encode_region_change,
-    encode_regions,
+    INDEX_PREFIX, KNOWN_KEY, REGION_LOG_PREFIX, REGIONS_KEY, decode_region_change,
+    encode_region_change, encode_regions,
 };
 use crate::{
     Damage, Error, Refusal, Region, RegionChange, RegionLogPage, RegionMap, RegionRefusal,
@@ -65,9 +65,15 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
         return Err(refused(id, RegionRefusal::BadUser { user: user.clone() }));
     }
     let wanted = region.clone().normalized();
+    // What the scans of the history read, kept from one try to the next: a scan again
+    // reads only the changesets made known since.
+    let mut history = History::default();
     for _ in 0..ATTEMPTS {
         let (regions, version) = engine.read_regions().await?;
         let before = regions.get(id).cloned();
+        // For a new region, the condition that the changesets known are those its history
+        // was scanned for: no changeset was made known since.
+        let mut scanned = None;
         match &before {
             Some(there) if there.folder != wanted.folder => {
                 return Err(refused(
@@ -88,9 +94,14 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
                         },
                     ));
                 }
-                if let Some(changeset) = in_history(engine, &wanted.folder).await? {
+                let generation = engine.known_generation().await?;
+                if let Some(changeset) = history.find(engine, &wanted.folder).await? {
                     return Err(refused(id, RegionRefusal::FolderInHistory { changeset }));
                 }
+                scanned = Some(match generation {
+                    None => Cond::Absent(KNOWN_KEY.to_vec()),
+                    Some(generation) => Cond::VersionEq(KNOWN_KEY.to_vec(), generation),
+                });
             }
         }
         let after = regions.with(wanted.clone());
@@ -102,19 +113,21 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
             before,
             after: Some(wanted.clone()),
         };
-        if write(engine, &after, version, &change).await? {
+        if write(engine, &after, version, scanned, &change).await? {
             return Ok(wanted);
         }
     }
-    Err(Error::Refused(Refusal::RegionsChanged))
+    Err(Error::Refused(Refusal::ChangedDuringCall))
 }
 
 /// Writes `regions` and appends `change` to the log, on the condition that the regions are
-/// at `version`: whether it did.
+/// at `version`, and on `scanned` if it is given (that the changesets known are those a
+/// history was scanned for): whether it did.
 async fn write<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
     version: Option<u64>,
+    scanned: Option<Cond>,
     change: &RegionChange,
 ) -> Result<bool, Error> {
     let bytes = encode_regions(regions);
@@ -128,8 +141,10 @@ async fn write<E: Env, O: ObjectBackend, M: MetaBackend>(
             },
         ));
     }
+    let mut conditions = vec![at_version(version)];
+    conditions.extend(scanned);
     let txn = Txn::new(
-        vec![at_version(version)],
+        conditions,
         vec![
             Write::Put(REGIONS_KEY.to_vec(), bytes),
             Write::Append {
@@ -167,7 +182,7 @@ pub(crate) async fn remove<E: Env, O: ObjectBackend, M: MetaBackend>(
             before: Some(region.clone()),
             after: None,
         };
-        if write(engine, &after, version, &change).await? {
+        if write(engine, &after, version, None, &change).await? {
             copy.run(engine, &regions, &region).await?;
             engine
                 .objects
@@ -177,7 +192,7 @@ pub(crate) async fn remove<E: Env, O: ObjectBackend, M: MetaBackend>(
             return Ok(());
         }
     }
-    Err(Error::Refused(Refusal::RegionsChanged))
+    Err(Error::Refused(Refusal::ChangedDuringCall))
 }
 
 /// Finishes each removal of a region that stopped before its store was dropped: the
@@ -299,25 +314,40 @@ async fn log_scan<E: Env, O: ObjectBackend, M: MetaBackend>(
     Ok((changes, more))
 }
 
-/// The first changeset the repository knows whose tree has an entry at `folder`, if any:
-/// every changeset of the index, each tree walked down to the folder, each directory met
-/// once at its depth.
-async fn in_history<E: Env, O: ObjectBackend, M: MetaBackend>(
-    engine: &Engine<E, O, M>,
-    folder: &RepoPath,
-) -> Result<Option<ChangesetId>, Error> {
-    let names: Vec<&str> = folder.components().collect();
-    let mut seen: BTreeMap<(TreeId, usize), bool> = BTreeMap::new();
-    let mut known = Changesets::default();
-    loop {
-        let page = known.next_page(engine).await?;
-        if page.is_empty() {
-            return Ok(None);
-        }
-        for id in page {
-            let root = engine.tree_of(id).await?;
-            if has_entry(engine, root, &names, &mut seen).await? {
-                return Ok(Some(id));
+/// The scans of the history for the folder of a new region, and what they read: a scan
+/// again reads only the changesets it did not read.
+#[derive(Default)]
+struct History {
+    /// The changesets whose trees were walked.
+    read: BTreeSet<ChangesetId>,
+    /// Whether the directory met at a depth has an entry at the folder.
+    seen: BTreeMap<(TreeId, usize), bool>,
+}
+
+impl History {
+    /// The first changeset the repository knows whose tree has an entry at `folder`, if
+    /// any: every changeset of the index not read before, each tree walked down to the
+    /// folder, each directory met once at its depth. `folder` is the same at each call.
+    async fn find<E: Env, O: ObjectBackend, M: MetaBackend>(
+        &mut self,
+        engine: &Engine<E, O, M>,
+        folder: &RepoPath,
+    ) -> Result<Option<ChangesetId>, Error> {
+        let names: Vec<&str> = folder.components().collect();
+        let mut known = Changesets::default();
+        loop {
+            let page = known.next_page(engine).await?;
+            if page.is_empty() {
+                return Ok(None);
+            }
+            for id in page {
+                if !self.read.insert(id) {
+                    continue;
+                }
+                let root = engine.tree_of(id).await?;
+                if has_entry(engine, root, &names, &mut self.seen).await? {
+                    return Ok(Some(id));
+                }
             }
         }
     }
