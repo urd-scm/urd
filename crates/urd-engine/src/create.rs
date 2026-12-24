@@ -36,13 +36,15 @@ pub(crate) async fn create<E: Env, O: ObjectBackend, M: MetaBackend>(
     changesets: Vec<Vec<u8>>,
     expected: u64,
 ) -> Result<Created, Error> {
+    // Each run boxed: its future is large, and inline it would be part of the future of
+    // every call that creates, once for each place it is awaited.
     for _ in 1..ATTEMPTS {
-        match create_once(engine, workspace, changesets.clone(), expected).await {
+        match Box::pin(create_once(engine, workspace, changesets.clone(), expected)).await {
             Err(Error::Refused(Refusal::ChangedDuringCall)) => {}
             done => return done,
         }
     }
-    create_once(engine, workspace, changesets, expected).await
+    Box::pin(create_once(engine, workspace, changesets, expected)).await
 }
 
 /// Makes `changesets` known, and moves nothing, as [`create`] does. See
@@ -51,13 +53,14 @@ pub(crate) async fn put<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     changesets: Vec<Vec<u8>>,
 ) -> Result<Vec<ChangesetId>, Error> {
+    // Each run boxed, as in a creation.
     for _ in 1..ATTEMPTS {
-        match put_once(engine, changesets.clone()).await {
+        match Box::pin(put_once(engine, changesets.clone())).await {
             Err(Error::Refused(Refusal::ChangedDuringCall)) => {}
             done => return done,
         }
     }
-    put_once(engine, changesets).await
+    Box::pin(put_once(engine, changesets)).await
 }
 
 /// How many times a creation or a put runs, while the regions change under it: each run
