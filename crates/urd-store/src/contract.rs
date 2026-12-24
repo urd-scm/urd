@@ -92,6 +92,8 @@ pub enum Promise {
     /// 10: a store that keeps regions keeps each namespace apart, and only the bytes of
     /// files in a region's.
     Namespaces,
+    /// 11: a region dropped holds nothing, and the rest is as it was.
+    Dropped,
 }
 
 impl Promise {
@@ -107,6 +109,7 @@ impl Promise {
             Self::Record => 7,
             Self::Concurrent => 9,
             Self::Namespaces => 10,
+            Self::Dropped => 11,
         }
     }
 }
@@ -204,7 +207,96 @@ pub async fn check_regions<B: ObjectBackend>(
     files_round_trip_in_their_region(&make().await).await?;
     namespaces_are_apart(&make().await).await?;
     only_files_live_in_a_region(&make().await).await?;
+    a_dropped_region_holds_nothing(&make().await).await?;
     Ok(())
+}
+
+/// The regions the store says it holds, expected to be `expected`.
+async fn expect_held<B: ObjectBackend>(
+    store: &B,
+    expected: &[&Namespace],
+    when: &str,
+) -> Result<(), Violation> {
+    let expected: Vec<RegionId> = expected
+        .iter()
+        .filter_map(|ns| ns.region().cloned())
+        .collect();
+    let answer = store.regions_held().await;
+    ensure!(
+        matches!(&answer, Ok(held) if *held == expected),
+        Promise::Dropped,
+        "{when}: the regions held are {}, not {expected:?}",
+        result(&answer, |held| format!("{held:?}"))
+    );
+    Ok(())
+}
+
+/// A region dropped holds nothing, neither objects nor records under its prefix, and is no
+/// longer held; the public namespace, another region and the other records are as they
+/// were; a drop again changes nothing, and a put afterwards stores again.
+async fn a_dropped_region_holds_nothing<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
+    let (a, b) = two_regions()?;
+    let public = Namespace::PUBLIC;
+    let objects: Vec<Object> = sample_bytes()
+        .into_iter()
+        .map(|bytes| Object::new(ObjectType::Content, bytes))
+        .collect();
+    expect_held(store, &[], "in a new store").await?;
+    for object in &objects {
+        for ns in [public, &a, &b] {
+            expect_put_in(store, ns, object, Put::Stored, "a put before a drop").await?;
+        }
+    }
+    let record = |ns: &Namespace| match ns.region() {
+        Some(region) => [&crate::region_records_prefix(region)[..], b"info"].concat(),
+        None => b"content/info".to_vec(),
+    };
+    for ns in [public, &a, &b] {
+        let answer = store.set_record(record(ns), b"held".to_vec()).await;
+        ensure!(
+            matches!(answer, Ok(SetOnce::Stored)),
+            Promise::SetOnce,
+            "a record of {ns} answered {}",
+            result(&answer, |set| format!("{set:?}"))
+        );
+    }
+    expect_held(store, &[&a, &b], "after puts in two regions").await?;
+    let Some(region) = a.region() else {
+        return Ok(());
+    };
+    for when in ["after a drop", "after a drop again"] {
+        let answer = store.drop_region(region).await;
+        ensure!(
+            answer.is_ok(),
+            Promise::Dropped,
+            "a drop of {a} answered {}",
+            result(&answer, |()| "()".to_owned())
+        );
+        expect_held(store, &[&b], when).await?;
+        for object in &objects {
+            expect_in(store, &a, object, false, when).await?;
+            expect_in(store, &b, object, true, when).await?;
+            expect_in(store, public, object, true, when).await?;
+        }
+        for (ns, held) in [(&a, false), (&b, true), (public, true)] {
+            let answer = store.record(&record(ns)).await;
+            ensure!(
+                matches!(&answer, Ok(found) if found.is_some() == held),
+                Promise::Dropped,
+                "{when}: the record of {ns} is {}",
+                result(&answer, |found| if found.is_some() {
+                    "there"
+                } else {
+                    "absent"
+                }
+                .to_owned())
+            );
+        }
+    }
+    let object = &objects[0];
+    expect_put_in(store, &a, object, Put::Stored, "a put after a drop").await?;
+    expect_in(store, &a, object, true, "after a put after a drop").await?;
+    expect_held(store, &[&a, &b], "after a put after a drop").await
 }
 
 /// The namespaces of two regions, `a` and `b`.

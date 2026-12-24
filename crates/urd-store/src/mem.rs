@@ -14,8 +14,8 @@
 //!
 //! The maps are ordered, so nothing here depends on a hasher seeded at random.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::{Future, ready};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,8 +24,8 @@ use urd_types::Hash;
 use urd_types::object::ObjectType;
 
 use crate::{
-    Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored, check_key, check_keys,
-    check_namespace, check_object, check_record,
+    Namespace, ObjectBackend, Put, REGION_RECORDS_PREFIX, RegionId, SetOnce, StoreError, Stored,
+    check_key, check_keys, check_namespace, check_object, check_record, region_records_prefix,
 };
 
 /// A store in memory, and the reference model of [`ObjectBackend`]. It keeps regions: each
@@ -190,6 +190,38 @@ impl ObjectBackend for MemObjects {
         ready(Ok(inner
             .objects(ns)
             .is_some_and(|objects| objects.contains_key(&id))))
+    }
+
+    fn regions_held(&self) -> impl Future<Output = Result<Vec<RegionId>, StoreError>> + Send {
+        let inner = self.lock();
+        let mut held: BTreeSet<RegionId> = inner.regions.keys().cloned().collect();
+        let records = inner
+            .records
+            .range(REGION_RECORDS_PREFIX.to_vec()..)
+            .map(|(key, _)| key)
+            .take_while(|key| key.starts_with(REGION_RECORDS_PREFIX));
+        for key in records {
+            let rest = &key[REGION_RECORDS_PREFIX.len()..];
+            let id = rest.split(|&byte| byte == b'/').next().unwrap_or_default();
+            if let Some(region) = std::str::from_utf8(id)
+                .ok()
+                .and_then(|id| RegionId::new(id).ok())
+            {
+                held.insert(region);
+            }
+        }
+        ready(Ok(held.into_iter().collect()))
+    }
+
+    fn drop_region(
+        &self,
+        region: &RegionId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let mut inner = self.lock();
+        inner.regions.remove(region);
+        let prefix = region_records_prefix(region);
+        inner.records.retain(|key, _| !key.starts_with(&prefix));
+        ready(Ok(()))
     }
 
     /// Every key under one lock.
