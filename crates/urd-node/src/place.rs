@@ -8,7 +8,7 @@
 //! |---|---|
 //! | `lock` | held alone by the daemon while it runs: empty, never removed |
 //! | `daemon` | where it listens and its secret ([`DAEMON_FILE`]), readable by its owner alone |
-//! | `cache/` | a cache per server ([`cache_dir`]) |
+//! | `cache/` | a folder per server ([`cache_dir`]), and in it a cache per repository ([`repo_cache_dir`]) |
 //!
 //! The file `daemon` holds three lines: the mark [`DAEMON_MARK`], `port <port>` and
 //! `secret <64 hex digits>`. The daemon writes it once it holds the lock, as a new file
@@ -221,12 +221,26 @@ fn read<F: Fs>(fs: &F, path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The cache of the server of `origin`, in the daemon's folder `dir`: a folder of
-/// [`CACHE_DIR`] whose name is made of the origin's letters, digits, dots and dashes, and a
-/// hash of the whole origin, so that no two origins share one and every system takes the
-/// name.
+/// The folder of the caches of the server of `origin`, in the daemon's folder `dir`: a
+/// folder of [`CACHE_DIR`] whose name is made of the origin's letters, digits, dots and
+/// dashes, and a hash of the whole origin, so that no two origins share one and every
+/// system takes the name. It holds a cache per repository ([`repo_cache_dir`]).
 pub fn cache_dir(dir: &Path, origin: &str) -> PathBuf {
-    let mut name: String = origin
+    dir.join(CACHE_DIR).join(folder_name(origin))
+}
+
+/// The cache of the repository `repo` of the server of `origin`, in the daemon's folder
+/// `dir`: a folder of the server's ([`cache_dir`]) whose name is made of the repository's
+/// letters, digits, dots and dashes, and a hash of its whole name, so that no two
+/// repositories share one, and none shares what the daemon holds of another.
+pub fn repo_cache_dir(dir: &Path, origin: &str, repo: &str) -> PathBuf {
+    cache_dir(dir, origin).join(folder_name(repo))
+}
+
+/// A name of a folder for `text`: its letters, digits, dots and dashes, the others as
+/// dashes, at most 64 of them, then 12 hex digits of a hash of the whole of it.
+fn folder_name(text: &str) -> String {
+    let mut name: String = text
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
@@ -237,11 +251,11 @@ pub fn cache_dir(dir: &Path, origin: &str) -> PathBuf {
         })
         .take(64)
         .collect();
-    let hash = blake3::hash(origin.as_bytes());
+    let hash = blake3::hash(text.as_bytes());
     for byte in &hash.as_bytes()[..6] {
         let _ = write!(name, "{byte:02x}");
     }
-    dir.join(CACHE_DIR).join(name)
+    name
 }
 
 /// The family of systems whose rule says where the daemon's folder is.
@@ -420,5 +434,30 @@ mod tests {
             assert!(names.insert(name), "{origin}");
         }
         assert_eq!(cache_dir(dir, origins[0]), cache_dir(dir, origins[0]));
+    }
+
+    #[test]
+    fn each_repository_of_a_server_has_a_cache_of_its_own() {
+        let dir = Path::new("/n");
+        let origin = "https://forge.example";
+        let repos = ["mono", "Mono", "team/mono", "team-mono", "a.b"];
+        let mut names = std::collections::BTreeSet::new();
+        for repo in repos {
+            let path = repo_cache_dir(dir, origin, repo);
+            assert_eq!(path.parent(), Some(cache_dir(dir, origin).as_path()));
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            assert!(
+                name.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'.'
+                    || b == b'-'),
+                "{name}"
+            );
+            assert!(names.insert(name), "{repo}");
+        }
+        assert_ne!(
+            repo_cache_dir(dir, origin, "mono"),
+            repo_cache_dir(dir, "https://other.example", "mono")
+        );
     }
 }

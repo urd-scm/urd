@@ -11,7 +11,9 @@
 //! - the **service of objects** (`Get`, `Expand`, `Has`, `Put`): from its cache what it
 //!   holds, from the server what it lacks, which it keeps. Each object is fetched upstream
 //!   at most once at a time, however many calls ask for it: a call that asks for an object
-//!   already in flight waits for that flight. `Has` and `Put` go to the server.
+//!   already in flight waits for that flight. `Has` and `Put` go to the server. It keeps
+//!   what it holds of each repository apart, in a cache of its own, and each object in its
+//!   namespace (the public one, or a region's), as the server does.
 //! - the **immutable reads** of a repository — changesets, the root tree of a changeset,
 //!   contents — from its cache too, checked as the objects are.
 //! - **refs** from memory: for each repository it serves, it holds a watch of its refs
@@ -42,7 +44,7 @@
 //! |---|---|
 //! | [`LOCK_FILE`] | held alone by the daemon while it runs: empty, never removed |
 //! | [`DAEMON_FILE`] | the port it listens on and its secret, readable by its owner alone |
-//! | [`CACHE_DIR`] | a cache per server ([`cache_dir`]) |
+//! | [`CACHE_DIR`] | a folder per server ([`cache_dir`]), and in it a cache per repository ([`repo_cache_dir`]) |
 //!
 //! The folder is the user's own, in the folder of caches of the system
 //! ([`default_folder`]). A client finds the daemon by its lock first ([`find`]): a lock it
@@ -73,7 +75,7 @@ use urd_types::Hash;
 
 pub use place::{
     CACHE_DIR, DAEMON_DRAFT, DAEMON_FILE, DAEMON_MARK, Found, LOCK_FILE, Place, SECRET_HEADER,
-    Secret, UPSTREAM_HEADER, cache_dir, default_folder, find,
+    Secret, UPSTREAM_HEADER, cache_dir, default_folder, find, repo_cache_dir,
 };
 
 use crate::origin::Origins;
@@ -316,10 +318,16 @@ impl<E: Env> NodeView<E> {
         self.shared.origins.opened(origin)?.refs.current(repo)
     }
 
-    /// Whether the daemon's cache of the server of `origin` holds the object `id`.
-    pub async fn holds(&self, origin: &str, id: Hash) -> bool {
-        match self.shared.origins.opened(origin) {
-            Some(origin) => origin.holds(id).await,
+    /// Whether the daemon's cache of the repository `repo` of the server of `origin` holds
+    /// the object `id`, in the public namespace.
+    pub async fn holds(&self, origin: &str, repo: &str, id: Hash) -> bool {
+        match self
+            .shared
+            .origins
+            .opened(origin)
+            .and_then(|origin| origin.opened(repo))
+        {
+            Some(cache) => cache.holds(id).await,
             None => false,
         }
     }

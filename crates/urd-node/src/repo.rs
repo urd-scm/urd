@@ -2,10 +2,11 @@
 //! refs from its watches, every other call sent on to the server with the caller's token.
 //!
 //! Each call gets a repository of its own ([`NodeRepo`]), which knows the caller: a read
-//! answered from what the daemon holds is answered only to a token trusted for the
-//! repository ([`crate::trust`]); any other goes to the server, whose answer is the
-//! caller's, and whose acceptance of the token is noted. What comes from the server is
-//! checked before it is kept: a changeset or a content by its id, as the client checks it.
+//! answered from what the daemon holds of the repository, in its cache of that repository,
+//! is answered only to a token trusted for the namespace read ([`crate::trust`]); any other
+//! goes to the server, whose answer is the caller's, and whose acceptance of the token is
+//! noted. What comes from the server is checked before it is kept: a changeset or a content
+//! by its id, as the client checks it.
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use urd_engine::{
 };
 use urd_env::Env;
 use urd_rpc::{RemoteClient, Resolve};
-use urd_store::ObjectBackend;
+use urd_store::{Namespace, ObjectBackend};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::frame::MAX_PAYLOAD_LEN;
@@ -29,6 +30,7 @@ use urd_types::tree::Entry;
 use crate::Shared;
 use crate::gate::Caller;
 use crate::objects::refusal;
+use crate::origin::RepoCache;
 use crate::refs;
 
 /// The prefix of the records of the root trees of changesets.
@@ -69,15 +71,26 @@ pub(crate) struct NodeRepo<E: Env> {
 }
 
 impl<E: Env> NodeRepo<E> {
-    /// Whether what the daemon holds may be served to the caller.
+    /// Whether what the daemon holds in the public namespace may be served to the caller.
     fn trusted(&self) -> bool {
-        self.shared.trust.trusted(&self.repo, self.caller.key())
+        self.trusted_in(Namespace::PUBLIC)
+    }
+
+    /// Whether what the daemon holds in the namespace `ns` may be served to the caller.
+    fn trusted_in(&self, ns: &Namespace) -> bool {
+        self.shared.trust.trusted(&self.repo, ns, self.caller.key())
     }
 
     /// `result`, the server's answer to the caller, noted in the daemon's trust.
     fn noted<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        self.noted_in(Namespace::PUBLIC, result)
+    }
+
+    /// `result`, the server's answer to the caller in the namespace `ns`, noted in the
+    /// daemon's trust.
+    fn noted_in<T>(&self, ns: &Namespace, result: Result<T, Error>) -> Result<T, Error> {
         match &result {
-            Ok(_) => self.shared.trust.accept(&self.repo, self.caller.key()),
+            Ok(_) => self.shared.trust.accept(&self.repo, ns, self.caller.key()),
             Err(error) if refusal(error) => {
                 self.shared.trust.refuse(&self.repo, self.caller.key());
             }
@@ -86,24 +99,38 @@ impl<E: Env> NodeRepo<E> {
         result
     }
 
-    /// The object `id` of type `ty`, if the cache holds it.
-    async fn cached(&self, ty: ObjectType, id: Hash) -> Option<Vec<u8>> {
-        match self.caller.origin.cache.get(id).await {
+    /// The cache of the repository, if it opens: else nothing is read from it nor kept.
+    async fn cache(&self) -> Option<Arc<RepoCache<E>>> {
+        match self.caller.origin.cache(&self.repo).await {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                tracing::warn!(repo = %self.repo, %error, "a cache does not open");
+                None
+            }
+        }
+    }
+
+    /// The object `id` of type `ty`, if the cache holds it in the namespace `ns`.
+    async fn cached(&self, ns: &Namespace, ty: ObjectType, id: Hash) -> Option<Vec<u8>> {
+        match self.cache().await?.cache.get_in(ns, id).await {
             Ok(Some(stored)) if stored.ty == ty => Some(stored.bytes),
             _ => None,
         }
     }
 
-    /// Keeps the object `bytes`, of type `ty`, if it is the object `id`.
-    async fn keep(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) {
+    /// Keeps the object `bytes`, of type `ty`, in the namespace `ns`, if it is the object
+    /// `id`.
+    async fn keep(&self, ns: &Namespace, ty: ObjectType, id: Hash, bytes: Vec<u8>) {
         if bytes.len() > MAX_PAYLOAD_LEN as usize || ty.hash(&bytes) != id {
             return;
         }
-        let origin = &self.caller.origin;
-        let kept = origin.cache.put(ty, id, bytes).await;
-        origin.wrote();
+        let Some(cache) = self.cache().await else {
+            return;
+        };
+        let kept = cache.cache.put_in(ns, ty, id, bytes).await;
+        cache.wrote();
         if let Err(error) = kept {
-            tracing::warn!(origin = %origin.name, %id, %error, "the cache did not keep an object");
+            tracing::warn!(repo = %self.repo, %id, %error, "the cache did not keep an object");
         }
     }
 
@@ -123,18 +150,39 @@ fn root_tree_key(changeset: ChangesetId) -> Vec<u8> {
 
 impl<E: Env> RepoApi for NodeRepo<E> {
     async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
-        self.noted(self.upstream.has_contents(ids).await)
+        self.has_contents_in(Namespace::PUBLIC, ids).await
+    }
+
+    async fn has_contents_in(&self, ns: &Namespace, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
+        self.noted_in(ns, self.upstream.has_contents_in(ns, ids).await)
     }
 
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
-        self.noted(self.upstream.put_contents(contents).await)
+        self.put_contents_in(Namespace::PUBLIC, contents).await
+    }
+
+    async fn put_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<Vec<u8>>,
+    ) -> Result<Vec<ContentId>, Error> {
+        self.noted_in(ns, self.upstream.put_contents_in(ns, contents).await)
     }
 
     async fn put_framed_contents(
         &self,
         contents: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Vec<ContentId>, Error> {
-        self.noted(self.upstream.put_framed_contents(contents).await)
+        self.put_framed_contents_in(Namespace::PUBLIC, contents)
+            .await
+    }
+
+    async fn put_framed_contents_in(
+        &self,
+        ns: &Namespace,
+        contents: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<ContentId>, Error> {
+        self.noted_in(ns, self.upstream.put_framed_contents_in(ns, contents).await)
     }
 
     async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
@@ -142,25 +190,50 @@ impl<E: Env> RepoApi for NodeRepo<E> {
     }
 
     async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
-        if self.trusted()
-            && let Some(bytes) = self.cached(ObjectType::Content, id.hash()).await
+        self.read_content_in(Namespace::PUBLIC, id).await
+    }
+
+    async fn read_content_in(
+        &self,
+        ns: &Namespace,
+        id: ContentId,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if self.trusted_in(ns)
+            && let Some(bytes) = self.cached(ns, ObjectType::Content, id.hash()).await
         {
             return Ok(Some(bytes));
         }
-        let read = self.noted(self.upstream.read_content(id).await)?;
+        let read = self.noted_in(ns, self.upstream.read_content_in(ns, id).await)?;
         if let Some(bytes) = &read {
-            self.keep(ObjectType::Content, id.hash(), bytes.clone())
+            self.keep(ns, ObjectType::Content, id.hash(), bytes.clone())
                 .await;
         }
         Ok(read)
     }
 
     async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
-        self.noted(self.upstream.content_infos(ids).await)
+        self.content_infos_in(Namespace::PUBLIC, ids).await
+    }
+
+    async fn content_infos_in(
+        &self,
+        ns: &Namespace,
+        ids: &[ContentId],
+    ) -> Result<Vec<Option<ContentInfo>>, Error> {
+        self.noted_in(ns, self.upstream.content_infos_in(ns, ids).await)
     }
 
     async fn contents_of_git_blobs(&self, blobs: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
-        self.noted(self.upstream.contents_of_git_blobs(blobs).await)
+        self.contents_of_git_blobs_in(Namespace::PUBLIC, blobs)
+            .await
+    }
+
+    async fn contents_of_git_blobs_in(
+        &self,
+        ns: &Namespace,
+        blobs: &[Oid],
+    ) -> Result<Vec<Option<ContentId>>, Error> {
+        self.noted_in(ns, self.upstream.contents_of_git_blobs_in(ns, blobs).await)
     }
 
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
@@ -326,7 +399,10 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         let mut found: Vec<Option<Changeset>> = vec![None; ids.len()];
         if self.trusted() {
             for (id, slot) in ids.iter().zip(found.iter_mut()) {
-                if let Some(bytes) = self.cached(ObjectType::Changeset, id.hash()).await {
+                if let Some(bytes) = self
+                    .cached(Namespace::PUBLIC, ObjectType::Changeset, id.hash())
+                    .await
+                {
                     *slot = Changeset::from_bytes(&bytes).ok();
                 }
             }
@@ -350,8 +426,13 @@ impl<E: Env> RepoApi for NodeRepo<E> {
             let Some(changeset) = asked.next().flatten() else {
                 continue;
             };
-            self.keep(ObjectType::Changeset, id.hash(), changeset.to_bytes())
-                .await;
+            self.keep(
+                Namespace::PUBLIC,
+                ObjectType::Changeset,
+                id.hash(),
+                changeset.to_bytes(),
+            )
+            .await;
             *slot = Some(changeset);
         }
         Ok(found)
@@ -373,21 +454,24 @@ impl<E: Env> RepoApi for NodeRepo<E> {
 
     async fn root_tree(&self, at: ChangesetId) -> Result<TreeId, Error> {
         let key = root_tree_key(at);
-        let origin = &self.caller.origin;
+        let cache = self.cache().await;
         if self.trusted()
-            && let Ok(Some(value)) = origin.cache.record(&key).await
+            && let Some(cache) = &cache
+            && let Ok(Some(value)) = cache.cache.record(&key).await
             && let Ok(bytes) = <[u8; Hash::LEN]>::try_from(value.as_slice())
         {
             return Ok(TreeId::from_hash(Hash::from_bytes(bytes)));
         }
         let tree = self.noted(self.upstream.root_tree(at).await)?;
-        let kept = origin
-            .cache
-            .set_record(key, tree.hash().as_bytes().to_vec())
-            .await;
-        origin.wrote();
-        if let Err(error) = kept {
-            tracing::warn!(origin = %origin.name, %error, "the cache did not keep a root tree");
+        if let Some(cache) = cache {
+            let kept = cache
+                .cache
+                .set_record(key, tree.hash().as_bytes().to_vec())
+                .await;
+            cache.wrote();
+            if let Err(error) = kept {
+                tracing::warn!(repo = %self.repo, %error, "the cache did not keep a root tree");
+            }
         }
         Ok(tree)
     }
