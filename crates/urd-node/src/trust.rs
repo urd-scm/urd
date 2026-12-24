@@ -3,11 +3,13 @@
 //!
 //! A token is trusted for a namespace of a repository (the public one, or a region's) for a
 //! while ([`NodeOptions::with_trust`]) after the server last accepted it there: after any
-//! call the daemon made upstream with it, in that namespace, that succeeded. A call outside
-//! the service of objects and the calls on contents is in the public namespace. Once the
-//! while has passed, the daemon asks the server again before it serves anything, and a
-//! refusal there is the caller's answer. A token the server refuses is forgotten at once,
-//! in every namespace of the repository. So a token revoked on the server is refused by the
+//! read the daemon made upstream with it, in that namespace, that succeeded. A write the
+//! server took trusts it for nothing: that the server took what a token put says nothing of
+//! what it may read. A call outside the service of objects and the calls on contents is in
+//! the public namespace. Once the while has passed, the daemon asks the server again before
+//! it serves anything, and a refusal there is the caller's answer. A token the server
+//! refuses, or whose user it says reads no longer a region, is forgotten at once, in every
+//! namespace of the repository. So a token revoked on the server is refused by the
 //! daemon at most that while later, and a token of another repository, or one accepted in
 //! the public namespace alone, never gets what the daemon holds of a region.
 //!

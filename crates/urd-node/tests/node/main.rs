@@ -15,6 +15,7 @@ mod rpc;
 
 mod common;
 mod flights;
+mod region_access;
 mod regions;
 mod repos;
 mod secret;

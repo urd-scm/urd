@@ -4,21 +4,22 @@
 //! Each call gets a repository of its own ([`NodeRepo`]), which knows the caller: a read
 //! answered from what the daemon holds of the repository, in its cache of that repository,
 //! is answered only to a token trusted for the namespace read ([`crate::trust`]); any other
-//! goes to the server, whose answer is the caller's, and whose acceptance of the token is
-//! noted. What comes from the server is checked before it is kept: a changeset or a content
+//! goes to the server, whose answer is the caller's, and whose acceptance of the token for a
+//! read is noted. A write the server takes trusts the token for nothing; a refusal of the
+//! token, to a read or a write, forgets it. What comes from the server is checked before it is kept: a changeset or a content
 //! by its id, as the client checks it.
 
 use std::sync::Arc;
 
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
-    LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName,
-    WorkspacesPage,
+    LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, Region, RegionLogPage, RegionMap,
+    RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Workspace,
+    WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_env::Env;
 use urd_rpc::{RemoteClient, Resolve};
-use urd_store::{Namespace, ObjectBackend};
+use urd_store::{Namespace, ObjectBackend, RegionId};
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::frame::MAX_PAYLOAD_LEN;
@@ -99,6 +100,18 @@ impl<E: Env> NodeRepo<E> {
         result
     }
 
+    /// `result`, the server's answer to a write of the caller: a refusal of the token
+    /// forgets it, and an acceptance trusts it for nothing, as a write the server took says
+    /// nothing of what the token may read.
+    fn written<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if let Err(error) = &result
+            && refusal(error)
+        {
+            self.shared.trust.refuse(&self.repo, self.caller.key());
+        }
+        result
+    }
+
     /// The cache of the repository, if it opens: else nothing is read from it nor kept.
     async fn cache(&self) -> Option<Arc<RepoCache<E>>> {
         match self.caller.origin.cache(&self.repo).await {
@@ -166,7 +179,7 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         ns: &Namespace,
         contents: Vec<Vec<u8>>,
     ) -> Result<Vec<ContentId>, Error> {
-        self.noted_in(ns, self.upstream.put_contents_in(ns, contents).await)
+        self.written(self.upstream.put_contents_in(ns, contents).await)
     }
 
     async fn put_framed_contents(
@@ -182,11 +195,11 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         ns: &Namespace,
         contents: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<Vec<ContentId>, Error> {
-        self.noted_in(ns, self.upstream.put_framed_contents_in(ns, contents).await)
+        self.written(self.upstream.put_framed_contents_in(ns, contents).await)
     }
 
     async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
-        self.noted(self.upstream.put_change_lists(nodes).await)
+        self.written(self.upstream.put_change_lists(nodes).await)
     }
 
     async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
@@ -246,7 +259,7 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         changesets: Vec<Vec<u8>>,
         expected: u64,
     ) -> Result<Created, Error> {
-        self.noted(
+        self.written(
             self.upstream
                 .create_changesets(workspace, changesets, expected)
                 .await,
@@ -254,7 +267,7 @@ impl<E: Env> RepoApi for NodeRepo<E> {
     }
 
     async fn put_changesets(&self, changesets: Vec<Vec<u8>>) -> Result<Vec<ChangesetId>, Error> {
-        self.noted(self.upstream.put_changesets(changesets).await)
+        self.written(self.upstream.put_changesets(changesets).await)
     }
 
     async fn reference(&self, name: &RefName) -> Result<Option<Ref>, Error> {
@@ -285,11 +298,36 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         head: ChangesetId,
         rules: RefRules,
     ) -> Result<Ref, Error> {
-        self.noted(self.upstream.make_ref(name, head, rules).await)
+        self.written(self.upstream.make_ref(name, head, rules).await)
     }
 
     async fn caller(&self) -> Result<Option<String>, Error> {
         self.noted(self.upstream.caller().await)
+    }
+
+    async fn regions(&self) -> Result<RegionMap, Error> {
+        self.noted(self.upstream.regions().await)
+    }
+
+    async fn region(&self, id: &RegionId) -> Result<Option<Region>, Error> {
+        self.noted(self.upstream.region(id).await)
+    }
+
+    async fn set_region(&self, region: &Region) -> Result<Region, Error> {
+        self.written(self.upstream.set_region(region).await)
+    }
+
+    async fn remove_region(&self, id: &RegionId) -> Result<(), Error> {
+        self.written(self.upstream.remove_region(id).await)
+    }
+
+    async fn region_log(
+        &self,
+        region: Option<&RegionId>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<RegionLogPage, Error> {
+        self.noted(self.upstream.region_log(region, after, limit).await)
     }
 
     async fn make_workspace(
@@ -297,7 +335,7 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         name: &WorkspaceName,
         base: Option<ChangesetId>,
     ) -> Result<WorkspaceInfo, Error> {
-        self.noted(self.upstream.make_workspace(name, base).await)
+        self.written(self.upstream.make_workspace(name, base).await)
     }
 
     async fn workspace_info(&self, name: &WorkspaceName) -> Result<Option<WorkspaceInfo>, Error> {
@@ -328,7 +366,7 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         version: u64,
         expected: u64,
     ) -> Result<WorkspaceInfo, Error> {
-        self.noted(
+        self.written(
             self.upstream
                 .restore_workspace(name, version, expected)
                 .await,
@@ -336,11 +374,11 @@ impl<E: Env> RepoApi for NodeRepo<E> {
     }
 
     async fn delete_workspace(&self, name: &WorkspaceName, expected: u64) -> Result<(), Error> {
-        self.noted(self.upstream.delete_workspace(name, expected).await)
+        self.written(self.upstream.delete_workspace(name, expected).await)
     }
 
     async fn move_ref(&self, name: &RefName, to: ChangesetId, expected: u64) -> Result<Ref, Error> {
-        self.noted(self.upstream.move_ref(name, to, expected).await)
+        self.written(self.upstream.move_ref(name, to, expected).await)
     }
 
     async fn tag(&self, name: &RefName) -> Result<Option<Tag>, Error> {
@@ -360,11 +398,11 @@ impl<E: Env> RepoApi for NodeRepo<E> {
     }
 
     async fn make_tag(&self, name: &RefName, tag: Tag) -> Result<(), Error> {
-        self.noted(self.upstream.make_tag(name, tag).await)
+        self.written(self.upstream.make_tag(name, tag).await)
     }
 
     async fn declare_source(&self, source: &SourceName, config: Hash) -> Result<(), Error> {
-        self.noted(self.upstream.declare_source(source, config).await)
+        self.written(self.upstream.declare_source(source, config).await)
     }
 
     async fn declaration(&self, source: &SourceName) -> Result<Option<Hash>, Error> {
@@ -376,7 +414,7 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         source: &SourceName,
         entries: Vec<(SourceId, ChangesetId)>,
     ) -> Result<(), Error> {
-        self.noted(self.upstream.map_ids(source, entries).await)
+        self.written(self.upstream.map_ids(source, entries).await)
     }
 
     async fn mapped_ids(

@@ -46,6 +46,10 @@
 //! | [`DAEMON_FILE`] | the port it listens on and its secret, readable by its owner alone |
 //! | [`CACHE_DIR`] | a folder per server ([`cache_dir`]), and in it a cache per repository ([`repo_cache_dir`]) |
 //!
+//! A daemon of an older version kept a single cache per server, directly in the server's
+//! folder, which nothing reads any more: it is removed when the daemon opens its folder,
+//! and the caches of repositories beside it are kept.
+//!
 //! The folder is the user's own, in the folder of caches of the system
 //! ([`default_folder`]). A client finds the daemon by its lock first ([`find`]): a lock it
 //! can take is one no daemon holds, whatever file a daemon that died left, so a client never
@@ -202,6 +206,9 @@ impl<E: Env> Node<E> {
                         Ok(()) => {}
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => return Err(error),
+                    }
+                    if let Err(error) = place::remove_old_caches(&fs, &at.join(CACHE_DIR)) {
+                        tracing::warn!(%error, "a cache of an older daemon was not removed");
                     }
                 }
                 Ok(lock)
