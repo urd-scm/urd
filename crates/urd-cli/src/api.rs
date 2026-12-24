@@ -539,13 +539,13 @@ mod tests {
     #[tokio::test]
     async fn each_call_on_contents_goes_to_the_namespace_it_names() {
         let hr = Namespace::Region(urd_store::RegionId::new("hr").unwrap());
-        let regions = urd_engine::RegionMap::new().with(
-            &RepoPath::new("people").unwrap(),
+        let region = urd_engine::Region::new(
             urd_store::RegionId::new("hr").unwrap(),
+            RepoPath::new("people").unwrap(),
         );
         for remote in [false, true] {
             let (engine, objects) = repository().await;
-            let engine = engine.with_regions(regions.clone());
+            engine.set_region(&region).await.unwrap();
             let api: Api<Mem, Mem> = if remote {
                 Api::Remote(engine)
             } else {

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use common::trees::whole;
 use common::{MemEngine, Server, Stores, changeset, content, encoded, path, run, write};
 use urd_derive::ContentInfo;
-use urd_engine::{Engine, Error, Initialised, Refusal, RegionMap, RepoApi};
+use urd_engine::{Engine, Error, Initialised, Refusal, Region, RegionMap, RepoApi};
 use urd_env::RealEnv;
 use urd_meta::MemMeta;
 use urd_rpc::{ObjectsClient, ObjectsError, Part, Wrong};
@@ -40,8 +40,8 @@ fn region(text: &str) -> Namespace {
 /// The regions of the tests: `hr` protects `people`, `pay` protects `people/pay`.
 fn regions() -> RegionMap {
     RegionMap::new()
-        .with(&path("people"), id("hr"))
-        .with(&path("people/pay"), id("pay"))
+        .with(Region::new(id("hr"), path("people")))
+        .with(Region::new(id("pay"), path("people/pay")))
 }
 
 /// The files of the changeset served, by path: the bytes of each. `people/team` and
@@ -77,10 +77,13 @@ impl Served {
             .await
             .unwrap();
         assert_eq!(made, Initialised::Made);
-        let engine = Arc::new(engine.with_regions(regions()));
+        for region in regions().regions() {
+            engine.set_region(region).await.unwrap();
+        }
+        let engine = Arc::new(engine);
         let mut changes: BTreeMap<_, FileChange> = BTreeMap::new();
         for (file, bytes) in files() {
-            let ns = engine.namespace_of(&path(file));
+            let ns = regions().namespace_of(&path(file));
             engine
                 .put_contents_in(&ns, vec![bytes.clone()])
                 .await

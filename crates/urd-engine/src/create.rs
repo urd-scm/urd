@@ -23,7 +23,9 @@ use crate::state::{
     Cause, DIR_VALUE, Move, WorkspaceRecord, encode_workspace, log_prefix, workspace_key,
 };
 use crate::workspace::made_by;
-use crate::{ChangesetRefusal, Created, Damage, Error, Refusal, Workspace, WorkspaceName};
+use crate::{
+    ChangesetRefusal, Created, Damage, Error, Refusal, RegionMap, Workspace, WorkspaceName,
+};
 
 /// Creates `changesets`, a batch neither empty nor too long, and moves the head of
 /// `workspace` to the last of them if it is at version `expected`. See
@@ -34,7 +36,43 @@ pub(crate) async fn create<E: Env, O: ObjectBackend, M: MetaBackend>(
     changesets: Vec<Vec<u8>>,
     expected: u64,
 ) -> Result<Created, Error> {
-    let mut batch = Batch::new(engine);
+    for _ in 1..ATTEMPTS {
+        match create_once(engine, workspace, changesets.clone(), expected).await {
+            Err(Error::Refused(Refusal::RegionsChanged)) => {}
+            done => return done,
+        }
+    }
+    create_once(engine, workspace, changesets, expected).await
+}
+
+/// Makes `changesets` known, and moves nothing, as [`create`] does. See
+/// [`RepoApi::put_changesets`](crate::RepoApi::put_changesets).
+pub(crate) async fn put<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    changesets: Vec<Vec<u8>>,
+) -> Result<Vec<ChangesetId>, Error> {
+    for _ in 1..ATTEMPTS {
+        match put_once(engine, changesets.clone()).await {
+            Err(Error::Refused(Refusal::RegionsChanged)) => {}
+            done => return done,
+        }
+    }
+    put_once(engine, changesets).await
+}
+
+/// How many times a creation or a put runs, while the regions change under it: each run
+/// checks the changesets against the regions it read, and makes them known only if those
+/// are still the regions.
+const ATTEMPTS: usize = 3;
+
+/// One run of [`create`].
+async fn create_once<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    workspace: &WorkspaceName,
+    changesets: Vec<Vec<u8>>,
+    expected: u64,
+) -> Result<Created, Error> {
+    let mut batch = Batch::new(engine).await?;
     let mut last = None;
     for (index, bytes) in changesets.into_iter().enumerate() {
         last = Some(batch.add(index, bytes).await?);
@@ -49,13 +87,12 @@ pub(crate) async fn create<E: Env, O: ObjectBackend, M: MetaBackend>(
     moved
 }
 
-/// Makes `changesets`, a batch neither empty nor too long, known, and moves nothing. See
-/// [`RepoApi::put_changesets`](crate::RepoApi::put_changesets).
-pub(crate) async fn put<E: Env, O: ObjectBackend, M: MetaBackend>(
+/// One run of [`put`].
+async fn put_once<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     changesets: Vec<Vec<u8>>,
 ) -> Result<Vec<ChangesetId>, Error> {
-    let mut batch = Batch::new(engine);
+    let mut batch = Batch::new(engine).await?;
     let mut ids = Vec::with_capacity(changesets.len());
     for (index, bytes) in changesets.into_iter().enumerate() {
         ids.push(batch.add(index, bytes).await?);
@@ -92,6 +129,12 @@ struct Batch<'a, E, O, M> {
     /// The first parent of the first changeset of the batch, once it is decoded: the base
     /// of a workspace that the creation makes.
     first_parent: Option<ChangesetId>,
+    /// The regions of the repository, read when the batch started: the changesets are
+    /// checked against them.
+    regions: RegionMap,
+    /// The version of the regions: the changesets are made known only while they are at
+    /// it.
+    version: Option<u64>,
 }
 
 /// The refusal of changeset `index` of the batch, whose id is `id`, for `why`.
@@ -104,9 +147,11 @@ fn refusal(index: usize, id: ChangesetId, why: ChangesetRefusal) -> Error {
 }
 
 impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
-    /// A batch of `engine`, with nothing known yet.
-    fn new(engine: &'a Engine<E, O, M>) -> Self {
-        Self {
+    /// A batch of `engine`, with nothing known yet, checked against the regions as they
+    /// are now.
+    async fn new(engine: &'a Engine<E, O, M>) -> Result<Self, Error> {
+        let (regions, version) = engine.read_regions().await?;
+        Ok(Self {
             engine,
             known: BTreeSet::new(),
             trees: BTreeMap::new(),
@@ -115,7 +160,9 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             late_trees: Vec::new(),
             late_index: Vec::new(),
             first_parent: None,
-        }
+            regions,
+            version,
+        })
     }
 
     /// Checks changeset `index` of the batch, whose bytes are `bytes`, and derives its tree
@@ -249,7 +296,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             if planted!(engine, IndexAfterHead) {
                 self.late_index.push(id);
             } else {
-                engine.index(&[id]).await?;
+                engine.index_under(&[id], self.version).await?;
             }
         }
         Ok(())
@@ -301,6 +348,18 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         change: &FileChange,
         sizes: &mut BTreeMap<(Namespace, ContentId), u64>,
     ) -> Result<(), Error> {
+        if let Some(user) = self.engine.checked_user()
+            && let Err(denied) = self.regions.may_change(user, path)
+        {
+            return Err(refusal(
+                index,
+                id,
+                ChangesetRefusal::NotWriter {
+                    path: path.clone(),
+                    region: denied.id.clone(),
+                },
+            ));
+        }
         let FileChange::Change {
             content,
             size,
@@ -312,7 +371,7 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         };
         let engine = self.engine;
         // The contents of a path in a region are there, and only there.
-        let key = (engine.regions.namespace_of(path), *content);
+        let key = (self.regions.namespace_of(path), *content);
         let actual = if let Some(&actual) = sizes.get(&key) {
             actual
         } else {

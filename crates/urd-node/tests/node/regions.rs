@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use urd_engine::{Engine, Error, Refusal, RegionMap, RepoApi, WorkspaceName};
+use urd_engine::{Engine, Error, Refusal, Region, RegionMap, RepoApi, WorkspaceName};
 use urd_env::RealEnv;
 use urd_local::Local;
 use urd_meta::MemMeta;
@@ -48,16 +48,19 @@ fn of(file: &str) -> Hash {
 /// content in the namespace of its path; the root tree of that changeset.
 async fn served(env: &RealEnv) -> (Server, TreeId) {
     let regions = RegionMap::new()
-        .with(&path("people"), id("hr"))
-        .with(&path("people/pay"), id("pay"));
+        .with(Region::new(id("hr"), path("people")))
+        .with(Region::new(id("pay"), path("people/pay")));
     let objects = MemObjects::new();
     let (engine, _) = Engine::init(env.clone(), objects.clone(), MemMeta::new())
         .await
         .unwrap();
-    let engine = Arc::new(engine.with_regions(regions.clone()));
+    for region in regions.regions() {
+        engine.set_region(region).await.unwrap();
+    }
+    let engine = Arc::new(engine);
     let mut changes: BTreeMap<_, FileChange> = BTreeMap::new();
     for (file, bytes) in files() {
-        let ns = engine.namespace_of(&path(file));
+        let ns = regions.namespace_of(&path(file));
         engine
             .put_contents_in(&ns, vec![bytes.clone()])
             .await

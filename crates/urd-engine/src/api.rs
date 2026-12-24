@@ -6,7 +6,7 @@ use std::future::Future;
 
 use urd_derive::{ContentInfo, NoGitTree};
 use urd_git::oid::Oid;
-use urd_store::Namespace;
+use urd_store::{Namespace, RegionId};
 use urd_types::Hash;
 use urd_types::changeset::{Changeset, FileChange, Person, Timestamp};
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
@@ -14,7 +14,10 @@ use urd_types::path::{Name, RepoPath};
 use urd_types::shard::Change;
 use urd_types::tree::{Entry, File};
 
-use crate::{Error, RefName, Refusal, SourceId, SourceIdPrefix, SourceName, WorkspaceName};
+use crate::{
+    Error, RefName, Refusal, Region, RegionLogPage, RegionMap, SourceId, SourceIdPrefix,
+    SourceName, WorkspaceName,
+};
 
 /// The most items one call of [`put_contents`](RepoApi::put_contents),
 /// [`put_change_lists`](RepoApi::put_change_lists), [`has_contents`](RepoApi::has_contents),
@@ -697,6 +700,98 @@ pub trait RepoApi: Send + Sync {
     /// None from an engine; a client gives the failures of the network.
     fn caller(&self) -> impl Future<Output = Result<Option<String>, Error>> + Send;
 
+    /// The regions of the repository: each folder protected, by whom. The map is public:
+    /// any reader of the repository reads it.
+    ///
+    /// The default has none: an implementation that keeps no regions, as the forms of the
+    /// content calls that take a namespace refuse every region by default.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if the record of the regions
+    /// does not decode.
+    fn regions(&self) -> impl Future<Output = Result<RegionMap, Error>> + Send {
+        std::future::ready(Ok(RegionMap::new()))
+    }
+
+    /// The region `id`, if the repository has it.
+    ///
+    /// # Errors
+    ///
+    /// As [`regions`](Self::regions).
+    fn region(&self, id: &RegionId) -> impl Future<Output = Result<Option<Region>, Error>> + Send {
+        let regions = self.regions();
+        async move { Ok(regions.await?.get(id).cloned()) }
+    }
+
+    /// Makes `region`, or changes the people of the region of its id, and gives it as the
+    /// repository keeps it: every writer among the readers. A region that is already so
+    /// changes nothing. Each change is logged, with the caller ([`region_log`](Self::region_log)).
+    ///
+    /// A region is made only over a folder that no file of any changeset the repository
+    /// knows is in, as its contents in history are public; the folder of a region never
+    /// changes. One transaction, on the condition of the version of the regions it read:
+    /// a changeset made known meanwhile was checked against the regions it read, and the
+    /// change runs again.
+    ///
+    /// A server lets only a token that administers the repository change its regions.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Region`](crate::Refusal::Region), with the rule
+    /// ([`RegionRefusal`](crate::RegionRefusal)): a folder taken by another region, a
+    /// folder with files in history, another folder for a region that exists, a user name
+    /// that breaks the rules, regions too large to keep;
+    /// [`Refusal::RegionsChanged`](crate::Refusal::RegionsChanged) if the regions changed
+    /// under it each time it ran; [`Error::Failed`] if a store fails. The default refuses
+    /// every region as [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion): an
+    /// implementation that keeps no regions.
+    fn set_region(&self, region: &Region) -> impl Future<Output = Result<Region, Error>> + Send {
+        std::future::ready(Err(unknown_region(&region.id)))
+    }
+
+    /// Removes the region `id`: its contents are copied to the namespace its files fall in
+    /// without it (that of the region around it, or the public one), then the record is
+    /// removed and logged, then the region's namespace is dropped. Every reader of its
+    /// files reads them all along.
+    ///
+    /// Stopped between two steps, a contents may be in both namespaces, which is harmless;
+    /// a region's namespace that the repository no longer has is dropped when a server
+    /// opens it ([`Engine::finish_region_removals`](crate::Engine::finish_region_removals)).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion) if the repository has no
+    /// region `id`; [`Refusal::RegionsChanged`](crate::Refusal::RegionsChanged) as
+    /// [`set_region`](Self::set_region); [`Error::Failed`] if a store fails. The default
+    /// has no region to remove.
+    fn remove_region(&self, id: &RegionId) -> impl Future<Output = Result<(), Error>> + Send {
+        std::future::ready(Err(unknown_region(id)))
+    }
+
+    /// A page of the log of the regions, the oldest change first: of the region `region`
+    /// only if given, of the changes after the sequence `after` if given, at most `limit`,
+    /// cut to [`MAX_PAGE`].
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::ZeroLimit`](crate::Refusal::ZeroLimit) for a limit of 0;
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if an entry does not
+    /// decode. The default logs nothing.
+    fn region_log(
+        &self,
+        region: Option<&RegionId>,
+        after: Option<u64>,
+        limit: usize,
+    ) -> impl Future<Output = Result<RegionLogPage, Error>> + Send {
+        let _ = (region, after);
+        std::future::ready(if limit == 0 {
+            Err(Error::Refused(Refusal::ZeroLimit))
+        } else {
+            Ok(RegionLogPage::default())
+        })
+    }
+
     /// Makes the workspace `name` at the known changeset `base` (`None` for a workspace
     /// with no head, in a repository without history), owned by the caller, and gives it.
     ///
@@ -1271,7 +1366,7 @@ pub trait RepoApi: Send + Sync {
 }
 
 /// The refusal of a call in the namespace of `region`, which the repository does not have.
-pub(crate) fn unknown_region(region: &urd_store::RegionId) -> Error {
+pub(crate) fn unknown_region(region: &RegionId) -> Error {
     Error::Refused(Refusal::UnknownRegion {
         region: region.clone(),
     })

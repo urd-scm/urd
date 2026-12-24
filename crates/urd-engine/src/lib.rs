@@ -237,28 +237,39 @@
 //!
 //! # Regions
 //!
-//! A **region** protects the contents of the files of a folder: they are kept in the
-//! region's namespace of the store of objects ([`urd_store::Namespace`]), and read only from
-//! there, while names, paths, sizes, listings, changesets and their messages stay public.
-//! Ids never depend on regions: a changeset, its tree and their ids are the same with or
-//! without them. An engine knows the regions of its repository from its options
-//! ([`Engine::with_regions`], a [`RegionMap`]), none by default.
+//! A **region** protects the contents of the files of one folder ([`Region`]): they are
+//! kept in the region's namespace of the store of objects ([`urd_store::Namespace`]), and
+//! read only from there, while names, paths, sizes, listings, changesets and their messages
+//! stay public. Ids never depend on regions: a changeset, its tree and their ids are the
+//! same with or without them. The regions are kept in the metadata store, with a log of
+//! every change ([`RepoApi::set_region`], [`RepoApi::remove_region`],
+//! [`RepoApi::region_log`]); the map of them ([`RepoApi::regions`], a [`RegionMap`]) is
+//! public.
 //!
 //! - **Contents in their namespace.** The forms of the content calls that take a namespace
 //!   ([`RepoApi::put_contents_in`] and the rest) put, read and look for contents there, with
 //!   their records there (see [`urd_derive`]); a caller puts the contents of each file in
-//!   the namespace of its path ([`Engine::namespace_of`]). A region the engine does not know
-//!   is refused, [`Refusal::UnknownRegion`].
+//!   the namespace of its path ([`RegionMap::namespace_of`]). A region the repository does
+//!   not have is refused, [`Refusal::UnknownRegion`].
 //! - **Creating changesets** checks each changed file's contents in the namespace of its
-//!   path (step 5 below): contents put only in the public namespace, for a path in a
-//!   region, are missing ([`ChangesetRefusal::MissingContent`]).
+//!   path (step 5 below), with the regions read when the batch starts: contents put only in
+//!   the public namespace, for a path in a region, are missing
+//!   ([`ChangesetRefusal::MissingContent`]). Each changeset is made known on the condition
+//!   that the regions are still those it was checked against; if they changed, the batch
+//!   runs again, a few times.
+//! - **A region is declared over a folder with no file in history**, and keeps its folder.
+//!   Removing it copies its contents where its files fall without it, then removes it, then
+//!   drops its namespace.
 //! - **Deriving** trees and comparing them reads no content, in a region or not. Git's tree
 //!   of a changeset ([`RepoApi::git_tree`]) reads the records of the public namespace alone:
 //!   it is not yet asked of a changeset with files in a region, whose contents have no
 //!   public records.
 //!
-//! The engine does not check who may read a region: like the check of who may write a
-//! workspace, the server makes it, as it knows the caller.
+//! An engine checks who reads and writes a region only for a caller
+//! ([`Engine::checked_for`]), as a server makes one for the user its token names: a reader
+//! of a region reads its namespace, a writer puts there and changes its paths, and nested
+//! regions are read and written by who is in them all. The command line acts for its
+//! configured user on a repository it holds, and checks nothing.
 //!
 //! # The order of writes, and crashes
 //!
@@ -428,6 +439,7 @@ mod map;
 mod name;
 mod query;
 mod refs;
+mod region_ops;
 mod regions;
 pub mod state;
 mod workspace;
@@ -442,13 +454,14 @@ pub use api::{
 pub use bug::Bug;
 pub use engine::{Engine, GIT_CACHE_BYTES, Initialised};
 pub use error::{
-    ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal, Transport, TransportKind,
+    ChangesetRefusal, Damage, Error, Failure, OpenError, Refusal, RegionRefusal, Transport,
+    TransportKind,
 };
 pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,
     InvalidWorkspaceName, RefName, SourceId, SourceIdPrefix, SourceName, WorkspaceName,
 };
-pub use regions::RegionMap;
+pub use regions::{MAX_USER_LEN, Region, RegionChange, RegionLogPage, RegionMap, is_user_name};
 /// The info of a content, as [`RepoApi::content_infos`] gives it: re-exported from
 /// `urd-derive`, so that a caller names it through this crate.
 pub use urd_derive::ContentInfo;

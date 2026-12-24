@@ -18,6 +18,8 @@
 //! | `tagdir/<directory>` ([`tag_dir_key`]) | empty ([`DIR_VALUE`]): a tag's name is below it |
 //! | `src/<source>` ([`source_key`]) | the declaration of the source ([`encode_declaration`]) |
 //! | `map/<source>/`, then the bytes of an id ([`map_key`]) | the changeset the id became ([`encode_mapped`]) |
+//! | [`REGIONS_KEY`], `regionmap` | every region of the repository ([`encode_regions`]) |
+//! | `regionlog/`, then 8 bytes ([`REGION_LOG_PREFIX`]) | one change of a region ([`encode_region_change`]) |
 //!
 //! A workspace's name has no `/` (see [`WorkspaceName`]), so the keys of one workspace
 //! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. The keys
@@ -48,12 +50,17 @@
 //! one map are one after the other, which keeps an entry from being written twice with two
 //! changesets.
 //!
+//! The regions are one value, so that one version covers them all: each changeset is made
+//! known on the condition of the version of the regions it was checked against, and each
+//! change of the regions is made on the condition of the version it read; it appends the
+//! entry of the log in the same transaction.
+//!
 //! Values are canonical CBOR (see [`urd_types::cbor`]): maps with small unsigned keys, a
 //! field left out when it has no value. Decoding is strict: bytes that are not canonical,
 //! a key of a map that is not known, a field of the wrong type and an unknown cause are
 //! all refused with a [`StateError`] that names the key of the metadata store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use urd_types::Hash;
@@ -61,8 +68,13 @@ use urd_types::cbor::{self, DecodeError, Value};
 use urd_types::changeset::{Person, Timestamp};
 use urd_types::id::ChangesetId;
 
+use urd_store::RegionId;
+use urd_types::path::RepoPath;
+
+use crate::regions::is_user_name;
 use crate::{
-    Annotation, Moves, RefName, RefRules, SourceId, SourceName, Tag, Tagger, WorkspaceName,
+    Annotation, Moves, RefName, RefRules, Region, RegionChange, RegionMap, SourceId, SourceName,
+    Tag, Tagger, WorkspaceName,
 };
 
 /// The key of the format of the engine's state.
@@ -79,6 +91,13 @@ pub const LOG_PREFIX: &[u8] = b"wslog/";
 
 /// What the key of an entry of the index of changesets starts with.
 pub const INDEX_PREFIX: &[u8] = b"idx/cs/";
+
+/// The key of the regions of the repository.
+pub const REGIONS_KEY: &[u8] = b"regionmap";
+
+/// What the key of an entry of the log of the regions starts with: the revision of its
+/// transaction follows, in 8 big-endian bytes.
+pub const REGION_LOG_PREFIX: &[u8] = b"regionlog/";
 
 /// The value of an entry of the index of changesets: empty. The metadata store takes an
 /// empty value as a value.
@@ -831,6 +850,175 @@ impl Move {
     }
 }
 
+/// The bytes of `regions`, every region of a repository.
+///
+/// They are the map `{0: regions}`, the regions an array in the order of their ids, each
+/// the map `{0: id, 1: folder, 2: readers, 3: writers}`: the id and the folder, texts; the
+/// readers and the writers, arrays of texts in increasing order, each left out when empty.
+/// The map of no region is `{}`.
+///
+/// ```
+/// use urd_engine::RegionMap;
+/// use urd_engine::state::encode_regions;
+///
+/// assert_eq!(encode_regions(&RegionMap::new()), [0xa0]);
+/// ```
+pub fn encode_regions(regions: &RegionMap) -> Vec<u8> {
+    let regions: Vec<Value> = regions.regions().into_iter().map(region_value).collect();
+    let mut fields = Vec::new();
+    if !regions.is_empty() {
+        fields.push((0, Value::Array(regions)));
+    }
+    encode(&Value::Map(fields))
+}
+
+/// The regions whose bytes, at `key`, are `bytes`: the reverse of [`encode_regions`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_regions`] writes:
+/// an id, a folder or a user that breaks its rules, regions out of the order of their ids,
+/// two over one folder, a writer that is not a reader, or users out of order.
+pub fn decode_regions(key: &[u8], bytes: &[u8]) -> Result<RegionMap, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let values = match fields.take(0) {
+        None => Vec::new(),
+        Some(Value::Array(values)) if !values.is_empty() => values,
+        Some(Value::Array(_)) => return Err(fields.error(StateProblem::NotCanonical)),
+        Some(_) => return Err(fields.error(StateProblem::Malformed(0))),
+    };
+    fields.finish()?;
+    let mut map = RegionMap::new();
+    let mut last: Option<RegionId> = None;
+    for value in values {
+        let region = decode_region(key, value)?;
+        if last.as_ref().is_some_and(|last| *last >= region.id) || map.at(&region.folder).is_some()
+        {
+            return Err(fields.error(StateProblem::NotCanonical));
+        }
+        last = Some(region.id.clone());
+        map = map.with(region);
+    }
+    Ok(map)
+}
+
+/// The value of `region`: the map `{0: id, 1: folder, 2: readers, 3: writers}`.
+fn region_value(region: &Region) -> Value {
+    let users =
+        |users: &BTreeSet<String>| Value::Array(users.iter().cloned().map(Value::Text).collect());
+    let mut fields = vec![
+        (0, Value::Text(region.id.as_str().to_owned())),
+        (1, Value::Text(region.folder.as_str().to_owned())),
+    ];
+    if !region.readers.is_empty() {
+        fields.push((2, users(&region.readers)));
+    }
+    if !region.writers.is_empty() {
+        fields.push((3, users(&region.writers)));
+    }
+    Value::Map(fields)
+}
+
+/// The region whose value, in the value at `key`, is `value`: the reverse of
+/// [`region_value`], with every writer among the readers.
+fn decode_region(key: &[u8], value: Value) -> Result<Region, StateError> {
+    let error = |problem| StateError {
+        key: key.to_vec(),
+        problem,
+    };
+    let Value::Map(fields) = value else {
+        return Err(error(StateProblem::NotAMap));
+    };
+    let mut fields = Fields {
+        key,
+        fields: fields.into_iter().peekable(),
+    };
+    let id = fields
+        .text(0)?
+        .ok_or_else(|| fields.error(StateProblem::MissingField(0)))?;
+    let id = RegionId::new(&id).map_err(|_| fields.error(StateProblem::Malformed(0)))?;
+    let folder = fields
+        .text(1)?
+        .ok_or_else(|| fields.error(StateProblem::MissingField(1)))?;
+    let folder = RepoPath::new(&folder).map_err(|_| fields.error(StateProblem::Malformed(1)))?;
+    let readers = fields.users(2)?;
+    let writers = fields.users(3)?;
+    fields.finish()?;
+    if !writers.is_subset(&readers) {
+        return Err(fields.error(StateProblem::NotCanonical));
+    }
+    Ok(Region {
+        id,
+        folder,
+        readers,
+        writers,
+    })
+}
+
+/// The bytes of `change`, an entry of the log of the regions; its sequence is its key's.
+///
+/// They are the map `{0: time, 1: by, 2: region, 3: before, 4: after}`: the time of the
+/// change, in milliseconds since the Unix epoch; who made it, a text, left out when the
+/// engine acted for no one; the region's id, a text; the region before and after, each as
+/// [`encode_regions`] writes a region, the first left out when the change made the region,
+/// the second when it removed it.
+pub fn encode_region_change(change: &RegionChange) -> Vec<u8> {
+    let mut fields = vec![(0, Value::int(change.millis))];
+    if let Some(by) = &change.by {
+        fields.push((1, Value::Text(by.clone())));
+    }
+    fields.push((2, Value::Text(change.region.as_str().to_owned())));
+    if let Some(before) = &change.before {
+        fields.push((3, region_value(before)));
+    }
+    if let Some(after) = &change.after {
+        fields.push((4, region_value(after)));
+    }
+    encode(&Value::Map(fields))
+}
+
+/// The change whose bytes, at `key`, are `bytes`, with `sequence` as its sequence: the
+/// reverse of [`encode_region_change`].
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not exactly what [`encode_region_change`]
+/// writes, with a region before or after, each of the id of the change.
+pub fn decode_region_change(
+    key: &[u8],
+    sequence: u64,
+    bytes: &[u8],
+) -> Result<RegionChange, StateError> {
+    let mut fields = Fields::decode(key, bytes)?;
+    let millis = fields.millis(0)?;
+    let by = fields.text(1)?;
+    let region = fields
+        .text(2)?
+        .ok_or_else(|| fields.error(StateProblem::MissingField(2)))?;
+    let region = RegionId::new(&region).map_err(|_| fields.error(StateProblem::Malformed(2)))?;
+    let before = fields
+        .take(3)
+        .map(|value| decode_region(key, value))
+        .transpose()?;
+    let after = fields
+        .take(4)
+        .map(|value| decode_region(key, value))
+        .transpose()?;
+    fields.finish()?;
+    let of_region = |found: &Option<Region>| found.as_ref().is_none_or(|found| found.id == region);
+    if (before.is_none() && after.is_none()) || !of_region(&before) || !of_region(&after) {
+        return Err(fields.error(StateProblem::Inconsistent));
+    }
+    Ok(RegionChange {
+        sequence,
+        millis,
+        by,
+        region,
+        before,
+        after,
+    })
+}
+
 /// A value of the state that does not decode: its key, and what is wrong with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateError {
@@ -998,6 +1186,33 @@ impl<'a> Fields<'a> {
             Some(Value::Unsigned(value)) => Ok(value),
             Some(_) => Err(self.error(StateProblem::Malformed(n))),
         }
+    }
+
+    /// The field `n`, an array of user names in increasing order, each once; empty if the
+    /// map lacks it, and never written empty.
+    fn users(&mut self, n: u64) -> Result<BTreeSet<String>, StateError> {
+        let values = match self.take(n) {
+            None => return Ok(BTreeSet::new()),
+            Some(Value::Array(values)) if !values.is_empty() => values,
+            Some(Value::Array(_)) => return Err(self.error(StateProblem::NotCanonical)),
+            Some(_) => return Err(self.error(StateProblem::Malformed(n))),
+        };
+        let mut users = BTreeSet::new();
+        let mut last: Option<String> = None;
+        for value in values {
+            let Value::Text(user) = value else {
+                return Err(self.error(StateProblem::Malformed(n)));
+            };
+            if !is_user_name(&user) {
+                return Err(self.error(StateProblem::Malformed(n)));
+            }
+            if last.as_ref().is_some_and(|last| *last >= user) {
+                return Err(self.error(StateProblem::NotCanonical));
+            }
+            last = Some(user.clone());
+            users.insert(user);
+        }
+        Ok(users)
     }
 
     /// Fails if a field was not taken: a key this version does not know, or one out of
