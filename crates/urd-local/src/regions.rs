@@ -220,7 +220,11 @@ impl<E: Env> Regions<E> {
         self.env
             .blocking(move || {
                 remove_tree(&fs, &aside)?;
-                fs.sync_dir(aside.parent().unwrap_or(&aside))
+                match fs.sync_dir(aside.parent().unwrap_or(&aside)) {
+                    // No region was ever made: there is nothing to keep.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    synced => synced,
+                }
             })
             .await
             .map_err(|error| region_failed(region, urd_segstore::StoreError::Io(Arc::new(error))))
