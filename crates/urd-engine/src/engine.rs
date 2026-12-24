@@ -390,6 +390,14 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     ///
     /// [`Refusal::ChangedDuringCall`] if the regions changed under each try.
     pub(crate) async fn index(&self, ids: &[ChangesetId]) -> Result<Vec<bool>, Error> {
+        // Boxed: the check reads each changeset and its lists of changes, and runs only for
+        // a changeset stored without its entry. Inline, its future would be part of that of
+        // every call that names a changeset, which a deep stack pays for on each call.
+        Box::pin(self.index_checked(ids)).await
+    }
+
+    /// What [`Engine::index`] does, its future unboxed.
+    async fn index_checked(&self, ids: &[ChangesetId]) -> Result<Vec<bool>, Error> {
         for _ in 0..INDEX_ATTEMPTS {
             let (regions, version) = self.read_regions().await?;
             let mut passed = Vec::with_capacity(ids.len());
