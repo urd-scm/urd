@@ -28,8 +28,9 @@ use urd_derive::{
 };
 use urd_engine::state::{StateError, StateProblem};
 use urd_engine::{
-    ChangesetRefusal, Damage, Error, Failure, Moves, Oid, Ref, RefName, RefRules, Refusal, RepoApi,
-    SourceId, SourceName, Tag, Transport, TransportKind, Workspace, WorkspaceName,
+    ChangesetRefusal, Damage, Error, Failure, Moves, Oid, Ref, RefName, RefRules, Refusal,
+    RegionRefusal, RepoApi, SourceId, SourceName, Tag, Transport, TransportKind, Workspace,
+    WorkspaceName,
 };
 use urd_env::RealEnv;
 use urd_meta::{InvalidTxn, MetaError, Part};
@@ -238,7 +239,36 @@ fn changeset_refusals() -> Vec<ChangesetRefusal> {
     whys.extend(objects().into_iter().map(ChangesetRefusal::Undecodable));
     whys.extend(reads().into_iter().map(ChangesetRefusal::ChangeList));
     whys.extend(trees().into_iter().map(ChangesetRefusal::Tree));
+    whys.push(ChangesetRefusal::NotWriter {
+        path: path("people/ada.txt"),
+        region: region("hr"),
+    });
     whys
+}
+
+fn region(text: &str) -> urd_store::RegionId {
+    urd_store::RegionId::new(text).unwrap()
+}
+
+fn region_refusals() -> Vec<RegionRefusal> {
+    vec![
+        RegionRefusal::FolderTaken {
+            other: region("deploy"),
+        },
+        RegionRefusal::FolderInHistory {
+            changeset: changeset(30),
+        },
+        RegionRefusal::FolderFixed {
+            folder: path("deploy/keys"),
+        },
+        RegionRefusal::BadUser {
+            user: "a,b".to_owned(),
+        },
+        RegionRefusal::TooLarge {
+            len: 1 << 21,
+            max: 1 << 20,
+        },
+    ]
 }
 
 #[allow(clippy::too_many_lines, reason = "one refusal after another")]
@@ -329,7 +359,18 @@ fn refusals() -> Vec<Refusal> {
         Refusal::UnknownRegion {
             region: urd_store::RegionId::new("hr.pay").unwrap(),
         },
+        Refusal::NotReader {
+            region: region("hr"),
+        },
+        Refusal::NotWriter {
+            region: region("pay"),
+        },
+        Refusal::RegionsChanged,
     ];
+    refusals.extend(region_refusals().into_iter().map(|why| Refusal::Region {
+        region: region("ops"),
+        why,
+    }));
     refusals.extend(
         objects()
             .into_iter()

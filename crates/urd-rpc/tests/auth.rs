@@ -378,8 +378,28 @@ fn every_method_of_every_service_has_a_class() {
             ("Put", Op::Write)
         ]
     );
+    // The map of the regions is read by any reader; changing it and its log are an
+    // admin's.
+    let regions: Vec<(&str, Op)> = CLASSES
+        .iter()
+        .filter(|(service, _, _)| *service == urd_proto::REGIONS_SERVICE)
+        .map(|(_, method, op)| (*method, *op))
+        .collect();
+    assert_eq!(
+        regions,
+        [
+            ("List", Op::Read),
+            ("Show", Op::Read),
+            ("Set", Op::Admin),
+            ("Remove", Op::Admin),
+            ("Log", Op::Admin)
+        ]
+    );
     for (service, method, op) in CLASSES {
         assert_eq!(urd_rpc::class(service, method), Some(*op));
+        if *service == urd_proto::REGIONS_SERVICE {
+            continue;
+        }
         // The writes are the methods whose names begin with a verb that writes: a table
         // edited by mistake, or a write named as one and classed a read, shows here.
         let verb: String = method
@@ -402,31 +422,27 @@ fn every_method_of_every_service_has_a_class() {
 }
 
 #[test]
-fn a_read_token_calls_every_read_and_no_write() {
+fn a_token_calls_every_method_its_op_allows_and_no_other() {
     run(async {
         let checked = Checked::start().await;
-        let reader = checked.token(mono(), Op::Read);
-        let writer = checked.token(mono(), Op::Write);
+        let tokens = Op::ALL.map(|op| (op, checked.token(mono(), op)));
         let reads = CLASSES.iter().filter(|(_, _, op)| *op == Op::Read).count();
         assert!(reads > 10 && reads < CLASSES.len(), "{reads}");
-        for (service, method, op) in CLASSES {
-            let read = call_json(&checked, service, method, reader.as_str()).await;
-            if *op == Op::Read {
-                assert!(
-                    !read.starts_with("HTTP/1.1 401") && !read.starts_with("HTTP/1.1 403"),
-                    "{method}, a read, refused to a read token: {read}"
-                );
-            } else {
-                assert!(
-                    read.starts_with("HTTP/1.1 403"),
-                    "{method}, a {op}, not denied to a read token: {read}"
-                );
+        for (service, method, needed) in CLASSES {
+            for (op, token) in &tokens {
+                let answer = call_json(&checked, service, method, token.as_str()).await;
+                if op >= needed {
+                    assert!(
+                        !answer.starts_with("HTTP/1.1 401") && !answer.starts_with("HTTP/1.1 403"),
+                        "{method}, a {needed}, refused to a {op} token: {answer}"
+                    );
+                } else {
+                    assert!(
+                        answer.starts_with("HTTP/1.1 403"),
+                        "{method}, a {needed}, not denied to a {op} token: {answer}"
+                    );
+                }
             }
-            let written = call_json(&checked, service, method, writer.as_str()).await;
-            assert!(
-                !written.starts_with("HTTP/1.1 401") && !written.starts_with("HTTP/1.1 403"),
-                "{method} refused to a write token: {written}"
-            );
         }
         checked.server.stop().await;
     });

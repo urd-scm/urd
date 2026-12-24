@@ -1,0 +1,616 @@
+//! The regions over the wire, on a server that checks tokens and whose repository acts for
+//! each caller: the service of regions, `Set`, `Remove` and `Log` an admin's; and the
+//! contents of a region read and written by its people alone, through the service of
+//! objects and the repository's own calls, an admin not in the region denied as anyone.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "tests"
+)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use common::{MemEngine, Server, changeset, content, encoded, path, run, write};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use urd_auth::{Grant, Op, Repos, RootKey, Verifier};
+use urd_engine::{
+    ChangesetRefusal, Engine, Error, Refusal, Region, RegionRefusal, RepoApi, Transport,
+    TransportKind, WorkspaceName,
+};
+use urd_env::{Env, Net, RealEnv};
+use urd_meta::MemMeta;
+use urd_rpc::{Guard, ObjectStore, ObjectsError, RemoteClient, Resolve, ServiceOptions};
+use urd_store::{MemObjects, Namespace, RegionId};
+use urd_types::Hash;
+use urd_types::changeset::FileChange;
+use urd_types::frame::{self, Codec, Frame};
+use urd_types::id::{ChangesetId, ContentId, TreeId};
+use urd_types::object::ObjectType;
+
+fn id(text: &str) -> RegionId {
+    RegionId::new(text).unwrap()
+}
+
+fn ns(text: &str) -> Namespace {
+    Namespace::Region(id(text))
+}
+
+/// The repository `mono`, served to each caller as an engine that acts for them and checks
+/// their access to its regions, as the daemon serves it.
+struct Acting {
+    engine: Arc<MemEngine<RealEnv>>,
+    objects: MemObjects,
+}
+
+impl Resolve for Acting {
+    type Repo = MemEngine<RealEnv>;
+
+    fn resolve(&self, name: &str) -> Option<Arc<Self::Repo>> {
+        (name == "mono").then(|| Arc::clone(&self.engine))
+    }
+
+    fn resolve_for(&self, name: &str, extensions: &http::Extensions) -> Option<Arc<Self::Repo>> {
+        let engine = self.resolve(name)?;
+        Some(match extensions.get::<urd_auth::Caller>() {
+            Some(caller) => Arc::new((*engine).clone().checked_for(caller.user.clone())),
+            None => engine,
+        })
+    }
+
+    fn objects(&self, name: &str) -> Option<ObjectStore> {
+        (name == "mono").then(|| ObjectStore::new(self.objects.clone()))
+    }
+}
+
+/// A server of `mono` that checks the tokens of its key, with the regions `hr` over
+/// `people` (read by ada, written by grace) and `pay` over `people/pay` (read and written
+/// by grace and paul), and a first changeset with a file in each and a public one.
+struct Checked {
+    env: RealEnv,
+    key: RootKey,
+    engine: Arc<MemEngine<RealEnv>>,
+    head: ChangesetId,
+    /// The version of the default workspace, at `head`.
+    version: u64,
+    root: TreeId,
+    server: Server,
+}
+
+/// The files of the first changeset, by path: the bytes of each.
+fn files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("README", content(1)),
+        ("people/ada.txt", content(2)),
+        ("people/pay/2026.csv", content(3)),
+    ]
+}
+
+/// The id of the contents of the file `file` of [`files`].
+fn of(file: &str) -> Hash {
+    let (_, bytes) = files().into_iter().find(|(f, _)| *f == file).unwrap();
+    ContentId::of(&bytes).hash()
+}
+
+fn hr() -> Region {
+    Region::new(id("hr"), path("people"))
+        .reading(["ada"])
+        .writing(["grace"])
+}
+
+fn pay() -> Region {
+    Region::new(id("pay"), path("people/pay")).writing(["grace", "paul"])
+}
+
+impl Checked {
+    async fn start() -> Self {
+        let env = RealEnv::new();
+        let key = RootKey::generate(&env).unwrap();
+        let verifier = Arc::new(Verifier::new(key.public()));
+        let objects = MemObjects::new();
+        let (engine, _) = Engine::init(env.clone(), objects.clone(), MemMeta::new())
+            .await
+            .unwrap();
+        engine.set_region(&hr()).await.unwrap();
+        engine.set_region(&pay()).await.unwrap();
+        let regions = engine.regions().await.unwrap();
+        let mut changes: BTreeMap<_, FileChange> = BTreeMap::new();
+        for (file, bytes) in files() {
+            let ns = regions.namespace_of(&path(file));
+            engine
+                .put_contents_in(&ns, vec![bytes.clone()])
+                .await
+                .unwrap();
+            changes.insert(path(file), write(&bytes));
+        }
+        let (bytes, head) = encoded(&changeset(&[], changes, 1_767_225_600_000));
+        let created = engine
+            .create_changesets(&WorkspaceName::default_workspace(), vec![bytes], 1)
+            .await
+            .unwrap();
+        let root = engine.root_tree(head).await.unwrap();
+        let engine = Arc::new(engine);
+        let options = ServiceOptions::default().with_interceptor(Arc::new(Guard::repositories(
+            env.clone(),
+            Arc::clone(&verifier),
+        )));
+        let acting = Acting {
+            engine: Arc::clone(&engine),
+            objects,
+        };
+        let server = Server::with_router(&env, urd_rpc::router_with(acting, &options)).await;
+        Self {
+            env,
+            key,
+            engine,
+            head,
+            version: created.version,
+            root,
+            server,
+        }
+    }
+
+    /// A client of `mono` with a token of `user` that allows `op`.
+    fn client(&self, user: &str, op: Op) -> RemoteClient {
+        let token = self
+            .key
+            .mint(
+                &self.env,
+                &Grant {
+                    user: user.to_owned(),
+                    repos: Repos::One("mono".to_owned()),
+                    op,
+                    expires: self.env.now() + Duration::from_hours(1),
+                },
+            )
+            .unwrap();
+        self.server.client(&self.env, "mono").with_token(&token)
+    }
+}
+
+/// The refusal of a call of a repository.
+fn refused<T: std::fmt::Debug>(result: Result<T, Error>) -> Refusal {
+    match result {
+        Err(Error::Refused(refusal)) => refusal,
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+/// The refusal in the failure of a call of the service of objects.
+fn objects_refused<T: std::fmt::Debug>(result: Result<T, ObjectsError>) -> Refusal {
+    match result {
+        Err(ObjectsError::Remote(error)) => refused::<()>(Err(error)),
+        other => panic!("not a refusal: {other:?}"),
+    }
+}
+
+/// The parts of the answer of a call of the service of objects, read to its end; or its
+/// failure, before the answer or on its way.
+async fn read(
+    answer: Result<urd_rpc::Answer, ObjectsError>,
+) -> Result<Vec<urd_rpc::Part>, ObjectsError> {
+    let mut answer = answer?;
+    let mut parts = Vec::new();
+    while let Some(part) = answer.next().await? {
+        parts.push(part);
+    }
+    Ok(parts)
+}
+
+/// The frame of `bytes` as an object of type `ty`, not compressed.
+fn framed(ty: ObjectType, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    frame::encode(
+        &Frame {
+            id: ty.hash(bytes),
+            tag: ty.tag(),
+            codec: Codec::None,
+            raw_len: u32::try_from(bytes.len()).unwrap(),
+            payload: bytes,
+        },
+        &mut out,
+    )
+    .unwrap();
+    out
+}
+
+/// The refusal of a read of a region by one who does not read it.
+fn not_reader(region: &str) -> Refusal {
+    Refusal::NotReader { region: id(region) }
+}
+
+/// The kind of the failure of a call that failed on its way.
+fn kind<T: std::fmt::Debug>(result: Result<T, Error>) -> TransportKind {
+    match result {
+        Err(Error::Transport(Transport { kind, .. })) => kind,
+        other => panic!("not a failure on the way: {other:?}"),
+    }
+}
+
+/// The status and the code of the answer to a Connect call in JSON of `method` of
+/// `service` on `mono`, of the message `body`, with a token of `user` that allows `op`.
+async fn code_of(
+    checked: &Checked,
+    service: &str,
+    method: &str,
+    body: &serde_json::Value,
+    user: &str,
+    op: Op,
+) -> (u16, String) {
+    let token = checked
+        .key
+        .mint(
+            &checked.env,
+            &Grant {
+                user: user.to_owned(),
+                repos: Repos::One("mono".to_owned()),
+                op,
+                expires: checked.env.now() + Duration::from_hours(1),
+            },
+        )
+        .unwrap();
+    let body = body.to_string();
+    let head = format!(
+        "POST /mono/{service}/{method} HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: application/json\r\nConnect-Protocol-Version: 1\r\n\
+         Authorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        token.as_str(),
+        body.len()
+    );
+    let mut stream = checked
+        .env
+        .net()
+        .connect("127.0.0.1", checked.server.port)
+        .await
+        .unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    // The body comes in chunks: its message is from its first brace to its last.
+    let message = &body[body.find('{').unwrap_or(0)..=body.rfind('}').unwrap_or(0)];
+    let body: serde_json::Value = serde_json::from_str(message)
+        .unwrap_or_else(|_| panic!("not an answer in JSON: {head}\n\n{body}"));
+    (status, body["code"].as_str().unwrap_or_default().to_owned())
+}
+
+#[test]
+fn a_denial_is_permission_denied_and_a_refused_change_of_a_region_a_failed_precondition() {
+    run(async {
+        let checked = Checked::start().await;
+        let has = serde_json::json!({ "ids": [BASE64.encode(of("people/ada.txt").as_bytes())], "region": "hr" });
+        let objects = urd_proto::OBJECTS_SERVICE;
+        assert_eq!(
+            code_of(&checked, objects, "Has", &has, "bob", Op::Read).await,
+            (403, "permission_denied".to_owned())
+        );
+        assert_eq!(
+            code_of(&checked, objects, "Has", &has, "ada", Op::Read)
+                .await
+                .0,
+            200
+        );
+        let regions = urd_proto::REGIONS_SERVICE;
+        let set = |folder: &str, user: &str| serde_json::json!({ "region": { "id": "docs", "folder": folder, "readers": [user] } });
+        assert_eq!(
+            code_of(
+                &checked,
+                regions,
+                "Set",
+                &set("README", "ada"),
+                "root",
+                Op::Admin
+            )
+            .await,
+            (400, "failed_precondition".to_owned())
+        );
+        assert_eq!(
+            code_of(
+                &checked,
+                regions,
+                "Set",
+                &set("docs", "a,b"),
+                "root",
+                Op::Admin
+            )
+            .await,
+            (400, "invalid_argument".to_owned())
+        );
+        let unknown = serde_json::json!({ "id": "nowhere" });
+        assert_eq!(
+            code_of(&checked, regions, "Remove", &unknown, "root", Op::Admin).await,
+            (404, "not_found".to_owned())
+        );
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn the_regions_are_managed_over_the_wire_by_an_admin_and_listed_by_any_reader() {
+    run(async {
+        let checked = Checked::start().await;
+        let admin = checked.client("root", Op::Admin);
+        let writer = checked.client("grace", Op::Write);
+        let reader = checked.client("bob", Op::Read);
+
+        // The map is read by any reader, as the repository holds it.
+        let map = reader.regions().await.unwrap();
+        assert_eq!(map, checked.engine.regions().await.unwrap());
+        assert_eq!(
+            reader.region(&id("hr")).await.unwrap(),
+            Some(hr().normalized())
+        );
+        assert_eq!(reader.region(&id("ops")).await.unwrap(), None);
+
+        // Changing it, and its log, are an admin's.
+        let ops = Region::new(id("ops"), path("deploy")).writing(["olga"]);
+        assert_eq!(kind(writer.set_region(&ops).await), TransportKind::Denied);
+        assert_eq!(
+            kind(writer.remove_region(&id("hr")).await),
+            TransportKind::Denied
+        );
+        assert_eq!(
+            kind(writer.region_log(None, None, 10).await),
+            TransportKind::Denied
+        );
+        assert_eq!(checked.engine.regions().await.unwrap(), map);
+        let set = admin.set_region(&ops).await.unwrap();
+        assert_eq!(set, ops.clone().normalized());
+        assert_eq!(reader.region(&id("ops")).await.unwrap(), Some(set.clone()));
+
+        // A refusal of the repository reaches the client as it is.
+        let taken = Region::new(id("ops2"), path("deploy"));
+        assert_eq!(
+            refused(admin.set_region(&taken).await),
+            Refusal::Region {
+                region: id("ops2"),
+                why: RegionRefusal::FolderTaken { other: id("ops") },
+            }
+        );
+        assert_eq!(
+            refused(
+                admin
+                    .set_region(&Region::new(id("docs"), path("README")))
+                    .await
+            ),
+            Refusal::Region {
+                region: id("docs"),
+                why: RegionRefusal::FolderInHistory {
+                    changeset: checked.head
+                },
+            }
+        );
+        assert!(matches!(
+            refused(
+                admin
+                    .set_region(&Region::new(id("bad"), path("bad")).reading(["a,b"]))
+                    .await
+            ),
+            Refusal::Region {
+                why: RegionRefusal::BadUser { .. },
+                ..
+            }
+        ));
+
+        admin.remove_region(&id("ops")).await.unwrap();
+        assert_eq!(reader.region(&id("ops")).await.unwrap(), None);
+
+        // Every change logged with the user of the token that made it.
+        let log = admin.region_log(None, None, 10).await.unwrap();
+        let changes: Vec<_> = log
+            .changes
+            .iter()
+            .map(|change| {
+                (
+                    change.region.as_str(),
+                    change.by.as_deref(),
+                    change.before.is_some(),
+                    change.after.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("hr", None, false, true),
+                ("pay", None, false, true),
+                ("ops", Some("root"), false, true),
+                ("ops", Some("root"), true, false),
+            ]
+        );
+        assert_eq!(
+            admin.region_log(None, None, 10).await.unwrap(),
+            checked.engine.region_log(None, None, 10).await.unwrap()
+        );
+        let page = admin
+            .region_log(Some(&id("ops")), Some(log.changes[2].sequence), 10)
+            .await
+            .unwrap();
+        assert_eq!(page.changes, log.changes[3..]);
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn the_contents_of_a_region_are_read_over_the_wire_by_its_readers_alone() {
+    run(async {
+        let checked = Checked::start().await;
+        let (ada, bob, paul, root) = (
+            checked.client("ada", Op::Read),
+            checked.client("bob", Op::Read),
+            checked.client("paul", Op::Read),
+            checked.client("root", Op::Admin),
+        );
+        let secret = of("people/ada.txt");
+        let wage = of("people/pay/2026.csv");
+
+        // A reader of `hr` reads it, through the objects and the repository's calls.
+        assert_eq!(
+            ada.objects().has_in(&ns("hr"), &[secret]).await.unwrap(),
+            [true]
+        );
+        let parts = read(ada.objects().get_in(&ns("hr"), &[secret]).await)
+            .await
+            .unwrap();
+        assert_eq!(parts[0].objects[0].id, secret);
+        assert_eq!(
+            ada.read_content_in(&ns("hr"), ContentId::of(&content(2)))
+                .await
+                .unwrap(),
+            Some(content(2))
+        );
+
+        // Anyone else is denied, an admin not in the region as anyone; and the denial
+        // says nothing of what the region holds.
+        for client in [&bob, &root] {
+            assert_eq!(
+                objects_refused(client.objects().has_in(&ns("hr"), &[secret]).await),
+                not_reader("hr")
+            );
+            assert_eq!(
+                objects_refused(read(client.objects().get_in(&ns("hr"), &[secret]).await).await),
+                not_reader("hr")
+            );
+            assert_eq!(
+                objects_refused(
+                    read(
+                        client
+                            .objects()
+                            .expand_in(checked.root, None, Some(1 << 20), &[id("hr")])
+                            .await
+                    )
+                    .await
+                ),
+                not_reader("hr")
+            );
+            assert_eq!(
+                refused(
+                    client
+                        .read_content_in(&ns("hr"), ContentId::of(&content(2)))
+                        .await
+                ),
+                not_reader("hr")
+            );
+        }
+
+        // Nested regions intersect: paul reads `pay` but not `hr` around it.
+        assert_eq!(
+            objects_refused(paul.objects().has_in(&ns("pay"), &[wage]).await),
+            not_reader("hr")
+        );
+        // A public call never gives a region's contents: they are missing there.
+        assert_eq!(
+            bob.objects().has(&[secret, wage]).await.unwrap(),
+            [false, false]
+        );
+        assert_eq!(bob.objects().has(&[of("README")]).await.unwrap(), [true]);
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn the_contents_of_a_region_are_written_over_the_wire_by_its_writers_alone() {
+    run(async {
+        let checked = Checked::start().await;
+        let (ada, grace, root) = (
+            checked.client("ada", Op::Write),
+            checked.client("grace", Op::Write),
+            checked.client("root", Op::Admin),
+        );
+        let new = content(9);
+        let frame = framed(ObjectType::Content, &new);
+        let chunk = b"a chunk of a large file".to_vec();
+        let chunk_frame = framed(ObjectType::Chunk, &chunk);
+
+        // A reader who does not write it, or an admin not in it, puts nothing there.
+        for client in [&ada, &root] {
+            assert_eq!(
+                objects_refused(
+                    client
+                        .objects()
+                        .put_in(&ns("hr"), vec![frame.clone()])
+                        .await
+                ),
+                Refusal::NotWriter { region: id("hr") }
+            );
+            assert_eq!(
+                objects_refused(
+                    client
+                        .objects()
+                        .put_in(&ns("hr"), vec![chunk_frame.clone()])
+                        .await
+                ),
+                Refusal::NotWriter { region: id("hr") }
+            );
+            assert_eq!(
+                refused(client.put_contents_in(&ns("hr"), vec![new.clone()]).await),
+                Refusal::NotWriter { region: id("hr") }
+            );
+        }
+        assert!(
+            !checked
+                .engine
+                .has_contents_in(&ns("hr"), &[ContentId::of(&new)])
+                .await
+                .unwrap()[0]
+        );
+        assert_eq!(
+            grace
+                .objects()
+                .has_in(&ns("hr"), &[ObjectType::Chunk.hash(&chunk)])
+                .await
+                .unwrap(),
+            [false]
+        );
+
+        // A changeset that changes a path of a region needs a writer of it.
+        let (bytes, _) = encoded(&changeset(
+            &[checked.head],
+            BTreeMap::from([(path("people/ada.txt"), FileChange::Delete)]),
+            1_767_225_600_001,
+        ));
+        let workspace = WorkspaceName::default_workspace();
+        match refused(
+            ada.create_changesets(&workspace, vec![bytes.clone()], checked.version)
+                .await,
+        ) {
+            Refusal::Changeset { why, .. } => assert_eq!(
+                *why,
+                ChangesetRefusal::NotWriter {
+                    path: path("people/ada.txt"),
+                    region: id("hr"),
+                }
+            ),
+            other => panic!("{other:?}"),
+        }
+
+        // Its writer puts there and changes it.
+        grace
+            .objects()
+            .put_in(&ns("hr"), vec![frame])
+            .await
+            .unwrap();
+        assert!(
+            checked
+                .engine
+                .has_contents_in(&ns("hr"), &[ContentId::of(&new)])
+                .await
+                .unwrap()[0]
+        );
+        grace
+            .create_changesets(&workspace, vec![bytes], checked.version)
+            .await
+            .unwrap();
+        checked.server.stop().await;
+    });
+}

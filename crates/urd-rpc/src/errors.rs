@@ -30,7 +30,9 @@ use urd_derive::{
     ContentError, DeriveError, RecordError, RecordProblem, Refusal as TreeRefusal, What,
 };
 use urd_engine::state::{StateError, StateProblem};
-use urd_engine::{ChangesetRefusal, Damage, Error, Failure, Refusal, Transport, TransportKind};
+use urd_engine::{
+    ChangesetRefusal, Damage, Error, Failure, Refusal, RegionRefusal, Transport, TransportKind,
+};
 use urd_meta::{InvalidTxn, MetaError, Part};
 use urd_proto::v1 as pb;
 use urd_proto::v1::error as pe;
@@ -65,6 +67,8 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
     use pe::repo_error::Error as E;
     Some(match error.error.as_ref()? {
         E::Refused(refusal) => match refusal.refusal.as_ref()? {
+            R::Changeset(refused) if is_not_writer(refused) => ErrorCode::PermissionDenied,
+            R::Region(refused) if is_wrong_argument(refused) => ErrorCode::InvalidArgument,
             R::TooManyItems(_)
             | R::TooManyBytes(_)
             | R::NotAChangeList(_)
@@ -85,15 +89,33 @@ fn code(error: &pe::RepoError) -> Option<ErrorCode> {
             | R::MapUnknown(_)
             | R::MapConflict(_)
             | R::WorkspaceExists(_)
-            | R::NoSuchVersion(_) => ErrorCode::FailedPrecondition,
-            R::NotOwner(_) => ErrorCode::PermissionDenied,
+            | R::NoSuchVersion(_)
+            | R::Region(_) => ErrorCode::FailedPrecondition,
+            R::NotOwner(_) | R::NotReader(_) | R::NotWriter(_) => ErrorCode::PermissionDenied,
             R::UnknownRegion(_) => ErrorCode::NotFound,
+            R::RegionsChanged(_) => ErrorCode::Aborted,
         },
         E::Unknown(_) => ErrorCode::NotFound,
         E::Moved(_) | E::RefMoved(_) => ErrorCode::Aborted,
         E::Failed(_) => ErrorCode::Unavailable,
         E::Damaged(_) => ErrorCode::DataLoss,
     })
+}
+
+/// Whether a changeset is refused as its maker does not write a region it changes: a
+/// question of who calls, not of what the call holds.
+fn is_not_writer(refused: &pe::ChangesetRefused) -> bool {
+    matches!(
+        refused.why.as_option().and_then(|why| why.why.as_ref()),
+        Some(pe::changeset_refusal::Why::NotWriter(_))
+    )
+}
+
+/// Whether a change of a region is refused for what the call holds, whatever the
+/// repository: a user's name, or a record too large.
+fn is_wrong_argument(refused: &pe::RegionRefused) -> bool {
+    use pe::region_refused::Why as W;
+    matches!(refused.why, Some(W::BadUser(_) | W::TooLarge(_)))
 }
 
 /// What a server answers for a call that failed with `error`.
@@ -422,6 +444,7 @@ fn name_pair(clash: &pe::NameClash) -> Read<(urd_engine::RefName, urd_engine::Re
 }
 
 /// A refusal, for the wire.
+#[allow(clippy::too_many_lines, reason = "one refusal after another")]
 fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
     use pe::refusal::Refusal as R;
     let refusal = match refusal {
@@ -515,11 +538,79 @@ fn refusal_message(refusal: &Refusal) -> Option<pe::Refusal> {
         | Refusal::NoSuchVersion { .. }
         | Refusal::NotOwner { .. }
         | Refusal::OwnerTooLong { .. } => workspace_refusal_message(refusal)?,
+        Refusal::NotReader { .. }
+        | Refusal::NotWriter { .. }
+        | Refusal::Region { .. }
+        | Refusal::RegionsChanged => region_refusal_message(refusal)?,
         _ => return None,
     };
     Some(pe::Refusal {
         refusal: Some(refusal),
         ..Default::default()
+    })
+}
+
+/// A refusal of a call on a region, or in one, for the wire.
+fn region_refusal_message(refusal: &Refusal) -> Option<pe::refusal::Refusal> {
+    use pe::refusal::Refusal as R;
+    Some(match refusal {
+        Refusal::NotReader { region } => R::NotReader(region.as_str().to_owned()),
+        Refusal::NotWriter { region } => R::NotWriter(region.as_str().to_owned()),
+        Refusal::Region { region, why } => {
+            R::Region(Box::new(region_refused_message(region, why)?))
+        }
+        Refusal::RegionsChanged => R::RegionsChanged(empty()),
+        _ => return None,
+    })
+}
+
+/// A refused change of a region, for the wire.
+fn region_refused_message(
+    region: &urd_store::RegionId,
+    why: &RegionRefusal,
+) -> Option<pe::RegionRefused> {
+    use pe::region_refused::Why as W;
+    let why = match why {
+        RegionRefusal::FolderTaken { other } => W::FolderTaken(other.as_str().to_owned()),
+        RegionRefusal::FolderInHistory { changeset } => W::FolderInHistory(id_bytes(*changeset)),
+        RegionRefusal::FolderFixed { folder } => W::FolderFixed(folder.as_str().to_owned()),
+        RegionRefusal::BadUser { user } => W::BadUser(user.clone()),
+        RegionRefusal::TooLarge { len, max } => W::TooLarge(Box::new(pe::TooManyItems {
+            count: count(*len),
+            max: count(*max),
+            ..Default::default()
+        })),
+        _ => return None,
+    };
+    Some(pe::RegionRefused {
+        region: region.as_str().to_owned(),
+        why: Some(why),
+        ..Default::default()
+    })
+}
+
+/// A refused change of a region, from the wire.
+fn region_refused(message: &pe::RegionRefused) -> Read<Refusal> {
+    use pe::region_refused::Why as W;
+    let why = match case(message.why.as_ref(), "why")? {
+        W::FolderTaken(other) => RegionRefusal::FolderTaken {
+            other: wire::region(other)?,
+        },
+        W::FolderInHistory(changeset) => RegionRefusal::FolderInHistory {
+            changeset: id(changeset, "folder_in_history")?,
+        },
+        W::FolderFixed(folder) => RegionRefusal::FolderFixed {
+            folder: path(folder)?,
+        },
+        W::BadUser(user) => RegionRefusal::BadUser { user: user.clone() },
+        W::TooLarge(too) => RegionRefusal::TooLarge {
+            len: size(too.count),
+            max: size(too.max),
+        },
+    };
+    Ok(Refusal::Region {
+        region: wire::region(&message.region)?,
+        why,
     })
 }
 
@@ -643,6 +734,14 @@ fn refusal_from(message: &pe::Refusal) -> Read<Refusal> {
             len: size(too.count),
             max: size(too.max),
         },
+        R::NotReader(region) => Refusal::NotReader {
+            region: wire::region(region)?,
+        },
+        R::NotWriter(region) => Refusal::NotWriter {
+            region: wire::region(region)?,
+        },
+        R::Region(refused) => region_refused(refused)?,
+        R::RegionsChanged(_) => Refusal::RegionsChanged,
     })
 }
 
@@ -686,6 +785,11 @@ fn changeset_refusal_message(why: &ChangesetRefusal) -> Option<pe::ChangesetRefu
             }))
         }
         ChangesetRefusal::Tree(refusal) => W::Tree(Box::new(tree_refusal_message(refusal))),
+        ChangesetRefusal::NotWriter { path, region } => W::NotWriter(Box::new(pe::NotWriter {
+            path: path.as_str().to_owned(),
+            region: region.as_str().to_owned(),
+            ..Default::default()
+        })),
         _ => return None,
     };
     Some(pe::ChangesetRefusal {
@@ -720,6 +824,10 @@ fn changeset_refusal(message: &pe::ChangesetRefusal) -> Read<ChangesetRefusal> {
             parent: id(&copy.parent, "parent")?,
         },
         W::Tree(refusal) => ChangesetRefusal::Tree(tree_refusal(refusal)?),
+        W::NotWriter(not) => ChangesetRefusal::NotWriter {
+            path: path(&not.path)?,
+            region: wire::region(&not.region)?,
+        },
     })
 }
 

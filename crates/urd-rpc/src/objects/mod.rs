@@ -34,11 +34,18 @@
 //! region's. A call names the region it works in, and the server serves an object of a
 //! namespace only from that namespace: an id held in a region alone is missing from the
 //! public namespace and from every other region. The regions a server knows are those of
-//! the store a [`Resolve`](crate::Resolve) gives ([`ObjectStore::with_regions`]); a call
+//! the repository, read at each call that needs them ([`RepoApi::regions`]); a call
 //! naming another region is refused with `not_found`, naming it. A part of an answer holds
 //! frames of one namespace, and says which ([`Part::namespace`]). An expansion reads the
 //! contents of each file from the namespace of its path, and only those of the public
 //! namespace and of the regions the call lists: the others are named missing.
+//!
+//! A call in a region's namespace needs its caller (the user its token names) among the
+//! readers of the region and of every region around it, or among their writers for a put:
+//! `Get`, `Has` and each region an `Expand` lists are refused with `permission_denied`
+//! otherwise, and so is `Put`. A server that checks no token checks no region either.
+//!
+//! [`RepoApi::regions`]: urd_engine::RepoApi::regions
 
 mod client;
 mod fetch;
@@ -104,7 +111,8 @@ impl ObjectStore {
 
     /// The same store, of a repository whose regions are `regions`: the calls that name one
     /// of them are served from its namespace, and an expansion reads the contents of each
-    /// file from the namespace of its path.
+    /// file from the namespace of its path. The service of objects reads the regions of the
+    /// repository at each call that needs them, and serves with the store so made.
     #[must_use]
     pub fn with_regions(mut self, regions: RegionMap) -> Self {
         self.regions = regions;
@@ -116,24 +124,12 @@ impl ObjectStore {
         &self.regions
     }
 
-    /// The namespace a call names with `region`: the public one for `None`.
+    /// The region a call names with `region`, which the repository must have.
     ///
     /// # Errors
     ///
     /// `invalid_argument` for a region whose id breaks the rule of region ids, and
     /// `not_found`, naming it, for one the repository does not have.
-    pub(crate) fn namespace(&self, region: Option<&str>) -> Result<Namespace, ConnectError> {
-        match region {
-            None => Ok(Namespace::Public),
-            Some(region) => self.region(region).map(Namespace::Region),
-        }
-    }
-
-    /// The region a call names with `region`, which the repository must have.
-    ///
-    /// # Errors
-    ///
-    /// As [`namespace`](Self::namespace).
     pub(crate) fn region(&self, region: &str) -> Result<RegionId, ConnectError> {
         let region = region_id(region)?;
         if self.regions.contains(&region) {

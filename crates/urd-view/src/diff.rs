@@ -12,6 +12,11 @@
 //!   its kind of change, its two sides and its hunks, held to [`Limits`] that the answer
 //!   states: a file past one is named, and its hunks are left out with the reason.
 //!
+//! **Regions.** The contents of each side are read in the namespace of its path. A side
+//! the caller may not read (the repository refuses it as in a region the caller does not
+//! read) is not read: the file is named, with its sides' sizes and ids, and its hunks are
+//! left out as restricted ([`Omitted::Restricted`]); the rest of the page is as it would be.
+//!
 //! **Text.** A side is text when [`urd_text::is_text`] takes it (no NUL byte in its first
 //! 8,000 bytes) and [`urd_text::Lines`] takes its lines; an absent side is text, with no
 //! line. Two sides that hold the same bytes have no hunk, whatever their kinds. A link's
@@ -26,7 +31,8 @@
 
 use std::ops::Range;
 
-use urd_engine::{Error, FilesPage, MAX_PAGE, RepoApi};
+use urd_engine::{Error, FilesPage, MAX_PAGE, Refusal, RegionMap, RepoApi};
+use urd_store::Namespace;
 use urd_text::{Lines, Unified, is_text, unified};
 use urd_types::changeset::{Changeset, FileChange, FileChanges, FileKind};
 use urd_types::id::{ChangesetId, ContentId};
@@ -125,7 +131,21 @@ pub enum ContentError {
 /// [`ContentError::Missing`] if the repository lacks them; [`ContentError::Failed`] if it
 /// fails.
 pub async fn content<A: RepoApi>(api: &A, id: ContentId) -> Result<Vec<u8>, ContentError> {
-    api.read_content(id)
+    content_in(api, &Namespace::Public, id).await
+}
+
+/// The contents `id`, which a tree names at a path of the namespace `ns`.
+///
+/// # Errors
+///
+/// As [`content`]; [`ContentError::Failed`] with the repository's refusal if the caller
+/// does not read the region of `ns`.
+pub async fn content_in<A: RepoApi>(
+    api: &A,
+    ns: &Namespace,
+    id: ContentId,
+) -> Result<Vec<u8>, ContentError> {
+    api.read_content_in(ns, id)
         .await
         .map_err(ContentError::Failed)?
         .ok_or(ContentError::Missing)
@@ -179,6 +199,9 @@ pub enum Omitted {
     /// Reading its sides would take the page past [`Limits::bytes`]. Every file after it
     /// whose sides differ is left out for the same reason, unless a side is too large.
     PageBytes,
+    /// A side is in a region whose contents the caller does not read: its path, sizes and
+    /// ids are given, its bytes are not.
+    Restricted,
 }
 
 /// What differs at a path.
@@ -368,6 +391,12 @@ pub async fn page<A: RepoApi>(api: &A, asked: &Asked<'_>) -> Result<Page, DiffEr
     } else {
         Vec::new()
     };
+    // The contents of a file are in the namespace of its path.
+    let regions = if found.files.is_empty() {
+        RegionMap::new()
+    } else {
+        api.regions().await?
+    };
     let mut budget = Budget::new(asked.limits);
     let mut files = Vec::with_capacity(found.files.len());
     for (path, change) in found.files {
@@ -386,7 +415,7 @@ pub async fn page<A: RepoApi>(api: &A, asked: &Asked<'_>) -> Result<Page, DiffEr
         if let Some((_, source)) = copies.iter().find(|(at, _)| *at == file.path) {
             renamed(api, from, to, source, &mut file).await?;
         }
-        compare(api, &mut file, asked.context, &mut budget).await?;
+        compare(api, &regions, &mut file, asked.context, &mut budget).await?;
         files.push(file);
     }
     Ok(Page {
@@ -475,14 +504,15 @@ async fn renamed<A: RepoApi>(
     Ok(())
 }
 
-/// Reads the two sides of `file` and puts its hunks in it, or the reason they are left out,
-/// within what is left of `budget`.
+/// Reads the two sides of `file`, each in the namespace of its path among `regions`, and
+/// puts its hunks in it, or the reason they are left out, within what is left of `budget`.
 ///
 /// # Errors
 ///
 /// The failures of the repository; [`DiffError::Missing`] if it lacks a side's contents.
 async fn compare<A: RepoApi>(
     api: &A,
+    regions: &RegionMap,
     file: &mut FileDiff,
     context: u32,
     budget: &mut Budget,
@@ -514,10 +544,17 @@ async fn compare<A: RepoApi>(
         full(file, budget, Omitted::PageBytes);
         return Ok(());
     }
+    let was = file.from_path.as_ref().unwrap_or(&file.path);
+    let (Some(old), Some(new)) = (
+        side_bytes(api, regions, was, before).await?,
+        side_bytes(api, regions, &file.path, after).await?,
+    ) else {
+        // Nothing of it is read, and nothing counts against the page.
+        file.omitted = Some(Omitted::Restricted);
+        return Ok(());
+    };
     budget.files += 1;
     budget.bytes = budget.bytes.saturating_add(read);
-    let old = side_bytes(api, &file.path, before).await?;
-    let new = side_bytes(api, &file.path, after).await?;
     if old == new {
         return Ok(());
     }
@@ -553,28 +590,31 @@ fn full(file: &mut FileDiff, budget: &mut Budget, why: Omitted) {
     file.omitted = Some(why);
 }
 
-/// The bytes of the side `side` of the file at `path`: none for a side that is absent.
+/// The bytes of the side `side` of the file at `path`, read in the namespace of `path`
+/// among `regions`: empty for a side that is absent; `None` if the repository refuses them
+/// to the caller, who does not read the region.
 ///
 /// # Errors
 ///
-/// The failures of the repository; [`DiffError::Missing`] if it lacks the contents.
+/// The other failures of the repository; [`DiffError::Missing`] if it lacks the contents.
 async fn side_bytes<A: RepoApi>(
     api: &A,
+    regions: &RegionMap,
     path: &RepoPath,
     side: Option<File>,
-) -> Result<Vec<u8>, DiffError> {
+) -> Result<Option<Vec<u8>>, DiffError> {
     let Some(file) = side else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
-    content(api, file.content)
-        .await
-        .map_err(|error| match error {
-            ContentError::Failed(error) => DiffError::Failed(error),
-            ContentError::Missing => DiffError::Missing {
-                path: path.clone(),
-                content: file.content,
-            },
-        })
+    match content_in(api, &regions.namespace_of(path), file.content).await {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(ContentError::Failed(Error::Refused(Refusal::NotReader { .. }))) => Ok(None),
+        Err(ContentError::Failed(error)) => Err(DiffError::Failed(error)),
+        Err(ContentError::Missing) => Err(DiffError::Missing {
+            path: path.clone(),
+            content: file.content,
+        }),
+    }
 }
 
 /// The hunks of `diff`, between `old` and `new`, with their lines.
