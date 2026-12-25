@@ -212,8 +212,23 @@ fn diff_dirs(old: &DirNode, new: &DirNode, prefix: &str, out: &mut Vec<Changed>)
                         }
                     }
                     _ => {
-                        removed(a, &path, out);
-                        added(b, &path, out);
+                        // A change of kind: one record for the path, then what was below
+                        // it and what is below it now.
+                        if let Node::Dir(d) = a {
+                            for (name, child) in &d.children {
+                                removed(child, &join(&path, name), out);
+                            }
+                        }
+                        out.push(Changed {
+                            path: path.clone(),
+                            old: Some(a.clone()),
+                            new: Some(b.clone()),
+                        });
+                        if let Node::Dir(d) = b {
+                            for (name, child) in &d.children {
+                                added(child, &join(&path, name), out);
+                            }
+                        }
                     }
                 }
                 i += 1;
