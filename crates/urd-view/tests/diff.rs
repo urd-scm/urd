@@ -644,6 +644,16 @@ fn a_file_in_a_region_the_caller_does_not_read_is_restricted_and_the_rest_is_sho
                 ]
             );
         }
+        // Through a door that passes the calls on, the region's contents are read in its
+        // namespace all the same.
+        let through = Counting::new(&ada);
+        assert_eq!(
+            shown(&diff::page(&through, &asked).await.unwrap()),
+            [
+                ("README".to_owned(), 1, None),
+                ("people/ada.txt".to_owned(), 1, None)
+            ]
+        );
 
         // Anyone else: the public file's hunks, and the other named with its sides alone.
         let bob = owner.clone().checked_for("bob");
