@@ -319,8 +319,8 @@ fn a_region_the_repository_does_not_have_is_refused() {
 }
 
 /// A history of three changesets over public paths and paths in both regions, its contents
-/// put in the namespaces of `map`; the id of each, and the root tree of each.
-async fn history(map: RegionMap) -> Vec<(ChangesetId, TreeId)> {
+/// put in the namespaces of `map`; the id of each, its root tree, and git's tree of it.
+async fn history(map: RegionMap) -> Vec<(ChangesetId, TreeId, String)> {
     let repo = repo_with(map.clone()).await;
     let engine = &repo.engine;
     let files = [
@@ -359,14 +359,20 @@ async fn history(map: RegionMap) -> Vec<(ChangesetId, TreeId)> {
             .unwrap();
         assert_eq!(created.head, next_id);
         expected = created.version;
-        made.push((next_id, engine.root_tree(next_id).await.unwrap()));
+        // Git's tree reads the git blob id of each file's contents, in a region or not.
+        let git = engine.git_tree(next_id).await.unwrap().unwrap();
+        made.push((
+            next_id,
+            engine.root_tree(next_id).await.unwrap(),
+            git.to_string(),
+        ));
         parents = vec![next_id];
     }
     made
 }
 
 #[test]
-fn changesets_and_trees_are_the_same_with_regions_or_without() {
+fn changesets_trees_and_git_trees_are_the_same_with_regions_or_without() {
     run(async {
         let with = history(regions()).await;
         let without = history(RegionMap::new()).await;
