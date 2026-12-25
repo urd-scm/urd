@@ -43,7 +43,7 @@ use std::time::Duration;
 use urd_derive::Refusal as TreeRefusal;
 use urd_engine::{
     ChangesetRefusal, Engine, Error as EngineError, MAX_LISTING, OpenError as EngineOpenError,
-    Refusal, RepoApi, Transport, TransportKind, Workspace, WorkspaceName,
+    Refusal, RegionAccess, RepoApi, Transport, TransportKind, Workspace, WorkspaceName,
 };
 use urd_env::{Env, Fs, LockKind};
 use urd_local::{Local, OpenError as LocalOpenError, Options};
@@ -377,14 +377,17 @@ pub async fn connect<E: Env>(
             Details::DamagedRepository { path },
         )
     })?;
-    Ok(Remote::new(
+    let regions = crate::access::read(env, location).await?;
+    let remote = Remote::new(
         env.clone(),
         location.clone(),
         url.to_string(),
         clients,
         cache,
         checkout,
-    ))
+    );
+    remote.hold_regions(regions);
+    Ok(remote)
 }
 
 /// The client of the repository at `url`, with the token the user keeps for its server, if
@@ -520,6 +523,20 @@ pub struct Scanned {
     pub workspace: Workspace,
     /// What the status found.
     pub status: urd_wc::Status,
+    /// The regions it went by ([`RepoApi::region_access`]): the folders of those the user
+    /// doesn't read were left out of the base, and nothing of them is said removed.
+    pub access: RegionAccess,
+}
+
+impl Scanned {
+    /// The changes of the status that a move of the files would overwrite: all of them but
+    /// those in a folder the user doesn't read, which no move writes.
+    pub fn in_the_way(&self) -> impl Iterator<Item = &urd_wc::Change> {
+        self.status
+            .changes
+            .iter()
+            .filter(|change| self.access.unread(change.path()).is_none())
+    }
 }
 
 /// Reads the workspace `default` through `api`, and compares the working copy at
@@ -532,7 +549,8 @@ pub struct Scanned {
 /// files for it. The cache records which directories are level with the head, so that the
 /// next status lists nothing of the head's tree there. The status follows `rules`: with
 /// git's, it reads git's files outside the tree first ([`IgnoreRules::options`]); where the
-/// system makes no links, a file where the head has a link is that link.
+/// system makes no links, a file where the head has a link is that link. The folders of the
+/// regions the user doesn't read are left out of the head's tree ([`Hiding`]).
 ///
 /// # Errors
 ///
@@ -554,8 +572,17 @@ pub async fn scan<E: Env, A: RepoApi>(
             head: None,
             version: 0,
         });
-    let status = scan_base(env, api, location, workspace.head, true, rules, warnings).await?;
-    Ok(Scanned { workspace, status })
+    let access = api
+        .region_access()
+        .await
+        .map_err(|error| engine_failure(&error, location))?;
+    let base = (workspace.head, true, &access);
+    let status = scan_base(env, api, location, base, rules, warnings).await?;
+    Ok(Scanned {
+        workspace,
+        status,
+        access,
+    })
 }
 
 /// Compares the working copy at `location` with the tree of `base` (the tree of no file if
@@ -580,16 +607,28 @@ pub async fn scan_against<E: Env, A: RepoApi>(
         .await
         .map_err(|error| engine_failure(&error, location))?
         .and_then(|workspace| workspace.head);
-    scan_base(env, api, location, base, base == head, rules, warnings).await
+    let access = api
+        .region_access()
+        .await
+        .map_err(|error| engine_failure(&error, location))?;
+    scan_base(
+        env,
+        api,
+        location,
+        (base, base == head, &access),
+        rules,
+        warnings,
+    )
+    .await
 }
 
-/// The status of [`scan_against`], whose `base` is the head if `head`.
+/// The status of [`scan_against`] against `base`, which is the head if `head`, the folders
+/// of the regions `access` says the user doesn't read left out.
 async fn scan_base<E: Env, A: RepoApi>(
     env: &E,
     api: &A,
     location: &Location,
-    base: Option<ChangesetId>,
-    head: bool,
+    (base, head, access): (Option<ChangesetId>, bool, &RegionAccess),
     rules: &IgnoreRules,
     warnings: &mut Vec<String>,
 ) -> Result<urd_wc::Status, Failure> {
@@ -597,7 +636,7 @@ async fn scan_base<E: Env, A: RepoApi>(
     let mut cache = StatCache::load(env, &path)
         .await
         .map_err(|error| Failure::io("can't read", Some(&path), &error))?;
-    let base = ApiBase::new(api, base);
+    let base = Hiding::new(ApiBase::new(api, base), access);
     let options = WcOptions::default().with_clock_file(&wc_dir(location).join(CLOCK_FILE));
     let options = rules.options(env, &location.top, options, warnings).await?;
     let options = if head {
@@ -737,6 +776,95 @@ impl<A: RepoApi> BaseTree for ApiBase<'_, A> {
     }
 }
 
+/// A base that leaves out the folders of the regions the user doesn't read, with every
+/// folder inside them: the base of the status of a working copy that leaves them out. The
+/// directories above them are listed by their paths and given no token, as what they list
+/// is not all their stored directories hold; every other directory is listed as the base it
+/// wraps lists it. With no folder to leave out, it is that base.
+#[derive(Debug)]
+pub struct Hiding<B> {
+    /// The base it wraps.
+    pub inner: B,
+    /// The folders left out.
+    pub hidden: Vec<RepoPath>,
+}
+
+impl<B> Hiding<B> {
+    /// `inner`, without the folders of the regions `access` says the user doesn't read.
+    pub fn new(inner: B, access: &RegionAccess) -> Self {
+        let hidden = access
+            .hidden()
+            .into_iter()
+            .map(|region| region.folder.clone())
+            .collect();
+        Self { inner, hidden }
+    }
+
+    /// Whether `path` is a folder left out, or inside one.
+    fn left_out(&self, path: &RepoPath) -> bool {
+        self.hidden
+            .iter()
+            .any(|folder| folder == path || folder.is_ancestor_of(path))
+    }
+
+    /// Whether the directory at `dir` (`None`: the top) holds a folder left out, to any
+    /// depth.
+    fn above(&self, dir: Option<&RepoPath>) -> bool {
+        match dir {
+            None => !self.hidden.is_empty(),
+            Some(dir) => self.hidden.iter().any(|folder| dir.is_ancestor_of(folder)),
+        }
+    }
+}
+
+impl<B: BaseTree> BaseTree for Hiding<B> {
+    type Error = B::Error;
+
+    async fn list(
+        &self,
+        dir: Option<&RepoPath>,
+        token: Option<&Token>,
+    ) -> Result<Vec<(Name, BaseEntry)>, B::Error> {
+        if self.hidden.is_empty() {
+            return self.inner.list(dir, token).await;
+        }
+        if dir.is_some_and(|dir| self.left_out(dir)) {
+            return Ok(Vec::new());
+        }
+        if !self.above(dir) {
+            return self.inner.list(dir, token).await;
+        }
+        let mut entries = self.inner.list(dir, None).await?;
+        entries.retain_mut(|(name, entry)| {
+            let path = match dir {
+                Some(dir) => dir.join(name),
+                None => RepoPath::new(name.as_str()),
+            };
+            let Ok(path) = path else {
+                return true;
+            };
+            if self.hidden.contains(&path) {
+                return false;
+            }
+            if let BaseEntry::Dir(token) = entry
+                && self.above(Some(&path))
+            {
+                *token = None;
+            }
+            true
+        });
+        Ok(entries)
+    }
+
+    async fn root_token(&self) -> Result<Option<Token>, B::Error> {
+        if self.hidden.is_empty() {
+            self.inner.root_token().await
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 /// The entry of a base for the entry `entry` of a tree: a directory has the id of the
 /// stored directory as its token.
 fn base_entry(entry: Entry) -> BaseEntry {
@@ -816,7 +944,7 @@ fn changed_during_call() -> Failure {
 
 /// The failure of a read or a write of the region `region` by a user who is not of its
 /// people, as `refusal` says: `denied`, naming it.
-fn not_of_region(region: &RegionId, refusal: &Refusal) -> Failure {
+pub(crate) fn not_of_region(region: &RegionId, refusal: &Refusal) -> Failure {
     Failure::new(
         refusal.to_string(),
         Some(format!(

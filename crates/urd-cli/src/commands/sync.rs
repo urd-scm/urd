@@ -2,15 +2,19 @@
 //! or the newest head of the ref, it follows on the server.
 //!
 //! 1. A sync that stopped on the way, with the checkout naming its target, finishes first.
-//! 2. Otherwise the working copy must hold no change: a status against the base first, and
-//!    `uncommitted-changes` if it finds any, to commit before.
-//! 3. A workspace is read on the server. At the base: nothing to do, but to take its
+//! 2. The working copy must hold no change: a status against the base first, and
+//!    `uncommitted-changes` if it finds any, to commit before; but for the changes in the
+//!    folders of the regions the user doesn't read, which no move writes over.
+//! 3. The regions are asked of the server: where the user reads others than the working
+//!    copy knew, its files are moved to them first, at the base (see
+//!    [`follow`]).
+//! 4. A workspace is read on the server. At the base: nothing to do, but to take its
 //!    version. Elsewhere, wherever it is (another working copy committed on it, or put it
 //!    back to an older version): the tree of its head is fetched into the cache, the
 //!    checkout names it as its target, the files that differ are written or removed (see
 //!    [`materialize`](crate::materialize)), then the checkout moves to it, at its version.
 //!    A workspace no longer there is `no-such-workspace`.
-//! 4. A ref is read on the server. At the base: nothing to do. Ahead of the base: the files
+//! 5. A ref is read on the server. At the base: nothing to do. Ahead of the base: the files
 //!    move to it, as to a workspace. Behind the base, as after a commit whose ref could not
 //!    be moved: the ref is moved forward to the base. Missing: it is made at the base.
 //!    Anywhere else: `diverged`, and nothing changes.
@@ -26,10 +30,12 @@ use urd_engine::{Error, Moves, RefName, RefRules, RepoApi, WorkspaceName};
 use urd_env::Env;
 use urd_rpc::FetchProgress;
 use urd_types::id::ChangesetId;
+use urd_wc::Change;
 
 use crate::checkout::{Checkout, Follows};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
+use crate::follow;
 use crate::git::IgnoreRules;
 use crate::materialize::{Moved, materialize, record_links_as_files};
 use crate::output::{Answer, Document};
@@ -132,7 +138,7 @@ pub async fn run<E: Env>(
 
 /// Syncs the working copy at `location` with `remote`, as the [module documentation](self)
 /// says; with no status first if `rules` is `None`, for a working copy that a clone just
-/// made.
+/// made, which holds no change.
 ///
 /// # Errors
 ///
@@ -161,11 +167,34 @@ pub async fn sync<E: Env>(
         )
         .await?;
         record_links_as_files(env, location, &moved, warnings).await;
-    } else if let Some(rules) = rules {
-        let scanned = repo::scan(env, remote, location, rules, warnings).await?;
-        clean(&scanned, "a sync", false)?;
     }
     let finished = moved != Moved::default();
+    let scanned = match rules {
+        Some(rules) => Some(Box::pin(repo::scan(env, remote, location, rules, warnings)).await?),
+        None => None,
+    };
+    let now = follow::ask(remote, location).await?;
+    if let Some(scanned) = &scanned {
+        Box::pin(follow::clean(
+            remote,
+            location,
+            scanned,
+            &now,
+            ("a sync", false),
+        ))
+        .await?;
+    }
+    let shown = Box::pin(follow::follow(
+        env,
+        remote,
+        location,
+        (scanned.as_ref(), now),
+        line,
+        warnings,
+    ))
+    .await?;
+    // The files of the folders the user reads now, or no longer, count with the others.
+    moved.add(shown);
     let follows = checkout.follows.clone();
     let (action, more) = match &follows {
         Follows::Workspace(name) => {
@@ -307,19 +336,30 @@ async fn sync_workspace<E: Env>(
 
 /// Refuses a working copy whose status `scanned` holds changes, which `what` would
 /// overwrite: `uncommitted-changes`, with the paths of the first of them if `named`.
+/// The changes in the folders of the regions the user doesn't read are not counted: no move
+/// writes over them.
 ///
 /// # Errors
 ///
 /// `uncommitted-changes` if there are changes.
 pub fn clean(scanned: &repo::Scanned, what: &str, named: bool) -> Result<(), Failure> {
-    let changes = scanned.status.changes.len() as u64;
-    if changes == 0 {
+    let changes: Vec<&Change> = scanned.in_the_way().collect();
+    refuse(&changes, what, named)
+}
+
+/// Refuses `changes`, which `what` would overwrite: `uncommitted-changes`, with the paths of
+/// the first of them if `named`; nothing if there are none.
+///
+/// # Errors
+///
+/// `uncommitted-changes` if there are changes.
+pub fn refuse(changes: &[&Change], what: &str, named: bool) -> Result<(), Failure> {
+    let count = changes.len() as u64;
+    if count == 0 {
         return Ok(());
     }
     let paths: Vec<String> = if named {
-        scanned
-            .status
-            .changes
+        changes
             .iter()
             .take(SHOWN_PATHS)
             .map(|change| change.path().as_str().to_owned())
@@ -329,9 +369,10 @@ pub fn clean(scanned: &repo::Scanned, what: &str, named: bool) -> Result<(), Fai
     };
     let shown = match paths.len() {
         0 => String::new(),
-        n if n < scanned.status.changes.len() => format!(": {}, …", paths.join(", ")),
+        n if n < changes.len() => format!(": {}, …", paths.join(", ")),
         _ => format!(": {}", paths.join(", ")),
     };
+    let changes = count;
     Err(Failure::new(
         format!("the working copy holds {changes} changes, which {what} would overwrite{shown}"),
         Some("commit them first, with `urd commit`".to_owned()),
@@ -374,9 +415,11 @@ pub async fn move_to<E: Env>(
         Some(base) => Some(remote.root_tree(base).await.map_err(failed)?),
         None => None,
     };
+    let regions = remote.regions();
+    let trees = (remote.trees(), &regions);
     let Some(target) = target else {
         // The tree of no file: nothing to fetch, nothing to finish after a stop.
-        let moved = materialize(env, remote, remote.trees(), location, before, None).await?;
+        let moved = materialize(env, remote, trees, location, before, None).await?;
         checkout.base = None;
         checkout.target = None;
         checkout.version = version;
@@ -398,7 +441,7 @@ pub async fn move_to<E: Env>(
     fetched.map_err(|error| failed(objects_failure(error)))?;
     checkout.target = Some(target);
     remote.set_checkout(checkout.clone()).await?;
-    let moved = materialize(env, remote, remote.trees(), location, before, Some(root)).await?;
+    let moved = materialize(env, remote, trees, location, before, Some(root)).await?;
     checkout.base = Some(target);
     checkout.target = None;
     checkout.version = version;

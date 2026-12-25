@@ -2,7 +2,10 @@
 //! another workspace, or a ref, with the files of its head.
 //!
 //! 1. The working copy must hold no change: a status against its head first, and
-//!    `uncommitted-changes` naming the first of them if it finds any.
+//!    `uncommitted-changes` naming the first of them if it finds any; but for the changes
+//!    in the folders of the regions the user doesn't read, which no move writes over. On a
+//!    server, the regions are asked of it, and followed first, as a sync does (see
+//!    [`follow`]).
 //! 2. The workspace, or the ref, is read: `no-such-workspace` or `no-such-reference` if it
 //!    is not there.
 //! 3. The files that differ between the two heads are written or removed (see
@@ -32,6 +35,7 @@ use crate::cli::SwitchArgs;
 use crate::commands::sync::{clean, move_to, no_such_workspace};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
+use crate::follow;
 use crate::git::IgnoreRules;
 use crate::materialize::{Moved, StoreTrees, materialize, record_links_as_files};
 use crate::output::{Answer, Document};
@@ -138,7 +142,8 @@ pub(crate) async fn go<E: Env, M: MetaBackend>(
                 checkout::write_followed(env, location, name).await?;
             }
             let trees = StoreTrees(StoreFetch::new(&opened.local));
-            materialize(env, engine, trees, location, before, after).await?
+            let regions = engine.region_access().await.map_err(failed)?;
+            materialize(env, engine, (trees, &regions), location, before, after).await?
         }
     };
     record_links_as_files(env, location, &moved, warnings).await;
@@ -245,7 +250,25 @@ async fn switch<E: Env, M: MetaBackend>(
         }
     };
     let scanned = repo::scan(env, &opened.engine, location, rules, warnings).await?;
-    clean(&scanned, "a switch", true)?;
+    match opened.remote() {
+        None => clean(&scanned, "a switch", true)?,
+        Some(remote) => {
+            let now = follow::ask(remote, location).await?;
+            Box::pin(follow::clean(
+                remote,
+                location,
+                &scanned,
+                &now,
+                ("a switch", true),
+            ))
+            .await?;
+            let regions = (Some(&scanned), now);
+            Box::pin(follow::follow(
+                env, remote, location, regions, line, warnings,
+            ))
+            .await?;
+        }
+    }
     let from = scanned.workspace.head;
     let (workspace, reference) = match &to.follows {
         Follows::Workspace(name) => (Some(name.to_string()), None),

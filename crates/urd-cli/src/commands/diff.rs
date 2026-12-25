@@ -28,11 +28,15 @@
 //! `--limit` files when given, written a file at a time, with only that file's two
 //! contents in memory. Nothing differs: nothing is written. The exit code is 0 whether or
 //! not something differs.
+//!
+//! **Regions**: the contents of a file are read in the region its path is in. A file of a
+//! region the user doesn't read is shown restricted: its sizes and ids, never its bytes
+//! (`restricted` in a document, a line `Restricted files … differ` in the patch).
 
 use std::path::Path;
 
 use serde::Serialize;
-use urd_engine::RepoApi;
+use urd_engine::{Error, RegionAccess, RepoApi};
 use urd_env::Env;
 use urd_types::id::{ChangesetId, ContentId};
 use urd_types::path::RepoPath;
@@ -51,7 +55,7 @@ use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::git::IgnoreRules;
 use crate::output::{Document, Parts, Stop};
-use crate::patch::{self, Side};
+use crate::patch::{self, Sealed, Side};
 use crate::repo::{self, engine_failure, store_dir};
 use crate::repository::Location;
 use crate::resolve::Resolver;
@@ -309,13 +313,26 @@ pub async fn write<E: Env, A: RepoApi>(
         Sides::Disk { from } => {
             let status = repo::scan_against(env, api, location, from, rules, warnings).await?;
             warn_problems(&status, location, cwd, warnings);
+            let access = regions(api, location).await?;
             let (changes, more) = cut(&status.changes, asked.after, asked.limit);
             for change in changes {
                 let path = change.path();
                 let was = match change.was() {
-                    Some(was) => Some(content(api, location, path, was.content).await?),
+                    Some(was) => Some(content_at(api, location, &access, path, was.content).await?),
                     None => None,
                 };
+                // A file the base holds in a region the user doesn't read.
+                if matches!(was, Some(None)) {
+                    let sealed = |state: &FileState| Sealed {
+                        kind: state.kind,
+                        size: state.size,
+                        content: state.content,
+                    };
+                    let (was, now) = (change.was().map(sealed), change.now().map(sealed));
+                    parts.write(|out| patch::write_restricted(out, path, was, now))?;
+                    continue;
+                }
+                let was = was.flatten();
                 let now = match change.now() {
                     Some(now) => Some(
                         read_verified(env, &location.top, path, now, rules.makes_links())
@@ -387,10 +404,15 @@ pub(crate) async fn tree_page<A: RepoApi>(
     let page = changed(api, from, to, after, limit)
         .await
         .map_err(|error| engine_failure(&error, location))?;
+    let access = regions(api, location).await?;
     let entries = page
         .files
         .iter()
-        .map(|(path, change)| file_entry(path, change))
+        .map(|(path, change)| {
+            let mut entry = file_entry(path, change);
+            entry.restricted = access.unread(path).is_some();
+            entry
+        })
         .collect();
     Ok((entries, page.more))
 }
@@ -412,19 +434,32 @@ pub(crate) async fn write_trees<A: RepoApi>(
 ) -> Result<(), Stop> {
     let mut after = asked.after.cloned();
     let mut left = asked.limit;
+    let access = regions(api, location).await?;
     loop {
         let page = changed(api, from, to, after.as_ref(), person_page(left))
             .await
             .map_err(|error| engine_failure(&error, location))?;
         for (path, change) in &page.files {
+            // `Some(None)`: a side the user doesn't read.
             let was = match change.before() {
-                Some(file) => Some(content(api, location, path, file.content).await?),
+                Some(file) => Some(content_at(api, location, &access, path, file.content).await?),
                 None => None,
             };
             let now = match change.after() {
-                Some(file) => Some(content(api, location, path, file.content).await?),
+                Some(file) => Some(content_at(api, location, &access, path, file.content).await?),
                 None => None,
             };
+            if matches!(was, Some(None)) || matches!(now, Some(None)) {
+                let sealed = |file: &File| Sealed {
+                    kind: file.kind,
+                    size: file.size,
+                    content: file.content,
+                };
+                let (was, now) = (change.before().map(sealed), change.after().map(sealed));
+                parts.write(|out| patch::write_restricted(out, path, was, now))?;
+                continue;
+            }
+            let (was, now) = (was.flatten(), now.flatten());
             let was = side(change.before(), was.as_deref());
             let now = side(change.after(), now.as_deref());
             parts.write(|out| patch::write_file(out, path, was, now, asked.context))?;
@@ -458,29 +493,69 @@ pub(crate) fn more_files(last: &RepoPath) -> String {
     format!("more files follow: `--after {last}` goes on")
 }
 
-/// The contents `id` of the file at `path`, which a tree names.
+/// The regions as the repository of a command gives them: those its working copy knows,
+/// for a repository on a server.
+///
+/// # Errors
+///
+/// The failures of the engine.
+pub(crate) async fn regions<A: RepoApi>(
+    api: &A,
+    location: &Location,
+) -> Result<RegionAccess, Failure> {
+    api.region_access()
+        .await
+        .map_err(|error| engine_failure(&error, location))
+}
+
+/// The contents `id` of the file at `path`, which a tree names, read in the namespace the
+/// regions `access` give the path; `None` if the user doesn't read them. Regions newer than
+/// `access`, which a working copy learns at its next sync, are asked of the repository
+/// where the contents are not found.
 ///
 /// # Errors
 ///
 /// The failures of the engine; `damaged-repository` if the repository lacks them.
-pub(crate) async fn content<A: RepoApi>(
+pub(crate) async fn content_at<A: RepoApi>(
     api: &A,
     location: &Location,
+    access: &RegionAccess,
     path: &RepoPath,
     id: ContentId,
-) -> Result<Vec<u8>, Failure> {
-    urd_view::diff::content(api, id)
-        .await
-        .map_err(|error| match error {
-            ContentError::Failed(error) => engine_failure(&error, location),
-            ContentError::Missing => Failure::new(
-                format!("the repository is damaged: the contents {id} of `{path}` are missing"),
-                None,
-                Details::DamagedRepository {
-                    path: store_dir(location),
-                },
-            ),
-        })
+) -> Result<Option<Vec<u8>>, Failure> {
+    if access.unread(path).is_some() {
+        return Ok(None);
+    }
+    let ns = access.namespace_of(path);
+    let read = match urd_view::diff::content_in(api, &ns, id).await {
+        Err(ContentError::Missing) => {
+            let now = api
+                .regions()
+                .await
+                .map_err(|error| engine_failure(&error, location))?
+                .namespace_of(path);
+            if now == ns {
+                Err(ContentError::Missing)
+            } else {
+                urd_view::diff::content_in(api, &now, id).await
+            }
+        }
+        read => read,
+    };
+    match read {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(ContentError::Failed(Error::Refused(urd_engine::Refusal::NotReader { .. }))) => {
+            Ok(None)
+        }
+        Err(ContentError::Failed(error)) => Err(engine_failure(&error, location)),
+        Err(ContentError::Missing) => Err(Failure::new(
+            format!("the repository is damaged: the contents {id} of `{path}` are missing"),
+            None,
+            Details::DamagedRepository {
+                path: store_dir(location),
+            },
+        )),
+    }
 }
 
 /// The entry of a file that differs between two trees, as `urd status` writes a change.
@@ -502,5 +577,7 @@ pub(crate) fn file_entry(path: &RepoPath, change: &Change<File>) -> ChangeEntry 
         change: word,
         was: change.before().map(state),
         now: change.after().map(state),
+        restricted: false,
+        region: None,
     }
 }

@@ -30,6 +30,10 @@
 //!   [`urd_text::Lines`] takes, gives no `---`, no `+++` and no hunk, but the line
 //!   `Binary files a/<path> and b/<path> differ`, with `/dev/null` for a side that is
 //!   absent. The bytes are not in the patch.
+//! - **Restricted**: a file in a region the reader doesn't read gives, after its mode lines,
+//!   no `---`, no `+++` and no hunk, but the line `Restricted files a/<path> (<size> bytes,
+//!   <id>) and b/<path> (<size> bytes, <id>) differ`, with `/dev/null` for a side that is
+//!   absent ([`write_restricted`]). As for a binary file, the bytes are not in the patch.
 //! - **No hunk, no `---` and `+++`**: a kind that changed with the same bytes gives the
 //!   mode lines alone, and an empty file added or removed its mode line alone, as `git`
 //!   writes them.
@@ -47,6 +51,7 @@ use std::fmt::Write as _;
 use std::io;
 
 use urd_types::changeset::FileKind;
+use urd_types::id::ContentId;
 use urd_types::path::RepoPath;
 pub use urd_view::diff::Side;
 use urd_view::diff::{Text, text};
@@ -131,6 +136,70 @@ fn write_one(
             hunks.write_to(out)
         }
     }
+}
+
+/// A side of a file whose bytes the reader doesn't read: what a tree says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sealed {
+    /// Its kind.
+    pub kind: FileKind,
+    /// The size of its contents, in bytes.
+    pub size: u64,
+    /// The id of its contents.
+    pub content: ContentId,
+}
+
+/// Writes the patch of the file at `path`, in a region the reader doesn't read, whose sides
+/// are `was` and `now` (`None` where the file is absent): its header and its mode lines, as
+/// [`write_file`] writes them, then the line that says it is restricted, with the size and
+/// the id of each side's contents.
+///
+/// # Errors
+///
+/// Those of `out`.
+pub fn write_restricted(
+    out: &mut dyn io::Write,
+    path: &RepoPath,
+    was: Option<Sealed>,
+    now: Option<Sealed>,
+) -> io::Result<()> {
+    if was.is_none() && now.is_none() {
+        return Ok(());
+    }
+    let mut head = format!("diff --git {} {}\n", name("a/", path), name("b/", path));
+    match (was, now) {
+        (None, Some(now)) => {
+            let _ = writeln!(head, "new file mode {}", mode(now.kind));
+        }
+        (Some(was), None) => {
+            let _ = writeln!(head, "deleted file mode {}", mode(was.kind));
+        }
+        (Some(was), Some(now)) if was.kind != now.kind => {
+            let _ = writeln!(
+                head,
+                "old mode {}\nnew mode {}",
+                mode(was.kind),
+                mode(now.kind)
+            );
+        }
+        _ => {}
+    }
+    let side = |prefix: &str, sealed: Option<Sealed>| match sealed {
+        None => "/dev/null".to_owned(),
+        Some(sealed) => format!(
+            "{} ({} bytes, {})",
+            name(prefix, path),
+            sealed.size,
+            sealed.content
+        ),
+    };
+    let _ = writeln!(
+        head,
+        "Restricted files {} and {} differ",
+        side("a/", was),
+        side("b/", now)
+    );
+    out.write_all(head.as_bytes())
 }
 
 /// A tab after a name that holds a space, so that `patch` finds where it ends.

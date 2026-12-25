@@ -9,6 +9,10 @@
 //! first, with whatever it held; files the trees do not name are left as they are
 //! elsewhere. The caller checks first that the working copy holds no change.
 //!
+//! The regions the working copy knows say where the contents of each file are read, and
+//! which folders are left out: a file in a region the user doesn't read is never written
+//! nor removed (see [`access`](crate::access)).
+//!
 //! Where the system refuses to make a link (Windows, to a user without the privilege to
 //! make them: `ERROR_PRIVILEGE_NOT_HELD`), the link is written as a file holding its target,
 //! as stored, and the move counts it ([`Moved::links_as_files`]). The command then records
@@ -19,7 +23,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use urd_engine::{Error, RepoApi};
+use urd_engine::{Error, RegionAccess, RepoApi};
 use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
 use urd_types::changeset::FileKind;
 use urd_types::id::TreeId;
@@ -62,7 +66,7 @@ pub struct Moved {
 }
 
 /// One change to make on disk.
-enum Step {
+pub(crate) enum Step {
     /// Write a file of `kind` holding `bytes`.
     Write {
         path: PathBuf,
@@ -92,7 +96,8 @@ impl<B: ObjectBackend> Fetch for StoreTrees<'_, B> {
 
 /// Moves the files of the working copy at `location` from the tree `before` to the tree
 /// `after` (`None` for the tree of no file), reading both through `trees`, and the
-/// contents through `api`.
+/// contents through `api`, each in the namespace `regions` gives its path; the folders of
+/// the regions the user doesn't read are left as they are.
 ///
 /// # Errors
 ///
@@ -100,7 +105,7 @@ impl<B: ObjectBackend> Fetch for StoreTrees<'_, B> {
 pub async fn materialize<E: Env, A: RepoApi, F: Fetch<Error = Error> + Send>(
     env: &E,
     api: &A,
-    trees: F,
+    (trees, regions): (F, &RegionAccess),
     location: &Location,
     before: Option<TreeId>,
     after: Option<TreeId>,
@@ -113,10 +118,13 @@ pub async fn materialize<E: Env, A: RepoApi, F: Fetch<Error = Error> + Send>(
         let done = next.is_none();
         if let Some(item) = next {
             let (path, change) = item.map_err(|error| diff_failure(error, location))?;
+            if !regions.is_empty() && regions.unread(&path).is_some() {
+                continue;
+            }
             let at = on_disk(&location.top, &path);
             match change {
                 Change::Added(file) | Change::Changed { after: file, .. } => {
-                    let bytes = content(api, &file, &path, location).await?;
+                    let bytes = content(api, regions, &file, &path, location).await?;
                     steps.push(Step::Write {
                         path: at,
                         kind: file.kind,
@@ -127,12 +135,8 @@ pub async fn materialize<E: Env, A: RepoApi, F: Fetch<Error = Error> + Send>(
             }
         }
         if steps.len() >= BATCH || (done && !steps.is_empty()) {
-            let batch = std::mem::take(&mut steps);
-            let (fs, top) = (env.fs().clone(), location.top.clone());
-            let did = env.blocking(move || apply(&fs, &top, batch)).await?;
-            moved.written += did.written;
-            moved.removed += did.removed;
-            moved.links_as_files += did.links_as_files;
+            let did = make(env, location, std::mem::take(&mut steps)).await?;
+            moved.add(did);
         }
         if done {
             return Ok(moved);
@@ -140,14 +144,45 @@ pub async fn materialize<E: Env, A: RepoApi, F: Fetch<Error = Error> + Send>(
     }
 }
 
-/// The bytes of `file`, at `path`, read through `api`.
-async fn content<A: RepoApi>(
+impl Moved {
+    /// Counts what `other` did too.
+    pub fn add(&mut self, other: Self) {
+        self.written += other.written;
+        self.removed += other.removed;
+        self.links_as_files += other.links_as_files;
+    }
+}
+
+/// Makes `steps` in the working copy at `location`, in a piece of blocking work.
+///
+/// # Errors
+///
+/// `io` if the disk fails.
+pub(crate) async fn make<E: Env>(
+    env: &E,
+    location: &Location,
+    steps: Vec<Step>,
+) -> Result<Moved, Failure> {
+    let (fs, top) = (env.fs().clone(), location.top.clone());
+    env.blocking(move || apply(&fs, &top, steps)).await
+}
+
+/// The bytes of `file`, at `path`, read through `api` in the namespace `regions` gives the
+/// path.
+pub(crate) async fn content<A: RepoApi>(
     api: &A,
+    regions: &RegionAccess,
     file: &File,
     path: &RepoPath,
     location: &Location,
 ) -> Result<Vec<u8>, Failure> {
-    match api.read_content(file.content).await {
+    let read = if regions.is_empty() {
+        api.read_content(file.content).await
+    } else {
+        api.read_content_in(&regions.namespace_of(path), file.content)
+            .await
+    };
+    match read {
         Ok(Some(bytes)) => Ok(bytes),
         Ok(None) => Err(engine_failure(
             &Error::Transport(urd_engine::Transport {
@@ -161,7 +196,7 @@ async fn content<A: RepoApi>(
 }
 
 /// The failure of a comparison of trees through the cache.
-fn diff_failure(error: DiffError<Error>, location: &Location) -> Failure {
+pub(crate) fn diff_failure(error: DiffError<Error>, location: &Location) -> Failure {
     match error {
         DiffError::Fetch(error) => engine_failure(&error, location),
         other => crate::repo::damaged(&Shown(other.to_string()), crate::repo::store_dir(location)),
@@ -703,8 +738,9 @@ mod tests {
             let root = engine.root_tree(made).await.unwrap();
             let location = Location::of_top(top());
             let trees = || StoreTrees(StoreFetch::new(&objects));
+            let none = RegionAccess::default();
 
-            let moved = materialize(&env, &engine, trees(), &location, None, Some(root))
+            let moved = materialize(&env, &engine, (trees(), &none), &location, None, Some(root))
                 .await
                 .unwrap();
             assert_eq!(
@@ -720,7 +756,7 @@ mod tests {
                 assert_eq!(held(env.fs(), &top().join(name)).unwrap(), name.as_bytes());
             }
 
-            let moved = materialize(&env, &engine, trees(), &location, Some(root), None)
+            let moved = materialize(&env, &engine, (trees(), &none), &location, Some(root), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -761,9 +797,16 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(!matches!(expected, DiffError::Fetch(_)), "{expected:?}");
-        let failure = materialize(&RealEnv::new(), &engine, Empty, &location, None, Some(root))
-            .await
-            .unwrap_err();
+        let failure = materialize(
+            &RealEnv::new(),
+            &engine,
+            (Empty, &RegionAccess::default()),
+            &location,
+            None,
+            Some(root),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(failure.code, Code::DamagedRepository);
         assert_eq!(
             failure.message,
