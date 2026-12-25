@@ -9,18 +9,22 @@
 //! repository lists, shows and logs them. A local repository has none: whoever has its
 //! files reads them.
 //!
-//! - `urd region set ID --folder PATH [--read USERS] [--write USERS]` makes the region `ID`
-//!   over `PATH`, or sets the people of the one there: its readers and writers become
-//!   those given, each list with commas between or its flag repeated. A region keeps its
-//!   folder, a folder has one region, and a region is made over a folder with no file in
-//!   the history yet.
-//! - `urd region list` lists the regions in the order of their ids, each with its folder
-//!   and its people.
+//! - `urd region set ID --folder PATH [--read USERS] [--write USERS] [--wait]` makes the
+//!   region `ID` over `PATH`, or sets the people of the one there: its readers and writers
+//!   become those given, each list with commas between or its flag repeated. A region
+//!   keeps its folder, and a folder has one region. A region made over a folder with files
+//!   in the history is `copying`: the server copies the contents of every past version of
+//!   them into the region, then withdraws the public copies that no file outside a region
+//!   holds, and the region is `active`. `--wait` waits for that, showing how far it is on a
+//!   terminal. What a client or another server fetched before stays with them.
+//! - `urd region list` lists the regions in the order of their ids, each with its folder,
+//!   its people and its state.
 //! - `urd region show ID` shows a region.
 //! - `urd region log [ID]` lists the changes of the regions, or of one, oldest first: who
 //!   made each, when, and the region before and after. For a program, a page of at most
 //!   `--limit` (100 if absent), after the change `--after`, and `more`.
-//! - `urd region remove ID` removes a region: the files of its folder become public.
+//! - `urd region remove ID` removes a region: the files of its folder become public, their
+//!   past versions included, also while it is copying.
 //!
 //! The answers are the documents `urd.region-set.v1`, `urd.region-list.v1`,
 //! `urd.region-show.v1`, `urd.region-log.v1` and `urd.region-remove.v1`. Times are
@@ -28,9 +32,12 @@
 
 use std::fmt::Write as _;
 use std::io;
+use std::time::Duration;
 
 use serde::Serialize;
-use urd_engine::{Error, Refusal, Region, RegionChange, RegionRefusal, RepoApi};
+use urd_engine::{
+    CopyProgress, Error, Refusal, Region, RegionChange, RegionRefusal, RegionState, RepoApi,
+};
 use urd_env::Env;
 use urd_store::RegionId;
 use urd_types::changeset::Timestamp;
@@ -41,6 +48,7 @@ use crate::commands::{document_limit, person_page};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::output::{Answer, Document, Parts, Stop};
+use crate::progress::Line;
 use crate::repo::{self, Access, FAULT_HINT, engine_failure};
 use crate::repository::Location;
 
@@ -55,16 +63,86 @@ pub struct RegionEntry {
     pub readers: Vec<String>,
     /// Who writes them, in order.
     pub writers: Vec<String>,
+    /// Where it is in its life: `active`, or `copying` the history of its folder.
+    pub state: &'static str,
+    /// How far the copy is, while it is copying.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressEntry>,
+}
+
+/// How far the copy of the history of a region's folder is, as a document writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ProgressEntry {
+    /// The changesets whose trees the copy read.
+    pub changesets: u64,
+    /// About how many it reads: the changesets the repository knew when it started, 0
+    /// until counted.
+    pub known: u64,
+    /// The contents copied into the region.
+    pub copied: u64,
+    /// Whether every content is copied, and the public copies are being withdrawn.
+    pub withdrawing: bool,
+}
+
+impl ProgressEntry {
+    /// The entry of `progress`.
+    fn of(progress: &CopyProgress) -> Self {
+        Self {
+            changesets: progress.changesets,
+            known: progress.known,
+            copied: progress.copied,
+            withdrawing: progress.withdrawing,
+        }
+    }
+
+    /// How far it is, for a person.
+    fn text(&self) -> String {
+        if self.withdrawing {
+            return format!(
+                "{} contents copied; withdrawing their public copies",
+                self.copied
+            );
+        }
+        let read = if self.known == 0 {
+            format!("{} changesets read", self.changesets)
+        } else {
+            format!("{} of {} changesets read", self.changesets, self.known)
+        };
+        format!("{read}, {} contents copied", self.copied)
+    }
 }
 
 impl RegionEntry {
     /// The entry of `region`.
     pub fn of(region: &Region) -> Self {
+        let (state, progress) = match &region.state {
+            RegionState::Active => ("active", None),
+            RegionState::Copying(progress) => ("copying", Some(ProgressEntry::of(progress))),
+        };
         Self {
             id: region.id.to_string(),
             folder: region.folder.as_str().to_owned(),
             readers: region.readers.iter().cloned().collect(),
             writers: region.writers.iter().cloned().collect(),
+            state,
+            progress,
+        }
+    }
+
+    /// The entry of `region` as a change of the log has it: its state, not how far a copy
+    /// was.
+    fn logged(region: &Region) -> Self {
+        Self {
+            progress: None,
+            ..Self::of(region)
+        }
+    }
+
+    /// Its state, for a person: how far its copy is while it is copying.
+    fn state_text(&self) -> String {
+        match &self.progress {
+            Some(progress) => format!("copying the history of its folder: {}", progress.text()),
+            None => self.state.to_owned(),
         }
     }
 
@@ -133,9 +211,12 @@ fn region_failure(
                 None,
                 folder.cloned(),
             ),
+            // Only a server of an earlier version refuses it.
             RegionRefusal::FolderInHistory { changeset } => (
                 "folder-in-history",
-                "make the region over a folder no changeset has a file in".to_owned(),
+                "the server copies no history into a region: make the region over a folder \
+                 no changeset has a file in, or update the server"
+                    .to_owned(),
                 Some(changeset.to_string()),
                 folder.cloned(),
             ),
@@ -191,6 +272,8 @@ pub struct SetArgs {
     pub readers: Vec<String>,
     /// Who writes it.
     pub writers: Vec<String>,
+    /// Whether to wait until it is active.
+    pub wait: bool,
 }
 
 /// The answer of `urd region set`: the region as the repository keeps it.
@@ -214,19 +297,36 @@ impl Answer for Set {
             region.id,
             region.folder,
             region.people()
-        )
+        )?;
+        if region.progress.is_some() {
+            writeln!(
+                out,
+                "the server copies the history of {} into it in the background: \
+                 `urd region show {}` shows how far it is",
+                region.folder, region.id
+            )?;
+        }
+        Ok(())
     }
 }
 
-/// Runs `urd region set`.
+/// How long `urd region set --wait` waits between two looks at the region.
+const WAIT_EVERY: Duration = Duration::from_secs(1);
+
+/// Runs `urd region set`, showing on `err` how far the copy is while it waits.
 ///
 /// # Errors
 ///
 /// `not-remote` in a local repository; `denied` without a token that administers the
-/// repository; `rejected` for a region that breaks a rule of regions; the failures of the
-/// server.
-pub async fn set<E: Env>(args: &SetArgs, context: &mut Context<E>) -> Result<Set, Failure> {
+/// repository; `rejected` for a region that breaks a rule of regions; `no-such-region` if
+/// the region is removed while it waits; the failures of the server.
+pub async fn set<E: Env>(
+    args: &SetArgs,
+    context: &mut Context<E>,
+    err: &mut dyn io::Write,
+) -> Result<Set, Failure> {
     let location = context.repository().await?;
+    let terminal = context.stderr_is_terminal();
     let opened = repo::open_api(context, &location, Access::Writing).await?;
     let set = async {
         if opened.remote().is_none() {
@@ -235,11 +335,29 @@ pub async fn set<E: Env>(args: &SetArgs, context: &mut Context<E>) -> Result<Set
         let region = Region::new(args.id.clone(), args.folder.clone())
             .reading(args.readers.iter().cloned())
             .writing(args.writers.iter().cloned());
-        let kept = opened
+        let mut kept = opened
             .engine
             .set_region(&region)
             .await
             .map_err(|error| region_failure(&error, &args.id, Some(&args.folder), &location))?;
+        if args.wait {
+            let mut line = Line::new(err, terminal);
+            while let RegionState::Copying(progress) = kept.state {
+                line.show(&format!(
+                    "region {}: {}",
+                    args.id,
+                    ProgressEntry::of(&progress).text()
+                ));
+                tokio::time::sleep(WAIT_EVERY).await;
+                kept = opened
+                    .engine
+                    .region(&args.id)
+                    .await
+                    .map_err(|error| region_failure(&error, &args.id, None, &location))?
+                    .ok_or_else(|| no_such_region(&args.id))?;
+            }
+            line.end();
+        }
         Ok(Set {
             region: RegionEntry::of(&kept),
         })
@@ -275,7 +393,7 @@ impl Answer for Listed {
         let (ids, folders) = (width(|region| &region.id), width(|region| &region.folder));
         let mut text = String::new();
         for region in &self.regions {
-            let _ = writeln!(
+            let _ = write!(
                 text,
                 "{:<ids$}  {:<folders$}  read: {}  write: {}",
                 region.id,
@@ -283,6 +401,10 @@ impl Answer for Listed {
                 people(&region.readers, "-"),
                 people(&region.writers, "-")
             );
+            let _ = match &region.progress {
+                Some(progress) => writeln!(text, "  copying: {}", progress.text()),
+                None => writeln!(text),
+            };
         }
         out.write_all(text.as_bytes())
     }
@@ -337,6 +459,7 @@ impl Answer for Shown {
         let _ = writeln!(text, "folder   {}", region.folder);
         let _ = writeln!(text, "readers  {}", people(&region.readers, "-"));
         let _ = writeln!(text, "writers  {}", people(&region.writers, "-"));
+        let _ = writeln!(text, "state    {}", region.state_text());
         out.write_all(text.as_bytes())
     }
 }
@@ -396,8 +519,8 @@ impl ChangeEntry {
             millis: change.millis,
             by: change.by.clone(),
             id: change.region.to_string(),
-            before: change.before.as_ref().map(RegionEntry::of),
-            after: change.after.as_ref().map(RegionEntry::of),
+            before: change.before.as_ref().map(RegionEntry::logged),
+            after: change.after.as_ref().map(RegionEntry::logged),
         }
     }
 
@@ -406,6 +529,9 @@ impl ChangeEntry {
         match (&self.before, &self.after) {
             (None, Some(after)) => {
                 format!("made {} over {}: {}", self.id, after.folder, after.people())
+            }
+            (Some(before), Some(after)) if before.state != after.state => {
+                format!("{} is {}", self.id, after.state)
             }
             (Some(_), Some(after)) => format!("changed {}: {}", self.id, after.people()),
             (_, None) => format!("removed {}", self.id),

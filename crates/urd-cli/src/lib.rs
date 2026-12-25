@@ -579,12 +579,13 @@ async fn dispatch_ws<E: Env>(
 }
 
 /// Runs one of the commands of `urd region`, for a program if `json`; the log for a person
-/// writes to `out`.
+/// writes to `out`, the progress of a wait to `err`.
 async fn dispatch_region<E: Env>(
     command: RegionCommand,
     json: bool,
     context: &mut Context<E>,
     out: &mut dyn io::Write,
+    err: &mut dyn io::Write,
 ) -> Result<Given, Stop> {
     use commands::region;
     match command {
@@ -593,14 +594,16 @@ async fn dispatch_region<E: Env>(
             folder,
             readers,
             writers,
+            wait,
         } => {
             let args = region::SetArgs {
                 id,
                 folder,
                 readers,
                 writers,
+                wait,
             };
-            reply(region::set(&args, context).await)
+            reply(region::set(&args, context, err).await)
         }
         RegionCommand::List => reply(region::list(context).await),
         RegionCommand::Show { id } => reply(region::show(&id, context).await),
@@ -697,7 +700,7 @@ async fn dispatch<E: Env>(
             | Command::Promote { .. }),
         ) => Box::pin(dispatch_workspaces(command, json, context, out, err)).await,
         Some(Command::Region(args)) => {
-            Box::pin(dispatch_region(args.command, json, context, out)).await
+            Box::pin(dispatch_region(args.command, json, context, out, err)).await
         }
         Some(Command::Version) => reply(commands::version::run(context).await),
         Some(Command::Help { command }) if commands::help::is_topic(&command) => {
