@@ -8,7 +8,8 @@
 //! live image that readers see. A **directory** has durable and live entries; the changes to
 //! entries (creations, renames, removals) wait in a journal, in the order they were made. A
 //! **link** holds its target, which never changes: it exists as far as its entry does.
-//! Changes to a file's executable bit wait in the same journal, as changes to its directory.
+//! Changes to a file's executable bit wait in the same journal, as changes to its directory,
+//! and so do the changes that make a directory private, as changes to its parent.
 //!
 //! - [`File::sync_data`](crate::File::sync_data) makes the file's operations so far durable.
 //! - [`Fs::sync_dir`](crate::Fs::sync_dir) makes changes of the journal durable in one of
@@ -390,6 +391,11 @@ struct DirNode {
     live: BTreeMap<OsString, NodeId>,
     /// The time of the last change to the live entries. A crash leaves it as it is.
     modified: SystemTime,
+    /// Whether it is private, as readers see it: a new directory is not, as with the usual
+    /// mask of Unix.
+    private: bool,
+    /// Whether it is private, as far as the journal made it durable.
+    durable_private: bool,
 }
 
 impl DirNode {
@@ -399,6 +405,8 @@ impl DirNode {
             durable: BTreeMap::new(),
             live: BTreeMap::new(),
             modified: now,
+            private: false,
+            durable_private: false,
         }
     }
 }
@@ -408,8 +416,8 @@ enum DataOp {
     SetLen(u64),
 }
 
-/// A change to directory entries, or to the executable bit of a file in a directory,
-/// waiting in the journal.
+/// A change to directory entries, to the executable bit of a file in a directory, or to the
+/// mode of a directory in a directory, waiting in the journal.
 enum MetaOp {
     Link {
         dir: NodeId,
@@ -437,6 +445,8 @@ enum MetaOp {
         node: NodeId,
         executable: bool,
     },
+    /// The directory `node`, whose name is in `dir`, made private.
+    SetPrivate { dir: NodeId, node: NodeId },
 }
 
 /// A change in the journal, the number of the disk operation that made it (see
@@ -453,7 +463,8 @@ impl MetaOp {
         match self {
             Self::Link { dir: d, .. }
             | Self::Unlink { dir: d, .. }
-            | Self::SetExecutable { dir: d, .. } => *d == dir,
+            | Self::SetExecutable { dir: d, .. }
+            | Self::SetPrivate { dir: d, .. } => *d == dir,
             Self::Rename {
                 from_dir, to_dir, ..
             } => *from_dir == dir || *to_dir == dir,
@@ -463,9 +474,10 @@ impl MetaOp {
     /// The directories whose entries it changes: one, or the two of a rename between them.
     fn dirs(&self) -> Vec<NodeId> {
         match self {
-            Self::Link { dir, .. } | Self::Unlink { dir, .. } | Self::SetExecutable { dir, .. } => {
-                vec![*dir]
-            }
+            Self::Link { dir, .. }
+            | Self::Unlink { dir, .. }
+            | Self::SetExecutable { dir, .. }
+            | Self::SetPrivate { dir, .. } => vec![*dir],
             Self::Rename {
                 from_dir, to_dir, ..
             } if from_dir == to_dir => vec![*from_dir],
@@ -491,7 +503,8 @@ impl MetaOp {
         match self {
             Self::Link { dir, node, .. }
             | Self::Unlink { dir, node, .. }
-            | Self::SetExecutable { dir, node, .. } => [*dir, *dir, *node],
+            | Self::SetExecutable { dir, node, .. }
+            | Self::SetPrivate { dir, node } => [*dir, *dir, *node],
             Self::Rename {
                 from_dir,
                 to_dir,
@@ -524,7 +537,8 @@ pub(crate) struct Disk {
     now: SystemTime,
     /// What modification times are rounded down to.
     granularity: Duration,
-    /// Whether files have an executable bit, as on Unix, or none, as on Windows.
+    /// Whether files have an executable bit and directories may be private, as on Unix, or
+    /// neither, as on Windows.
     executable_bit: bool,
     /// The number of the disk, in the ids of its nodes and of its file systems.
     device: u64,
@@ -1155,11 +1169,16 @@ impl Disk {
             ),
             None => return Err(error(io::ErrorKind::NotFound, "no such file")),
         };
+        let private = match self.nodes.get(&id) {
+            Some(Node::Dir(dir)) => self.executable_bit.then_some(dir.private),
+            _ => None,
+        };
         Ok(Metadata {
             kind,
             len,
             modified,
             executable,
+            private,
             id: self.id_of(id),
             file_system: Some(self.file_system_of(id)),
         })
@@ -1254,6 +1273,40 @@ impl Disk {
                 node,
                 executable,
             });
+        }
+        Ok(())
+    }
+
+    /// Makes the directory at `path`, not followed, private, in the live tree and the
+    /// journal, as a change of its parent; on a disk without modes, only checks that it is a
+    /// directory. The root, which has no parent, is made private at once.
+    pub(crate) fn make_dir_private(&mut self, path: &Path) -> io::Result<()> {
+        let place = self.locate(path)?;
+        let (dir, node) = if let Some(name) = &place.name {
+            let dir = place.dir();
+            let node = self
+                .entry(dir, name)?
+                .ok_or_else(|| error(io::ErrorKind::NotFound, "no such directory"))?;
+            (Some(dir), node)
+        } else {
+            // A path that ends at a directory itself, as `/a/..` does.
+            let parent = place.chain.len().checked_sub(2);
+            (parent.map(|at| place.chain[at]), place.dir())
+        };
+        if !self.is_dir(node) {
+            return Err(error(
+                io::ErrorKind::InvalidInput,
+                "only a directory is made private",
+            ));
+        }
+        if !self.executable_bit {
+            return Ok(());
+        }
+        let made = self.dir_mut(node)?;
+        made.private = true;
+        match dir {
+            Some(dir) => self.log(MetaOp::SetPrivate { dir, node }),
+            None => made.durable_private = true,
         }
         Ok(())
     }
@@ -1461,6 +1514,11 @@ impl Disk {
                     file.durable_executable = *executable;
                 }
             }
+            MetaOp::SetPrivate { node, .. } => {
+                if let Ok(dir) = self.dir_mut(*node) {
+                    dir.durable_private = true;
+                }
+            }
         }
     }
 
@@ -1656,6 +1714,7 @@ impl Disk {
         for node in self.nodes.values_mut() {
             if let Node::Dir(dir) = node {
                 dir.live.clone_from(&dir.durable);
+                dir.private = dir.durable_private;
             }
         }
         self.collect_garbage();
