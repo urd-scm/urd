@@ -1180,6 +1180,20 @@ impl<E: Env> ObjectBackend for Local<E> {
         }
     }
 
+    /// In one look at the memory of the store of objects for all of them, then in one read
+    /// of its index for every [`urd_segstore::CONTAINS_READ`] of them that it may hold: see
+    /// [`SegStore::contains_many`]. In a region whose store was never made, nothing.
+    async fn has_many_in(&self, ns: &Namespace, ids: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        match self.objects_of(ns).await? {
+            Some(objects) => objects
+                .store
+                .contains_many(ids)
+                .await
+                .map_err(|error| objects.failed(error)),
+            None => Ok(vec![false; ids.len()]),
+        }
+    }
+
     /// The frame the store of objects holds the object in, compressed or not, checked as
     /// far as its checksum goes: see [`SegStore::frame`].
     async fn frame(&self, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
