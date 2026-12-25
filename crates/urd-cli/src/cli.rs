@@ -142,7 +142,7 @@ pub enum Command {
     Region(RegionArgs),
     /// Run the daemon of this machine: one cache of objects for all its working copies
     #[command(after_help = NODE_HELP)]
-    Node,
+    Node(NodeArgs),
     /// Print the version of urd
     Version,
     /// Print the help of urd or of a command; with --json, the commands as data
@@ -160,6 +160,11 @@ named by URD_NODE_DIR, else urd/node in the user's folder of caches: $XDG_CACHE_
 $HOME/.cache on Linux, $HOME/Library/Caches on macOS, %LOCALAPPDATA% on Windows. Commands
 find it there, and read and fetch through it; with URD_NODE=off, or without a daemon,
 they go to the server. Its cache can be deleted while it is stopped.
+
+Its caches take at most 10 GiB on the disk, or the size URD_NODE_CACHE_LIMIT says, else
+node.cache-limit in the user's configuration: bytes, or a number and a unit, \"20 GiB\".
+Past it, the daemon removes the caches of the repositories used least lately, whole, and
+fetches again what is asked of them. `urd node status` shows what they take.
 
 To keep it running, as a user service of systemd, in ~/.config/systemd/user/urd-node.service:
   [Unit]
@@ -180,6 +185,21 @@ As an agent of launchd, in ~/Library/LaunchAgents/urd.node.plist:
     <key>KeepAlive</key><true/>
   </dict></plist>
 then `launchctl load ~/Library/LaunchAgents/urd.node.plist`.";
+
+/// The arguments of `urd node`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct NodeArgs {
+    /// What to do instead of running the daemon
+    #[command(subcommand)]
+    pub command: Option<NodeCommand>,
+}
+
+/// The commands of `urd node`.
+#[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
+pub enum NodeCommand {
+    /// Show whether the daemon runs, and what its caches take on the disk
+    Status,
+}
 
 /// The arguments of `urd log`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Args)]

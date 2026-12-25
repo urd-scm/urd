@@ -380,3 +380,64 @@ fn a_second_daemon_on_a_folder_is_refused() {
         server.stop().await;
     });
 }
+
+#[test]
+fn the_status_of_the_daemon_shows_what_its_caches_take_and_their_bound() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        let a = root.join("a");
+        published(&env, &a, &vars, &server, 40).await;
+        let node_dir = root.join("node");
+        let through = with(&vars, &[("URD_NODE_DIR", &node_dir)]);
+        let status = |vars: BTreeMap<String, OsString>| {
+            let (env, root) = (env.clone(), root.clone());
+            async move {
+                let ran =
+                    crate::common::urd(&env, &root, &vars, &["node", "status", "--json"]).await;
+                assert_eq!(ran.exit, urd_cli::Exit::Ok, "{ran:?}");
+                ran.out
+            }
+        };
+        // No daemon, nothing cached: the bound a daemon would have.
+        let bounded = with(&through, &[("URD_NODE_CACHE_LIMIT", Path::new("3 MiB"))]);
+        let out = status(bounded.clone()).await;
+        let dir = node_dir.display().to_string().replace('\\', "\\\\");
+        assert_eq!(
+            out,
+            format!(
+                "{{\"schema\":\"urd.node.status.v1\",\"dir\":\"{dir}\",\"port\":null,\"bytes\":0,\
+                 \"caches\":0,\"limit\":3145728}}\n"
+            )
+        );
+
+        // A daemon that cached a clone: its bound, what its cache takes.
+        let daemon = Daemon::start(&env, &node_dir).await;
+        let url = server.url();
+        ok(
+            &env,
+            &root,
+            &through,
+            &["clone", "--materialized", &url, "b"],
+        )
+        .await;
+        let out = status(bounded).await;
+        assert!(out.contains(r#""schema":"urd.node.status.v1""#), "{out}");
+        assert!(!out.contains(r#""port":null"#), "{out}");
+        assert!(out.contains(r#""caches":1,"limit":10737418240"#), "{out}");
+        assert!(!out.contains(r#""bytes":0,"#), "{out}");
+        let text = ok(&env, &root, &through, &["node", "status"]).await;
+        assert!(text.starts_with("a daemon serves "), "{text}");
+        assert!(
+            text.contains(" of at most 10.0 GiB, in 1 cache\n"),
+            "{text}"
+        );
+        daemon.stop().await;
+
+        // A size that says nothing is refused.
+        let wrong = with(&through, &[("URD_NODE_CACHE_LIMIT", Path::new("lots"))]);
+        let ran = crate::common::urd(&env, &root, &wrong, &["node", "status", "--json"]).await;
+        assert_eq!(ran.exit, urd_cli::Exit::Error, "{ran:?}");
+        assert!(ran.out.contains(r#""code":"usage""#), "{ran:?}");
+        server.stop().await;
+    });
+}

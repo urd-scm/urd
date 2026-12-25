@@ -326,8 +326,8 @@ pub use failure::{Code, Details, Exit, Failure};
 pub use output::{Answer, Document, Parts, Stop};
 
 use cli::{
-    Cli, Command, ExportArgs, ExportCommand, ImportCommand, RegionCommand, RemoteCommand,
-    VerifyCommand, WsCommand,
+    Cli, Command, ExportArgs, ExportCommand, ImportCommand, NodeCommand, RegionCommand,
+    RemoteCommand, VerifyCommand, WsCommand,
 };
 use output::{Json, Reply};
 
@@ -448,7 +448,10 @@ async fn dispatch_remote<E: Env>(
         Command::Publish(args) => reply(commands::publish::run(&args, context, err).await),
         Command::Clone(args) => reply(commands::clone::run(&args, context, err).await),
         Command::Sync => reply(commands::sync::run(context, err).await),
-        Command::Node => reply(commands::node::run(context, err).await),
+        Command::Node(args) => match args.command {
+            None => reply(commands::node::run(context, err).await),
+            Some(NodeCommand::Status) => reply(commands::node::status(context).await),
+        },
         _ => Err(Stop::Failed(Failure::new(
             "not a command of remote repositories",
             None,
@@ -693,7 +696,7 @@ async fn dispatch<E: Env>(
             | Command::Publish(_)
             | Command::Clone(_)
             | Command::Sync
-            | Command::Node),
+            | Command::Node(_)),
         ) => Box::pin(dispatch_remote(command, context, err)).await,
         Some(
             command @ (Command::Ws(_)
