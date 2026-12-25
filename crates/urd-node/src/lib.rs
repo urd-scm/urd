@@ -38,6 +38,13 @@
 //! enters the cache; what fails a check is refused, and never kept nor served. Its cache can
 //! be deleted at any time while it is stopped: it fills it again.
 //!
+//! # What it keeps
+//!
+//! Its caches take at most a bound on the disk ([`NodeOptions::with_cache_limit`],
+//! [`DEFAULT_CACHE_LIMIT`] by default): past it, it evicts whole caches of repositories, the
+//! one used least lately first, never one under a call (see [`USED_FILE`] and
+//! [`TRASH_PREFIX`] for what that leaves in their folders).
+//!
 //! # Its folder
 //!
 //! | Name | What it is |
@@ -45,6 +52,12 @@
 //! | [`LOCK_FILE`] | held alone by the daemon while it runs: empty, never removed |
 //! | [`DAEMON_FILE`] | the port it listens on and its secret, readable by its owner alone |
 //! | [`CACHE_DIR`] | a folder per server ([`cache_dir`]), and in it a cache per repository ([`repo_cache_dir`]) |
+//!
+//! The folder, the folder of caches, and the folder of each server and of each cache in it
+//! are its owner's alone (mode `0700`) on the systems that have owners of files: the daemon
+//! makes them so when it makes them, and when it opens a folder an older daemon left. On
+//! Windows they keep the permissions of the folder they are in, the user's own local
+//! application data, that other users don't read.
 //!
 //! A daemon of an older version kept a single cache per server, directly in the server's
 //! folder, which nothing reads any more: it is removed when the daemon opens its folder,
@@ -62,6 +75,7 @@ mod origin;
 mod place;
 mod refs;
 mod repo;
+mod room;
 mod trust;
 
 use std::fmt;
@@ -81,22 +95,28 @@ pub use place::{
     CACHE_DIR, DAEMON_DRAFT, DAEMON_FILE, DAEMON_MARK, Found, LOCK_FILE, Place, SECRET_HEADER,
     Secret, UPSTREAM_HEADER, cache_dir, default_folder, find, repo_cache_dir,
 };
+pub use room::{TRASH_PREFIX, USED_FILE, Usage, usage};
 
 use crate::origin::Origins;
 
 /// How long a token the server accepted for a repository is trusted for it, by default.
 pub const DEFAULT_TRUST: Duration = Duration::from_mins(5);
 
+/// How many bytes the caches of a daemon take on the disk at most, by default: 10 GiB.
+pub const DEFAULT_CACHE_LIMIT: u64 = 10 << 30;
+
 /// How a daemon serves.
 #[derive(Clone, Debug)]
 pub struct NodeOptions {
     trust: Duration,
+    cache_limit: u64,
 }
 
 impl Default for NodeOptions {
     fn default() -> Self {
         Self {
             trust: DEFAULT_TRUST,
+            cache_limit: DEFAULT_CACHE_LIMIT,
         }
     }
 }
@@ -113,6 +133,20 @@ impl NodeOptions {
     /// How long a token the server accepted for a repository is trusted for it.
     pub fn trust(&self) -> Duration {
         self.trust
+    }
+
+    /// The same options, the caches bounded by `limit` bytes on the disk:
+    /// [`DEFAULT_CACHE_LIMIT`] by default. Past it, the daemon evicts the caches of
+    /// repositories used least lately, whole, once no call uses them.
+    #[must_use]
+    pub fn with_cache_limit(mut self, limit: u64) -> Self {
+        self.cache_limit = limit;
+        self
+    }
+
+    /// How many bytes the caches take on the disk at most.
+    pub fn cache_limit(&self) -> u64 {
+        self.cache_limit
     }
 }
 
@@ -186,17 +220,30 @@ impl<E: Env> fmt::Debug for Node<E> {
 impl<E: Env> Node<E> {
     /// The daemon of the folder `dir`, made if missing: it holds the folder's lock from now
     /// until it is dropped, and has a new secret. Nothing is served before
-    /// [`run`](Self::run).
+    /// [`run`](Self::run). The folder and its folders of caches are made its owner's alone,
+    /// and what an eviction a crash cut short left is removed.
     ///
     /// # Errors
     ///
     /// [`NodeError::Running`] if another daemon holds the folder; [`NodeError::Io`] if the
-    /// disk fails.
+    /// disk fails, or a folder can't be made private.
     pub async fn open(env: E, dir: &Path, options: NodeOptions) -> Result<Self, NodeError> {
+        let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+        env.blocking(move || {
+            let cache = at.join(CACHE_DIR);
+            fs.create_dir_all(&cache)?;
+            fs.make_dir_private(&at)?;
+            fs.make_dir_private(&cache)
+        })
+        .await
+        .map_err(io_error(format!(
+            "making {} its owner's alone",
+            dir.display()
+        )))?;
         let (fs, at) = (env.fs().clone(), dir.to_path_buf());
         let lock = env
             .blocking(move || {
-                fs.create_dir_all(&at.join(CACHE_DIR))?;
+                let cache = at.join(CACHE_DIR);
                 let lock = fs.try_lock(&at.join(LOCK_FILE), LockKind::Exclusive)?;
                 if lock.is_some() {
                     // A daemon that died left its file, which names a port nothing serves: once
@@ -207,9 +254,15 @@ impl<E: Env> Node<E> {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         Err(error) => return Err(error),
                     }
-                    if let Err(error) = place::remove_old_caches(&fs, &at.join(CACHE_DIR)) {
+                    if let Err(error) = place::remove_old_caches(&fs, &cache) {
                         tracing::warn!(%error, "a cache of an older daemon was not removed");
                     }
+                    place::tidy(&fs, &cache).map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("making the caches their owner's alone: {error}"),
+                        )
+                    })?;
                 }
                 Ok(lock)
             })
@@ -222,7 +275,7 @@ impl<E: Env> Node<E> {
         };
         let secret = Secret::generate(&env).map_err(io_error("making a secret"))?;
         let shared = Arc::new(Shared {
-            origins: Origins::new(env.clone(), dir),
+            origins: Origins::new(env.clone(), dir, options.cache_limit),
             env,
             secret,
             trust: trust::Trust::new(options.trust),
@@ -243,7 +296,8 @@ impl<E: Env> Node<E> {
 
     /// Serves on `listener`, on the loopback, until `stop` resolves: writes where it listens
     /// and its secret in its folder's [`DAEMON_FILE`] first, which it removes once stopped.
-    /// At its stop, it ends its watches, lets the calls under way end, and closes its caches.
+    /// Keeps its caches under their bound meanwhile. At its stop, it ends its watches, lets
+    /// the calls under way end, and closes its caches.
     ///
     /// # Errors
     ///
@@ -260,6 +314,7 @@ impl<E: Env> Node<E> {
         let found = Found {
             port,
             secret: self.shared.secret.clone(),
+            limit: Some(self.shared.origins.room.limit),
         };
         place::write(&self.shared.env, &self.dir, &found)
             .await
@@ -268,6 +323,7 @@ impl<E: Env> Node<E> {
                 self.dir.join(DAEMON_FILE).display()
             )))?;
         tracing::info!(port, dir = %self.dir.display(), "the daemon serves");
+        let janitor = tokio::spawn(room::janitor(Arc::clone(&self.shared)));
         let options = ServiceOptions::default().with_interceptor(Arc::new(gate::Gate {
             shared: Arc::clone(&self.shared),
         }));
@@ -287,6 +343,8 @@ impl<E: Env> Node<E> {
             origins.stop_watches();
         })
         .await;
+        // No eviction runs as the caches close.
+        let _ = janitor.await;
         let removed = place::remove(&self.shared.env, &self.dir).await;
         let closed = self.shared.origins.close().await;
         drop(self.lock);
@@ -319,6 +377,17 @@ impl<E: Env> fmt::Debug for NodeView<E> {
 }
 
 impl<E: Env> NodeView<E> {
+    /// What the caches took on the disk when the daemon last measured them: at its start,
+    /// then a moment after each write.
+    pub fn usage(&self) -> Usage {
+        self.shared.origins.room.usage()
+    }
+
+    /// How many bytes the caches take on the disk at most.
+    pub fn cache_limit(&self) -> u64 {
+        self.shared.origins.room.limit
+    }
+
     /// The refs of the repository `repo` of the server of `origin`, as the daemon keeps
     /// them, if its watch of them is current.
     pub fn refs(&self, origin: &str, repo: &str) -> Option<Vec<(RefName, Ref)>> {
