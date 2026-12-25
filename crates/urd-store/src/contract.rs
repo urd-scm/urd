@@ -496,6 +496,14 @@ async fn namespaces_are_apart<B: ObjectBackend>(store: &B) -> Result<(), Violati
         "after a put with its frame in another region",
     )
     .await?;
+    let both = [framed.id, object.id];
+    for (ns, expected) in [
+        (public, [false, true]),
+        (&a, [false, true]),
+        (&b, [true, true]),
+    ] {
+        expect_many(store, ns, &both, &expected, "after a put in each namespace").await?;
+    }
     expect_absent(
         store,
         framed.id,
@@ -791,6 +799,41 @@ async fn objects_round_trip<B: ObjectBackend>(store: &B) -> Result<(), Violation
     for object in &objects {
         expect_found(store, object, "after every object was put").await?;
     }
+    // Many at once, as each: in another order, one twice, one never put.
+    let never = Object::new(first_type()?, b"never put".to_vec());
+    let mut ids: Vec<Hash> = objects.iter().rev().map(|object| object.id).collect();
+    ids.insert(ids.len() / 2, never.id);
+    if let Some(first) = objects.first() {
+        ids.push(first.id);
+    }
+    let expected: Vec<bool> = ids.iter().map(|id| *id != never.id).collect();
+    expect_many(
+        store,
+        Namespace::PUBLIC,
+        &ids,
+        &expected,
+        "after every object was put",
+    )
+    .await?;
+    expect_many(store, Namespace::PUBLIC, &[], &[], "with no id").await
+}
+
+/// Expects `has_many_in` to answer `expected` for `ids` in `ns`.
+async fn expect_many<B: ObjectBackend>(
+    store: &B,
+    ns: &Namespace,
+    ids: &[Hash],
+    expected: &[bool],
+    when: &str,
+) -> Result<(), Violation> {
+    let answer = store.has_many_in(ns, ids).await;
+    ensure!(
+        matches!(&answer, Ok(held) if held == expected),
+        Promise::Has,
+        "{when}: has of {} ids at once in {ns} answered {}, not {expected:?}",
+        ids.len(),
+        result(&answer, |held| format!("{held:?}"))
+    );
     Ok(())
 }
 
