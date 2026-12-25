@@ -157,7 +157,9 @@ fn damaged(path: &std::path::Path, why: &str) -> Failure {
 }
 
 /// `access` as the working copy keeps it: each region's id and folder, and what the user
-/// does with it, without its people.
+/// does with it, without its people or its state. A region that copies the history of its
+/// folder is read, written and left out as an active one is, so the working copy follows
+/// it as it would follow that one, and nothing more when the copy ends.
 pub fn kept(access: &RegionAccess) -> RegionAccess {
     let mut map = RegionMap::new();
     for region in access.map.regions() {
@@ -173,6 +175,11 @@ pub fn kept(access: &RegionAccess) -> RegionAccess {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use std::collections::BTreeSet;
+
+    use urd_engine::{CopyProgress, RegionState};
+    use urd_store::Namespace;
 
     use super::*;
 
@@ -210,5 +217,32 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_region_copying_its_history_is_kept_as_an_active_one() {
+        let id = |id: &str| RegionId::new(id).unwrap();
+        let mut copying = region("wiki", "wiki");
+        copying.state = RegionState::Copying(CopyProgress::default());
+        let of = |region: Region, reads: &[&str]| RegionAccess {
+            map: RegionMap::new().with(region),
+            reads: reads.iter().map(|text| id(text)).collect(),
+            writes: BTreeSet::new(),
+        };
+        // A reader reads it in its namespace; anyone else leaves its folder out; and once
+        // active, the working copy has nothing to follow.
+        let reader = kept(&of(copying.clone(), &["wiki"]));
+        assert_eq!(reader, kept(&of(region("wiki", "wiki"), &["wiki"])));
+        let guide = RepoPath::new("wiki/guide.md").unwrap();
+        assert_eq!(reader.namespace_of(&guide), Namespace::Region(id("wiki")));
+        assert!(reader.may_read_namespace(&Namespace::Region(id("wiki"))));
+        assert_eq!(reader.hidden().len(), 0);
+        let other = kept(&of(copying, &[]));
+        assert_eq!(
+            other.unread(&guide).map(|region| &region.id),
+            Some(&id("wiki"))
+        );
+        assert_eq!(other.hidden().len(), 1);
+        assert_eq!(parse(&text(&other)), Ok(other));
     }
 }

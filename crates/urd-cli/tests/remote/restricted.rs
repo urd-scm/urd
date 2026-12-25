@@ -444,3 +444,52 @@ fn a_change_the_server_refuses_to_one_who_no_longer_writes_the_region_is_denied(
         server.stop().await;
     });
 }
+
+#[test]
+fn a_region_set_over_a_folder_with_history_is_left_out_at_the_next_sync_of_who_does_not_read_it() {
+    on_loopback(|env, root, server| async move {
+        let people = with_secret(&env, &root, &server).await;
+        let url = server.url();
+        clone(&env, &root, &people.bob, &url, "bob").await;
+        let (a, b) = (root.join("alice"), root.join("bob"));
+        assert_eq!(listed(&env, &b).await, ["src/lib.rs"]);
+
+        // A region over `src`, which has history, that alice reads and writes: the server
+        // copies its history, and meanwhile it is read as an active region is.
+        let set = [
+            "region", "set", "code", "--folder", "src", "--write", "alice",
+        ];
+        ok(&env, &root.join("ada"), &people.ada, &set).await;
+
+        // Bob's next sync leaves it out, and shows nothing deleted; alice keeps it.
+        ok(&env, &b, &people.bob, &["sync"]).await;
+        assert_eq!(listed(&env, &b).await, Vec::<String>::new());
+        assert_eq!(ok(&env, &b, &people.bob, &["status"]).await, "no changes\n");
+        ok(&env, &a, &people.alice, &["sync"]).await;
+        assert_eq!(listed(&env, &a).await, ["secret/key.txt", "src/lib.rs"]);
+
+        // Bob commits elsewhere: the server's tree keeps `src` as it was.
+        write(&env, &b.join("notes.txt"), b"bob's notes\n").await;
+        ok(&env, &b, &people.bob, &["commit", "-m", "notes"]).await;
+        let (head, parent) = main_and_parent(&server).await;
+        let client = server.client();
+        let src = RepoPath::new("src").unwrap();
+        let now = client.entry(head, &src).await.unwrap();
+        assert!(matches!(now, Some(Entry::Dir { .. })), "{now:?}");
+        assert_eq!(now, client.entry(parent, &src).await.unwrap());
+
+        // Alice syncs it, and commits in `src`: its contents go to the region.
+        ok(&env, &a, &people.alice, &["sync"]).await;
+        write(&env, &a.join("src").join("lib.rs"), b"pub fn two() {}\n").await;
+        ok(&env, &a, &people.alice, &["commit", "-m", "two"]).await;
+        assert_eq!(
+            listed(&env, &a).await,
+            ["notes.txt", "secret/key.txt", "src/lib.rs"]
+        );
+        // Bob's sync takes nothing of it.
+        ok(&env, &b, &people.bob, &["sync"]).await;
+        assert_eq!(listed(&env, &b).await, ["notes.txt"]);
+        assert_eq!(ok(&env, &b, &people.bob, &["status"]).await, "no changes\n");
+        server.stop().await;
+    });
+}

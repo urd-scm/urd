@@ -626,6 +626,69 @@ fn a_fetch_asks_each_content_in_its_namespace_and_withholds_the_regions_not_read
 }
 
 #[test]
+fn a_fetch_through_a_region_copying_its_history_is_as_through_an_active_one() {
+    run(async {
+        let checked = Checked::start().await;
+        // `wiki` has history: a file, in public.
+        checked.engine.put_contents(vec![content(5)]).await.unwrap();
+        let changes = [(path("wiki/guide.md"), write(&content(5)))]
+            .into_iter()
+            .collect();
+        let (bytes, head) = encoded(&changeset(&[checked.head], changes, 1_767_225_600_001));
+        checked
+            .engine
+            .create_changesets(
+                &WorkspaceName::default_workspace(),
+                vec![bytes],
+                checked.version,
+            )
+            .await
+            .unwrap();
+        let root = checked.engine.root_tree(head).await.unwrap();
+        let guide = ContentId::of(&content(5)).hash();
+        let wiki = Region::new(id("wiki"), path("wiki")).reading(["ada"]);
+        let admin = checked.client("root", Op::Admin);
+        assert!(admin.set_region(&wiki).await.unwrap().state.is_copying());
+
+        for trees in [urd_rpc::Trees::Expand, urd_rpc::Trees::Levels] {
+            // Its reader is told so, and gets its file in its namespace, from where it is
+            // copied from: the wage of `pay`, which she doesn't read, is withheld.
+            let ada = checked.client("ada", Op::Read);
+            let access = ada.region_access().await.unwrap();
+            assert!(access.reads.contains(&id("wiki")), "{trees:?}");
+            assert!(access.hidden().iter().all(|region| region.id != id("wiki")));
+            let store = MemObjects::new();
+            let progress = urd_rpc::FetchProgress::default();
+            let fetched = ada
+                .objects()
+                .fetch_with_regions(root, &store, trees, &access, &progress)
+                .await
+                .unwrap();
+            assert_eq!((fetched.contents, fetched.withheld), (3, 1), "{trees:?}");
+            assert!(store.has_in(&ns("wiki"), guide).await.unwrap());
+            assert!(!store.has(guide).await.unwrap());
+
+            // Anyone else is told it is not theirs, leaves its folder out, and gets nothing
+            // of it: withheld, as the contents of an active region.
+            let bob = checked.client("bob", Op::Read);
+            let access = bob.region_access().await.unwrap();
+            assert!(!access.reads.contains(&id("wiki")), "{trees:?}");
+            assert!(access.hidden().iter().any(|region| region.id == id("wiki")));
+            let store = MemObjects::new();
+            let fetched = bob
+                .objects()
+                .fetch_with_regions(root, &store, trees, &access, &progress)
+                .await
+                .unwrap();
+            assert_eq!((fetched.contents, fetched.withheld), (1, 3), "{trees:?}");
+            assert!(!store.has(guide).await.unwrap());
+            assert!(!store.has_in(&ns("wiki"), guide).await.unwrap());
+        }
+        checked.server.stop().await;
+    });
+}
+
+#[test]
 fn the_contents_of_a_region_are_written_over_the_wire_by_its_writers_alone() {
     run(async {
         let checked = Checked::start().await;
