@@ -131,11 +131,7 @@ impl ObjectsClient {
             Trees::Levels => false,
             Trees::Auto => !store.has(root.hash()).await.map_err(ObjectsError::Store)?,
         };
-        let expanded = if expand {
-            fetch.expand(root).await?
-        } else {
-            false
-        };
+        let expanded = expand && fetch.expand(root).await?;
         if !expanded {
             fetch.levels(root).await?;
         }
