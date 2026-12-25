@@ -364,6 +364,31 @@ pub trait ObjectBackend: Clone + Send + Sync + 'static {
         async move { has?.await }
     }
 
+    /// Whether the store holds each of the objects named `ids` in the namespace `ns`, in
+    /// the order given: for each id what [`has_in`](Self::has_in) would answer, an id given
+    /// twice answered twice (promises 5 and 10).
+    ///
+    /// A store answers them together where it can: on a disk, in one read of its index for
+    /// many ids, where a call of each would make one read of each. The default asks
+    /// [`has_in`](Self::has_in) of one id after another.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`has_in`](Self::has_in).
+    fn has_many_in(
+        &self,
+        ns: &Namespace,
+        ids: &[Hash],
+    ) -> impl Future<Output = Result<Vec<bool>, StoreError>> + Send {
+        async move {
+            let mut held = Vec::with_capacity(ids.len());
+            for id in ids {
+                held.push(self.has_in(ns, *id).await?);
+            }
+            Ok(held)
+        }
+    }
+
     /// The regions whose namespaces hold something: an object, a record of the region
     /// ([`region_records_prefix`](crate::region_records_prefix)), or what a drop of the
     /// region stopped half way left. In the order of their ids, each once.
