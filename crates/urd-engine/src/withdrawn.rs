@@ -4,7 +4,10 @@
 //! A key `withdrawn/<id>` ([`withdrawn_key`]) names the region whose copy wrote it: from the
 //! moment that region is active, the public namespace holds no content `id` for any read.
 //! While it is copying, the key withdraws nothing. A repository that never withdrew anything
-//! has no such key, and each read checks that with one look at the first.
+//! has no such key, and each read checks that with one look at the first. A read of a few
+//! ids looks each up; a read of more ids than there are keys reads every key once.
+
+use std::collections::BTreeMap;
 
 use urd_derive::{ContentInfo, blob_content_in, content_info_in};
 use urd_env::Env;
@@ -40,26 +43,46 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         ids: &[ContentId],
         regions: Option<&RegionMap>,
     ) -> Result<Option<Vec<bool>>, Error> {
-        if !self.any_withdrawn().await? {
+        // As many keys as there are ids, and one more: when that is every key, as when few
+        // copies are withdrawn, each id is looked for among them, not looked up alone.
+        let first = self
+            .meta
+            .scan(
+                KeyRange::prefix(WITHDRAWN_PREFIX),
+                ids.len().saturating_add(1),
+            )
+            .await
+            .map_err(Error::meta)?
+            .value;
+        if first.is_empty() {
             return Ok(None);
         }
-        if ids.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
         let keys: Vec<Vec<u8>> = ids.iter().map(|&id| withdrawn_key(id)).collect();
-        let read = self
-            .meta
-            .get_many(keys.clone())
-            .await
-            .map_err(Error::meta)?;
+        let entries: Vec<Option<Vec<u8>>> = if first.len() <= ids.len() {
+            let every: BTreeMap<Vec<u8>, Vec<u8>> = first
+                .into_iter()
+                .map(|(key, entry)| (key, entry.value))
+                .collect();
+            keys.iter().map(|key| every.get(key).cloned()).collect()
+        } else {
+            let read = self
+                .meta
+                .get_many(keys.clone())
+                .await
+                .map_err(Error::meta)?;
+            read.value
+                .into_iter()
+                .map(|entry| entry.map(|entry| entry.value))
+                .collect()
+        };
         let mut read_regions = None;
         let mut flags = Vec::with_capacity(ids.len());
-        for (key, entry) in keys.iter().zip(read.value) {
-            let Some(entry) = entry else {
+        for (key, entry) in keys.iter().zip(entries) {
+            let Some(value) = entry else {
                 flags.push(false);
                 continue;
             };
-            let region = decode_withdrawn(key, &entry.value)?;
+            let region = decode_withdrawn(key, &value)?;
             let map = match (regions, &read_regions) {
                 (Some(map), _) | (None, Some(map)) => map,
                 (None, None) => read_regions.insert(self.read_regions().await?.0),
