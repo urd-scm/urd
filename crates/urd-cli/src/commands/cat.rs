@@ -5,6 +5,11 @@
 //! the content's id and size, and the bytes under exactly one of two keys: `text` when
 //! they are valid UTF-8, `base64` otherwise (the standard alphabet of RFC 4648, padded).
 //!
+//! A file in a region the user doesn't read is restricted: for a person, a line that says
+//! so, with its path, its size and its content's id; for a program, `restricted` is true,
+//! and the document holds neither `text` nor `base64`. The contents of a file in a region
+//! are read in the region.
+//!
 //! A path that the tree lacks is `no-such-path`; a directory, the top included, is
 //! `not-a-file`. A revision without `:PATH` is a usage failure. The file is read whole:
 //! it is at most the largest object a store holds.
@@ -20,7 +25,7 @@ use urd_types::tree::Entry;
 
 use crate::cli::CatArgs;
 use crate::commands::commit::short;
-use crate::commands::diff::content;
+use crate::commands::diff::{content_at, regions};
 use crate::commands::status::kind_word;
 use crate::context::Context;
 use crate::failure::{Details, Failure};
@@ -49,6 +54,10 @@ pub struct Cat {
     /// The bytes in base64, when they are not valid UTF-8.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base64: Option<String>,
+    /// Whether the file is in a region the user doesn't read: then neither `text` nor
+    /// `base64` is written. Written only when it is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restricted: bool,
     /// The bytes, for a person.
     #[serde(skip)]
     pub bytes: Vec<u8>,
@@ -60,6 +69,13 @@ impl Document for Cat {
 
 impl Answer for Cat {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        if self.restricted {
+            return writeln!(
+                out,
+                "{}: restricted, in a region you don't read ({} bytes, {})",
+                self.path, self.size, self.content
+            );
+        }
         out.write_all(&self.bytes)
     }
 }
@@ -130,8 +146,12 @@ pub async fn cat<A: RepoApi>(
             kind,
         }) => (content, size, kind),
     };
-    let bytes = content(api, location, path, content_id).await?;
+    let access = regions(api, location).await?;
+    let read = content_at(api, location, &access, path, content_id).await?;
+    let restricted = read.is_none();
+    let bytes = read.unwrap_or_default();
     let (text, base64) = match std::str::from_utf8(&bytes) {
+        _ if restricted => (None, None),
         Ok(text) => (Some(text.to_owned()), None),
         Err(_) => (None, Some(base64(&bytes))),
     };
@@ -143,6 +163,7 @@ pub async fn cat<A: RepoApi>(
         size,
         text,
         base64,
+        restricted,
         bytes,
     })
 }

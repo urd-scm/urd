@@ -10,9 +10,9 @@
 
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, FilesPage, Found, FoundMapped, HistoryPage, Listing,
-    LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, Region, RegionLogPage, RegionMap,
-    RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Workspace,
-    WorkspaceInfo, WorkspaceName, WorkspacesPage,
+    LogPage, NoGitTree, Oid, Ref, RefName, RefRules, RefsPage, Region, RegionAccess, RegionLogPage,
+    RegionMap, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage,
+    Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_store::{Namespace, RegionId};
 use urd_types::Hash;
@@ -210,6 +210,13 @@ impl<L: RepoApi, R: RepoApi> RepoApi for Api<L, R> {
         match self {
             Self::Local(api, _) => api.region(id).await,
             Self::Remote(api) => Box::pin(api.region(id)).await,
+        }
+    }
+
+    async fn region_access(&self) -> Result<RegionAccess, Error> {
+        match self {
+            Self::Local(api, _) => api.region_access().await,
+            Self::Remote(api) => Box::pin(api.region_access()).await,
         }
     }
 

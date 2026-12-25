@@ -18,12 +18,19 @@
 //! can't be tracked (a socket, a name that is not UTF-8, a file too large), ignore files
 //! that can't be applied, and directories that hold a repository of their own, which
 //! nothing leaves out. It exits with 0 whatever it finds.
+//!
+//! **Regions**: the folder of a region the user doesn't read is left out of the working copy
+//! (see [`access`](crate::access)), and of the head's tree the status compares it with:
+//! nothing of it is ever said removed. A file the user puts there is said added, and
+//! `restricted`; a change in a region the user doesn't write names the region, as a commit
+//! of it is refused.
 
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Serialize, Serializer};
+use urd_engine::RegionAccess;
 use urd_env::Env;
 use urd_types::changeset::FileKind;
 use urd_types::id::ChangesetId;
@@ -63,6 +70,14 @@ pub struct ChangeEntry {
     pub was: Option<StateEntry>,
     /// What the working copy holds at the path: `None` if the file was removed.
     pub now: Option<StateEntry>,
+    /// Whether the file is in a region the user doesn't read: what it holds is not shown,
+    /// and the user can't commit it. Written only when it is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restricted: bool,
+    /// Of a status: the region the file is in that the user doesn't write, if any, which a
+    /// commit of the change is refused for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 /// What a file holds, as a document writes it.
@@ -137,33 +152,35 @@ pub async fn run<E: Env>(context: &mut Context<E>) -> Result<Status, Failure> {
         context.warn(warning);
     }
     let scanned = scanned?;
-    Ok(answer(
-        scanned.workspace.head,
-        &scanned.status,
-        &location,
-        context.cwd(),
-    ))
+    Ok(answer(&scanned, &location, context.cwd()))
 }
 
-/// The answer of a status against `head` that found `status`, in the working copy at
-/// `location`, for a call in `cwd`.
-pub(crate) fn answer(
-    head: Option<ChangesetId>,
-    status: &urd_wc::Status,
-    location: &Location,
-    cwd: &Path,
-) -> Status {
+/// The answer of the status `scanned`, in the working copy at `location`, for a call in
+/// `cwd`.
+pub(crate) fn answer(scanned: &repo::Scanned, location: &Location, cwd: &Path) -> Status {
+    let status = &scanned.status;
+    let entries: Vec<ChangeEntry> = status
+        .changes
+        .iter()
+        .map(|change| in_regions(change_entry(change), change.path(), &scanned.access))
+        .collect();
     let mut lines: Vec<String> = status
         .changes
         .iter()
-        .map(|change| {
+        .zip(&entries)
+        .map(|(change, entry)| {
             let letter = match change {
                 Change::Added { .. } => 'A',
                 Change::Modified { .. } => 'M',
                 Change::Removed { .. } => 'D',
             };
             let path = for_person(cwd, &system_path(&location.top, change.path()));
-            format!("{letter}  {}\n", path.display())
+            let region = match (&entry.region, entry.restricted) {
+                (Some(region), true) => format!("  (restricted: region {region}, not read)"),
+                (Some(region), false) => format!("  (region {region}, not written)"),
+                (None, _) => String::new(),
+            };
+            format!("{letter}  {}{region}\n", path.display())
         })
         .collect();
     lines.extend(
@@ -178,11 +195,25 @@ pub(crate) fn answer(
         lines.concat()
     };
     Status {
-        head,
-        changes: status.changes.iter().map(change_entry).collect(),
+        head: scanned.workspace.head,
+        changes: entries,
         problems: status.problems.iter().map(problem_entry).collect(),
         text,
     }
+}
+
+/// `entry`, of the file at `path`, with what the regions `access` say of it: whether the
+/// user reads it, and the region it is in that the user doesn't write.
+pub(crate) fn in_regions(
+    mut entry: ChangeEntry,
+    path: &RepoPath,
+    access: &RegionAccess,
+) -> ChangeEntry {
+    if !access.is_empty() {
+        entry.restricted = access.unread(path).is_some();
+        entry.region = access.unwritten(path).map(|region| region.id.to_string());
+    }
+    entry
 }
 
 /// The path on the system of `path`, in the working copy whose top is `top`: joined name by
@@ -220,6 +251,8 @@ pub(crate) fn change_entry(change: &Change) -> ChangeEntry {
         change: word,
         was: change.was().map(state_entry),
         now: change.now().map(state_entry),
+        restricted: false,
+        region: None,
     }
 }
 

@@ -7,6 +7,12 @@
 //! remote repository is that checkout, read from `.urd/wc/checkout` and never from the
 //! server, so that a status asks the server nothing.
 //!
+//! **The regions** the working copy knows, with which of them the user reads and writes, are
+//! its own too: what the server said at the last clone, sync or switch, read from
+//! `.urd/wc/regions` ([`crate::access`]), and given for [`RepoApi::region_access`]. A fetch
+//! asks for the contents of the regions the user reads, each in its region, and is given
+//! the others' withheld. The calls that list and change the regions ask the server.
+//!
 //! A commit of a working copy that follows a workspace creates its changeset on the
 //! workspace, on the server, on the condition that the workspace is at the version the
 //! checkout holds; the checkout then takes the workspace's new version. Where another
@@ -35,9 +41,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use urd_engine::{
     ChangesPage, ContentInfo, Created, Error, Failure as EngineFailure, FilesPage, Found,
     FoundMapped, HistoryPage, Listing, LogPage, MAX_LISTING, Moves, NoGitTree, Oid, Ref, RefName,
-    RefRules, RefsPage, Region, RegionLogPage, RegionMap, RepoApi, SourceId, SourceIdPrefix,
-    SourceName, Tag, TagChangesetsPage, TagsPage, Transport, TransportKind, Workspace,
-    WorkspaceInfo, WorkspaceName, WorkspacesPage,
+    RefRules, RefsPage, Region, RegionAccess, RegionLogPage, RegionMap, RepoApi, SourceId,
+    SourceIdPrefix, SourceName, Tag, TagChangesetsPage, TagsPage, Transport, TransportKind,
+    Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
 use urd_env::Env;
 use urd_local::Local;
@@ -99,6 +105,8 @@ struct Inner<E: Env> {
     node: Option<Route>,
     cache: Local<E>,
     checkout: Mutex<Checkout>,
+    /// The regions the working copy knows.
+    regions: Mutex<RegionAccess>,
     fetched: Mutex<Fetched>,
     notes: Mutex<Vec<String>>,
 }
@@ -175,6 +183,7 @@ impl<E: Env> Remote<E> {
                 node,
                 cache,
                 checkout: Mutex::new(checkout),
+                regions: Mutex::new(RegionAccess::default()),
                 fetched: Mutex::new(Fetched::default()),
                 notes: Mutex::new(Vec::new()),
             }),
@@ -224,12 +233,15 @@ impl<E: Env> Remote<E> {
     /// # Errors
     ///
     /// The fetch's, from the server.
+    /// The contents are asked for as the regions the working copy knows say: those of a
+    /// region the user reads in their region, the others not at all.
     pub async fn fetch(&self, root: TreeId, progress: &FetchProgress) -> Result<(), ObjectsError> {
         let cache = &self.inner.cache;
+        let regions = self.regions();
         if let Some(route) = self.route() {
             match route
                 .objects
-                .fetch_with_progress(root, cache, Trees::Auto, progress)
+                .fetch_with_regions(root, cache, Trees::Auto, &regions, progress)
                 .await
             {
                 Err(error) if route.failed_objects(&error) => {}
@@ -238,7 +250,7 @@ impl<E: Env> Remote<E> {
         }
         self.inner
             .objects
-            .fetch_with_progress(root, cache, Trees::Auto, progress)
+            .fetch_with_regions(root, cache, Trees::Auto, &regions, progress)
             .await
             .map(drop)
     }
@@ -267,6 +279,27 @@ impl<E: Env> Remote<E> {
     pub async fn set_checkout(&self, checkout: Checkout) -> Result<(), crate::failure::Failure> {
         checkout::write(&self.inner.env, &self.inner.location, &checkout).await?;
         *lock(&self.inner.checkout) = checkout;
+        Ok(())
+    }
+
+    /// The regions the working copy knows, as they are now.
+    pub fn regions(&self) -> RegionAccess {
+        lock(&self.inner.regions).clone()
+    }
+
+    /// Holds `regions` as the regions the working copy knows, read from its file.
+    pub fn hold_regions(&self, regions: RegionAccess) {
+        *lock(&self.inner.regions) = regions;
+    }
+
+    /// Writes `regions` as the regions the working copy knows, durably, and holds them.
+    ///
+    /// # Errors
+    ///
+    /// `io` if the disk fails: then the regions are as they were.
+    pub async fn set_regions(&self, regions: RegionAccess) -> Result<(), crate::failure::Failure> {
+        crate::access::write(&self.inner.env, &self.inner.location, &regions).await?;
+        self.hold_regions(regions);
         Ok(())
     }
 
@@ -741,6 +774,10 @@ impl<E: Env> RepoApi for Remote<E> {
 
     async fn region(&self, id: &RegionId) -> Result<Option<Region>, Error> {
         self.inner.client.region(id).await
+    }
+
+    fn region_access(&self) -> impl Future<Output = Result<RegionAccess, Error>> + Send {
+        std::future::ready(Ok(self.regions()))
     }
 
     async fn set_region(&self, region: &Region) -> Result<Region, Error> {

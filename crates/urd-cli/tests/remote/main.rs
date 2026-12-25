@@ -19,6 +19,7 @@ mod links;
 mod node;
 mod node_speed;
 mod regions;
+mod restricted;
 mod same;
 mod server;
 mod speed;

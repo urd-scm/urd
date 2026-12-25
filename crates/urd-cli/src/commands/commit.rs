@@ -11,13 +11,16 @@
 //!    work.
 //! 3. **The status**, as `urd status` takes it (see [`repo::scan`]), with the head of the
 //!    workspace and its version.
-//! 4. A problem in it is `problems`, which lists them; no change is `nothing-to-commit`.
+//! 4. A problem in it is `problems`, which lists them; no change is `nothing-to-commit`. A
+//!    change in a region the user doesn't write, as the regions the status went by say, is
+//!    `denied`, naming the region: nothing is sent, and the file stays as it is.
 //! 5. **The contents** of the added and modified files, in the order of paths: the engine
 //!    is asked which it lacks, and those are read and checked against what the status said
 //!    ([`read_verified`]), then sent, in calls within the engine's bounds. One call of
 //!    contents at most is in memory. A content the engine holds is not read, nor one read
 //!    already for another path. A file that is no longer what the status said is
-//!    `changed-during-read`: run the command again.
+//!    `changed-during-read`: run the command again. The contents of a file in a region go
+//!    to the region's namespace, those of the public paths first.
 //! 6. **The changeset**: the head as its parent, if there is one; the file changes, a
 //!    deletion for a removed file, sent first as nodes if their list is too long to be
 //!    inline; the identity as author, the time of the environment's clock with the offset
@@ -44,8 +47,11 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use serde::{Serialize, Serializer};
-use urd_engine::{Error, MAX_CALL_BYTES, MAX_ITEMS, RepoApi, Workspace, WorkspaceName};
+use urd_engine::{
+    Error, MAX_CALL_BYTES, MAX_ITEMS, RegionAccess, RepoApi, Workspace, WorkspaceName,
+};
 use urd_env::Env;
+use urd_store::Namespace;
 use urd_types::changeset::{
     BuiltFileChanges, Changeset, FileChange, FileChangesBuilder, Person, Timestamp,
 };
@@ -261,15 +267,19 @@ pub async fn commit<E: Env, A: RepoApi>(
 ) -> Result<Commit, Failure> {
     let scanned = repo::scan(env, api, location, rules, warnings).await?;
     let Workspace { head, version } = scanned.workspace;
-    let status = scanned.status;
+    let (status, access) = (scanned.status, scanned.access);
     if !status.problems.is_empty() {
         return Err(problems(&status, location, cwd));
     }
     if status.changes.is_empty() {
         return Err(nothing_to_commit(head));
     }
+    if let Some(refused) = not_written(&status.changes, &access) {
+        return Err(refused);
+    }
     let links = rules.makes_links();
-    put_contents(env, api, location, cwd, &status.changes, links).await?;
+    let changes = (status.changes.as_slice(), &access);
+    put_contents(env, api, location, cwd, changes, links).await?;
 
     let parents: Vec<ChangesetId> = head.into_iter().collect();
     let mut nodes = Vec::new();
@@ -381,36 +391,112 @@ fn change_id<E: Env>(env: &E) -> Result<ChangeId, Failure> {
     Ok(ChangeId::from_bytes(bytes))
 }
 
-/// Sends the contents of `changes` that the engine lacks, each once, in the order of
-/// paths: see step 5 of the [module documentation](self). `links` says whether the system
-/// makes links in the working copy, as for its status.
+/// The refusal of the first of `changes` in a region the user doesn't write, as `access`
+/// says, if any: `denied`, naming the region.
+fn not_written(changes: &[Change], access: &RegionAccess) -> Option<Failure> {
+    if access.is_empty() {
+        return None;
+    }
+    changes.iter().find_map(|change| {
+        let path = change.path();
+        let unwritten = access.unwritten(path)?;
+        let (region, message, detail) = match access.unread(path) {
+            Some(unread) => (
+                &unread.id,
+                format!(
+                    "`{path}` is in region {}, whose files you don't read: it can't be committed",
+                    unread.id
+                ),
+                format!("not of the readers of the region {}", unread.id),
+            ),
+            None => (
+                &unwritten.id,
+                format!(
+                    "`{path}` is written only by the writers of region {}, and you are not one: \
+                     it can't be committed",
+                    unwritten.id
+                ),
+                format!("not of the writers of the region {}", unwritten.id),
+            ),
+        };
+        Some(Failure::new(
+            message,
+            Some(format!(
+                "nothing was sent, and the file is as it was; `urd region show {region}` names \
+                 the region's people, whom an admin of the repository changes"
+            )),
+            Details::Denied { detail },
+        ))
+    })
+}
+
+/// Sends the contents of `changes` that the engine lacks, each once in each namespace, in
+/// the order of paths, the public namespace first, then each region's, in the order of
+/// their ids: see step 5 of the [module documentation](self). The regions say where each
+/// path's contents go. `links` says whether the system makes links in the working copy,
+/// as for its status.
 async fn put_contents<E: Env, A: RepoApi>(
     env: &E,
     api: &A,
     location: &Location,
     cwd: &Path,
-    changes: &[Change],
+    (changes, access): (&[Change], &RegionAccess),
     links: bool,
 ) -> Result<(), Failure> {
     let mut seen = BTreeSet::new();
-    let wanted: Vec<(&RepoPath, &FileState)> = changes
+    let mut wanted: Vec<(Namespace, &RepoPath, &FileState)> = changes
         .iter()
-        .filter_map(|change| Some((change.path(), change.now()?)))
-        .filter(|(_, now)| seen.insert(now.content))
+        .filter_map(|change| {
+            let now = change.now()?;
+            let ns = if access.is_empty() {
+                Namespace::Public
+            } else {
+                access.namespace_of(change.path())
+            };
+            Some((ns, change.path(), now))
+        })
+        .filter(|(ns, _, now)| seen.insert((ns.clone(), now.content)))
         .collect();
+    // Stable: each namespace's in the order of paths.
+    wanted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut start = 0;
+    while start < wanted.len() {
+        let ns = &wanted[start].0;
+        let end = start + wanted[start..].partition_point(|(other, _, _)| other == ns);
+        let files: Vec<(&RepoPath, &FileState)> = wanted[start..end]
+            .iter()
+            .map(|&(_, path, now)| (path, now))
+            .collect();
+        put_in(env, api, (location, cwd), ns, &files, links).await?;
+        start = end;
+    }
+    Ok(())
+}
+
+/// Sends the contents of `files` that the engine lacks in the namespace `ns`, as
+/// [`put_contents`] does.
+async fn put_in<E: Env, A: RepoApi>(
+    env: &E,
+    api: &A,
+    (location, cwd): (&Location, &Path),
+    ns: &Namespace,
+    files: &[(&RepoPath, &FileState)],
+    links: bool,
+) -> Result<(), Failure> {
     let (mut contents, mut cut) = (Vec::new(), Cut::default());
-    for chunk in wanted.chunks(MAX_ITEMS) {
+    for chunk in files.chunks(MAX_ITEMS) {
         let ids: Vec<ContentId> = chunk.iter().map(|(_, now)| now.content).collect();
-        let held = api
-            .has_contents(&ids)
-            .await
-            .map_err(|error| engine_failure(&error, location))?;
+        let held = match ns {
+            Namespace::Public => api.has_contents(&ids).await,
+            ns @ Namespace::Region(_) => api.has_contents_in(ns, &ids).await,
+        }
+        .map_err(|error| engine_failure(&error, location))?;
         for (&(path, now), held) in chunk.iter().zip(held) {
             if held {
                 continue;
             }
             if cut.starts_call(now.size) {
-                send_contents(api, location, std::mem::take(&mut contents)).await?;
+                send_contents(api, location, ns, std::mem::take(&mut contents)).await?;
             }
             let bytes = read_verified(env, &location.top, path, now, links)
                 .await
@@ -419,7 +505,7 @@ async fn put_contents<E: Env, A: RepoApi>(
         }
     }
     if !contents.is_empty() {
-        send_contents(api, location, contents).await?;
+        send_contents(api, location, ns, contents).await?;
     }
     Ok(())
 }
@@ -427,11 +513,14 @@ async fn put_contents<E: Env, A: RepoApi>(
 async fn send_contents<A: RepoApi>(
     api: &A,
     location: &Location,
+    ns: &Namespace,
     contents: Vec<Vec<u8>>,
 ) -> Result<(), Failure> {
-    api.put_contents(contents)
-        .await
-        .map_err(|error| engine_failure(&error, location))?;
+    match ns {
+        Namespace::Public => api.put_contents(contents).await,
+        ns @ Namespace::Region(_) => api.put_contents_in(ns, contents).await,
+    }
+    .map_err(|error| engine_failure(&error, location))?;
     Ok(())
 }
 

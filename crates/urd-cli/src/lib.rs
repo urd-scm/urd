@@ -293,6 +293,7 @@ use std::path::PathBuf;
 use clap::error::ErrorKind;
 use urd_env::Env;
 
+pub mod access;
 pub mod api;
 pub mod changeset;
 pub mod checkout;
@@ -301,6 +302,7 @@ pub mod commands;
 pub mod config;
 pub mod context;
 pub mod failure;
+pub mod follow;
 pub mod git;
 pub mod materialize;
 pub mod names;

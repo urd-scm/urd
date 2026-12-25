@@ -13,6 +13,11 @@
 //! with its history, and is not written again; of what would be written, a repository that
 //! holds objects is asked which it has.
 //!
+//! **Regions**: git's ids cover every file, so the export reads the contents of every
+//! region, each in its region. A user who doesn't read every region is refused before
+//! anything is written, `denied`, naming those the user doesn't read; the regions are asked
+//! of the server, for a repository on one.
+//!
 //! **Each tree is checked** against git's tree of its changeset before git is given a byte:
 //! one that differs fails the command, `export-failed`, and the repository is as it was. The
 //! objects go to git as a pack, which `git index-pack` checks and keeps; then the refs and
@@ -35,6 +40,7 @@ use urd_engine::RepoApi;
 use urd_env::{Env, Fs as _};
 use urd_import::export::exact::{GitReport, GitTarget, Missing, Objects, to_git};
 use urd_import::export::{CommitReport, ExportError};
+use urd_store::RegionId;
 
 use crate::cli::ExportGitArgs;
 use crate::commands::commit::short;
@@ -343,14 +349,23 @@ pub async fn run<E: Env>(
         let (fs, path) = (env.fs().clone(), path.clone());
         env.blocking(move || fs.metadata(&path)).await.is_ok()
     };
-    let target = GitTarget::new(&path).with_source(source);
+    let opened = repo::open_api(context, &location, repo::Access::Reading).await?;
+    let regions = match every_region(&opened, &location).await {
+        Ok(regions) => regions,
+        Err(failure) => {
+            opened.close(context).await;
+            return Err(failure);
+        }
+    };
+    let target = GitTarget::new(&path)
+        .with_source(source)
+        .with_regions(regions);
     let how = How {
         location: &location,
         chosen: &chosen,
         given: &args.path,
         target: &target,
     };
-    let opened = repo::open_api(context, &location, repo::Access::Reading).await?;
     let first = how.attempt(&env, &opened.engine).await;
     opened.close(context).await;
     let (report, first) = match first {
@@ -387,6 +402,46 @@ pub async fn run<E: Env>(
         Ok(done) => done,
     };
     Ok(answer(&path, &args.path, !existed, &report, first))
+}
+
+/// The regions of the repository of `opened`, at `location`, each of which the export reads:
+/// asked of the server, for a repository on one.
+///
+/// # Errors
+///
+/// `denied` if the user doesn't read one of them, naming those; the failures of the
+/// repository.
+async fn every_region<E: Env, M: urd_meta::MetaBackend>(
+    opened: &repo::Opened<E, M>,
+    location: &Location,
+) -> Result<Vec<RegionId>, Failure> {
+    let access = match opened.remote() {
+        Some(remote) => remote.client().region_access().await,
+        None => opened.engine.region_access().await,
+    }
+    .map_err(|error| repo::engine_failure(&error, location))?;
+    let regions = access.map.regions();
+    let unread: Vec<String> = regions
+        .iter()
+        .filter(|region| !access.reads.contains(&region.id))
+        .map(|region| format!("{} ({})", region.id, region.folder))
+        .collect();
+    if !unread.is_empty() {
+        return Err(Failure::new(
+            format!(
+                "an export to git holds every file, and you don't read the regions {}",
+                unread.join(", ")
+            ),
+            Some("nothing was written; a reader of every region exports the repository".to_owned()),
+            Details::Denied {
+                detail: format!("not of the readers of the regions {}", unread.join(", ")),
+            },
+        ));
+    }
+    Ok(regions
+        .into_iter()
+        .map(|region| region.id.clone())
+        .collect())
 }
 
 /// The failure of an attempt that stopped: nothing is written to standard output here, so
