@@ -10,6 +10,7 @@ use urd_engine::{
     Ref, RefName, RefRules, RefsPage, RepoApi, SourceId, SourceIdPrefix, SourceName, Tag,
     TagChangesetsPage, TagsPage, Workspace, WorkspaceInfo, WorkspaceName, WorkspacesPage,
 };
+use urd_store::Namespace;
 use urd_types::Hash;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, FileChangeListId, IdPrefix, TreeId};
@@ -88,6 +89,44 @@ impl RepoApi for Fails {
         self.fail().await
     }
     async fn contents_of_git_blobs(&self, _: &[Oid]) -> Result<Vec<Option<ContentId>>, Error> {
+        self.fail().await
+    }
+    // The calls in a namespace fail as the others, whatever the namespace.
+    async fn has_contents_in(&self, _: &Namespace, _: &[ContentId]) -> Result<Vec<bool>, Error> {
+        self.fail().await
+    }
+    async fn put_contents_in(
+        &self,
+        _: &Namespace,
+        _: Vec<Vec<u8>>,
+    ) -> Result<Vec<ContentId>, Error> {
+        self.fail().await
+    }
+    async fn put_framed_contents_in(
+        &self,
+        _: &Namespace,
+        _: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<ContentId>, Error> {
+        self.fail().await
+    }
+    async fn read_content_in(&self, _: &Namespace, _: ContentId) -> Result<Option<Vec<u8>>, Error> {
+        self.fail().await
+    }
+    async fn content_infos_in(
+        &self,
+        _: &Namespace,
+        _: &[ContentId],
+    ) -> Result<Vec<Option<ContentInfo>>, Error> {
+        self.fail().await
+    }
+    async fn contents_of_git_blobs_in(
+        &self,
+        _: &Namespace,
+        _: &[Oid],
+    ) -> Result<Vec<Option<ContentId>>, Error> {
+        self.fail().await
+    }
+    async fn region_access(&self) -> Result<urd_engine::RegionAccess, Error> {
         self.fail().await
     }
     async fn workspace(&self, _: &WorkspaceName) -> Result<Option<Workspace>, Error> {

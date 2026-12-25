@@ -186,6 +186,27 @@ pub struct Region {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub writers: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    /// In an answer of `List`: whether the caller reads its files' contents, as a reader of
+    /// it and of every region whose folder holds its folder, by the server's rules for the
+    /// user of the caller's token. False elsewhere, and ignored in a request.
+    ///
+    /// Field 5: `reads`
+    #[serde(
+        rename = "reads",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub reads: bool,
+    /// In an answer of `List`: whether the caller writes its files, as a writer of it and of
+    /// every region whose folder holds its folder. False elsewhere, and ignored in a request.
+    ///
+    /// Field 6: `writes`
+    #[serde(
+        rename = "writes",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub writes: bool,
     /// Where it is in its life. The server keeps it: a request's is not looked at.
     ///
     /// Field 10: `state`
@@ -215,6 +236,8 @@ impl ::core::fmt::Debug for Region {
             .field("folder", &self.folder)
             .field("readers", &self.readers)
             .field("writers", &self.writers)
+            .field("reads", &self.reads)
+            .field("writes", &self.writes)
             .field("state", &self.state)
             .field("progress", &self.progress)
             .finish()
@@ -259,6 +282,12 @@ impl ::buffa::Message for Region {
         for v in &self.writers {
             size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
         }
+        if self.reads {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.writes {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         {
             let val = self.state.to_i32();
             if val != 0 {
@@ -294,6 +323,12 @@ impl ::buffa::Message for Region {
         }
         for v in &self.writers {
             ::buffa::types::put_string_field(4u32, v, buf);
+        }
+        if self.reads {
+            ::buffa::types::put_bool_field(5u32, self.reads, buf);
+        }
+        if self.writes {
+            ::buffa::types::put_bool_field(6u32, self.writes, buf);
         }
         {
             let val = self.state.to_i32();
@@ -358,6 +393,20 @@ impl ::buffa::Message for Region {
                 )?;
                 self.writers.push(__elem);
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.reads = ::buffa::types::decode_bool(buf)?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.writes = ::buffa::types::decode_bool(buf)?;
+            }
             10u32 => {
                 ::buffa::encoding::check_wire_type(
                     tag,
@@ -390,6 +439,8 @@ impl ::buffa::Message for Region {
         self.folder.clear();
         self.readers.clear();
         self.writers.clear();
+        self.reads = false;
+        self.writes = false;
         self.state = ::buffa::EnumValue::from(0);
         self.progress = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
@@ -2332,6 +2383,17 @@ pub mod __buffa {
             ///
             /// Field 4: `writers`
             pub writers: ::buffa::RepeatedView<'a, &'a str>,
+            /// In an answer of `List`: whether the caller reads its files' contents, as a reader of
+            /// it and of every region whose folder holds its folder, by the server's rules for the
+            /// user of the caller's token. False elsewhere, and ignored in a request.
+            ///
+            /// Field 5: `reads`
+            pub reads: bool,
+            /// In an answer of `List`: whether the caller writes its files, as a writer of it and of
+            /// every region whose folder holds its folder. False elsewhere, and ignored in a request.
+            ///
+            /// Field 6: `writes`
+            pub writes: bool,
             /// Where it is in its life. The server keeps it: a request's is not looked at.
             ///
             /// Field 10: `state`
@@ -2394,6 +2456,20 @@ pub mod __buffa {
                             ::buffa::encoding::WireType::LengthDelimited,
                         )?;
                         view.folder = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.reads = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.writes = ::buffa::types::decode_bool(&mut cur)?;
                     }
                     10u32 => {
                         ::buffa::encoding::check_wire_type(
@@ -2478,6 +2554,8 @@ pub mod __buffa {
                     folder: self.folder.to_string(),
                     readers: self.readers.iter().map(|s| s.to_string()).collect(),
                     writers: self.writers.iter().map(|s| s.to_string()).collect(),
+                    reads: self.reads,
+                    writes: self.writes,
                     state: self.state,
                     progress: match self.progress.as_option() {
                         Some(v) => {
@@ -2516,6 +2594,12 @@ pub mod __buffa {
                 for v in &self.writers {
                     size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
                 }
+                if self.reads {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                if self.writes {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
                 {
                     let val = self.state.to_i32();
                     if val != 0 {
@@ -2552,6 +2636,12 @@ pub mod __buffa {
                 }
                 for v in &self.writers {
                     ::buffa::types::put_string_field(4u32, v, buf);
+                }
+                if self.reads {
+                    ::buffa::types::put_bool_field(5u32, self.reads, buf);
+                }
+                if self.writes {
+                    ::buffa::types::put_bool_field(6u32, self.writes, buf);
                 }
                 {
                     let val = self.state.to_i32();
@@ -2599,6 +2689,12 @@ pub mod __buffa {
                 }
                 if !self.writers.is_empty() {
                     __map.serialize_entry("writers", &*self.writers)?;
+                }
+                if self.reads {
+                    __map.serialize_entry("reads", &self.reads)?;
+                }
+                if self.writes {
+                    __map.serialize_entry("writes", &self.writes)?;
                 }
                 if !::buffa::json_helpers::skip_if::is_default_enum_value(&self.state) {
                     __map.serialize_entry("state", &self.state)?;
@@ -2729,6 +2825,23 @@ pub mod __buffa {
             #[must_use]
             pub fn writers(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
                 &self.0.reborrow().writers
+            }
+            /// In an answer of `List`: whether the caller reads its files' contents, as a reader of
+            /// it and of every region whose folder holds its folder, by the server's rules for the
+            /// user of the caller's token. False elsewhere, and ignored in a request.
+            ///
+            /// Field 5: `reads`
+            #[must_use]
+            pub fn reads(&self) -> bool {
+                self.0.reborrow().reads
+            }
+            /// In an answer of `List`: whether the caller writes its files, as a writer of it and of
+            /// every region whose folder holds its folder. False elsewhere, and ignored in a request.
+            ///
+            /// Field 6: `writes`
+            #[must_use]
+            pub fn writes(&self) -> bool {
+                self.0.reborrow().writes
             }
             /// Where it is in its life. The server keeps it: a request's is not looked at.
             ///

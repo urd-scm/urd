@@ -946,6 +946,11 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         self.withdrawn_of(ids, None).await
     }
 
+    async fn region_access(&self) -> Result<crate::RegionAccess, Error> {
+        let (map, _) = self.read_regions().await?;
+        Ok(crate::RegionAccess::of(map, self.checked_user()))
+    }
+
     async fn set_region(&self, region: &Region) -> Result<Region, Error> {
         crate::region_ops::set(self, region).await
     }

@@ -28,7 +28,7 @@ use urd_engine::{
 use urd_env::{Env, Net, RealEnv};
 use urd_meta::MemMeta;
 use urd_rpc::{Guard, ObjectStore, ObjectsError, RemoteClient, Resolve, ServiceOptions};
-use urd_store::{MemObjects, Namespace, RegionId};
+use urd_store::{MemObjects, Namespace, ObjectBackend as _, RegionId};
 use urd_types::Hash;
 use urd_types::changeset::FileChange;
 use urd_types::frame::{self, Codec, Frame};
@@ -445,6 +445,40 @@ fn the_regions_are_managed_over_the_wire_by_an_admin_and_listed_by_any_reader() 
 }
 
 #[test]
+fn a_caller_is_told_by_the_server_which_regions_it_reads_and_writes() {
+    run(async {
+        let checked = Checked::start().await;
+        let ids = |regions: &[&str]| regions.iter().map(|text| id(text)).collect::<Vec<_>>();
+        let told = |user: &str, op: Op| {
+            let client = checked.client(user, op);
+            async move {
+                let access = client.region_access().await.unwrap();
+                (
+                    access.reads.iter().cloned().collect::<Vec<_>>(),
+                    access.writes.iter().cloned().collect::<Vec<_>>(),
+                    access.map,
+                )
+            }
+        };
+        // grace writes both; ada reads `hr` alone; paul writes `pay` but reads nothing of
+        // `hr` around it; an admin is no one to a region. The map is the same for all.
+        let (reads, writes, map) = told("grace", Op::Write).await;
+        assert_eq!((reads, writes), (ids(&["hr", "pay"]), ids(&["hr", "pay"])));
+        assert_eq!(map, checked.engine.regions().await.unwrap());
+        let (reads, writes, _) = told("ada", Op::Read).await;
+        assert_eq!((reads, writes), (ids(&["hr"]), ids(&[])));
+        let (reads, writes, _) = told("paul", Op::Write).await;
+        assert_eq!((reads, writes), (ids(&[]), ids(&[])));
+        let (reads, writes, _) = told("root", Op::Admin).await;
+        assert_eq!((reads, writes), (ids(&[]), ids(&[])));
+        // The plain list of the map says the same regions.
+        let reader = checked.client("bob", Op::Read);
+        assert_eq!(reader.regions().await.unwrap(), map);
+        checked.server.stop().await;
+    });
+}
+
+#[test]
 fn the_contents_of_a_region_are_read_over_the_wire_by_its_readers_alone() {
     run(async {
         let checked = Checked::start().await;
@@ -517,6 +551,76 @@ fn the_contents_of_a_region_are_read_over_the_wire_by_its_readers_alone() {
             [false, false]
         );
         assert_eq!(bob.objects().has(&[of("README")]).await.unwrap(), [true]);
+        checked.server.stop().await;
+    });
+}
+
+#[test]
+fn a_fetch_asks_each_content_in_its_namespace_and_withholds_the_regions_not_read() {
+    run(async {
+        let checked = Checked::start().await;
+        let (secret, wage, readme) = (
+            of("people/ada.txt"),
+            of("people/pay/2026.csv"),
+            of("README"),
+        );
+        for trees in [urd_rpc::Trees::Expand, urd_rpc::Trees::Levels] {
+            // ada reads `hr`, not `pay` inside it: the wage is withheld, not missing.
+            let ada = checked.client("ada", Op::Read);
+            let access = ada.region_access().await.unwrap();
+            let store = MemObjects::new();
+            let progress = urd_rpc::FetchProgress::default();
+            let fetched = ada
+                .objects()
+                .fetch_with_regions(checked.root, &store, trees, &access, &progress)
+                .await
+                .unwrap();
+            assert_eq!((fetched.contents, fetched.withheld), (2, 1), "{trees:?}");
+            assert!(store.has_in(&ns("hr"), secret).await.unwrap());
+            assert!(!store.has(secret).await.unwrap());
+            assert!(store.has(readme).await.unwrap());
+            assert!(!store.has_in(&ns("pay"), wage).await.unwrap());
+            assert!(!store.has(wage).await.unwrap());
+            // Again: nothing left to fetch.
+            let again = ada
+                .objects()
+                .fetch_with_regions(checked.root, &store, trees, &access, &progress)
+                .await
+                .unwrap();
+            assert_eq!((again.contents, again.withheld), (0, 1), "{trees:?}");
+
+            // grace reads both: every content, each in its namespace.
+            let grace = checked.client("grace", Op::Read);
+            let access = grace.region_access().await.unwrap();
+            let store = MemObjects::new();
+            let fetched = grace
+                .objects()
+                .fetch_with_regions(checked.root, &store, trees, &access, &progress)
+                .await
+                .unwrap();
+            assert_eq!((fetched.contents, fetched.withheld), (3, 0), "{trees:?}");
+            assert!(store.has_in(&ns("pay"), wage).await.unwrap());
+
+            // Told it reads a region the server says it does not, a fetch is denied.
+            let bob = checked.client("bob", Op::Read);
+            let mut claimed = bob.region_access().await.unwrap();
+            claimed.reads.insert(id("hr"));
+            let refused = bob
+                .objects()
+                .fetch_with_regions(checked.root, &MemObjects::new(), trees, &claimed, &progress)
+                .await;
+            assert_eq!(objects_refused(refused), not_reader("hr"));
+            // And a fetch that knows no region asks every content in public: those of the
+            // regions are missing there.
+            let plain = bob
+                .objects()
+                .fetch(checked.root, &MemObjects::new(), trees)
+                .await;
+            assert!(
+                matches!(&plain, Err(ObjectsError::Missing(ids)) if ids.len() == 2),
+                "{plain:?}"
+            );
+        }
         checked.server.stop().await;
     });
 }

@@ -6,9 +6,10 @@
 // `POST https://host/mono/urd.regions.v1.Regions/List`.
 //
 // The map of the regions is public: any reader of the repository lists them, and sees who
-// reads and writes each. Changing them, and reading their log, needs a token that
-// administers the repository; such a token reads and writes a region only if its user is in
-// it. A user is the `user` fact of a token.
+// reads and writes each, and whether the caller itself reads and writes each, which the
+// server tells so that a client never reads its own token. Changing them, and reading their
+// log, needs a token that administers the repository; such a token reads and writes a
+// region only if its user is in it. A user is the `user` fact of a token.
 //
 // A failed call carries a `urd.repo.v1.RepoError` as the detail of its error, as the calls
 // of `urd.repo.v1.Repo` do.
@@ -46,6 +47,13 @@ message Region {
   repeated string readers = 3;
   // Who writes its files, in increasing order.
   repeated string writers = 4;
+  // In an answer of `List`: whether the caller reads its files' contents, as a reader of
+  // it and of every region whose folder holds its folder, by the server's rules for the
+  // user of the caller's token. False elsewhere, and ignored in a request.
+  bool reads = 5;
+  // In an answer of `List`: whether the caller writes its files, as a writer of it and of
+  // every region whose folder holds its folder. False elsewhere, and ignored in a request.
+  bool writes = 6;
   // Where it is in its life. The server keeps it: a request's is not looked at.
   RegionState state = 10;
   // How far the copy of the history of its folder is, while it is copying; absent

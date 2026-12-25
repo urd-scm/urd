@@ -309,6 +309,10 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         self.noted(self.upstream.regions().await)
     }
 
+    async fn region_access(&self) -> Result<urd_engine::RegionAccess, Error> {
+        self.noted(self.upstream.region_access().await)
+    }
+
     async fn region(&self, id: &RegionId) -> Result<Option<Region>, Error> {
         self.noted(self.upstream.region(id).await)
     }
