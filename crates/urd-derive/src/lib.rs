@@ -368,7 +368,8 @@
 //!
 //! - every file of the changeset's tree, at its path: mode `100644` for a regular file,
 //!   `100755` for an executable one, `120000` for a link; its id the git blob id of its
-//!   contents ([`ContentInfo::git`]);
+//!   contents ([`ContentInfo::git`]), read in the public namespace, or for contents stored
+//!   in a region's namespace (a file of a region), in that region's;
 //! - every directory: mode `40000`, its id git's id of what it holds;
 //! - the entries the changeset keeps outside Urd's tree (see below), each at its path with
 //!   its mode as git wrote it and its id. A directory that holds only such entries (a folder

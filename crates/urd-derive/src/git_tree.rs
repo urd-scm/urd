@@ -9,7 +9,9 @@ use std::ops::Bound;
 
 use urd_git::oid::{Kind, Oid, oid};
 use urd_git::tree::{EntryKind, compare};
-use urd_store::{MAX_RECORDS_READ, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
+use urd_store::{
+    MAX_RECORDS_READ, Namespace, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch,
+};
 use urd_types::Hash;
 use urd_types::cbor::{self, Value};
 use urd_types::changeset::{Changeset, FileKind};
@@ -27,7 +29,7 @@ use crate::kept::{
 use crate::tree::fetch_error;
 use crate::{
     ContentError, ContentInfo, DeriveError, Derived, DerivedWith, RootTree, What, derive,
-    heal_info, info_key,
+    heal_info_in, info_key, info_key_in,
 };
 
 /// What the key of the record of git's id of a directory starts with: the 32 bytes of the
@@ -773,6 +775,12 @@ async fn frame<'k, B: ObjectBackend>(
 /// the one before. An info missing is healed, one at a time, in the order of the items.
 /// What was read, the cache learns.
 ///
+/// The contents of a file in a region are stored in the region's namespace, with their info
+/// (see the [crate documentation](crate#what-a-store-knows-of-a-content)): an info the public namespace lacks is
+/// looked for in the namespace of each region the store holds, in the order of their ids,
+/// before it is healed, in the public namespace first. A store with no regions reads no
+/// more than before.
+///
 /// The first error is given: a call that failed, else the first in the order of the items.
 async fn read_ahead<B: ObjectBackend>(
     store: &B,
@@ -815,7 +823,7 @@ async fn read_ahead<B: ObjectBackend>(
     let needs = |item: &Item, known: bool| {
         !known && matches!(item, Item::File { .. } | Item::Dir { plain: true, .. })
     };
-    let keys: Vec<Vec<u8>> = items
+    let mut keys: Vec<Vec<u8>> = items
         .iter()
         .zip(&known)
         .filter(|(item, known)| needs(item, **known))
@@ -828,15 +836,17 @@ async fn read_ahead<B: ObjectBackend>(
     if keys.is_empty() {
         return Ok(());
     }
-    let mut values = Vec::with_capacity(keys.len());
-    for read in join_all(
-        keys.chunks(MAX_RECORDS_READ)
-            .map(|keys| store.records(keys)),
-    )
-    .await
-    {
-        values.extend(read.map_err(DeriveError::Store)?);
-    }
+    let mut values = records(store, &keys).await?;
+    let files: Vec<Option<ContentId>> = items
+        .iter()
+        .zip(&known)
+        .filter(|(item, known)| needs(item, **known))
+        .map(|(item, _)| match item {
+            Item::File { content, .. } => Some(*content),
+            _ => None,
+        })
+        .collect();
+    let namespaces = in_regions(store, &files, &mut keys, &mut values).await?;
     let (mut blobs, mut trees) = (Vec::new(), Vec::new());
     let mut read = keys.iter().zip(values);
     for (item, known) in items.iter_mut().zip(&known) {
@@ -852,13 +862,7 @@ async fn read_ahead<B: ObjectBackend>(
                 let info = match value {
                     Some(bytes) => ContentInfo::decode(key, &bytes)
                         .map_err(|error| content_error(content, ContentError::Record(error)))?,
-                    None => heal_info(store, content)
-                        .await
-                        .map_err(|error| content_error(content, error))?
-                        .ok_or(DeriveError::Missing {
-                            what: What::Content,
-                            id: content.hash(),
-                        })?,
+                    None => healed(store, &namespaces, content).await?,
                 };
                 *git = info.git;
                 if let Some(id) = info.git {
@@ -879,6 +883,92 @@ async fn read_ahead<B: ObjectBackend>(
         cache.learn(&blobs, &trees);
     }
     Ok(())
+}
+
+/// Looks for the infos of the contents `files` that `values`, read at `keys`, lack, in the
+/// namespace of each region the store holds, in the order of their ids: each found takes
+/// its place in `values`, and its key in `keys`. `files` names the contents of each key
+/// that is the key of an info. Gives the namespaces looked in, the public one first: only
+/// the public one if no info was missing.
+async fn in_regions<B: ObjectBackend>(
+    store: &B,
+    files: &[Option<ContentId>],
+    keys: &mut [Vec<u8>],
+    values: &mut [Option<Vec<u8>>],
+) -> Result<Vec<Namespace>, DeriveError> {
+    let mut namespaces = vec![Namespace::PUBLIC.clone()];
+    let mut left: Vec<(usize, ContentId)> = files
+        .iter()
+        .zip(values.iter())
+        .enumerate()
+        .filter_map(|(at, (file, value))| file.filter(|_| value.is_none()).map(|c| (at, c)))
+        .collect();
+    if left.is_empty() {
+        return Ok(namespaces);
+    }
+    for region in store.regions_held().await.map_err(DeriveError::Store)? {
+        if left.is_empty() {
+            break;
+        }
+        let ns = Namespace::Region(region);
+        let asked: Vec<Vec<u8>> = left
+            .iter()
+            .map(|&(_, content)| info_key_in(&ns, content))
+            .collect();
+        let found = records(store, &asked).await?;
+        let mut still = Vec::new();
+        for ((entry, key), value) in left.into_iter().zip(asked).zip(found) {
+            match (value, values.get_mut(entry.0), keys.get_mut(entry.0)) {
+                (Some(bytes), Some(slot), Some(read_at)) => {
+                    *slot = Some(bytes);
+                    *read_at = key;
+                }
+                _ => still.push(entry),
+            }
+        }
+        left = still;
+        namespaces.push(ns);
+    }
+    Ok(namespaces)
+}
+
+/// The records at `keys`, in their order: [`MAX_RECORDS_READ`] in each call to the store,
+/// the calls made at the same time.
+async fn records<B: ObjectBackend>(
+    store: &B,
+    keys: &[Vec<u8>],
+) -> Result<Vec<Option<Vec<u8>>>, DeriveError> {
+    let mut values = Vec::with_capacity(keys.len());
+    for read in join_all(
+        keys.chunks(MAX_RECORDS_READ)
+            .map(|keys| store.records(keys)),
+    )
+    .await
+    {
+        values.extend(read.map_err(DeriveError::Store)?);
+    }
+    Ok(values)
+}
+
+/// The info of `content`, which no namespace of `namespaces` has a record of: healed in the
+/// first that holds the content, in their order.
+async fn healed<B: ObjectBackend>(
+    store: &B,
+    namespaces: &[Namespace],
+    content: ContentId,
+) -> Result<ContentInfo, DeriveError> {
+    for ns in namespaces {
+        if let Some(info) = heal_info_in(store, ns, content)
+            .await
+            .map_err(|error| content_error(content, error))?
+        {
+            return Ok(info);
+        }
+    }
+    Err(DeriveError::Missing {
+        what: What::Content,
+        id: content.hash(),
+    })
 }
 
 /// Whether a mode is kept below the directory at `dir`.
