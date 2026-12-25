@@ -20,7 +20,7 @@ use axum::routing::get;
 use connectrpc::server::{ConnectionConfig, ConnectionInfo, serve_connection};
 use http::StatusCode;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use urd_auth::{Op, Verifier};
@@ -35,7 +35,7 @@ use crate::config::Config;
 use crate::folder::{self, FolderError};
 use crate::limits::{Admission, ConnectionSlots, Metered};
 use crate::log::Logged;
-use crate::repos::{Opener, Opening, Repos, Resolver};
+use crate::repos::{Opened, Opener, Opening, Repos, Resolver};
 use crate::tls;
 use crate::tokens::Revocations;
 
@@ -390,14 +390,20 @@ fn health(accepting: &Arc<AtomicBool>) -> axum::routing::MethodRouter {
 }
 
 /// The engine over the store `local`, opening: with each removal of a region that stopped
-/// half way finished first, or left for the next opening if the store fails.
+/// half way finished first, or left for the next opening if the store fails; and, in the
+/// background, the copies of the history of regions' folders, each time a region needs one
+/// and at the opening, for those a stop or a failure cut.
 fn open_engine<E: Env>(
     env: E,
     local: Local<E>,
 ) -> Opening<Engine<E, Local<E>, impl MetaBackend + use<E>>> {
     let meta = local.meta().clone();
     Box::pin(async move {
-        let engine = Engine::open(env, local, meta).await?;
+        let wake = Arc::new(Notify::new());
+        let woken = Arc::clone(&wake);
+        let engine = Engine::open(env, local, meta)
+            .await?
+            .on_region_copy(move || woken.notify_one());
         match engine.finish_region_removals().await {
             Ok(dropped) => {
                 for region in dropped {
@@ -409,8 +415,41 @@ fn open_engine<E: Env>(
                  opening: {error}"
             ),
         }
-        Ok(engine)
+        let background = Box::pin(copies(engine.clone(), wake));
+        Ok(Opened {
+            engine,
+            background: Some(background),
+        })
     })
+}
+
+/// How long the copies wait after a failure before they run again, unless a region needs
+/// one sooner.
+const COPY_RETRY: Duration = Duration::from_secs(30);
+
+/// Runs the copies of the history of regions' folders that `engine`'s repository waits for,
+/// then again each time `wake` says a region needs one, until the stop ends it.
+async fn copies<E: Env, M: MetaBackend>(engine: Engine<E, Local<E>, M>, wake: Arc<Notify>) {
+    loop {
+        match engine.copy_regions().await {
+            Ok(active) => {
+                for region in active {
+                    tracing::info!(%region, "copied the history of the region's folder into it: active");
+                }
+                wake.notified().await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "the copy of the history of a region's folder stopped, and goes on later: \
+                     {error}"
+                );
+                tokio::select! {
+                    () = wake.notified() => {}
+                    () = tokio::time::sleep(COPY_RETRY) => {}
+                }
+            }
+        }
+    }
 }
 
 /// The engine `engine`, acting for `user`, the caller a token named: the workspaces it

@@ -14,7 +14,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Running, changeset, default_workspace, encoded, folder_with, run};
+use common::{Running, changeset, commit, default_workspace, encoded, folder_with, run};
 use urd_auth::{Op, Repos};
 use urd_engine::{ChangesetRefusal, Error, Refusal, Region, RepoApi, Transport, TransportKind};
 use urd_env::RealEnv;
@@ -214,5 +214,96 @@ fn a_store_of_a_region_without_a_record_is_dropped_when_the_server_opens_the_rep
             .unwrap();
         assert_eq!(local.regions_held().await.unwrap(), []);
         local.close().await.unwrap();
+    });
+}
+
+/// Asks `client` for the region `hr` until it is active, for a few seconds at most: the
+/// server copies the history of its folder in the background.
+async fn active(client: &RemoteClient) -> Region {
+    for _ in 0..500 {
+        let region = client.region(&id("hr")).await.unwrap().unwrap();
+        if !region.state.is_copying() {
+            return region;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the region is still copying");
+}
+
+#[test]
+fn a_region_over_a_folder_with_history_is_copied_by_the_server_in_the_background() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let server = Running::start(&dir).await;
+        let root = client(&server, &dir, "root", Op::Admin).await;
+        let ada = client(&server, &dir, "ada", Op::Read).await;
+        let bob = client(&server, &dir, "bob", Op::Read).await;
+        let old = b"old wages\n".to_vec();
+        let (head, version) = commit(&root, None, 1, "people/pay.csv", &old, 1_000).await;
+        commit(
+            &root,
+            Some(head),
+            version,
+            "people/pay.csv",
+            b"new\n",
+            2_000,
+        )
+        .await;
+
+        assert!(root.set_region(&people()).await.unwrap().state.is_copying());
+        assert_eq!(active(&bob).await, people().normalized());
+        assert_eq!(
+            ada.read_content_in(&hr(), ContentId::of(&old))
+                .await
+                .unwrap(),
+            Some(old.clone())
+        );
+        assert_eq!(bob.read_content(ContentId::of(&old)).await.unwrap(), None);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_copy_a_stop_cut_goes_on_when_the_server_opens_the_repository_again() {
+    run(async {
+        let (_scratch, dir) = folder_with(&Config::default(), &["mono"]).await;
+        let store = urdd::RepoName::new("mono")
+            .unwrap()
+            .dir_in(&dir.join(folder::REPOS_DIR))
+            .join(folder::STORE_DIR);
+        let env = RealEnv::new();
+        // A region set over a folder with history, and its copy not run: what a stop leaves
+        // when it cuts the copy.
+        let old = b"old wages\n".to_vec();
+        let local = Local::open(env.clone(), &store, LocalOptions::default())
+            .await
+            .unwrap();
+        let engine = urd_engine::Engine::open(env.clone(), local.clone(), local.meta().clone())
+            .await
+            .unwrap();
+        commit(&engine, None, 1, "people/pay.csv", &old, 1_000).await;
+        assert!(
+            engine
+                .set_region(&people())
+                .await
+                .unwrap()
+                .state
+                .is_copying()
+        );
+        drop(engine);
+        local.close().await.unwrap();
+
+        let server = Running::start(&dir).await;
+        let bob = client(&server, &dir, "bob", Op::Read).await;
+        assert_eq!(active(&bob).await, people().normalized());
+        assert_eq!(bob.read_content(ContentId::of(&old)).await.unwrap(), None);
+        let ada = client(&server, &dir, "ada", Op::Read).await;
+        assert_eq!(
+            ada.read_content_in(&hr(), ContentId::of(&old))
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        server.stop().await;
     });
 }
