@@ -51,10 +51,11 @@ impl<R: Resolve> po::Objects for Handlers<R> {
     ) -> ServiceResult<ServiceStream<po::Frames>> {
         let ids = asked(request.ids.iter().copied())?;
         let (store, ns) = self.store_in(&ctx, request.region, Access::Read).await?;
+        let withdrawn = store.withdrawn_among(&ns, &ids).await?.unwrap_or_default();
         // Nothing more is read before the answer starts: its stream reads as it is polled.
         let reads = stream::iter(ids)
             .map(move |id| {
-                let read = store.frame_in(&ns, id);
+                let read = store.read_in(&ns, id, withdrawn.contains(&id));
                 let ns = ns.clone();
                 async move { (id, ns, read.await) }
             })
@@ -70,7 +71,10 @@ impl<R: Resolve> po::Objects for Handlers<R> {
         let root = wire::hash(request.root, "root")?;
         let repo = self.repo(&ctx)?;
         let map = repo.regions().await.map_err(|error| to_connect(&error))?;
-        let store = self.objects(&ctx)?.with_regions(map);
+        let store = self
+            .objects(&ctx)?
+            .with_regions(map)
+            .withdrawn_by(Arc::clone(&repo));
         let user = caller(&ctx);
         let mut regions = Vec::with_capacity(request.regions.len());
         for region in &request.regions {
@@ -88,8 +92,9 @@ impl<R: Resolve> po::Objects for Handlers<R> {
     ) -> ServiceResult<po::HasResponse> {
         let ids = asked_all(request.ids.iter().copied())?;
         let (store, ns) = self.store_in(&ctx, request.region, Access::Read).await?;
+        let withdrawn = store.withdrawn_among(&ns, &ids).await?.unwrap_or_default();
         let found: Vec<Result<bool, StoreError>> = stream::iter(ids.iter().copied())
-            .map(|id| store.has_in(&ns, id))
+            .map(|id| store.holds_in(&ns, id, withdrawn.contains(&id)))
             .buffered(LOOKUPS)
             .collect()
             .await;
@@ -202,11 +207,11 @@ impl<R: Resolve> Handlers<R> {
         region: Option<&str>,
         access: Access,
     ) -> Result<(ObjectStore, Namespace), ConnectError> {
-        let store = self.objects(ctx)?;
+        let repo = self.repo(ctx)?;
+        let store = self.objects(ctx)?.withdrawn_by(Arc::clone(&repo));
         let Some(region) = region else {
             return Ok((store, Namespace::Public));
         };
-        let repo = self.repo(ctx)?;
         let map = repo.regions().await.map_err(|error| to_connect(&error))?;
         let store = store.with_regions(map);
         let region = store.region(region)?;
@@ -290,6 +295,8 @@ pub async fn expanded_in(
         seen: BTreeSet::from([root]),
         walked: BTreeSet::new(),
         withheld: BTreeSet::new(),
+        unchecked: Vec::new(),
+        withdrawn: Some(BTreeSet::new()),
         reads: FuturesOrdered::new(),
     };
     let reads = Box::pin(expansion.reads_from(root, place, first));
@@ -505,6 +512,12 @@ struct Expansion {
     /// The contents named at a path of a region the call does not read: named missing at
     /// the end, unless met at a path it reads.
     withheld: BTreeSet<Hash>,
+    /// The contents to read in the public namespace, or in a region that may fall back to
+    /// it, not yet looked for among the withdrawn public copies.
+    unchecked: Vec<Hash>,
+    /// Those whose public copies are withdrawn; `None` once the repository says it withdrew
+    /// none, and nothing more is looked for.
+    withdrawn: Option<BTreeSet<Hash>>,
     /// The reads under way, in the order of the answer.
     reads: FuturesOrdered<FrameRead>,
 }
@@ -545,6 +558,9 @@ impl Expansion {
     /// The next item of the answer, with what it names noted; none at the end.
     async fn next_read(&mut self) -> Option<Result<Item, ConnectError>> {
         loop {
+            if let Err(error) = self.check_withdrawn().await {
+                return Some(Err(error));
+            }
             while self.reads.len() < READS_AHEAD
                 && let Some(named) = self.current.pop_front()
             {
@@ -552,7 +568,15 @@ impl Expansion {
                     Place::In(ns) => ns.clone(),
                     Place::Anywhere | Place::Dir(_) => Namespace::Public,
                 };
-                let read = self.store.frame_in(&ns, named.id);
+                let read = if named.ty == ObjectType::Content {
+                    let withdrawn = self
+                        .withdrawn
+                        .as_ref()
+                        .is_some_and(|withdrawn| withdrawn.contains(&named.id));
+                    self.store.read_in(&ns, named.id, withdrawn)
+                } else {
+                    self.store.frame_in(&ns, named.id)
+                };
                 self.reads
                     .push_back(Box::pin(async move { (named, read.await) }));
             }
@@ -576,6 +600,38 @@ impl Expansion {
             }
             self.level += 1;
             self.current = std::mem::take(&mut self.next);
+        }
+    }
+
+    /// Looks for the contents noted since the last look among the withdrawn public copies.
+    async fn check_withdrawn(&mut self) -> Result<(), ConnectError> {
+        if self.unchecked.is_empty() {
+            return Ok(());
+        }
+        let ids = std::mem::take(&mut self.unchecked);
+        if self.withdrawn.is_none() {
+            return Ok(());
+        }
+        match self.store.withdrawn_among(Namespace::PUBLIC, &ids).await? {
+            None => self.withdrawn = None,
+            Some(found) => {
+                if let Some(withdrawn) = &mut self.withdrawn {
+                    withdrawn.extend(found);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes the content `id`, to be read in `ns`, to be looked for among the withdrawn
+    /// public copies if a read there may find its public copy.
+    fn may_withdraw(&mut self, ns: &Namespace, id: Hash) {
+        let public = match ns.region() {
+            None => true,
+            Some(region) => self.store.regions().is_copying(region),
+        };
+        if public && self.withdrawn.is_some() {
+            self.unchecked.push(id);
         }
     }
 
@@ -621,10 +677,11 @@ impl Expansion {
             .into_iter()
             .filter(|_| deeper)
             .map(|dir| (dir, ObjectType::Tree));
+        let up_to = self.up_to;
         let files = node
             .files
             .into_iter()
-            .filter(|(_, size)| self.up_to.is_some_and(|up_to| *size <= up_to))
+            .filter(|(_, size)| up_to.is_some_and(|up_to| *size <= up_to))
             .map(|(content, _)| (content, ObjectType::Content));
         // With regions, a node walked at a path that touches one may be met here again:
         // it is walked here once more, as its files are public here, and not sent again.
@@ -645,6 +702,9 @@ impl Expansion {
                 self.withheld.remove(&named);
                 self.seen.insert(named)
             };
+            if ty == ObjectType::Content {
+                self.may_withdraw(Namespace::PUBLIC, named);
+            }
             let named = Named {
                 id: named,
                 ty,
@@ -711,6 +771,7 @@ impl Expansion {
             check_size(self.seen.len())?;
             self.seen.insert(content);
             self.withheld.remove(&content);
+            self.may_withdraw(&ns, content);
             self.current.push_back(Named {
                 id: content,
                 ty: ObjectType::Content,

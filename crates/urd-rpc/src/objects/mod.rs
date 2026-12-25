@@ -45,7 +45,17 @@
 //! `Get`, `Has` and each region an `Expand` lists are refused with `permission_denied`
 //! otherwise, and so is `Put`. A server that checks no token checks no region either.
 //!
+//! A region declared over a folder with files in history copies their contents into its
+//! namespace in the background ([`RegionState::Copying`]): meanwhile a read of its namespace
+//! finds what it lacks where it copies from, the namespace of the region around it, then
+//! the public one. Then the public copies no public path uses are withdrawn
+//! ([`RepoApi::withdrawn`]): a read of the public namespace, or a read of a region's that
+//! falls back to it, finds them missing. A repository that withdrew nothing costs each
+//! call one look at its metadata.
+//!
 //! [`RepoApi::regions`]: urd_engine::RepoApi::regions
+//! [`RepoApi::withdrawn`]: urd_engine::RepoApi::withdrawn
+//! [`RegionState::Copying`]: urd_engine::RegionState::Copying
 
 mod client;
 mod fetch;
@@ -53,16 +63,17 @@ mod serve;
 
 pub use serve::{expanded, expanded_in};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use connectrpc::ConnectError;
-use urd_engine::{Error, Refusal, RegionMap};
+use urd_engine::{Error, MAX_ITEMS, Refusal, RegionMap, RepoApi};
 use urd_store::{Namespace, ObjectBackend, Put, RegionId, StoreError};
 use urd_types::Hash;
+use urd_types::id::ContentId;
 use urd_types::object::{Object as _, ObjectType};
 use urd_types::path::Name;
 use urd_types::tree::{Entry, TreeRoot, TreeShard};
@@ -97,6 +108,8 @@ type Boxed<T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'sta
 pub struct ObjectStore {
     store: Arc<dyn Erased>,
     regions: RegionMap,
+    /// The repository that says which public copies it withdrew, if any.
+    withdrawn: Option<Arc<dyn Withdrawn>>,
 }
 
 impl ObjectStore {
@@ -106,6 +119,106 @@ impl ObjectStore {
         Self {
             store: Arc::new(store),
             regions: RegionMap::new(),
+            withdrawn: None,
+        }
+    }
+
+    /// The same store, of the repository `repo`, which says which public copies it
+    /// withdrew: a read of the public namespace finds them missing.
+    pub(crate) fn withdrawn_by<A: RepoApi + 'static>(mut self, repo: Arc<A>) -> Self {
+        self.withdrawn = Some(Arc::new(Repo(repo)));
+        self
+    }
+
+    /// Those of `ids` that a read in `ns` may find in the public namespace and must not,
+    /// as their public copies are withdrawn: looked for only in the public namespace and in
+    /// a region copying the history of its folder, which falls back to it. `None` if the
+    /// repository withdrew nothing at all, and nothing more is to be looked for.
+    pub(crate) async fn withdrawn_among(
+        &self,
+        ns: &Namespace,
+        ids: &[Hash],
+    ) -> Result<Option<BTreeSet<Hash>>, ConnectError> {
+        let Some(repo) = &self.withdrawn else {
+            return Ok(None);
+        };
+        if ns
+            .region()
+            .is_some_and(|region| !self.regions.is_copying(region))
+        {
+            return Ok(Some(BTreeSet::new()));
+        }
+        let mut withdrawn = BTreeSet::new();
+        for part in ids.chunks(MAX_ITEMS) {
+            let contents = part.iter().map(|&id| ContentId::from_hash(id)).collect();
+            let Some(flags) = repo
+                .withdrawn(contents)
+                .await
+                .map_err(|error| to_connect(&error))?
+            else {
+                return Ok(None);
+            };
+            withdrawn.extend(
+                part.iter()
+                    .zip(flags)
+                    .filter(|(_, withdrawn)| *withdrawn)
+                    .map(|(&id, _)| id),
+            );
+        }
+        Ok(Some(withdrawn))
+    }
+
+    /// The frame of the object `id` in the namespace `ns`, for a reader: none in the public
+    /// namespace if `withdrawn`; in the namespace of a region copying the history of its
+    /// folder, the bytes of a file it lacks are read where it copies from, the region around
+    /// it, then the public namespace unless `withdrawn`.
+    pub(crate) fn read_in(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+        withdrawn: bool,
+    ) -> Boxed<Option<Vec<u8>>> {
+        match ns.region() {
+            None if withdrawn => Box::pin(std::future::ready(Ok(None))),
+            None => self.store.frame(Namespace::Public, id),
+            Some(region) if self.regions.is_copying(region) => {
+                let around = self.regions.around(region);
+                let store = Arc::clone(&self.store);
+                let ns = ns.clone();
+                Box::pin(async move {
+                    if let Some(frame) = store.frame(ns.clone(), id).await? {
+                        return Ok(Some(frame));
+                    }
+                    if !around.is_public()
+                        && let Some(frame) = store.frame(around, id).await?
+                    {
+                        return Ok(Some(frame));
+                    }
+                    if withdrawn {
+                        return Ok(None);
+                    }
+                    // Only the bytes of files are a region's: what else the public
+                    // namespace holds under that id is not.
+                    Ok(store
+                        .frame(Namespace::Public, id)
+                        .await?
+                        .filter(|frame| file_bytes(&ns, frame)))
+                })
+            }
+            Some(_) => self.store.frame(ns.clone(), id),
+        }
+    }
+
+    /// Whether a read of the object `id` in the namespace `ns` finds it, as
+    /// [`read_in`](Self::read_in) does.
+    pub(crate) fn holds_in(&self, ns: &Namespace, id: Hash, withdrawn: bool) -> Boxed<bool> {
+        match ns.region() {
+            None if withdrawn => Box::pin(std::future::ready(Ok(false))),
+            Some(region) if self.regions.is_copying(region) => {
+                let read = self.read_in(ns, id, withdrawn);
+                Box::pin(async move { Ok(read.await?.is_some()) })
+            }
+            _ => self.store.has(ns.clone(), id),
         }
     }
 
@@ -147,11 +260,6 @@ impl ObjectStore {
         self.store.frame(ns.clone(), id)
     }
 
-    /// Whether the store holds the object `id` in the namespace `ns`.
-    pub(crate) fn has_in(&self, ns: &Namespace, id: Hash) -> Boxed<bool> {
-        self.store.has(ns.clone(), id)
-    }
-
     /// Stores the object `id`, of type `ty`, whose bytes are `bytes`, in the namespace `ns`.
     pub(crate) fn put_in(
         &self,
@@ -169,6 +277,39 @@ impl fmt::Debug for ObjectStore {
         f.debug_struct("ObjectStore")
             .field("regions", &self.regions)
             .finish_non_exhaustive()
+    }
+}
+
+/// Whether `frame`, read in the public namespace, holds what the namespace `ns` admits.
+fn file_bytes(ns: &Namespace, frame: &[u8]) -> bool {
+    urd_types::frame::decode(frame)
+        .ok()
+        .and_then(|(frame, _)| ObjectType::from_tag(frame.tag))
+        .is_some_and(|ty| ns.admits(ty))
+}
+
+/// A repository that says which public copies it withdrew, behind one type.
+trait Withdrawn: Send + Sync + 'static {
+    fn withdrawn(
+        &self,
+        ids: Vec<ContentId>,
+    ) -> Pin<Box<dyn Future<Output = WithdrawnAnswer> + Send>>;
+}
+
+/// What a repository says of the public copies of contents: whether each is withdrawn, or
+/// `None` if it withdrew none.
+type WithdrawnAnswer = Result<Option<Vec<bool>>, Error>;
+
+/// The repository of a call, as a [`Withdrawn`].
+struct Repo<A>(Arc<A>);
+
+impl<A: RepoApi + 'static> Withdrawn for Repo<A> {
+    fn withdrawn(
+        &self,
+        ids: Vec<ContentId>,
+    ) -> Pin<Box<dyn Future<Output = WithdrawnAnswer> + Send>> {
+        let repo = Arc::clone(&self.0);
+        Box::pin(async move { repo.withdrawn(&ids).await })
     }
 }
 

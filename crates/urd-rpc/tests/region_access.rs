@@ -617,3 +617,128 @@ fn the_contents_of_a_region_are_written_over_the_wire_by_its_writers_alone() {
         checked.server.stop().await;
     });
 }
+
+/// The contents a part of an answer gives, by id, and those it names missing.
+fn given(parts: &[urd_rpc::Part]) -> (Vec<Hash>, Vec<Hash>) {
+    let mut objects = Vec::new();
+    let mut missing = Vec::new();
+    for part in parts {
+        objects.extend(part.objects.iter().map(|object| object.id));
+        missing.extend(part.missing.iter().copied());
+    }
+    (objects, missing)
+}
+
+#[test]
+fn a_region_over_a_folder_with_history_serves_it_to_its_readers_then_withdraws_its_public_copies() {
+    run(async {
+        let checked = Checked::start().await;
+        // `wiki` has history: two versions of a file, and the bytes of `README`.
+        let mut version = checked.version;
+        let mut head = checked.head;
+        for (number, n) in [(1, 5), (2, 6)] {
+            checked
+                .engine
+                .put_contents(vec![content(n), content(1)])
+                .await
+                .unwrap();
+            let changes = [("wiki/guide.md", n), ("wiki/readme", 1)]
+                .into_iter()
+                .map(|(file, n)| (path(file), write(&content(n))))
+                .collect();
+            let (bytes, next) = encoded(&changeset(&[head], changes, 1_767_225_600_000 + number));
+            version = checked
+                .engine
+                .create_changesets(&WorkspaceName::default_workspace(), vec![bytes], version)
+                .await
+                .unwrap()
+                .version;
+            head = next;
+        }
+        let old_root = checked.engine.root_tree(head).await.unwrap();
+        let (old, new, readme) = (
+            ContentId::of(&content(5)).hash(),
+            ContentId::of(&content(6)).hash(),
+            of("README"),
+        );
+        let (ada, bob, root) = (
+            checked.client("ada", Op::Read),
+            checked.client("bob", Op::Read),
+            checked.client("root", Op::Admin),
+        );
+        let wiki = Region::new(id("wiki"), path("wiki")).reading(["ada"]);
+        assert!(root.set_region(&wiki).await.unwrap().state.is_copying());
+
+        // While it copies: its reader gets every version through it, from where it was;
+        // anyone else is denied, and the public copies are not withdrawn yet.
+        assert_eq!(
+            ada.objects()
+                .has_in(&ns("wiki"), &[old, new, readme])
+                .await
+                .unwrap(),
+            [true, true, true]
+        );
+        let parts = read(ada.objects().get_in(&ns("wiki"), &[old, new]).await)
+            .await
+            .unwrap();
+        assert_eq!(given(&parts), (vec![old, new], vec![]));
+        assert!(parts.iter().all(|part| part.namespace == ns("wiki")));
+        let parts = read(
+            ada.objects()
+                .expand_in(old_root, None, Some(1 << 20), &[id("wiki")])
+                .await,
+        )
+        .await
+        .unwrap();
+        let (objects, missing) = given(&parts);
+        assert!(
+            objects.contains(&new) && !missing.contains(&new),
+            "{missing:?}"
+        );
+        assert_eq!(
+            objects_refused(read(bob.objects().get_in(&ns("wiki"), &[old]).await).await),
+            not_reader("wiki")
+        );
+        assert_eq!(bob.objects().has(&[old, new]).await.unwrap(), [true, true]);
+        // A tree node is never a region's.
+        assert_eq!(
+            ada.objects()
+                .has_in(&ns("wiki"), &[old_root.hash()])
+                .await
+                .unwrap(),
+            [false]
+        );
+
+        // Active: the copies withdrawn are missing in public, whatever the call; the bytes
+        // `README` holds are not withdrawn.
+        assert_eq!(checked.engine.copy_regions().await.unwrap(), [id("wiki")]);
+        assert_eq!(
+            bob.objects().has(&[old, new, readme]).await.unwrap(),
+            [false, false, true]
+        );
+        let parts = read(bob.objects().get(&[old, readme]).await).await.unwrap();
+        assert_eq!(given(&parts), (vec![readme], vec![old]));
+        let parts = read(bob.objects().expand(old_root, None, Some(1 << 20)).await)
+            .await
+            .unwrap();
+        let (objects, _) = given(&parts);
+        assert!(
+            !objects.contains(&old) && !objects.contains(&new),
+            "{objects:?}"
+        );
+        assert_eq!(
+            bob.read_content(ContentId::of(&content(5))).await.unwrap(),
+            None
+        );
+        // Its reader reads them through it.
+        let parts = read(ada.objects().get_in(&ns("wiki"), &[old, new]).await)
+            .await
+            .unwrap();
+        assert_eq!(given(&parts), (vec![old, new], vec![]));
+
+        // Removed, every version is public again.
+        root.remove_region(&id("wiki")).await.unwrap();
+        assert_eq!(bob.objects().has(&[old, new]).await.unwrap(), [true, true]);
+        checked.server.stop().await;
+    });
+}
