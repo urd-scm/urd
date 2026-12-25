@@ -10,6 +10,11 @@
 //! call does not wait: so an interceptor ([`Opener`]) opens the repository of a call before
 //! the call is read, and the resolver only looks it up.
 //!
+//! A repository may have work of its own to do in the background, as the copy of the
+//! history of a region's folder: it runs on a task of its own from the opening to the stop,
+//! which ends it before the repository closes. Cut there, the work goes on at the next
+//! opening.
+//!
 //! Each repository held has a feed of the moves of its refs, for the watches of its refs:
 //! the server's calls are the only way its refs move while it is held, as its lock keeps
 //! every other program out. The feeds end at the start of the stop, so that the watches,
@@ -33,7 +38,17 @@ use crate::log::CallName;
 use crate::names::RepoName;
 
 /// The engine over a repository's store, opening: what makes a repository of the server.
-pub(crate) type Opening<A> = Pin<Box<dyn Future<Output = Result<A, EngineOpenError>> + Send>>;
+pub(crate) type Opening<A> =
+    Pin<Box<dyn Future<Output = Result<Opened<A>, EngineOpenError>> + Send>>;
+
+/// A repository opened: its engine, and the work it does in the background while it is
+/// held, if any.
+pub(crate) struct Opened<A> {
+    /// The engine.
+    pub(crate) engine: A,
+    /// The work in the background: it runs until the stop ends it.
+    pub(crate) background: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
 
 /// The repositories of a data folder that a server holds open.
 pub(crate) struct Repos<E: Env, A> {
@@ -61,6 +76,8 @@ struct Held<E: Env, A> {
     objects: ObjectStore,
     /// The moves of its refs, for the watches of its refs.
     feed: RefFeed,
+    /// The task of its work in the background, if it has some: ended at the stop.
+    background: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The lock of `served`, held as long as the repository is.
     _served: LockOf<E>,
 }
@@ -180,8 +197,8 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             Err(LocalOpenError::NotARepository { .. }) => return Err(OpenFailure::NoRepository),
             Err(error) => return Err(OpenFailure::Failed(error.to_string())),
         };
-        let engine = match (self.engine)(self.env.clone(), local.clone()).await {
-            Ok(engine) => engine,
+        let opened = match (self.engine)(self.env.clone(), local.clone()).await {
+            Ok(opened) => opened,
             Err(error) => {
                 // The failure to report is the first one.
                 let _ = local.close().await;
@@ -189,6 +206,7 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
             }
         };
         tracing::info!(repo = name.as_str(), "opened");
+        let background = opened.background.map(tokio::spawn);
         let feed = RefFeed::new();
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if self.watches_ended.load(Ordering::SeqCst) {
@@ -197,9 +215,10 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         open.insert(
             name.as_str().to_owned(),
             Arc::new(Held {
-                engine: Arc::new(engine),
+                engine: Arc::new(opened.engine),
                 objects: ObjectStore::new(local.clone()),
                 feed,
+                background: Mutex::new(background),
                 local,
                 _served: held,
             }),
@@ -228,6 +247,17 @@ impl<E: Env, A: RepoApi + 'static> Repos<E, A> {
         let held = std::mem::take(&mut *self.open.lock().unwrap_or_else(PoisonError::into_inner));
         for (name, held) in held {
             held.feed.close();
+            // The work in the background ends before the store closes: what it did is kept,
+            // and it goes on at the next opening.
+            let background = held
+                .background
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(task) = background {
+                task.abort();
+                let _ = task.await;
+            }
             match held.local.close().await {
                 Ok(()) => tracing::info!(repo = name.as_str(), "closed"),
                 Err(error) => {
