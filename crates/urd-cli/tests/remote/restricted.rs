@@ -20,7 +20,7 @@ use urd_types::tree::Entry;
 
 use crate::common::{files, ok, on_loopback, person, urd, urd_in};
 use crate::server::{Running, token_of};
-use crate::support::{Ran, git, mkdir, write};
+use crate::support::{Ran, git, mkdir, remove, write};
 
 /// A person's variables.
 type Vars = BTreeMap<String, OsString>;
@@ -403,6 +403,44 @@ fn a_region_set_is_followed_at_once_where_it_is_set_and_at_a_refused_commit_else
         ok(&env, &b, &people.bob, &["commit", "-m", "b"]).await;
         assert_eq!(ok(&env, &b, &people.bob, &["status"]).await, "no changes\n");
         assert_ne!(main_and_parent(&server).await.0, head);
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_change_the_server_refuses_to_one_who_no_longer_writes_the_region_is_denied() {
+    on_loopback(|env, root, server| async move {
+        let people = with_secret(&env, &root, &server).await;
+        let a = root.join("alice");
+
+        // Alice no longer writes `secret`, but reads it; her working copy doesn't know yet.
+        let set = [
+            "region",
+            "set",
+            "secret",
+            "--folder",
+            "secret",
+            "--read",
+            "carol,alice",
+        ];
+        ok(&env, &root.join("ada"), &people.ada, &set).await;
+
+        // Her removal of the key is refused by the server: denied, naming the region.
+        let (head, _) = main_and_parent(&server).await;
+        remove(&env, &a.join("secret").join("key.txt")).await;
+        let ran = urd(
+            &env,
+            &a,
+            &people.alice,
+            &["commit", "-m", "no key", "--json"],
+        )
+        .await;
+        let refused = failed(&ran, "denied", Exit::Rejected);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("secret"), "{refused}");
+        let hint = refused["hint"].as_str().unwrap();
+        assert!(!hint.contains("fault of urd"), "{refused}");
+        assert_eq!(main_and_parent(&server).await.0, head, "nothing was made");
         server.stop().await;
     });
 }
