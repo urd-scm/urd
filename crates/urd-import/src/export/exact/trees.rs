@@ -14,9 +14,10 @@ use std::ops::Bound;
 use std::pin::Pin;
 
 use urd_derive::{Kept, KeptDamage};
-use urd_engine::{MAX_ITEMS, MAX_LISTING, RepoApi};
+use urd_engine::{ContentInfo, Error, MAX_ITEMS, MAX_LISTING, RepoApi};
 use urd_git::oid::{Kind, Oid, oid};
 use urd_git::tree::{EntryKind, compare};
+use urd_store::{Namespace, RegionId};
 use urd_types::changeset::{Changeset, FileKind};
 use urd_types::id::{ChangesetId, ContentId, TreeId};
 use urd_types::path::Name;
@@ -165,6 +166,8 @@ pub(crate) struct Trees {
     dirs: Lru<TreeId, Oid>,
     /// The git blob id of contents met, a bounded number.
     blobs: Lru<ContentId, Option<Oid>>,
+    /// The regions whose contents are read, besides the public namespace.
+    regions: Vec<RegionId>,
 }
 
 impl Trees {
@@ -173,7 +176,14 @@ impl Trees {
         Self {
             dirs: Lru::new(limit),
             blobs: Lru::new(limit),
+            regions: Vec::new(),
         }
+    }
+
+    /// The same, reading the contents of `regions` too, after the public namespace.
+    pub(crate) fn with_regions(mut self, regions: Vec<RegionId>) -> Self {
+        self.regions = regions;
+        self
     }
 
     /// How many directories are kept.
@@ -452,7 +462,7 @@ async fn blob_ids<A: RepoApi>(
         .collect();
     let mut found = Vec::with_capacity(missing.len());
     for chunk in missing.chunks(MAX_ITEMS) {
-        found.extend(api.content_infos(chunk).await?);
+        found.extend(infos_in(api, &trees.regions, chunk).await?);
     }
     let mut found = missing.into_iter().zip(found);
     for id in &mut ids {
@@ -465,6 +475,85 @@ async fn blob_ids<A: RepoApi>(
         }
     }
     Ok(ids.into_iter().map(Option::flatten).collect())
+}
+
+/// The contents `id`: looked for in the public namespace, then in each of `regions`, in
+/// their order; `None` if none holds them.
+///
+/// # Errors
+///
+/// The repository's.
+pub(crate) async fn read_in<A: RepoApi>(
+    api: &A,
+    regions: &[RegionId],
+    id: ContentId,
+) -> Result<Option<Vec<u8>>, Error> {
+    if let Some(bytes) = api.read_content(id).await? {
+        return Ok(Some(bytes));
+    }
+    for region in regions {
+        let ns = Namespace::Region(region.clone());
+        if let Some(bytes) = api.read_content_in(&ns, id).await? {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+/// What is known of each of the contents `ids`, at most [`MAX_ITEMS`]: looked for in the
+/// public namespace, then those not found in each of `regions`, in their order.
+///
+/// # Errors
+///
+/// The repository's.
+async fn infos_in<A: RepoApi>(
+    api: &A,
+    regions: &[RegionId],
+    ids: &[ContentId],
+) -> Result<Vec<Option<ContentInfo>>, Error> {
+    let mut found = api.content_infos(ids).await?;
+    for region in regions {
+        let left: Vec<usize> = (0..found.len()).filter(|&i| found[i].is_none()).collect();
+        if left.is_empty() {
+            break;
+        }
+        let asked: Vec<ContentId> = left.iter().map(|&i| ids[i]).collect();
+        let ns = Namespace::Region(region.clone());
+        for (i, info) in left
+            .into_iter()
+            .zip(api.content_infos_in(&ns, &asked).await?)
+        {
+            found[i] = info;
+        }
+    }
+    Ok(found)
+}
+
+/// The contents of each git blob of `blobs`, at most [`MAX_ITEMS`]: looked for in the
+/// public namespace, then those not found in each of `regions`, in their order.
+///
+/// # Errors
+///
+/// The repository's.
+pub(crate) async fn git_blobs_in<A: RepoApi>(
+    api: &A,
+    regions: &[RegionId],
+    blobs: &[Oid],
+) -> Result<Vec<Option<ContentId>>, Error> {
+    let mut found = api.contents_of_git_blobs(blobs).await?;
+    for region in regions {
+        let left: Vec<usize> = (0..found.len()).filter(|&i| found[i].is_none()).collect();
+        if left.is_empty() {
+            break;
+        }
+        let asked: Vec<Oid> = left.iter().map(|&i| blobs[i]).collect();
+        let ns = Namespace::Region(region.clone());
+        let more = api.contents_of_git_blobs_in(&ns, &asked).await?;
+        for (i, content) in left.into_iter().zip(more) {
+            found[i] = content;
+        }
+    }
+    Ok(found)
 }
 
 /// The error of what changeset `at` holds that can't be.

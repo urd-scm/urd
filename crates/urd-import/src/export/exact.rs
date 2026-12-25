@@ -76,12 +76,13 @@ use urd_engine::{MAX_ITEMS, NoGitTree, RepoApi, SourceId, SourceName};
 use urd_env::{Env, Fs as _};
 use urd_git::oid::{Kind, Oid, oid};
 pub use urd_git::pack::Level;
+use urd_store::RegionId;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, TreeId};
 
 use self::pack::PackFile;
 use self::target::{Present, Target, by_name};
-use self::trees::{Candidate, Tracked, Trees};
+use self::trees::{Candidate, Tracked, Trees, git_blobs_in, read_in};
 use super::form::{CommitForm, tag_layers};
 use super::order::{Scope, sha1};
 use super::predict::{form_error, outside_id};
@@ -119,6 +120,10 @@ pub struct GitTarget {
     /// The most objects a pack holds; past it, the pack is given to git and another one
     /// started.
     pub pack_limit: usize,
+    /// The regions whose contents are read, besides the public namespace: each content is
+    /// looked for in the public namespace, then in each of them, in their order. Git's ids
+    /// cover every file, so an export of a repository with regions needs them all.
+    pub regions: Vec<RegionId>,
 }
 
 impl GitTarget {
@@ -131,7 +136,15 @@ impl GitTarget {
             source: None,
             level: Level::FAST,
             pack_limit: PACK_LIMIT,
+            regions: Vec::new(),
         }
+    }
+
+    /// The same, reading the contents of `regions` too.
+    #[must_use]
+    pub fn with_regions(mut self, regions: impl IntoIterator<Item = RegionId>) -> Self {
+        self.regions = regions.into_iter().collect();
+        self
     }
 
     /// The same, with the program `program`.
@@ -312,6 +325,7 @@ pub async fn to_git<E: Env, A: RepoApi>(
     let mut out = Out {
         env,
         target: repo.clone(),
+        regions: target.regions.clone(),
         level: target.level,
         limit: target.pack_limit,
         known: BTreeSet::new(),
@@ -326,7 +340,7 @@ pub async fn to_git<E: Env, A: RepoApi>(
         },
     };
     out.report.held.order = scope.order.items.len();
-    let mut trees = Trees::new(TREES);
+    let mut trees = Trees::new(TREES).with_regions(target.regions.clone());
     let written = match write(api, &scope, &mut out, &mut trees, &mut each).await {
         Ok(written) => written,
         Err(error) => {
@@ -938,6 +952,8 @@ async fn set_references<E: Env>(
 struct Out<'e, E: Env> {
     env: &'e E,
     target: Target,
+    /// The regions whose contents are read, besides the public namespace.
+    regions: Vec<RegionId>,
     level: Level,
     limit: usize,
     /// The objects of the pack being written, and those found in the target: never
@@ -1062,7 +1078,10 @@ impl<E: Env> Out<'_, E> {
             .collect();
         let mut found = BTreeMap::new();
         for chunk in blobs.chunks(MAX_ITEMS) {
-            for (id, content) in chunk.iter().zip(api.contents_of_git_blobs(chunk).await?) {
+            for (id, content) in chunk
+                .iter()
+                .zip(git_blobs_in(api, &self.regions, chunk).await?)
+            {
                 found.insert(*id, content);
             }
         }
@@ -1079,7 +1098,7 @@ impl<E: Env> Out<'_, E> {
         content: ContentId,
         size: Option<u64>,
     ) -> Result<(), ExportError> {
-        let Some(bytes) = api.read_content(content).await? else {
+        let Some(bytes) = read_in(api, &self.regions, content).await? else {
             return Err(ExportError::Damaged {
                 changeset,
                 what: format!("the content {content} is missing"),
