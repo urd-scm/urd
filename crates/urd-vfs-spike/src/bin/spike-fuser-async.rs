@@ -91,6 +91,8 @@ fn negative() -> FileAttr {
 
 impl AsyncFilesystem for Layer {
     async fn init(&self, config: &mut KernelConfig) -> io::Result<()> {
+        // Parallel lookups and listings in one directory, as every layer here asks.
+        let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
         if self.pt.wanted
             && config.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok()
             && config.set_max_stack_depth(1).is_ok()
@@ -285,6 +287,9 @@ fn run(args: &Args) -> io::Result<()> {
         MountOption::FSName("urd-spike".into()),
         MountOption::Subtype("fuser-async".into()),
         MountOption::RO,
+        // The kernel checks permissions from the attributes, as fuse-backend-rs always has
+        // it do.
+        MountOption::DefaultPermissions,
     ];
     // Session threads only read and spawn; the runtime's workers serve.
     config.n_threads = Some(args.threads.min(2));

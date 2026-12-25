@@ -271,7 +271,8 @@ impl Shared {
             abi::BATCH_FORGET => {
                 let count = abi::read::<abi::BatchForgetIn>(body).count as usize;
                 let list = body.get(size_of::<abi::BatchForgetIn>()..).unwrap_or_default();
-                for one in list.chunks_exact(size_of::<abi::ForgetOne>()).take(count) {
+                let (list, _) = list.as_chunks::<{ size_of::<abi::ForgetOne>() }>();
+                for one in list.iter().take(count) {
                     let one: abi::ForgetOne = abi::read(one);
                     fs.forget(one.nodeid, one.nlookup);
                 }

@@ -85,6 +85,8 @@ fn negative() -> FileAttr {
 
 impl Filesystem for Layer {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        // Parallel lookups and listings in one directory, as every layer here asks.
+        let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
         if self.pt.wanted {
             let added = config.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok();
             let depth = config.set_max_stack_depth(1).is_ok();
@@ -273,6 +275,9 @@ fn run(args: &Args) -> io::Result<()> {
         MountOption::FSName("urd-spike".into()),
         MountOption::Subtype("fuser".into()),
         MountOption::RO,
+        // The kernel checks permissions from the attributes, as fuse-backend-rs always has
+        // it do.
+        MountOption::DefaultPermissions,
     ];
     config.n_threads = Some(args.threads);
     config.clone_fd = true;

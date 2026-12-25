@@ -17,7 +17,7 @@ use crate::session::{Notifier, Passthrough, Shared};
 
 fn run(args: &Args) -> io::Result<()> {
     let fs = args.filesystem()?;
-    let (mut mount, session) = mount::mount(&args.mount, "ro,fsname=urd-spike,subtype=thin")?;
+    let (mut mount, session) = mount::mount(&args.mount, "ro,default_permissions,fsname=urd-spike,subtype=thin")?;
     // From here on, dropping `mount` unmounts, whichever way this function ends.
     let session = Arc::new(session);
     let negotiated = session::init(&session, args.passthrough)?;

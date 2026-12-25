@@ -23,11 +23,13 @@ use urd_vfs_spike::control::{self, Args};
 use urd_vfs_spike::core::SpikeFs;
 
 /// What fuser asks for by default on Linux, less `FUSE_SETXATTR_EXT`, which a read-only
-/// mount never uses and fuse-backend-rs does not name.
+/// mount never uses and fuse-backend-rs does not name, plus parallel lookups and listings
+/// in one directory, which every layer of the comparison asks for.
 const WANTED: FsOptions = FsOptions::ASYNC_READ
     .union(FsOptions::BIG_WRITES)
     .union(FsOptions::ASYNC_DIO)
-    .union(FsOptions::MAX_PAGES);
+    .union(FsOptions::MAX_PAGES)
+    .union(FsOptions::PARALLEL_DIROPS);
 
 /// Replies that failed to reach the kernel, which drops a reply to a request it gave up on.
 #[derive(Default)]
