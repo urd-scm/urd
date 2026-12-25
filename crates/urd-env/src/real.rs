@@ -577,6 +577,25 @@ impl Fs for RealFs {
         Ok(())
     }
 
+    fn make_dir_private(&self, path: &Path) -> io::Result<()> {
+        // Not followed: a link is refused, whatever it leads to.
+        let found = std::fs::symlink_metadata(path)?;
+        if !found.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only a directory is made private",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if found.permissions().mode() & 0o7777 != 0o700 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        Ok(())
+    }
+
     fn try_lock(&self, path: &Path, kind: LockKind) -> io::Result<Option<RealLock>> {
         // A file of its own for each lock: two locks on one open file would not exclude
         // each other.
@@ -660,6 +679,7 @@ fn describe(
         len: found.len(),
         modified: found.modified()?,
         executable: executable(found, kind),
+        private: private(found, kind),
         id,
         file_system,
     })
@@ -772,6 +792,24 @@ fn executable(found: &std::fs::Metadata, kind: EntryKind) -> Option<bool> {
 /// Never known elsewhere: Windows keeps no such bit.
 #[cfg(not(unix))]
 fn executable(_found: &std::fs::Metadata, _kind: EntryKind) -> Option<bool> {
+    None
+}
+
+/// Whether a directory is private, on Unix: its mode gives nothing to its group and to the
+/// others.
+#[cfg(unix)]
+#[allow(
+    clippy::verbose_bit_mask,
+    reason = "the bits of the group and of the others, as a mode is written"
+)]
+fn private(found: &std::fs::Metadata, kind: EntryKind) -> Option<bool> {
+    use std::os::unix::fs::PermissionsExt as _;
+    (kind == EntryKind::Dir).then(|| found.permissions().mode() & 0o077 == 0)
+}
+
+/// Never known elsewhere: Windows keeps no such mode.
+#[cfg(not(unix))]
+fn private(_found: &std::fs::Metadata, _kind: EntryKind) -> Option<bool> {
     None
 }
 
@@ -990,6 +1028,7 @@ mod listing_tests {
             len,
             modified: UNIX_EPOCH,
             executable: None,
+            private: None,
             id: None,
             file_system: None,
         }
@@ -1144,6 +1183,45 @@ mod tests {
         }
 
         fs.remove_file(&path).unwrap();
+        fs.remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_directory_made_private_has_mode_0700_whatever_it_had() {
+        let env = RealEnv::new();
+        let fs = env.fs();
+        let name = format!("urd-env-private-{:016x}", env.random_u64().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        let inner = dir.join("inner");
+        fs.create_dir_all(&inner).unwrap();
+
+        for before in [0o755, 0o750, 0o711, 0o777, 0o2775, 0o1777, 0o700, 0o500] {
+            set_mode(&inner, before);
+            fs.make_dir_private(&inner).unwrap();
+            assert_eq!(mode(&inner), 0o700, "{before:o}");
+            assert_eq!(
+                fs.metadata(&inner).unwrap().private,
+                Some(true),
+                "{before:o}"
+            );
+        }
+        // Private is nothing for the group and the others, whatever the owner may do.
+        for (mode, private) in [
+            (0o755, false),
+            (0o700, true),
+            (0o710, false),
+            (0o701, false),
+            (0o500, true),
+        ] {
+            set_mode(&inner, mode);
+            assert_eq!(
+                fs.metadata(&inner).unwrap().private,
+                Some(private),
+                "{mode:o}"
+            );
+        }
+        set_mode(&inner, 0o755);
+        fs.remove_dir(&inner).unwrap();
         fs.remove_dir(&dir).unwrap();
     }
 }

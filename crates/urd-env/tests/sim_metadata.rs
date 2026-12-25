@@ -488,6 +488,85 @@ fn a_new_file_made_executable_survives_whole_or_not_at_all() {
     assert_eq!(outcomes, BTreeSet::from(expected));
 }
 
+// ----- private directories -----
+
+/// Whether `/d/p` and `/d/q` are private.
+async fn private_dirs(env: SimEnv) -> io::Result<(Option<bool>, Option<bool>)> {
+    let fs = env.fs();
+    let p = fs.metadata(Path::new("/d/p"))?.private;
+    let q = fs.metadata(Path::new("/d/q"))?.private;
+    Ok((p, q))
+}
+
+/// Durable directories `/d/p` and `/d/q`, neither private.
+fn durable_open_dirs(env: &SimEnv) -> io::Result<()> {
+    durable_dir(env)?;
+    env.fs().create_dir_all(Path::new("/d/p"))?;
+    env.fs().create_dir_all(Path::new("/d/q"))?;
+    env.fs().sync_dir(Path::new("/d"))
+}
+
+#[test]
+fn a_new_directory_is_not_private_until_it_is_made_so() {
+    client(SimBuilder::new(1), |env| async move {
+        durable_open_dirs(&env)?;
+        assert_eq!(private_dirs(env.clone()).await?, (Some(false), Some(false)));
+        env.fs().make_dir_private(Path::new("/d/p"))?;
+        assert_eq!(private_dirs(env.clone()).await?, (Some(true), Some(false)));
+        // It belongs to the directory: a new name keeps it.
+        env.fs().rename(Path::new("/d/p"), Path::new("/d/moved"))?;
+        let moved = env.fs().metadata(Path::new("/d/moved"))?;
+        assert_eq!(moved.private, Some(true));
+        Ok(())
+    });
+}
+
+#[test]
+fn a_private_directory_survives_a_crash_once_its_parent_is_synced() {
+    for seed in 0..20 {
+        let (_, found) = across_a_crash(
+            SimBuilder::new(seed),
+            |env| async move {
+                durable_open_dirs(&env)?;
+                env.fs().make_dir_private(Path::new("/d/p"))?;
+                env.fs().sync_dir(Path::new("/d"))
+            },
+            private_dirs,
+        );
+        assert_eq!(found, (Some(true), Some(false)), "seed {seed}");
+    }
+}
+
+#[test]
+fn an_unsynced_private_directory_may_be_found_as_it_was() {
+    let mut outcomes = BTreeSet::new();
+    for seed in 0..40 {
+        let (_, found) = across_a_crash(
+            SimBuilder::new(seed),
+            |env| async move {
+                durable_open_dirs(&env)?;
+                env.fs().make_dir_private(Path::new("/d/p"))
+            },
+            private_dirs,
+        );
+        assert_eq!(found.1, Some(false), "seed {seed}: the other directory");
+        outcomes.insert(found.0);
+    }
+    assert_eq!(outcomes, BTreeSet::from([Some(false), Some(true)]));
+}
+
+#[test]
+fn a_disk_without_modes_makes_no_directory_private() {
+    client(SimBuilder::new(1).executable_bit(false), |env| async move {
+        durable_open_dirs(&env)?;
+        env.fs().make_dir_private(Path::new("/d/p"))?;
+        assert_eq!(private_dirs(env.clone()).await?, (None, None));
+        let err = env.fs().make_dir_private(Path::new("/d/f")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        Ok(())
+    });
+}
+
 // ----- modification times -----
 
 /// The modification times of the writes of a file at `granularity`: the first two in the

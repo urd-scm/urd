@@ -797,9 +797,12 @@ impl SimBuilder {
         self
     }
 
-    /// Whether the disks keep an executable bit, as on Unix (the default), or none, as on
-    /// Windows: then [`Metadata::executable`](crate::Metadata::executable) is always
-    /// `None`, and [`Fs::set_executable`](crate::Fs::set_executable) changes nothing.
+    /// Whether the disks keep the modes of Unix (the default), an executable bit and private
+    /// directories, or none, as on Windows: then
+    /// [`Metadata::executable`](crate::Metadata::executable) and
+    /// [`Metadata::private`](crate::Metadata::private) are always `None`, and
+    /// [`Fs::set_executable`](crate::Fs::set_executable) and
+    /// [`Fs::make_dir_private`](crate::Fs::make_dir_private) change nothing.
     #[must_use]
     pub fn executable_bit(mut self, on: bool) -> Self {
         self.executable_bit = on;

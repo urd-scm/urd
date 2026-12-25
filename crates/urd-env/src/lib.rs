@@ -328,7 +328,8 @@ pub type StreamOf<E> = <<E as Env>::Net as Net>::Stream;
 /// last component is followed by [`Fs::open`], [`Fs::read_dir`],
 /// [`Fs::read_dir_with_metadata`], [`Fs::create_dir_all`] and [`Fs::sync_dir`]; it is not by [`Fs::metadata`], [`Fs::read_link`], [`Fs::symlink`],
 /// [`Fs::rename`] and [`Fs::remove_file`], which act on the link itself, nor by
-/// [`Fs::remove_dir`] and [`Fs::set_executable`], which refuse a link.
+/// [`Fs::remove_dir`], [`Fs::set_executable`] and [`Fs::make_dir_private`], which refuse a
+/// link.
 pub trait Fs: Clone + Send + Sync + 'static {
     /// An open file.
     type File: File;
@@ -513,6 +514,36 @@ pub trait Fs: Clone + Send + Sync + 'static {
     /// for a directory, a symbolic link (which is not followed) or anything else that is not
     /// a file; or the system fails.
     fn set_executable(&self, path: &Path, executable: bool) -> io::Result<()>;
+
+    /// Makes the directory at `path` private: readable, writable and searchable by its owner
+    /// alone, whatever it allowed before, so that no other user of the machine lists it or
+    /// reaches anything inside it. A symbolic link at `path` is not followed.
+    ///
+    /// On Unix, its mode becomes `0700`, and [`Metadata::private`] says `Some(true)`. On
+    /// Windows, which keeps no such mode, it only checks that `path` is a directory: there a
+    /// new directory takes the access rules of its parent, and the folders that are a user's
+    /// own (the profile, its local application data) are closed to the other users already,
+    /// so a directory made in one of them is private from the start.
+    ///
+    /// As with [`Fs::set_executable`], nothing here makes the change durable for sure: after
+    /// a crash the directory may have the mode it had before. A caller that needs it private
+    /// makes it so again when it starts.
+    ///
+    /// The default refuses with [`io::ErrorKind::Unsupported`]: the real and the simulated
+    /// systems override it, and a wrapper of one passes it on.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::NotFound`] if nothing is at `path`; [`io::ErrorKind::InvalidInput`]
+    /// for a file, a symbolic link or anything else that is not a directory; or the system
+    /// fails.
+    fn make_dir_private(&self, path: &Path) -> io::Result<()> {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this file system makes no directory private",
+        ))
+    }
 
     /// The lock of the file at `path`, held as `kind`; `None` if someone holds it in a way
     /// that excludes `kind`.
@@ -707,6 +738,12 @@ pub struct Metadata {
     /// bit doesn't exist there, and a caller that needs it keeps it in its own state. `None`
     /// for anything but a file. See [`Fs::set_executable`].
     pub executable: Option<bool>,
+    /// Whether a directory is private: readable, writable and searchable by its owner alone
+    /// (see [`Fs::make_dir_private`]), where the system keeps such modes.
+    ///
+    /// On Unix, `Some`: whether its mode gives nothing to its group and to the others. On
+    /// Windows, `None`, always. `None` for anything but a directory.
+    pub private: Option<bool>,
     /// What tells this file from every other on the machine while it exists; `None` where
     /// the system or the file system gives no such thing.
     ///
@@ -780,7 +817,8 @@ pub struct OpenOptions {
     /// Make the file, if it is made, readable and writable by its owner alone, from its
     /// first byte: mode `0600` on Unix. A file there already keeps its permissions. Windows
     /// has no such mode: a new file takes the permissions of its directory, and this changes
-    /// nothing; nor does the simulation, which keeps no permissions.
+    /// nothing; nor does the simulation, which keeps no permissions of files (only the
+    /// executable bit, and whether a directory is private).
     pub private: bool,
 }
 

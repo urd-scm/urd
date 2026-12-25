@@ -225,6 +225,22 @@ impl Fs for SimFs {
         )
     }
 
+    fn make_dir_private(&self, path: &Path) -> io::Result<()> {
+        self.host.disk(
+            Cost::Plain,
+            || format!("make_dir_private {}", path.display()),
+            |ctx| {
+                // Without modes, as on Windows, it only reads what is at the path.
+                if ctx.disk.has_executable_bit() {
+                    ctx.inject_write()?;
+                } else {
+                    ctx.inject_read()?;
+                }
+                ctx.disk.make_dir_private(path)
+            },
+        )
+    }
+
     fn try_lock(&self, path: &Path, kind: LockKind) -> io::Result<Option<SimLock>> {
         let path: Arc<Path> = Arc::from(path);
         let taken = self.host.disk_told(

@@ -39,6 +39,7 @@ pub(crate) async fn file_system<E: Env>(env: &E, dir: &Path) {
         metadata_of_entries(&fs, &dir);
         open_files_describe_themselves(&fs, &dir);
         executable_bit(&fs, &dir);
+        private_directories(&fs, &dir);
         symbolic_links(&fs, &dir);
         listings_with_metadata(&fs, &dir);
     })
@@ -379,6 +380,60 @@ fn executable_bit<F: Fs>(fs: &F, dir: &Path) {
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
 }
 
+fn private_directories<F: Fs>(fs: &F, dir: &Path) {
+    let root = dir.join("private");
+    let (made, inner, other) = (
+        root.join("made"),
+        root.join("made").join("inner"),
+        root.join("other"),
+    );
+    fs.create_dir_all(&inner).unwrap();
+    fs.create_dir_all(&other).unwrap();
+    write_new(fs, &root.join("file"), b"data");
+    let private = |path: &Path| fs.metadata(path).unwrap().private;
+    let (inner_before, other_before) = (private(&inner), private(&other));
+
+    fs.make_dir_private(&made).unwrap();
+    if private(&made).is_some() {
+        assert_eq!(private(&made), Some(true));
+        fs.make_dir_private(&made).unwrap();
+        assert_eq!(private(&made), Some(true), "twice is once");
+        // Listed, it says the same.
+        let listed = fs.read_dir_with_metadata(&root).unwrap();
+        let (_, found) = listed.iter().find(|(name, _)| name == "made").unwrap();
+        assert_eq!(found.private, Some(true));
+    } else {
+        println!("private directories: no modes here, so only checked that it changes nothing");
+        assert_eq!(private(&made), None);
+    }
+    // Only that directory: neither what it holds nor its neighbour.
+    assert_eq!(
+        (private(&inner), private(&other)),
+        (inner_before, other_before)
+    );
+    assert_eq!(private(&root.join("file")), None, "a file says nothing");
+
+    // Only a directory is made private.
+    let err = fs.make_dir_private(&root.join("file")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let err = fs.make_dir_private(&root.join("missing")).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}
+
+/// Checks that the link `link` to the directory `target` is not made private, and leaves
+/// its target alone.
+fn no_private_link<F: Fs>(fs: &F, link: &Path, target: &Path) {
+    let before = fs.metadata(target).unwrap();
+    let err = fs.make_dir_private(link).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(fs.metadata(target).unwrap(), before);
+    assert_eq!(
+        fs.metadata(link).unwrap().private,
+        None,
+        "a link says nothing"
+    );
+}
+
 /// Whether `err` is Windows refusing to make a link, for want of the privilege
 /// (`ERROR_PRIVILEGE_NOT_HELD`).
 fn links_refused(err: &io::Error) -> bool {
@@ -475,11 +530,13 @@ fn symbolic_links<F: Fs>(fs: &F, dir: &Path) {
     let err = fs.read_link(&root.join("missing")).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
-    // set_executable and remove_dir refuse a link, and leave its target alone.
+    // set_executable, make_dir_private and remove_dir refuse a link, and leave its target
+    // alone.
     let before = fs.metadata(&root.join("target")).unwrap();
     let err = fs.set_executable(&link, true).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(fs.metadata(&root.join("target")).unwrap(), before);
+    no_private_link(fs, &to_dir, &root.join("real-dir"));
     assert!(fs.remove_dir(&to_dir).is_err());
     assert_eq!(fs.metadata(&to_dir).unwrap().kind, EntryKind::Symlink);
 
