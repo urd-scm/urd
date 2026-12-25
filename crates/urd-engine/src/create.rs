@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use urd_derive::{DeriveError, GraphRecord, RootTree, TreeBatch, What, derive, healed_info_in};
+use urd_derive::{
+    ContentInfo, DeriveError, GraphRecord, RootTree, TreeBatch, What, derive, healed_info_in,
+};
 use urd_env::Env;
 use urd_meta::{Cond, MetaBackend, Outcome, Txn, Write};
 use urd_store::{Namespace, ObjectBackend, ObjectBackendExt, StoreError, StoreFetch};
@@ -138,6 +140,12 @@ struct Batch<'a, E, O, M> {
     /// The version of the regions: the changesets are made known only while they are at
     /// it.
     version: Option<u64>,
+    /// Whether the repository withdrew public copies: the public contents of each
+    /// changeset are then looked for among them.
+    withdrawn: bool,
+    /// The public contents of the changeset being checked, with their paths, to look for
+    /// among the withdrawn copies.
+    public: Vec<(RepoPath, ContentId)>,
 }
 
 /// The refusal of changeset `index` of the batch, whose id is `id`, for `why`.
@@ -154,6 +162,8 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
     /// are now.
     async fn new(engine: &'a Engine<E, O, M>) -> Result<Self, Error> {
         let (regions, version) = engine.read_regions().await?;
+        // Public copies are withdrawn only by a region, and made public again when it goes.
+        let withdrawn = !regions.is_empty() && engine.any_withdrawn().await?;
         Ok(Self {
             engine,
             known: BTreeSet::new(),
@@ -165,6 +175,8 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
             first_parent: None,
             regions,
             version,
+            withdrawn,
+            public: Vec::new(),
         })
     }
 
@@ -338,6 +350,30 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                 }
             }
         }
+        // A content whose public copy is withdrawn is missing there, unless put again.
+        let public = std::mem::take(&mut self.public);
+        let ids: Vec<ContentId> = public.iter().map(|(_, content)| *content).collect();
+        for part in ids
+            .chunks(crate::MAX_ITEMS)
+            .zip(public.chunks(crate::MAX_ITEMS))
+        {
+            let (ids, files) = part;
+            let Some(flags) = self.engine.withdrawn_of(ids, Some(&self.regions)).await? else {
+                break;
+            };
+            if let Some(((path, content), _)) =
+                files.iter().zip(flags).find(|(_, withdrawn)| *withdrawn)
+            {
+                return Err(refusal(
+                    index,
+                    id,
+                    ChangesetRefusal::MissingContent {
+                        path: path.clone(),
+                        content: *content,
+                    },
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -380,10 +416,16 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
         } else {
             // The length is in the info of the contents: they are read, once, only to heal
             // an info that is missing.
-            let Some(info) = healed_info_in(&engine.objects, &key.0, *content)
+            let mut info = healed_info_in(&engine.objects, &key.0, *content)
                 .await
-                .map_err(Error::content)?
-            else {
+                .map_err(Error::content)?;
+            if info.is_none()
+                && let Namespace::Region(region) = &key.0
+                && self.regions.is_copying(region)
+            {
+                info = copy_into(engine, &self.regions, region, *content).await?;
+            }
+            let Some(info) = info else {
                 return Err(refusal(
                     index,
                     id,
@@ -393,6 +435,9 @@ impl<'a, E: Env, O: ObjectBackend, M: MetaBackend> Batch<'a, E, O, M> {
                     },
                 ));
             };
+            if key.0.is_public() && self.withdrawn {
+                self.public.push((path.clone(), *content));
+            }
             sizes.insert(key, info.size);
             info.size
         };
@@ -469,9 +514,9 @@ pub(crate) async fn contents_in_regions<E: Env, O: ObjectBackend, M: MetaBackend
         }
         Err(error) => return Err(Error::objects(error)),
     };
-    let held = |path: &RepoPath, change: &FileChange| match (regions.namespace_of(path), change) {
-        (ns @ Namespace::Region(_), FileChange::Change { content, .. }) => Some((ns, *content)),
-        _ => None,
+    let held = |path: &RepoPath, change: &FileChange| match change {
+        FileChange::Change { content, .. } => Some((regions.namespace_of(path), *content)),
+        FileChange::Delete => None,
     };
     let mut wanted = Vec::new();
     match &changeset.file_changes {
@@ -495,17 +540,54 @@ pub(crate) async fn contents_in_regions<E: Env, O: ObjectBackend, M: MetaBackend
             }
         }
     }
+    let mut public = Vec::new();
     for (ns, content) in wanted {
-        if !engine
+        let Namespace::Region(region) = &ns else {
+            public.push(content);
+            continue;
+        };
+        if engine
             .objects
             .has_in(&ns, content.hash())
             .await
             .map_err(Error::objects)?
         {
+            continue;
+        }
+        if !regions.is_copying(region)
+            || copy_into(engine, regions, region, content).await?.is_none()
+        {
             return Ok(false);
         }
     }
+    for part in public.chunks(crate::MAX_ITEMS) {
+        match engine.withdrawn_of(part, Some(regions)).await? {
+            None => break,
+            Some(flags) if flags.contains(&true) => return Ok(false),
+            Some(_) => {}
+        }
+    }
     Ok(true)
+}
+
+/// Copies `content` into the namespace of the region `region`, which is copying the history
+/// of its folder (`regions` hold it), from where it copies it, for a changeset that names it
+/// at a path of the folder: its info, or `None` if it is not there either. The copy may not
+/// have reached it yet, or may never: it reads only the changesets known before.
+async fn copy_into<E: Env, O: ObjectBackend, M: MetaBackend>(
+    engine: &Engine<E, O, M>,
+    regions: &RegionMap,
+    region: &urd_store::RegionId,
+    content: ContentId,
+) -> Result<Option<ContentInfo>, Error> {
+    let Some(bytes) = engine.copied_from_read(regions, region, content).await? else {
+        return Ok(None);
+    };
+    let (_, info) = ContentInfo::of(&bytes);
+    engine
+        .put_all(&Namespace::Region(region.clone()), vec![(bytes, None)])
+        .await?;
+    Ok(Some(info))
 }
 
 /// Derives the tree of changeset `id`, at `index` in the batch.

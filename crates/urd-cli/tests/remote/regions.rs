@@ -1,6 +1,6 @@
 //! Regions on a server: a folder whose files only its people read and write, set, listed,
 //! shown, logged and removed by `urd region`; changed only with a token that administers
-//! the repository; refused over a folder with files in history.
+//! the repository.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -181,7 +181,7 @@ fn an_admin_sets_lists_shows_logs_and_removes_a_region() {
 }
 
 #[test]
-fn a_region_is_changed_only_by_an_admin_and_only_over_a_folder_new_to_history() {
+fn a_region_is_changed_only_by_an_admin_and_only_by_the_rules_of_regions() {
     on_loopback(|env, root, server| async move {
         let url = server.url();
         let ada = person(&root.join("home"), false);
@@ -193,22 +193,8 @@ fn a_region_is_changed_only_by_an_admin_and_only_over_a_folder_new_to_history() 
         let set = ["region", "set", "hr", "--folder", "people", "--json"];
         ok(&env, &p, &ada, &set).await;
 
-        // Over a folder with a file in history; over the folder of another; another folder
-        // for a region; a name no token can carry: each refused, nothing changed.
-        let ran = urd(
-            &env,
-            &p,
-            &ada,
-            &["region", "set", "code", "--folder", "src", "--json"],
-        )
-        .await;
-        let refused = failed(&ran, "rejected", Exit::Rejected);
-        assert_eq!(
-            refused["details"]["reason"], "folder-in-history",
-            "{refused}"
-        );
-        assert_eq!(refused["details"]["path"], "src", "{refused}");
-        assert!(refused["details"]["changeset"].is_string(), "{refused}");
+        // Over the folder of another; another folder for a region; a name no token can
+        // carry: each refused, nothing changed.
         let other = ["region", "set", "people", "--folder", "people", "--json"];
         let refused = failed(
             &urd(&env, &p, &ada, &other).await,

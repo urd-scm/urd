@@ -67,6 +67,9 @@ pub struct Engine<E, O, M> {
     actor: Option<Arc<str>>,
     /// Whether it checks that its user may read and write each region it reads and writes.
     checked: bool,
+    /// What it calls once it declared a region whose folder's history is to be copied: what
+    /// runs the copies ([`Engine::copy_regions`]) is told so.
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) breaks: Breaks,
 }
 
@@ -100,6 +103,7 @@ impl<E: Clone, O: Clone, M: Clone> Clone for Engine<E, O, M> {
             git_ids: self.git_ids.clone(),
             actor: self.actor.clone(),
             checked: self.checked,
+            wake: self.wake.clone(),
             breaks: self.breaks,
         }
     }
@@ -120,6 +124,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             git_ids: GitIdCache::new(GIT_CACHE_BYTES),
             actor: None,
             checked: false,
+            wake: None,
             breaks: Breaks::default(),
         }
     }
@@ -186,6 +191,42 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
         crate::region_ops::finish(self).await
     }
 
+    /// Runs the copy of the history of the folder of each region that is copying it, one
+    /// region after the other, until none is: each copies the contents of every version of
+    /// its folder's files, in every changeset the repository knows, into its namespace, then
+    /// withdraws their public copies that no public path uses, then makes the region active.
+    /// Gives the regions it made active. A server runs it in the background when it opens a
+    /// repository, and again each time a region needs it ([`on_region_copy`](Self::on_region_copy)).
+    ///
+    /// Each copy goes on from where it stopped: what it did is kept as it goes, so a copy
+    /// cut by a crash, a stop or a failure goes on at the next run. Two runs at once do no
+    /// harm: one of them stops.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] if a store fails: what was done stays done, and the next run goes
+    /// on from there. [`Refusal::ChangedDuringCall`] if changesets kept being made known
+    /// while the last step ran: the next run goes on.
+    pub async fn copy_regions(&self) -> Result<Vec<RegionId>, Error> {
+        Box::pin(crate::region_copy::run_all(self)).await
+    }
+
+    /// The same engine, calling `wake` each time it declares a region over a folder with
+    /// files in history, whose copy then waits to run ([`copy_regions`](Self::copy_regions)).
+    /// Clones of it call it too, as those acting for a caller.
+    #[must_use]
+    pub fn on_region_copy(mut self, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        self.wake = Some(Arc::new(wake));
+        self
+    }
+
+    /// Tells what runs the copies that a region waits for one.
+    pub(crate) fn wake_copies(&self) {
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+
     /// The user whose access to regions it checks, if it checks it.
     pub(crate) fn checked_user(&self) -> Option<&str> {
         if self.checked { self.actor() } else { None }
@@ -205,17 +246,22 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
     }
 
     /// Refuses `ns` if it is the namespace of a region the repository does not have, or,
-    /// for a checked engine, one its user may not read (or write, if `write`).
-    async fn check_namespace(&self, ns: &Namespace, write: bool) -> Result<(), Error> {
+    /// for a checked engine, one its user may not read (or write, if `write`); gives the
+    /// regions read for a region's namespace, and nothing for the public one.
+    async fn check_namespace(
+        &self,
+        ns: &Namespace,
+        write: bool,
+    ) -> Result<Option<RegionMap>, Error> {
         let Some(region) = ns.region() else {
-            return Ok(());
+            return Ok(None);
         };
         let (regions, _) = self.read_regions().await?;
         if !regions.contains(region) {
             return Err(unknown_region(region));
         }
         let Some(user) = self.checked_user() else {
-            return Ok(());
+            return Ok(Some(regions));
         };
         let denied = if write {
             regions
@@ -230,7 +276,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
                     region: denied.id.clone(),
                 })
         };
-        denied.map_err(Error::Refused)
+        denied.map_err(Error::Refused)?;
+        Ok(Some(regions))
     }
 
     /// Makes the state of a repository in `meta`, if it has none, and gives the engine
@@ -651,7 +698,13 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> Engine<E, O, M> {
             }))
             .await,
         )?;
-        Ok(puts.iter().map(ContentPut::id).collect())
+        let ids: Vec<ContentId> = puts.iter().map(ContentPut::id).collect();
+        // Whoever puts the bytes in the public namespace has them: a public copy withdrawn
+        // is public again.
+        if ns.is_public() {
+            self.restore_public(&ids).await?;
+        }
+        Ok(ids)
     }
 }
 
@@ -662,12 +715,20 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
 
     async fn has_contents_in(&self, ns: &Namespace, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
         check_ids(ids.len())?;
-        self.check_namespace(ns, false).await?;
+        let regions = self.check_namespace(ns, false).await?;
+        let (Some(regions), Some(region)) = (regions, ns.region()) else {
+            return self.public_has(ids).await;
+        };
         let answers = join_all(ids.iter().map(|id| self.objects.has_in(ns, id.hash()))).await;
-        answers
+        let mut held = answers
             .into_iter()
             .map(|answer| answer.map_err(Error::objects))
-            .collect()
+            .collect::<Result<Vec<bool>, Error>>()?;
+        if regions.is_copying(region) && held.iter().any(|&held| !held) {
+            self.copied_from_has(&regions, region, ids, &mut held)
+                .await?;
+        }
+        Ok(held)
     }
 
     async fn put_contents(&self, contents: Vec<Vec<u8>>) -> Result<Vec<ContentId>, Error> {
@@ -736,7 +797,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     }
 
     async fn read_content(&self, id: ContentId) -> Result<Option<Vec<u8>>, Error> {
-        self.objects.get_content(id).await.map_err(Error::objects)
+        self.public_read(id).await
     }
 
     async fn read_content_in(
@@ -744,11 +805,19 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         ns: &Namespace,
         id: ContentId,
     ) -> Result<Option<Vec<u8>>, Error> {
-        self.check_namespace(ns, false).await?;
-        self.objects
+        let regions = self.check_namespace(ns, false).await?;
+        let (Some(regions), Some(region)) = (regions, ns.region()) else {
+            return self.public_read(id).await;
+        };
+        let read = self
+            .objects
             .get_content_in(ns, id)
             .await
-            .map_err(Error::objects)
+            .map_err(Error::objects)?;
+        if read.is_none() && regions.is_copying(region) {
+            return self.copied_from_read(&regions, region, id).await;
+        }
+        Ok(read)
     }
 
     async fn content_infos(&self, ids: &[ContentId]) -> Result<Vec<Option<ContentInfo>>, Error> {
@@ -761,7 +830,7 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         ids: &[ContentId],
     ) -> Result<Vec<Option<ContentInfo>>, Error> {
         check_ids(ids.len())?;
-        self.check_namespace(ns, false).await?;
+        let regions = self.check_namespace(ns, false).await?;
         let read = join_all(ids.iter().map(|&id| content_info_in(&self.objects, ns, id))).await;
         let mut healed = BTreeMap::new();
         let mut infos = Vec::with_capacity(ids.len());
@@ -782,6 +851,21 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
             }
             infos.push(info);
         }
+        match (&regions, ns.region()) {
+            (Some(regions), Some(region)) if regions.is_copying(region) => {
+                for (&id, info) in ids.iter().zip(infos.iter_mut()) {
+                    if info.is_none() {
+                        *info = self.copied_from_info(regions, region, id).await?;
+                    }
+                }
+            }
+            (Some(_), Some(_)) => {}
+            _ => {
+                if infos.iter().any(Option::is_some) {
+                    self.hide_withdrawn(ids, &mut infos, None).await?;
+                }
+            }
+        }
         Ok(infos)
     }
 
@@ -796,8 +880,8 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         blobs: &[Oid],
     ) -> Result<Vec<Option<ContentId>>, Error> {
         check_ids(blobs.len())?;
-        self.check_namespace(ns, false).await?;
-        join_all(
+        let regions = self.check_namespace(ns, false).await?;
+        let mut found = join_all(
             blobs
                 .iter()
                 .map(|&blob| blob_content_in(&self.objects, ns, blob)),
@@ -805,7 +889,29 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
         .await
         .into_iter()
         .map(|answer| answer.map_err(Error::content))
-        .collect()
+        .collect::<Result<Vec<_>, Error>>()?;
+        match (&regions, ns.region()) {
+            (Some(regions), Some(region)) if regions.is_copying(region) => {
+                for (&blob, content) in blobs.iter().zip(found.iter_mut()) {
+                    if content.is_none() {
+                        *content = self.copied_from_blob(regions, region, blob).await?;
+                    }
+                }
+            }
+            (Some(_), Some(_)) => {}
+            _ => {
+                let contents: Vec<ContentId> = found.iter().flatten().copied().collect();
+                if let Some(flags) = self.withdrawn_of(&contents, None).await? {
+                    let mut flags = flags.into_iter();
+                    for content in found.iter_mut().filter(|content| content.is_some()) {
+                        if flags.next().unwrap_or(false) {
+                            *content = None;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
@@ -832,7 +938,12 @@ impl<E: Env, O: ObjectBackend, M: MetaBackend> RepoApi for Engine<E, O, M> {
     }
 
     async fn regions(&self) -> Result<RegionMap, Error> {
-        Ok(self.read_regions().await?.0)
+        crate::region_copy::with_progress(self, self.read_regions().await?.0).await
+    }
+
+    async fn withdrawn(&self, ids: &[ContentId]) -> Result<Option<Vec<bool>>, Error> {
+        check_ids(ids.len())?;
+        self.withdrawn_of(ids, None).await
     }
 
     async fn set_region(&self, region: &Region) -> Result<Region, Error> {

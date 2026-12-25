@@ -1,6 +1,6 @@
 //! A region set while changesets are made known, through two engines over the same stores:
-//! no lock, and never a region over a folder that a known changeset has files in with its
-//! contents outside the region.
+//! no lock, and never a region active over a folder that a known changeset has files in
+//! with its contents outside the region.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
@@ -12,12 +12,10 @@ use common::{
     write,
 };
 use urd_engine::state::REGIONS_KEY;
-use urd_engine::{
-    ChangesetRefusal, Engine, Error, RefName, RefRules, Refusal, Region, RegionRefusal, RepoApi,
-};
+use urd_engine::{ChangesetRefusal, Engine, Error, RefName, RefRules, Refusal, Region, RepoApi};
 use urd_meta::MemMeta;
 use urd_store::{MemObjects, Namespace, RegionId};
-use urd_types::id::ChangesetId;
+use urd_types::id::{ChangesetId, ContentId};
 
 /// `hr` over `people`, read and written by ada.
 fn hr() -> Region {
@@ -68,7 +66,7 @@ async fn commit(
 }
 
 #[test]
-fn a_changeset_made_known_between_the_scan_and_the_write_of_a_region_refuses_it() {
+fn a_changeset_made_known_between_the_scan_and_the_write_of_a_region_makes_it_copy_it() {
     run(async {
         let (plain, objects, meta, first, version) = repository().await;
         let (paused, reached, go) = Paused::on(meta, REGIONS_KEY);
@@ -83,14 +81,32 @@ fn a_changeset_made_known_between_the_scan_and_the_write_of_a_region_refuses_it(
             go.send(()).unwrap();
             id
         });
-        match set {
-            Err(Error::Refused(Refusal::Region {
-                why: RegionRefusal::FolderInHistory { changeset },
-                ..
-            })) => assert_eq!(changeset, raced),
-            other => panic!("a region over a folder with files in history: {other:?}"),
-        }
-        assert!(plain.regions().await.unwrap().is_empty());
+        assert!(set.unwrap().state.is_copying());
+        assert_eq!(
+            plain.workspace(&default_ws()).await.unwrap().unwrap().head,
+            Some(raced)
+        );
+        assert_eq!(
+            plain.copy_regions().await.unwrap(),
+            std::slice::from_ref(&region.id)
+        );
+        let ada = plain.clone().checked_for("ada");
+        assert_eq!(
+            ada.read_content_in(
+                &Namespace::Region(region.id.clone()),
+                ContentId::of(&content(2))
+            )
+            .await
+            .unwrap(),
+            Some(content(2))
+        );
+        assert_eq!(
+            plain
+                .read_content(ContentId::of(&content(2)))
+                .await
+                .unwrap(),
+            None
+        );
     });
 }
 

@@ -136,7 +136,9 @@ message RegionRefused {
   oneof why {
     // Its folder is the folder of another region: that region's id.
     string folder_taken = 2;
-    // Its folder has a file in the tree of a changeset: that changeset's id.
+    // Its folder has a file in the tree of a changeset: that changeset's id. Given only by
+    // a server of an earlier version: a server now copies such a folder's history into the
+    // region.
     bytes folder_in_history = 3;
     // Another folder for a region that exists: the region's folder, which never changes.
     string folder_fixed = 4;

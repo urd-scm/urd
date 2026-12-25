@@ -578,6 +578,30 @@ pub trait RepoApi: Send + Sync {
         }
     }
 
+    /// Whether the public copy of each of `ids` is withdrawn, in their order: `None` if the
+    /// repository withdrew no public copy at all.
+    ///
+    /// Declaring a region over a folder with files in history copies their contents into
+    /// the region's namespace, then withdraws their public copies that no public path uses,
+    /// in any changeset: the public namespace then holds no such content for any read. The
+    /// content calls of the public namespace answer as if it were missing; what serves
+    /// objects by their ids beside a repository asks this first. A put of the bytes in the
+    /// public namespace makes them public again.
+    ///
+    /// The default withdrew nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::TooManyItems`](crate::Refusal::TooManyItems) past [`MAX_ITEMS`];
+    /// [`Error::Failed`] if the store fails; [`Error::Damaged`] if a record is wrong.
+    fn withdrawn(
+        &self,
+        ids: &[ContentId],
+    ) -> impl Future<Output = Result<Option<Vec<bool>>, Error>> + Send {
+        let _ = ids;
+        std::future::ready(Ok(None))
+    }
+
     /// The info of each of the contents `ids`, in their order: its size and its git blob
     /// id, read from its record, not from the content. `None` for contents the repository
     /// does not hold.
@@ -728,20 +752,23 @@ pub trait RepoApi: Send + Sync {
     /// repository keeps it: every writer among the readers. A region that is already so
     /// changes nothing. Each change is logged, with the caller ([`region_log`](Self::region_log)).
     ///
-    /// A region is made only over a folder that no file of any changeset the repository
-    /// knows is in, as its contents in history are public; the folder of a region never
-    /// changes. One transaction, on the condition of the version of the regions it read:
-    /// a changeset made known meanwhile was checked against the regions it read, and the
-    /// change runs again.
+    /// A region made over a folder with no file in any changeset the repository knows is
+    /// active at once. Over a folder with files in history it is copying
+    /// ([`RegionState::Copying`](crate::RegionState::Copying)): the contents of every past
+    /// version of them are copied into its namespace in the background, then the public
+    /// copies that no public path uses are withdrawn, and it is active (logged, by no
+    /// one). The folder of a region never changes. One transaction, on the condition of the
+    /// version of the regions it read: a changeset made known meanwhile was checked against
+    /// the regions it read, and the change runs again.
     ///
     /// A server lets only a token that administers the repository change its regions.
     ///
     /// # Errors
     ///
     /// [`Refusal::Region`](crate::Refusal::Region), with the rule
-    /// ([`RegionRefusal`](crate::RegionRefusal)): a folder taken by another region, a
-    /// folder with files in history, another folder for a region that exists, a user name
-    /// that breaks the rules, regions too large to keep;
+    /// ([`RegionRefusal`](crate::RegionRefusal)): a folder taken by another region,
+    /// another folder for a region that exists, a user name that breaks the rules, regions
+    /// too large to keep;
     /// [`Refusal::ChangedDuringCall`](crate::Refusal::ChangedDuringCall) if the regions,
     /// or the changesets known, changed under it each time it ran; [`Error::Failed`] if a store fails. The default refuses
     /// every region as [`Refusal::UnknownRegion`](crate::Refusal::UnknownRegion): an
@@ -751,9 +778,10 @@ pub trait RepoApi: Send + Sync {
     }
 
     /// Removes the region `id`: its contents are copied to the namespace its files fall in
-    /// without it (that of the region around it, or the public one), then the record is
-    /// removed and logged, then the region's namespace is dropped. Every reader of its
-    /// files reads them all along.
+    /// without it (that of the region around it, or the public one, where their withdrawn
+    /// public copies are public again), then the record is removed and logged, then the
+    /// region's namespace is dropped. Every reader of its files reads them all along. A
+    /// copy of the history of its folder still running stops first.
     ///
     /// Stopped between two steps, a contents may be in both namespaces, which is harmless;
     /// a region's namespace that the repository no longer has is dropped when a server

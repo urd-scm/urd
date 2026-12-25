@@ -22,8 +22,8 @@ use common::{MemEngine, Server, changeset, content, encoded, path, run, write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use urd_auth::{Grant, Op, Repos, RootKey, Verifier};
 use urd_engine::{
-    ChangesetRefusal, Engine, Error, Refusal, Region, RegionRefusal, RepoApi, Transport,
-    TransportKind, WorkspaceName,
+    ChangesetRefusal, CopyProgress, Engine, Error, Refusal, Region, RegionRefusal, RegionState,
+    RepoApi, Transport, TransportKind, WorkspaceName,
 };
 use urd_env::{Env, Net, RealEnv};
 use urd_meta::MemMeta;
@@ -307,7 +307,7 @@ fn a_denial_is_permission_denied_and_a_refused_change_of_a_region_a_failed_preco
                 &checked,
                 regions,
                 "Set",
-                &set("README", "ada"),
+                &set("people", "ada"),
                 "root",
                 Op::Admin
             )
@@ -377,19 +377,19 @@ fn the_regions_are_managed_over_the_wire_by_an_admin_and_listed_by_any_reader() 
                 why: RegionRefusal::FolderTaken { other: id("ops") },
             }
         );
+        // Over a path with a file in history, it copies the history first, as it says.
+        let docs = admin
+            .set_region(&Region::new(id("docs"), path("README")))
+            .await
+            .unwrap();
+        assert_eq!(docs.state, RegionState::Copying(CopyProgress::default()));
+        assert_eq!(reader.region(&id("docs")).await.unwrap(), Some(docs));
+        checked.engine.copy_regions().await.unwrap();
         assert_eq!(
-            refused(
-                admin
-                    .set_region(&Region::new(id("docs"), path("README")))
-                    .await
-            ),
-            Refusal::Region {
-                region: id("docs"),
-                why: RegionRefusal::FolderInHistory {
-                    changeset: checked.head
-                },
-            }
+            reader.region(&id("docs")).await.unwrap().unwrap().state,
+            RegionState::Active
         );
+        admin.remove_region(&id("docs")).await.unwrap();
         assert!(matches!(
             refused(
                 admin
@@ -425,6 +425,9 @@ fn the_regions_are_managed_over_the_wire_by_an_admin_and_listed_by_any_reader() 
                 ("hr", None, false, true),
                 ("pay", None, false, true),
                 ("ops", Some("root"), false, true),
+                ("docs", Some("root"), false, true),
+                ("docs", None, true, true),
+                ("docs", Some("root"), true, false),
                 ("ops", Some("root"), true, false),
             ]
         );
@@ -436,7 +439,7 @@ fn the_regions_are_managed_over_the_wire_by_an_admin_and_listed_by_any_reader() 
             .region_log(Some(&id("ops")), Some(log.changes[2].sequence), 10)
             .await
             .unwrap();
-        assert_eq!(page.changes, log.changes[3..]);
+        assert_eq!(page.changes, log.changes[6..]);
         checked.server.stop().await;
     });
 }
