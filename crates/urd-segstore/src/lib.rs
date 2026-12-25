@@ -46,7 +46,8 @@
 //!   it checks the frame's checksum, type and codec, and that it is the frame of the id
 //!   asked, but neither decompresses nor hashes its payload, which is its reader's part.
 //! - [`SegStore::get`] and [`SegStore::contains`] look in memory first, then in the index;
-//!   [`SegStore::stats`] reads memory only. Many tasks may call at once, and reads never
+//!   [`SegStore::contains_many`] does it for many ids at once, in one read of the index's
+//!   store; [`SegStore::stats`] reads memory only. Many tasks may call at once, and reads never
 //!   wait for appends, nor for the index's writes.
 //! - **Fail-stop.** After any error from the disk while appending, syncing or starting a
 //!   segment, the store is **poisoned**: every later put and get fails with
@@ -1229,6 +1230,61 @@ impl<E: Env> SegStore<E> {
         })
     }
 
+    /// Whether the store holds each of `ids`, in the order given: for each, what
+    /// [`SegStore::contains`] says. Memory first, for all of them under one lock; then the
+    /// index, for those it may hold, in one read of its store for every
+    /// [`CONTAINS_READ`] of them ([`urd_meta::MetaBackend::get_many`]), where a lookup of
+    /// each would make one read of each.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] if the index's store fails.
+    pub async fn contains_many(&self, ids: &[Hash]) -> Result<Vec<bool>, StoreError> {
+        let trust_any = planted!(self.shared.options, TrustPastMark);
+        let mut held = vec![false; ids.len()];
+        // Those the index may hold: by their place in `ids`.
+        let mut asked = Vec::new();
+        // One look at memory, and at the mark, for all: an object that left memory before it
+        // did so with the mark moved past it, so the index answers for it.
+        let trusted = {
+            let state = self.shared.state();
+            for (at, id) in ids.iter().enumerate() {
+                if state.objects.contains_key(id) || state.looked_up.contains_key(id) {
+                    held[at] = true;
+                    continue;
+                }
+                // Nothing trusted, or the session wrote every entry it trusts and never this id.
+                let not_written = state.own_ids.as_ref().is_some_and(|own| !own.may_hold(id));
+                if (state.trusted == Mark::NONE || not_written) && !trust_any {
+                    continue;
+                }
+                asked.push(at);
+            }
+            state.trusted
+        };
+        let Some(index) = &self.shared.index else {
+            return Ok(held);
+        };
+        for chunk in asked.chunks(CONTAINS_READ) {
+            let chunk_ids: Vec<Hash> = chunk.iter().map(|&at| ids[at]).collect();
+            let found = index.lookup_many(&chunk_ids).await.map_err(index_failed)?;
+            for ((&at, id), found) in chunk.iter().zip(chunk_ids).zip(found) {
+                held[at] = match found {
+                    Some(found) if found.foreign && (found.at.before(trusted) || trust_any) => {
+                        self.readable_foreign(id, found.at, trusted).await
+                    }
+                    Some(found) if found.at.before(trusted) => {
+                        self.keep_looked_up(id, found.at, trusted);
+                        true
+                    }
+                    Some(_) => trust_any,
+                    None => false,
+                };
+            }
+        }
+        Ok(held)
+    }
+
     /// The size of the store. Reads memory only: the count of the objects the index holds
     /// below its mark, as its last transaction wrote it (or as the store found it when it
     /// opened), and the objects in memory. An object that the index holds and that was
@@ -1280,6 +1336,10 @@ impl<E: Env> SegStore<E> {
 
 /// A put stores an object compressed only if that saves at least one byte in this many.
 const MIN_SAVING: usize = 8;
+
+/// The most ids of [`SegStore::contains_many`] one read of the index's store looks up: the
+/// entries it reads are held in memory together.
+pub const CONTAINS_READ: usize = 1024;
 
 /// The largest object a put compresses on its caller's task: a larger one is compressed in
 /// the blocking pool, so that the caller's thread does not stop for long.
