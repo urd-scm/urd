@@ -408,9 +408,21 @@ fn check(mnt: &Path, changes: &[Changed], source: &Source, big: u64) -> Stale {
 /// entries and attributes of every path, the pages of every file about to change, the
 /// listings of directories about to change, and negative entries for names about to
 /// appear.
+/// A walk that goes on past errors: after a move of the base that left the kernel's caches
+/// stale, a listing may name what a lookup no longer finds.
+fn walk_lenient(dir: &Path, n: &mut u64) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.filter_map(Result::ok) {
+        *n += 1;
+        if fs::symlink_metadata(e.path()).is_ok_and(|md| md.is_dir()) {
+            walk_lenient(&e.path(), n);
+        }
+    }
+}
+
 fn warm_for_switch(mnt: &Path, changes: &[Changed], hold: bool) -> io::Result<Vec<File>> {
     let mut n = 0;
-    walk(mnt, &mut n)?;
+    walk_lenient(mnt, &mut n);
     let mut held = Vec::new();
     for c in changes {
         let p = mnt.join(&c.path);
