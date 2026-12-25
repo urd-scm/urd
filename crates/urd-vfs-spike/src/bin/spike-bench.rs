@@ -518,7 +518,14 @@ fn run(o: &Opts) -> io::Result<()> {
         if !wants(name) {
             continue;
         }
-        for (config, more) in [("ttl3600", &[][..]), ("ttl0", &["--ttl", "0"][..])] {
+        // With no kernel caching, a recursive listing costs minutes and says nothing the
+        // stats don't: only the cheaper workloads run that way.
+        let configs: &[(&str, &[&str])] = if matches!(*name, "ls-lR" | "walk") {
+            &[("ttl3600", &[])]
+        } else {
+            &[("ttl3600", &[]), ("ttl0", &["--ttl", "0"])]
+        };
+        for &(config, more) in configs {
             let (mut cold, mut warm) = (Vec::new(), Vec::new());
             let (mut cold_reqs, mut warm_reqs) = (String::new(), String::new());
             for _ in 0..o.reps {
