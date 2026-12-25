@@ -709,6 +709,82 @@ fn checkout_links_of_the_wrong_type_says_where_and_which() {
     );
 }
 
+// ----- the daemon -----
+
+#[test]
+fn the_bound_of_the_daemon_s_caches_is_a_key_of_the_user_s_file_alone() {
+    for (user, expected) in [
+        (None, None),
+        (Some("[node]\ncache-limit = 1048576\n"), Some(1 << 20)),
+        (Some("node.cache-limit = 0x400\n"), Some(1024)),
+        (Some("node.cache-limit = 1_000\n"), Some(1000)),
+        (Some("[node]\ncache-limit = \"20 GiB\"\n"), Some(20 << 30)),
+        (
+            Some("node = { cache-limit = \"512MiB\" }\n"),
+            Some(512 << 20),
+        ),
+    ] {
+        let (config, warnings) = load(user, None, "/w", &[]);
+        let expected = expected.map(|value| Setting {
+            value,
+            source: Source::File(path(USER)),
+        });
+        assert_eq!(config.unwrap().node_cache_limit, expected, "{user:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    assert_eq!(config::NODE_CACHE_LIMIT, "node.cache-limit");
+
+    // A repository's file can't say it: the daemon serves every repository of the user.
+    let (config, warnings) = load(
+        Some("node.cache-limit = 2048\n"),
+        Some("[node]\ncache-limit = 1024\nother = 1\n"),
+        "/w",
+        &[],
+    );
+    assert_eq!(
+        config
+            .unwrap()
+            .node_cache_limit
+            .map(|setting| setting.value),
+        Some(2048)
+    );
+    assert_eq!(
+        warnings,
+        [
+            format!(
+                "{}:3:1: unknown key `node.other`, ignored",
+                path(REPO).display()
+            ),
+            format!(
+                "{}: `node.cache-limit` belongs in the user's file: ignored here",
+                path(REPO).display()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_bound_of_the_daemon_s_caches_that_says_no_size_says_where() {
+    for (text, key, at) in [
+        (
+            "[node]\ncache-limit = \"lots\"\n",
+            "node.cache-limit",
+            (2, 15),
+        ),
+        ("[node]\ncache-limit = -1\n", "node.cache-limit", (2, 15)),
+        ("[node]\ncache-limit = 1.5\n", "node.cache-limit", (2, 15)),
+        ("node = 1\n", "node", (1, 8)),
+    ] {
+        let failure = invalid(text.as_bytes());
+        assert_eq!(failure.code, Code::InvalidConfig, "{text:?}");
+        assert_eq!(
+            place(&failure),
+            (Some(at.0), Some(at.1), Some(key.to_owned())),
+            "{text:?}"
+        );
+    }
+}
+
 #[test]
 fn parse_is_the_rule_of_one_file() {
     let (settings, warnings) =

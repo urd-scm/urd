@@ -1,19 +1,24 @@
-//! `urd node`: the daemon of this machine, in the foreground, until it is asked to stop.
+//! `urd node`: the daemon of this machine, in the foreground, until it is asked to stop;
+//! `urd node status`: whether it runs, and what its caches take on the disk.
 //!
 //! It is the one command that listens to the process's signals: Ctrl-C, or `SIGTERM` on the
 //! systems that have it, stops it, after the calls under way.
+//!
+//! Its caches take at most the bound that `URD_NODE_CACHE_LIMIT` says, else the user's
+//! configuration (`node.cache-limit`), else [`DEFAULT_CACHE_LIMIT`].
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use urd_env::{Env, Listener, Net};
-use urd_node::{LOCK_FILE, Node, NodeError, NodeOptions};
+use urd_node::{DEFAULT_CACHE_LIMIT, LOCK_FILE, Node, NodeError, NodeOptions};
 
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::node;
 use crate::output::{Answer, Document};
+use crate::progress::size;
 
 /// What `urd node` says once its daemon stopped.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -34,20 +39,46 @@ impl Answer for Stopped {
     }
 }
 
-/// Runs `urd node`: serves the daemon of the machine on a free port of the loopback, from
-/// its folder ([`node::folder_of`]), until the process is asked to stop. Says where it
-/// serves on `err`, for a person.
-///
-/// # Errors
-///
-/// `in-use` if another daemon serves the folder; `io` if no folder can be named, or the
-/// disk or the network fails.
-pub async fn run<E: Env>(
-    context: &mut Context<E>,
-    err: &mut dyn io::Write,
-) -> Result<Stopped, Failure> {
-    let env = context.env().clone();
-    let dir = node::folder_of(context.vars()).ok_or_else(|| {
+/// What `urd node status` says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Status {
+    /// The daemon's folder.
+    pub dir: String,
+    /// The port of the loopback a daemon serves the folder on, if one runs.
+    pub port: Option<u16>,
+    /// The bytes its caches take on the disk, measured now.
+    pub bytes: u64,
+    /// How many caches there are: one per repository of a server.
+    pub caches: usize,
+    /// The most they take: the running daemon's bound, or else the one a daemon started now
+    /// would have.
+    pub limit: u64,
+}
+
+impl Document for Status {
+    const SCHEMA: &'static str = "urd.node.status.v1";
+}
+
+impl Answer for Status {
+    fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
+        match self.port {
+            Some(port) => writeln!(out, "a daemon serves {} on 127.0.0.1:{port}", self.dir)?,
+            None => writeln!(out, "no daemon serves {}", self.dir)?,
+        }
+        writeln!(
+            out,
+            "its caches take {} of at most {}, in {} cache{}",
+            size(self.bytes),
+            size(self.limit),
+            self.caches,
+            if self.caches == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// The daemon's folder, for the variables of `context`.
+fn folder<E: Env>(context: &Context<E>) -> Result<PathBuf, Failure> {
+    node::folder_of(context.vars()).ok_or_else(|| {
         let error = io::Error::new(io::ErrorKind::NotFound, "no folder of caches is named");
         let mut failure = Failure::io("can't name the folder of the daemon", None, &error);
         failure.hint = Some(format!(
@@ -55,10 +86,91 @@ pub async fn run<E: Env>(
             node::NODE_DIR_VAR
         ));
         failure
-    })?;
-    let daemon = Node::open(env.clone(), &dir, NodeOptions::default())
+    })
+}
+
+/// The bound of the daemon's caches: the variable's, else the configuration's, else the
+/// default.
+///
+/// # Errors
+///
+/// `usage` if the variable says no size; the errors of [`Context::config`].
+pub async fn cache_limit<E: Env>(context: &mut Context<E>) -> Result<u64, Failure> {
+    if let Some(value) = context.vars().get(node::CACHE_LIMIT_VAR) {
+        let text = value.to_string_lossy();
+        return node::parse_size(&text).ok_or_else(|| {
+            Failure::new(
+                format!("{} is no size: {text:?}", node::CACHE_LIMIT_VAR),
+                Some("give bytes, or a number and a unit: 10GiB, 500 MiB".to_owned()),
+                Details::Usage {
+                    problem: "invalid-value",
+                    argument: Some(node::CACHE_LIMIT_VAR.to_owned()),
+                    value: Some(text.into_owned()),
+                    suggestions: Vec::new(),
+                },
+            )
+        });
+    }
+    let config = context.config().await?;
+    Ok(config
+        .node_cache_limit
+        .as_ref()
+        .map_or(DEFAULT_CACHE_LIMIT, |setting| setting.value))
+}
+
+/// What the caches in the daemon's folder `dir` take, for a person or a program.
+async fn measured<E: Env>(env: &E, dir: &Path) -> Result<urd_node::Usage, Failure> {
+    urd_node::usage(env, dir)
+        .await
+        .map_err(|error| Failure::io("can't measure the caches of the daemon", Some(dir), &error))
+}
+
+/// Runs `urd node status`: whether a daemon serves its folder, and what its caches take on
+/// the disk, against their bound.
+///
+/// # Errors
+///
+/// `io` if no folder can be named or the disk fails; the errors of [`cache_limit`].
+pub async fn status<E: Env>(context: &mut Context<E>) -> Result<Status, Failure> {
+    let env = context.env().clone();
+    let dir = folder(context)?;
+    let found = urd_node::find(&env, &dir)
+        .await
+        .map_err(|error| Failure::io("can't look for the daemon", Some(&dir), &error))?;
+    let usage = measured(&env, &dir).await?;
+    let limit = match found.as_ref().and_then(|found| found.limit) {
+        Some(limit) => limit,
+        None => cache_limit(context).await?,
+    };
+    Ok(Status {
+        dir: dir.display().to_string(),
+        port: found.map(|found| found.port),
+        bytes: usage.bytes,
+        caches: usage.caches,
+        limit,
+    })
+}
+
+/// Runs `urd node`: serves the daemon of the machine on a free port of the loopback, from
+/// its folder ([`node::folder_of`]), until the process is asked to stop. Says where it
+/// serves, and what its caches take, on `err`, for a person.
+///
+/// # Errors
+///
+/// `in-use` if another daemon serves the folder; `io` if no folder can be named, or the
+/// disk or the network fails; the errors of [`cache_limit`].
+pub async fn run<E: Env>(
+    context: &mut Context<E>,
+    err: &mut dyn io::Write,
+) -> Result<Stopped, Failure> {
+    let env = context.env().clone();
+    let dir = folder(context)?;
+    let limit = cache_limit(context).await?;
+    let options = NodeOptions::default().with_cache_limit(limit);
+    let daemon = Node::open(env.clone(), &dir, options)
         .await
         .map_err(|error| failed(&error, &dir))?;
+    let usage = measured(&env, &dir).await?;
     let listener = env
         .net()
         .bind(0)
@@ -69,8 +181,11 @@ pub async fn run<E: Env>(
         .map_err(|error| Failure::io("can't read the port listened on", None, &error))?;
     let _ = writeln!(
         err,
-        "the daemon serves 127.0.0.1:{port}, from {}; Ctrl-C stops it",
-        dir.display()
+        "the daemon serves 127.0.0.1:{port}, from {}, whose caches take {} of at most {}; \
+         Ctrl-C stops it",
+        dir.display(),
+        size(usage.bytes),
+        size(limit)
     );
     let _ = err.flush();
     daemon
@@ -84,7 +199,7 @@ pub async fn run<E: Env>(
 }
 
 /// The failure of the daemon of the folder `dir`.
-fn failed(error: &NodeError, dir: &std::path::Path) -> Failure {
+fn failed(error: &NodeError, dir: &Path) -> Failure {
     match error {
         NodeError::Running { .. } => {
             let lock: PathBuf = dir.join(LOCK_FILE);

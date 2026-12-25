@@ -11,6 +11,7 @@
 //! | `checkout.links` | boolean | whether the system makes symbolic links in the working copy, `true` if absent. Where it makes none, as Windows for a user without the privilege to make them, a checkout writes each link as a file holding its target, and with `false` a status takes such a file for its link, a commit stores it as one (see [`urd_wc::Options::without_links`]). A clone, a sync or a switch that had to write links so sets it to `false`, unless the file says something of it already; never guessed otherwise. Read from the repository's file only |
 //! | `remote.<name>.url` | string | the base URL of a repository on a server, under a name of the repository's (`urd remote add` writes it); read from the repository's file only |
 //! | `server.remote` | string | the remote that is the repository's server: every command then works through it, and `.urd/store` keeps a cache of what it read (`urd publish` and `urd clone` write it); read from the repository's file only |
+//! | `node.cache-limit` | integer or string | the most the caches of the daemon of the machine (`urd node`) take on the disk: bytes, or a number and a unit, `"10 GiB"` (see [`crate::node::parse_size`]); 10 GiB if absent. The variable `URD_NODE_CACHE_LIMIT` wins over it. Read from the user's file only |
 //!
 //! A key that this version does not know is a warning, not a failure, as a newer version may
 //! have written it. Nothing is ever guessed from the system: no login, no host name. A wrong
@@ -56,6 +57,9 @@ pub const SERVER_REMOTE: &str = "server.remote";
 /// The key that says whether the system makes links in the working copy.
 pub const CHECKOUT_LINKS: &str = "checkout.links";
 
+/// The key that bounds the caches of the daemon of the machine.
+pub const NODE_CACHE_LIMIT: &str = "node.cache-limit";
+
 /// The longest name of a remote, in bytes.
 pub const MAX_REMOTE_NAME: usize = 64;
 
@@ -100,6 +104,8 @@ pub struct Settings {
     pub server: Option<String>,
     /// `checkout.links`.
     pub checkout_links: Option<bool>,
+    /// `node.cache-limit`, in bytes.
+    pub node_cache_limit: Option<u64>,
 }
 
 /// Where the value of a setting came from.
@@ -141,6 +147,8 @@ pub struct Config {
     pub ignore_git: Option<Setting<bool>>,
     /// `checkout.links`, from the repository's file.
     pub checkout_links: Option<Setting<bool>>,
+    /// `node.cache-limit`, in bytes, from the user's file.
+    pub node_cache_limit: Option<Setting<u64>>,
     /// The user's file, read or not: where an identity belongs.
     pub user_file: Option<PathBuf>,
 }
@@ -173,6 +181,7 @@ pub async fn load<E: Env>(
         user_email: None,
         ignore_git: None,
         checkout_links: None,
+        node_cache_limit: None,
         user_file: user.map(Path::to_path_buf),
     };
     let mut warnings = Vec::new();
@@ -197,6 +206,12 @@ pub async fn load<E: Env>(
                 file.display()
             ));
         }
+        if own && settings.node_cache_limit.is_some() {
+            warnings.push(format!(
+                "{}: `{NODE_CACHE_LIMIT}` belongs in the user's file: ignored here",
+                file.display()
+            ));
+        }
         if !own && settings.checkout_links.is_some() {
             warnings.push(format!(
                 "{}: `{CHECKOUT_LINKS}` belongs in a repository's own file, `.urd/{FILE_NAME}`: \
@@ -216,6 +231,12 @@ pub async fn load<E: Env>(
         }
         if let Some(value) = settings.ignore_git {
             config.ignore_git = Some(Setting {
+                value,
+                source: Source::File(file.to_path_buf()),
+            });
+        }
+        if let Some(value) = settings.node_cache_limit.filter(|_| !own) {
+            config.node_cache_limit = Some(Setting {
                 value,
                 source: Source::File(file.to_path_buf()),
             });
@@ -417,6 +438,10 @@ pub fn parse(file: &Path, bytes: &[u8]) -> Result<(Settings, Vec<String>), Failu
             parse_server(file, text, value, &mut settings, &mut unknown)?;
             continue;
         }
+        if name == "node" {
+            settings.node_cache_limit = parse_node(file, text, value, &mut unknown)?;
+            continue;
+        }
         if name != "user" {
             unknown.push((key.span().start, name.to_owned()));
             continue;
@@ -493,6 +518,55 @@ fn parse_flag(
         flag = Some(*set);
     }
     Ok(flag)
+}
+
+/// The table `node` of the file `file`, whose text is `text`: the bytes of its
+/// `cache-limit`, if it sets it. Its other keys go to `unknown`, with where they are.
+///
+/// # Errors
+///
+/// `invalid-config` if it is not a table, or its limit neither a number of bytes nor a size
+/// with a unit.
+fn parse_node(
+    file: &Path,
+    text: &str,
+    value: &toml::Spanned<DeValue<'_>>,
+    unknown: &mut Vec<(usize, String)>,
+) -> Result<Option<u64>, Failure> {
+    let DeValue::Table(fields) = value.get_ref() else {
+        return Err(wrong_type(
+            file,
+            text,
+            "node",
+            "a table",
+            value.span().start,
+        ));
+    };
+    let mut limit = None;
+    for (name, value) in fields {
+        if name.get_ref() != "cache-limit" {
+            unknown.push((name.span().start, format!("node.{}", name.get_ref())));
+            continue;
+        }
+        let bytes = match value.get_ref() {
+            DeValue::Integer(integer) => {
+                u64::from_str_radix(integer.as_str(), integer.radix()).ok()
+            }
+            DeValue::String(size) => crate::node::parse_size(size),
+            _ => None,
+        };
+        let Some(bytes) = bytes else {
+            return Err(wrong_type(
+                file,
+                text,
+                NODE_CACHE_LIMIT,
+                "a number of bytes, or a size such as \"10 GiB\"",
+                value.span().start,
+            ));
+        };
+        limit = Some(bytes);
+    }
+    Ok(limit)
 }
 
 /// Whether the TOML `text` sets the key `name` at its top: a table or a value.

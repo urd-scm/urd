@@ -32,6 +32,31 @@ pub const NODE_VAR: &str = "URD_NODE";
 /// The variable that names the daemon's folder.
 pub const NODE_DIR_VAR: &str = "URD_NODE_DIR";
 
+/// The variable that bounds the daemon's caches on the disk, as [`parse_size`] reads it:
+/// over the configuration's `node.cache-limit`.
+pub const CACHE_LIMIT_VAR: &str = "URD_NODE_CACHE_LIMIT";
+
+/// The bytes `text` says: a number of bytes, or a number then a unit, `B`, `KiB`, `MiB`,
+/// `GiB` or `TiB` in any case, a space between or not; `None` if it says none, or more than
+/// fits in 64 bits.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let number: u64 = number.parse().ok()?;
+    let unit = unit.trim_start();
+    let shift = if unit.is_empty() {
+        0
+    } else {
+        10 * ["b", "kib", "mib", "gib", "tib"]
+            .iter()
+            .position(|known| unit.eq_ignore_ascii_case(known))?
+    };
+    number.checked_mul(1 << shift)
+}
+
 /// The way to a repository through the daemon of the machine.
 #[derive(Debug)]
 pub struct Route {
@@ -151,6 +176,31 @@ mod tests {
             .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
             .collect();
         Vars::new(map, system)
+    }
+
+    #[test]
+    fn a_size_is_bytes_or_a_number_and_a_binary_unit() {
+        for (text, bytes) in [
+            ("0", Some(0)),
+            ("1234", Some(1234)),
+            ("12 B", Some(12)),
+            ("3KiB", Some(3 << 10)),
+            ("10 GiB", Some(10 << 30)),
+            (" 7 mib ", Some(7 << 20)),
+            ("2 TiB", Some(2 << 40)),
+            ("16777216 TiB", None),
+            ("18446744073709551615", Some(u64::MAX)),
+            ("18446744073709551616", None),
+            ("", None),
+            ("GiB", None),
+            ("10 GB", None),
+            ("10 G", None),
+            ("1.5 GiB", None),
+            ("-1", None),
+            ("10 GiB more", None),
+        ] {
+            assert_eq!(parse_size(text), bytes, "{text:?}");
+        }
     }
 
     #[test]
