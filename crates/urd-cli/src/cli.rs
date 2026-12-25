@@ -416,8 +416,13 @@ A region is a folder of a repository on a server whose files only its readers re
 only its writers write; a writer is a reader too. A region inside another is read and
 written by the people of both. Its record names users as the server's tokens do, and a
 token that administers the repository has no access to a region its user is not in. Only
-such a token sets or removes a region; any token lists, shows and logs them. A region is
-set over a folder with no file in the history yet; removed, its files are public.";
+such a token sets or removes a region; any token lists, shows and logs them.
+
+A region made over a folder with files in the history copies them, every past version, into
+its namespace on the server, then withdraws the public copies that no file outside a region
+holds: it is copying until then, and active after; `--wait` waits for it. What a client or
+another server fetched before stays with them. Removed, its files are public, past
+versions included.";
 
 /// The arguments of `urd region`.
 #[derive(Debug, Args)]
@@ -445,10 +450,13 @@ pub enum RegionCommand {
         /// Who writes its files, and reads them: users, with commas between
         #[arg(long = "write", value_name = "USERS", value_delimiter = ',', action = ArgAction::Append)]
         writers: Vec<String>,
+        /// Wait until the history of its folder is copied into it and the region is active
+        #[arg(long)]
+        wait: bool,
     },
-    /// List the regions, each with its folder and its people
+    /// List the regions, each with its folder, its people and its state
     List,
-    /// Show a region: its folder, its readers and its writers
+    /// Show a region: its folder, its readers, its writers and its state
     Show {
         /// The region
         #[arg(value_name = "ID", value_parser = region_id)]

@@ -1,6 +1,6 @@
 //! Regions on a server: a folder whose files only its people read and write, set, listed,
 //! shown, logged and removed by `urd region`; changed only with a token that administers
-//! the repository.
+//! the repository; made over a folder with files in history, copying it, waited for.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -52,7 +52,7 @@ async fn published<E: Env>(env: &E, p: &Path, vars: &Vars, url: &str) {
 /// The region `hr` over `people`, as the documents write it, read by `readers` and written
 /// by `writers`.
 fn hr(readers: &[&str], writers: &[&str]) -> Value {
-    json!({"id": "hr", "folder": "people", "readers": readers, "writers": writers})
+    json!({"id": "hr", "folder": "people", "readers": readers, "writers": writers, "state": "active"})
 }
 
 /// The changes of the log `log`, without what a run can't fix: when each was made, and
@@ -147,7 +147,8 @@ fn an_admin_sets_lists_shows_logs_and_removes_a_region() {
         assert_eq!(set, with_schema(&made, "urd.region-set.v1"));
         assert_eq!(
             ok(&env, &p, &ada, &["region", "show", "hr"]).await,
-            "region   hr\nfolder   people\nreaders  ada, bob, grace\nwriters  ada, grace\n"
+            "region   hr\nfolder   people\nreaders  ada, bob, grace\nwriters  ada, grace\n\
+             state    active\n"
         );
         let shown = doc(&ok(&env, &p, &ada, &["region", "show", "hr", "--json"]).await);
         assert_eq!(shown, with_schema(&made, "urd.region-show.v1"));
@@ -160,7 +161,7 @@ fn an_admin_sets_lists_shows_logs_and_removes_a_region() {
         let changed = hr(&["ada"], &["ada"]);
         let eng = ["region", "set", "eng", "--folder", "work/eng"];
         ok(&env, &p, &ada, &eng).await;
-        let eng = json!({"id": "eng", "folder": "work/eng", "readers": [], "writers": []});
+        let eng = json!({"id": "eng", "folder": "work/eng", "readers": [], "writers": [], "state": "active"});
         assert_eq!(
             doc(&ok(&env, &p, &ada, &["region", "list", "--json"]).await),
             json!({"schema": "urd.region-list.v1", "regions": [eng, changed]})
@@ -176,6 +177,51 @@ fn an_admin_sets_lists_shows_logs_and_removes_a_region() {
             json!({"schema": "urd.region-remove.v1", "id": "hr"})
         );
         the_log_keeps_every_change(&env, &p, &ada, &made, &changed).await;
+        server.stop().await;
+    });
+}
+
+#[test]
+fn a_region_over_a_folder_with_history_copies_it_and_is_waited_for() {
+    on_loopback(|env, root, server| async move {
+        let url = server.url();
+        let ada = person(&root.join("home"), false);
+        let p = root.join("p");
+        mkdir(&env, &root).await;
+        let admin = token_of(&env, &server.dir, "ada", Op::Admin).await;
+        login(&env, &root, &ada, &url, &admin).await;
+        published(&env, &p, &ada, &url).await;
+        write(&env, &p.join("src").join("lib.rs"), b"pub fn two() {}\n").await;
+        ok(&env, &p, &ada, &["commit", "-m", "two"]).await;
+
+        // Waited for, it is active: its history copied.
+        let set = [
+            "region", "set", "code", "--folder", "src", "--read", "ada", "--wait", "--json",
+        ];
+        let set = doc(&ok(&env, &p, &ada, &set).await);
+        assert_eq!(set["state"], "active", "{set}");
+        assert!(set.get("progress").is_none(), "{set}");
+        let text = ok(&env, &p, &ada, &["region", "show", "code"]).await;
+        assert!(text.ends_with("state    active\n"), "{text}");
+        // The log has the step, by no one.
+        let log = doc(&ok(&env, &p, &ada, &["region", "log", "code", "--json"]).await);
+        let changes = changes(&log);
+        assert_eq!(changes.len(), 2, "{log}");
+        assert_eq!(changes[0]["after"]["state"], "copying", "{log}");
+        assert_eq!(changes[1]["by"], Value::Null, "{log}");
+        assert_eq!(changes[1]["after"]["state"], "active", "{log}");
+        let text = ok(&env, &p, &ada, &["region", "log", "code"]).await;
+        assert!(
+            text.lines().last().unwrap().ends_with("-  code is active"),
+            "{text}"
+        );
+
+        // Not waited for, it says that the copy goes on.
+        let set = ["region", "set", "notes", "--folder", "docs"];
+        write(&env, &p.join("docs").join("a.md"), b"a\n").await;
+        ok(&env, &p, &ada, &["commit", "-m", "three"]).await;
+        let text = ok(&env, &p, &ada, &set).await;
+        assert!(text.contains("in the background"), "{text}");
         server.stop().await;
     });
 }
