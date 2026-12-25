@@ -80,6 +80,7 @@ type Boxed<'a, T> = Pin<Box<dyn Future<Output = Result<T, MetaError>> + Send + '
 trait Backend: Send + Sync + 'static {
     fn txn(&self, txn: Txn) -> Boxed<'_, Outcome>;
     fn get<'a>(&'a self, key: &'a [u8]) -> Boxed<'a, Read<Option<Entry>>>;
+    fn get_many(&self, keys: Vec<Key>) -> Boxed<'_, Read<Vec<Option<Entry>>>>;
     fn scan(&self, range: KeyRange, limit: usize) -> Boxed<'_, Read<Vec<(Key, Entry)>>>;
 }
 
@@ -91,6 +92,10 @@ impl<M: MetaBackend> Backend for M {
 
     fn get<'a>(&'a self, key: &'a [u8]) -> Boxed<'a, Read<Option<Entry>>> {
         Box::pin(MetaBackend::get(self, key))
+    }
+
+    fn get_many(&self, keys: Vec<Key>) -> Boxed<'_, Read<Vec<Option<Entry>>>> {
+        Box::pin(MetaBackend::get_many(self, keys))
     }
 
     fn scan(&self, range: KeyRange, limit: usize) -> Boxed<'_, Read<Vec<(Key, Entry)>>> {
@@ -270,13 +275,34 @@ impl Index {
     pub(crate) async fn lookup(&self, id: Hash) -> Result<Option<Found>, MetaError> {
         let key = self.entry_key(id);
         let read = self.store.get(&key).await?;
-        match read.value {
-            None => Ok(None),
-            Some(entry) => decode_entry(&entry.value).map(Some).ok_or_else(|| {
-                MetaError::Corrupt(format!("the index's entry of object {id} is damaged"))
-            }),
-        }
+        read.value.map(|entry| decoded(id, &entry)).transpose()
     }
+
+    /// The entry of each of `ids`, in the order given, if the index holds one: in one read
+    /// of its store ([`MetaBackend::get_many`]), where a lookup of each would make one read
+    /// of each. The caller bounds the list.
+    pub(crate) async fn lookup_many(&self, ids: &[Hash]) -> Result<Vec<Option<Found>>, MetaError> {
+        let keys = ids.iter().map(|id| self.entry_key(*id)).collect();
+        let read = self.store.get_many(keys).await?;
+        if read.value.len() != ids.len() {
+            return Err(MetaError::Internal(format!(
+                "a read of {} keys gave {} answers",
+                ids.len(),
+                read.value.len()
+            )));
+        }
+        read.value
+            .into_iter()
+            .zip(ids)
+            .map(|(entry, id)| entry.map(|entry| decoded(*id, &entry)).transpose())
+            .collect()
+    }
+}
+
+/// The entry of the object `id` that `entry` holds.
+fn decoded(id: Hash, entry: &Entry) -> Result<Found, MetaError> {
+    decode_entry(&entry.value)
+        .ok_or_else(|| MetaError::Corrupt(format!("the index's entry of object {id} is damaged")))
 }
 
 /// The error for an outcome that is not a commit: the index's transactions have no
