@@ -884,7 +884,8 @@ fn base_entry(entry: Entry) -> BaseEntry {
 
 /// What a failure of a call of the engine on the repository at `location` is, but a lost
 /// race, which only a creation meets and handles: `io` if a store failed, `denied` for a
-/// write of a workspace of another, `rejected` if the engine refused the call otherwise,
+/// write of a workspace of another, or a read or a write of a region by one who is not of
+/// its people (a changeset included), `rejected` if the engine refused the call otherwise,
 /// the failures of [`transport_failure`] for a call to a server that failed on the way,
 /// `damaged-repository` otherwise.
 pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failure {
@@ -900,6 +901,10 @@ pub(crate) fn engine_failure(error: &EngineError, location: &Location) -> Failur
         EngineError::Refused(
             refusal @ (Refusal::NotReader { region } | Refusal::NotWriter { region }),
         ) => not_of_region(region, refusal),
+        EngineError::Refused(refusal @ Refusal::Changeset { why, .. }) => match why.as_ref() {
+            ChangesetRefusal::NotWriter { region, .. } => not_of_region(region, refusal),
+            _ => rejected(refusal),
+        },
         EngineError::Refused(Refusal::ChangedDuringCall) => changed_during_call(),
         EngineError::Refused(refusal) => rejected(refusal),
         EngineError::Transport(transport) => transport_failure(transport),
