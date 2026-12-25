@@ -153,6 +153,7 @@
 //! | `followed` | 1 | `urd ws delete` of the workspace the working copy follows |
 //! | `no-such-region` | 1 | `urd region show` or `urd region remove` of a region the repository does not have |
 //! | `changed-during-call` | 4 | the repository changed under a call each time it was tried, as when a region is set while changesets are made known: nothing was written, and the command run again goes through |
+//! | `regions-changed` | 2 | a commit made for the regions the working copy knew, which changed on the server since: nothing was committed, and the working copy follows them for the commit run again |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!

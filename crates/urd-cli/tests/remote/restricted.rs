@@ -367,3 +367,42 @@ fn an_export_to_git_wants_every_region_read() {
         server.stop().await;
     });
 }
+
+#[test]
+fn a_region_set_is_followed_at_once_where_it_is_set_and_at_a_refused_commit_elsewhere() {
+    on_loopback(|env, root, server| async move {
+        let people = with_secret(&env, &root, &server).await;
+        clone(&env, &root, &people.bob, &server.url(), "bob").await;
+        let (p, b) = (root.join("ada"), root.join("bob"));
+
+        // Ada makes a region over `notes` in her working copy, which follows it at once:
+        // her commit there sends its contents to the region.
+        let set = [
+            "region", "set", "notes", "--folder", "notes", "--write", "ada,bob",
+        ];
+        ok(&env, &p, &people.ada, &set).await;
+        write(&env, &p.join("notes").join("a.txt"), b"a note\n").await;
+        ok(&env, &p, &people.ada, &["commit", "-m", "a note"]).await;
+        assert_eq!(ok(&env, &p, &people.ada, &["status"]).await, "no changes\n");
+
+        // Bob's working copy knew nothing of it: his commit there is refused, as made for
+        // the regions of before, and nothing is lost; his working copy follows them.
+        let (head, _) = main_and_parent(&server).await;
+        write(&env, &b.join("notes").join("b.txt"), b"bob's note\n").await;
+        let ran = urd(&env, &b, &people.bob, &["commit", "-m", "b", "--json"]).await;
+        let refused = failed(&ran, "regions-changed", Exit::Conflict);
+        assert!(
+            refused["hint"].as_str().unwrap().contains("commit again"),
+            "{refused}"
+        );
+        assert_eq!(main_and_parent(&server).await.0, head, "nothing was made");
+        let note = read(&env, &b, "notes/b.txt").await;
+        assert_eq!(note.as_deref(), Some(&b"bob's note\n"[..]));
+
+        // His commit run again goes through.
+        ok(&env, &b, &people.bob, &["commit", "-m", "b"]).await;
+        assert_eq!(ok(&env, &b, &people.bob, &["status"]).await, "no changes\n");
+        assert_ne!(main_and_parent(&server).await.0, head);
+        server.stop().await;
+    });
+}

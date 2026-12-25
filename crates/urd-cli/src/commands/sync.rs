@@ -180,6 +180,7 @@ pub async fn sync<E: Env>(
             location,
             scanned,
             &now,
+            false,
             ("a sync", false),
         ))
         .await?;

@@ -259,6 +259,7 @@ async fn switch<E: Env, M: MetaBackend>(
                 location,
                 &scanned,
                 &now,
+                false,
                 ("a switch", true),
             ))
             .await?;

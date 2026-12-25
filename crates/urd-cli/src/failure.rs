@@ -158,11 +158,14 @@ pub enum Code {
     NoSuchRegion,
     /// The repository changed under a call each time it was tried.
     ChangedDuringCall,
+    /// A commit made for regions that changed on the server since the working copy
+    /// followed them.
+    RegionsChanged,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 57] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -219,6 +222,7 @@ impl Code {
         Self::Followed,
         Self::NoSuchRegion,
         Self::ChangedDuringCall,
+        Self::RegionsChanged,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -280,6 +284,7 @@ impl Code {
             Self::Followed => "followed",
             Self::NoSuchRegion => "no-such-region",
             Self::ChangedDuringCall => "changed-during-call",
+            Self::RegionsChanged => "regions-changed",
         }
     }
 
@@ -331,7 +336,9 @@ impl Code {
             | Self::NotAWorkspace
             | Self::Followed
             | Self::NoSuchRegion => Exit::Error,
-            Self::WorkspaceMoved | Self::Diverged | Self::RefMoved => Exit::Conflict,
+            Self::WorkspaceMoved | Self::Diverged | Self::RefMoved | Self::RegionsChanged => {
+                Exit::Conflict
+            }
             Self::Rejected | Self::OtherConfiguration | Self::Denied | Self::NotForward => {
                 Exit::Rejected
             }
@@ -809,6 +816,8 @@ pub enum Details {
     },
     /// Of `changed-during-call`.
     ChangedDuringCall {},
+    /// Of `regions-changed`.
+    RegionsChanged {},
 }
 
 /// A commit that does not verify, as a document writes it.
@@ -913,6 +922,7 @@ impl Details {
             Self::Followed { .. } => Code::Followed,
             Self::NoSuchRegion { .. } => Code::NoSuchRegion,
             Self::ChangedDuringCall {} => Code::ChangedDuringCall,
+            Self::RegionsChanged {} => Code::RegionsChanged,
         }
     }
 }
