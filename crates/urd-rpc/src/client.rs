@@ -822,6 +822,10 @@ impl RepoApi for RemoteClient {
         self.list_regions().await
     }
 
+    async fn region_access(&self) -> Result<urd_engine::RegionAccess, Error> {
+        self.list_access().await
+    }
+
     async fn region(&self, id: &RegionId) -> Result<Option<Region>, Error> {
         self.show_region(id).await
     }

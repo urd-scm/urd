@@ -474,8 +474,8 @@ pub use name::{
     InvalidWorkspaceName, RefName, SourceId, SourceIdPrefix, SourceName, WorkspaceName,
 };
 pub use regions::{
-    CopyProgress, MAX_USER_LEN, Region, RegionChange, RegionLogPage, RegionMap, RegionState,
-    is_user_name,
+    CopyProgress, MAX_USER_LEN, Region, RegionAccess, RegionChange, RegionLogPage, RegionMap,
+    RegionState, is_user_name,
 };
 /// The info of a content, as [`RepoApi::content_infos`] gives it: re-exported from
 /// `urd-derive`, so that a caller names it through this crate.

@@ -11,7 +11,8 @@ use std::future::Future;
 
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
 use urd_engine::{
-    CopyProgress, Error, Region, RegionChange, RegionLogPage, RegionMap, RegionState, RepoApi,
+    CopyProgress, Error, Region, RegionAccess, RegionChange, RegionLogPage, RegionMap, RegionState,
+    RepoApi,
 };
 use urd_proto::regions::v1 as pr;
 use urd_store::RegionId;
@@ -55,7 +56,7 @@ handlers! {
 /// Each call: its request read, the repository asked, its answer written.
 mod calls {
     use super::{
-        ConnectError, RepoApi, change_message, region, region_message, regions_message, size,
+        ConnectError, RepoApi, access_message, change_message, region, region_message, size,
         to_connect, wire,
     };
     use urd_proto::regions::v1 as pr;
@@ -64,8 +65,11 @@ mod calls {
     type Answer<T> = Result<T, ConnectError>;
 
     pub(super) async fn list<A: RepoApi>(repo: &A, _: pr::ListRequest) -> Answer<pr::ListResponse> {
-        let regions = repo.regions().await.map_err(|error| to_connect(&error))?;
-        Ok(regions_message(&regions))
+        let access = repo
+            .region_access()
+            .await
+            .map_err(|error| to_connect(&error))?;
+        Ok(access_message(&access))
     }
 
     pub(super) async fn show<A: RepoApi>(
@@ -193,10 +197,15 @@ fn maybe_region<P: buffa::ProtoBox<pr::Region>>(
     field.as_option().map(region).transpose()
 }
 
-/// Every region, for the wire.
-fn regions_message(regions: &RegionMap) -> pr::ListResponse {
+/// Every region, for the wire, with whether the caller reads and writes each.
+fn access_message(access: &RegionAccess) -> pr::ListResponse {
+    let region = |region: &Region| pr::Region {
+        reads: access.reads.contains(&region.id),
+        writes: access.writes.contains(&region.id),
+        ..region_message(region)
+    };
     pr::ListResponse {
-        regions: regions.regions().into_iter().map(region_message).collect(),
+        regions: access.map.regions().into_iter().map(region).collect(),
         ..Default::default()
     }
 }
@@ -255,16 +264,29 @@ impl RemoteClient {
 
     /// [`RepoApi::regions`], asked of the server.
     pub(crate) async fn list_regions(&self) -> Result<RegionMap, Error> {
+        Ok(self.list_access().await?.map)
+    }
+
+    /// [`RepoApi::region_access`], asked of the server: the regions, with whether the
+    /// caller reads and writes each, as the server says.
+    pub(crate) async fn list_access(&self) -> Result<RegionAccess, Error> {
         let client = self.regions_client();
         let answer = self
             .call(client.list_with_options(pr::ListRequest::default(), self.options()))
             .await?
             .into_owned();
-        let regions = answer
-            .regions
-            .iter()
-            .map(|message| self::answer(region(message)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut access = RegionAccess::default();
+        let mut regions = Vec::with_capacity(answer.regions.len());
+        for message in &answer.regions {
+            let read = self::answer(region(message))?;
+            if message.reads {
+                access.reads.insert(read.id.clone());
+            }
+            if message.writes {
+                access.writes.insert(read.id.clone());
+            }
+            regions.push(read);
+        }
         let count = regions.len();
         let map: RegionMap = regions.into_iter().map(Region::normalized).collect();
         // Two regions of one id, or over one folder, would leave one out of the map.
@@ -275,7 +297,8 @@ impl RemoteClient {
                 "a repository has one region of each id, and one over each folder",
             )));
         }
-        Ok(map)
+        access.map = map;
+        Ok(access)
     }
 
     /// [`RepoApi::region`], asked of the server.

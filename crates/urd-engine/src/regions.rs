@@ -427,6 +427,113 @@ impl FromIterator<Region> for RegionMap {
     }
 }
 
+/// The regions of a repository as one caller sees them: the map, and which regions the
+/// caller reads and writes, nested regions intersecting (a caller reads a region if it reads
+/// it and every region around it). A server says it for the user of the caller's token
+/// ([`RepoApi::region_access`](crate::RepoApi::region_access)), so that a client never
+/// reads its token nor applies the rules itself.
+///
+/// ```
+/// use urd_engine::{Region, RegionAccess, RegionMap};
+/// use urd_store::RegionId;
+/// use urd_types::path::RepoPath;
+///
+/// let path = |p| RepoPath::new(p).unwrap();
+/// let map = RegionMap::new()
+///     .with(Region::new(RegionId::new("hr")?, path("people")).reading(["ada"]))
+///     .with(Region::new(RegionId::new("ops")?, path("keys")).writing(["olga"]));
+/// let ada = RegionAccess::of(map, Some("ada"));
+/// assert!(ada.unread(&path("people/ada.txt")).is_none());
+/// assert_eq!(ada.unwritten(&path("people/ada.txt")).map(|r| r.id.as_str()), Some("hr"));
+/// // What ada's working copy leaves out.
+/// let hidden: Vec<&str> = ada.hidden().iter().map(|r| r.folder.as_str()).collect();
+/// assert_eq!(hidden, ["keys"]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionAccess {
+    /// The regions of the repository.
+    pub map: RegionMap,
+    /// The regions whose contents the caller reads: readers of them and of every region
+    /// around them.
+    pub reads: BTreeSet<RegionId>,
+    /// The regions whose files the caller writes: writers of them and of every region
+    /// around them.
+    pub writes: BTreeSet<RegionId>,
+}
+
+impl RegionAccess {
+    /// The regions `map` as `user` sees them, by the rules of [`RegionMap::may_read`] and
+    /// [`RegionMap::may_write`]; with no user, as a repository that checks no one sees them:
+    /// every region read and written.
+    pub fn of(map: RegionMap, user: Option<&str>) -> Self {
+        let ids = map.regions().into_iter().map(|region| &region.id);
+        let (reads, writes) = match user {
+            None => (ids.clone().cloned().collect(), ids.cloned().collect()),
+            Some(user) => (
+                ids.clone()
+                    .filter(|id| map.may_read(user, id).is_ok())
+                    .cloned()
+                    .collect(),
+                ids.filter(|id| map.may_write(user, id).is_ok())
+                    .cloned()
+                    .collect(),
+            ),
+        };
+        Self { map, reads, writes }
+    }
+
+    /// Whether the repository has no region.
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// The namespace the contents of the file at `path` are kept in
+    /// ([`RegionMap::namespace_of`]).
+    pub fn namespace_of(&self, path: &RepoPath) -> Namespace {
+        self.map.namespace_of(path)
+    }
+
+    /// Whether the caller reads the namespace `ns`: the public one, or a region it reads.
+    pub fn may_read_namespace(&self, ns: &Namespace) -> bool {
+        ns.region().is_none_or(|region| self.reads.contains(region))
+    }
+
+    /// The outermost region holding the file at `path` that the caller does not read, if
+    /// any: then the caller reads nothing of the file but its name, size and id.
+    pub fn unread(&self, path: &RepoPath) -> Option<&Region> {
+        self.map
+            .regions_of(path)
+            .into_iter()
+            .find(|region| !self.reads.contains(&region.id))
+    }
+
+    /// The outermost region holding the file at `path` that the caller does not write, if
+    /// any: then a changeset of the caller's that changes the file is refused.
+    pub fn unwritten(&self, path: &RepoPath) -> Option<&Region> {
+        self.map
+            .regions_of(path)
+            .into_iter()
+            .find(|region| !self.writes.contains(&region.id))
+    }
+
+    /// The regions the caller does not read whose folders are in no other such region, in
+    /// the order of their folders: the folders a working copy of the caller leaves out,
+    /// every folder inside them with them.
+    pub fn hidden(&self) -> Vec<&Region> {
+        self.map
+            .folders
+            .values()
+            .filter(|region| !self.reads.contains(&region.id))
+            .filter(|region| {
+                // Its outermost region the caller does not read is itself.
+                self.unread(&region.folder)
+                    .is_some_and(|outer| outer.id == region.id)
+            })
+            .collect()
+    }
+}
+
 /// One change of the regions of a repository: an entry of their log
 /// ([`RepoApi::region_log`](crate::RepoApi::region_log)).
 #[derive(Clone, Debug, PartialEq, Eq)]

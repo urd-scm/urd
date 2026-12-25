@@ -15,8 +15,8 @@ use urd_types::shard::Change;
 use urd_types::tree::{Entry, File};
 
 use crate::{
-    Error, RefName, Refusal, Region, RegionLogPage, RegionMap, SourceId, SourceIdPrefix,
-    SourceName, WorkspaceName,
+    Error, RefName, Refusal, Region, RegionAccess, RegionLogPage, RegionMap, SourceId,
+    SourceIdPrefix, SourceName, WorkspaceName,
 };
 
 /// The most items one call of [`put_contents`](RepoApi::put_contents),
@@ -736,6 +736,28 @@ pub trait RepoApi: Send + Sync {
     /// does not decode.
     fn regions(&self) -> impl Future<Output = Result<RegionMap, Error>> + Send {
         std::future::ready(Ok(RegionMap::new()))
+    }
+
+    /// The regions of the repository as the caller sees them: the map, and which regions the
+    /// caller reads and writes ([`RegionAccess`]). An engine that checks its user
+    /// ([`Engine::checked_for`](crate::Engine::checked_for)) says it for that user, and a
+    /// server for the user of the caller's token; an engine that checks no one reads and
+    /// writes every region.
+    ///
+    /// The default says it from [`regions`](Self::regions) for [`caller`](Self::caller),
+    /// every region read and written where the caller is no one.
+    ///
+    /// # Errors
+    ///
+    /// As [`regions`](Self::regions).
+    fn region_access(&self) -> impl Future<Output = Result<RegionAccess, Error>> + Send {
+        let regions = self.regions();
+        let caller = self.caller();
+        async move {
+            let map = regions.await?;
+            let user = caller.await?;
+            Ok(RegionAccess::of(map, user.as_deref()))
+        }
     }
 
     /// The region `id`, if the repository has it.

@@ -18,6 +18,14 @@
 //! store that holds a node may lack what is under it; a fetch level by level reads such a
 //! node from the store and goes on below it, so it never takes a node held for a tree held
 //! whole.
+//!
+//! **Regions.** The contents of a file are in the namespace of its path
+//! ([`RegionMap::namespace_of`]): a fetch given the regions of the repository and those the
+//! caller reads ([`ObjectsClient::fetch_with_regions`]) follows each file's path down the
+//! trees, asks each content in its namespace, and leaves out, withheld, the contents of the
+//! regions the caller does not read: they are neither asked nor missing. Nodes of trees are
+//! public, and fetched as without regions. Without regions, a fetch reads no path: each node
+//! is read once, whatever names it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -26,14 +34,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures_util::future;
 use futures_util::stream::{self, StreamExt};
 use tokio::task::JoinSet;
-use urd_engine::TransportKind;
-use urd_store::ObjectBackend;
+use urd_engine::{RegionAccess, TransportKind};
+use urd_store::{Namespace, ObjectBackend};
 use urd_types::Hash;
 use urd_types::id::TreeId;
 use urd_types::object::ObjectType;
+use urd_types::path::RepoPath;
 
 use super::client::{BadAnswer, Object, ObjectsClient, ObjectsError, Part, Wrong};
-use super::{MAX_OBJECT_IDS, Node, node};
+use super::{MAX_OBJECT_IDS, NamedNode, Node, named_node, node};
 use crate::errors::transport;
 
 /// About how many bytes of contents a call of a fetch asks for: a call ends once its
@@ -72,6 +81,9 @@ pub struct Fetched {
     pub bytes: u64,
     /// The objects the store held already, which were not fetched.
     pub held: u64,
+    /// The contents left out as in regions the caller does not read: neither asked nor
+    /// missing.
+    pub withheld: u64,
     /// The rounds of calls, each waiting on the answers of the one before: one for the
     /// trees through an expansion, or one a level of nodes the store lacks; and one for the
     /// contents.
@@ -118,6 +130,28 @@ impl ObjectsClient {
         trees: Trees,
         progress: &FetchProgress,
     ) -> Result<Fetched, ObjectsError> {
+        self.fetch_with_regions(root, store, trees, &RegionAccess::default(), progress)
+            .await
+    }
+
+    /// Fetches as [`fetch_with_progress`](Self::fetch_with_progress) does, in a repository
+    /// whose regions are `regions`: each content in the namespace of its path, into the
+    /// store's namespace of the same; and none of a region `regions` does not read
+    /// ([`Fetched::withheld`]). The store then holds every node, and every content the
+    /// caller reads.
+    ///
+    /// # Errors
+    ///
+    /// As [`fetch`](Self::fetch); [`ObjectsError::Remote`] with the server's refusal if it
+    /// refuses a region `regions` says the caller reads.
+    pub async fn fetch_with_regions<B: ObjectBackend>(
+        &self,
+        root: TreeId,
+        store: &B,
+        trees: Trees,
+        regions: &RegionAccess,
+        progress: &FetchProgress,
+    ) -> Result<Fetched, ObjectsError> {
         let mut fetch = Fetch {
             client: self.clone(),
             store: store.clone(),
@@ -125,6 +159,8 @@ impl ObjectsClient {
             contents: BTreeMap::new(),
             missing: Vec::new(),
             progress: progress.clone(),
+            regions: regions.clone(),
+            nodes: BTreeMap::new(),
         };
         let expand = match trees {
             Trees::Expand => true,
@@ -135,7 +171,16 @@ impl ObjectsClient {
         if !expanded {
             fetch.levels(root).await?;
         }
-        fetch.contents().await?;
+        if fetch.regions.is_empty() {
+            let named = std::mem::take(&mut fetch.contents);
+            fetch.contents(&Namespace::Public, named).await?;
+        } else {
+            let (by_namespace, withheld) = fetch.paths(root)?;
+            fetch.fetched.withheld = withheld;
+            for (ns, named) in by_namespace {
+                fetch.contents(&ns, named).await?;
+            }
+        }
         if fetch.missing.is_empty() {
             Ok(fetch.fetched)
         } else {
@@ -157,6 +202,11 @@ struct Fetch<B> {
     missing: Vec<Hash>,
     /// What it counts as it writes.
     progress: FetchProgress,
+    /// The regions of the repository, and those the caller reads.
+    regions: RegionAccess,
+    /// Each node read, with the names of its entries, by its id: kept where the repository
+    /// has regions, to follow the paths of the files once every node is there.
+    nodes: BTreeMap<Hash, NamedNode>,
 }
 
 /// How far a fetch has come: the objects it wrote, and their bytes, counted as each part of
@@ -194,7 +244,7 @@ impl<B: ObjectBackend> Fetch<B> {
                 Ok(Some(part)) => {
                     let written = write(&self.store, part, &self.progress).await?;
                     for object in &written.objects {
-                        self.contents.extend(read_node(object)?.files);
+                        self.read(object)?;
                     }
                     self.note(&written);
                 }
@@ -210,7 +260,12 @@ impl<B: ObjectBackend> Fetch<B> {
         let mut seen = BTreeSet::from([root.hash()]);
         let mut level = vec![(root.hash(), ObjectType::Tree)];
         while !level.is_empty() {
-            let held = held(&self.store, level.iter().map(|(id, _)| *id)).await?;
+            let held = held(
+                &self.store,
+                &Namespace::Public,
+                level.iter().map(|(id, _)| *id),
+            )
+            .await?;
             let mut wanted = BTreeMap::new();
             let mut nodes = Vec::new();
             for ((id, ty), held) in level.into_iter().zip(held) {
@@ -238,7 +293,7 @@ impl<B: ObjectBackend> Fetch<B> {
                 self.fetched.round_trips += 1;
                 let ids: Vec<Hash> = wanted.keys().copied().collect();
                 let batches = ids.chunks(MAX_OBJECT_IDS).map(<[Hash]>::to_vec).collect();
-                for written in self.calls(batches).await? {
+                for written in self.calls(&Namespace::Public, batches).await? {
                     // A node of the type its namer gives: a tree is named as a tree.
                     if let Some(object) = written
                         .objects
@@ -253,8 +308,7 @@ impl<B: ObjectBackend> Fetch<B> {
             }
             let mut next = Vec::new();
             for object in &nodes {
-                let node = read_node(object)?;
-                self.contents.extend(node.files);
+                let node = self.read(object)?;
                 let shards = node
                     .shards
                     .into_iter()
@@ -267,10 +321,118 @@ impl<B: ObjectBackend> Fetch<B> {
         Ok(())
     }
 
-    /// Fetches the contents the trees name that the store lacks.
-    async fn contents(&mut self) -> Result<(), ObjectsError> {
-        let named = std::mem::take(&mut self.contents);
-        let held = held(&self.store, named.keys().copied()).await?;
+    /// Reads the node `object`: what it names below it, and, without regions, the contents
+    /// of its files, to fetch; with regions, the node with its names, kept to follow the
+    /// paths later.
+    fn read(&mut self, object: &Object) -> Result<Node, ObjectsError> {
+        if self.regions.is_empty() {
+            let node = read_node(object)?;
+            self.contents.extend(node.files.iter().copied());
+            return Ok(node);
+        }
+        let named =
+            named_node(object.ty, &object.bytes).map_err(|why| bad(object.id, Wrong::Node(why)))?;
+        let below = Node {
+            shards: named.shards.clone(),
+            dirs: named.dirs.iter().map(|(_, id)| *id).collect(),
+            files: Vec::new(),
+        };
+        self.nodes.insert(object.id, named);
+        Ok(below)
+    }
+
+    /// The contents the files under `root` name, by the namespace of each file's path, with
+    /// their sizes; and how many are withheld, as in a region the caller does not read.
+    /// Walks by path only the directories whose files' namespaces depend on where they are
+    /// (a region's folder, one inside one, or one that holds one); below any other, every
+    /// file is in one namespace, and each node is read once for it.
+    #[expect(
+        clippy::type_complexity,
+        reason = "contents by namespace, each with its size, and a count"
+    )]
+    fn paths(
+        &self,
+        root: TreeId,
+    ) -> Result<(BTreeMap<Namespace, BTreeMap<Hash, u64>>, u64), ObjectsError> {
+        /// How the files under a node are placed.
+        enum Under {
+            /// By their paths, under the directory of this path (`""` for the top).
+            Path(String),
+            /// All in this namespace.
+            All(Namespace),
+        }
+        let map = &self.regions.map;
+        let mut found: BTreeMap<Namespace, BTreeMap<Hash, u64>> = BTreeMap::new();
+        let mut withheld: BTreeSet<(Namespace, Hash)> = BTreeSet::new();
+        let mut seen: BTreeSet<(Namespace, Hash)> = BTreeSet::new();
+        let mut stack = vec![(root.hash(), Under::Path(String::new()))];
+        let path_of = |dir: &str, name: &str| {
+            let text = if dir.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{dir}/{name}")
+            };
+            RepoPath::new(&text)
+                .map(|path| (text, path))
+                .map_err(|error| bad(root.hash(), Wrong::Node(error.to_string())))
+        };
+        let mut place = |ns: Namespace, id: Hash, size: u64| {
+            if self.regions.may_read_namespace(&ns) {
+                found.entry(ns).or_default().insert(id, size);
+            } else {
+                withheld.insert((ns, id));
+            }
+        };
+        while let Some((id, under)) = stack.pop() {
+            // A node the repository lacks is named missing already.
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            match under {
+                Under::All(ns) => {
+                    if !seen.insert((ns.clone(), id)) {
+                        continue;
+                    }
+                    for (_, content, size) in &node.files {
+                        place(ns.clone(), *content, *size);
+                    }
+                    for below in node.shards.iter().chain(node.dirs.iter().map(|(_, id)| id)) {
+                        stack.push((*below, Under::All(ns.clone())));
+                    }
+                }
+                Under::Path(dir) => {
+                    for (name, content, size) in &node.files {
+                        let (_, path) = path_of(&dir, name.as_str())?;
+                        place(map.namespace_of(&path), *content, *size);
+                    }
+                    for (name, below) in &node.dirs {
+                        let (text, path) = path_of(&dir, name.as_str())?;
+                        let under = if !map.touches(&text) {
+                            Under::All(Namespace::Public)
+                        } else if !map.has_inside(&path) {
+                            Under::All(map.namespace_of(&path))
+                        } else {
+                            Under::Path(text)
+                        };
+                        stack.push((*below, under));
+                    }
+                    for shard in &node.shards {
+                        stack.push((*shard, Under::Path(dir.clone())));
+                    }
+                }
+            }
+        }
+        Ok((found, withheld.len() as u64))
+    }
+
+    /// Fetches the contents `named`, with their sizes, of the namespace `ns`, that the store
+    /// lacks there.
+    async fn contents(
+        &mut self,
+        ns: &Namespace,
+        named: BTreeMap<Hash, u64>,
+    ) -> Result<(), ObjectsError> {
+        let held = held(&self.store, ns, named.keys().copied()).await?;
         let mut batches = Vec::new();
         let (mut batch, mut bytes) = (Vec::new(), 0_u64);
         for ((id, size), held) in named.into_iter().zip(held) {
@@ -292,15 +454,19 @@ impl<B: ObjectBackend> Fetch<B> {
             return Ok(());
         }
         self.fetched.round_trips += 1;
-        for written in self.calls(batches).await? {
+        for written in self.calls(ns, batches).await? {
             self.note(&written);
         }
         Ok(())
     }
 
-    /// Runs the calls of `batches`, [`CALLS`] at once, each in a task of its own that
-    /// checks its answer and writes it; gives what each wrote.
-    async fn calls(&self, batches: Vec<Vec<Hash>>) -> Result<Vec<Written>, ObjectsError> {
+    /// Runs the calls of `batches`, of the namespace `ns`, [`CALLS`] at once, each in a task
+    /// of its own that checks its answer and writes it; gives what each wrote.
+    async fn calls(
+        &self,
+        ns: &Namespace,
+        batches: Vec<Vec<Hash>>,
+    ) -> Result<Vec<Written>, ObjectsError> {
         let mut batches = batches.into_iter();
         let mut running = JoinSet::new();
         let mut done = Vec::new();
@@ -309,8 +475,8 @@ impl<B: ObjectBackend> Fetch<B> {
                 && let Some(batch) = batches.next()
             {
                 let (client, store) = (self.client.clone(), self.store.clone());
-                let progress = self.progress.clone();
-                running.spawn(async move { call(&client, &store, &batch, &progress).await });
+                let (ns, progress) = (ns.clone(), self.progress.clone());
+                running.spawn(async move { call(&client, &store, &ns, &batch, &progress).await });
             }
             let Some(ended) = running.join_next().await else {
                 return Ok(done);
@@ -352,14 +518,15 @@ struct Written {
     missing: Vec<Hash>,
 }
 
-/// Fetches the objects `ids` into `store`.
+/// Fetches the objects `ids` of the namespace `ns` into `store`.
 async fn call<B: ObjectBackend>(
     client: &ObjectsClient,
     store: &B,
+    ns: &Namespace,
     ids: &[Hash],
     progress: &FetchProgress,
 ) -> Result<Written, ObjectsError> {
-    let mut answer = client.get(ids).await?;
+    let mut answer = client.get_in(ns, ids).await?;
     let mut all = Written::default();
     let mut part = answer.next().await?;
     while let Some(current) = part {
@@ -375,13 +542,15 @@ async fn call<B: ObjectBackend>(
     Ok(all)
 }
 
-/// Writes the objects of `part` into `store`, each with its frame, all at once, and counts
-/// them in `progress`; keeps the nodes of trees, without their frames.
+/// Writes the objects of `part` into `store`, each with its frame in the namespace of the
+/// part, all at once, and counts them in `progress`; keeps the nodes of trees, without their
+/// frames.
 async fn write<B: ObjectBackend>(
     store: &B,
     part: Part,
     progress: &FetchProgress,
 ) -> Result<Written, ObjectsError> {
+    let ns = part.namespace;
     let mut written = Written {
         missing: part.missing,
         ..Written::default()
@@ -397,7 +566,7 @@ async fn write<B: ObjectBackend>(
         written.bytes += bytes.len() as u64;
         if matches!(ty, ObjectType::Tree | ObjectType::TreeShard) {
             written.nodes += 1;
-            puts.push(store.put_frame(ty, id, bytes.clone(), frame));
+            puts.push(store.put_frame_in(&ns, ty, id, bytes.clone(), frame));
             written.objects.push(Object {
                 id,
                 ty,
@@ -406,7 +575,7 @@ async fn write<B: ObjectBackend>(
             });
         } else {
             written.others += 1;
-            puts.push(store.put_frame(ty, id, bytes, frame));
+            puts.push(store.put_frame_in(&ns, ty, id, bytes, frame));
         }
     }
     for put in future::join_all(puts).await {
@@ -429,13 +598,14 @@ fn bad(id: Hash, wrong: Wrong) -> ObjectsError {
     })
 }
 
-/// Whether `store` holds each object of `ids`, in their order.
+/// Whether `store` holds each object of `ids` in the namespace `ns`, in their order.
 async fn held<B: ObjectBackend>(
     store: &B,
+    ns: &Namespace,
     ids: impl Iterator<Item = Hash>,
 ) -> Result<Vec<bool>, ObjectsError> {
     stream::iter(ids)
-        .map(|id| store.has(id))
+        .map(|id| store.has_in(ns, id))
         .buffered(LOOKUPS)
         .collect::<Vec<_>>()
         .await

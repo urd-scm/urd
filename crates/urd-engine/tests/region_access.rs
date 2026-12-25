@@ -356,6 +356,73 @@ fn a_checked_engine_reads_and_writes_a_region_only_for_its_people() {
 }
 
 #[test]
+fn a_caller_is_told_which_regions_it_reads_and_writes() {
+    run(async {
+        let (repo, _, _) = three_regions().await;
+        let owner = &repo.engine;
+        let access = |user: &str| {
+            let engine = owner.clone().checked_for(user);
+            async move { engine.region_access().await.unwrap() }
+        };
+        let ids = |regions: &[&str]| regions.iter().map(|text| id(text)).collect::<Vec<_>>();
+        let sets = |access: &urd_engine::RegionAccess| {
+            (
+                access.reads.iter().cloned().collect::<Vec<_>>(),
+                access.writes.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        // grace writes `hr` and `pay`, so reads them; ada reads `hr` alone; bob reads `pay`
+        // but not `hr` around it, so reads neither: nested regions intersect.
+        let grace = access("grace").await;
+        assert_eq!(grace.map, owner.regions().await.unwrap());
+        assert_eq!(sets(&grace), (ids(&["hr", "pay"]), ids(&["hr", "pay"])));
+        assert_eq!(sets(&access("ada").await), (ids(&["hr"]), ids(&[])));
+        assert_eq!(sets(&access("bob").await), (ids(&[]), ids(&[])));
+        assert_eq!(sets(&access("olga").await), (ids(&["ops"]), ids(&["ops"])));
+        // carol writes `pay` but not `hr` around it.
+        assert_eq!(sets(&access("carol").await), (ids(&[]), ids(&[])));
+
+        // What follows for a path: the region it is kept in, whether the caller reads and
+        // writes it, and the folders a working copy of the caller leaves out.
+        let ada = access("ada").await;
+        assert_eq!(ada.namespace_of(&path("people/pay/x")), ns("pay"));
+        assert!(ada.unread(&path("people/ada.txt")).is_none());
+        assert_eq!(
+            ada.unread(&path("people/pay/x")).map(|r| r.id.as_str()),
+            Some("pay")
+        );
+        assert_eq!(
+            ada.unwritten(&path("people/ada.txt"))
+                .map(|r| r.id.as_str()),
+            Some("hr")
+        );
+        assert!(ada.unwritten(&path("README")).is_none());
+        let hidden: Vec<&str> = ada.hidden().iter().map(|r| r.folder.as_str()).collect();
+        assert_eq!(hidden, ["deploy/keys", "people/pay"]);
+        // Inside a folder left out, nothing more is: the outermost one alone.
+        let bob = access("bob").await;
+        let hidden: Vec<&str> = bob.hidden().iter().map(|r| r.folder.as_str()).collect();
+        assert_eq!(hidden, ["deploy/keys", "people"]);
+        assert!(bob.may_read_namespace(&Namespace::Public));
+        assert!(!bob.may_read_namespace(&ns("pay")));
+
+        // The engine of the command line checks no one: it reads and writes every region.
+        let unchecked = owner.region_access().await.unwrap();
+        assert_eq!(
+            sets(&unchecked),
+            (ids(&["hr", "ops", "pay"]), ids(&["hr", "ops", "pay"]))
+        );
+        assert_eq!(unchecked.hidden().len(), 0);
+        // A repository without regions tells nothing to read.
+        let empty = Repo::new().await;
+        let none = empty.engine.region_access().await.unwrap();
+        assert!(none.is_empty());
+        assert_eq!(none.hidden().len(), 0);
+    });
+}
+
+#[test]
 fn a_changeset_needs_a_writer_of_every_region_that_holds_its_paths() {
     run(async {
         let (repo, first, version) = three_regions().await;
