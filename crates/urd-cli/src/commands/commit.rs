@@ -28,7 +28,10 @@
 //!    a fresh change id.
 //! 7. **The creation**, on the condition that the workspace is still at the version read
 //!    at step 3: `workspace-moved` if it is not, `rejected` if the engine refuses the
-//!    changeset.
+//!    changeset. A refusal of the contents or of the changeset when the regions on the
+//!    server are no longer those the status went by is `regions-changed`: the working copy
+//!    then follows them, as a sync does (see [`follow`]), and the commit run again goes
+//!    through.
 //! 8. **The close, as the barrier.** The repository is opened to defer durability: every
 //!    write above answers once applied, with no sync. Closing it makes them durable, as a
 //!    barrier would, the objects first, then the metadata, the new head with it, in the
@@ -48,10 +51,10 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Serialize, Serializer};
 use urd_engine::{
-    Error, MAX_CALL_BYTES, MAX_ITEMS, RegionAccess, RepoApi, Workspace, WorkspaceName,
+    Error, MAX_CALL_BYTES, MAX_ITEMS, RegionAccess, RegionMap, RepoApi, Workspace, WorkspaceName,
 };
 use urd_env::Env;
-use urd_store::Namespace;
+use urd_store::{Namespace, RegionId};
 use urd_types::changeset::{
     BuiltFileChanges, Changeset, FileChange, FileChangesBuilder, Person, Timestamp,
 };
@@ -64,9 +67,11 @@ use urd_wc::{Change, FileState, VerifyError, read_verified};
 use crate::checkout::Follows;
 use crate::commands::status::{problem_entry, problem_line, system_path};
 use crate::context::Context;
-use crate::failure::{Details, Failure, WorkspaceEntry};
+use crate::failure::{Code, Details, Failure, WorkspaceEntry};
+use crate::follow;
 use crate::git::IgnoreRules;
 use crate::output::{Answer, Document};
+use crate::remote::Remote;
 use crate::repo::{self, FAULT_HINT, engine_failure, for_person};
 use crate::repository::Location;
 
@@ -142,7 +147,8 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
     let follows = repo.follows();
     let remote = repo.remote().is_some();
     let mut warnings = Vec::new();
-    let made = commit(
+    // Boxed: the command's future stays small, whatever the commit holds.
+    let made = Box::pin(commit(
         &env,
         &repo.engine,
         &location,
@@ -150,9 +156,17 @@ pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Resul
         what,
         &rules,
         &mut warnings,
-    )
+    ))
     .await;
     let made = made.map_err(|failure| retold(failure, &follows, remote));
+    let made = match (made, repo.remote()) {
+        (Err(failure), Some(remote)) if failure.code == Code::RegionsChanged => {
+            let kept = (&location, &rules);
+            let failure = follow_regions(&env, remote, kept, failure, &mut warnings);
+            Err(Box::pin(failure).await)
+        }
+        (made, _) => made,
+    };
     // Durable before it answers: step 8, the close as the barrier.
     let (closed, notes) = repo.finish().await;
     warnings.extend(notes);
@@ -279,7 +293,9 @@ pub async fn commit<E: Env, A: RepoApi>(
     }
     let links = rules.makes_links();
     let changes = (status.changes.as_slice(), &access);
-    put_contents(env, api, location, cwd, changes, links).await?;
+    if let Err(failure) = put_contents(env, api, location, cwd, changes, links).await {
+        return Err(Box::pin(or_regions_changed(api, &access, failure)).await);
+    }
 
     let parents: Vec<ChangesetId> = head.into_iter().collect();
     let mut nodes = Vec::new();
@@ -326,7 +342,60 @@ pub async fn commit<E: Env, A: RepoApi>(
             removed,
         }),
         Err(Error::Moved { now }) => Err(moved(&workspace, version, now)),
+        // Refused, nothing was made: the regions it went by may be why.
+        Err(error @ Error::Refused(_)) => {
+            let failure = engine_failure(&error, location);
+            Err(Box::pin(or_regions_changed(api, &access, failure)).await)
+        }
         Err(error) => Err(engine_failure(&error, location)),
+    }
+}
+
+/// `failure`, of a commit that made nothing, whose contents went to the namespaces of the
+/// regions `access` says; but `regions-changed` if the regions on the server are no longer
+/// those, which the failure then comes of. Asked of the engine only on a failure: a commit
+/// that goes through costs nothing more.
+async fn or_regions_changed<A: RepoApi>(
+    api: &A,
+    access: &RegionAccess,
+    failure: Failure,
+) -> Failure {
+    let folders = |map: &RegionMap| -> Vec<(RegionId, RepoPath)> {
+        map.regions()
+            .into_iter()
+            .map(|region| (region.id.clone(), region.folder.clone()))
+            .collect()
+    };
+    match api.regions().await {
+        Ok(now) if folders(&now) != folders(&access.map) => Failure::new(
+            "the regions of the repository changed since the working copy last followed \
+             them: nothing was committed",
+            Some("`urd sync` follows them; then commit again".to_owned()),
+            Details::RegionsChanged {},
+        ),
+        _ => failure,
+    }
+}
+
+/// `failure`, a `regions-changed` of the working copy at `location` of `remote`, once the
+/// working copy follows the regions as they are now ([`follow::after_change`]), with the
+/// hint of what to do next.
+async fn follow_regions<E: Env>(
+    env: &E,
+    remote: &Remote<E>,
+    (location, rules): (&Location, &IgnoreRules),
+    failure: Failure,
+    warnings: &mut Vec<String>,
+) -> Failure {
+    let followed = follow::after_change(env, remote, location, rules, warnings).await;
+    let hint = if followed {
+        "the working copy follows them now, and keeps your changes: run the commit again"
+    } else {
+        "commit again once `urd sync` follows them"
+    };
+    Failure {
+        hint: Some(hint.to_owned()),
+        ..failure
     }
 }
 

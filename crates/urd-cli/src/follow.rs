@@ -1,7 +1,8 @@
 //! A working copy of a repository on a server following the changes of its regions: at
-//! each sync and switch, and at a clone, the regions are asked of the server, with which of
-//! them the user reads and writes now; where that differs from what the working copy knew
-//! ([`access`]), its files are moved first, at the changeset they are at:
+//! each sync and switch, at a clone, and after a command that finds them changed (a region
+//! set or removed, a commit refused for them), the regions are asked of the server, with
+//! which of them the user reads and writes now; where that differs from what the working
+//! copy knew ([`access`]), its files are moved first, at the changeset they are at:
 //!
 //! - the files of a folder the user reads now, and didn't, are fetched and written;
 //! - the files of a folder the user no longer reads are removed, but those the user
@@ -14,6 +15,7 @@
 //! made again by the next sync: the files written or removed are found as they should be.
 
 use std::collections::BTreeSet;
+use std::io;
 
 use urd_engine::{Error, RegionAccess, RepoApi};
 use urd_env::Env;
@@ -27,10 +29,11 @@ use urd_wc::Change;
 use crate::access;
 use crate::commands::sync::refuse;
 use crate::failure::{Details, Failure};
+use crate::git::IgnoreRules;
 use crate::materialize::{self, Moved, Step, diff_failure, on_disk};
 use crate::progress::{self, Line};
 use crate::remote::{Remote, objects_failure};
-use crate::repo::{Scanned, engine_failure, store_dir};
+use crate::repo::{self, Scanned, engine_failure, store_dir};
 use crate::repository::Location;
 
 /// How many files are written or removed in one piece of blocking work.
@@ -54,9 +57,10 @@ pub async fn ask<E: Env>(remote: &Remote<E>, location: &Location) -> Result<Regi
 /// Refuses a move of the working copy of `remote` whose status `scanned`, taken with the
 /// regions it knew, holds changes the move would write over once the regions are `now`:
 /// `uncommitted-changes`, with the paths of the first of them if `named`, for the move
-/// `what`. Those in a folder the user reads both before and now are in the way; those in a
-/// folder the user reads now, and didn't, where the base holds another file, or a file
-/// above them; never those in a folder the user doesn't read now.
+/// `what`. Those in a folder the user reads both before and now are in the way, unless the
+/// move is the regions' `alone`, with no other after it; those in a folder the user reads
+/// now, and didn't, where the base holds another file, or a file above them; never those
+/// in a folder the user doesn't read now.
 ///
 /// # Errors
 ///
@@ -66,6 +70,7 @@ pub async fn clean<E: Env>(
     location: &Location,
     scanned: &Scanned,
     now: &RegionAccess,
+    alone: bool,
     (what, named): (&str, bool),
 ) -> Result<(), Failure> {
     let base = scanned.workspace.head;
@@ -76,7 +81,7 @@ pub async fn clean<E: Env>(
             continue;
         }
         let blocks = match (scanned.access.unread(path), base) {
-            (None, _) => true,
+            (None, _) => !alone,
             (Some(_), None) => false,
             (Some(_), Some(base)) => written_over(remote, location, base, change).await?,
         };
@@ -85,6 +90,44 @@ pub async fn clean<E: Env>(
         }
     }
     refuse(&in_the_way, what, named)
+}
+
+/// Follows the regions in the working copy at `location` of `remote`, after a command that
+/// found them changed on the server, as a sync does but with no other move: the files of
+/// the folders the user reads now, or no longer, are written or removed, and the working
+/// copy goes by them. Gives whether it does: a change in the way, or a failure, stops
+/// nothing of the command, and the working copy keeps going by the regions it knew, with a
+/// warning in `warnings` that says why.
+pub async fn after_change<E: Env>(
+    env: &E,
+    remote: &Remote<E>,
+    location: &Location,
+    rules: &IgnoreRules,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let mut notes = Vec::new();
+    let followed = async {
+        let scanned = Box::pin(repo::scan(env, remote, location, rules, &mut notes)).await?;
+        let now = ask(remote, location).await?;
+        let what = ("following the regions", true);
+        Box::pin(clean(remote, location, &scanned, &now, true, what)).await?;
+        let mut quiet = io::sink();
+        let mut line = Line::new(&mut quiet, false);
+        let both = (Some(&scanned), now);
+        Box::pin(follow(env, remote, location, both, &mut line, &mut notes)).await
+    }
+    .await;
+    warnings.append(&mut notes);
+    match followed {
+        Ok(_) => true,
+        Err(failure) => {
+            warnings.push(format!(
+                "the working copy goes by the regions it knew until `urd sync` follows them: {}",
+                failure.message
+            ));
+            false
+        }
+    }
 }
 
 /// Whether writing the files the changeset `base` holds would write over `change`, made in

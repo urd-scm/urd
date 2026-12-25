@@ -26,6 +26,10 @@
 //! - `urd region remove ID` removes a region: the files of its folder become public, their
 //!   past versions included, also while it is copying.
 //!
+//! A working copy that sets or removes a region follows the regions at once, as a sync
+//! does: the files of a folder the user reads now, or no longer, are written or removed. A
+//! change in the way stops nothing: the working copy follows them at the next sync.
+//!
 //! The answers are the documents `urd.region-set.v1`, `urd.region-list.v1`,
 //! `urd.region-show.v1`, `urd.region-log.v1` and `urd.region-remove.v1`. Times are
 //! milliseconds since the Unix epoch.
@@ -47,6 +51,7 @@ use crate::changeset::time_text;
 use crate::commands::{document_limit, person_page};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
+use crate::follow;
 use crate::output::{Answer, Document, Parts, Stop};
 use crate::progress::Line;
 use crate::repo::{self, Access, FAULT_HINT, engine_failure};
@@ -327,11 +332,14 @@ pub async fn set<E: Env>(
 ) -> Result<Set, Failure> {
     let location = context.repository().await?;
     let terminal = context.stderr_is_terminal();
+    let rules = context.ignore_rules().await?;
+    let env = context.env().clone();
     let opened = repo::open_api(context, &location, Access::Writing).await?;
+    let mut warnings = Vec::new();
     let set = async {
-        if opened.remote().is_none() {
+        let Some(remote) = opened.remote() else {
             return Err(not_remote());
-        }
+        };
         let region = Region::new(args.id.clone(), args.folder.clone())
             .reading(args.readers.iter().cloned())
             .writing(args.writers.iter().cloned());
@@ -358,12 +366,23 @@ pub async fn set<E: Env>(
             }
             line.end();
         }
+        Box::pin(follow::after_change(
+            &env,
+            remote,
+            &location,
+            &rules,
+            &mut warnings,
+        ))
+        .await;
         Ok(Set {
             region: RegionEntry::of(&kept),
         })
     }
     .await;
     opened.close(context).await;
+    for warning in warnings {
+        context.warn(warning);
+    }
     set
 }
 
@@ -694,19 +713,33 @@ impl Answer for Removed {
 /// administers the repository; the failures of the server.
 pub async fn remove<E: Env>(id: &RegionId, context: &mut Context<E>) -> Result<Removed, Failure> {
     let location = context.repository().await?;
+    let rules = context.ignore_rules().await?;
+    let env = context.env().clone();
     let opened = repo::open_api(context, &location, Access::Writing).await?;
+    let mut warnings = Vec::new();
     let removed = async {
-        if opened.remote().is_none() {
+        let Some(remote) = opened.remote() else {
             return Err(not_remote());
-        }
+        };
         opened
             .engine
             .remove_region(id)
             .await
             .map_err(|error| region_failure(&error, id, None, &location))?;
+        Box::pin(follow::after_change(
+            &env,
+            remote,
+            &location,
+            &rules,
+            &mut warnings,
+        ))
+        .await;
         Ok(Removed { id: id.to_string() })
     }
     .await;
     opened.close(context).await;
+    for warning in warnings {
+        context.warn(warning);
+    }
     removed
 }
