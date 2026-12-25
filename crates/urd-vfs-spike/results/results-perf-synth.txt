@@ -1,0 +1,348 @@
+result layer=fuser source=synth what=find phase=cold-ttl3600 median=1125.996 unit=ms all=1125.996 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=find phase=warm-ttl3600 median=301.577 unit=ms all=301.577 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=find phase=cold-ttl0 median=2006.981 unit=ms all=2006.981 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=find phase=warm-ttl0 median=1437.630 unit=ms all=1437.630 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=ls-lR phase=cold-ttl3600 median=4460.110 unit=ms all=4460.110 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=ls-lR phase=warm-ttl3600 median=1409.450 unit=ms all=1409.450 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=cold-ttl3600 median=346.261 unit=ms all=346.261 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=warm-ttl3600 median=21.792 unit=ms all=21.792 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=cold-ttl0 median=1073.547 unit=ms all=1073.547 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=warm-ttl0 median=915.937 unit=ms all=915.937 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=read1k phase=cold-ttl3600 median=366.687 unit=ms all=366.687 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser source=synth what=read1k phase=warm-ttl3600 median=38.759 unit=ms all=38.759 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser source=synth what=read1k phase=cold-ttl0 median=435.592 unit=ms all=435.592 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser source=synth what=read1k phase=warm-ttl0 median=169.648 unit=ms all=169.648 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser source=synth what=walk phase=cold-ttl3600 median=3460.840 unit=ms all=3460.840 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=walk phase=warm-ttl3600 median=432.455 unit=ms all=432.455 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=pstat-1t phase=warm-ttl0 median=10902.262 unit=stat/s all=10902.262 
+result layer=fuser source=synth what=pstat-8t phase=warm-ttl0 median=46674.937 unit=stat/s all=46674.937 
+result layer=fuser source=synth what=big-first-open-read phase=pt-off median=584.485 unit=ms all=584.485 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser source=synth what=big-read phase=cold-pt-off median=1002.530 unit=MiB/s all=1002.530 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser source=synth what=big-read phase=warm-pt-off median=1792.973 unit=MiB/s all=1792.973 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser source=synth what=big-native phase=cold-pt-off median=2637.802 unit=MiB/s all=2637.802 
+result layer=fuser source=synth what=big-native phase=warm-pt-off median=6982.501 unit=MiB/s all=6982.501 
+result layer=fuser source=synth what=big-first-open-read phase=pt-on median=594.188 unit=ms all=594.188 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=big-read phase=cold-pt-on median=1425.950 unit=MiB/s all=1425.950 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=big-read phase=warm-pt-on median=1670.898 unit=MiB/s all=1670.898 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=big-native phase=cold-pt-on median=2734.377 unit=MiB/s all=2734.377 
+result layer=fuser source=synth what=big-native phase=warm-pt-on median=7140.369 unit=MiB/s all=7140.369 
+result layer=fuser source=synth what=read1k phase=warm-ttl3600-pt median=39.746 unit=ms all=39.746 pt_negotiated=1 pt_opened=0 pt_refused=2000 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=find phase=cold-ttl3600 median=1647.666 unit=ms all=1647.666 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=find phase=warm-ttl3600 median=411.772 unit=ms all=411.772 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=find phase=cold-ttl0 median=3344.217 unit=ms all=3344.217 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=find phase=warm-ttl0 median=2572.647 unit=ms all=2572.647 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=ls-lR phase=cold-ttl3600 median=6146.925 unit=ms all=6146.925 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=ls-lR phase=warm-ttl3600 median=1619.654 unit=ms all=1619.654 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=cold-ttl3600 median=584.757 unit=ms all=584.757 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=warm-ttl3600 median=22.826 unit=ms all=22.826 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=cold-ttl0 median=1898.758 unit=ms all=1898.758 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=warm-ttl0 median=1838.904 unit=ms all=1838.904 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=cold-ttl3600 median=394.790 unit=ms all=394.790 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=warm-ttl3600 median=55.516 unit=ms all=55.516 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=cold-ttl0 median=541.768 unit=ms all=541.768 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=warm-ttl0 median=299.491 unit=ms all=299.491 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=walk phase=cold-ttl3600 median=4888.282 unit=ms all=4888.282 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=walk phase=warm-ttl3600 median=550.452 unit=ms all=550.452 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=pstat-1t phase=warm-ttl0 median=5453.350 unit=stat/s all=5453.350 
+result layer=fuser-async source=synth what=pstat-8t phase=warm-ttl0 median=26461.174 unit=stat/s all=26461.174 
+result layer=fuser-async source=synth what=big-first-open-read phase=pt-off median=592.884 unit=ms all=592.884 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser-async source=synth what=big-read phase=cold-pt-off median=1464.435 unit=MiB/s all=1464.435 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser-async source=synth what=big-read phase=warm-pt-off median=1773.874 unit=MiB/s all=1773.874 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser-async source=synth what=big-native phase=cold-pt-off median=2882.308 unit=MiB/s all=2882.308 
+result layer=fuser-async source=synth what=big-native phase=warm-pt-off median=7414.073 unit=MiB/s all=7414.073 
+result layer=fuser-async source=synth what=big-first-open-read phase=pt-on median=596.164 unit=ms all=596.164 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=big-read phase=cold-pt-on median=1366.380 unit=MiB/s all=1366.380 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=big-read phase=warm-pt-on median=1834.967 unit=MiB/s all=1834.967 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=big-native phase=cold-pt-on median=2858.494 unit=MiB/s all=2858.494 
+result layer=fuser-async source=synth what=big-native phase=warm-pt-on median=7555.526 unit=MiB/s all=7555.526 
+result layer=fuser-async source=synth what=read1k phase=warm-ttl3600-pt median=52.071 unit=ms all=52.071 pt_negotiated=1 pt_opened=0 pt_refused=2000 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fbr source=synth what=find phase=cold-ttl3600 median=1109.445 unit=ms all=1109.445 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=find phase=warm-ttl3600 median=345.865 unit=ms all=345.865 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=find phase=cold-ttl0 median=2181.027 unit=ms all=2181.027 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=find phase=warm-ttl0 median=1539.908 unit=ms all=1539.908 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=ls-lR phase=cold-ttl3600 median=4282.787 unit=ms all=4282.787 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=ls-lR phase=warm-ttl3600 median=1310.068 unit=ms all=1310.068 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=cold-ttl3600 median=351.728 unit=ms all=351.728 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=warm-ttl3600 median=22.008 unit=ms all=22.008 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=cold-ttl0 median=1165.402 unit=ms all=1165.402 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=warm-ttl0 median=1023.957 unit=ms all=1023.957 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=read1k phase=cold-ttl3600 median=242.851 unit=ms all=242.851 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fbr source=synth what=read1k phase=warm-ttl3600 median=38.498 unit=ms all=38.498 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fbr source=synth what=read1k phase=cold-ttl0 median=370.498 unit=ms all=370.498 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fbr source=synth what=read1k phase=warm-ttl0 median=194.928 unit=ms all=194.928 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fbr source=synth what=walk phase=cold-ttl3600 median=3300.506 unit=ms all=3300.506 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=walk phase=warm-ttl3600 median=524.339 unit=ms all=524.339 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=pstat-1t phase=warm-ttl0 median=9628.716 unit=stat/s all=9628.716 
+result layer=fbr source=synth what=pstat-8t phase=warm-ttl0 median=41616.176 unit=stat/s all=41616.176 
+result layer=fbr source=synth what=big-first-open-read phase=pt-off median=767.833 unit=ms all=767.833 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=cold-pt-off median=1151.298 unit=MiB/s all=1151.298 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=warm-pt-off median=1385.364 unit=MiB/s all=1385.364 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-native phase=cold-pt-off median=2760.524 unit=MiB/s all=2760.524 
+result layer=fbr source=synth what=big-native phase=warm-pt-off median=6997.774 unit=MiB/s all=6997.774 
+result layer=fbr source=synth what=big-first-open-read phase=pt-on median=739.724 unit=ms all=739.724 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=cold-pt-on median=1164.594 unit=MiB/s all=1164.594 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=warm-pt-on median=1386.620 unit=MiB/s all=1386.620 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-native phase=cold-pt-on median=2724.232 unit=MiB/s all=2724.232 
+result layer=fbr source=synth what=big-native phase=warm-pt-on median=7235.519 unit=MiB/s all=7235.519 
+result layer=fbr source=synth what=read1k phase=warm-ttl3600-pt median=35.771 unit=ms all=35.771 pt_negotiated=? pt_opened=? pt_refused=? pt_error=?
+result layer=thin source=synth what=find phase=cold-ttl3600 median=1038.384 unit=ms all=1038.384 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=find phase=warm-ttl3600 median=274.575 unit=ms all=274.575 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=find phase=cold-ttl0 median=1849.065 unit=ms all=1849.065 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=find phase=warm-ttl0 median=1302.751 unit=ms all=1302.751 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=ls-lR phase=cold-ttl3600 median=4173.938 unit=ms all=4173.938 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=ls-lR phase=warm-ttl3600 median=1380.902 unit=ms all=1380.902 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=cold-ttl3600 median=345.507 unit=ms all=345.507 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=warm-ttl3600 median=21.613 unit=ms all=21.613 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=cold-ttl0 median=977.513 unit=ms all=977.513 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=warm-ttl0 median=885.094 unit=ms all=885.094 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=read1k phase=cold-ttl3600 median=352.873 unit=ms all=352.873 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=thin source=synth what=read1k phase=warm-ttl3600 median=36.374 unit=ms all=36.374 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=thin source=synth what=read1k phase=cold-ttl0 median=381.126 unit=ms all=381.126 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=thin source=synth what=read1k phase=warm-ttl0 median=166.531 unit=ms all=166.531 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=thin source=synth what=walk phase=cold-ttl3600 median=3155.596 unit=ms all=3155.596 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=walk phase=warm-ttl3600 median=437.331 unit=ms all=437.331 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=pstat-1t phase=warm-ttl0 median=10812.454 unit=stat/s all=10812.454 
+result layer=thin source=synth what=pstat-8t phase=warm-ttl0 median=50134.915 unit=stat/s all=50134.915 
+result layer=thin source=synth what=big-first-open-read phase=pt-off median=611.851 unit=ms all=611.851 pt_opened=0 pt_refused=0 pt_error=-
+result layer=thin source=synth what=big-read phase=cold-pt-off median=1393.861 unit=MiB/s all=1393.861 pt_opened=0 pt_refused=0 pt_error=-
+result layer=thin source=synth what=big-read phase=warm-pt-off median=1767.181 unit=MiB/s all=1767.181 pt_opened=0 pt_refused=0 pt_error=-
+result layer=thin source=synth what=big-native phase=cold-pt-off median=2663.853 unit=MiB/s all=2663.853 
+result layer=thin source=synth what=big-native phase=warm-pt-off median=7099.522 unit=MiB/s all=7099.522 
+result layer=thin source=synth what=big-first-open-read phase=pt-on median=625.636 unit=ms all=625.636 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=thin source=synth what=big-read phase=cold-pt-on median=1299.439 unit=MiB/s all=1299.439 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=thin source=synth what=big-read phase=warm-pt-on median=1652.252 unit=MiB/s all=1652.252 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=thin source=synth what=big-native phase=cold-pt-on median=2863.993 unit=MiB/s all=2863.993 
+result layer=thin source=synth what=big-native phase=warm-pt-on median=7190.236 unit=MiB/s all=7190.236 
+result layer=thin source=synth what=read1k phase=warm-ttl3600-pt median=36.324 unit=ms all=36.324 pt_negotiated=1 pt_opened=0 pt_refused=2000 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=find phase=cold-ttl3600 median=1125.830 unit=ms all=1125.830 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=find phase=warm-ttl3600 median=271.869 unit=ms all=271.869 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=find phase=cold-ttl0 median=2002.971 unit=ms all=2002.971 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=find phase=warm-ttl0 median=1426.998 unit=ms all=1426.998 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=ls-lR phase=cold-ttl3600 median=4520.757 unit=ms all=4520.757 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=ls-lR phase=warm-ttl3600 median=1391.269 unit=ms all=1391.269 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=cold-ttl3600 median=378.608 unit=ms all=378.608 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=warm-ttl3600 median=21.751 unit=ms all=21.751 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=cold-ttl0 median=1020.060 unit=ms all=1020.060 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=warm-ttl0 median=922.121 unit=ms all=922.121 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=read1k phase=cold-ttl3600 median=356.874 unit=ms all=356.874 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser source=synth what=read1k phase=warm-ttl3600 median=36.494 unit=ms all=36.494 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser source=synth what=read1k phase=cold-ttl0 median=403.111 unit=ms all=403.111 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser source=synth what=read1k phase=warm-ttl0 median=169.851 unit=ms all=169.851 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser source=synth what=walk phase=cold-ttl3600 median=3488.461 unit=ms all=3488.461 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=walk phase=warm-ttl3600 median=428.215 unit=ms all=428.215 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=pstat-1t phase=warm-ttl0 median=10677.818 unit=stat/s all=10677.818 
+result layer=fuser source=synth what=pstat-8t phase=warm-ttl0 median=48480.939 unit=stat/s all=48480.939 
+result layer=fuser source=synth what=big-first-open-read phase=pt-off median=608.086 unit=ms all=608.086 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser source=synth what=big-read phase=cold-pt-off median=885.559 unit=MiB/s all=885.559 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser source=synth what=big-read phase=warm-pt-off median=1672.384 unit=MiB/s all=1672.384 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser source=synth what=big-native phase=cold-pt-off median=2712.372 unit=MiB/s all=2712.372 
+result layer=fuser source=synth what=big-native phase=warm-pt-off median=7155.130 unit=MiB/s all=7155.130 
+result layer=fuser source=synth what=big-first-open-read phase=pt-on median=635.946 unit=ms all=635.946 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=big-read phase=cold-pt-on median=1398.235 unit=MiB/s all=1398.235 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=big-read phase=warm-pt-on median=1674.539 unit=MiB/s all=1674.539 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=big-native phase=cold-pt-on median=2950.701 unit=MiB/s all=2950.701 
+result layer=fuser source=synth what=big-native phase=warm-pt-on median=7027.994 unit=MiB/s all=7027.994 
+result layer=fuser source=synth what=read1k phase=warm-ttl3600-pt median=39.760 unit=ms all=39.760 pt_negotiated=1 pt_opened=0 pt_refused=2000 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=find phase=cold-ttl3600 median=1627.585 unit=ms all=1627.585 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=find phase=warm-ttl3600 median=442.468 unit=ms all=442.468 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=find phase=cold-ttl0 median=3456.798 unit=ms all=3456.798 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=find phase=warm-ttl0 median=2521.369 unit=ms all=2521.369 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=ls-lR phase=cold-ttl3600 median=6140.411 unit=ms all=6140.411 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=ls-lR phase=warm-ttl3600 median=1633.390 unit=ms all=1633.390 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=cold-ttl3600 median=570.382 unit=ms all=570.382 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=warm-ttl3600 median=21.404 unit=ms all=21.404 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=cold-ttl0 median=1944.849 unit=ms all=1944.849 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=warm-ttl0 median=1803.202 unit=ms all=1803.202 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=cold-ttl3600 median=391.530 unit=ms all=391.530 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=warm-ttl3600 median=49.646 unit=ms all=49.646 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=cold-ttl0 median=540.891 unit=ms all=540.891 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=warm-ttl0 median=316.929 unit=ms all=316.929 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=walk phase=cold-ttl3600 median=4910.490 unit=ms all=4910.490 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=walk phase=warm-ttl3600 median=585.230 unit=ms all=585.230 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=pstat-1t phase=warm-ttl0 median=5452.970 unit=stat/s all=5452.970 
+result layer=fuser-async source=synth what=pstat-8t phase=warm-ttl0 median=24720.621 unit=stat/s all=24720.621 
+result layer=fuser-async source=synth what=big-first-open-read phase=pt-off median=605.170 unit=ms all=605.170 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser-async source=synth what=big-read phase=cold-pt-off median=1448.125 unit=MiB/s all=1448.125 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser-async source=synth what=big-read phase=warm-pt-off median=1693.493 unit=MiB/s all=1693.493 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser-async source=synth what=big-native phase=cold-pt-off median=2663.692 unit=MiB/s all=2663.692 
+result layer=fuser-async source=synth what=big-native phase=warm-pt-off median=7312.621 unit=MiB/s all=7312.621 
+result layer=fuser-async source=synth what=big-first-open-read phase=pt-on median=577.847 unit=ms all=577.847 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=big-read phase=cold-pt-on median=1434.105 unit=MiB/s all=1434.105 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=big-read phase=warm-pt-on median=1739.944 unit=MiB/s all=1739.944 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=big-native phase=cold-pt-on median=2773.513 unit=MiB/s all=2773.513 
+result layer=fuser-async source=synth what=big-native phase=warm-pt-on median=7452.618 unit=MiB/s all=7452.618 
+result layer=fuser-async source=synth what=read1k phase=warm-ttl3600-pt median=58.992 unit=ms all=58.992 pt_negotiated=1 pt_opened=0 pt_refused=2000 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fbr source=synth what=find phase=cold-ttl3600 median=1123.001 unit=ms all=1123.001 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=find phase=warm-ttl3600 median=358.548 unit=ms all=358.548 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=find phase=cold-ttl0 median=2158.877 unit=ms all=2158.877 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=find phase=warm-ttl0 median=1554.149 unit=ms all=1554.149 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=ls-lR phase=cold-ttl3600 median=4289.612 unit=ms all=4289.612 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=ls-lR phase=warm-ttl3600 median=1311.297 unit=ms all=1311.297 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=cold-ttl3600 median=366.492 unit=ms all=366.492 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=warm-ttl3600 median=21.255 unit=ms all=21.255 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=cold-ttl0 median=1149.041 unit=ms all=1149.041 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=warm-ttl0 median=1003.841 unit=ms all=1003.841 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=read1k phase=cold-ttl3600 median=262.659 unit=ms all=262.659 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fbr source=synth what=read1k phase=warm-ttl3600 median=38.861 unit=ms all=38.861 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fbr source=synth what=read1k phase=cold-ttl0 median=375.024 unit=ms all=375.024 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fbr source=synth what=read1k phase=warm-ttl0 median=183.485 unit=ms all=183.485 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fbr source=synth what=walk phase=cold-ttl3600 median=3316.723 unit=ms all=3316.723 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=walk phase=warm-ttl3600 median=532.311 unit=ms all=532.311 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=pstat-1t phase=warm-ttl0 median=9904.454 unit=stat/s all=9904.454 
+result layer=fbr source=synth what=pstat-8t phase=warm-ttl0 median=42370.125 unit=stat/s all=42370.125 
+result layer=fbr source=synth what=big-first-open-read phase=pt-off median=742.436 unit=ms all=742.436 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=cold-pt-off median=1190.757 unit=MiB/s all=1190.757 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=warm-pt-off median=1390.844 unit=MiB/s all=1390.844 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-native phase=cold-pt-off median=2875.088 unit=MiB/s all=2875.088 
+result layer=fbr source=synth what=big-native phase=warm-pt-off median=7210.550 unit=MiB/s all=7210.550 
+result layer=fbr source=synth what=big-first-open-read phase=pt-on median=750.019 unit=ms all=750.019 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=cold-pt-on median=1180.895 unit=MiB/s all=1180.895 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=warm-pt-on median=1389.303 unit=MiB/s all=1389.303 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-native phase=cold-pt-on median=2802.086 unit=MiB/s all=2802.086 
+result layer=fbr source=synth what=big-native phase=warm-pt-on median=7125.950 unit=MiB/s all=7125.950 
+result layer=fbr source=synth what=read1k phase=warm-ttl3600-pt median=43.568 unit=ms all=43.568 pt_negotiated=? pt_opened=? pt_refused=? pt_error=?
+result layer=thin source=synth what=find phase=cold-ttl3600 median=1052.326 unit=ms all=1052.326 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=find phase=warm-ttl3600 median=277.869 unit=ms all=277.869 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=find phase=cold-ttl0 median=1863.684 unit=ms all=1863.684 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=find phase=warm-ttl0 median=1276.780 unit=ms all=1276.780 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=ls-lR phase=cold-ttl3600 median=4294.174 unit=ms all=4294.174 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=ls-lR phase=warm-ttl3600 median=1393.822 unit=ms all=1393.822 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=cold-ttl3600 median=347.187 unit=ms all=347.187 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=warm-ttl3600 median=21.176 unit=ms all=21.176 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=cold-ttl0 median=880.030 unit=ms all=880.030 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=warm-ttl0 median=870.665 unit=ms all=870.665 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=read1k phase=cold-ttl3600 median=356.171 unit=ms all=356.171 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=thin source=synth what=read1k phase=warm-ttl3600 median=37.099 unit=ms all=37.099 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=thin source=synth what=read1k phase=cold-ttl0 median=371.733 unit=ms all=371.733 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=thin source=synth what=read1k phase=warm-ttl0 median=158.501 unit=ms all=158.501 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=thin source=synth what=walk phase=cold-ttl3600 median=3129.994 unit=ms all=3129.994 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=walk phase=warm-ttl3600 median=445.055 unit=ms all=445.055 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=pstat-1t phase=warm-ttl0 median=11365.428 unit=stat/s all=11365.428 
+result layer=thin source=synth what=pstat-8t phase=warm-ttl0 median=49926.102 unit=stat/s all=49926.102 
+result layer=thin source=synth what=big-first-open-read phase=pt-off median=639.877 unit=ms all=639.877 pt_opened=0 pt_refused=0 pt_error=-
+result layer=thin source=synth what=big-read phase=cold-pt-off median=1405.127 unit=MiB/s all=1405.127 pt_opened=0 pt_refused=0 pt_error=-
+result layer=thin source=synth what=big-read phase=warm-pt-off median=1681.649 unit=MiB/s all=1681.649 pt_opened=0 pt_refused=0 pt_error=-
+result layer=thin source=synth what=big-native phase=cold-pt-off median=2609.216 unit=MiB/s all=2609.216 
+result layer=thin source=synth what=big-native phase=warm-pt-off median=7283.784 unit=MiB/s all=7283.784 
+result layer=thin source=synth what=big-first-open-read phase=pt-on median=619.499 unit=ms all=619.499 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=thin source=synth what=big-read phase=cold-pt-on median=1392.528 unit=MiB/s all=1392.528 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=thin source=synth what=big-read phase=warm-pt-on median=1570.673 unit=MiB/s all=1570.673 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=thin source=synth what=big-native phase=cold-pt-on median=2775.499 unit=MiB/s all=2775.499 
+result layer=thin source=synth what=big-native phase=warm-pt-on median=7282.293 unit=MiB/s all=7282.293 
+result layer=thin source=synth what=read1k phase=warm-ttl3600-pt median=35.591 unit=ms all=35.591 pt_negotiated=1 pt_opened=0 pt_refused=2000 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=find phase=cold-ttl3600 median=1124.411 unit=ms all=1124.411 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=find phase=warm-ttl3600 median=294.598 unit=ms all=294.598 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=find phase=cold-ttl0 median=2024.179 unit=ms all=2024.179 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=find phase=warm-ttl0 median=1378.541 unit=ms all=1378.541 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=ls-lR phase=cold-ttl3600 median=4577.106 unit=ms all=4577.106 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=ls-lR phase=warm-ttl3600 median=1373.418 unit=ms all=1373.418 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=cold-ttl3600 median=396.018 unit=ms all=396.018 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=warm-ttl3600 median=22.398 unit=ms all=22.398 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=cold-ttl0 median=1079.268 unit=ms all=1079.268 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=stat10k phase=warm-ttl0 median=1012.436 unit=ms all=1012.436 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=read1k phase=cold-ttl3600 median=363.872 unit=ms all=363.872 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser source=synth what=read1k phase=warm-ttl3600 median=34.295 unit=ms all=34.295 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser source=synth what=read1k phase=cold-ttl0 median=398.347 unit=ms all=398.347 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser source=synth what=read1k phase=warm-ttl0 median=167.049 unit=ms all=167.049 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser source=synth what=walk phase=cold-ttl3600 median=3456.062 unit=ms all=3456.062 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=walk phase=warm-ttl3600 median=432.938 unit=ms all=432.938 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser source=synth what=pstat-1t phase=warm-ttl0 median=10750.480 unit=stat/s all=10750.480 
+result layer=fuser source=synth what=pstat-8t phase=warm-ttl0 median=47257.801 unit=stat/s all=47257.801 
+result layer=fuser source=synth what=big-first-open-read phase=pt-off median=608.420 unit=ms all=608.420 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser source=synth what=big-read phase=cold-pt-off median=1376.241 unit=MiB/s all=1376.241 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser source=synth what=big-read phase=warm-pt-off median=1654.210 unit=MiB/s all=1654.210 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser source=synth what=big-native phase=cold-pt-off median=2840.010 unit=MiB/s all=2840.010 
+result layer=fuser source=synth what=big-native phase=warm-pt-off median=7267.869 unit=MiB/s all=7267.869 
+result layer=fuser source=synth what=big-first-open-read phase=pt-on median=659.873 unit=ms all=659.873 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=big-read phase=cold-pt-on median=1365.897 unit=MiB/s all=1365.897 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=big-read phase=warm-pt-on median=1764.171 unit=MiB/s all=1764.171 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser source=synth what=big-native phase=cold-pt-on median=2830.732 unit=MiB/s all=2830.732 
+result layer=fuser source=synth what=big-native phase=warm-pt-on median=7134.792 unit=MiB/s all=7134.792 
+result layer=fuser source=synth what=read1k phase=warm-ttl3600-pt median=40.570 unit=ms all=40.570 pt_negotiated=1 pt_opened=0 pt_refused=2000 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=find phase=cold-ttl3600 median=1665.389 unit=ms all=1665.389 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=find phase=warm-ttl3600 median=414.962 unit=ms all=414.962 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=find phase=cold-ttl0 median=3338.873 unit=ms all=3338.873 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=find phase=warm-ttl0 median=2518.348 unit=ms all=2518.348 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=ls-lR phase=cold-ttl3600 median=6118.769 unit=ms all=6118.769 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=ls-lR phase=warm-ttl3600 median=1658.975 unit=ms all=1658.975 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=cold-ttl3600 median=580.484 unit=ms all=580.484 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=warm-ttl3600 median=22.681 unit=ms all=22.681 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=cold-ttl0 median=1916.571 unit=ms all=1916.571 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=stat10k phase=warm-ttl0 median=1817.461 unit=ms all=1817.461 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=cold-ttl3600 median=394.536 unit=ms all=394.536 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=warm-ttl3600 median=56.118 unit=ms all=56.118 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=cold-ttl0 median=547.954 unit=ms all=547.954 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fuser-async source=synth what=read1k phase=warm-ttl0 median=298.177 unit=ms all=298.177 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=walk phase=cold-ttl3600 median=5023.842 unit=ms all=5023.842 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=walk phase=warm-ttl3600 median=571.881 unit=ms all=571.881 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fuser-async source=synth what=pstat-1t phase=warm-ttl0 median=5449.157 unit=stat/s all=5449.157 
+result layer=fuser-async source=synth what=pstat-8t phase=warm-ttl0 median=27020.138 unit=stat/s all=27020.138 
+result layer=fuser-async source=synth what=big-first-open-read phase=pt-off median=592.783 unit=ms all=592.783 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser-async source=synth what=big-read phase=cold-pt-off median=1474.308 unit=MiB/s all=1474.308 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser-async source=synth what=big-read phase=warm-pt-off median=1778.497 unit=MiB/s all=1778.497 pt_opened=0 pt_refused=0 pt_error=-
+result layer=fuser-async source=synth what=big-native phase=cold-pt-off median=2905.824 unit=MiB/s all=2905.824 
+result layer=fuser-async source=synth what=big-native phase=warm-pt-off median=7654.086 unit=MiB/s all=7654.086 
+result layer=fuser-async source=synth what=big-first-open-read phase=pt-on median=583.286 unit=ms all=583.286 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=big-read phase=cold-pt-on median=1254.613 unit=MiB/s all=1254.613 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=big-read phase=warm-pt-on median=1717.958 unit=MiB/s all=1717.958 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fuser-async source=synth what=big-native phase=cold-pt-on median=2865.259 unit=MiB/s all=2865.259 
+result layer=fuser-async source=synth what=big-native phase=warm-pt-on median=7467.072 unit=MiB/s all=7467.072 
+result layer=fuser-async source=synth what=read1k phase=warm-ttl3600-pt median=58.809 unit=ms all=58.809 pt_negotiated=1 pt_opened=0 pt_refused=2000 pt_error=Operation_not_permitted_(os_error_1)
+result layer=fbr source=synth what=find phase=cold-ttl3600 median=1123.595 unit=ms all=1123.595 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=find phase=warm-ttl3600 median=350.795 unit=ms all=350.795 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=find phase=cold-ttl0 median=2158.127 unit=ms all=2158.127 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=find phase=warm-ttl0 median=1539.579 unit=ms all=1539.579 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=ls-lR phase=cold-ttl3600 median=4277.592 unit=ms all=4277.592 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=ls-lR phase=warm-ttl3600 median=1317.871 unit=ms all=1317.871 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=cold-ttl3600 median=370.605 unit=ms all=370.605 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=warm-ttl3600 median=22.322 unit=ms all=22.322 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=cold-ttl0 median=1144.164 unit=ms all=1144.164 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=stat10k phase=warm-ttl0 median=1021.312 unit=ms all=1021.312 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=read1k phase=cold-ttl3600 median=255.304 unit=ms all=255.304 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fbr source=synth what=read1k phase=warm-ttl3600 median=39.945 unit=ms all=39.945 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fbr source=synth what=read1k phase=cold-ttl0 median=372.852 unit=ms all=372.852 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=fbr source=synth what=read1k phase=warm-ttl0 median=186.206 unit=ms all=186.206 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=fbr source=synth what=walk phase=cold-ttl3600 median=3340.271 unit=ms all=3340.271 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=walk phase=warm-ttl3600 median=525.316 unit=ms all=525.316 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=fbr source=synth what=pstat-1t phase=warm-ttl0 median=9679.622 unit=stat/s all=9679.622 
+result layer=fbr source=synth what=pstat-8t phase=warm-ttl0 median=35191.812 unit=stat/s all=35191.812 
+result layer=fbr source=synth what=big-first-open-read phase=pt-off median=736.301 unit=ms all=736.301 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=cold-pt-off median=1105.928 unit=MiB/s all=1105.928 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=warm-pt-off median=1400.844 unit=MiB/s all=1400.844 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-native phase=cold-pt-off median=2719.312 unit=MiB/s all=2719.312 
+result layer=fbr source=synth what=big-native phase=warm-pt-off median=6941.990 unit=MiB/s all=6941.990 
+result layer=fbr source=synth what=big-first-open-read phase=pt-on median=742.335 unit=ms all=742.335 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=cold-pt-on median=1194.895 unit=MiB/s all=1194.895 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-read phase=warm-pt-on median=1386.330 unit=MiB/s all=1386.330 pt_opened=? pt_refused=? pt_error=?
+result layer=fbr source=synth what=big-native phase=cold-pt-on median=2747.165 unit=MiB/s all=2747.165 
+result layer=fbr source=synth what=big-native phase=warm-pt-on median=7191.996 unit=MiB/s all=7191.996 
+result layer=fbr source=synth what=read1k phase=warm-ttl3600-pt median=36.088 unit=ms all=36.088 pt_negotiated=? pt_opened=? pt_refused=? pt_error=?
+result layer=thin source=synth what=find phase=cold-ttl3600 median=1063.664 unit=ms all=1063.664 req_lookup=10001 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=find phase=warm-ttl3600 median=284.286 unit=ms all=284.286 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=find phase=cold-ttl0 median=1834.697 unit=ms all=1834.697 req_lookup=20002 req_getattr=70012 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=find phase=warm-ttl0 median=1259.313 unit=ms all=1259.313 req_lookup=20002 req_getattr=70012 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=ls-lR phase=cold-ttl3600 median=4300.301 unit=ms all=4300.301 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=ls-lR phase=warm-ttl3600 median=1384.727 unit=ms all=1384.727 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=cold-ttl3600 median=351.129 unit=ms all=351.129 req_lookup=16550 req_getattr=1 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=warm-ttl3600 median=21.339 unit=ms all=21.339 req_lookup=0 req_getattr=0 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=cold-ttl0 median=948.009 unit=ms all=948.009 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=stat10k phase=warm-ttl0 median=883.961 unit=ms all=883.961 req_lookup=29903 req_getattr=39903 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=read1k phase=cold-ttl3600 median=354.710 unit=ms all=354.710 req_lookup=2056 req_getattr=1 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=thin source=synth what=read1k phase=warm-ttl3600 median=38.936 unit=ms all=38.936 req_lookup=0 req_getattr=0 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=thin source=synth what=read1k phase=cold-ttl0 median=387.598 unit=ms all=387.598 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=1000 req_forget=0
+result layer=thin source=synth what=read1k phase=warm-ttl0 median=146.273 unit=ms all=146.273 req_lookup=2992 req_getattr=6992 req_readdir=0 req_open=1000 req_read=0 req_forget=0
+result layer=thin source=synth what=walk phase=cold-ttl3600 median=3092.803 unit=ms all=3092.803 req_lookup=110002 req_getattr=10003 req_readdir=20004 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=walk phase=warm-ttl3600 median=443.508 unit=ms all=443.508 req_lookup=0 req_getattr=10002 req_readdir=0 req_open=0 req_read=0 req_forget=0
+result layer=thin source=synth what=pstat-1t phase=warm-ttl0 median=12497.034 unit=stat/s all=12497.034 
+result layer=thin source=synth what=pstat-8t phase=warm-ttl0 median=48583.107 unit=stat/s all=48583.107 
+result layer=thin source=synth what=big-first-open-read phase=pt-off median=629.034 unit=ms all=629.034 pt_opened=0 pt_refused=0 pt_error=-
+result layer=thin source=synth what=big-read phase=cold-pt-off median=1389.822 unit=MiB/s all=1389.822 pt_opened=0 pt_refused=0 pt_error=-
+result layer=thin source=synth what=big-read phase=warm-pt-off median=1722.199 unit=MiB/s all=1722.199 pt_opened=0 pt_refused=0 pt_error=-
+result layer=thin source=synth what=big-native phase=cold-pt-off median=2886.306 unit=MiB/s all=2886.306 
+result layer=thin source=synth what=big-native phase=warm-pt-off median=7291.939 unit=MiB/s all=7291.939 
+result layer=thin source=synth what=big-first-open-read phase=pt-on median=612.499 unit=ms all=612.499 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=thin source=synth what=big-read phase=cold-pt-on median=1410.172 unit=MiB/s all=1410.172 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=thin source=synth what=big-read phase=warm-pt-on median=1647.989 unit=MiB/s all=1647.989 pt_opened=0 pt_refused=3 pt_error=Operation_not_permitted_(os_error_1)
+result layer=thin source=synth what=big-native phase=cold-pt-on median=2826.151 unit=MiB/s all=2826.151 
+result layer=thin source=synth what=big-native phase=warm-pt-on median=7156.915 unit=MiB/s all=7156.915 
+result layer=thin source=synth what=read1k phase=warm-ttl3600-pt median=35.484 unit=ms all=35.484 pt_negotiated=1 pt_opened=0 pt_refused=2000 pt_error=Operation_not_permitted_(os_error_1)

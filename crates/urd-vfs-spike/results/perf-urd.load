@@ -1,0 +1,21 @@
+round 1 layer fuser 2.00 2.37 4.89
+round 1 layer fuser-async 1.93 2.34 4.85
+round 1 layer fbr 1.80 2.29 4.79
+round 1 layer thin 1.90 2.31 4.78
+round 2 layer fuser 1.91 2.30 4.75
+round 2 layer fuser-async 1.85 2.27 4.72
+round 2 layer fbr 1.80 2.24 4.68
+round 2 layer thin 2.39 2.35 4.69
+round 3 layer fuser 2.89 2.46 4.70
+round 3 layer fuser-async 2.74 2.43 4.68
+round 3 layer fbr 2.42 2.38 4.63
+round 3 layer thin 2.52 2.40 4.61
+round 4 layer fuser 2.40 2.37 4.59
+round 4 layer fuser-async 2.26 2.35 4.56
+round 4 layer fbr 2.21 2.33 4.51
+round 4 layer thin 2.88 2.47 4.54
+round 5 layer fuser 2.73 2.44 4.52
+round 5 layer fuser-async 2.54 2.41 4.48
+round 5 layer fbr 2.42 2.39 4.44
+round 5 layer thin 2.30 2.37 4.42
+done

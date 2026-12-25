@@ -1,0 +1,10 @@
+result layer=native source=synth what=find phase=warm-native median=165.773 unit=ms all=161.935,162.731,167.521,169.994,165.773 
+result layer=native source=synth what=ls-lR phase=warm-native median=642.634 unit=ms all=642.703,655.794,642.634,637.645,641.596 
+result layer=native source=synth what=stat10k phase=warm-native median=18.808 unit=ms all=18.808,17.948,20.803,19.780,18.666 
+result layer=native source=synth what=read1k phase=warm-native median=6.171 unit=ms all=6.338,6.184,6.171,6.105,6.111 
+result layer=native source=synth what=walk phase=warm-native median=281.529 unit=ms all=281.529,280.326,279.414,281.556,287.990 
+result layer=native source=urd what=find phase=warm-native median=3.226 unit=ms all=3.284,3.203,3.181,3.226,3.235 
+result layer=native source=urd what=ls-lR phase=warm-native median=9.176 unit=ms all=10.452,9.176,9.062,8.977,10.013 
+result layer=native source=urd what=stat10k phase=warm-native median=16.191 unit=ms all=16.260,16.191,15.880,15.676,16.308 
+result layer=native source=urd what=read1k phase=warm-native median=5.919 unit=ms all=5.924,5.859,5.761,6.193,5.919 
+result layer=native source=urd what=walk phase=warm-native median=2.974 unit=ms all=2.975,2.991,2.939,2.945,2.974 

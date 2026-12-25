@@ -458,6 +458,30 @@ fn field<'a>(line: &'a str, key: &str) -> &'a str {
         .unwrap_or("?")
 }
 
+/// Writes the tree `dir` (a snapshot's directory) with its contents under `path`.
+fn write_tree(path: &Path, dir: &tree::DirNode, source: &Source) -> io::Result<()> {
+    fs::create_dir_all(path)?;
+    for (name, node) in &dir.children {
+        let p = path.join(&**name);
+        match node {
+            Node::Dir(d) => write_tree(&p, d, source)?,
+            Node::File(f) if f.kind == Kind::Symlink => {
+                let target = source.contents.read_all(f)?;
+                std::os::unix::fs::symlink(std::ffi::OsStr::new(&String::from_utf8_lossy(&target).into_owned()), &p)?;
+            }
+            Node::File(f) => {
+                let mut out = io::BufWriter::new(File::create(&p)?);
+                source.contents.write_to(f, &mut out)?;
+                out.flush()?;
+                drop(out);
+                let mode = if f.kind == Kind::Exec { 0o555 } else { 0o444 };
+                fs::set_permissions(&p, fs::Permissions::from_mode(mode))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The requests counted in a `stats` line, less those of `before`.
 fn requests(after: &str, before: Option<&str>) -> String {
     let mut parts = Vec::new();
@@ -526,6 +550,28 @@ fn run(o: &Opts) -> io::Result<()> {
         ("read1k", "ms", Box::new(|m: &Path| run_reads(m, &read_paths).map(|(d, _)| ms(d)))),
         ("walk", "ms", Box::new(|m: &Path| run_walk(m).map(|(d, _)| ms(d)))),
     ];
+    // The same workloads on an ordinary directory holding the same tree: the native
+    // baseline. Only warm: dropping the kernel's caches needs privileges.
+    if o.layer == "native" {
+        let dir = o.work.join(format!("native-{s}"));
+        if !dir.exists() {
+            let t = Instant::now();
+            write_tree(&dir, &s0.root, &source)?;
+            eprintln!("wrote {} in {:?}", dir.display(), t.elapsed());
+        }
+        for (name, unit, f) in &workloads {
+            if !wants(name) {
+                continue;
+            }
+            f(&dir)?;
+            let mut warm = Vec::new();
+            for _ in 0..o.reps {
+                warm.push(f(&dir)?);
+            }
+            report(&mut out, l, s, name, "warm-native", unit, &warm, "");
+        }
+        return Ok(());
+    }
     for (name, unit, f) in &workloads {
         if !wants(name) {
             continue;
