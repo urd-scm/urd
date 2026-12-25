@@ -68,15 +68,9 @@ impl<E: Env> po::Objects for NodeObjects<E> {
         let ids = asked(request.ids.iter().copied(), true)?;
         let held = authorize(&self.shared, &caller, &repo, &ns, &ids).await?;
         let cache = caller.origin.cache(&repo).await?;
-        // What the cache holds, and what it lacks; of what the server lacks, nothing.
-        let cached: Vec<bool> = stream::iter(ids.iter().copied())
-            .map(|id| {
-                let (store, ns) = (cache.cache.clone(), ns.clone());
-                async move { store.has_in(&ns, id).await.unwrap_or(false) }
-            })
-            .buffered(READS)
-            .collect()
-            .await;
+        // What the cache holds, and what it lacks, all asked at once; of what the server
+        // lacks, nothing.
+        let cached = holding(&cache, &ns, &ids).await;
         let mut coming = Vec::with_capacity(ids.len());
         let mut lacking = Vec::new();
         for (index, (id, cached)) in ids.iter().zip(cached).enumerate() {
@@ -164,8 +158,19 @@ impl<E: Env> po::Objects for NodeObjects<E> {
             ));
             return Response::ok(Box::pin(received(receiver)) as ServiceStream<po::Frames>);
         }
-        let from_cache =
-            || urd_rpc::expanded(ObjectStore::new(cache.cache.clone()), root, key.1, key.2);
+        // The answer holds the cache until it is read to its end, or dropped.
+        let from_cache = || async {
+            let answer =
+                urd_rpc::expanded(ObjectStore::new(cache.cache.clone()), root, key.1, key.2).await;
+            let held = Arc::clone(&cache);
+            answer.map(|answer| {
+                answer.map_body(|body| {
+                    Box::pin(body.inspect(move |_| {
+                        let _ = &held;
+                    })) as ServiceStream<po::Frames>
+                })
+            })
+        };
         if whole(&cache, &key).await {
             return from_cache().await;
         }
@@ -418,6 +423,15 @@ fn failed(failure: &Failed) -> ConnectError {
     relayed(&failure.error)
 }
 
+/// Whether the cache holds each of `ids` in the namespace `ns`, asked at once: a failure
+/// to read the cache holds nothing.
+async fn holding<E: Env>(cache: &RepoCache<E>, ns: &Namespace, ids: &[Hash]) -> Vec<bool> {
+    match cache.cache.has_many_in(ns, ids).await {
+        Ok(held) if held.len() == ids.len() => held,
+        _ => vec![false; ids.len()],
+    }
+}
+
 /// A failure of a flight upstream.
 fn failure(error: ObjectsError, exhausted: bool) -> Failure {
     Arc::new(Failed { error, exhausted })
@@ -437,9 +451,15 @@ async fn fly<E: Env>(
 ) {
     let flights = &cache.flights;
     // What a flight that ended since put in the cache is not asked again.
+    let held = holding(&cache, &ns, &ids).await;
     let mut asked = Vec::with_capacity(ids.len());
-    for id in ids {
-        match cache.cache.frame_in(&ns, id).await {
+    for (id, held) in ids.into_iter().zip(held) {
+        let frame = if held {
+            cache.cache.frame_in(&ns, id).await
+        } else {
+            Ok(None)
+        };
+        match frame {
             Ok(Some(frame)) => flights.land(number, &ns, id, &Ok(Some(Arc::new(frame)))),
             _ => asked.push(id),
         }

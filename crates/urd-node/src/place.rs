@@ -10,8 +10,9 @@
 //! | `daemon` | where it listens and its secret ([`DAEMON_FILE`]), readable by its owner alone |
 //! | `cache/` | a folder per server ([`cache_dir`]), and in it a cache per repository ([`repo_cache_dir`]) |
 //!
-//! The file `daemon` holds three lines: the mark [`DAEMON_MARK`], `port <port>` and
-//! `secret <64 hex digits>`. The daemon writes it once it holds the lock, as a new file
+//! The file `daemon` holds four lines: the mark [`DAEMON_MARK`], `port <port>`,
+//! `secret <64 hex digits>` and `limit <bytes>`, the bound of its caches, which a client
+//! does without if it is missing or does not read. The daemon writes it once it holds the lock, as a new file
 //! renamed over the old one, and removes it at its stop. It is made readable and writable by
 //! its owner alone on the systems that have owners of files; on Windows it takes the
 //! permissions of its folder, which is in the user's own local application data, that
@@ -106,13 +107,16 @@ impl Secret {
     }
 }
 
-/// A daemon that runs: the port of the loopback it listens on, and its secret.
+/// A daemon that runs: the port of the loopback it listens on, its secret, and the bound of
+/// its caches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     /// The port.
     pub port: u16,
     /// The secret.
     pub secret: Secret,
+    /// The most its caches take on the disk, in bytes, if its file says.
+    pub limit: Option<u64>,
 }
 
 /// The daemon whose folder is `dir`, if one runs.
@@ -184,11 +188,15 @@ pub(crate) async fn remove<E: Env>(env: &E, dir: &Path) -> io::Result<()> {
 
 /// The text of the file of the daemon `found`.
 fn text(found: &Found) -> String {
-    format!(
+    let mut text = format!(
         "{DAEMON_MARK}\nport {}\nsecret {}\n",
         found.port,
         found.secret.as_str()
-    )
+    );
+    if let Some(limit) = found.limit {
+        let _ = writeln!(text, "limit {limit}");
+    }
+    text
 }
 
 /// The daemon the file `text` names, if it reads.
@@ -199,7 +207,14 @@ fn parse(text: &str) -> Option<Found> {
     }
     let port = lines.next()?.strip_prefix("port ")?.parse().ok()?;
     let secret = Secret::parse(lines.next()?.strip_prefix("secret ")?)?;
-    (port != 0).then_some(Found { port, secret })
+    let limit = lines
+        .next()
+        .and_then(|line| line.strip_prefix("limit ")?.parse().ok());
+    (port != 0).then_some(Found {
+        port,
+        secret,
+        limit,
+    })
 }
 
 /// The bytes of the file `path`, as text: at most a few hundred bytes are read.
@@ -282,8 +297,42 @@ pub(crate) fn remove_old_caches<F: Fs>(fs: &F, cache: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Makes the folder of each server in the folder of caches `cache`, and each cache in it,
+/// its owner's alone, as an older daemon may have left them open, and removes what an
+/// eviction a crash cut short left ([`TRASH_PREFIX`]).
+///
+/// # Errors
+///
+/// The failure of the disk, or of a folder that can't be made private. A cache that was
+/// not removed whole is logged, and removed at the next opening.
+///
+/// [`TRASH_PREFIX`]: crate::TRASH_PREFIX
+pub(crate) fn tidy<F: Fs>(fs: &F, cache: &Path) -> io::Result<()> {
+    for server in fs.read_dir(cache)? {
+        if server.kind != EntryKind::Dir {
+            continue;
+        }
+        let dir = cache.join(&server.name);
+        fs.make_dir_private(&dir)?;
+        for entry in fs.read_dir(&dir)? {
+            if entry.kind != EntryKind::Dir {
+                continue;
+            }
+            let path = dir.join(&entry.name);
+            if crate::room::is_trash(&entry.name) {
+                if let Err(error) = remove_tree(fs, &path) {
+                    tracing::warn!(path = %path.display(), %error, "an evicted cache was not removed");
+                }
+            } else {
+                fs.make_dir_private(&path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Removes `path`, a file or a directory with all it holds, if it is there.
-fn remove_tree<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
+pub(crate) fn remove_tree<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
     match fs.metadata(path) {
         Ok(found) if found.kind == EntryKind::Dir => {}
         Ok(_) => {
@@ -450,9 +499,21 @@ mod tests {
         let found = Found {
             port: 40_123,
             secret: Secret::parse(&"0123456789abcdef".repeat(4)).unwrap(),
+            limit: Some(10 << 30),
         };
         assert_eq!(parse(&text(&found)), Some(found.clone()));
         let good = text(&found);
+        assert!(good.ends_with("\nlimit 10737418240\n"), "{good:?}");
+        // A daemon that says no bound, as an older one, or a bound this does not read.
+        let unbound = Found {
+            limit: None,
+            ..found.clone()
+        };
+        assert_eq!(parse(&text(&unbound)), Some(unbound.clone()));
+        for other in ["limit ten\n", "limit -1\n", "speed 9\n", ""] {
+            let older = good.replace("limit 10737418240\n", other);
+            assert_eq!(parse(&older), Some(unbound.clone()), "{older:?}");
+        }
         for bad in [
             String::new(),
             good.replace(DAEMON_MARK, "urd-node 2"),

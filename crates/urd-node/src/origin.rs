@@ -9,15 +9,20 @@
 //! takes is seen at once, and made durable at a barrier a moment later, at most
 //! [`BARRIER_EVERY`] after, or at the close; a crash between loses what was not made
 //! durable, never makes what is durable wrong.
+//!
+//! A cache is held by every call that uses it, from its start to the end of its answer, and
+//! by the fetches in flight for it: a cache that nothing holds may be evicted
+//! ([`crate::room`]), closed and removed, and the next call opens a new one in its place.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{OnceCell, Semaphore};
+use tokio::task::JoinHandle;
 use urd_env::{Env, Fs};
 use urd_local::{Local, OpenError};
 use urd_rpc::RemoteClient;
@@ -26,8 +31,9 @@ use urd_types::Hash;
 use urd_types::object::ObjectType;
 
 use crate::flight::{Expansions, Flights};
-use crate::place::repo_cache_dir;
+use crate::place::{cache_dir, repo_cache_dir};
 use crate::refs::Refs;
+use crate::room::{self, Room};
 
 /// How long after a write the cache makes it durable, at most.
 pub(crate) const BARRIER_EVERY: Duration = Duration::from_secs(1);
@@ -43,22 +49,131 @@ type Opening<T> = Arc<OnceCell<Arc<T>>>;
 
 /// The servers the daemon stands in for, opened as calls come.
 pub(crate) struct Origins<E: Env> {
-    env: E,
-    dir: PathBuf,
+    pub(crate) env: E,
+    /// The daemon's folder.
+    pub(crate) dir: PathBuf,
     open: Mutex<BTreeMap<String, Opening<Origin<E>>>>,
-    /// Closed at the daemon's stop: the watches and the barriers end.
-    stopping: Arc<Semaphore>,
+    /// Closed at the daemon's stop: the watches, the barriers and the passes end.
+    pub(crate) stopping: Arc<Semaphore>,
+    /// The bound of the caches.
+    pub(crate) room: Arc<Room>,
+}
+
+/// What [`Origins::take_idle`] found of a cache.
+pub(crate) enum Taken<E: Env> {
+    /// Opened, and held by nothing: taken out of its server's caches, for its eviction.
+    Idle(Arc<RepoCache<E>>),
+    /// Held by a call, being opened, or used since the time given.
+    Busy,
+    /// Not opened.
+    Closed,
 }
 
 impl<E: Env> Origins<E> {
-    /// None yet, for the daemon of the folder `dir`.
-    pub(crate) fn new(env: E, dir: &Path) -> Self {
+    /// None yet, for the daemon of the folder `dir`, whose caches take at most `limit`
+    /// bytes.
+    pub(crate) fn new(env: E, dir: &Path, limit: u64) -> Self {
         Self {
             env,
             dir: dir.to_path_buf(),
             open: Mutex::default(),
             stopping: Arc::new(Semaphore::new(0)),
+            room: Arc::new(Room::new(limit)),
         }
+    }
+
+    /// The servers opened.
+    fn opened_all(&self) -> Vec<Arc<Origin<E>>> {
+        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        open.values()
+            .filter_map(|cell| cell.get().cloned())
+            .collect()
+    }
+
+    /// When each opened cache was last used, by its folder.
+    pub(crate) fn used(&self) -> BTreeMap<PathBuf, u64> {
+        let mut used = BTreeMap::new();
+        for origin in self.opened_all() {
+            for cache in origin.opened_caches() {
+                used.insert(cache.path.clone(), cache.used.load(Ordering::Relaxed));
+            }
+        }
+        used
+    }
+
+    /// Writes in the folder of each opened cache when it was last used, if that changed
+    /// since it was last written. A failure is logged.
+    pub(crate) async fn save_used(&self) {
+        let changed: Vec<(PathBuf, u64)> = self
+            .opened_all()
+            .iter()
+            .flat_map(|origin| origin.opened_caches())
+            .filter_map(|cache| {
+                let used = cache.used.load(Ordering::Relaxed);
+                (cache.saved.swap(used, Ordering::Relaxed) != used)
+                    .then(|| (cache.path.clone(), used))
+            })
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let fs = self.env.fs().clone();
+        let written = self
+            .env
+            .blocking(move || {
+                for (path, used) in changed {
+                    room::write_used(&fs, &path, used)?;
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(%error, "when a cache was last used was not written");
+        }
+    }
+
+    /// The opened cache in the folder `path`, taken out of its server's caches if nothing
+    /// holds it and it was not used after `seen`: for its eviction.
+    ///
+    /// A cache is reached only through its server's caches, under their lock, or through
+    /// a hold on it that a call already has: so a cache that neither the caches' entry nor
+    /// the cache itself has another hold on is held by no call, and none can take a hold
+    /// on it while the lock is held.
+    pub(crate) fn take_idle(&self, path: &Path, seen: u64) -> Taken<E> {
+        let Some(server) = path.parent() else {
+            return Taken::Closed;
+        };
+        for origin in self.opened_all() {
+            if cache_dir(&self.dir, &origin.name) != server {
+                continue;
+            }
+            let mut caches = origin.caches.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(repo) = caches
+                .keys()
+                .find(|repo| repo_cache_dir(&self.dir, &origin.name, repo) == path)
+                .cloned()
+            else {
+                return Taken::Closed;
+            };
+            let idle = caches.get(&repo).is_some_and(|cell| {
+                Arc::strong_count(cell) == 1
+                    && cell.get().is_some_and(|cache| {
+                        Arc::strong_count(cache) == 1 && cache.used.load(Ordering::Relaxed) <= seen
+                    })
+            });
+            if !idle {
+                return Taken::Busy;
+            }
+            return match caches
+                .remove(&repo)
+                .and_then(Arc::into_inner)
+                .and_then(OnceCell::into_inner)
+            {
+                Some(cache) => Taken::Idle(cache),
+                None => Taken::Busy,
+            };
+        }
+        Taken::Closed
     }
 
     /// The server of `origin`, opened if it was not: one opening at a time.
@@ -68,7 +183,7 @@ impl<E: Env> Origins<E> {
             Arc::clone(open.entry(origin.to_owned()).or_default())
         };
         cell.get_or_try_init(|| async {
-            Origin::open(&self.env, &self.dir, origin, &self.stopping)
+            Origin::open(&self.env, &self.dir, origin, &self.stopping, &self.room)
         })
         .await
         .cloned()
@@ -85,17 +200,13 @@ impl<E: Env> Origins<E> {
         self.stopping.close();
     }
 
-    /// Closes every cache, durably; the first failure.
+    /// Closes every cache, durably, once it saved when each was last used; the first
+    /// failure.
     pub(crate) async fn close(&self) -> io::Result<()> {
         self.stopping.close();
-        let opened: Vec<Arc<Origin<E>>> = {
-            let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-            open.values()
-                .filter_map(|cell| cell.get().cloned())
-                .collect()
-        };
+        self.save_used().await;
         let mut first = Ok(());
-        for origin in opened {
+        for origin in self.opened_all() {
             let closed = origin.close().await;
             if first.is_ok() {
                 first = closed;
@@ -121,6 +232,8 @@ pub(crate) struct Origin<E: Env> {
     pub(crate) refs: Refs,
     /// Closed at the daemon's stop.
     pub(crate) stopping: Arc<Semaphore>,
+    /// The bound of the caches.
+    room: Arc<Room>,
 }
 
 impl<E: Env> Origin<E> {
@@ -130,6 +243,7 @@ impl<E: Env> Origin<E> {
         dir: &Path,
         origin: &str,
         stopping: &Arc<Semaphore>,
+        room: &Arc<Room>,
     ) -> Result<Arc<Self>, String> {
         let upstream = RemoteClient::kept_alive(env, &format!("{origin}/-"), KEEP_ALIVE)
             .map_err(|error| format!("no client of {origin}: {error}"))?;
@@ -141,11 +255,13 @@ impl<E: Env> Origin<E> {
             caches: Mutex::default(),
             refs: Refs::default(),
             stopping: Arc::clone(stopping),
+            room: Arc::clone(room),
         }))
     }
 
     /// The cache of the repository `repo`, opened, or made, if it was not: one opening at
-    /// a time.
+    /// a time. It is used now, for the order of evictions; the caller holds it while it
+    /// uses it, which keeps it from being evicted.
     ///
     /// # Errors
     ///
@@ -158,10 +274,16 @@ impl<E: Env> Origin<E> {
             let mut caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(caches.entry(repo.to_owned()).or_default())
         };
-        cell.get_or_try_init(|| RepoCache::open(self, repo))
+        let cache = cell
+            .get_or_try_init(|| RepoCache::open(self, repo))
             .await
             .cloned()
-            .map_err(connectrpc::ConnectError::unavailable)
+            .map_err(connectrpc::ConnectError::unavailable)?;
+        drop(cell);
+        cache
+            .used
+            .fetch_max(room::millis(self.env.now()), Ordering::Relaxed);
+        Ok(cache)
     }
 
     /// The cache of the repository `repo`, if it was opened.
@@ -170,17 +292,19 @@ impl<E: Env> Origin<E> {
         caches.get(repo)?.get().cloned()
     }
 
+    /// The caches of its repositories that are open.
+    fn opened_caches(&self) -> Vec<Arc<RepoCache<E>>> {
+        let caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
+        caches
+            .values()
+            .filter_map(|cell| cell.get().cloned())
+            .collect()
+    }
+
     /// Closes the caches of its repositories, durably; the first failure.
     async fn close(&self) -> io::Result<()> {
-        let opened: Vec<Arc<RepoCache<E>>> = {
-            let caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
-            caches
-                .values()
-                .filter_map(|cell| cell.get().cloned())
-                .collect()
-        };
         let mut first = Ok(());
-        for cache in opened {
+        for cache in self.opened_caches() {
             if let Err(error) = cache.cache.close().await {
                 tracing::warn!(origin = %self.name, repo = %cache.repo, %error, "a cache failed to close");
                 if first.is_ok() {
@@ -224,24 +348,42 @@ pub(crate) struct RepoCache<E: Env> {
     pub(crate) expansions: Expansions,
     /// Whether the cache took writes since its last barrier.
     dirty: Arc<AtomicBool>,
+    /// Its folder.
+    path: PathBuf,
+    /// When it was last used, in milliseconds since the Unix epoch.
+    used: AtomicU64,
+    /// When it was last used, as its folder last said.
+    saved: AtomicU64,
+    /// The bound of the caches, told of each write.
+    room: Arc<Room>,
+    /// Closed at its eviction: its barriers end.
+    evicted: Arc<Semaphore>,
+    /// The task of its barriers.
+    barriers: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl<E: Env> RepoCache<E> {
-    /// The cache of the repository `repo` of the server `origin`, opened, or made.
+    /// The cache of the repository `repo` of the server `origin`, opened, or made: no
+    /// cache is evicted meanwhile.
     async fn open(origin: &Origin<E>, repo: &str) -> Result<Arc<Self>, String> {
         let path = repo_cache_dir(&origin.dir, &origin.name, repo);
-        let cache = open_cache(&origin.env, &path).await.map_err(|error| {
+        let opening = origin.room.openings.lock().await;
+        let opened = open_cache(&origin.env, &path).await;
+        drop(opening);
+        let (cache, used) = opened.map_err(|error| {
             format!(
                 "the cache of {repo} of {} does not open: {error}",
                 origin.name
             )
         })?;
         let dirty = Arc::new(AtomicBool::new(false));
-        tokio::spawn(barriers(
+        let evicted = Arc::new(Semaphore::new(0));
+        let barriers = tokio::spawn(barriers(
             cache.clone(),
             Arc::clone(&dirty),
-            Arc::clone(&origin.stopping),
+            [Arc::clone(&origin.stopping), Arc::clone(&evicted)],
         ));
+        let used = used.unwrap_or(0);
         Ok(Arc::new(Self {
             origin: origin.name.clone(),
             repo: repo.to_owned(),
@@ -249,12 +391,36 @@ impl<E: Env> RepoCache<E> {
             flights: Flights::default(),
             expansions: Expansions::default(),
             dirty,
+            path,
+            used: AtomicU64::new(used),
+            saved: AtomicU64::new(used),
+            room: Arc::clone(&origin.room),
+            evicted,
+            barriers: Mutex::new(Some(barriers)),
         }))
     }
 
-    /// Notes that the cache took a write, for the next barrier.
+    /// Notes that the cache took a write, for the next barrier and the next pass.
     pub(crate) fn wrote(&self) {
         self.dirty.store(true, Ordering::Relaxed);
+        self.room.wrote.notify_one();
+    }
+
+    /// Ends its barriers, and closes it, for its eviction: what it holds need not be
+    /// durable, but its files must be closed before its folder moves. A failure is logged.
+    pub(crate) async fn shut(self: Arc<Self>) {
+        self.evicted.close();
+        let barriers = self
+            .barriers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(barriers) = barriers {
+            let _ = barriers.await;
+        }
+        if let Err(error) = self.cache.close().await {
+            tracing::warn!(origin = %self.origin, repo = %self.repo, %error, "an evicted cache failed to close");
+        }
     }
 
     /// Keeps the object `id`, of type `ty`, whose bytes are `bytes` and which came in
@@ -281,37 +447,52 @@ impl<E: Env> RepoCache<E> {
     }
 }
 
-/// The cache in `path`, opened, or made if it was not.
-async fn open_cache<E: Env>(env: &E, path: &Path) -> Result<Local<E>, OpenError> {
+/// The cache in `path`, opened, or made if it was not, in a folder its owner alone reads,
+/// in the folder of its server, which its owner alone reads too; when it was last used, as
+/// its folder says.
+async fn open_cache<E: Env>(env: &E, path: &Path) -> Result<(Local<E>, Option<u64>), OpenError> {
     let options = || urd_local::Options::default().with_defer(true);
-    match Local::open(env.clone(), path, options()).await {
-        Ok(cache) => Ok(cache),
+    let failed = |error| OpenError::Io {
+        path: path.to_path_buf(),
+        error: Arc::new(error),
+    };
+    let cache = match Local::open(env.clone(), path, options()).await {
+        Ok(cache) => cache,
         Err(OpenError::NotARepository { .. }) => {
-            let (fs, parent) = (env.fs().clone(), path.parent().map(Path::to_path_buf));
-            if let Some(parent) = parent {
-                env.blocking(move || fs.create_dir_all(&parent))
-                    .await
-                    .map_err(|error| OpenError::Io {
-                        path: path.to_path_buf(),
-                        error: Arc::new(error),
-                    })?;
-            }
+            let (fs, at) = (env.fs().clone(), path.to_path_buf());
+            env.blocking(move || made_private(&fs, &at))
+                .await
+                .map_err(failed)?;
             match Local::init(env.clone(), path, options()).await {
-                Err(OpenError::Exists { .. }) => Local::open(env.clone(), path, options()).await,
-                made => made,
+                Err(OpenError::Exists { .. }) => Local::open(env.clone(), path, options()).await?,
+                made => made?,
             }
         }
-        Err(error) => Err(error),
-    }
+        Err(error) => return Err(error),
+    };
+    let (fs, at) = (env.fs().clone(), path.to_path_buf());
+    let used = env.blocking(move || room::read_used(&fs, &at)).await;
+    Ok((cache, used))
 }
 
-/// Makes what `cache` took durable every [`BARRIER_EVERY`], if it took anything, until
-/// `stopping` is closed.
-async fn barriers<E: Env>(cache: Local<E>, dirty: Arc<AtomicBool>, stopping: Arc<Semaphore>) {
+/// Makes the folder `dir` if it is missing, and its parent, each its owner's alone.
+fn made_private<F: Fs>(fs: &F, dir: &Path) -> io::Result<()> {
+    fs.create_dir_all(dir)?;
+    if let Some(parent) = dir.parent() {
+        fs.make_dir_private(parent)?;
+    }
+    fs.make_dir_private(dir)
+}
+
+/// Makes what `cache` took durable every [`BARRIER_EVERY`], if it took anything, until one
+/// of `stops` is closed: the daemon's stop, or the cache's eviction.
+async fn barriers<E: Env>(cache: Local<E>, dirty: Arc<AtomicBool>, stops: [Arc<Semaphore>; 2]) {
+    let [stopping, evicted] = stops;
     loop {
         tokio::select! {
             biased;
             _ = stopping.acquire() => return,
+            _ = evicted.acquire() => return,
             () = tokio::time::sleep(BARRIER_EVERY) => {}
         }
         if dirty.swap(false, Ordering::Relaxed)
