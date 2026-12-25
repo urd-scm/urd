@@ -524,6 +524,108 @@ async fn changesets_made_in_urd_are_the_commits_git_commit_makes() {
     }
 }
 
+/// A history of two changesets made in Urd, with a file in `secret` in each, its contents
+/// put in the namespace of each path; in a repository with the region `secret` over that
+/// folder if `region`. Gives the head, at the ref `main`.
+async fn with_a_secret_folder(api: &imports::MemoryApi, region: bool) {
+    use urd_engine::{RefRules, Region};
+    use urd_store::RegionId;
+
+    if region {
+        let secret = Region::new(
+            RegionId::new("secret").unwrap(),
+            RepoPath::new("secret").unwrap(),
+        );
+        api.set_region(&secret).await.unwrap();
+    }
+    let regions = api.regions().await.unwrap();
+    let mut parents = Vec::new();
+    for round in 0..2_u8 {
+        let files = [
+            ("README", format!("read me {round}\n")),
+            ("secret/key.txt", format!("the key {round}\n")),
+            // The same bytes in public and in the region: one copy in each namespace.
+            ("secret/same.txt", "the same\n".to_owned()),
+            ("src/same.txt", "the same\n".to_owned()),
+        ];
+        let mut changes = BTreeMap::new();
+        for (file, bytes) in files {
+            let path = RepoPath::new(file).unwrap();
+            let ns = regions.namespace_of(&path);
+            let put = api
+                .put_contents_in(&ns, vec![bytes.clone().into_bytes()])
+                .await
+                .unwrap();
+            changes.insert(
+                path,
+                FileChange::Change {
+                    content: put[0],
+                    size: bytes.len() as u64,
+                    kind: FileKind::Regular,
+                    copy_from: None,
+                },
+            );
+        }
+        let mut changeset = Changeset::new(
+            Person {
+                name: "Ada".to_owned(),
+                email: "ada@example.com".to_owned(),
+            },
+            Timestamp {
+                millis: 1_767_225_600_000 + i64::from(round),
+                offset_minutes: 0,
+            },
+        );
+        changeset.parents.clone_from(&parents);
+        changeset.message = format!("round {round}\n");
+        changeset.file_changes = FileChanges::Inline(changes);
+        let (bytes, id) = exports::made::encoded(&changeset);
+        assert_eq!(api.put_changesets(vec![bytes]).await.unwrap(), [id]);
+        parents = vec![id];
+    }
+    api.make_ref(
+        &RefName::new("main").unwrap(),
+        parents[0],
+        RefRules::default(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repository_with_a_region_exports_the_ids_of_one_without_when_the_region_is_read() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let plain = imports::memory_api().await;
+    with_a_secret_folder(&plain, false).await;
+    let export = urd_import::export::Export::everything(&plain)
+        .await
+        .unwrap();
+    let (expected, _) =
+        to_git_of(&plain, &export, &GitTarget::new(scratch.path("plain.git"))).await;
+
+    let with_region = imports::memory_api().await;
+    with_a_secret_folder(&with_region, true).await;
+    let export = urd_import::export::Export::everything(&with_region)
+        .await
+        .unwrap();
+    // Read in the public namespace alone, the region's contents are missing.
+    let target = GitTarget::new(scratch.path("public.git"));
+    let refused = to_git(&RealEnv::new(), &with_region, &export, &target, |_| {}).await;
+    assert!(
+        matches!(&refused, Err(ExportError::Damaged { what, .. }) if what.contains("secret/key.txt")),
+        "{refused:?}"
+    );
+    // Read in the region too, every id is the one the plain repository gives.
+    let secret = urd_store::RegionId::new("secret").unwrap();
+    let target = GitTarget::new(scratch.path("target.git")).with_regions([secret]);
+    let (report, _) = to_git_of(&with_region, &export, &target).await;
+    assert_eq!(report.refs, expected.refs);
+    assert_eq!(report.written, expected.written);
+    assert!(fsck_strict(&scratch, &scratch.path("target.git")));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_that_has_part_is_given_only_what_it_lacks() {
     let mut seen = Seen::default();

@@ -20,6 +20,8 @@ urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true
 # Git's ids, kinds and tags: each object read is hashed with it, and tags are peeled.
 urd-git = { path = "../urd-git" }
+# The namespaces of a repository's regions, whose contents the exact export reads too.
+urd-store.workspace = true
 # Changesets, their file changes and paths, and canonical CBOR: what a commit becomes.
 urd-types.workspace = true
 
@@ -31,7 +33,6 @@ urd-env = { workspace = true, features = ["sim"] }
 # A repository on a disk, real or simulated, and in memory, to import into.
 urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
-urd-store.workspace = true
 
 # To see, from the tests, that a process of git is gone once its reader is dropped.
 [target.'cfg(unix)'.dev-dependencies]

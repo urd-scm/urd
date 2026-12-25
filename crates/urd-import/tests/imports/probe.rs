@@ -131,6 +131,79 @@ impl<A: RepoApi> RepoApi for Probe<A> {
         .await
     }
 
+    // The calls in a namespace: those of the public one as the calls above, those of a
+    // region passed on.
+
+    async fn has_contents_in(
+        &self,
+        ns: &urd_store::Namespace,
+        ids: &[ContentId],
+    ) -> Result<Vec<bool>, Error> {
+        if ns.is_public() {
+            return self.has_contents(ids).await;
+        }
+        self.inner.has_contents_in(ns, ids).await
+    }
+
+    async fn put_contents_in(
+        &self,
+        ns: &urd_store::Namespace,
+        contents: Vec<Vec<u8>>,
+    ) -> Result<Vec<ContentId>, Error> {
+        if ns.is_public() {
+            return self.put_contents(contents).await;
+        }
+        self.inner.put_contents_in(ns, contents).await
+    }
+
+    async fn put_framed_contents_in(
+        &self,
+        ns: &urd_store::Namespace,
+        contents: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Vec<ContentId>, Error> {
+        if ns.is_public() {
+            return self.put_framed_contents(contents).await;
+        }
+        self.inner.put_framed_contents_in(ns, contents).await
+    }
+
+    async fn read_content_in(
+        &self,
+        ns: &urd_store::Namespace,
+        id: ContentId,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if ns.is_public() {
+            return self.read_content(id).await;
+        }
+        self.inner.read_content_in(ns, id).await
+    }
+
+    async fn content_infos_in(
+        &self,
+        ns: &urd_store::Namespace,
+        ids: &[ContentId],
+    ) -> Result<Vec<Option<ContentInfo>>, Error> {
+        if ns.is_public() {
+            return self.content_infos(ids).await;
+        }
+        self.inner.content_infos_in(ns, ids).await
+    }
+
+    async fn contents_of_git_blobs_in(
+        &self,
+        ns: &urd_store::Namespace,
+        blobs: &[Oid],
+    ) -> Result<Vec<Option<ContentId>>, Error> {
+        if ns.is_public() {
+            return self.contents_of_git_blobs(blobs).await;
+        }
+        self.inner.contents_of_git_blobs_in(ns, blobs).await
+    }
+
+    async fn region_access(&self) -> Result<urd_engine::RegionAccess, Error> {
+        self.inner.region_access().await
+    }
+
     async fn workspace(&self, name: &WorkspaceName) -> Result<Option<Workspace>, Error> {
         self.inner.workspace(name).await
     }
