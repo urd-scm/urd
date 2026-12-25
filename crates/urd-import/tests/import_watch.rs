@@ -250,8 +250,11 @@ async fn a_reader_that_never_answers_is_reported_at_the_reading() {
         inner,
         gate: Arc::clone(&gate),
     };
-    // The twenty-first commit of the walk.
-    let held = commits[20];
+    // The last commit of the walk, which no run reads as a parent. A run that begins with a
+    // commit reads that commit's first parent too, and where the reading cuts its runs
+    // depends on when it finds the walk's commits: a commit with a child could hold both
+    // readers, the one reading it and the one reading its child.
+    let held = commits[39];
     gate.closed.lock().unwrap().insert(held);
     let opens = OpenOnDrop(Arc::clone(&gate));
     let api = memory_api().await;
@@ -285,9 +288,9 @@ async fn a_reader_that_never_answers_is_reported_at_the_reading() {
     assert_eq!(stall.readers.reading, 1, "one reader holds: {stall}");
     assert_eq!(stall.readers.idle, 1, "{stall}");
     assert_eq!(stall.readers.waiting, 0, "{stall}");
-    // Nothing after the reading has the commit, nor what follows it.
+    // Nothing after the reading has the commit.
     let contents = stall.stage("contents").unwrap();
-    assert!(reading.given <= 20, "{stall}");
+    assert!(reading.given < 40, "{stall}");
     assert_eq!(contents.taken, reading.given, "{stall}");
     assert_eq!(contents.queued, Some(0), "{stall}");
     assert!(!stall.barrier, "{stall}");
