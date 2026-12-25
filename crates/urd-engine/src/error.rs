@@ -274,8 +274,9 @@ pub enum RegionRefusal {
         /// The region over the folder.
         other: RegionId,
     },
-    /// Its folder has a file in the tree of a changeset the repository knows: a region is
-    /// declared over a folder with no file in history.
+    /// Its folder has a file in the tree of a changeset the repository knows, and the
+    /// repository copies no history into a region: what a server of an earlier version
+    /// says. A repository now copies the history of such a folder into the region.
     FolderInHistory {
         /// A changeset whose tree has a file in the folder.
         changeset: ChangesetId,

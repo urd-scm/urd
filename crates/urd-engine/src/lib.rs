@@ -257,9 +257,19 @@
 //!   ([`ChangesetRefusal::MissingContent`]). Each changeset is made known on the condition
 //!   that the regions are still those it was checked against; if they changed, the batch
 //!   runs again, a few times.
-//! - **A region is declared over a folder with no file in history**, and keeps its folder.
-//!   Removing it copies its contents where its files fall without it, then removes it, then
-//!   drops its namespace.
+//! - **A region keeps its folder.** Declared over a folder with no file in history, it is
+//!   active at once. Declared over a folder with files in history, it is copying
+//!   ([`RegionState::Copying`]): a job in the background ([`Engine::copy_regions`], which
+//!   goes on from where a stop cut it) copies the contents of every past version of them
+//!   into its namespace, then withdraws the public copies that no public path in any
+//!   changeset uses, and makes it active. Meanwhile a read of its namespace finds what it
+//!   lacks where its files were. A withdrawn public copy is missing to every public read
+//!   ([`RepoApi::withdrawn`]), and to a changeset that names it at a public path, until its
+//!   bytes are put there again; the bytes stay in the store. What was read before stays
+//!   with whoever read it.
+//! - **Removing a region** copies its contents where its files fall without it, which
+//!   makes their withdrawn public copies public again, then removes it, then drops its
+//!   namespace.
 //! - **Deriving** trees and comparing them reads no content, in a region or not. Git's tree
 //!   of a changeset ([`RepoApi::git_tree`]) reads the records of the public namespace alone:
 //!   it is not yet asked of a changeset with files in a region, whose contents have no
@@ -439,9 +449,11 @@ mod map;
 mod name;
 mod query;
 mod refs;
+mod region_copy;
 mod region_ops;
 mod regions;
 pub mod state;
+mod withdrawn;
 mod workspace;
 
 pub use api::{
@@ -461,7 +473,10 @@ pub use name::{
     InvalidRefName, InvalidSourceId, InvalidSourceIdPrefix, InvalidSourceName,
     InvalidWorkspaceName, RefName, SourceId, SourceIdPrefix, SourceName, WorkspaceName,
 };
-pub use regions::{MAX_USER_LEN, Region, RegionChange, RegionLogPage, RegionMap, is_user_name};
+pub use regions::{
+    CopyProgress, MAX_USER_LEN, Region, RegionChange, RegionLogPage, RegionMap, RegionState,
+    is_user_name,
+};
 /// The info of a content, as [`RepoApi::content_infos`] gives it: re-exported from
 /// `urd-derive`, so that a caller names it through this crate.
 pub use urd_derive::ContentInfo;

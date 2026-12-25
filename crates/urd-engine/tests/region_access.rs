@@ -15,7 +15,7 @@ use urd_engine::state::{
     REGION_LOG_PREFIX, REGIONS_KEY, decode_regions, encode_region_change, encode_regions,
 };
 use urd_engine::{
-    ChangesetRefusal, Refusal, Region, RegionChange, RegionMap, RegionRefusal, RepoApi,
+    ChangesetRefusal, Refusal, Region, RegionChange, RegionMap, RegionRefusal, RegionState, RepoApi,
 };
 use urd_meta::{MetaBackend, Txn, Write};
 use urd_store::{Namespace, ObjectBackend, RegionId};
@@ -180,7 +180,7 @@ fn a_region_is_set_listed_shown_logged_and_removed() {
 }
 
 #[test]
-fn a_region_is_refused_over_a_folder_with_files_in_history() {
+fn a_region_over_a_folder_with_files_in_history_copies_it_first() {
     run(async {
         let repo = Repo::new().await;
         let engine = &repo.engine;
@@ -197,31 +197,19 @@ fn a_region_is_refused_over_a_folder_with_files_in_history() {
             .create_changesets(&default_ws(), vec![bytes], version)
             .await
             .unwrap();
-        // Only in the first changeset, which no head names any more.
-        for folder in ["people", "people/ada.txt"] {
+        // Only in the first changeset, which no head names any more; or a file at the
+        // folder's own path: copying.
+        for folder in ["people", "people/ada.txt", "README"] {
             let region = Region::new(id("hr"), path(folder));
-            assert_eq!(
-                refusal(engine.set_region(&region).await),
-                Refusal::Region {
-                    region: id("hr"),
-                    why: RegionRefusal::FolderInHistory { changeset: first },
-                },
-                "{folder}"
-            );
+            let set = engine.set_region(&region).await.unwrap();
+            assert!(set.state.is_copying(), "{folder}");
+            engine.remove_region(&id("hr")).await.unwrap();
         }
-        // A file is in history at the folder's own path.
-        let region = Region::new(id("hr"), path("README"));
-        assert!(matches!(
-            refusal(engine.set_region(&region).await),
-            Refusal::Region {
-                why: RegionRefusal::FolderInHistory { .. },
-                ..
-            }
-        ));
-        // An empty folder, or one below a file, has nothing in history.
+        // An empty folder, or one below a file, has nothing in history: active at once.
         for folder in ["people/new", "docs", "README/below"] {
             let region = Region::new(id("ok"), path(folder));
-            engine.set_region(&region).await.unwrap();
+            let set = engine.set_region(&region).await.unwrap();
+            assert_eq!(set.state, RegionState::Active, "{folder}");
             engine.remove_region(&id("ok")).await.unwrap();
         }
         engine

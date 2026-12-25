@@ -21,6 +21,8 @@
 //! | `map/<source>/`, then the bytes of an id ([`map_key`]) | the changeset the id became ([`encode_mapped`]) |
 //! | [`REGIONS_KEY`], `regionmap` | every region of the repository ([`encode_regions`]) |
 //! | `regionlog/`, then 8 bytes ([`REGION_LOG_PREFIX`]) | one change of a region ([`encode_region_change`]) |
+//! | `regioncopy/<region>` ([`region_copy_key`]) | the copy of the history of a region's folder, while it runs ([`CopyJob`]) |
+//! | `withdrawn/`, then the 32 bytes of a content's id ([`withdrawn_key`]) | the id of the region whose copy withdrew the public copy of the content ([`decode_withdrawn`]) |
 //!
 //! A workspace's name has no `/` (see [`WorkspaceName`]), so the keys of one workspace
 //! never start with those of another: `wslog/a/` is not a prefix of `wslog/a.b/`. The keys
@@ -58,8 +60,18 @@
 //! that [`KNOWN_KEY`] is at the version read before its history was scanned: no changeset
 //! was made known that the scan may have missed.
 //!
+//! A region declared over a folder with files in history is written copying, with its job
+//! (`regioncopy/<region>`), in one transaction; the job's last transaction makes it active
+//! and removes the job. A content whose public copy the job withdrew has a key
+//! `withdrawn/<id>`: from the moment its region is active, a read of the public namespace
+//! finds no such content. While its region is copying the key withdraws nothing, so the
+//! job writes its keys in as many transactions as it needs, and the one that makes the
+//! region active withdraws them all at once. A put of the content in the public namespace
+//! removes the key: whoever puts the bytes has them.
+//!
 //! Values are canonical CBOR (see [`urd_types::cbor`]): maps with small unsigned keys, a
-//! field left out when it has no value. Decoding is strict: bytes that are not canonical,
+//! field left out when it has no value; but a key of `withdrawn/` holds the id of its
+//! region as it is, in ASCII. Decoding is strict: bytes that are not canonical,
 //! a key of a map that is not known, a field of the wrong type and an unknown cause are
 //! all refused with a [`StateError`] that names the key of the metadata store.
 
@@ -69,15 +81,15 @@ use std::fmt;
 use urd_types::Hash;
 use urd_types::cbor::{self, DecodeError, Value};
 use urd_types::changeset::{Person, Timestamp};
-use urd_types::id::ChangesetId;
+use urd_types::id::{ChangesetId, ContentId};
 
 use urd_store::RegionId;
 use urd_types::path::RepoPath;
 
 use crate::regions::is_user_name;
 use crate::{
-    Annotation, Moves, RefName, RefRules, Region, RegionChange, RegionMap, SourceId, SourceName,
-    Tag, Tagger, WorkspaceName,
+    Annotation, CopyProgress, Moves, RefName, RefRules, Region, RegionChange, RegionMap,
+    RegionState, SourceId, SourceName, Tag, Tagger, WorkspaceName,
 };
 
 /// The key of the format of the engine's state.
@@ -105,6 +117,14 @@ pub const KNOWN_KEY: &[u8] = b"engine/known";
 /// What the key of an entry of the log of the regions starts with: the revision of its
 /// transaction follows, in 8 big-endian bytes.
 pub const REGION_LOG_PREFIX: &[u8] = b"regionlog/";
+
+/// What the key of the copy of the history of a region's folder starts with: the region's id
+/// follows ([`region_copy_key`]).
+pub const REGION_COPY_PREFIX: &[u8] = b"regioncopy/";
+
+/// What the key that withdraws the public copy of a content starts with: the 32 bytes of its
+/// id follow ([`withdrawn_key`]).
+pub const WITHDRAWN_PREFIX: &[u8] = b"withdrawn/";
 
 /// The value of an entry of the index of changesets: empty. The metadata store takes an
 /// empty value as a value.
@@ -860,9 +880,10 @@ impl Move {
 /// The bytes of `regions`, every region of a repository.
 ///
 /// They are the map `{0: regions}`, the regions an array in the order of their ids, each
-/// the map `{0: id, 1: folder, 2: readers, 3: writers}`: the id and the folder, texts; the
-/// readers and the writers, arrays of texts in increasing order, each left out when empty.
-/// The map of no region is `{}`.
+/// the map `{0: id, 1: folder, 2: readers, 3: writers, 4: state}`: the id and the folder,
+/// texts; the readers and the writers, arrays of texts in increasing order, each left out
+/// when empty; the state, 1 for a region copying the history of its folder, left out for an
+/// active one. The map of no region is `{}`.
 ///
 /// ```
 /// use urd_engine::RegionMap;
@@ -909,7 +930,7 @@ pub fn decode_regions(key: &[u8], bytes: &[u8]) -> Result<RegionMap, StateError>
     Ok(map)
 }
 
-/// The value of `region`: the map `{0: id, 1: folder, 2: readers, 3: writers}`.
+/// The value of `region`: the map `{0: id, 1: folder, 2: readers, 3: writers, 4: state}`.
 fn region_value(region: &Region) -> Value {
     let users =
         |users: &BTreeSet<String>| Value::Array(users.iter().cloned().map(Value::Text).collect());
@@ -923,8 +944,15 @@ fn region_value(region: &Region) -> Value {
     if !region.writers.is_empty() {
         fields.push((3, users(&region.writers)));
     }
+    if region.state.is_copying() {
+        fields.push((4, Value::Unsigned(COPYING)));
+    }
     Value::Map(fields)
 }
+
+/// The value of the field of the state of a region that is copying the history of its
+/// folder; an active region leaves the field out.
+const COPYING: u64 = 1;
 
 /// The region whose value, in the value at `key`, is `value`: the reverse of
 /// [`region_value`], with every writer among the readers.
@@ -950,6 +978,11 @@ fn decode_region(key: &[u8], value: Value) -> Result<Region, StateError> {
     let folder = RepoPath::new(&folder).map_err(|_| fields.error(StateProblem::Malformed(1)))?;
     let readers = fields.users(2)?;
     let writers = fields.users(3)?;
+    let state = match fields.optional_unsigned(4)? {
+        None => RegionState::Active,
+        Some(COPYING) => RegionState::Copying(CopyProgress::default()),
+        Some(_) => return Err(fields.error(StateProblem::Malformed(4))),
+    };
     fields.finish()?;
     if !writers.is_subset(&readers) {
         return Err(fields.error(StateProblem::NotCanonical));
@@ -959,6 +992,7 @@ fn decode_region(key: &[u8], value: Value) -> Result<Region, StateError> {
         folder,
         readers,
         writers,
+        state,
     })
 }
 
@@ -1024,6 +1058,115 @@ pub fn decode_region_change(
         before,
         after,
     })
+}
+
+/// The key of the copy of the history of the folder of `region`: [`REGION_COPY_PREFIX`],
+/// then its id.
+pub fn region_copy_key(region: &RegionId) -> Vec<u8> {
+    [REGION_COPY_PREFIX, region.as_str().as_bytes()].concat()
+}
+
+/// The key that withdraws the public copy of `content`: [`WITHDRAWN_PREFIX`], then the 32
+/// bytes of its id.
+pub fn withdrawn_key(content: ContentId) -> Vec<u8> {
+    [WITHDRAWN_PREFIX, content.hash().as_bytes()].concat()
+}
+
+/// The region whose copy wrote the key `key` that withdraws a public copy, from its value
+/// `bytes`: the id of the region, in ASCII.
+///
+/// # Errors
+///
+/// A [`StateError`] naming `key` if `bytes` are not the id of a region.
+pub fn decode_withdrawn(key: &[u8], bytes: &[u8]) -> Result<RegionId, StateError> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|id| RegionId::new(id).ok())
+        .ok_or_else(|| StateError {
+            key: key.to_vec(),
+            problem: StateProblem::NotCanonical,
+        })
+}
+
+/// The copy of the history of the folder of a region, while it runs: what the job has done,
+/// so that it goes on from there after a restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CopyJob {
+    /// Whether every content is copied, and the job withdraws the public copies no public
+    /// path uses.
+    pub withdrawing: bool,
+    /// The last changeset whose files the copy put in the region, in the order of the
+    /// index; `None` before the first.
+    pub after: Option<ChangesetId>,
+    /// The changesets whose trees the copy read.
+    pub changesets: u64,
+    /// The changesets the repository knew when the copy started; zero until counted.
+    pub known: u64,
+    /// The contents copied.
+    pub copied: u64,
+}
+
+impl CopyJob {
+    /// How far it is, as a region's state says it.
+    pub fn progress(&self) -> CopyProgress {
+        CopyProgress {
+            changesets: self.changesets,
+            known: self.known,
+            copied: self.copied,
+            withdrawing: self.withdrawing,
+        }
+    }
+
+    /// Its bytes: the map `{0: withdrawing, 1: after, 2: changesets, 3: known, 4: copied}`,
+    /// the first `true` or left out, the second the 32 bytes of an id or left out, each
+    /// count left out when zero.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut fields = Vec::new();
+        if self.withdrawing {
+            fields.push((0, Value::Bool(true)));
+        }
+        if let Some(after) = self.after {
+            fields.push((1, id_value(after)));
+        }
+        for (n, count) in [(2, self.changesets), (3, self.known), (4, self.copied)] {
+            if count != 0 {
+                fields.push((n, Value::Unsigned(count)));
+            }
+        }
+        encode(&Value::Map(fields))
+    }
+
+    /// The job whose bytes, at `key`, are `bytes`: the reverse of [`encode`](Self::encode).
+    ///
+    /// # Errors
+    ///
+    /// A [`StateError`] naming `key` if `bytes` are not exactly what `encode` writes.
+    pub fn decode(key: &[u8], bytes: &[u8]) -> Result<Self, StateError> {
+        let mut fields = Fields::decode(key, bytes)?;
+        let withdrawing = match fields.take(0) {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(Value::Bool(false)) => return Err(fields.error(StateProblem::NotCanonical)),
+            Some(_) => return Err(fields.error(StateProblem::Malformed(0))),
+        };
+        let after = fields.id(1)?;
+        let mut count = |n| match fields.optional_unsigned(n) {
+            Ok(Some(0)) => Err(fields.error(StateProblem::NotCanonical)),
+            Ok(count) => Ok(count.unwrap_or(0)),
+            Err(error) => Err(error),
+        };
+        let changesets = count(2)?;
+        let known = count(3)?;
+        let copied = count(4)?;
+        fields.finish()?;
+        Ok(Self {
+            withdrawing,
+            after,
+            changesets,
+            known,
+            copied,
+        })
+    }
 }
 
 /// A value of the state that does not decode: its key, and what is wrong with it.

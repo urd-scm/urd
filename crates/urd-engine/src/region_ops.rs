@@ -12,14 +12,15 @@ use urd_types::path::RepoPath;
 use urd_types::tree::{self, Entry};
 
 use crate::engine::{Engine, tree_error};
-use crate::query::{index_id, page_limit};
+use crate::query::page_limit;
+use crate::region_copy::Changesets;
 use crate::state::{
-    INDEX_PREFIX, KNOWN_KEY, REGION_LOG_PREFIX, REGIONS_KEY, decode_region_change,
-    encode_region_change, encode_regions,
+    CopyJob, KNOWN_KEY, REGION_LOG_PREFIX, REGIONS_KEY, decode_region_change, encode_region_change,
+    encode_regions, region_copy_key,
 };
 use crate::{
-    Damage, Error, Refusal, Region, RegionChange, RegionLogPage, RegionMap, RegionRefusal,
-    is_user_name,
+    CopyProgress, Damage, Error, Refusal, Region, RegionChange, RegionLogPage, RegionMap,
+    RegionRefusal, RegionState, is_user_name,
 };
 
 /// How many times a change of the regions runs while the regions change under it.
@@ -64,7 +65,7 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
     {
         return Err(refused(id, RegionRefusal::BadUser { user: user.clone() }));
     }
-    let wanted = region.clone().normalized();
+    let mut wanted = region.clone().normalized();
     // What the scans of the history read, kept from one try to the next: a scan again
     // reads only the changesets made known since.
     let mut history = History::default();
@@ -74,6 +75,8 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
         // For a new region, the condition that the changesets known are those its history
         // was scanned for: no changeset was made known since.
         let mut scanned = None;
+        // For a new region over a folder with files in history, the job that copies them.
+        let mut job = None;
         match &before {
             Some(there) if there.folder != wanted.folder => {
                 return Err(refused(
@@ -83,8 +86,13 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
                     },
                 ));
             }
-            Some(there) if *there == wanted => return Ok(wanted),
-            Some(_) => {}
+            Some(there) => {
+                // Its people change; where it is in its life does not.
+                wanted.state = there.state;
+                if *there == wanted {
+                    return Ok(wanted);
+                }
+            }
             None => {
                 if let Some(other) = regions.at(&wanted.folder) {
                     return Err(refused(
@@ -95,13 +103,18 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
                     ));
                 }
                 let generation = engine.known_generation().await?;
-                if let Some(changeset) = history.find(engine, &wanted.folder).await? {
-                    return Err(refused(id, RegionRefusal::FolderInHistory { changeset }));
+                if history.find(engine, &wanted.folder).await?.is_some() {
+                    // Its files in history are copied into it, by a job that reads every
+                    // changeset known when it runs: those made known meanwhile too.
+                    wanted.state = RegionState::Copying(CopyProgress::default());
+                    job = Some(CopyJob::default());
+                } else {
+                    wanted.state = RegionState::Active;
+                    scanned = Some(match generation {
+                        None => Cond::Absent(KNOWN_KEY.to_vec()),
+                        Some(generation) => Cond::VersionEq(KNOWN_KEY.to_vec(), generation),
+                    });
                 }
-                scanned = Some(match generation {
-                    None => Cond::Absent(KNOWN_KEY.to_vec()),
-                    Some(generation) => Cond::VersionEq(KNOWN_KEY.to_vec(), generation),
-                });
             }
         }
         let after = regions.with(wanted.clone());
@@ -113,21 +126,27 @@ pub(crate) async fn set<E: Env, O: ObjectBackend, M: MetaBackend>(
             before,
             after: Some(wanted.clone()),
         };
-        if write(engine, &after, version, scanned, &change).await? {
+        let copying = job.is_some();
+        let extra = job.map(|job| Write::Put(region_copy_key(id), job.encode()));
+        if write(engine, &after, version, scanned, extra, &change).await? {
+            if copying {
+                engine.wake_copies();
+            }
             return Ok(wanted);
         }
     }
     Err(Error::Refused(Refusal::ChangedDuringCall))
 }
 
-/// Writes `regions` and appends `change` to the log, on the condition that the regions are
-/// at `version`, and on `scanned` if it is given (that the changesets known are those a
-/// history was scanned for): whether it did.
+/// Writes `regions` and appends `change` to the log, with `extra` if given, on the condition
+/// that the regions are at `version`, and on `condition` if it is given (as that the
+/// changesets known are those a history was scanned for): whether it did.
 async fn write<E: Env, O: ObjectBackend, M: MetaBackend>(
     engine: &Engine<E, O, M>,
     regions: &RegionMap,
     version: Option<u64>,
-    scanned: Option<Cond>,
+    condition: Option<Cond>,
+    extra: Option<Write>,
     change: &RegionChange,
 ) -> Result<bool, Error> {
     let bytes = encode_regions(regions);
@@ -142,17 +161,16 @@ async fn write<E: Env, O: ObjectBackend, M: MetaBackend>(
         ));
     }
     let mut conditions = vec![at_version(version)];
-    conditions.extend(scanned);
-    let txn = Txn::new(
-        conditions,
-        vec![
-            Write::Put(REGIONS_KEY.to_vec(), bytes),
-            Write::Append {
-                prefix: REGION_LOG_PREFIX.to_vec(),
-                value: encode_region_change(change),
-            },
-        ],
-    );
+    conditions.extend(condition);
+    let mut writes = vec![
+        Write::Put(REGIONS_KEY.to_vec(), bytes),
+        Write::Append {
+            prefix: REGION_LOG_PREFIX.to_vec(),
+            value: encode_region_change(change),
+        },
+    ];
+    writes.extend(extra);
+    let txn = Txn::new(conditions, writes);
     match engine.meta.txn(txn).await.map_err(Error::meta)? {
         Outcome::Committed { .. } => Ok(true),
         Outcome::Conflict { .. } => Ok(false),
@@ -165,13 +183,20 @@ pub(crate) async fn remove<E: Env, O: ObjectBackend, M: MetaBackend>(
     id: &RegionId,
 ) -> Result<(), Error> {
     let mut copy = Copy::default();
+    let job = region_copy_key(id);
     for _ in 0..ATTEMPTS {
         let (regions, version) = engine.read_regions().await?;
         let Some(region) = regions.get(id).cloned() else {
             return Err(crate::api::unknown_region(id));
         };
+        // A copy of the history of its folder stops first: it writes nothing more, and the
+        // removal is made on the condition that it is still stopped.
+        let stop = Txn::new(Vec::new(), vec![Write::Delete(job.clone())]);
+        engine.meta.txn(stop).await.map_err(Error::meta)?;
         // Copied while the region is there, so that its readers find every content all
-        // along; then once more after, for what was put in it meanwhile.
+        // along; then once more after, for what was put in it meanwhile. A put in the
+        // public namespace makes public again the public copies that the copy of its
+        // history withdrew: every one of them is in its namespace, copied before any was.
         copy.run(engine, &regions, &region).await?;
         let after = regions.clone().without(id);
         let change = RegionChange {
@@ -182,7 +207,8 @@ pub(crate) async fn remove<E: Env, O: ObjectBackend, M: MetaBackend>(
             before: Some(region.clone()),
             after: None,
         };
-        if write(engine, &after, version, None, &change).await? {
+        let stopped = Some(Cond::Absent(job.clone()));
+        if write(engine, &after, version, stopped, None, &change).await? {
             copy.run(engine, &regions, &region).await?;
             engine
                 .objects
@@ -334,7 +360,7 @@ impl History {
         folder: &RepoPath,
     ) -> Result<Option<ChangesetId>, Error> {
         let names: Vec<&str> = folder.components().collect();
-        let mut known = Changesets::default();
+        let mut known = Changesets::after(None);
         loop {
             let page = known.next_page(engine).await?;
             if page.is_empty() {
@@ -350,50 +376,6 @@ impl History {
                 }
             }
         }
-    }
-}
-
-/// The changesets of the index, a page at a time, in the order of their ids.
-#[derive(Default)]
-struct Changesets {
-    /// The key of the last entry read.
-    last: Option<Vec<u8>>,
-    /// Whether the index was read to its end.
-    done: bool,
-}
-
-impl Changesets {
-    /// The next page: empty once every changeset was given.
-    async fn next_page<E: Env, O: ObjectBackend, M: MetaBackend>(
-        &mut self,
-        engine: &Engine<E, O, M>,
-    ) -> Result<Vec<ChangesetId>, Error> {
-        if self.done {
-            return Ok(Vec::new());
-        }
-        let start = match self.last.take() {
-            None => Bound::Included(INDEX_PREFIX.to_vec()),
-            Some(key) => Bound::Excluded(key),
-        };
-        let range = KeyRange::new(start, KeyRange::prefix(INDEX_PREFIX).end);
-        let read = engine
-            .meta
-            .scan(range, SCAN_PAGE)
-            .await
-            .map_err(Error::meta)?;
-        self.done = read.value.len() < SCAN_PAGE;
-        let mut ids = Vec::with_capacity(read.value.len());
-        for (key, _) in read.value {
-            ids.push(
-                index_id(&key)
-                    .ok_or_else(|| Error::damaged(Damage::IndexKey { key: key.clone() }))?,
-            );
-            self.last = Some(key);
-        }
-        if ids.is_empty() {
-            self.done = true;
-        }
-        Ok(ids)
     }
 }
 
@@ -466,7 +448,7 @@ impl Copy {
             .namespace_of(&region.folder);
         let names: Vec<&str> = region.folder.components().collect();
         let mut seen = BTreeSet::new();
-        let mut known = Changesets::default();
+        let mut known = Changesets::after(None);
         loop {
             let page = known.next_page(engine).await?;
             if page.is_empty() {

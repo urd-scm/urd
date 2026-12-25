@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 use std::future::Future;
 
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
-use urd_engine::{Error, Region, RegionChange, RegionLogPage, RegionMap, RepoApi};
+use urd_engine::{
+    CopyProgress, Error, Region, RegionChange, RegionLogPage, RegionMap, RegionState, RepoApi,
+};
 use urd_proto::regions::v1 as pr;
 use urd_store::RegionId;
 
@@ -130,22 +132,57 @@ mod calls {
 
 /// A region, for the wire.
 fn region_message(region: &Region) -> pr::Region {
+    let (state, progress) = match region.state {
+        RegionState::Active => (pr::RegionState::REGION_STATE_ACTIVE, None),
+        RegionState::Copying(progress) => (
+            pr::RegionState::REGION_STATE_COPYING,
+            Some(pr::CopyProgress {
+                changesets: progress.changesets,
+                known: progress.known,
+                copied: progress.copied,
+                withdrawing: progress.withdrawing,
+                ..Default::default()
+            }),
+        ),
+    };
     pr::Region {
         id: region.id.as_str().to_owned(),
         folder: region.folder.as_str().to_owned(),
         readers: region.readers.iter().cloned().collect(),
         writers: region.writers.iter().cloned().collect(),
+        state: buffa::EnumValue::Known(state),
+        progress: progress.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
         ..Default::default()
     }
 }
 
-/// A region, from the wire.
+/// A region, from the wire. A region copying without its progress has made none yet; the
+/// progress of an active one means nothing. A state this version does not know, of a later
+/// server, is taken as copying: not active yet.
 fn region(message: &pr::Region) -> Read<Region> {
+    let state = match message.state {
+        buffa::EnumValue::Known(pr::RegionState::REGION_STATE_ACTIVE) => RegionState::Active,
+        buffa::EnumValue::Known(pr::RegionState::REGION_STATE_COPYING)
+        | buffa::EnumValue::Unknown(_) => {
+            let progress =
+                message
+                    .progress
+                    .as_option()
+                    .map_or_else(CopyProgress::default, |progress| CopyProgress {
+                        changesets: progress.changesets,
+                        known: progress.known,
+                        copied: progress.copied,
+                        withdrawing: progress.withdrawing,
+                    });
+            RegionState::Copying(progress)
+        }
+    };
     Ok(Region {
         id: wire::region(&message.id)?,
         folder: wire::path(&message.folder, "folder")?,
         readers: message.readers.iter().cloned().collect(),
         writers: message.writers.iter().cloned().collect(),
+        state,
     })
 }
 

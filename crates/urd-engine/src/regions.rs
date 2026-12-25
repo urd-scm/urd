@@ -43,6 +43,52 @@ pub struct Region {
     /// Who may write its files: put contents in its namespace, and make changesets that
     /// change a path in its folder.
     pub writers: BTreeSet<String>,
+    /// Where it is in its life: copying the history of its folder into its namespace, or
+    /// done. The repository keeps it: what a caller asks for is not looked at.
+    pub state: RegionState,
+}
+
+/// Where a region is in its life.
+///
+/// A region declared over a folder that has files in history starts [`Copying`](Self::Copying):
+/// the map holds it from then on (new changesets put its folder's contents in its namespace,
+/// and reading its namespace needs its readers), while a job of the repository copies the
+/// contents of every past version of the folder's files into its namespace, then withdraws
+/// the public copies that no public path uses. It is [`Active`](Self::Active) once that is
+/// done, and at once over a folder with no file in history.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RegionState {
+    /// Its namespace holds the contents of its folder's files, past and present.
+    #[default]
+    Active,
+    /// The history of its folder is being copied into its namespace. Meanwhile a reader of
+    /// the region asking its namespace for contents not copied yet is given the copy that
+    /// was readable before the region, which only its readers get through it.
+    Copying(CopyProgress),
+}
+
+impl RegionState {
+    /// Whether the history of the region's folder is being copied.
+    pub const fn is_copying(&self) -> bool {
+        matches!(self, Self::Copying(_))
+    }
+}
+
+/// How far the copy of the history of a region's folder is: what
+/// [`RepoApi::regions`](crate::RepoApi::regions) gives of a region that is copying. The
+/// record of the regions keeps only that it is copying: each count is zero there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CopyProgress {
+    /// The changesets whose trees the copy read.
+    pub changesets: u64,
+    /// The changesets the repository knew when the copy started: about how many it reads.
+    /// Zero until it counted them.
+    pub known: u64,
+    /// The contents copied into the region's namespace.
+    pub copied: u64,
+    /// Whether every content is copied, and the public copies that no public path uses are
+    /// being withdrawn: the last step.
+    pub withdrawing: bool,
 }
 
 impl Region {
@@ -53,6 +99,7 @@ impl Region {
             folder,
             readers: BTreeSet::new(),
             writers: BTreeSet::new(),
+            state: RegionState::Active,
         }
     }
 
@@ -189,6 +236,29 @@ impl RegionMap {
     /// The region over `folder`, if there is one.
     pub fn at(&self, folder: &RepoPath) -> Option<&Region> {
         self.folders.get(folder.as_str())
+    }
+
+    /// Whether the region `id` is copying the history of its folder: false for a region
+    /// the map does not hold.
+    pub fn is_copying(&self, id: &RegionId) -> bool {
+        self.get(id).is_some_and(|region| region.state.is_copying())
+    }
+
+    /// Whether some region is copying the history of its folder.
+    pub fn any_copying(&self) -> bool {
+        self.folders
+            .values()
+            .any(|region| region.state.is_copying())
+    }
+
+    /// The namespace the files of the folder of the region `id` fall in without it: that
+    /// of the region around it, or the public one. Where its contents were before it, and
+    /// where they go when it is removed.
+    pub fn around(&self, id: &RegionId) -> Namespace {
+        match self.get(id) {
+            Some(region) => self.clone().without(id).namespace_of(&region.folder),
+            None => Namespace::Public,
+        }
     }
 
     /// Each region, in the order of their ids.

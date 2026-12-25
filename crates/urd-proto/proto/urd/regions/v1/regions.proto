@@ -23,8 +23,10 @@ service Regions {
   rpc List(ListRequest) returns (ListResponse);
   // One region, if the repository has it.
   rpc Show(ShowRequest) returns (ShowResponse);
-  // Makes a region, or changes the people of one: its folder never changes. A region is
-  // made only over a folder that no file of any changeset is in. Needs `admin`.
+  // Makes a region, or changes the people of one: its folder never changes. A region made
+  // over a folder with files in history starts copying them into its namespace, in the
+  // background, and is active once done; over a folder with none, it is active at once.
+  // Needs `admin`.
   rpc Set(SetRequest) returns (SetResponse);
   // Removes a region: its contents are copied where its files fall without it (the region
   // around it, or the public namespace), then it is removed, then its namespace is
@@ -44,6 +46,37 @@ message Region {
   repeated string readers = 3;
   // Who writes its files, in increasing order.
   repeated string writers = 4;
+  // Where it is in its life. The server keeps it: a request's is not looked at.
+  RegionState state = 10;
+  // How far the copy of the history of its folder is, while it is copying; absent
+  // otherwise.
+  CopyProgress progress = 11;
+}
+
+// Where a region is in its life.
+enum RegionState {
+  // Its namespace holds the contents of its folder's files, past and present. What a
+  // server of an earlier version says of every region.
+  REGION_STATE_ACTIVE = 0;
+  // Declared over a folder with files in history: the contents of every past version of
+  // them are being copied into its namespace, then the public copies that no public path
+  // uses are withdrawn. Meanwhile its readers read the contents not copied yet through it,
+  // and no one else does.
+  REGION_STATE_COPYING = 1;
+}
+
+// How far the copy of the history of a region's folder is.
+message CopyProgress {
+  // The changesets whose trees the copy read.
+  uint64 changesets = 1;
+  // The changesets the repository knew when the copy started: about how many it reads.
+  // Zero until counted.
+  uint64 known = 2;
+  // The contents copied into the region's namespace.
+  uint64 copied = 3;
+  // Whether every content is copied, and the public copies that no public path uses are
+  // being withdrawn: the last step.
+  bool withdrawing = 4;
 }
 
 // Every region.
