@@ -60,6 +60,8 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
+      # At most this many at once, so pull requests and main keep runners (20 in all).
+      max-parallel: 8
       matrix:
         slice: ${{ fromJSON(needs.slices.outputs.mutants) }}
     env:
@@ -124,6 +126,8 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      # At most this many at once, so pull requests and main keep runners (20 in all).
+      max-parallel: 3
       matrix:
         target: ${{ fromJSON(needs.slices.outputs.fuzz) }}
     env:
@@ -172,6 +176,8 @@ jobs:
     timeout-minutes: 300
     strategy:
       fail-fast: false
+      # At most this many at once, so pull requests and main keep runners (20 in all).
+      max-parallel: 2
       matrix:
         include:
           - { package: urd-env, test: trial, seeds: URD_ENV_SEEDS }
