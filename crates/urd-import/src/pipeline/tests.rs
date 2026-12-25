@@ -13,10 +13,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use urd_env::RealEnv;
 use urd_git::oid::{Kind, Oid};
 use urd_git::tree::{self, Entry};
 
+use super::ImportError;
 use super::read::{Counted, Item, Pool, Step, reading};
 use super::shared::Shared;
 use super::watch::{Part, Waiting};
@@ -146,13 +148,40 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Gives the reading `ids` as commits to import, without awaiting: on a runtime of one
+/// thread, where no task runs until the test awaits, the reading finds them all at once and
+/// gives them to a reader as one run.
+fn give(steps: &mpsc::Sender<Step>, ids: &[Oid]) {
+    for &id in ids {
+        steps.try_send(Step::Todo(id)).unwrap();
+    }
+}
+
+/// A job of the next stage, spawned: reads `id` with a reader of `pool` once it has its
+/// turn, and says whether it found it.
+fn read_with(
+    pool: &Arc<Pool<Counted<Gated>>>,
+    env: &RealEnv,
+    id: Oid,
+) -> JoinHandle<Result<Result<bool, Error>, ImportError>> {
+    tokio::spawn(Arc::clone(pool).run(env.clone(), move |reader| {
+        reader.read(id, u64::MAX).map(|object| object.is_some())
+    }))
+}
+
 /// The reading stage waits to give a run's commits to the next stage, which takes nothing
 /// until a job of its own has read something. Meanwhile, the one reader is freed by another
 /// job, and its turn goes to the next run the reading gave, which waited for it. That run
 /// must use its turn and give it back, though its stage does not look at it while it waits
 /// to send: else the next stage's job never gets the reader, the next stage never takes,
 /// and the reading never sends.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+///
+/// The runtime runs its tasks on the test's one thread, only while the test awaits: each
+/// run is the sixteen commits the test gives at once, and the jobs and the runs wait for
+/// their turns in the order the test makes them, however loaded the machine. On a runtime
+/// of several threads, the reading could take commits as they come and give a shorter run,
+/// which would wait for a turn beside the job, ahead of the run the test gives next.
+#[tokio::test(flavor = "current_thread")]
 async fn a_turn_given_to_a_run_while_the_reading_waits_to_send_comes_back() {
     let (repo, commits) = line(40);
     let gates = Arc::new(Gates::default());
@@ -180,9 +209,7 @@ async fn a_turn_given_to_a_run_while_the_reading_waits_to_send_comes_back() {
     // The first run takes the reader, and waits at its first commit.
     let (first, second) = commits.split_at(16);
     gates.close(first[0]);
-    for &id in first {
-        steps.send(Step::Todo(id)).await.unwrap();
-    }
+    give(&steps, first);
     until("the first run to wait at its first commit", || {
         gates.reached(first[0])
     })
@@ -191,13 +218,11 @@ async fn a_turn_given_to_a_run_while_the_reading_waits_to_send_comes_back() {
     // A job of the next stage waits for the reader, then the second run does.
     let other = commits[39];
     gates.close(other);
-    let job = tokio::spawn(Arc::clone(&pool).run(env.clone(), move |reader| {
-        reader.read(other, u64::MAX).map(|object| object.is_some())
-    }));
+    let job = read_with(&pool, &env, other);
     until("the job to wait for a turn", || pool.turns().waiting() == 1).await;
-    for &id in &second[..16] {
-        steps.send(Step::Todo(id)).await.unwrap();
-    }
+    let second = &second[..16];
+    gates.close(second[0]);
+    give(&steps, second);
     until("the second run to wait for a turn", || {
         pool.turns().waiting() == 2
     })
@@ -211,17 +236,28 @@ async fn a_turn_given_to_a_run_while_the_reading_waits_to_send_comes_back() {
         shared.counts.waits(Part::Reading) == Waiting::Output
     })
     .await;
+    assert_eq!(pool.turns().waiting(), 1, "the second run waits still");
 
-    // The job ends: its turn goes to the second run.
+    // The job ends: its turn goes to the second run, which takes the reader, though the
+    // reading, waiting to send, does not look at it.
     gates.open(other);
     let read = tokio::time::timeout(DEADLINE, job).await.unwrap().unwrap();
     assert!(read.unwrap().unwrap(), "the job read its object");
-    // The next stage's next job must get the reader.
-    let next = tokio::spawn(Arc::clone(&pool).run(env.clone(), move |reader| {
-        reader.read(other, u64::MAX).map(|object| object.is_some())
-    }));
+    until("the second run to take the reader its turn gave it", || {
+        gates.reached(second[0])
+    })
+    .await;
+    assert_eq!(
+        shared.counts.waits(Part::Reading),
+        Waiting::Output,
+        "the reading waits to send still"
+    );
+
+    // The second run ends and gives the reader back: the next stage's next job gets it.
+    let next = read_with(&pool, &env, other);
+    gates.open(second[0]);
     let Ok(read) = tokio::time::timeout(DEADLINE, next).await else {
-        panic!("the next job never got the reader: its turn went to a run nobody polls");
+        panic!("the next job never got the reader: the second run kept it");
     };
     assert!(
         read.unwrap().unwrap().unwrap(),
