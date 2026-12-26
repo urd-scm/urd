@@ -56,10 +56,13 @@ pub struct Status {
     pub dir: String,
     /// The port of the loopback a daemon serves the folder on, if one runs.
     pub port: Option<u16>,
-    /// The bytes its caches take on the disk, measured now.
+    /// The bytes its caches take on the disk, measured now: with the files its virtual
+    /// working copies read.
     pub bytes: u64,
     /// How many caches there are: one per repository of a server.
     pub caches: usize,
+    /// How many files its virtual working copies read are kept.
+    pub files: usize,
     /// The most they take: the running daemon's bound, or else the one a daemon started now
     /// would have.
     pub limit: u64,
@@ -102,9 +105,14 @@ impl Answer for Status {
             Some(port) => writeln!(out, "a daemon serves {} on 127.0.0.1:{port}", self.dir)?,
             None => writeln!(out, "no daemon serves {}", self.dir)?,
         }
+        let files = match self.files {
+            0 => String::new(),
+            1 => " and 1 file read by virtual working copies".to_owned(),
+            files => format!(" and {files} files read by virtual working copies"),
+        };
         writeln!(
             out,
-            "its caches take {} of at most {}, in {} cache{}",
+            "its caches take {} of at most {}, in {} cache{}{files}",
             size(self.bytes),
             size(self.limit),
             self.caches,
@@ -214,6 +222,7 @@ pub async fn status<E: Env>(context: &mut Context<E>) -> Result<Status, Failure>
         port: found.map(|found| found.port),
         bytes: usage.bytes,
         caches: usage.caches,
+        files: usage.files,
         limit,
         mounts,
     })

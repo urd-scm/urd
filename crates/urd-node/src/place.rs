@@ -45,6 +45,11 @@ pub const LOCK_FILE: &str = "lock";
 /// The folder of the caches, one per server.
 pub const CACHE_DIR: &str = "cache";
 
+/// The folder of the files virtual working copies read, in the daemon's folder: in it, a
+/// folder for each repository read with the same regions, and in that a file for each
+/// content, named by its id.
+pub const FILES_DIR: &str = "files";
+
 /// The header in which a client presents the daemon's secret.
 pub const SECRET_HEADER: &str = "x-urd-node-secret";
 

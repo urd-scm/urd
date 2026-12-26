@@ -8,7 +8,7 @@
 //! |---|---|
 //! | [`WORKSPACES_DIR`]`/<id>/`[`RECORD_FILE`] | what the working copy is: its folder, its repository, its changeset |
 //! | [`WORKSPACES_DIR`]`/<id>/`[`OVERLAY_DIR`] | its changes: the files it changed, and the state of its inodes |
-//! | [`FILES_DIR`]`/<key>/` | the contents read, shared by the working copies of one repository read with the same regions |
+//! | [`FILES_DIR`]`/<key>/` | the contents read, shared by the working copies of one repository read with the same regions: they count toward the bound of the caches, past which those not open are evicted, the one used least lately first (see [`crate::NodeOptions::with_cache_limit`]) |
 //!
 //! The folder of a working copy is the user's; nothing of its state is in it, but a marker
 //! under the mount: `.urd/`[`UNMOUNTED_FILE`], a document [`UNMOUNTED_SCHEMA`] that names
@@ -94,6 +94,8 @@ pub use source::SourceStats;
 pub use tokens::TOKENS_READ_EVERY;
 pub(crate) use tokens::UserTokens;
 
+pub use crate::place::FILES_DIR;
+
 use crate::Shared;
 use crate::gate::split_url;
 use crate::mount::{Notifier, ServeOptions, Served, URD_DIR_NAME};
@@ -109,9 +111,6 @@ pub const RECORD_FILE: &str = "record.json";
 
 /// The folder of a working copy's changes, in its folder.
 pub const OVERLAY_DIR: &str = "overlay";
-
-/// The folder of the contents the working copies read, in the daemon's folder.
-pub const FILES_DIR: &str = "files";
 
 /// How often the daemon makes the changes of its working copies durable, at most.
 pub const SYNC_EVERY: Duration = Duration::from_secs(5);
@@ -515,6 +514,7 @@ impl<E: Env> Workspaces<E> {
             hidden,
             fsname: "urd".to_owned(),
             threads: None,
+            held: Some(Arc::clone(&self.shared.origins.room.held)),
         };
         let (fs, top, marker) = (
             env.fs().clone(),

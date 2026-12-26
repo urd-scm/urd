@@ -19,6 +19,8 @@ use urd_fuse::{MountOptions, Mounted};
 use urd_types::path::RepoPath;
 use urd_vfs::{Overlay, ROOT, RequestFs, Source, Vfs};
 
+pub use crate::room::Held;
+
 pub use adapter::{
     Adapter, Hidden, Invalidator, LONG_TTL, SHORT_TTL, Stats, URD_DIR_INO, URD_DIR_NAME,
     URD_FILE_INO, URD_FILE_NAME, errno,
@@ -38,6 +40,9 @@ pub struct ServeOptions {
     /// The threads that read the kernel's requests: as many as the CPUs, at most 8, if
     /// `None`.
     pub threads: Option<NonZeroUsize>,
+    /// Told of each file of the base opened, and closed, as its content's path in the
+    /// workspace's cache: what the daemon's passes keep, and evict, by.
+    pub held: Option<Arc<Held>>,
 }
 
 /// A workspace mounted at a folder, and served there until it is unmounted.
@@ -71,7 +76,8 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O> {
             options.urd,
             hidden,
             env.now(),
-        );
+        )
+        .with_held(options.held);
         let stats = adapter.stats();
         let config = Config {
             threads: options.threads,

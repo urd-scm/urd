@@ -36,8 +36,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -114,6 +115,54 @@ pub struct Adapter<E: Env, S: Source, O: Overlay<File = FileOf<E>>> {
     stats: Arc<Stats>,
     /// The time shown for `.urd`.
     outcome: SystemTime,
+    /// The files of the base its handles hold open.
+    holds: Arc<Holds>,
+}
+
+/// The files of the base that handles hold open, each as the path of its content in the
+/// workspace's cache, told to whom keeps them: none told if no one does.
+#[derive(Default)]
+struct Holds {
+    held: Option<Arc<crate::room::Held>>,
+    handles: Mutex<BTreeMap<u64, PathBuf>>,
+}
+
+impl Holds {
+    /// The handle of `opened` is open: told if it reads a content of the base from the
+    /// cache.
+    fn opened(&self, opened: &Opened) {
+        let Some(held) = &self.held else {
+            return;
+        };
+        if let (true, Some(path)) = (opened.keep_cache, &opened.backing) {
+            held.open(path);
+            self.handles().insert(opened.fh, path.clone());
+        }
+    }
+
+    /// The handle `fh` is closed.
+    fn released(&self, fh: u64) {
+        let path = self.handles().remove(&fh);
+        if let (Some(held), Some(path)) = (&self.held, path) {
+            held.close(&path);
+        }
+    }
+
+    fn handles(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, PathBuf>> {
+        self.handles.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Holds {
+    /// The handles still open when the mount ends close with it.
+    fn drop(&mut self) {
+        let handles = std::mem::take(&mut *self.handles());
+        if let Some(held) = &self.held {
+            for path in handles.values() {
+                held.close(path);
+            }
+        }
+    }
 }
 
 impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
@@ -135,7 +184,18 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
             gid: rustix::process::getgid().as_raw(),
             stats: Arc::new(Stats::default()),
             outcome,
+            holds: Arc::default(),
         }
+    }
+
+    /// The adapter, telling `held` of each file of the base its handles open and close.
+    #[must_use]
+    pub fn with_held(mut self, held: Option<Arc<crate::room::Held>>) -> Self {
+        self.holds = Arc::new(Holds {
+            held,
+            handles: Mutex::default(),
+        });
+        self
     }
 
     /// What the adapter counts.
@@ -667,11 +727,14 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             return reply.error(FuseErrno::EISDIR);
         }
         let flags = open_flags(args.flags, false);
-        let vfs = Arc::clone(&self.vfs);
+        let (vfs, holds) = (Arc::clone(&self.vfs), Arc::clone(&self.holds));
         self.drive(
             async move { vfs.open(ino, flags).await },
             move |opened| match opened {
-                Ok(opened) => reply.opened(opened.fh, fopen(&opened)),
+                Ok(opened) => {
+                    holds.opened(&opened);
+                    reply.opened(opened.fh, fopen(&opened));
+                }
                 Err(error) => reply.error(errno(error)),
             },
         );
@@ -731,6 +794,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         }
         let vfs = Arc::clone(&self.vfs);
         let fh = args.fh;
+        self.holds.released(fh);
         self.drive(async move { vfs.release(ino, fh).await }, move |done| {
             answer_empty(reply, done);
         });

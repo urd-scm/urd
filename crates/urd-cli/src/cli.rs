@@ -169,8 +169,11 @@ they go to the server. Its cache can be deleted while it is stopped.
 
 Its caches take at most 10 GiB on the disk, or the size URD_NODE_CACHE_LIMIT says, else
 node.cache-limit in the user's configuration: bytes, or a number and a unit, \"20 GiB\".
-Past it, the daemon removes the caches of the repositories used least lately, whole, and
-fetches again what is asked of them. `urd node status` shows what they take.
+The files virtual working copies read count too. Past it, the daemon removes what was
+used least lately: caches of repositories, whole, and files read, but never a file open,
+nor the changes of a working copy; it fetches again what is asked of them. `urd node
+status` shows what they take, and the working copies it mounts: why one is not mounted,
+and when it tries again.
 
 To keep it running, as a user service of systemd, in ~/.config/systemd/user/urd-node.service:
   [Unit]

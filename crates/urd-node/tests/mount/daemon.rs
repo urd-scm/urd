@@ -447,17 +447,26 @@ fn the_files_mounts_read_are_evicted_past_the_bound_but_those_open_and_the_chang
     let mut whole = large(1);
     whole.extend_from_slice(b"and a line more\n");
     assert_eq!(fs::read(&changed).unwrap(), whole);
-    // The first read, used least lately, is gone; read again, it is fetched again.
+    // The first read, used least lately, is gone, and still reads whole: the working copy
+    // holds what it read until the kernel forgets the file.
     assert!(content_file(&files, &large(2)).is_none());
     assert_eq!(fs::read(one.join("f02")).unwrap(), large(2));
-    assert!(content_file(&files, &large(2)).is_some());
     drop(open);
-    rt.block_on(control.unmount(pn::UnmountRequest {
-        workspace: mounted.id.clone(),
-        discard: true,
-        ..Default::default()
-    }))
-    .unwrap();
-    assert!(!mounted_at(&one));
+    let unmount = |id: &str| {
+        rt.block_on(control.unmount(pn::UnmountRequest {
+            workspace: id.to_owned(),
+            discard: true,
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(!mounted_at(&one));
+    };
+    unmount(&mounted.id);
+    // A working copy that reads it anew fetches it again.
+    let again = rt.block_on(control.mount(up.mount(&one))).unwrap();
+    assert!(again.mounted, "{again:?}");
+    assert_eq!(fs::read(one.join("f02")).unwrap(), large(2));
+    assert!(content_file(&files, &large(2)).is_some());
+    unmount(&again.id);
     rt.block_on(daemon.stop());
 }
