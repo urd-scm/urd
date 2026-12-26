@@ -492,6 +492,32 @@ fn the_edits_reach_the_cases_of_git_s_rules_and_nested_repositories() {
 }
 
 #[test]
+fn an_ignore_file_not_in_utf_8_is_a_problem_with_a_cache_that_saw_none() {
+    // A status with no ignore file; then Urd's ignore file written in bytes that are not
+    // UTF-8, and git's beside it, ignoring everything but one name; a status with git's rules
+    // takes the cache of the first.
+    let setup = Setup {
+        ids: false,
+        executable_bit: false,
+        two_seconds: false,
+        clock: None,
+        git: true,
+    };
+    let first = vec![Edit::Executable(0, false)];
+    let rounds = vec![
+        (vec![], Then::Head, 0, None),
+        (
+            vec![Edit::Ignore(0, 0, Some(6)), Edit::Ignore(1, 0, Some(2))],
+            Then::Head,
+            1,
+            Some((0, 0)),
+        ),
+    ];
+    let found = run(setup, first, rounds);
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
 fn the_edits_reach_the_cases_that_matter() {
     // Settled and recorded level; then the executable bit alone, a name added, a file
     // replaced by a directory, a directory emptied, and an ignore file that hides a file the
