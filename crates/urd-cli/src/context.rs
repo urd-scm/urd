@@ -292,15 +292,45 @@ impl<E: Env> Context<E> {
         if let Some(location) = &self.location {
             return Ok(location.clone());
         }
-        let location = if let Some(dir) = &self.repository_option {
-            repository::at(&self.env, &self.cwd.join(dir), Origin::Option).await?
-        } else if let Some(dir) = self.vars.get(REPOSITORY_VAR) {
-            repository::at(&self.env, &self.cwd.join(dir), Origin::Variable).await?
-        } else {
-            repository::find(&self.env, &self.cwd).await?
+        let location = match self.search().await {
+            // A daemon that just started may not have mounted its working copies again yet:
+            // once it has, the search is made again.
+            Err(failure)
+                if failure.code == Code::NotARepository
+                    && Box::pin(mounted::remounted(
+                        &self.env,
+                        crate::node::folder(&self.vars).as_deref(),
+                        &self.search_start(),
+                    ))
+                    .await =>
+            {
+                self.search().await?
+            }
+            found => found?,
         };
         self.location = Some(location.clone());
         Ok(location)
+    }
+
+    /// Where the repository is, as [`located`](Self::located) looks for it once.
+    async fn search(&self) -> Result<Location, Failure> {
+        if let Some(dir) = &self.repository_option {
+            repository::at(&self.env, &self.cwd.join(dir), Origin::Option).await
+        } else if let Some(dir) = self.vars.get(REPOSITORY_VAR) {
+            repository::at(&self.env, &self.cwd.join(dir), Origin::Variable).await
+        } else {
+            repository::find(&self.env, &self.cwd).await
+        }
+    }
+
+    /// Where the search for the repository starts: the directory `-R` or the variable
+    /// names, else the working directory.
+    fn search_start(&self) -> PathBuf {
+        match (&self.repository_option, self.vars.get(REPOSITORY_VAR)) {
+            (Some(dir), _) => self.cwd.join(dir),
+            (None, Some(dir)) => self.cwd.join(dir),
+            (None, None) => self.cwd.clone(),
+        }
     }
 
     /// The configuration: the user's file, then the repository's if the call is in one,

@@ -127,6 +127,31 @@ pub async fn of<E: Env>(
     }))
 }
 
+/// Whether a working copy that the machine's daemon, in the folder `node`, keeps mounted
+/// holds `dir`, once the daemon mounted again those it keeps: as a daemon that just started
+/// does, while a command finds an empty folder there. Asked only where no repository was
+/// found, and only on Linux.
+pub async fn remounted<E: Env>(env: &E, node: Option<&Path>, dir: &Path) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let Some(node) = node else {
+        return false;
+    };
+    let Ok(Some(found)) = urd_node::find(env, node).await else {
+        return false;
+    };
+    let Ok(control) = urd_node::control(env, &found) else {
+        return false;
+    };
+    // Answered once the daemon mounted again what it keeps.
+    control.list().await.is_ok_and(|listed| {
+        listed
+            .iter()
+            .any(|workspace| workspace.mounted && dir.starts_with(&workspace.top))
+    })
+}
+
 /// The bytes of the file [`MOUNT_FILE`] at `path`; `None` if there is no such file, or it
 /// is too large to be one a daemon writes.
 async fn read<E: Env>(env: &E, path: &Path) -> io::Result<Option<Vec<u8>>> {
