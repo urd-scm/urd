@@ -130,7 +130,8 @@ pub async fn of<E: Env>(
 /// Whether a working copy that the machine's daemon, in the folder `node`, keeps mounted
 /// holds `dir`, once the daemon mounted again those it keeps: as a daemon that just started
 /// does, while a command finds an empty folder there. Asked only where no repository was
-/// found, and only on Linux.
+/// found, only of an empty folder, so that a command outside any working copy doesn't call
+/// the daemon, and only on Linux.
 pub async fn remounted<E: Env>(env: &E, node: Option<&Path>, dir: &Path) -> bool {
     if !cfg!(target_os = "linux") {
         return false;
@@ -138,6 +139,13 @@ pub async fn remounted<E: Env>(env: &E, node: Option<&Path>, dir: &Path) -> bool
     let Some(node) = node else {
         return false;
     };
+    let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+    let empty = env
+        .blocking(move || fs.read_dir(&at).is_ok_and(|entries| entries.is_empty()))
+        .await;
+    if !empty {
+        return false;
+    }
     let Ok(Some(found)) = urd_node::find(env, node).await else {
         return false;
     };
