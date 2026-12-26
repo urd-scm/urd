@@ -730,6 +730,11 @@ async fn speed_new(env: &RealEnv, root: &Path, vars: &Vars, url: &str) {
             .push(git(&a, root, &["worktree", "add", "-q", &worktree]).await);
     }
     report("a new working copy", times);
+    // The copies of the tree that the next steps don't use take the disk.
+    for dir in ["full0", "full2", "full3", "gw1", "gw2", "gw3"] {
+        fs::remove_dir_all(root.join(dir)).unwrap();
+    }
+    git(&a, root, &["worktree", "prune"]).await;
 }
 
 /// Times a status with [`SPEED_CHANGED`] changed files in the virtual working copy `v`, the
