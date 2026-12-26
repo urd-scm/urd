@@ -1,0 +1,27 @@
+[package]
+name = "urd-vfs"
+description = "The portable core of the virtual working copy: inodes over a base tree, an overlay of changed files, a journal and a status, behind the calls of a mount."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The hash of a changed file, read in pieces: a content id is its plain BLAKE3 hash.
+blake3.workspace = true
+# The lock that lets one status run at a time, so that a second waits for the first's answer.
+tokio = { workspace = true, features = ["sync"] }
+urd-env.workspace = true
+# The store of the overlay's state.
+urd-meta.workspace = true
+urd-types.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+urd-env = { workspace = true, features = ["sim"] }
+
+[lints]
+workspace = true

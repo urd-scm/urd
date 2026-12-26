@@ -2717,6 +2717,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-vfs"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "proptest",
+ "tokio",
+ "urd-env",
+ "urd-meta",
+ "urd-types",
+]
+
+[[package]]
 name = "urd-view"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9dc56504bd287e0fe096a227561a988f4bb3c8e9183e2970c5ff4c96b441a3b9 # shrinks to items = [], ops = [Create { path: "a", perm: 420, exclusive: false, truncate: false }]
+cc 2591d72d7cd87ec25300b8c325e569aed5755144e34a72f1cc81db8372ce9e60 # shrinks to items = [], ops = [Create { path: "a", perm: 420, exclusive: false, truncate: false }]
+cc 52e0cca5ac591814b84925b2c253bbcaaebe845d227a7111c7d727afa301cfd4 # shrinks to items = [], ops = [Create { path: "a", perm: 420, exclusive: false, truncate: false }]
+cc c71808969c3101545631f7aba3d969b60f40c91290725eba6e2f2e39be51f0ba # shrinks to items = [("a/c", File { exec: false, data: [] }), ("a", File { exec: false, data: [] })], ops = [Token, Mkdir("b", 484), Rename { from: "a", to: "b", flags: 0 }, Since(0)]
+cc 2626149136a1d52067f5e45dbbf19fa24832e1187686eab269b90efe3ae79f7b # shrinks to items = [("a/a", File { exec: false, data: [] }), ("c", Link([97])), ("d", File { exec: false, data: [] }), ("b/c", File { exec: false, data: [] })], ops = [Token, Since(0), Rename { from: "b", to: "a/b", flags: 0 }]
+cc 8ba184871e9e5bd0164d4b3a5899bb66121731dbedeb132f5400c02840ec67f2 # shrinks to items = [("d", Dir)], ops = [Create { path: "a", perm: 420, exclusive: false, truncate: false }, Write { h: 0, offset: 65520, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }]
+cc 422430e8a21e704eb3ebddd2b457e993d7e58d71d74c4d1d3d6cb435d5ce2664 # shrinks to items = [("b", File { exec: false, data: [] })], ops = [Open { path: "b", read: true, write: false, truncate: false, append: false }, Create { path: "c", perm: 420, exclusive: false, truncate: false }, Release(0), Write { h: 0, offset: 65517, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 179, 163, 94, 13, 238, 163] }]
