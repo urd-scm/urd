@@ -1,0 +1,761 @@
+//! Virtual working copies, which the daemon of the machine mounts: a clone lists without
+//! fetching a content and reads each once, a second one of the repository from the daemon's
+//! cache; its status is the status of a materialized clone with the same changes, also since
+//! an earlier one; the commands that don't work in one yet refuse; a region the user doesn't
+//! read is left out; a crash of the daemon leaves a dead mount that its next start mounts
+//! again with its changes; and an unmount leaves nothing mounted.
+//!
+//! They mount through the kernel without privileges, so they need `/dev/fuse` and
+//! `fusermount3`: they are skipped without, and fail instead with
+//! `URD_FUSE_MOUNT_TESTS=required`, as in CI.
+
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the tests look at a mount through the kernel, as a program does, and start and \
+              kill a daemon as a process"
+)]
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs;
+use std::future::Future;
+use std::io;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use serde_json::Value;
+use urd_auth::Op;
+use urd_cli::Exit;
+use urd_env::{Env, Net, RealEnv};
+use urd_node::NodeOptions;
+
+use crate::common::{ok, person, urd, urd_in};
+use crate::node::{Daemon, published, with};
+use crate::server::{Running, token_of};
+use crate::support::{Ran, mkdir, write};
+
+/// A person's variables.
+type Vars = BTreeMap<String, OsString>;
+
+/// Whether mounts can be made here: skips (printing why) or fails, as
+/// `URD_FUSE_MOUNT_TESTS=required` asks.
+fn can_mount() -> bool {
+    let missing = if !Path::new("/dev/fuse").exists() {
+        Some("there is no /dev/fuse")
+    } else if Command::new("fusermount3").arg("-V").output().is_err() {
+        Some("fusermount3 is not installed (package fuse3)")
+    } else {
+        None
+    };
+    let Some(missing) = missing else {
+        return true;
+    };
+    assert!(
+        std::env::var_os("URD_FUSE_MOUNT_TESTS").is_none_or(|v| v != "required"),
+        "mount tests are required, but {missing}"
+    );
+    eprintln!("skipped: {missing}");
+    false
+}
+
+/// Held by each test that mounts: one at a time, so that a process one starts can't hold
+/// the files of another's mount while it forks.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static MOUNTS: Mutex<()> = Mutex::new(());
+    MOUNTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A new folder under the build's folder for tests: when dropped, what is mounted under it
+/// is unmounted, lazily, and it is removed.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(what: &str) -> Self {
+        let env = RealEnv::new();
+        let mut name = format!("urd-mounts-{what}-");
+        for byte in &env.random_u64().unwrap().to_le_bytes()[..5] {
+            write!(name, "{byte:02x}").unwrap();
+        }
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for top in mounted_under(&self.0) {
+            let _ = Command::new("fusermount3")
+                .arg("-u")
+                .arg("-z")
+                .arg(&top)
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The mount points under `dir`, as the process's table of mounts names them.
+fn mounted_under(dir: &Path) -> Vec<PathBuf> {
+    let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    table
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(|point| PathBuf::from(point.replace("\\040", " ")))
+        .filter(|point| point.starts_with(dir))
+        .collect()
+}
+
+/// Whether `top` is a mount point.
+fn is_mounted(top: &Path) -> bool {
+    mounted_under(top).iter().any(|point| point == top)
+}
+
+/// Runs `test` on a runtime of several threads, with the real disk and network, in a new
+/// scratch folder under the build's, with a server of the repository `mono` on the loopback;
+/// unless mounts can't be made here.
+fn on_mounts<F, Fut>(what: &str, test: F)
+where
+    F: FnOnce(RealEnv, PathBuf, Running) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    if !can_mount() {
+        return;
+    }
+    let _one = one_at_a_time();
+    // Made before the runtime, so that it is dropped after it, as a failed test unwinds too.
+    let scratch = Scratch::new(what);
+    let dir = scratch.0.clone();
+    let env = RealEnv::new();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = Running::start(&dir.join("data")).await;
+        test(env, dir, server).await;
+    });
+    drop(runtime);
+    drop(scratch);
+}
+
+/// A daemon in the test's process that mounts, its folder `dir`.
+async fn mounting(env: &RealEnv, dir: &Path) -> Daemon {
+    Daemon::start_with(env, dir, NodeOptions::default().with_mounts(true)).await
+}
+
+/// Runs `work` on a thread that may block, as a look through the kernel at a mount does:
+/// the daemon that answers it runs on the test's runtime.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(work).await.unwrap()
+}
+
+/// The paths of the files and links under `top`, from it, each with what `lstat` says of its
+/// kind and size, and its mode: no file read. `.urd` is left out.
+fn listed(top: &Path) -> BTreeMap<String, (char, u64, u32)> {
+    let mut found = BTreeMap::new();
+    let mut dirs = vec![(top.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if prefix.is_empty() && name == ".urd" {
+                continue;
+            }
+            let path = format!("{prefix}{name}");
+            let meta = fs::symlink_metadata(entry.path()).unwrap();
+            let kind = if meta.is_dir() {
+                dirs.push((entry.path(), format!("{path}/")));
+                'd'
+            } else if meta.file_type().is_symlink() {
+                'l'
+            } else {
+                'f'
+            };
+            let size = if meta.is_dir() { 0 } else { meta.len() };
+            found.insert(path, (kind, size, meta.permissions().mode() & 0o100));
+        }
+    }
+    found
+}
+
+/// The document `json`.
+fn doc(json: &str) -> Value {
+    serde_json::from_str(json).unwrap_or_else(|error| panic!("{error}: {json}"))
+}
+
+/// Checks that `ran` failed with `code` and `exit`, and gives its document.
+fn failed(ran: &Ran, code: &str, exit: Exit) -> Value {
+    assert_eq!(ran.exit, exit, "{ran:?}");
+    let failure = doc(&ran.out);
+    assert_eq!(failure["code"], code, "{ran:?}");
+    failure
+}
+
+/// The id at its daemon of the virtual working copy at `top`, from its `.urd/mount`.
+async fn workspace_of(top: &Path) -> String {
+    let path = top.join(".urd").join("mount");
+    let text = blocking(move || fs::read_to_string(path).unwrap()).await;
+    let mount = doc(&text);
+    assert_eq!(mount["schema"], "urd.mount.v1", "{text}");
+    mount["workspace"].as_str().unwrap().to_owned()
+}
+
+/// The changes of the document of a status, without what can differ between a virtual
+/// working copy and a materialized one: nothing.
+fn changes(status: &Value) -> Value {
+    status["changes"].clone()
+}
+
+/// Makes the same changes in the working copy `top`: one file changed, one added in a new
+/// folder, one removed, one made executable, and a link added.
+fn change(top: &Path) {
+    fs::write(top.join("dir1").join("file1.txt"), b"another text\n").unwrap();
+    fs::create_dir_all(top.join("new")).unwrap();
+    fs::write(top.join("new").join("added.txt"), b"added\n").unwrap();
+    fs::remove_file(top.join("dir2").join("file2.txt")).unwrap();
+    let exec = top.join("dir3").join("file3.txt");
+    let mut mode = fs::metadata(&exec).unwrap().permissions();
+    mode.set_mode(mode.mode() | 0o111);
+    fs::set_permissions(&exec, mode).unwrap();
+    std::os::unix::fs::symlink("dir1/file1.txt", top.join("link")).unwrap();
+}
+
+#[test]
+fn a_virtual_clone_lists_without_fetching_reads_each_file_once_and_shares_the_cache() {
+    on_mounts("fetch", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 40).await;
+        let node = root.join("node");
+        let daemon = mounting(&env, &node).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let cloned = ok(&env, &root, &vars, &["clone", &server.url(), "v", "--json"]).await;
+        let cloned = doc(&cloned);
+        assert_eq!(cloned["schema"], "urd.clone.v1", "{cloned}");
+        assert_eq!(cloned["mounted"], true, "{cloned}");
+        assert_eq!(cloned["written"], 0, "{cloned}");
+        let top = root.join("v");
+        assert!(is_mounted(&top));
+        let id = workspace_of(&top).await;
+        let stats = daemon.view.workspace_stats(&id).await.unwrap();
+
+        // Every name and size, and no content.
+        let at = top.clone();
+        let shown = blocking(move || listed(&at)).await;
+        assert_eq!(shown.values().filter(|(kind, ..)| *kind == 'f').count(), 40);
+        assert_eq!(stats.contents.load(Ordering::Relaxed), 0);
+
+        // A read fetches its content once.
+        let path = top.join("dir5").join("file12.txt");
+        let read = path.clone();
+        let bytes = blocking(move || (fs::read(&read).unwrap(), fs::read(&read).unwrap())).await;
+        assert_eq!(bytes.0, bytes.1);
+        assert!(bytes.0.starts_with(b"the file 12\n"));
+        assert_eq!(stats.contents.load(Ordering::Relaxed), 1);
+        let fetched = stats.fetched.load(Ordering::Relaxed);
+        assert!(fetched >= 1, "{fetched}");
+
+        // A second working copy of the repository reads it from the daemon's cache.
+        ok(&env, &root, &vars, &["clone", &server.url(), "w"]).await;
+        let second = workspace_of(&root.join("w")).await;
+        let other = daemon.view.workspace_stats(&second).await.unwrap();
+        let again = root.join("w").join("dir5").join("file12.txt");
+        let bytes2 = blocking(move || fs::read(again).unwrap()).await;
+        assert_eq!(bytes2, bytes.0);
+        assert_eq!(other.fetched.load(Ordering::Relaxed), 0);
+
+        // The daemon lists both.
+        let listing = doc(&ok(&env, &root, &vars, &["node", "status", "--json"]).await);
+        let tops: Vec<&str> = listing["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|mount| mount["top"].as_str().unwrap())
+            .collect();
+        let (v, w) = (
+            top.display().to_string(),
+            root.join("w").display().to_string(),
+        );
+        assert_eq!(tops, [v.as_str(), w.as_str()], "{listing}");
+
+        for at in ["v", "w"] {
+            ok(&env, &root, &vars, &["unmount", at]).await;
+            assert!(!is_mounted(&root.join(at)));
+        }
+        daemon.stop().await;
+    });
+}
+
+#[test]
+fn the_status_of_a_virtual_working_copy_is_a_materialized_clone_s_also_since_a_token() {
+    on_mounts("status", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 30).await;
+        let node = root.join("node");
+        let daemon = mounting(&env, &node).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let line = |dir: &'static str, materialized: bool| {
+            let mut line = vec!["clone", "--ref", "main", dir];
+            if materialized {
+                line.push("--materialized");
+            }
+            line
+        };
+        let url = server.url();
+        let mut virtual_line = line("v", false);
+        virtual_line.insert(1, &url);
+        let mut materialized_line = line("m", true);
+        materialized_line.insert(1, &url);
+        ok(&env, &root, &vars, &virtual_line).await;
+        ok(&env, &root, &vars, &materialized_line).await;
+        let (v, m) = (root.join("v"), root.join("m"));
+
+        // The same files, with the same kinds and sizes.
+        let (at_v, at_m) = (v.clone(), m.clone());
+        let (shown_v, shown_m) = blocking(move || (listed(&at_v), listed(&at_m))).await;
+        assert_eq!(shown_v, shown_m);
+
+        let status = |top: PathBuf| {
+            let (env, vars) = (env.clone(), vars.clone());
+            async move { doc(&ok(&env, &top, &vars, &["status", "--json"]).await) }
+        };
+        let first = status(v.clone()).await;
+        assert_eq!(first["changes"], Value::Array(Vec::new()), "{first}");
+        let token = first["token"].as_str().unwrap().to_owned();
+
+        let (at_v, at_m) = (v.clone(), m.clone());
+        blocking(move || {
+            change(&at_v);
+            change(&at_m);
+        })
+        .await;
+        let (of_v, of_m) = (status(v.clone()).await, status(m.clone()).await);
+        assert_eq!(of_v["head"], of_m["head"]);
+        assert_eq!(changes(&of_v), changes(&of_m), "{of_v}\n{of_m}");
+        assert_eq!(of_v["changes"].as_array().unwrap().len(), 5, "{of_v}");
+        let text = ok(&env, &v, &vars, &["status"]).await;
+        assert_eq!(text, ok(&env, &m, &vars, &["status"]).await);
+
+        // Since the first status, every change; since the last, only what changed after.
+        let since = ["status", "--json", "--since", &token];
+        let all = doc(&ok(&env, &v, &vars, &since).await);
+        assert_eq!(all["complete"], true, "{all}");
+        assert_eq!(changes(&all), changes(&of_v));
+        let later = of_v["token"].as_str().unwrap().to_owned();
+        let at_v = v.clone();
+        blocking(move || fs::write(at_v.join("dir4").join("file4.txt"), b"later\n").unwrap()).await;
+        let since = ["status", "--json", "--since", &later];
+        let after = doc(&ok(&env, &v, &vars, &since).await);
+        let paths: Vec<&str> = after["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["dir4/file4.txt"], "{after}");
+
+        // `--since` is a virtual working copy's.
+        let ran = urd(&env, &m, &vars, &["status", "--json", "--since", &later]).await;
+        failed(&ran, "usage", Exit::Error);
+
+        // The commands that don't work in one yet refuse, from the top and below it.
+        for line in [
+            &["commit", "-m", "a change"][..],
+            &["sync"],
+            &["switch", "main"],
+            &["log"],
+        ] {
+            let mut json = line.to_vec();
+            json.push("--json");
+            for cwd in [v.clone(), v.join("dir1")] {
+                let ran = urd(&env, &cwd, &vars, &json).await;
+                let failure = failed(&ran, "virtual-working-copy", Exit::Error);
+                assert_eq!(
+                    failure["details"]["top"],
+                    v.display().to_string(),
+                    "{failure}"
+                );
+            }
+        }
+
+        // Its changes keep it mounted, unless they are discarded.
+        let ran = urd(&env, &v, &vars, &["unmount", "--json"]).await;
+        let failure = failed(&ran, "uncommitted-changes", Exit::Error);
+        assert_eq!(failure["details"]["changes"], 6, "{failure}");
+        assert!(is_mounted(&v));
+        let unmounted =
+            doc(&ok(&env, &root, &vars, &["unmount", "v", "--discard", "--json"]).await);
+        assert_eq!(unmounted["schema"], "urd.unmount.v1", "{unmounted}");
+        assert_eq!(unmounted["discarded"], 6, "{unmounted}");
+        assert!(!is_mounted(&v));
+        let at_v = v.clone();
+        let left = blocking(move || fs::read_dir(at_v).map_or(0, Iterator::count)).await;
+        assert_eq!(left, 0);
+        daemon.stop().await;
+    });
+}
+
+#[test]
+fn a_virtual_clone_without_a_daemon_is_refused() {
+    crate::common::on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 3).await;
+        let node = root.join("no-node");
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let ran = urd(&env, &root, &vars, &["clone", &server.url(), "v", "--json"]).await;
+        let failure = failed(&ran, "no-daemon", Exit::Error);
+        assert_eq!(failure["details"]["dir"], node.display().to_string());
+        let mut off = vars.clone();
+        off.insert("URD_NODE".to_owned(), OsString::from("off"));
+        let ran = urd(&env, &root, &off, &["clone", &server.url(), "v", "--json"]).await;
+        let failure = failed(&ran, "no-daemon", Exit::Error);
+        assert_eq!(failure["details"]["dir"], Value::Null);
+        // Nothing is made.
+        assert!(!root.join("v").exists());
+    });
+}
+
+/// The variables of `name`, logged in with a token of theirs for `op`, in a home of their
+/// own under `root`, with the daemon of `node`.
+async fn someone(env: &RealEnv, root: &Path, server: &Running, name: &str, op: Op) -> Vars {
+    let home = root.join(format!("home-{name}"));
+    let vars = person(&home, false);
+    let token = token_of(env, &server.dir, name, op).await;
+    let login = ["login", &server.url()];
+    let ran = urd_in(env, root, &vars, &login, token.as_str().as_bytes()).await;
+    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+    with(&vars, &[("URD_NODE_DIR", &root.join("node"))])
+}
+
+#[test]
+fn a_region_the_user_does_not_read_is_left_out_of_the_mount() {
+    on_mounts("regions", |env, root, server| async move {
+        let ada = someone(&env, &root, &server, "ada", Op::Admin).await;
+        let alice = someone(&env, &root, &server, "alice", Op::Write).await;
+        let bob = someone(&env, &root, &server, "bob", Op::Write).await;
+        let a = root.join("ada");
+        mkdir(&env, &a).await;
+        ok(&env, &a, &ada, &["init"]).await;
+        write(&env, &a.join("src").join("lib.rs"), b"pub fn one() {}\n").await;
+        write(&env, &a.join("secret").join("key.txt"), b"the key\n").await;
+        ok(&env, &a, &ada, &["commit", "-m", "one"]).await;
+        ok(&env, &a, &ada, &["remote", "add", "origin", &server.url()]).await;
+        ok(&env, &a, &ada, &["publish"]).await;
+        let region = [
+            "region", "set", "secret", "--folder", "secret", "--read", "alice",
+        ];
+        ok(&env, &a, &ada, &region).await;
+        let daemon = mounting(&env, &root.join("node")).await;
+        ok(
+            &env,
+            &root,
+            &alice,
+            &["clone", &server.url(), "alice", "--ref", "main"],
+        )
+        .await;
+        ok(
+            &env,
+            &root,
+            &bob,
+            &["clone", &server.url(), "bob", "--ref", "main"],
+        )
+        .await;
+        let (at_alice, at_bob) = (root.join("alice"), root.join("bob"));
+        let (of_alice, of_bob) = blocking(move || {
+            let key = fs::read(at_alice.join("secret").join("key.txt")).unwrap();
+            let shown: Vec<String> = fs::read_dir(&at_bob)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            let looked = fs::symlink_metadata(at_bob.join("secret")).map(|_| ());
+            (key, (shown, looked.map_err(|error| error.kind())))
+        })
+        .await;
+        assert_eq!(of_alice, b"the key\n");
+        let (mut shown, looked) = of_bob;
+        shown.sort();
+        assert_eq!(shown, [".urd", "src"]);
+        assert_eq!(looked, Err(io::ErrorKind::NotFound));
+        // Nothing of it is said removed.
+        let status = doc(&ok(&env, &root.join("bob"), &bob, &["status", "--json"]).await);
+        assert_eq!(status["changes"], Value::Array(Vec::new()), "{status}");
+        ok(&env, &root, &alice, &["unmount", "alice"]).await;
+        ok(&env, &root, &bob, &["unmount", "bob"]).await;
+        daemon.stop().await;
+    });
+}
+
+/// `urd node` as a process of its own, its folder, home and configuration the test's, killed
+/// when dropped.
+struct Process(Child);
+
+impl Process {
+    /// Starts `urd node` on the folder `dir`, in the home `home`, and waits until it serves.
+    async fn start(env: &RealEnv, dir: &Path, home: &Path) -> Self {
+        let child = Command::new(env!("CARGO_BIN_EXE_urd"))
+            .arg("node")
+            .env("URD_NODE_DIR", dir)
+            .env("HOME", home)
+            .env("URD_CONFIG", home.join("config.toml"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env_remove("URD_NODE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut process = Self(child);
+        for _ in 0..30_000 {
+            if let Some(found) = urd_node::find(env, dir).await.unwrap()
+                && env.net().connect("127.0.0.1", found.port).await.is_ok()
+            {
+                return process;
+            }
+            if let Some(status) = process.0.try_wait().unwrap() {
+                panic!("urd node ended: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("urd node never served {}", dir.display());
+    }
+
+    /// Kills the daemon at once, as a crash does, and waits for its end.
+    fn kill(&mut self) {
+        let _ = self.0.kill();
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_crash_of_the_daemon_leaves_a_dead_mount_that_its_next_start_mounts_again_with_its_changes() {
+    on_mounts("crash", |env, root, server| async move {
+        let home = root.join("home");
+        let vars = person(&home, false);
+        published(&env, &root.join("a"), &vars, &server, 12).await;
+        let node = root.join("node");
+        let mut daemon = Process::start(&env, &node, &home).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        ok(
+            &env,
+            &root,
+            &vars,
+            &["clone", &server.url(), "v", "--ref", "main"],
+        )
+        .await;
+        let top = root.join("v");
+        let at = top.clone();
+        blocking(move || fs::write(at.join("dir1").join("file1.txt"), b"changed\n").unwrap()).await;
+        // The daemon makes its changes durable every few seconds, and at once for a status.
+        let before = doc(&ok(&env, &top, &vars, &["status", "--json"]).await);
+        assert_eq!(before["changes"].as_array().unwrap().len(), 1, "{before}");
+
+        daemon.kill();
+        let at = top.clone();
+        // What the kernel keeps of the names it looked up still answers: a new one can't.
+        let dead =
+            blocking(move || fs::symlink_metadata(at.join("never-looked-up")).map(|_| ())).await;
+        assert_eq!(dead.unwrap_err().raw_os_error(), Some(107), "ENOTCONN");
+        assert!(is_mounted(&top));
+
+        let daemon = Process::start(&env, &node, &home).await;
+        // It mounts again in the background: a status waits for it.
+        let after = doc(&ok(&env, &top, &vars, &["status", "--json"]).await);
+        assert_eq!(changes(&after), changes(&before), "{after}");
+        let at = top.clone();
+        let read = blocking(move || fs::read(at.join("dir1").join("file1.txt")).unwrap()).await;
+        assert_eq!(read, b"changed\n");
+        assert!(is_mounted(&top));
+
+        ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
+        assert!(!is_mounted(&top));
+        drop(daemon);
+    });
+}
+
+/// The files of the measured repository, and its folders.
+const SPEED_FILES: usize = 80_000;
+const SPEED_FOLDERS: usize = 5_000;
+
+/// The files changed for the measured status.
+const SPEED_CHANGED: usize = 100;
+
+/// The median of `times`, and its tenth and ninetieth hundredths.
+fn spread(mut times: Vec<Duration>) -> (Duration, Duration, Duration) {
+    times.sort_unstable();
+    let at = |part: usize| times[(times.len() - 1) * part / 100];
+    (at(50), at(10), at(90))
+}
+
+/// The time of `work`, boxed: the futures of commands are large.
+fn timed<'a, T: 'a>(
+    work: impl Future<Output = T> + 'a,
+) -> std::pin::Pin<Box<dyn Future<Output = (T, Duration)> + 'a>> {
+    Box::pin(async move {
+        let start = std::time::Instant::now();
+        let value = work.await;
+        (value, start.elapsed())
+    })
+}
+
+/// Generates the measured tree in `a`, commits it, and publishes it to `server`.
+async fn speed_tree(env: &RealEnv, a: &Path, vars: &Vars, server: &Running) {
+    mkdir(env, a).await;
+    ok(env, a, vars, &["init"]).await;
+    let at = a.to_path_buf();
+    blocking(move || {
+        for n in 0..SPEED_FILES {
+            let dir = at
+                .join(format!("g{:02}", n % 50))
+                .join(format!("s{:04}", n % SPEED_FOLDERS));
+            if n < SPEED_FOLDERS {
+                fs::create_dir_all(&dir).unwrap();
+            }
+            let text = format!("file {n}\n").repeat(4 + n % 32);
+            fs::write(dir.join(format!("f{n:05}.txt")), text).unwrap();
+        }
+    })
+    .await;
+    let (_, made) = timed(ok(env, a, vars, &["commit", "-m", "the files"])).await;
+    ok(env, a, vars, &["remote", "add", "origin", &server.url()]).await;
+    let token = server.write.as_str().as_bytes();
+    let ran = urd_in(env, a, vars, &["login", "origin"], token).await;
+    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+    let (_, sent) = timed(ok(env, a, vars, &["publish"])).await;
+    println!("the tree: {SPEED_FILES} files, committed in {made:?}, published in {sent:?}");
+}
+
+/// Times a virtual clone and a materialized one into `root` through the daemon of `vars`,
+/// each the first time and then three times; and gives the virtual one at `v1` and the
+/// materialized one at `full1`.
+async fn speed_clones(env: &RealEnv, root: &Path, vars: &Vars, url: &str) {
+    let clone = |dir: String, materialized: bool| {
+        let mut line = vec![
+            "clone".to_owned(),
+            url.to_owned(),
+            dir,
+            "--ref".to_owned(),
+            "main".to_owned(),
+        ];
+        if materialized {
+            line.push("--materialized".to_owned());
+        }
+        timed(async move {
+            let line: Vec<&str> = line.iter().map(String::as_str).collect();
+            ok(env, root, vars, &line).await
+        })
+    };
+    let (_, first_virtual) = clone("v0".to_owned(), false).await;
+    let (_, first_materialized) = clone("full0".to_owned(), true).await;
+    let (mut virtual_clones, mut materialized_clones) = (Vec::new(), Vec::new());
+    for run in 1..=3 {
+        virtual_clones.push(clone(format!("v{run}"), false).await.1);
+        materialized_clones.push(clone(format!("full{run}"), true).await.1);
+    }
+    let (v, m) = (spread(virtual_clones), spread(materialized_clones));
+    println!(
+        "clone: virtual {:?} (the first {first_virtual:?}), materialized {:?} (the first \
+         {first_materialized:?}); medians of 3",
+        v.0, m.0
+    );
+}
+
+/// Changes the same files in each of `tops`, then times a status in each.
+async fn speed_status(env: &RealEnv, vars: &Vars, tops: [(&str, PathBuf); 2]) {
+    for (_, top) in &tops {
+        let top = top.clone();
+        blocking(move || {
+            for n in 0..SPEED_CHANGED {
+                let n = n * (SPEED_FILES / SPEED_CHANGED);
+                let path = top
+                    .join(format!("g{:02}", n % 50))
+                    .join(format!("s{:04}", n % SPEED_FOLDERS))
+                    .join(format!("f{n:05}.txt"));
+                fs::write(path, format!("changed {n}\n")).unwrap();
+            }
+        })
+        .await;
+    }
+    for (what, top) in tops {
+        let mut times = Vec::new();
+        for _ in 0..30 {
+            let (out, time) = timed(ok(env, &top, vars, &["status", "--json"])).await;
+            assert_eq!(
+                doc(&out)["changes"].as_array().unwrap().len(),
+                SPEED_CHANGED
+            );
+            times.push(time);
+        }
+        let (p50, p10, p90) = spread(times);
+        println!(
+            "status with {SPEED_CHANGED} changes, {what}: {p50:?} (p10 {p10:?}, p90 {p90:?}; 30 \
+             runs)"
+        );
+    }
+}
+
+/// The time of a virtual clone, of a status in it with changes, and of a long listing of
+/// it, against a materialized clone, of a generated tree of 80,000 files in 5,000 folders
+/// published to a server on the loopback, through a warm daemon. Printed, not asserted, as a
+/// shared machine gives times that vary; but a listing that fetched a content fails. Run it
+/// in a release build:
+///
+/// ```sh
+/// cargo test --release -p urd-cli --test remote mount_speed -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "a measurement: run it in a release build, with --nocapture"]
+fn mount_speed_of_a_clone_a_status_and_a_long_listing() {
+    on_mounts("speed", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        speed_tree(&env, &root.join("a"), &vars, &server).await;
+        let node = root.join("node");
+        let daemon = mounting(&env, &node).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        // Warm: the daemon holds the tree once the first clone of each kind read it.
+        speed_clones(&env, &root, &vars, &server.url()).await;
+
+        // A long listing: every entry's kind, size and mode, no content.
+        let id = workspace_of(&root.join("v1")).await;
+        let stats = daemon.view.workspace_stats(&id).await.unwrap();
+        let (v1, full1) = (root.join("v1"), root.join("full1"));
+        for (what, top) in [("virtual", v1.clone()), ("materialized", full1.clone())] {
+            let (cold, warm) = blocking(move || {
+                let start = std::time::Instant::now();
+                let count = listed(&top).len();
+                let cold = start.elapsed();
+                let start = std::time::Instant::now();
+                assert_eq!(listed(&top).len(), count);
+                (cold, start.elapsed())
+            })
+            .await;
+            println!("ls -lR, {what}: first {cold:?}, again {warm:?}");
+        }
+        let contents = stats.contents.load(Ordering::Relaxed);
+        println!("contents asked by the listing of the virtual clone: {contents}");
+        assert_eq!(contents, 0);
+
+        // A status with 100 changed files.
+        speed_status(&env, &vars, [("virtual", v1), ("materialized", full1)]).await;
+        for run in 0..=3 {
+            let top = format!("v{run}");
+            ok(&env, &root, &vars, &["unmount", &top, "--discard"]).await;
+        }
+        daemon.stop().await;
+    });
+}

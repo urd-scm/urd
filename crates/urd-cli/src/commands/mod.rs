@@ -30,6 +30,7 @@ pub mod switch;
 pub mod sync;
 pub mod tags;
 pub mod undo;
+pub mod unmount;
 pub mod verify;
 pub mod version;
 pub mod ws;
