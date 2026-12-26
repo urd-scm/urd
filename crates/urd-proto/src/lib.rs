@@ -20,6 +20,8 @@
 //! - `urd.regions.v1.Regions`, the regions of a repository: the folders whose files'
 //!   contents only their readers read, listed by any reader, changed by an admin, with the
 //!   log of every change.
+//! - `urd.node.v1.Workspaces`, the virtual working copies of a machine's daemon: mounted,
+//!   unmounted, listed, and the status of each, asked of the daemon by its own user.
 //!
 //! They say what goes over the wire and nothing of how a repository answers: the crate that
 //! serves a repository converts between these messages and the repository's own values,
@@ -140,6 +142,24 @@ pub mod regions {
     }
 }
 
+/// The package `urd.node.v1`: the virtual working copies of a machine's daemon.
+pub mod node {
+    /// The package `urd.node.v1`: the service of the virtual working copies and its
+    /// messages.
+    #[allow(
+        missing_docs,
+        unreachable_pub,
+        unused_qualifications,
+        non_camel_case_types,
+        clippy::all,
+        clippy::pedantic,
+        reason = "generated code"
+    )]
+    pub mod v1 {
+        include!("generated/node.rs");
+    }
+}
+
 /// The name of the service, as it appears in the path of a call.
 pub const SERVICE: &str = "urd.repo.v1.Repo";
 
@@ -154,6 +174,10 @@ pub const WATCH_SERVICE: &str = "urd.watch.v1.Watch";
 
 /// The name of the service of regions, as it appears in the path of a call.
 pub const REGIONS_SERVICE: &str = "urd.regions.v1.Regions";
+
+/// The name of the service of a daemon's virtual working copies, as it appears in the path
+/// of a call.
+pub const WORKSPACES_SERVICE: &str = "urd.node.v1.Workspaces";
 
 /// The full name of the message every failed call carries as the detail of its error.
 pub const ERROR_DETAIL: &str = "urd.repo.v1.RepoError";
