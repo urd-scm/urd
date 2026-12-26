@@ -483,6 +483,25 @@ impl RemoteClient {
         }
     }
 
+    /// The answer of a call of a service this crate doesn't serve, such as a daemon's own:
+    /// `call` is given the client's connection, the configuration of a generated client at
+    /// its URL, and the options of each call (its headers, its token), and its answer is
+    /// waited for within the client's timeout; a failure reads as any call's.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the call, as the [`Error`] it carries.
+    pub async fn call_with<T, F>(
+        &self,
+        call: impl FnOnce(SharedHttp2Connection, ClientConfig, CallOptions) -> F,
+    ) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, ConnectError>>,
+    {
+        self.call(call(self.connection(), self.config(), self.options()))
+            .await
+    }
+
     /// The most bytes of items a call carries, in this client's encoding: twice what a
     /// repository takes in one call in binary, so that every call it takes, and every one
     /// it refuses for its size, gets there; what JSON's base64 leaves of that in JSON.
