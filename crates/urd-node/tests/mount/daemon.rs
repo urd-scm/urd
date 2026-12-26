@@ -1,13 +1,14 @@
 //! Working copies mounted by a daemon: their base read from its cache, fetched upstream as
 //! it is read and once; their changes kept across its restarts; a marker under each mount
 //! that names it while it is not mounted; unmounted and forgotten when asked, their folders
-//! left empty.
+//! left empty. One the daemon could not mount at its start is tried again until it mounts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags};
 use urd_env::RealEnv;
@@ -287,6 +288,60 @@ fn a_daemon_mounts_working_copies_that_fetch_each_content_once_and_outlive_its_r
     rt.block_on(daemon.stop());
     let daemon = rt.block_on(Daemon::start(&node));
     assert_eq!(rt.block_on(daemon.control().list()).unwrap(), []);
+    assert!(!mounted_at(&one));
+    rt.block_on(daemon.stop());
+}
+
+#[test]
+fn a_working_copy_the_daemon_could_not_mount_at_its_start_is_tried_again_until_it_mounts() {
+    if !can_mount() {
+        return;
+    }
+    let _one = one_at_a_time();
+    let scratch = Scratch::new("remount");
+    let rt = runtime();
+    let up = rt.block_on(Upstream::start(&tree()));
+    let node = scratch.path("node");
+    let daemon = rt.block_on(Daemon::start(&node));
+    let one = scratch.path("one");
+    let first = rt.block_on(daemon.control().mount(up.mount(&one))).unwrap();
+    assert!(first.mounted, "{first:?}");
+    rt.block_on(daemon.stop());
+
+    // Its folder is gone, as one on a disk that is not there yet: the daemon's start can't
+    // mount it, and keeps it, saying why.
+    fs::remove_dir_all(&one).unwrap();
+    let daemon = rt.block_on(Daemon::start(&node));
+    let control = daemon.control();
+    let kept = rt.block_on(control.list()).unwrap();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(!kept[0].mounted, "{kept:?}");
+    assert!(kept[0].error.contains(one.to_str().unwrap()), "{kept:?}");
+    assert!(!mounted_at(&one));
+
+    // Once the folder is back, a try mounts it, and the error is gone.
+    fs::create_dir(&one).unwrap();
+    let again = rt.block_on(async {
+        for _ in 0..200 {
+            let kept = control.list().await.unwrap();
+            if kept[0].mounted {
+                return kept;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the working copy was never mounted again");
+    });
+    assert!(again[0].error.is_empty(), "{again:?}");
+    assert!(mounted_at(&one));
+    assert_eq!(
+        fs::read(one.join("folder03/f5.txt")).unwrap(),
+        b"file 5 of folder 3\n"
+    );
+    rt.block_on(control.unmount(pn::UnmountRequest {
+        workspace: first.id.clone(),
+        ..Default::default()
+    }))
+    .unwrap();
     assert!(!mounted_at(&one));
     rt.block_on(daemon.stop());
 }
