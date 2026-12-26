@@ -13,6 +13,10 @@ as the bytes `git cat-file` prints, the line of a person, and the stream of
 imports a stream into a repository of `urd-import` in memory: it refuses a stream or takes
 it, never anything else, and the same stream given again changes nothing.
 
+`fuse_request` fuzzes the parser of the requests the FUSE kernel writes to `/dev/fuse`, in
+`urd-fuse` (Linux only): a request it takes hands over only what lies inside its bytes, and
+one it refuses keeps its header.
+
 This directory is a cargo workspace of its own, because it builds only with a nightly
 toolchain. The CI job in `.github/workflows/fuzz.yml` pins the nightly it uses.
 
@@ -62,3 +66,6 @@ changes, three bytes each, with a record whose first byte is `0xff` between them
 comment at the top of its file gives the format.
 `tree_after` reads a tree as `tree_diff` does, with keys to start after, four bytes each,
 before the edits: the comment at the top of its file gives the format.
+`fuse_request` reads one byte that chooses the connection (bit 0 agrees on `SETXATTR_EXT`,
+bit 1 makes good the length in the header, the bits above the minor version from 7.31), then
+one request as the kernel lays it out.
