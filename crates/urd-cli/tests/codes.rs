@@ -111,10 +111,11 @@ fn all_holds_every_code() {
             | Code::ChangedDuringCall
             | Code::RegionsChanged
             | Code::VirtualWorkingCopy
-            | Code::NoDaemon => {}
+            | Code::NoDaemon
+            | Code::NotMounted => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 59);
+    assert_eq!(Code::ALL.len(), 60);
 }
 
 #[test]

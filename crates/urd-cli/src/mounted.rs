@@ -13,10 +13,23 @@
 //! daemon move it there, merging its changes ([`move_to`]); `urd diff` reads its status
 //! from the daemon and its files through the mount. The other commands that need a
 //! repository refuse with `virtual-working-copy`, as they don't run there yet.
+//!
+//! # Not mounted
+//!
+//! Under the mount, in the folder itself, the daemon keeps `.urd` too, with one file,
+//! [`UNMOUNTED_FILE`]: a document `urd.unmounted.v1` that names the working copy and the
+//! daemon ([`Marker`]). The mount hides it. While the working copy is not mounted, as
+//! before its daemon starts, or after it stopped, the search for a repository stops at the
+//! folder, as at any `.urd`, rather than going on to a working copy above it; and a command
+//! that needs the working copy refuses with `not-mounted`, which says why, as its daemon
+//! does if it runs ([`of`]). `urd unmount` still works there, as does `urd node`. The walk
+//! up costs nothing more, as it stops at the first `.urd` already; the marker is looked for
+//! once, in the `.urd` found, where it holds no [`MOUNT_FILE`].
 
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
 use urd_node::Control;
@@ -28,7 +41,7 @@ use crate::checkout::Follows;
 use crate::commands::status::{StateEntry, bad_answer, id_of, mounted_state};
 use crate::failure::{Details, Failure};
 use crate::repo::engine_failure;
-use crate::repository::Location;
+use crate::repository::{DIR_NAME, Location};
 
 /// The file in `.urd` of a virtual working copy that names it.
 pub const MOUNT_FILE: &str = "mount";
@@ -36,7 +49,15 @@ pub const MOUNT_FILE: &str = "mount";
 /// The schema of [`MOUNT_FILE`].
 pub const MOUNT_SCHEMA: &str = "urd.mount.v1";
 
-/// The most bytes [`MOUNT_FILE`] holds: more is no file of a daemon's.
+/// The file in `.urd` of a virtual working copy's folder, under its mount, that names it
+/// while it is not mounted: the mount hides it while it is.
+pub const UNMOUNTED_FILE: &str = "unmounted";
+
+/// The schema of [`UNMOUNTED_FILE`].
+pub const UNMOUNTED_SCHEMA: &str = "urd.unmounted.v1";
+
+/// The most bytes [`MOUNT_FILE`] or [`UNMOUNTED_FILE`] holds: more is no file of a
+/// daemon's.
 const MOUNT_FILE_LIMIT: u64 = 64 << 10;
 
 /// A virtual working copy, as its [`MOUNT_FILE`] names it.
@@ -52,13 +73,36 @@ pub struct Mounted {
     pub node: PathBuf,
 }
 
-/// What [`MOUNT_FILE`] says.
+/// What [`MOUNT_FILE`] says, past its schema.
 #[derive(Deserialize)]
 struct MountFile {
-    schema: String,
     workspace: String,
     url: String,
     node: PathBuf,
+}
+
+/// A virtual working copy that is not mounted, as the file [`UNMOUNTED_FILE`] under its
+/// mount names it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Marker {
+    /// Its id, at its daemon.
+    pub workspace: String,
+    /// The folder of the daemon that keeps it, which mounts it again when it starts.
+    pub node: PathBuf,
+}
+
+/// Why a virtual working copy is not mounted, as its daemon says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Its daemon does not run.
+    Stopped,
+    /// Its daemon keeps it, and could not mount it: why, in its words.
+    Failed(String),
+    /// Its daemon keeps no working copy there: as when its folder was emptied.
+    Forgotten,
+    /// Its daemon says it is mounted, where the command does not see it: in another
+    /// namespace of mounts.
+    Unseen,
 }
 
 /// The virtual working copy whose repository was found at `location`, if it is one: its
@@ -69,10 +113,14 @@ struct MountFile {
 /// starts. If one runs, its list of working copies is asked, which it gives once it mounted
 /// them again, and the file read again.
 ///
+/// One that is not mounted holds [`UNMOUNTED_FILE`] instead. Then its daemon, the one the
+/// marker names, is asked in the same way, and the file read again if it mounted it.
+///
 /// # Errors
 ///
-/// `no-daemon` for a mount whose daemon died, if none runs in `node`; `io` if the disk
-/// fails, or the file is not one a daemon writes.
+/// `no-daemon` for a mount whose daemon died, if none runs in `node`; `not-mounted` for a
+/// working copy that is not mounted; `io` if the disk fails, or a file is not one a daemon
+/// writes.
 pub async fn of<E: Env>(
     env: &E,
     node: Option<&Path>,
@@ -120,31 +168,144 @@ pub async fn of<E: Env>(
         read => read,
     };
     let Some(bytes) = read.map_err(|error| Failure::io("can't read", Some(&path), &error))? else {
-        return Ok(None);
+        // No mount: a marker under one says that there should be.
+        return match marker(env, location).await? {
+            Some(marker) => mounted_again(env, location, &marker).await.map(Some),
+            None => Ok(None),
+        };
     };
-    let file: MountFile = serde_json::from_slice(&bytes).map_err(|error| {
-        Failure::io(
-            "can't read",
-            Some(&path),
-            &io::Error::new(io::ErrorKind::InvalidData, error.to_string()),
-        )
-    })?;
-    if file.schema != MOUNT_SCHEMA {
-        return Err(Failure::io(
-            "can't read",
-            Some(&path),
-            &io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("a document {}, not {MOUNT_SCHEMA}", file.schema),
-            ),
-        ));
-    }
-    Ok(Some(Mounted {
+    mounted_of(location, &path, &bytes).map(Some)
+}
+
+/// The virtual working copy at `location` whose [`MOUNT_FILE`], at `path`, holds `bytes`.
+///
+/// # Errors
+///
+/// `io` if they are not a document a daemon writes.
+fn mounted_of(location: &Location, path: &Path, bytes: &[u8]) -> Result<Mounted, Failure> {
+    let file: MountFile = document(path, bytes, MOUNT_SCHEMA)?;
+    Ok(Mounted {
         top: location.top.clone(),
         workspace: file.workspace,
         url: file.url,
         node: file.node,
-    }))
+    })
+}
+
+/// The document of the schema `schema` that the file at `path` holds, as `bytes`.
+///
+/// # Errors
+///
+/// `io` if they are not one.
+fn document<T: DeserializeOwned>(path: &Path, bytes: &[u8], schema: &str) -> Result<T, Failure> {
+    #[derive(Deserialize)]
+    struct Schema {
+        schema: String,
+    }
+    let bad = |why: String| {
+        Failure::io(
+            "can't read",
+            Some(path),
+            &io::Error::new(io::ErrorKind::InvalidData, why),
+        )
+    };
+    let found: Schema = serde_json::from_slice(bytes).map_err(|error| bad(error.to_string()))?;
+    if found.schema != schema {
+        return Err(bad(format!("a document {}, not {schema}", found.schema)));
+    }
+    serde_json::from_slice(bytes).map_err(|error| bad(error.to_string()))
+}
+
+/// The marker under the mount of the virtual working copy whose repository was found at
+/// `location`, if it is one: its `.urd` holds a file [`UNMOUNTED_FILE`]. Read whether it is
+/// mounted or not: a mount shows none.
+///
+/// # Errors
+///
+/// `io` if the disk fails, or the file is not one a daemon writes.
+pub async fn marker<E: Env>(env: &E, location: &Location) -> Result<Option<Marker>, Failure> {
+    let path = location.dir.join(UNMOUNTED_FILE);
+    let read = read(env, &path).await;
+    match read.map_err(|error| Failure::io("can't read", Some(&path), &error))? {
+        Some(bytes) => document(&path, &bytes, UNMOUNTED_SCHEMA).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The virtual working copy that `marker` names at `location`, which is not mounted, once
+/// its daemon, if one runs, mounted again those it keeps: if it mounted it, as the file
+/// [`MOUNT_FILE`] read again says.
+///
+/// # Errors
+///
+/// `not-mounted` if it is not mounted then; `io` as [`of`].
+async fn mounted_again<E: Env>(
+    env: &E,
+    location: &Location,
+    marker: &Marker,
+) -> Result<Mounted, Failure> {
+    let why = match kept(env, &marker.node, &location.top).await {
+        None => Why::Stopped,
+        Some(None) => Why::Forgotten,
+        Some(Some(workspace)) if workspace.mounted => {
+            let path = location.dir.join(MOUNT_FILE);
+            let read = read(env, &path).await;
+            if let Some(bytes) =
+                read.map_err(|error| Failure::io("can't read", Some(&path), &error))?
+            {
+                return mounted_of(location, &path, &bytes);
+            }
+            Why::Unseen
+        }
+        Some(Some(workspace)) => Why::Failed(workspace.error),
+    };
+    Err(not_mounted(&location.top, &marker.node, why))
+}
+
+/// What the daemon whose folder is `node` says of the working copy it keeps at `top`, once
+/// it mounted again those it keeps: `None` if no daemon answers there, `Some(None)` if it
+/// keeps none there.
+async fn kept<E: Env>(env: &E, node: &Path, top: &Path) -> Option<Option<pn::Workspace>> {
+    let found = urd_node::find(env, node).await.ok()??;
+    let control = urd_node::control(env, &found).ok()?;
+    // Answered once the daemon mounted again what it keeps.
+    let listed = control.list().await.ok()?;
+    Some(
+        listed
+            .into_iter()
+            .find(|workspace| Path::new(&workspace.top) == top),
+    )
+}
+
+/// Removes the marker [`UNMOUNTED_FILE`] from the folder `top`, and `.urd` if nothing else
+/// is left in it: of a working copy its daemon keeps no more.
+///
+/// # Errors
+///
+/// `io` if the disk fails.
+pub async fn unmark<E: Env>(env: &E, top: &Path) -> Result<(), Failure> {
+    let (fs, dir) = (env.fs().clone(), top.join(DIR_NAME));
+    env.blocking(move || -> Result<(), Failure> {
+        let path = dir.join(UNMOUNTED_FILE);
+        match fs.remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Failure::io("can't remove", Some(&path), &error)),
+        }
+        match fs.remove_dir(&dir) {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(Failure::io("can't remove", Some(&dir), &error)),
+        }
+    })
+    .await
 }
 
 /// Whether a working copy that the machine's daemon, in the folder `node`, keeps mounted
@@ -196,8 +357,8 @@ async fn keeps<E: Env>(env: &E, node: Option<&Path>, dir: &Path) -> bool {
     })
 }
 
-/// The bytes of the file [`MOUNT_FILE`] at `path`; `None` if there is no such file, or it
-/// is too large to be one a daemon writes.
+/// The bytes of the file [`MOUNT_FILE`] or [`UNMOUNTED_FILE`] at `path`; `None` if there is
+/// no such file, or it is too large to be one a daemon writes.
 async fn read<E: Env>(env: &E, path: &Path) -> io::Result<Option<Vec<u8>>> {
     let (fs, path) = (env.fs().clone(), path.to_path_buf());
     env.blocking(move || -> io::Result<Option<Vec<u8>>> {
@@ -452,6 +613,64 @@ pub fn refused(top: &Path) -> Failure {
         ),
         Details::VirtualWorkingCopy {
             top: top.to_path_buf(),
+        },
+    )
+}
+
+/// The failure of a command in the virtual working copy `top`, which is not mounted, as
+/// `why` says; its daemon's folder is `node`.
+pub fn not_mounted(top: &Path, node: &Path, why: Why) -> Failure {
+    let (top_text, node_text) = (top.display(), node.display());
+    let (message, hint, error) = match why {
+        Why::Stopped => (
+            format!(
+                "{top_text} is a virtual working copy that is not mounted: its daemon, in \
+                 {node_text}, does not run"
+            ),
+            "start it with `urd node`: it mounts the working copy again".to_owned(),
+            None,
+        ),
+        Why::Failed(error) => {
+            let error = if error.is_empty() {
+                "it did not say why".to_owned()
+            } else {
+                error
+            };
+            (
+                format!(
+                    "{top_text} is a virtual working copy that is not mounted: its daemon \
+                     could not mount it: {error}"
+                ),
+                "start `urd node` again to mount it again; `urd unmount --discard` ends it, \
+                 losing its changes"
+                    .to_owned(),
+                Some(error),
+            )
+        }
+        Why::Forgotten => (
+            format!(
+                "{top_text} is a virtual working copy that is not mounted, and its daemon, in \
+                 {node_text}, keeps it no more"
+            ),
+            "`urd unmount` clears the folder".to_owned(),
+            Some("the daemon keeps no working copy there".to_owned()),
+        ),
+        Why::Unseen => (
+            format!(
+                "{top_text} is a virtual working copy that its daemon says is mounted, where \
+                 this command does not see it"
+            ),
+            "run the command where the daemon's mounts are seen".to_owned(),
+            Some("mounted where the command does not see it".to_owned()),
+        ),
+    };
+    Failure::new(
+        message,
+        Some(hint),
+        Details::NotMounted {
+            top: top.to_path_buf(),
+            dir: node.to_path_buf(),
+            error,
         },
     )
 }

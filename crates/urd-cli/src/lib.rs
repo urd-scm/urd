@@ -156,6 +156,7 @@
 //! | `regions-changed` | 2 | a commit made for the regions the working copy knew, which changed on the server since: nothing was committed, and the working copy follows them for the commit run again |
 //! | `virtual-working-copy` | 1 | a command that does not run yet in a virtual working copy, one the machine's daemon mounts: there, `urd status` and `urd unmount` do |
 //! | `no-daemon` | 1 | `urd clone` of a virtual working copy, or `urd unmount`, with no daemon of the machine running to mount it, or the daemon turned off |
+//! | `not-mounted` | 1 | a command in a virtual working copy that is not mounted: its daemon does not run, has not mounted it again, could not, or keeps it no more; `urd unmount` of one its daemon could not mount, without `--discard`, as its changes can't be read |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -263,7 +264,9 @@
 //! has it record the changes on the server, `urd sync` and `urd switch` have it move the
 //! working copy with its changes, `urd unmount` ends it, and the other commands that need a
 //! repository refuse with `virtual-working-copy` (see [`mounted`]). Elsewhere, a clone is
-//! `--materialized`.
+//! `--materialized`. Under the mount, the folder holds `.urd/unmounted`, which names the
+//! working copy: a command run there while it is not mounted finds it, and refuses with
+//! `not-mounted`, rather than look for a working copy in the folders above.
 //!
 //! # Revisions
 //!
