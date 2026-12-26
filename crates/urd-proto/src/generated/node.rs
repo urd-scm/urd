@@ -933,15 +933,6 @@ pub struct MountRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub url: ::buffa::alloc::string::String,
-    /// The token the daemon fetches with, kept with the working copy; empty for none.
-    ///
-    /// Field 2: `token`
-    #[serde(
-        rename = "token",
-        with = "::buffa::json_helpers::proto_string",
-        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
-    )]
-    pub token: ::buffa::alloc::string::String,
     /// The folder to mount at, absolute: empty or missing.
     ///
     /// Field 3: `top`
@@ -1014,7 +1005,6 @@ impl ::core::fmt::Debug for MountRequest {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_struct("MountRequest")
             .field("url", &self.url)
-            .field("token", &self.token)
             .field("top", &self.top)
             .field("changeset", &self.changeset)
             .field("root_tree", &self.root_tree)
@@ -1055,9 +1045,6 @@ impl ::buffa::Message for MountRequest {
         if !self.url.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.url) as u64;
         }
-        if !self.token.is_empty() {
-            size += 1u64 + ::buffa::types::string_encoded_len(&self.token) as u64;
-        }
         if !self.top.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.top) as u64;
         }
@@ -1091,9 +1078,6 @@ impl ::buffa::Message for MountRequest {
         use ::buffa::Enumeration as _;
         if !self.url.is_empty() {
             ::buffa::types::put_string_field(1u32, &self.url, buf);
-        }
-        if !self.token.is_empty() {
-            ::buffa::types::put_string_field(2u32, &self.token, buf);
         }
         if !self.top.is_empty() {
             ::buffa::types::put_string_field(3u32, &self.top, buf);
@@ -1135,13 +1119,6 @@ impl ::buffa::Message for MountRequest {
                     ::buffa::encoding::WireType::LengthDelimited,
                 )?;
                 ::buffa::types::merge_string(&mut self.url, buf)?;
-            }
-            2u32 => {
-                ::buffa::encoding::check_wire_type(
-                    tag,
-                    ::buffa::encoding::WireType::LengthDelimited,
-                )?;
-                ::buffa::types::merge_string(&mut self.token, buf)?;
             }
             3u32 => {
                 ::buffa::encoding::check_wire_type(
@@ -1209,7 +1186,6 @@ impl ::buffa::Message for MountRequest {
     }
     fn clear(&mut self) {
         self.url.clear();
-        self.token.clear();
         self.top.clear();
         self.changeset.clear();
         self.root_tree.clear();
@@ -4859,10 +4835,6 @@ pub mod __buffa {
             ///
             /// Field 1: `url`
             pub url: &'a str,
-            /// The token the daemon fetches with, kept with the working copy; empty for none.
-            ///
-            /// Field 2: `token`
-            pub token: &'a str,
             /// The folder to mount at, absolute: empty or missing.
             ///
             /// Field 3: `top`
@@ -4935,13 +4907,6 @@ pub mod __buffa {
                             ::buffa::encoding::WireType::LengthDelimited,
                         )?;
                         view.url = ::buffa::types::borrow_str(&mut cur)?;
-                    }
-                    2u32 => {
-                        ::buffa::encoding::check_wire_type(
-                            tag,
-                            ::buffa::encoding::WireType::LengthDelimited,
-                        )?;
-                        view.token = ::buffa::types::borrow_str(&mut cur)?;
                     }
                     3u32 => {
                         ::buffa::encoding::check_wire_type(
@@ -5030,7 +4995,6 @@ pub mod __buffa {
                 let _ = __buffa_src;
                 ::core::result::Result::Ok(super::super::MountRequest {
                     url: self.url.to_string(),
-                    token: self.token.to_string(),
                     top: self.top.to_string(),
                     changeset: (self.changeset).to_vec(),
                     root_tree: (self.root_tree).to_vec(),
@@ -5054,10 +5018,6 @@ pub mod __buffa {
                 let mut size = 0u64;
                 if !self.url.is_empty() {
                     size += 1u64 + ::buffa::types::string_encoded_len(&self.url) as u64;
-                }
-                if !self.token.is_empty() {
-                    size
-                        += 1u64 + ::buffa::types::string_encoded_len(&self.token) as u64;
                 }
                 if !self.top.is_empty() {
                     size += 1u64 + ::buffa::types::string_encoded_len(&self.top) as u64;
@@ -5101,9 +5061,6 @@ pub mod __buffa {
                 use ::buffa::Enumeration as _;
                 if !self.url.is_empty() {
                     ::buffa::types::put_string_field(1u32, &self.url, buf);
-                }
-                if !self.token.is_empty() {
-                    ::buffa::types::put_string_field(2u32, &self.token, buf);
                 }
                 if !self.top.is_empty() {
                     ::buffa::types::put_string_field(3u32, &self.top, buf);
@@ -5149,9 +5106,6 @@ pub mod __buffa {
                 let mut __map = __s.serialize_map(::core::option::Option::None)?;
                 if !::buffa::json_helpers::skip_if::is_empty_str(self.url) {
                     __map.serialize_entry("url", self.url)?;
-                }
-                if !::buffa::json_helpers::skip_if::is_empty_str(self.token) {
-                    __map.serialize_entry("token", self.token)?;
                 }
                 if !::buffa::json_helpers::skip_if::is_empty_str(self.top) {
                     __map.serialize_entry("top", self.top)?;
@@ -5285,13 +5239,6 @@ pub mod __buffa {
             #[must_use]
             pub fn url(&self) -> &'_ str {
                 self.0.reborrow().url
-            }
-            /// The token the daemon fetches with, kept with the working copy; empty for none.
-            ///
-            /// Field 2: `token`
-            #[must_use]
-            pub fn token(&self) -> &'_ str {
-                self.0.reborrow().token
             }
             /// The folder to mount at, absolute: empty or missing.
             ///

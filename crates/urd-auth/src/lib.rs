@@ -79,9 +79,15 @@
 //! verified, by their bytes, up to a bound, so that a client's calls after its first cost
 //! only the Datalog of each call.
 //!
-//! Left to others: where a server keeps its key and the revoked ids, how a client keeps its
-//! tokens, and which operation each call of a service needs.
+//! # The tokens a user keeps
+//!
+//! A user keeps a token per server in a file of their own, which the command line writes
+//! and reads, and the daemon of their machine reads: [`kept`] reads it.
+//!
+//! Left to others: where a server keeps its key and the revoked ids, where a user's file of
+//! tokens is and how it is written, and which operation each call of a service needs.
 
+pub mod kept;
 mod key;
 mod revoked;
 mod token;

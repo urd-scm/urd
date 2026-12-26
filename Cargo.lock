@@ -2450,6 +2450,7 @@ name = "urd-auth"
 version = "0.0.0"
 dependencies = [
  "biscuit-auth",
+ "toml",
  "urd-env",
 ]
 

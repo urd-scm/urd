@@ -15,20 +15,19 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use toml::de::DeValue;
 use urd_auth::Token;
+use urd_auth::kept::{self, KeptError};
 use urd_env::{Env, File as _, Fs, OpenOptions};
 
-use crate::config::{self, Read};
+use crate::config;
 use crate::context::Vars;
 use crate::failure::{Details, Failure};
 use crate::url::RepoUrl;
 
+pub use urd_auth::kept::TOKENS_FILE;
+
 /// The variable whose value is the token to send to any server, over the file.
 pub const TOKEN_VAR: &str = "URD_TOKEN";
-
-/// The name of the file of tokens, in the directory of the user's file of configuration.
-pub const TOKENS_FILE: &str = "tokens.toml";
 
 /// The file of tokens for the variables `vars` in `cwd`; `None` if they name no user's
 /// directory.
@@ -37,49 +36,48 @@ pub fn file(vars: &Vars, cwd: &Path) -> Option<PathBuf> {
     Some(user.parent()?.join(TOKENS_FILE))
 }
 
+/// The token [`TOKEN_VAR`] holds, if it is set and not empty.
+///
+/// # Errors
+///
+/// `invalid-token` if it does not hold a token.
+pub fn from_var(vars: &Vars) -> Result<Option<Token>, Failure> {
+    let Some(value) = vars.get(TOKEN_VAR).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let text = value.to_str().unwrap_or_default();
+    text.parse::<Token>().map(Some).map_err(|_| {
+        Failure::new(
+            format!("the variable {TOKEN_VAR} does not hold a token"),
+            Some("a token is text of URL-safe base64, as the server's admin minted it".to_owned()),
+            Details::InvalidToken {
+                problem: "not-a-token",
+            },
+        )
+    })
+}
+
 /// The token to send to the server of `url`: [`TOKEN_VAR`] if set, else the one kept for
 /// its origin in `file`, else none.
 ///
 /// # Errors
 ///
 /// `invalid-config` if the file is not valid, or if the token found does not read as one;
-/// `io` if it can't be read.
+/// `io` if it can't be read; the errors of [`from_var`].
 pub async fn token<E: Env>(
     env: &E,
     vars: &Vars,
     file: Option<&Path>,
     url: &RepoUrl,
 ) -> Result<Option<Token>, Failure> {
-    if let Some(value) = vars.get(TOKEN_VAR).filter(|value| !value.is_empty()) {
-        let text = value.to_str().unwrap_or_default();
-        return text.parse::<Token>().map(Some).map_err(|_| {
-            Failure::new(
-                format!("the variable {TOKEN_VAR} does not hold a token"),
-                Some(
-                    "a token is text of URL-safe base64, as the server's admin minted it"
-                        .to_owned(),
-                ),
-                Details::InvalidToken {
-                    problem: "not-a-token",
-                },
-            )
-        });
+    if let Some(token) = from_var(vars)? {
+        return Ok(Some(token));
     }
     let Some(file) = file else {
         return Ok(None);
     };
     let tokens = read(env, file).await?;
-    let Some(text) = tokens.get(&url.origin()) else {
-        return Ok(None);
-    };
-    text.parse::<Token>().map(Some).map_err(|_| {
-        config::invalid_config(
-            file,
-            None,
-            None,
-            &format!("the token of {} does not read as one", url.origin()),
-        )
-    })
+    kept::token(&tokens, &url.origin()).map_err(|error| failure(file, error))
 }
 
 /// The tokens `file` keeps, by origin; none if it is missing.
@@ -89,46 +87,17 @@ pub async fn token<E: Env>(
 /// `invalid-config` if it is not valid; `io` if it can't be read.
 pub async fn read<E: Env>(env: &E, file: &Path) -> Result<BTreeMap<String, String>, Failure> {
     let (fs, at) = (env.fs().clone(), file.to_path_buf());
-    let read = env
-        .blocking(move || config::read_capped(&fs, &at))
+    env.blocking(move || kept::read(&fs, &at))
         .await
-        .map_err(|error| Failure::io("can't read", Some(file), &error))?;
-    let bytes = match read {
-        Read::Missing => return Ok(BTreeMap::new()),
-        Read::TooLarge => {
-            return Err(config::invalid_config(file, None, None, "it is too large"));
-        }
-        Read::Bytes(bytes) => bytes,
-    };
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| config::invalid_config(file, None, None, "it is not UTF-8"))?;
-    let table = toml::de::DeTable::parse(text)
-        .map_err(|_| config::invalid_config(file, None, None, "it is not valid TOML"))?;
-    let mut tokens = BTreeMap::new();
-    let Some(section) = table.get_ref().get("tokens") else {
-        return Ok(tokens);
-    };
-    let DeValue::Table(section) = section.get_ref() else {
-        return Err(config::invalid_config(
-            file,
-            None,
-            Some("tokens".to_owned()),
-            "`tokens` is not a table",
-        ));
-    };
-    for (origin, value) in section {
-        // The value itself is never shown.
-        let DeValue::String(token) = value.get_ref() else {
-            return Err(config::invalid_config(
-                file,
-                None,
-                None,
-                &format!("the token of {} is not a string", origin.get_ref()),
-            ));
-        };
-        tokens.insert(origin.get_ref().to_string(), token.to_string());
+        .map_err(|error| failure(file, error))
+}
+
+/// The failure of the file of tokens `file`, for `error`.
+fn failure(file: &Path, error: KeptError) -> Failure {
+    match error {
+        KeptError::Invalid { key, why } => config::invalid_config(file, None, key, &why),
+        KeptError::Io(error) => Failure::io("can't read", Some(file), &error),
     }
-    Ok(tokens)
 }
 
 /// Writes `tokens` as the file `file`, readable by its owner only, durably; the directory

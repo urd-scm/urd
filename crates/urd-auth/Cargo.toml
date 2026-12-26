@@ -12,7 +12,9 @@ publish.workspace = true
 # The tokens: signed blocks of Datalog facts and checks, verified with a public key alone,
 # and narrowed by their holders with no key.
 biscuit-auth.workspace = true
-# The clock and the randomness every key and token is made with.
+# The file of tokens a user keeps, by server.
+toml.workspace = true
+# The clock and the randomness every key and token is made with, and the file of tokens.
 urd-env.workspace = true
 
 [dev-dependencies]

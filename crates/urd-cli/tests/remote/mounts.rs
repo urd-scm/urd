@@ -151,9 +151,15 @@ where
     drop(scratch);
 }
 
-/// A daemon in the test's process that mounts, its folder `dir`.
-pub(crate) async fn mounting(env: &RealEnv, dir: &Path) -> Daemon {
-    Daemon::start_with(env, dir, NodeOptions::default().with_mounts(true)).await
+/// A daemon in the test's process that mounts, its folder `dir`, whose working copies fetch
+/// with the tokens the person of `vars` keeps, as `urd node` run by them does.
+pub(crate) async fn mounting(env: &RealEnv, dir: &Path, vars: &Vars) -> Daemon {
+    let config = Path::new(&vars["URD_CONFIG"]);
+    let tokens = config.parent().unwrap().join(urd_auth::kept::TOKENS_FILE);
+    let options = NodeOptions::default()
+        .with_mounts(true)
+        .with_tokens_file(tokens);
+    Daemon::start_with(env, dir, options).await
 }
 
 /// Runs `work` on a thread that may block, as a look through the kernel at a mount does:
@@ -287,7 +293,7 @@ fn a_virtual_clone_lists_without_fetching_reads_each_file_once_and_shares_the_ca
         let vars = person(&root.join("home"), false);
         published(&env, &root.join("a"), &vars, &server, 40).await;
         let node = root.join("node");
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
         let cloned = ok(&env, &root, &vars, &["clone", &server.url(), "v", "--json"]).await;
         let cloned = doc(&cloned);
@@ -352,7 +358,7 @@ fn the_status_of_a_virtual_working_copy_is_a_materialized_clone_s_also_since_a_t
         let vars = person(&root.join("home"), false);
         published(&env, &root.join("a"), &vars, &server, 30).await;
         let node = root.join("node");
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
         let line = |dir: &'static str, materialized: bool| {
             let mut line = vec!["clone", "--ref", "main", dir];
@@ -471,7 +477,7 @@ fn a_virtual_clone_without_a_daemon_is_refused() {
 }
 
 /// The variables of `name`, logged in with a token of theirs for `op`, in a home of their
-/// own under `root`, with the daemon of `node`.
+/// own under `root`, with a daemon of their own, of the folder `node-<name>`.
 async fn someone(env: &RealEnv, root: &Path, server: &Running, name: &str, op: Op) -> Vars {
     let home = root.join(format!("home-{name}"));
     let vars = person(&home, false);
@@ -479,7 +485,15 @@ async fn someone(env: &RealEnv, root: &Path, server: &Running, name: &str, op: O
     let login = ["login", &server.url()];
     let ran = urd_in(env, root, &vars, &login, token.as_str().as_bytes()).await;
     assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
-    with(&vars, &[("URD_NODE_DIR", &root.join("node"))])
+    with(
+        &vars,
+        &[("URD_NODE_DIR", &root.join(format!("node-{name}")))],
+    )
+}
+
+/// The daemon of the person of `vars`, in the test's process, which mounts.
+async fn daemon_of(env: &RealEnv, vars: &Vars) -> Daemon {
+    mounting(env, Path::new(&vars["URD_NODE_DIR"]), vars).await
 }
 
 #[test]
@@ -500,7 +514,9 @@ fn a_region_the_user_does_not_read_is_left_out_of_the_mount() {
             "region", "set", "secret", "--folder", "secret", "--read", "alice",
         ];
         ok(&env, &a, &ada, &region).await;
-        let daemon = mounting(&env, &root.join("node")).await;
+        // Each user's daemon fetches with their token.
+        let alice_node = daemon_of(&env, &alice).await;
+        let bob_node = daemon_of(&env, &bob).await;
         ok(
             &env,
             &root,
@@ -536,7 +552,8 @@ fn a_region_the_user_does_not_read_is_left_out_of_the_mount() {
         assert_eq!(status["changes"], Value::Array(Vec::new()), "{status}");
         ok(&env, &root, &alice, &["unmount", "alice"]).await;
         ok(&env, &root, &bob, &["unmount", "bob"]).await;
-        daemon.stop().await;
+        alice_node.stop().await;
+        bob_node.stop().await;
     });
 }
 
@@ -675,7 +692,7 @@ fn a_virtual_working_copy_that_is_not_mounted_refuses_and_leaves_the_working_cop
             &["clone", &url, "outer", "--materialized"],
         )
         .await;
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         ok(&env, &outer, &vars, &["clone", &url, "v"]).await;
         let v = outer.join("v");
         assert!(is_mounted(&v));
@@ -721,7 +738,7 @@ fn a_virtual_working_copy_that_is_not_mounted_refuses_and_leaves_the_working_cop
         assert_eq!(marker["node"], node.display().to_string(), "{marker}");
 
         // Once its daemon mounted it again, they work.
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         up(&env, &node, &v).await;
         assert_eq!(names_in(&v.join(".urd")).await, ["mount"]);
         let status = doc(&ok(&env, &v, &vars, &["status", "--json"]).await);
@@ -743,7 +760,7 @@ fn a_virtual_working_copy_that_is_not_mounted_refuses_and_leaves_the_working_cop
         let mut kept: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
         kept["root_tree"] = Value::from("no id");
         fs::write(&record, serde_json::to_vec_pretty(&kept).unwrap()).unwrap();
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let said = kept_at(&env, &node, &v).await;
         assert!(!said.mounted, "{said:?}");
         assert!(!is_mounted(&v));
@@ -777,7 +794,7 @@ fn an_unmount_leaves_the_folder_empty_and_a_marker_no_daemon_keeps_is_cleared() 
             &["clone", &url, "outer", "--materialized"],
         )
         .await;
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         for dir in ["v", "w"] {
             ok(&env, &outer, &vars, &["clone", &url, dir]).await;
         }
@@ -791,7 +808,7 @@ fn an_unmount_leaves_the_folder_empty_and_a_marker_no_daemon_keeps_is_cleared() 
         // the mount refuses, says so, and `urd unmount` clears it.
         daemon.stop().await;
         fs::remove_dir_all(node.join("workspaces")).unwrap();
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let ran = urd(&env, &w, &vars, &["status", "--json"]).await;
         let failure = failed(&ran, "not-mounted", Exit::Error);
         assert!(failure["details"]["error"].is_string(), "{failure}");
@@ -807,7 +824,8 @@ fn an_unmount_leaves_the_folder_empty_and_a_marker_no_daemon_keeps_is_cleared() 
 const EIO: i32 = 5;
 
 /// Longer than the daemon keeps what it read of its user's file of tokens.
-const TOKENS_SEEN: Duration = Duration::from_millis(1_200);
+const TOKENS_SEEN: Duration =
+    urd_node::workspace::TOKENS_READ_EVERY.saturating_add(Duration::from_millis(200));
 
 /// Reads the file at `path` through the kernel: its bytes, or the number of the system's
 /// error.
@@ -1101,7 +1119,7 @@ fn mount_speed_of_a_clone_a_status_and_a_long_listing() {
         let vars = person(&root.join("home"), false);
         speed_tree(&env, &root.join("a"), &vars, &server).await;
         let node = root.join("node");
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
         // Warm: the daemon holds the tree once the first clone of each kind read it.
         speed_clones(&env, &root, &vars, &server.url()).await;

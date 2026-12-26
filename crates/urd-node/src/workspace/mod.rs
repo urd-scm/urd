@@ -6,7 +6,7 @@
 //!
 //! | Name, in the daemon's folder | What it is |
 //! |---|---|
-//! | [`WORKSPACES_DIR`]`/<id>/`[`RECORD_FILE`] | what the working copy is: its folder, its repository, its changeset, the token it fetches with |
+//! | [`WORKSPACES_DIR`]`/<id>/`[`RECORD_FILE`] | what the working copy is: its folder, its repository, its changeset |
 //! | [`WORKSPACES_DIR`]`/<id>/`[`OVERLAY_DIR`] | its changes: the files it changed, and the state of its inodes |
 //! | [`FILES_DIR`]`/<key>/` | the contents read, shared by the working copies of one repository read with the same regions |
 //!
@@ -23,6 +23,15 @@
 //! stops, keeping them for its next start, their markers with them. An unmount
 //! ([`Control::unmount`](crate::Control::unmount)) forgets one, with its changes and its
 //! marker: its folder is left empty.
+//!
+//! # The token it fetches with
+//!
+//! A working copy fetches, commits and moves with its user's own token for its server: the
+//! one the daemon was started with, else the one the user's file of tokens keeps now
+//! ([`TOKENS_READ_EVERY`]), so that `urd login` and `urd logout` hold for the daemon as
+//! they do for the commands. The daemon keeps none of its own; a token a daemon of an older
+//! version kept in a record serves only while the user gives none for its server, and the
+//! record, written again, keeps it no more.
 //!
 //! # Commits and moves
 //!
@@ -46,6 +55,7 @@
 mod commit;
 mod service;
 mod source;
+mod tokens;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -57,7 +67,6 @@ use std::time::Duration;
 
 use connectrpc::ConnectError;
 use serde::{Deserialize, Serialize};
-use urd_auth::Token;
 use urd_engine::{Error, RepoApi as _};
 use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
 use urd_meta::LocalMeta;
@@ -74,12 +83,15 @@ use urd_vfs::{
 
 pub(crate) use service::WorkspaceService;
 pub use source::SourceStats;
+pub use tokens::TOKENS_READ_EVERY;
+pub(crate) use tokens::UserTokens;
 
 use crate::Shared;
 use crate::gate::split_url;
 use crate::mount::{Notifier, ServeOptions, Served, URD_DIR_NAME};
 use commit::{Followed, Prepared};
 use source::CacheSource;
+use tokens::Legacy;
 
 /// The folder of the working copies, in the daemon's folder.
 pub const WORKSPACES_DIR: &str = "workspaces";
@@ -118,6 +130,9 @@ struct Record {
     id: String,
     top: PathBuf,
     url: String,
+    /// The token it fetched with, as a daemon of an older version kept it: read, never
+    /// written (see [`Legacy`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     token: Option<String>,
     changeset: String,
     root_tree: String,
@@ -164,6 +179,8 @@ struct Kept<E: Env> {
     stats: Option<Arc<SourceStats>>,
     /// Held by a commit, a move or an unmount of the working copy: one at a time.
     busy: Arc<tokio::sync::Mutex<()>>,
+    /// The token its record kept, if an older daemon wrote it.
+    legacy: Arc<Legacy>,
 }
 
 /// What a commit or a move of a mounted working copy holds of it, out of the lock of the
@@ -173,6 +190,7 @@ struct Held<E: Env> {
     vfs: Arc<WorkspaceVfs<E>>,
     notifier: Notifier<E, CacheSource<E>, Overlay<E>>,
     busy: Arc<tokio::sync::Mutex<()>>,
+    legacy: Arc<Legacy>,
 }
 
 /// Where a move takes a working copy.
@@ -194,6 +212,8 @@ pub(crate) struct Workspaces<E: Env> {
     started: AtomicBool,
     /// Wakes the calls that wait for it.
     start: tokio::sync::Notify,
+    /// The tokens of the daemon's user, which the working copies fetch with.
+    tokens: Arc<UserTokens<E>>,
 }
 
 /// What a failure of the disk is, as a call's error.
@@ -202,13 +222,14 @@ fn unavailable(what: &str) -> impl FnOnce(io::Error) -> ConnectError + '_ {
 }
 
 impl<E: Env> Workspaces<E> {
-    pub(crate) fn new(shared: Arc<Shared<E>>, dir: &Path) -> Self {
+    pub(crate) fn new(shared: Arc<Shared<E>>, dir: &Path, tokens: UserTokens<E>) -> Self {
         Self {
             shared,
             dir: dir.to_path_buf(),
             kept: tokio::sync::Mutex::new(BTreeMap::new()),
             started: AtomicBool::new(false),
             start: tokio::sync::Notify::new(),
+            tokens: Arc::new(tokens),
         }
     }
 
@@ -293,13 +314,15 @@ impl<E: Env> Workspaces<E> {
     /// names as under way is finished first, as [`Pending`] says.
     async fn open(&self, mut record: Record) -> Kept<E> {
         let busy = Arc::default();
-        match self.serve(&mut record).await {
+        let legacy = Arc::new(Legacy::new(record.token.as_deref()));
+        match self.serve(&mut record, &legacy).await {
             Ok((served, stats)) => Kept {
                 record,
                 served: Some(served),
                 error: None,
                 stats: Some(stats),
                 busy,
+                legacy,
             },
             Err(error) => Kept {
                 record,
@@ -307,21 +330,21 @@ impl<E: Env> Workspaces<E> {
                 error: Some(error),
                 stats: None,
                 busy,
+                legacy,
             },
         }
     }
 
-    /// The client of the repository of `record` on its server, with its token, and what
-    /// it follows there.
-    async fn upstream(&self, record: &Record) -> Result<(RemoteClient, Followed), String> {
+    /// The client of the repository of `record` on its server, with its user's token (or
+    /// `legacy`'s), and what it follows there.
+    async fn upstream(
+        &self,
+        record: &Record,
+        legacy: &Legacy,
+    ) -> Result<(RemoteClient, Followed), String> {
         let (origin, repo) =
             split_url(&record.url).ok_or_else(|| format!("{} names no repository", record.url))?;
-        let token = record
-            .token
-            .as_deref()
-            .map(str::parse::<Token>)
-            .transpose()
-            .map_err(|_| "its token is malformed".to_owned())?;
+        let token = self.tokens.token(&origin, legacy).await?;
         let followed = Followed::parse(&record.follows)
             .ok_or_else(|| format!("it follows {:?}, which names nothing", record.follows))?;
         let opened = self.shared.origins.open(&origin).await?;
@@ -334,16 +357,11 @@ impl<E: Env> Workspaces<E> {
     async fn serve(
         &self,
         record: &mut Record,
+        legacy: &Arc<Legacy>,
     ) -> Result<(Served<E, CacheSource<E>, Overlay<E>>, Arc<SourceStats>), String> {
         let env = &self.shared.env;
         let (origin, repo) =
             split_url(&record.url).ok_or_else(|| format!("{} names no repository", record.url))?;
-        let token = record
-            .token
-            .as_deref()
-            .map(str::parse::<Token>)
-            .transpose()
-            .map_err(|_| "its token is malformed".to_owned())?;
         let mut root: Hash = record
             .root_tree
             .parse()
@@ -364,7 +382,7 @@ impl<E: Env> Workspaces<E> {
             Arc::clone(&self.shared),
             opened,
             repo.clone(),
-            token,
+            (Arc::clone(&self.tokens), Arc::clone(legacy)),
             regions,
         );
         let stats = source.stats();
@@ -400,7 +418,7 @@ impl<E: Env> Workspaces<E> {
         .await
         .map_err(|error| format!("its workspace: {error}"))?;
         if record.pending.is_some() {
-            if let Err(error) = self.finish(record, &vfs).await {
+            if let Err(error) = self.finish(record, &vfs, legacy).await {
                 tracing::warn!(id = %record.id, %error, "a move under way when the daemon stopped is not finished yet");
             }
             // Nothing of the working copy is in the kernel yet.
@@ -470,7 +488,8 @@ impl<E: Env> Workspaces<E> {
             id: id.clone(),
             top,
             url: request.url.clone(),
-            token: (!request.token.is_empty()).then(|| request.token.clone()),
+            // The daemon keeps no token: the working copy fetches with its user's.
+            token: None,
             changeset,
             root_tree,
             follows: request.follows.clone(),
@@ -645,7 +664,7 @@ impl<E: Env> Workspaces<E> {
         let _busy = held.busy.lock().await;
         let mut record = self.settle(&held).await?;
         let (client, followed) = self
-            .upstream(&record)
+            .upstream(&record, &held.legacy)
             .await
             .map_err(ConnectError::unavailable)?;
         let parent = changeset_of(&record)?;
@@ -828,6 +847,7 @@ impl<E: Env> Workspaces<E> {
             vfs: Arc::clone(served.vfs()),
             notifier: served.notifier(),
             busy: Arc::clone(&kept.busy),
+            legacy: Arc::clone(&kept.legacy),
         })
     }
 
@@ -851,15 +871,18 @@ impl<E: Env> Workspaces<E> {
             .ok_or_else(|| ConnectError::not_found(format!("no working copy {id}")))
     }
 
-    /// Writes `record` in the folder of its working copy, durably, and keeps it.
+    /// Writes `record` in the folder of its working copy, durably, and keeps it: without
+    /// the token an older daemon kept in it.
     async fn save(&self, record: &Record) -> Result<(), String> {
         let env = &self.shared.env;
-        let (fs, folder, written) = (env.fs().clone(), self.folder(&record.id), record.clone());
-        env.blocking(move || write_record(&fs, &folder, &written))
+        let mut written = record.clone();
+        written.token = None;
+        let (fs, folder, saved) = (env.fs().clone(), self.folder(&record.id), written.clone());
+        env.blocking(move || write_record(&fs, &folder, &saved))
             .await
             .map_err(|error| format!("writing the working copy's record: {error}"))?;
         if let Some(kept) = self.kept.lock().await.get_mut(&record.id) {
-            kept.record = record.clone();
+            kept.record = written;
         }
         Ok(())
     }
@@ -874,7 +897,7 @@ impl<E: Env> Workspaces<E> {
     async fn settle(&self, held: &Held<E>) -> Result<Record, ConnectError> {
         let mut record = self.record(&held.id).await?;
         if record.pending.is_some() {
-            let finished = self.finish(&mut record, &held.vfs).await;
+            let finished = self.finish(&mut record, &held.vfs, &held.legacy).await;
             match finished {
                 Ok(Some(_)) => tell(held).await,
                 Ok(None) => {}
@@ -896,6 +919,7 @@ impl<E: Env> Workspaces<E> {
         &self,
         record: &mut Record,
         vfs: &WorkspaceVfs<E>,
+        legacy: &Legacy,
     ) -> Result<Option<MoveReport>, String> {
         let Some(pending) = record.pending.clone() else {
             return Ok(None);
@@ -914,7 +938,7 @@ impl<E: Env> Workspaces<E> {
                 follows: pending.follows.clone(),
             }
         } else {
-            let (client, followed) = self.upstream(record).await?;
+            let (client, followed) = self.upstream(record, legacy).await?;
             let id = ChangesetId::from_hash(changeset);
             let taken = commit::taken(&client, &followed, id, record.version)
                 .await
@@ -1330,6 +1354,21 @@ mod tests {
         // Written again, nothing under way is left out.
         let written = serde_json::to_value(&record).unwrap();
         assert!(written.get("pending").is_none(), "{written}");
+    }
+
+    #[test]
+    fn a_record_an_older_daemon_wrote_with_a_token_reads_and_is_written_without_it() {
+        let text = r#"{"schema":"urd.workspace.v1","id":"0123456789abcdef","top":"/w",
+            "url":"http://127.0.0.1:1/mono","token":"abc","changeset":"aa","root_tree":"bb",
+            "follows":"ref main","hidden":[],"regions":[]}"#;
+        let mut record: Record = serde_json::from_str(text).unwrap();
+        assert_eq!(record.token.as_deref(), Some("abc"));
+        record.token = None;
+        let written = serde_json::to_value(&record).unwrap();
+        assert!(written.get("token").is_none(), "{written}");
+        // And one written since reads with none.
+        let again: Record = serde_json::from_value(written).unwrap();
+        assert_eq!(again.token, None);
     }
 
     #[test]

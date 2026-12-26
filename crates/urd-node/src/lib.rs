@@ -91,6 +91,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::HeaderValue;
+use urd_auth::Token;
 use urd_engine::{Ref, RefName};
 use urd_env::{Env, Fs, Listener, LockKind, LockOf};
 use urd_rpc::{InvalidUrl, RemoteClient, ServiceOptions};
@@ -117,6 +118,8 @@ pub struct NodeOptions {
     trust: Duration,
     cache_limit: u64,
     mounts: bool,
+    tokens_file: Option<PathBuf>,
+    token: Option<Token>,
 }
 
 impl Default for NodeOptions {
@@ -125,6 +128,8 @@ impl Default for NodeOptions {
             trust: DEFAULT_TRUST,
             cache_limit: DEFAULT_CACHE_LIMIT,
             mounts: false,
+            tokens_file: None,
+            token: None,
         }
     }
 }
@@ -170,6 +175,29 @@ impl NodeOptions {
     /// Whether the daemon serves virtual working copies.
     pub fn mounts(&self) -> bool {
         self.mounts
+    }
+
+    /// The same options, the virtual working copies fetching with the token their user
+    /// keeps for each server in the file `file` (see [`urd_auth::kept`]), as it is when they
+    /// fetch: read again a moment later at most, so that a token kept or forgotten there
+    /// is the one they send next. None by default.
+    #[must_use]
+    pub fn with_tokens_file(mut self, file: PathBuf) -> Self {
+        self.tokens_file = Some(file);
+        self
+    }
+
+    /// The file of tokens the virtual working copies fetch with, if they read one.
+    pub fn tokens_file(&self) -> Option<&Path> {
+        self.tokens_file.as_deref()
+    }
+
+    /// The same options, the virtual working copies fetching from every server with
+    /// `token`, whatever the file of tokens keeps: as a command run with `URD_TOKEN` does.
+    #[must_use]
+    pub fn with_token(mut self, token: Token) -> Self {
+        self.token = Some(token);
+        self
     }
 }
 
@@ -307,11 +335,13 @@ impl<E: Env> Node<E> {
             trust: trust::Trust::new(options.trust),
         });
         #[cfg(target_os = "linux")]
-        let workspaces = options
-            .mounts
-            .then(|| Arc::new(workspace::Workspaces::new(Arc::clone(&shared), dir)));
+        let workspaces = options.mounts.then(|| {
+            let tokens =
+                workspace::UserTokens::new(shared.env.clone(), options.tokens_file, options.token);
+            Arc::new(workspace::Workspaces::new(Arc::clone(&shared), dir, tokens))
+        });
         #[cfg(not(target_os = "linux"))]
-        let _ = options.mounts;
+        let _ = (options.mounts, options.tokens_file, options.token);
         Ok(Self {
             dir: dir.to_path_buf(),
             shared,
