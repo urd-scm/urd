@@ -108,8 +108,9 @@ pub(super) async fn prepare<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
     let failed = |error: urd_vfs::VfsError| {
         connectrpc::ConnectError::unavailable(format!("the working copy's status: {error}"))
     };
-    // What a commit records outlives a crash of the daemon: made durable first.
-    vfs.sync().await.map_err(failed)?;
+    // Not made durable first, which costs a sync of each file written since the last: the
+    // commit records the changes on the server, and the move onto it makes the working
+    // copy durable, the files it recorded let go.
     let status = vfs.status().await.map_err(failed)?;
     let changes: Vec<urd_wc::Change> = status
         .changes

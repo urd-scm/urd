@@ -144,6 +144,17 @@ async fn put(path: &Path, bytes: &[u8]) {
     blocking(move || fs::write(path, bytes).unwrap()).await;
 }
 
+/// Writes `bytes` at `path`, through the kernel, and syncs the file, as a program does
+/// whose write must outlive a crash of the daemon.
+async fn put_synced(path: &Path, bytes: &[u8]) {
+    let (path, bytes) = (path.to_path_buf(), bytes.to_vec());
+    blocking(move || {
+        fs::write(&path, bytes).unwrap();
+        fs::File::open(&path).unwrap().sync_all().unwrap();
+    })
+    .await;
+}
+
 /// The head of the workspace `name` on `server`.
 async fn head_of(server: &Running, name: &str) -> Option<String> {
     let name = WorkspaceName::new(name).unwrap();
@@ -547,7 +558,7 @@ fn a_crash_of_the_daemon_during_a_commit_leaves_the_working_copy_where_the_serve
         // Killed as soon as the server takes the commit, or later if the commit is faster
         // than the look: either way, at its next start the working copy is where the
         // server's head is, and its status says what differs from there.
-        put(&v.join("dir1").join("file1.txt"), b"committed\n").await;
+        put_synced(&v.join("dir1").join("file1.txt"), b"committed\n").await;
         status(&env, &v, &vars).await;
         let committing = urd(&env, &v, &vars, &["commit", "-m", "cut"]);
         tokio::pin!(committing);
@@ -584,7 +595,7 @@ fn a_crash_of_the_daemon_during_a_commit_leaves_the_working_copy_where_the_serve
         );
 
         // A commit the server took, the daemon dead before it moved: at its start it moves.
-        put(&v.join("dir2").join("file2.txt"), b"taken\n").await;
+        put_synced(&v.join("dir2").join("file2.txt"), b"taken\n").await;
         let before = status(&env, &v, &vars).await;
         daemon.kill();
         let line = [
@@ -611,7 +622,7 @@ fn a_crash_of_the_daemon_during_a_commit_leaves_the_working_copy_where_the_serve
         assert!(record.get("pending").is_none_or(Value::is_null), "{record}");
 
         // One it never took: the working copy stays, with its change.
-        put(&v.join("dir3").join("file3.txt"), b"never taken\n").await;
+        put_synced(&v.join("dir3").join("file3.txt"), b"never taken\n").await;
         let before = status(&env, &v, &vars).await;
         daemon.kill();
         under_way(&node, &id, &"7".repeat(64));
