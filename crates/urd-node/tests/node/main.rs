@@ -14,6 +14,7 @@
 mod rpc;
 
 mod cache;
+mod calls;
 mod common;
 mod flights;
 mod region_access;
