@@ -10,12 +10,19 @@
 //! | [`WORKSPACES_DIR`]`/<id>/`[`OVERLAY_DIR`] | its changes: the files it changed, and the state of its inodes |
 //! | [`FILES_DIR`]`/<key>/` | the contents read, shared by the working copies of one repository read with the same regions |
 //!
-//! The folder of a working copy is the user's; nothing of its state is in it. The daemon
-//! mounts every working copy it keeps when it starts, after unmounting what a daemon that
-//! died left there; makes their changes durable now and then ([`SYNC_EVERY`]), and tells
-//! the kernel what changes it didn't make left stale; and unmounts them when it stops,
-//! keeping them for its next start. An unmount ([`Control::unmount`](crate::Control::unmount))
-//! forgets one, with its changes.
+//! The folder of a working copy is the user's; nothing of its state is in it, but a marker
+//! under the mount: `.urd/`[`UNMOUNTED_FILE`], a document [`UNMOUNTED_SCHEMA`] that names
+//! the working copy and the daemon's folder, which the mount hides. While the working copy
+//! is not mounted, a command run in the folder finds it, and refuses, rather than look for
+//! a working copy in the folders above. The daemon writes it before each mount, and so marks
+//! at its next start a working copy mounted before markers were.
+//!
+//! The daemon mounts every working copy it keeps when it starts, after unmounting what a
+//! daemon that died left there; makes their changes durable now and then ([`SYNC_EVERY`]),
+//! and tells the kernel what changes it didn't make left stale; and unmounts them when it
+//! stops, keeping them for its next start, their markers with them. An unmount
+//! ([`Control::unmount`](crate::Control::unmount)) forgets one, with its changes and its
+//! marker: its folder is left empty.
 //!
 //! # Commits and moves
 //!
@@ -70,7 +77,7 @@ pub use source::SourceStats;
 
 use crate::Shared;
 use crate::gate::split_url;
-use crate::mount::{Notifier, ServeOptions, Served};
+use crate::mount::{Notifier, ServeOptions, Served, URD_DIR_NAME};
 use commit::{Followed, Prepared};
 use source::CacheSource;
 
@@ -94,6 +101,15 @@ const RECORD_SCHEMA: &str = "urd.workspace.v1";
 
 /// What the file `.urd/mount` of a mount says: its schema.
 pub const MOUNT_SCHEMA: &str = "urd.mount.v1";
+
+/// The marker in `.urd` of a working copy's folder, under its mount.
+pub const UNMOUNTED_FILE: &str = "unmounted";
+
+/// What the marker says: its schema.
+pub const UNMOUNTED_SCHEMA: &str = "urd.unmounted.v1";
+
+/// The most bytes a marker of the daemon's holds.
+const MARKER_LIMIT: u64 = 64 << 10;
 
 /// What a working copy is, as its record keeps it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -402,6 +418,14 @@ impl<E: Env> Workspaces<E> {
             fsname: "urd".to_owned(),
             threads: None,
         };
+        let (fs, top, marker) = (
+            env.fs().clone(),
+            record.top.clone(),
+            marker(&record.id, &self.dir),
+        );
+        env.blocking(move || mark(&fs, &top, &marker))
+            .await
+            .map_err(|error| format!("marking {}: {error}", record.top.display()))?;
         let served = Served::new(env, Arc::new(vfs), &record.top, options)
             .await
             .map_err(|error| format!("mounting {}: {error}", record.top.display()))?;
@@ -461,8 +485,13 @@ impl<E: Env> Workspaces<E> {
             .map_err(unavailable("writing the working copy's record"))?;
         let opened = self.open(record).await;
         if let Some(error) = opened.error {
-            let (fs, folder) = (env.fs().clone(), self.folder(&id));
-            let _ = env.blocking(move || remove_all(&fs, &folder)).await;
+            let (fs, folder, top) = (env.fs().clone(), self.folder(&id), opened.record.top);
+            let _ = env
+                .blocking(move || {
+                    unmark(&fs, &top)?;
+                    remove_all(&fs, &folder)
+                })
+                .await;
             return Err(ConnectError::failed_precondition(error));
         }
         let message = workspace(&opened);
@@ -519,6 +548,12 @@ impl<E: Env> Workspaces<E> {
             }
         } else {
             clean(env, &gone.record.top).await;
+        }
+        // The marker first: a crash before the state goes leaves a working copy that the
+        // next start mounts and marks again, never a marker of none.
+        let (fs, top) = (env.fs().clone(), gone.record.top.clone());
+        if let Err(error) = env.blocking(move || unmark(&fs, &top)).await {
+            tracing::warn!(%id, %error, "the marker under a working copy's mount was not removed");
         }
         let (fs, folder) = (env.fs().clone(), self.folder(&id));
         env.blocking(move || remove_all(&fs, &folder))
@@ -1118,6 +1153,81 @@ fn empty_folder<F: Fs>(fs: &F, top: &Path) -> io::Result<()> {
             error.kind(),
             format!("{}: {error}", top.display()),
         )),
+    }
+}
+
+/// The bytes of the marker of the working copy `id` of the daemon whose folder is `node`.
+fn marker(id: &str, node: &Path) -> Vec<u8> {
+    let marker = serde_json::json!({
+        "schema": UNMOUNTED_SCHEMA,
+        "workspace": id,
+        "node": node,
+    });
+    format!("{marker}\n").into_bytes()
+}
+
+/// Writes `marker` in the folder `top`, under where its working copy is mounted, as
+/// `.urd/`[`UNMOUNTED_FILE`], durably; nothing if it holds it already.
+///
+/// # Errors
+///
+/// `NotFound` if `top` is missing: it is not made again. Or the system's.
+fn mark<F: Fs>(fs: &F, top: &Path, marker: &[u8]) -> io::Result<()> {
+    let dir = top.join(URD_DIR_NAME);
+    let path = dir.join(UNMOUNTED_FILE);
+    match fs.metadata(&path) {
+        Ok(found) if found.kind == EntryKind::File && found.len <= MARKER_LIMIT => {
+            let file = fs.open(&path, &OpenOptions::read_only())?;
+            let mut bytes = vec![0; usize::try_from(found.len).map_err(io::Error::other)?];
+            file.read_exact_at(&mut bytes, 0)?;
+            if bytes == marker {
+                return Ok(());
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs.metadata(top)?;
+    fs.create_dir_all(&dir)?;
+    let draft = dir.join(format!("{UNMOUNTED_FILE}.draft"));
+    // A draft a crash left goes first.
+    match fs.remove_file(&draft) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let file = fs.open(&draft, &OpenOptions::create_new())?;
+    file.write_all_at(marker, 0)?;
+    file.sync_data()?;
+    drop(file);
+    fs.rename(&draft, &path)?;
+    fs.sync_dir(&dir)?;
+    fs.sync_dir(top)
+}
+
+/// Removes the marker from the folder `top`, and `.urd` if nothing else is left in it;
+/// nothing if it is missing.
+fn unmark<F: Fs>(fs: &F, top: &Path) -> io::Result<()> {
+    let dir = top.join(URD_DIR_NAME);
+    for name in [UNMOUNTED_FILE.to_owned(), format!("{UNMOUNTED_FILE}.draft")] {
+        match fs.remove_file(&dir.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    match fs.remove_dir(&dir) {
+        Ok(()) => fs.sync_dir(top),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
