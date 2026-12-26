@@ -110,7 +110,8 @@ fn check_layout_with(params: Params, entries: &[(Name, Entry)]) {
         .unwrap();
     assert_eq!(read, entries);
     for (name, entry) in entries.iter().step_by(3) {
-        let found = lookup::<TreeMap, Name, _>(params, root, name, reader(&store)).unwrap();
+        let found =
+            lookup::<TreeMap, _>(params, root, name.as_str().as_bytes(), reader(&store)).unwrap();
         assert_eq!(found, Some(*entry));
     }
     let check = tree::check_layout_with(params, TreeId::from_hash(root), reader(&store));

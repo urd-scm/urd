@@ -263,6 +263,18 @@ pub(crate) fn read_text<'a>(
     Ok(reader.take_text(len)?)
 }
 
+/// A text string, checked as [`read_text`] checks it, as bytes.
+#[inline]
+pub(crate) fn read_text_bytes<'a>(
+    reader: &mut Reader<'a>,
+    what: &'static str,
+) -> Result<&'a [u8], ObjectError> {
+    let len = reader
+        .expect(major::TEXT)?
+        .ok_or(ObjectError::Malformed(what))?;
+    Ok(reader.take_text_bytes(len)?)
+}
+
 #[inline]
 pub(crate) fn read_hash(reader: &mut Reader<'_>, what: &'static str) -> Result<Hash, ObjectError> {
     let bytes = reader.bytes_32()?.ok_or(ObjectError::Malformed(what))?;
