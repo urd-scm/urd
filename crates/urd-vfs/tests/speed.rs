@@ -1,5 +1,6 @@
-//! What the core costs: a lookup and a getattr answered from memory, and the status of a
-//! workspace over a base of 100,000 files with 100 changed. Run by hand, built for release:
+//! What the core costs: a lookup and a getattr answered from memory, the status of a
+//! workspace over a base of 100,000 files with 100 changed, and a move of that base to one
+//! that differs in 100 files. Run by hand, built for release:
 //!
 //! ```text
 //! cargo test --release -p urd-vfs --test speed -- --ignored --nocapture --test-threads 1
@@ -7,8 +8,9 @@
 //!
 //! It prints each measure against its budget: a lookup or a getattr of an inode in memory,
 //! polled once as a backend polls it, within 2 µs; a status within 5 ms, once its files'
-//! hashes are known. It measures, and fails only if a call fails: timings on a shared
-//! machine vary too much for a verdict.
+//! hashes are known; a move within 5 ms with no file changed in the workspace, within
+//! 20 ms with 100 changed of which 10 are merged. It measures, and fails only if a call
+//! fails: timings on a shared machine vary too much for a verdict.
 
 #![allow(
     clippy::unwrap_used,
@@ -26,9 +28,10 @@ mod support;
 
 use std::time::Duration;
 
-use support::{BaseItem, Place, build_base, now, runtime};
+use support::{BaseItem, MemVfs, Place, build_base, now, runtime};
 use tokio::time::Instant;
-use urd_vfs::{MemSource, OpenFlags, Options, ROOT, RequestFs};
+use urd_types::id::TreeId;
+use urd_vfs::{MemSource, MoveLabels, OpenFlags, Options, ROOT, RequestFs};
 
 fn verdict(within: bool) -> &'static str {
     if within { "within" } else { "OVER" }
@@ -48,7 +51,7 @@ fn millis(duration: Duration) -> f64 {
 }
 
 /// A base of `dirs` directories of `files` files each, every file a few bytes of its own.
-fn wide_base(dirs: usize, files: usize) -> (MemSource, urd_types::id::TreeId) {
+fn wide_base(dirs: usize, files: usize) -> (MemSource, TreeId) {
     let source = MemSource::new();
     let mut items = Vec::with_capacity(dirs * files);
     for dir in 0..dirs {
@@ -228,6 +231,152 @@ fn status_over_a_hundred_thousand_files_with_a_hundred_changed_within_five_milli
             millis(at),
             millis(worst),
             verdict(at <= Duration::from_millis(5))
+        );
+    });
+    place.remove();
+}
+
+/// The lines of the file at `path` of a base: three lines, the last one changed in the
+/// other base if `changed`.
+fn lines(path: &str, changed: bool) -> Vec<u8> {
+    let last = if changed { "changed" } else { "last" };
+    format!("{path}\nmiddle\n{last}\n").into_bytes()
+}
+
+/// Two bases of `dirs` directories of `files` files each, that differ in one file of each
+/// directory; and the paths of those files.
+fn two_bases(dirs: usize, files: usize) -> (MemSource, TreeId, TreeId, Vec<String>) {
+    let source = MemSource::new();
+    let mut old = Vec::with_capacity(dirs * files);
+    let mut new = Vec::with_capacity(dirs * files);
+    let mut changed = Vec::new();
+    for dir in 0..dirs {
+        for file in 0..files {
+            let path = format!("dir{dir:03}/file{file:04}");
+            let differs = file == (dir * 7) % files;
+            if differs {
+                changed.push(path.clone());
+            }
+            let item = |changed| BaseItem::File {
+                exec: false,
+                data: lines(&path, changed),
+            };
+            old.push((path.clone(), item(false)));
+            new.push((path.clone(), item(differs)));
+        }
+    }
+    let (old, _) = build_base(&source, &old);
+    let (new, _) = build_base(&source, &new);
+    (source, old, new, changed)
+}
+
+async fn walk(vfs: &MemVfs, path: &str) -> u64 {
+    let mut ino = ROOT;
+    for name in path.split('/') {
+        ino = vfs.lookup(ino, name.as_bytes()).await.unwrap().attr.ino;
+    }
+    ino
+}
+
+/// Moves `vfs` back and forth between `old` and `new` `rounds` times, and gives the time
+/// of each move; checks that each merges `merged` files.
+async fn moves(
+    vfs: &MemVfs,
+    old: TreeId,
+    new: TreeId,
+    rounds: usize,
+    merged: usize,
+) -> Vec<Duration> {
+    let labels = MoveLabels::default();
+    let mut times = Vec::new();
+    for round in 0..rounds {
+        let to = if round % 2 == 0 { new } else { old };
+        let start = Instant::now();
+        let report = vfs.move_base(to, &labels).await.unwrap();
+        times.push(start.elapsed());
+        assert_eq!(report.merged.len(), merged);
+        assert_eq!(report.conflicts, []);
+        vfs.take_invalidations();
+    }
+    times
+}
+
+#[test]
+#[ignore = "a measure, run by hand in release"]
+fn a_move_over_a_hundred_thousand_files_differing_in_a_hundred_within_budget() {
+    const DIRS: usize = 100;
+    const FILES: usize = 1000;
+    const ROUNDS: usize = 9;
+    let (source, old, new, changed) = two_bases(DIRS, FILES);
+    let report = |what: &str, times: Vec<Duration>, budget: Duration| {
+        let worst = *times.iter().max().unwrap();
+        let at = median(times);
+        println!(
+            "{what}: {:.2} ms median, {:.2} ms worst of {ROUNDS} ({} {} ms)",
+            millis(at),
+            millis(worst),
+            verdict(at <= budget),
+            budget.as_millis()
+        );
+    };
+
+    // Nothing loaded: the roots compared, nothing below.
+    let place = Place::new("speed-move", source.clone(), old, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        report(
+            "move, nothing loaded",
+            moves(&vfs, old, new, ROUNDS, 0).await,
+            Duration::from_millis(5),
+        );
+    });
+    place.remove();
+
+    // Every directory listed and every file that differs looked up: each directory
+    // compared, each file's entry swapped.
+    let place = Place::new("speed-move", source.clone(), old, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        for path in &changed {
+            walk(&vfs, path).await;
+        }
+        report(
+            "move, the 100 paths loaded",
+            moves(&vfs, old, new, ROUNDS, 0).await,
+            Duration::from_millis(5),
+        );
+    });
+    place.remove();
+
+    // 100 files changed in the workspace, 10 of them among those that differ: merged,
+    // each to a file of its own, synced.
+    let place = Place::new("speed-move", source, old, Options::default());
+    runtime().block_on(async {
+        let vfs = place.open().await;
+        for path in &changed {
+            walk(&vfs, path).await;
+        }
+        let mut written = Vec::new();
+        for (k, path) in changed.iter().enumerate() {
+            let (dir, _) = path.split_once('/').unwrap();
+            // Ten files that differ; ninety that don't, beside them.
+            let target = if k < 10 {
+                path.clone()
+            } else {
+                format!("{dir}/file{:04}", (k * 7 + 1) % FILES)
+            };
+            let ino = walk(&vfs, &target).await;
+            let opened = vfs.open(ino, OpenFlags::read_write()).await.unwrap();
+            vfs.write(ino, opened.fh, 0, b"DIR").await.unwrap();
+            vfs.release(ino, opened.fh).await.unwrap();
+            written.push(ino);
+        }
+        assert_eq!(written.len(), 100);
+        vfs.sync().await.unwrap();
+        report(
+            "move, 100 files changed, 10 merged",
+            moves(&vfs, old, new, ROUNDS, 10).await,
+            Duration::from_millis(20),
         );
     });
     place.remove();
