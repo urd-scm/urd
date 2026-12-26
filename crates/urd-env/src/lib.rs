@@ -397,6 +397,53 @@ pub trait Fs: Clone + Send + Sync + 'static {
     /// If `from` is missing, `to` is a directory, or the system fails.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 
+    /// Makes `to` a file with the content of `from`, replacing a file there, and returns its
+    /// length. Where the file system can, the two share their blocks until either is
+    /// written (a clone, or reflink), which takes neither time nor room; elsewhere the bytes
+    /// are copied. Either way the copy is a file of its own: writing one leaves the other as
+    /// it was.
+    ///
+    /// The copy is durable as a file written is: its content after [`File::sync_data`] on
+    /// it, its name after [`Fs::sync_dir`]. A file made has the permissions that
+    /// [`Fs::open`] gives a new file; a file replaced keeps its own.
+    ///
+    /// # On each system
+    ///
+    /// - **Linux**: `FICLONE` on the two files, through the `rustix` crate, as `std` has no
+    ///   such call (Btrfs and XFS share blocks, among others); where the file system can't,
+    ///   a copy, which `std` makes with `copy_file_range`.
+    /// - **macOS, Windows**, the simulation and every other system: a copy, a piece at a
+    ///   time, through [`Fs::open`] and the positional calls of [`File`].
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::NotFound`] if nothing is at `from`, and then nothing is made at
+    /// `to`; an error if `from` is a directory, the directory of `to` is missing, or the
+    /// system fails, maybe once `to` was made or cut.
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<u64> {
+        let source = self.open(from, &OpenOptions::read_only())?;
+        let target = self.open(
+            to,
+            &OpenOptions {
+                truncate: true,
+                ..OpenOptions::create()
+            },
+        )?;
+        let len = source.len()?;
+        let mut buf = vec![0; usize::try_from(len.clamp(1, 1 << 20)).unwrap_or(1 << 20)];
+        let mut offset = 0;
+        loop {
+            let read = match source.read_at(&mut buf, offset) {
+                Ok(0) => return Ok(offset),
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            target.write_all_at(&buf[..read], offset)?;
+            offset += read as u64;
+        }
+    }
+
     /// Removes the file at `path`. A handle that is already open keeps working. A symbolic
     /// link at `path` is removed itself, not its target, also a link to a directory.
     ///

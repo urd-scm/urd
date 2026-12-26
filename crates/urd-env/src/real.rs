@@ -13,6 +13,8 @@
 //! - **Directories** are synced by opening them and syncing the handle on Unix. Windows has
 //!   no such call, and its file system journals directory changes itself, so there
 //!   [`Fs::sync_dir`] only checks that the directory exists.
+//! - **A copy** of a file shares its blocks with `FICLONE` on Linux, through the `rustix`
+//!   crate, where the file system can, and is a copy elsewhere (see [`Fs::copy_file`]).
 //! - **A whole file system** is synced with `syncfs` on Linux, through the `rustix` crate,
 //!   as `std` has no such call and the workspace allows no unsafe code to make it. Other
 //!   systems have none that any program may make: [`Fs::sync_fs`] is unsupported there.
@@ -475,6 +477,24 @@ impl Fs for RealFs {
         #[cfg(unix)]
         std::fs::File::open(path)?.sync_all()?;
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<u64> {
+        let source = self.open(from, &OpenOptions::read_only())?;
+        let target = self.open(
+            to,
+            &OpenOptions {
+                truncate: true,
+                ..OpenOptions::create()
+            },
+        )?;
+        // A file system that shares no blocks, or two file systems, refuse the clone, and
+        // leave `to` as it was, empty: then a copy, which reports the errors that count.
+        if rustix::fs::ioctl_ficlone(&target.file, &source.file).is_ok() {
+            return target.file.metadata().map(|metadata| metadata.len());
+        }
+        io::copy(&mut &source.file, &mut &target.file)
     }
 
     fn sync_fs(&self, path: &Path) -> io::Result<()> {
