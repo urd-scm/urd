@@ -588,13 +588,13 @@ thread_local! {
 /// The boundary hash `H(level, key)`: the first 8 bytes, read as a little-endian `u64`, of
 /// `blake3::derive_key("urd v1 shard boundary", level ‖ key)`.
 pub fn boundary_hash(level: u8, key: &[u8]) -> u64 {
-    #[cfg(test)]
-    BOUNDARY_HASHES.with(|count| count.set(count.get() + 1));
     // The key derived from the context is the same for every hash: it is derived once, and
     // each hash starts from it, which spares a compression of the context each time, and the
     // copy of a whole hasher. The hash is the one `blake3::derive_key` gives.
     static CONTEXT_KEY: LazyLock<ContextKey> =
         LazyLock::new(|| hazmat::hash_derive_key_context(BOUNDARY_CONTEXT));
+    #[cfg(test)]
+    BOUNDARY_HASHES.with(|count| count.set(count.get() + 1));
     let mut hasher = blake3::Hasher::new_from_context_key(&CONTEXT_KEY);
     // The level and the key in one piece, when they fit in a block: a key is most often a
     // name of a few dozen bytes.
