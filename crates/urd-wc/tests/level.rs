@@ -625,6 +625,58 @@ fn a_directory_whose_ignore_file_is_a_problem_is_judged_at_every_status() {
     assert_eq!(statuses[2].stats.level, 1, "{:?}", statuses[2].stats);
 }
 
+/// A directory recorded level that gains an ignore file that is a problem is judged again,
+/// even when the ignore files above leave that file out and nothing else in it changed: the
+/// status reports the problem, as a status with no cache does, and so does the one after.
+#[test]
+fn a_level_directory_that_gains_an_ignore_file_that_is_a_problem_is_judged_again() {
+    let mut machine = Machine::new(SimBuilder::new(15));
+    let (level, statuses, fresh) = machine.run(|env| async move {
+        let wc = sim_wc(env);
+        let files: [(&str, &[u8]); 2] = [(".urdignore", b"sub/.urdignore\n"), ("sub/a", b"a")];
+        for (path, bytes) in files {
+            wc.write(path, bytes);
+        }
+        wc.settle().await;
+        let base = Counted::new(support::base(
+            &files.map(|(path, bytes)| (path, file(bytes))),
+        ));
+        let mut cache = StatCache::new();
+        status(&wc, &base, &mut cache, true).await;
+        let level = status(&wc, &base, &mut cache, true).await.stats.level;
+        // Left out by the root's ignore file, and applying nothing, as it is not UTF-8.
+        wc.write("sub/.urdignore", b"\xff\xfe\n");
+        wc.settle().await;
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            statuses.push(status(&wc, &base, &mut cache, true).await);
+        }
+        let fresh = status_without_cache(&wc, &base.base).await;
+        (level, statuses, fresh)
+    });
+    // The root and `sub`, both recorded level before the ignore file is written.
+    assert_eq!(level, 2);
+    let problem = |status: &Status| -> Vec<(Option<RepoPath>, ProblemKind)> {
+        status
+            .problems
+            .iter()
+            .map(|problem| (problem.path(), problem.kind))
+            .collect()
+    };
+    let expected = vec![(Some(p("sub/.urdignore")), ProblemKind::IgnoreNotUtf8)];
+    assert_eq!(problem(&fresh), expected, "with no cache");
+    for (n, status) in statuses.iter().enumerate() {
+        assert_eq!(problem(status), expected, "status {n}");
+        assert!(
+            status.changes.is_empty(),
+            "status {n}: {:?}",
+            status.changes
+        );
+        // The root only: `sub` is judged.
+        assert_eq!(status.stats.level, 1, "status {n}: {:?}", status.stats);
+    }
+}
+
 /// The paths of the problems of `status`.
 fn problem_paths(status: &Status) -> Vec<String> {
     status
