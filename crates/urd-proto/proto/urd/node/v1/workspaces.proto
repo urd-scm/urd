@@ -1,0 +1,142 @@
+// The virtual working copies of a machine's daemon (`urd node`): folders it mounts, whose
+// files it serves from its cache, fetched as they are read, and whose changes it keeps in
+// its own folder.
+//
+// The daemon serves this service on the loopback, to its user alone: a call carries the
+// daemon's secret, as every call to the daemon does, and names no server. The calls go to
+// the path `/~node/urd.node.v1.Workspaces/<Method>` of the daemon.
+//
+// A working copy is named by its id, which the daemon gives when it mounts it, or by the
+// folder it is mounted at.
+
+syntax = "proto3";
+
+package urd.node.v1;
+
+// The virtual working copies of the daemon.
+service Workspaces {
+  // Mounts a new working copy of a repository at a folder, empty or missing, on a
+  // changeset: nothing is fetched but the top of its tree.
+  rpc Mount(MountRequest) returns (MountResponse);
+  // Unmounts a working copy and forgets it, with its changes: refused while it has
+  // changes, unless they are discarded.
+  rpc Unmount(UnmountRequest) returns (UnmountResponse);
+  // The files of a working copy that differ from its changeset's, or those that changed
+  // since a token of an earlier answer.
+  rpc Status(StatusRequest) returns (StatusResponse);
+  // Every working copy of the daemon, mounted or not.
+  rpc List(ListRequest) returns (ListResponse);
+}
+
+// A working copy of the daemon.
+message Workspace {
+  // Its id, which the daemon gave it.
+  string id = 1;
+  // The folder it is mounted at, absolute.
+  string top = 2;
+  // The repository it is of, as a URL.
+  string url = 3;
+  // The changeset it is on: 32 bytes.
+  bytes changeset = 4;
+  // The root tree of that changeset: 32 bytes.
+  bytes root_tree = 5;
+  // What it follows, as the clone named it: a workspace of the repository, or a ref.
+  string follows = 6;
+  // Whether it is mounted now.
+  bool mounted = 7;
+  // Why it is not, if it is not.
+  string error = 8;
+  // The folders it leaves out, those of the regions its user doesn't read.
+  repeated string hidden = 9;
+}
+
+message MountRequest {
+  // The repository, as a URL, such as `https://host/mono`.
+  string url = 1;
+  // The token the daemon fetches with, kept with the working copy; empty for none.
+  string token = 2;
+  // The folder to mount at, absolute: empty or missing.
+  string top = 3;
+  // The changeset: 32 bytes.
+  bytes changeset = 4;
+  // Its root tree: 32 bytes.
+  bytes root_tree = 5;
+  // What the working copy follows.
+  string follows = 6;
+  // The folders to leave out: those of the regions the user doesn't read.
+  repeated string hidden = 7;
+  // The regions whose contents the user reads, by id.
+  repeated string regions = 8;
+}
+
+message MountResponse {
+  // The working copy, mounted.
+  Workspace workspace = 1;
+}
+
+message UnmountRequest {
+  // The working copy's id; or empty, and `top` names it.
+  string workspace = 1;
+  // The folder it is mounted at, if `workspace` is empty.
+  string top = 2;
+  // Whether its changes are discarded: else a working copy with changes is not unmounted.
+  bool discard = 3;
+}
+
+message UnmountResponse {
+  // Whether a program still used the folder: it is then unmounted once the last one lets
+  // go of it.
+  bool lazily = 1;
+}
+
+message StatusRequest {
+  // The working copy's id.
+  string workspace = 1;
+  // A token of an earlier answer: only the files that changed since are given. Empty for
+  // every file that differs.
+  string since = 2;
+}
+
+// What a file is.
+enum FileKind {
+  FILE_KIND_UNSPECIFIED = 0;
+  FILE_KIND_REGULAR = 1;
+  FILE_KIND_EXECUTABLE = 2;
+  FILE_KIND_SYMLINK = 3;
+}
+
+// A file as a status sees it.
+message FileState {
+  FileKind kind = 1;
+  // Its content's id: 32 bytes. A link's content is its target.
+  bytes content = 2;
+  // Its size in bytes.
+  uint64 size = 3;
+}
+
+// A path whose file differs.
+message Change {
+  string path = 1;
+  // The changeset's file there, if any.
+  FileState before = 2;
+  // The working copy's file there, if any.
+  FileState after = 3;
+}
+
+message StatusResponse {
+  // Each path whose file differs, in the order of the paths.
+  repeated Change changes = 1;
+  // The token of this answer, for a later call's `since`.
+  string token = 2;
+  // With `since`: whether the daemon knew every change since the token. When not,
+  // `changes` holds every file that differs.
+  bool complete = 3;
+  // The working copy.
+  Workspace workspace = 4;
+}
+
+message ListRequest {}
+
+message ListResponse {
+  repeated Workspace workspaces = 1;
+}
