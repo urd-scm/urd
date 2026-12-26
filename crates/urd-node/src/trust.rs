@@ -130,6 +130,23 @@ mod tests {
         assert!(!trust.trusted("mono", Namespace::PUBLIC, None));
     }
 
+    #[test]
+    fn a_refusal_forgets_the_token_for_its_repository_alone() {
+        let trust = Trust::new(Duration::from_secs(300));
+        let token: Token = "Ei8KBGFkYQ".parse().unwrap_or_else(|_| unreachable());
+        let (one, other) = (key(Some(&token)), key(None));
+        let public = Namespace::PUBLIC;
+        for (repo, token) in [("mono", one), ("mono", other), ("web", one), ("web", other)] {
+            trust.accept(repo, public, token);
+        }
+        trust.refuse("mono", one);
+        assert!(!trust.trusted("mono", public, one));
+        // The same token for another repository, and another token for the same one, stay.
+        assert!(trust.trusted("web", public, one));
+        assert!(trust.trusted("mono", public, other));
+        assert!(trust.trusted("web", public, other));
+    }
+
     #[tokio::test]
     async fn the_oldest_go_first_past_the_bound() {
         let trust = Trust::new(Duration::from_secs(300));
