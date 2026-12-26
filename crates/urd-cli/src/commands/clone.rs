@@ -20,7 +20,7 @@
 //!
 //! **Virtual**: without `--materialized`, on Linux, the daemon of the machine (`urd node`)
 //! mounts the working copy at the directory, at the head of what it follows (see
-//! [`mounted`](crate::mounted)): it fetches nothing but the top of the head's tree, the rest
+//! [`mounted`]): it fetches nothing but the top of the head's tree, the rest
 //! as it is read, into its one cache; the folders of the regions the user doesn't read are
 //! left out. It keeps the token it fetches with, and the changes, in its folder, and mounts
 //! the working copy again when it starts. Without a daemon it is `no-daemon`; elsewhere than
