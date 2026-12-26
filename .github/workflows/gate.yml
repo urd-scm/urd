@@ -76,6 +76,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: mutants-${{ matrix.slice.package }}
+      # fusermount3, so that the tests that mount a filesystem run, as in CI, rather than
+      # skip: else every mutant only they would catch is missed.
+      - name: Install fuse3
+        run: sudo apt-get update && sudo apt-get install -y fuse3
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants@${{ env.CARGO_MUTANTS_VERSION }}
