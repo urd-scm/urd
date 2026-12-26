@@ -1,6 +1,7 @@
 //! Repositories inside others: `init` makes one anywhere, the outer status reports it as a
 //! problem until an ignore line leaves it out, the outer commit refuses it meanwhile, and
-//! each repository's commands work in it.
+//! each repository's commands work in it; in a virtual working copy inside another, which
+//! is not mounted, they refuse, and leave the outer alone.
 
 #![allow(
     clippy::unwrap_used,
@@ -10,9 +11,10 @@
 
 mod support;
 
+use std::ffi::OsString;
 use std::path::Path;
 
-use support::{Ran, identity, in_sim, mkdir, no_vars, shown, urd, write};
+use support::{Ran, identity, in_sim, mkdir, no_vars, shown, snapshot, urd, write};
 use urd_cli::Exit;
 
 /// The document of a status of no change, whose head is unknown here, and whose problems
@@ -124,5 +126,77 @@ fn with_git_s_rules_a_git_checkout_inside_is_a_repository_too() {
         let ran = urd(&env, w, &no_vars(), &["status", "--json"]).await;
         assert_eq!(problems_of(&ran), serde_json::json!([]));
         assert_eq!(changed(&ran), [".gitignore"]);
+    });
+}
+
+/// What the daemon whose folder is `/node` leaves in the folder of the working copy
+/// `0123456789abcdef`, under its mount.
+const MARKER: &str =
+    r#"{"schema":"urd.unmounted.v1","workspace":"0123456789abcdef","node":"/node"}"#;
+
+#[test]
+fn in_a_virtual_working_copy_inside_another_that_is_not_mounted_commands_refuse() {
+    in_sim(|env| async move {
+        let (w, v) = (Path::new("/w"), Path::new("/w/v"));
+        mkdir(&env, w).await;
+        assert_eq!(urd(&env, w, &no_vars(), &["init"]).await.exit, Exit::Ok);
+        write(&env, &w.join("a"), b"a").await;
+        write(&env, &v.join(".urd").join("unmounted"), MARKER.as_bytes()).await;
+        mkdir(&env, &v.join("made-meanwhile")).await;
+        let mut vars = identity();
+        vars.insert("URD_NODE_DIR".to_owned(), OsString::from("/node"));
+        let before = snapshot(&env, w).await;
+
+        // From its top and below, each command that needs the working copy refuses.
+        let lines: [&[&str]; 5] = [
+            &["status", "--json"],
+            &["diff", "--json"],
+            &["log", "--json"],
+            &["ls", "--json"],
+            &["commit", "-m", "not here", "--json"],
+        ];
+        for cwd in [v.to_path_buf(), v.join("made-meanwhile")] {
+            for line in lines {
+                let ran = urd(&env, &cwd, &vars, line).await;
+                assert_eq!(ran.exit, Exit::Error, "{line:?}: {ran:?}");
+                let failure: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+                assert_eq!(failure["schema"], "urd.error.v1", "{ran:?}");
+                assert_eq!(failure["code"], "not-mounted", "{ran:?}");
+                assert_eq!(
+                    failure["details"],
+                    serde_json::json!({"top": "/w/v", "dir": "/node", "error": null}),
+                    "{ran:?}"
+                );
+            }
+        }
+        // A person is told what it is, and how to bring it back.
+        let ran = urd(&env, v, &vars, &["status"]).await;
+        assert_eq!(ran.exit, Exit::Error, "{ran:?}");
+        assert_eq!(ran.out, "");
+        assert!(
+            ran.err.contains("/w/v is a virtual working copy"),
+            "{ran:?}"
+        );
+        assert!(ran.err.contains("not mounted"), "{ran:?}");
+        assert!(ran.err.contains("`urd node`"), "{ran:?}");
+        // The outer is as it was.
+        assert_eq!(snapshot(&env, w).await, before);
+
+        // The commands of the daemon work there; `urd unmount` asks the daemon that the
+        // marker names.
+        let ran = urd(&env, v, &vars, &["node", "status", "--json"]).await;
+        assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+        let ran = urd(&env, v, &vars, &["unmount", "--json"]).await;
+        assert_eq!(ran.exit, Exit::Error, "{ran:?}");
+        let failure: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+        assert_eq!(failure["code"], "no-daemon", "{ran:?}");
+        assert_eq!(failure["details"]["dir"], "/node", "{ran:?}");
+
+        // A marker that is not one a daemon writes is refused, as unreadable.
+        let other = br#"{"schema":"urd.other.v1","workspace":"x","node":"/node"}"#;
+        write(&env, &v.join(".urd").join("unmounted"), other).await;
+        let ran = urd(&env, v, &vars, &["status", "--json"]).await;
+        let failure: serde_json::Value = serde_json::from_str(&ran.out).unwrap();
+        assert_eq!(failure["code"], "io", "{ran:?}");
     });
 }

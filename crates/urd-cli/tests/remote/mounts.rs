@@ -3,7 +3,8 @@
 //! cache; its status is the status of a materialized clone with the same changes, also since
 //! an earlier one; the commands that don't work in one yet refuse; a region the user doesn't
 //! read is left out; a crash of the daemon leaves a dead mount that its next start mounts
-//! again with its changes; and an unmount leaves nothing mounted.
+//! again with its changes; one that is not mounted refuses, rather than leave the commands
+//! to a working copy around it; and an unmount leaves nothing mounted, and the folder empty.
 //!
 //! They mount through the kernel without privileges, so they need `/dev/fuse` and
 //! `fusermount3`: they are skipped without, and fail instead with
@@ -38,7 +39,7 @@ use urd_node::NodeOptions;
 use crate::common::{ok, person, urd, urd_in};
 use crate::node::{Daemon, published, with};
 use crate::server::{Running, token_of};
-use crate::support::{Ran, mkdir, write};
+use crate::support::{Ran, mkdir, snapshot, write};
 
 /// A person's variables.
 pub(crate) type Vars = BTreeMap<String, OsString>;
@@ -207,6 +208,54 @@ pub(crate) async fn workspace_of(top: &Path) -> String {
     let mount = doc(&text);
     assert_eq!(mount["schema"], "urd.mount.v1", "{text}");
     mount["workspace"].as_str().unwrap().to_owned()
+}
+
+/// What the daemon of the folder `node` says of the working copy it keeps at `top`, once it
+/// mounted again those it keeps.
+pub(crate) async fn kept_at(
+    env: &RealEnv,
+    node: &Path,
+    top: &Path,
+) -> urd_proto::node::v1::Workspace {
+    let found = urd_node::find(env, node).await.unwrap().unwrap();
+    // Answered once the daemon mounted again what it keeps.
+    let listed = urd_node::control(env, &found)
+        .unwrap()
+        .list()
+        .await
+        .unwrap();
+    listed
+        .into_iter()
+        .find(|workspace| Path::new(&workspace.top) == top)
+        .unwrap_or_else(|| panic!("the daemon keeps no working copy at {}", top.display()))
+}
+
+/// Waits until the daemon of the folder `node`, just started, mounted again the working
+/// copies it keeps, and checks that `top` is one of them, mounted: a command in a folder
+/// that is not would look for a working copy in the folders above it.
+pub(crate) async fn up(env: &RealEnv, node: &Path, top: &Path) {
+    let kept = kept_at(env, node, top).await;
+    assert!(
+        kept.mounted,
+        "{} did not mount: {}",
+        top.display(),
+        kept.error
+    );
+    assert!(is_mounted(top), "{} is not mounted", top.display());
+}
+
+/// The names in the folder `dir`, sorted.
+pub(crate) async fn names_in(dir: &Path) -> Vec<String> {
+    let dir = dir.to_path_buf();
+    let mut names: Vec<String> = blocking(move || {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    })
+    .await;
+    names.sort();
+    names
 }
 
 /// The changes of the document of a status, without what can differ between a virtual
@@ -585,6 +634,151 @@ fn a_crash_of_the_daemon_leaves_a_dead_mount_that_its_next_start_mounts_again_wi
         ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
         assert!(!is_mounted(&top));
         drop(daemon);
+    });
+}
+
+#[test]
+fn a_virtual_working_copy_that_is_not_mounted_refuses_and_leaves_the_working_copy_around_it() {
+    on_mounts("unmounted", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 12).await;
+        let node = root.join("node");
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let url = server.url();
+        // A materialized working copy of the test's own around the virtual one: a command
+        // that looks above the virtual one finds it, and goes no higher.
+        let outer = root.join("outer");
+        ok(
+            &env,
+            &root,
+            &vars,
+            &["clone", &url, "outer", "--materialized"],
+        )
+        .await;
+        let daemon = mounting(&env, &node).await;
+        ok(&env, &outer, &vars, &["clone", &url, "v"]).await;
+        let v = outer.join("v");
+        assert!(is_mounted(&v));
+        let id = workspace_of(&v).await;
+        // The mount shows its own `.urd`, and nothing of what is under it.
+        assert_eq!(names_in(&v.join(".urd")).await, ["mount"]);
+        // The working copy around it holds a change, and sees the virtual one as a
+        // repository of its own.
+        write(&env, &outer.join("dir1").join("file1.txt"), b"outer's\n").await;
+        let around = doc(&ok(&env, &outer, &vars, &["status", "--json"]).await);
+        assert_eq!(around["problems"][0]["path"], "v", "{around}");
+
+        // Its daemon stopped, the folder is not mounted: each command there refuses, and
+        // says how to bring it back.
+        daemon.stop().await;
+        assert!(!is_mounted(&v));
+        let before = snapshot(&env, &outer).await;
+        let lines: [&[&str]; 4] = [
+            &["status", "--json"],
+            &["diff", "--json"],
+            &["log", "--json"],
+            &["commit", "-m", "not here", "--json"],
+        ];
+        for line in lines {
+            let ran = urd(&env, &v, &vars, line).await;
+            let failure = failed(&ran, "not-mounted", Exit::Error);
+            let details = &failure["details"];
+            assert_eq!(details["top"], v.display().to_string(), "{failure}");
+            assert_eq!(details["dir"], node.display().to_string(), "{failure}");
+            assert_eq!(details["error"], Value::Null, "{failure}");
+        }
+        let ran = urd(&env, &v, &vars, &["status"]).await;
+        assert_eq!(ran.exit, Exit::Error, "{ran:?}");
+        assert!(ran.err.contains("`urd node`"), "{ran:?}");
+        // The working copy around it is as it was, its repository too, and sees the same.
+        assert_eq!(snapshot(&env, &outer).await, before);
+        let unmounted = doc(&ok(&env, &outer, &vars, &["status", "--json"]).await);
+        assert_eq!(unmounted, around);
+        // What refused is a marker under the mount, which names the working copy.
+        let marker = doc(&fs::read_to_string(v.join(".urd").join("unmounted")).unwrap());
+        assert_eq!(marker["schema"], "urd.unmounted.v1", "{marker}");
+        assert_eq!(marker["workspace"], id.as_str(), "{marker}");
+        assert_eq!(marker["node"], node.display().to_string(), "{marker}");
+
+        // Once its daemon mounted it again, they work.
+        let daemon = mounting(&env, &node).await;
+        up(&env, &node, &v).await;
+        assert_eq!(names_in(&v.join(".urd")).await, ["mount"]);
+        let status = doc(&ok(&env, &v, &vars, &["status", "--json"]).await);
+        assert_eq!(status["changes"], Value::Array(Vec::new()), "{status}");
+        let at = v.join("dir2").join("file2.txt");
+        blocking(move || fs::write(at, b"v's\n").unwrap()).await;
+        let diff = doc(&ok(&env, &v, &vars, &["diff", "--json"]).await);
+        assert_eq!(diff["changes"].as_array().unwrap().len(), 1, "{diff}");
+        let made = doc(&ok(&env, &v, &vars, &["commit", "-m", "in v", "--json"]).await);
+        assert_eq!(made["schema"], "urd.commit.v1", "{made}");
+        let around = doc(&ok(&env, &outer, &vars, &["status", "--json"]).await);
+        assert_eq!(around["changes"].as_array().unwrap().len(), 1, "{around}");
+        assert_eq!(around["changes"][0]["path"], "dir1/file1.txt", "{around}");
+
+        // One its daemon keeps and could not mount: the failure says why, and `urd unmount`
+        // in it, which can't read its changes, ends it with `--discard` only.
+        daemon.stop().await;
+        let record = node.join("workspaces").join(&id).join("record.json");
+        let mut kept: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        kept["root_tree"] = Value::from("no id");
+        fs::write(&record, serde_json::to_vec_pretty(&kept).unwrap()).unwrap();
+        let daemon = mounting(&env, &node).await;
+        let said = kept_at(&env, &node, &v).await;
+        assert!(!said.mounted, "{said:?}");
+        assert!(!is_mounted(&v));
+        let ran = urd(&env, &v, &vars, &["status", "--json"]).await;
+        let failure = failed(&ran, "not-mounted", Exit::Error);
+        let error = failure["details"]["error"].as_str().unwrap();
+        assert!(error.contains("root tree"), "{failure}");
+        let ran = urd(&env, &v, &vars, &["unmount", "--json"]).await;
+        failed(&ran, "not-mounted", Exit::Error);
+        let unmounted = doc(&ok(&env, &v, &vars, &["unmount", "--discard", "--json"]).await);
+        assert_eq!(unmounted["workspace"], id.as_str(), "{unmounted}");
+        // Forgotten, it leaves the folder empty, as an unmount does.
+        assert_eq!(names_in(&v).await, Vec::<String>::new());
+        daemon.stop().await;
+    });
+}
+
+#[test]
+fn an_unmount_leaves_the_folder_empty_and_a_marker_no_daemon_keeps_is_cleared() {
+    on_mounts("forgotten", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 3).await;
+        let node = root.join("node");
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let url = server.url();
+        let outer = root.join("outer");
+        ok(
+            &env,
+            &root,
+            &vars,
+            &["clone", &url, "outer", "--materialized"],
+        )
+        .await;
+        let daemon = mounting(&env, &node).await;
+        for dir in ["v", "w"] {
+            ok(&env, &outer, &vars, &["clone", &url, dir]).await;
+        }
+        let (v, w) = (outer.join("v"), outer.join("w"));
+        // An unmount without changes takes the marker with the working copy.
+        ok(&env, &outer, &vars, &["unmount", "v"]).await;
+        assert!(!is_mounted(&v));
+        assert_eq!(names_in(&v).await, Vec::<String>::new());
+
+        // A daemon whose folder was emptied keeps no working copy: the marker left under
+        // the mount refuses, says so, and `urd unmount` clears it.
+        daemon.stop().await;
+        fs::remove_dir_all(node.join("workspaces")).unwrap();
+        let daemon = mounting(&env, &node).await;
+        let ran = urd(&env, &w, &vars, &["status", "--json"]).await;
+        let failure = failed(&ran, "not-mounted", Exit::Error);
+        assert!(failure["details"]["error"].is_string(), "{failure}");
+        let unmounted = doc(&ok(&env, &outer, &vars, &["unmount", "w", "--json"]).await);
+        assert_eq!(unmounted["schema"], "urd.unmount.v1", "{unmounted}");
+        assert_eq!(names_in(&w).await, Vec::<String>::new());
+        daemon.stop().await;
     });
 }
 

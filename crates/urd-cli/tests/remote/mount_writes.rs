@@ -34,7 +34,7 @@ use urd_env::{Boot, Env, RealEnv};
 use crate::common::{ok, person, urd};
 use crate::mounts::{
     Process, SPEED_CHANGED, SPEED_FILES, SPEED_FOLDERS, Vars, blocking, change, changes, doc,
-    failed, is_mounted, mounting, on_mounts, speed_tree, spread, timed, workspace_of,
+    failed, is_mounted, mounting, on_mounts, speed_tree, spread, timed, up, workspace_of,
 };
 use crate::node::{published, with};
 use crate::server::Running;
@@ -106,30 +106,6 @@ fn paths(status: &Value) -> Vec<String> {
 async fn status(env: &RealEnv, top: &Path, vars: &Vars) -> Value {
     assert!(is_mounted(top), "{} is not mounted", top.display());
     doc(&ok(env, top, vars, &["status", "--json"]).await)
-}
-
-/// Waits until the daemon of the folder `node`, just started, mounted again the working
-/// copies it keeps, and checks that `top` is one of them, mounted: a command in a folder
-/// that is not would look for a working copy in the folders above it.
-async fn up(env: &RealEnv, node: &Path, top: &Path) {
-    let found = urd_node::find(env, node).await.unwrap().unwrap();
-    // Answered once the daemon mounted again what it keeps.
-    let listed = urd_node::control(env, &found)
-        .unwrap()
-        .list()
-        .await
-        .unwrap();
-    let kept = listed
-        .iter()
-        .find(|workspace| Path::new(&workspace.top) == top)
-        .unwrap_or_else(|| panic!("the daemon keeps no working copy at {}", top.display()));
-    assert!(
-        kept.mounted,
-        "{} did not mount: {}",
-        top.display(),
-        kept.error
-    );
-    assert!(is_mounted(top), "{} is not mounted", top.display());
 }
 
 /// The bytes of the file at `path`, read through the kernel.
