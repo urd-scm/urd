@@ -1,0 +1,283 @@
+//! What the mount tests share: whether mounts can be made here, one mount test at a time,
+//! scratch folders, bases built in memory, and workspaces served at a folder.
+
+#![allow(dead_code, reason = "each test uses part of the helpers")]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use urd_env::{Env, RealEnv};
+use urd_meta::MemMeta;
+use urd_node::mount::{ServeOptions, Served};
+use urd_types::changeset::FileKind;
+use urd_types::id::TreeId;
+use urd_types::path::Name;
+use urd_types::tree::{Entry, Tree};
+use urd_vfs::{FileCache, MemSource, Options, StoreOverlay, Vfs};
+
+/// Whether mounts can be made here: skips (printing why) or fails, as
+/// `URD_FUSE_MOUNT_TESTS=required` asks (as in CI).
+pub(crate) fn can_mount() -> bool {
+    let missing = if !Path::new("/dev/fuse").exists() {
+        Some("there is no /dev/fuse")
+    } else if Command::new("fusermount3").arg("-V").output().is_err() {
+        Some("fusermount3 is not installed (package fuse3)")
+    } else {
+        None
+    };
+    let Some(missing) = missing else {
+        return true;
+    };
+    assert!(
+        std::env::var_os("URD_FUSE_MOUNT_TESTS").is_none_or(|v| v != "required"),
+        "mount tests are required, but {missing}"
+    );
+    eprintln!("skipped: {missing}");
+    false
+}
+
+/// Held by each test that mounts: one at a time, as a process another test starts while
+/// one holds files open in its mount would hold them too, until it execs, and keep that
+/// mount busy.
+pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static MOUNTS: Mutex<()> = Mutex::new(());
+    MOUNTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A new, empty folder under the build's folder for tests, removed when dropped.
+pub(crate) struct Scratch(pub(crate) PathBuf);
+
+impl Scratch {
+    pub(crate) fn new(what: &str) -> Self {
+        let env = RealEnv::new();
+        let mut name = format!("urd-mount-{what}-");
+        for byte in &env.random_u64().unwrap().to_le_bytes()[..5] {
+            write!(name, "{byte:02x}").unwrap();
+        }
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // A mount left in it, by a test that failed, goes first.
+        for line in fs::read_to_string("/proc/self/mountinfo")
+            .unwrap_or_default()
+            .lines()
+        {
+            if let Some(point) = line.split(' ').nth(4)
+                && Path::new(point).starts_with(&self.0)
+            {
+                let _ = Command::new("fusermount3")
+                    .args(["-u", "-z", "--", point])
+                    .output();
+            }
+        }
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether something is mounted at `point`, as `/proc/self/mountinfo` says.
+pub(crate) fn mounted_at(point: &Path) -> bool {
+    let info = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let point = point.to_str().unwrap();
+    info.lines()
+        .any(|line| line.split(' ').nth(4) == Some(point))
+}
+
+/// What a base holds at a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BaseItem {
+    /// A file, executable or not, and its bytes.
+    File { exec: bool, data: Vec<u8> },
+    /// A link and its target.
+    Link(Vec<u8>),
+    /// A directory.
+    Dir,
+}
+
+/// Keeps of `items` those that make a tree (a path for each, `/` between names): the
+/// directories above an item are made as needed, an item under a file is left out, and a
+/// file where a directory is, too.
+pub(crate) fn kept(items: &[(String, BaseItem)]) -> BTreeMap<String, BaseItem> {
+    let mut kept: BTreeMap<String, BaseItem> = BTreeMap::new();
+    'items: for (path, item) in items {
+        let names: Vec<&str> = path.split('/').collect();
+        for depth in 1..names.len() {
+            let above = names[..depth].join("/");
+            match kept.get(&above) {
+                Some(BaseItem::Dir) | None => {}
+                Some(_) => continue 'items,
+            }
+        }
+        if kept.contains_key(path) {
+            continue;
+        }
+        let below = format!("{path}/");
+        let has_below = kept
+            .range(below.clone()..)
+            .next()
+            .is_some_and(|(p, _)| p.starts_with(&below));
+        if *item != BaseItem::Dir && has_below {
+            continue;
+        }
+        for depth in 1..names.len() {
+            kept.insert(names[..depth].join("/"), BaseItem::Dir);
+        }
+        kept.insert(path.clone(), item.clone());
+    }
+    kept
+}
+
+/// Builds the tree of `kept` into `source`.
+pub(crate) fn build(source: &MemSource, kept: &BTreeMap<String, BaseItem>) -> TreeId {
+    build_dir(source, kept, "").0
+}
+
+fn build_dir(
+    source: &MemSource,
+    kept: &BTreeMap<String, BaseItem>,
+    dir: &str,
+) -> (TreeId, urd_types::tree::Rollup) {
+    let mut tree = Tree::default();
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    for (path, item) in kept.range(prefix.clone()..) {
+        let Some(rest) = path.strip_prefix(&prefix) else {
+            break;
+        };
+        if rest.contains('/') {
+            continue;
+        }
+        let name = Name::new(rest).unwrap();
+        let entry = match item {
+            BaseItem::File { exec, data } => Entry::File {
+                content: source.put_content(data),
+                size: data.len() as u64,
+                kind: if *exec {
+                    FileKind::Executable
+                } else {
+                    FileKind::Regular
+                },
+            },
+            BaseItem::Link(target) => Entry::File {
+                content: source.put_content(target),
+                size: target.len() as u64,
+                kind: FileKind::Symlink,
+            },
+            BaseItem::Dir => {
+                let (sub, rollup) = build_dir(source, kept, path);
+                Entry::Dir { tree: sub, rollup }
+            }
+        };
+        tree.entries.insert(name, entry);
+    }
+    let rollup = tree.rollup();
+    (tree.build(|object| source.put_node(object)), rollup)
+}
+
+/// Writes the items of `kept` in the folder `top`, as a materialized working copy holds
+/// them: files with the modes a workspace shows (0644, or 0755 for an executable),
+/// directories 0755.
+pub(crate) fn materialize(top: &Path, kept: &BTreeMap<String, BaseItem>) {
+    fs::create_dir_all(top).unwrap();
+    for (path, item) in kept {
+        let at = top.join(path);
+        match item {
+            BaseItem::Dir => {
+                fs::create_dir_all(&at).unwrap();
+                fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            BaseItem::File { exec, data } => {
+                fs::write(&at, data).unwrap();
+                let mode = if *exec { 0o755 } else { 0o644 };
+                fs::set_permissions(&at, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            BaseItem::Link(target) => {
+                use std::os::unix::ffi::OsStrExt;
+                std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), &at).unwrap();
+            }
+        }
+    }
+}
+
+/// A workspace on the real disk, its state in memory.
+pub(crate) type MemVfs = Vfs<RealEnv, MemSource, StoreOverlay<RealEnv, MemMeta>>;
+
+/// Where a workspace lives, to open it again: its folder, the store of its state, its
+/// source and its base.
+#[derive(Clone)]
+pub(crate) struct Place {
+    pub(crate) env: RealEnv,
+    pub(crate) dir: PathBuf,
+    pub(crate) meta: MemMeta,
+    pub(crate) source: MemSource,
+    pub(crate) base: TreeId,
+}
+
+impl Place {
+    pub(crate) fn new(dir: &Path, source: MemSource, base: TreeId) -> Self {
+        Self {
+            env: RealEnv::new(),
+            dir: dir.to_path_buf(),
+            meta: MemMeta::new(),
+            source,
+            base,
+        }
+    }
+
+    /// Opens the workspace: new the first time, as its state left it after.
+    pub(crate) async fn open(&self) -> MemVfs {
+        let overlay = StoreOverlay::new(self.env.clone(), &self.dir.join("ws"), self.meta.clone())
+            .await
+            .unwrap();
+        let cache = FileCache::open(self.env.clone(), &self.dir.join("cache"))
+            .await
+            .unwrap();
+        Vfs::open(
+            self.env.clone(),
+            self.source.clone(),
+            overlay,
+            cache,
+            self.base,
+            Options::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Opens the workspace and serves it at `top` with `options`.
+    pub(crate) async fn serve(
+        &self,
+        top: &Path,
+        options: ServeOptions,
+    ) -> Served<RealEnv, MemSource, StoreOverlay<RealEnv, MemMeta>> {
+        fs::create_dir_all(top).unwrap();
+        let vfs = Arc::new(self.open().await);
+        Served::new(&self.env, vfs, top, options).await.unwrap()
+    }
+}
+
+/// A runtime of two threads, which serves the calls that wait while the test's thread
+/// makes calls into the mount.
+pub(crate) fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}

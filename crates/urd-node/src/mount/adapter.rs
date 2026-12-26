@@ -1,0 +1,1213 @@
+//! The adapter: FUSE's requests ([`urd_fuse::Filesystem`]) answered by a workspace's core
+//! ([`urd_vfs::RequestFs`]).
+//!
+//! # Inline first
+//!
+//! Each request becomes a call of the core, polled once, on the worker thread that read it,
+//! with a waker that does nothing: a call that needs nothing fetched completes on that poll,
+//! and is answered at once (the fast path: a lookup, a `getattr`, a read of a file whose
+//! content is cached). A call that waits for a fetch, or for the disk, is handed to the
+//! daemon's runtime as it is, and answered from there once it completes. The worker reads
+//! the next request meanwhile.
+//!
+//! # References
+//!
+//! The core counts a lookup for each entry it gives by name. The kernel holds one only if it
+//! took the answer ([`Delivery::Delivered`]): for an answer it didn't take, the adapter gives
+//! the lookups back at once, and FORGET gives back the others.
+//!
+//! # What the kernel keeps
+//!
+//! An entry or attributes of an inode that holds no change are the base's, which never
+//! change under a mount: the kernel keeps them [`LONG_TTL`]. Those of a changed inode it
+//! keeps [`SHORT_TTL`]. What a change the kernel didn't make leaves stale, the core names
+//! ([`Vfs::take_invalidations`]): [`Invalidator::send`] tells the kernel to drop each.
+//!
+//! # What the mount adds
+//!
+//! - `.` and `..` in each listing.
+//! - At the top, `.urd`, a read-only folder that holds one file, `mount`, which tells the
+//!   command line which workspace of which daemon the mount is. It hides any entry of that
+//!   name in the base, as a working copy's own folder does.
+//! - The folders of the regions the user doesn't read are left out: not listed, not found,
+//!   and no entry may be outcome in their place.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::future::Future;
+use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rustix::fs::OFlags;
+use tokio::runtime::Handle;
+use urd_env::{Env, FileOf};
+use urd_fuse::reply::{
+    Attr as FuseAttr, Delivery, Entry as FuseEntry, FileType, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite,
+    Statfs,
+};
+use urd_fuse::request::{
+    Create, Flush, Forgets, Fsync, Mkdir, Mknod, Open, Read, Release, Rename, SetAttr as FuseSet,
+    TimeOrNow, Timestamp, Write,
+};
+use urd_fuse::{Connection, Context, Errno as FuseErrno, Filesystem};
+use urd_vfs::{
+    Attr, DirEntry, Entry, Errno, Invalidation, Kind, OpenFlags, Opened, Overlay, ROOT,
+    RenameFlags, RequestFs, SetAttr, Source, TimeSet, Vfs,
+};
+
+/// How long the kernel keeps the entry and the attributes of an inode that holds no
+/// change: the base's never change under a mount, and a move of the base names what it
+/// makes stale.
+pub const LONG_TTL: Duration = Duration::from_hours(1);
+
+/// How long the kernel keeps the entry and the attributes of a changed inode, and the
+/// absence of a name.
+pub const SHORT_TTL: Duration = Duration::from_secs(1);
+
+/// The node id of `.urd`, at the top: far above any number the core gives, which counts up
+/// from 1.
+pub const URD_DIR_INO: u64 = u64::MAX - 1;
+
+/// The node id of `.urd/mount`.
+pub const URD_FILE_INO: u64 = u64::MAX - 2;
+
+/// The name of the mount's own folder, at its top.
+pub const URD_DIR_NAME: &str = ".urd";
+
+/// The name of the file in it that tells which workspace the mount is.
+pub const URD_FILE_NAME: &str = "mount";
+
+/// The `EILSEQ` of Linux, which `urd_fuse::Errno` doesn't name.
+const EILSEQ: FuseErrno = FuseErrno::from_raw(84);
+
+/// What the adapter counts, for a check or a diagnosis.
+#[derive(Debug, Default)]
+pub struct Stats {
+    /// The calls answered on the first poll, on the worker that read them.
+    pub inline: AtomicU64,
+    /// The calls that waited, answered from a task.
+    pub later: AtomicU64,
+    /// The answers that handed the kernel references it didn't take.
+    pub lost: AtomicU64,
+    /// The notifications sent to drop what the kernel kept.
+    pub invalidations: AtomicU64,
+}
+
+/// The folders left out of a mount: for each directory, by inode number, the names of its
+/// entries that are not shown.
+pub type Hidden = BTreeMap<u64, BTreeSet<Vec<u8>>>;
+
+/// A workspace's core, served to the kernel.
+pub struct Adapter<E: Env, S: Source, O: Overlay<File = FileOf<E>>> {
+    vfs: Arc<Vfs<E, S, O>>,
+    runtime: Handle,
+    /// The bytes of `.urd/mount`, if the mount shows `.urd`.
+    urd: Option<Arc<[u8]>>,
+    hidden: Arc<Hidden>,
+    /// The owner of every inode: the daemon's user.
+    uid: u32,
+    gid: u32,
+    stats: Arc<Stats>,
+    /// The time shown for `.urd`.
+    outcome: SystemTime,
+}
+
+impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
+    /// The adapter of `vfs`, whose calls that wait run on `runtime`; it shows `.urd` with
+    /// `urd` in its file `mount` if given, and leaves out the folders of `hidden`.
+    pub fn new(
+        vfs: Arc<Vfs<E, S, O>>,
+        runtime: Handle,
+        urd: Option<Vec<u8>>,
+        hidden: Hidden,
+        outcome: SystemTime,
+    ) -> Self {
+        Self {
+            vfs,
+            runtime,
+            urd: urd.map(Into::into),
+            hidden: Arc::new(hidden),
+            uid: rustix::process::getuid().as_raw(),
+            gid: rustix::process::getgid().as_raw(),
+            stats: Arc::new(Stats::default()),
+            outcome,
+        }
+    }
+
+    /// What the adapter counts.
+    pub fn stats(&self) -> Arc<Stats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Runs `call`: polled once here, answered by `answer` at once if it completed, else
+    /// handed to the runtime and answered there.
+    fn drive<T, F>(&self, call: F, answer: impl FnOnce(T) + Send + 'static)
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        // A call may start blocking work or timers on its first poll: it needs the runtime.
+        let _entered = self.runtime.enter();
+        let mut call = Box::pin(call);
+        let mut context = TaskContext::from_waker(Waker::noop());
+        match call.as_mut().poll(&mut context) {
+            Poll::Ready(value) => {
+                self.stats.inline.fetch_add(1, Ordering::Relaxed);
+                answer(value);
+            }
+            Poll::Pending => {
+                self.stats.later.fetch_add(1, Ordering::Relaxed);
+                self.runtime.spawn(async move { answer(call.await) });
+            }
+        }
+    }
+
+    /// Whether the mount shows `.urd`, and `parent`'s entry `name` is it.
+    fn is_urd(&self, parent: u64, name: &[u8]) -> bool {
+        self.urd.is_some() && parent == ROOT && name == URD_DIR_NAME.as_bytes()
+    }
+
+    /// Whether `parent`'s entry `name` is left out of the mount.
+    fn is_hidden(&self, parent: u64, name: &[u8]) -> bool {
+        self.hidden
+            .get(&parent)
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// The answer for a call that would make or remove an entry in `.urd`, or `.urd`
+    /// itself, or touch a node of it.
+    fn is_synthetic(ino: u64) -> bool {
+        ino == URD_DIR_INO || ino == URD_FILE_INO
+    }
+
+    fn tools(&self) -> Tools {
+        Tools {
+            uid: self.uid,
+            gid: self.gid,
+            stats: Arc::clone(&self.stats),
+        }
+    }
+
+    fn urd_attr(&self, ino: u64) -> FuseAttr {
+        let (mode, size, nlink) = if ino == URD_DIR_INO {
+            (libc_mode(Kind::Dir) | 0o555, 0, 2)
+        } else {
+            let len = self.urd.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            (libc_mode(Kind::File) | 0o444, len, 1)
+        };
+        let time = timestamp(self.outcome);
+        FuseAttr {
+            ino,
+            size,
+            blocks: size.div_ceil(512),
+            atime: time,
+            mtime: time,
+            ctime: time,
+            mode,
+            nlink,
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            blksize: BLOCK_SIZE,
+            flags: 0,
+        }
+    }
+
+    fn urd_entry(&self, ino: u64) -> FuseEntry {
+        FuseEntry {
+            ino,
+            generation: 0,
+            attr: self.urd_attr(ino),
+            entry_ttl: LONG_TTL,
+            attr_ttl: LONG_TTL,
+        }
+    }
+
+    /// How many entries a listing of `ino` starts with that the core doesn't give: `.`,
+    /// `..`, and `.urd` at the top.
+    fn added(&self, ino: u64) -> u64 {
+        if ino == ROOT && self.urd.is_some() {
+            3
+        } else {
+            2
+        }
+    }
+}
+
+/// `RENAME_NOREPLACE`.
+const NOREPLACE: u32 = 1;
+
+/// `RENAME_EXCHANGE`.
+const EXCHANGE: u32 = 2;
+
+/// The size of a block, as `stat` shows it.
+const BLOCK_SIZE: u32 = 4096;
+
+/// What an answer from a task needs of the adapter.
+#[derive(Clone)]
+struct Tools {
+    uid: u32,
+    gid: u32,
+    stats: Arc<Stats>,
+}
+
+impl Tools {
+    fn attr(&self, attr: &Attr) -> FuseAttr {
+        FuseAttr {
+            ino: attr.ino,
+            size: attr.size,
+            blocks: attr.size.div_ceil(512),
+            atime: timestamp(attr.atime),
+            mtime: timestamp(attr.mtime),
+            ctime: timestamp(attr.ctime),
+            mode: libc_mode(attr.kind) | u32::from(attr.perm),
+            nlink: attr.nlink,
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            blksize: BLOCK_SIZE,
+            flags: 0,
+        }
+    }
+
+    fn entry(&self, entry: &Entry, changed: bool) -> FuseEntry {
+        let ttl = ttl(changed);
+        FuseEntry {
+            ino: entry.attr.ino,
+            generation: entry.generation,
+            attr: self.attr(&entry.attr),
+            entry_ttl: ttl,
+            attr_ttl: ttl,
+        }
+    }
+
+    /// Notes an answer the kernel didn't take.
+    fn lost(&self, delivery: Delivery) -> bool {
+        let lost = delivery == Delivery::Lost;
+        if lost {
+            self.stats.lost.fetch_add(1, Ordering::Relaxed);
+        }
+        lost
+    }
+}
+
+/// How long the kernel keeps what it was given of an inode, changed or not.
+fn ttl(changed: bool) -> Duration {
+    if changed { SHORT_TTL } else { LONG_TTL }
+}
+
+/// The type bits of `kind`.
+fn libc_mode(kind: Kind) -> u32 {
+    match kind {
+        Kind::File => 0o100_000,
+        Kind::Dir => 0o040_000,
+        Kind::Symlink => 0o120_000,
+    }
+}
+
+fn file_type(kind: Kind) -> FileType {
+    match kind {
+        Kind::File => FileType::RegularFile,
+        Kind::Dir => FileType::Directory,
+        Kind::Symlink => FileType::Symlink,
+    }
+}
+
+/// `time` as the kernel takes it.
+fn timestamp(time: SystemTime) -> Timestamp {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => Timestamp {
+            secs: i64::try_from(after.as_secs()).unwrap_or(i64::MAX),
+            nanos: after.subsec_nanos(),
+        },
+        Err(before) => {
+            let before = before.duration();
+            let secs = i64::try_from(before.as_secs()).unwrap_or(i64::MAX);
+            if before.subsec_nanos() == 0 {
+                Timestamp {
+                    secs: -secs,
+                    nanos: 0,
+                }
+            } else {
+                Timestamp {
+                    secs: -secs - 1,
+                    nanos: 1_000_000_000 - before.subsec_nanos(),
+                }
+            }
+        }
+    }
+}
+
+/// The time the kernel gives, as the core takes it.
+fn system_time(time: Timestamp) -> SystemTime {
+    let nanos = Duration::from_nanos(u64::from(time.nanos));
+    match u64::try_from(time.secs) {
+        Ok(secs) => UNIX_EPOCH + Duration::from_secs(secs) + nanos,
+        Err(_) => UNIX_EPOCH - Duration::from_secs(time.secs.unsigned_abs()) + nanos,
+    }
+}
+
+fn time_set(time: TimeOrNow) -> TimeSet {
+    match time {
+        TimeOrNow::Now => TimeSet::Now,
+        TimeOrNow::Time(time) => TimeSet::At(system_time(time)),
+    }
+}
+
+/// The error of the kernel for the core's.
+pub fn errno(error: Errno) -> FuseErrno {
+    match error {
+        Errno::Perm => FuseErrno::EPERM,
+        Errno::NoEnt => FuseErrno::ENOENT,
+        Errno::BadF => FuseErrno::EBADF,
+        Errno::Exist => FuseErrno::EEXIST,
+        Errno::NotDir => FuseErrno::ENOTDIR,
+        Errno::IsDir => FuseErrno::EISDIR,
+        Errno::Inval => FuseErrno::EINVAL,
+        Errno::FBig => FuseErrno::EFBIG,
+        Errno::NoSpc => FuseErrno::ENOSPC,
+        Errno::NameTooLong => FuseErrno::ENAMETOOLONG,
+        Errno::NotEmpty => FuseErrno::ENOTEMPTY,
+        Errno::Loop => FuseErrno::ELOOP,
+        Errno::Stale => FuseErrno::ESTALE,
+        Errno::IlSeq => EILSEQ,
+        Errno::NotSup => FuseErrno::EOPNOTSUPP,
+        _ => FuseErrno::EIO,
+    }
+}
+
+/// The flags of an open, as the core takes them.
+fn open_flags(flags: u32, exclusive: bool) -> OpenFlags {
+    let flags = OFlags::from_bits_retain(flags);
+    let access = flags & OFlags::RWMODE;
+    OpenFlags {
+        read: access == OFlags::RDONLY || access == OFlags::RDWR,
+        write: access == OFlags::WRONLY || access == OFlags::RDWR,
+        append: flags.contains(OFlags::APPEND),
+        truncate: flags.contains(OFlags::TRUNC),
+        exclusive,
+    }
+}
+
+/// The flags of the answer to an open: the kernel keeps the pages it cached of a file
+/// whose content is still the base's.
+fn fopen(opened: &Opened) -> u32 {
+    if opened.keep_cache {
+        urd_fuse::abi::fopen::KEEP_CACHE
+    } else {
+        0
+    }
+}
+
+impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, S, O> {
+    fn lookup(&self, _ctx: &Context<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let name = name.as_bytes();
+        if self.is_urd(parent, name) {
+            let _ = reply.entry(&self.urd_entry(URD_DIR_INO));
+            return;
+        }
+        if parent == URD_DIR_INO {
+            if name == URD_FILE_NAME.as_bytes() {
+                let _ = reply.entry(&self.urd_entry(URD_FILE_INO));
+            } else if name == b"." {
+                let _ = reply.entry(&self.urd_entry(URD_DIR_INO));
+            } else {
+                reply.negative(LONG_TTL);
+            }
+            return;
+        }
+        if parent == URD_FILE_INO {
+            return reply.error(FuseErrno::ENOTDIR);
+        }
+        if self.is_hidden(parent, name) {
+            return reply.negative(SHORT_TTL);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let tools = self.tools();
+        let name = name.to_vec();
+        self.drive(
+            async move {
+                let found = vfs.lookup(parent, &name).await;
+                (vfs, found)
+            },
+            move |(vfs, found)| match found {
+                Ok(entry) => {
+                    let ino = entry.attr.ino;
+                    let delivery = reply.entry(&tools.entry(&entry, vfs.is_changed(ino)));
+                    if tools.lost(delivery) {
+                        vfs.forget(ino, 1);
+                    }
+                }
+                Err(Errno::NoEnt) => reply.negative(SHORT_TTL),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn forget(&self, _ctx: &Context<'_>, ino: u64, nlookup: u64) {
+        if !Self::is_synthetic(ino) {
+            self.vfs.forget(ino, nlookup);
+        }
+    }
+
+    fn batch_forget(&self, _ctx: &Context<'_>, nodes: Forgets<'_>) {
+        for (ino, nlookup) in nodes {
+            if !Self::is_synthetic(ino) {
+                self.vfs.forget(ino, nlookup);
+            }
+        }
+    }
+
+    fn getattr(&self, _ctx: &Context<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        if Self::is_synthetic(ino) {
+            return reply.attr(&self.urd_attr(ino), LONG_TTL);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let tools = self.tools();
+        self.drive(
+            async move {
+                let attr = vfs.getattr(ino).await;
+                (vfs, attr)
+            },
+            move |(vfs, attr)| match attr {
+                Ok(attr) => reply.attr(&tools.attr(&attr), ttl(vfs.is_changed(ino))),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn setattr(&self, _ctx: &Context<'_>, ino: u64, set: &FuseSet, reply: ReplyAttr) {
+        if Self::is_synthetic(ino) {
+            return reply.error(FuseErrno::EPERM);
+        }
+        // The core keeps no owner: every inode is the daemon's user's, who may give it to
+        // no one else.
+        if set.uid.is_some_and(|uid| uid != self.uid) || set.gid.is_some_and(|gid| gid != self.gid)
+        {
+            return reply.error(FuseErrno::EPERM);
+        }
+        let change = SetAttr {
+            size: set.size,
+            perm: set
+                .mode
+                .map(|mode| u16::try_from(mode & 0o7777).unwrap_or(0)),
+            atime: set.atime.map(time_set),
+            mtime: set.mtime.map(time_set),
+        };
+        let vfs = Arc::clone(&self.vfs);
+        let tools = self.tools();
+        let fh = set.fh;
+        self.drive(
+            async move {
+                let attr = vfs.setattr(ino, fh, change).await;
+                (vfs, attr)
+            },
+            move |(vfs, attr)| match attr {
+                Ok(attr) => reply.attr(&tools.attr(&attr), ttl(vfs.is_changed(ino))),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn readlink(&self, _ctx: &Context<'_>, ino: u64, reply: ReplyData) {
+        if Self::is_synthetic(ino) {
+            return reply.error(FuseErrno::EINVAL);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        self.drive(
+            async move { vfs.readlink(ino).await },
+            move |target| match target {
+                Ok(target) => reply.data(&target),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn symlink(
+        &self,
+        _ctx: &Context<'_>,
+        parent: u64,
+        name: &OsStr,
+        target: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let name = name.as_bytes();
+        if let Some(refused) = self.refuse_new(parent, name) {
+            return reply.error(refused);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let tools = self.tools();
+        let (name, target) = (name.to_vec(), target.as_bytes().to_vec());
+        self.drive(
+            async move {
+                let outcome = vfs.symlink(parent, &name, &target).await;
+                (vfs, outcome)
+            },
+            move |(vfs, outcome)| answer_entry(&vfs, &tools, reply, outcome),
+        );
+    }
+
+    fn mknod(&self, _ctx: &Context<'_>, parent: u64, args: &Mknod<'_>, reply: ReplyEntry) {
+        // Only regular files: a repository keeps no other kind (CREATE makes them first).
+        if args.mode & 0o170_000 != 0o100_000 {
+            return reply.error(FuseErrno::EPERM);
+        }
+        let name = args.name.as_bytes();
+        if let Some(refused) = self.refuse_new(parent, name) {
+            return reply.error(refused);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let tools = self.tools();
+        let name = name.to_vec();
+        let mode = args.mode;
+        self.drive(
+            async move {
+                let flags = OpenFlags {
+                    exclusive: true,
+                    ..OpenFlags::read_only()
+                };
+                let outcome = match vfs.create(parent, &name, mode, flags).await {
+                    Ok((entry, opened)) => {
+                        vfs.release(entry.attr.ino, opened.fh).await.map(|()| entry)
+                    }
+                    Err(error) => Err(error),
+                };
+                (vfs, outcome)
+            },
+            move |(vfs, outcome)| answer_entry(&vfs, &tools, reply, outcome),
+        );
+    }
+
+    fn mkdir(&self, _ctx: &Context<'_>, parent: u64, args: &Mkdir<'_>, reply: ReplyEntry) {
+        let name = args.name.as_bytes();
+        if let Some(refused) = self.refuse_new(parent, name) {
+            return reply.error(refused);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let tools = self.tools();
+        let name = name.to_vec();
+        let mode = args.mode;
+        self.drive(
+            async move {
+                let outcome = vfs.mkdir(parent, &name, mode).await;
+                (vfs, outcome)
+            },
+            move |(vfs, outcome)| answer_entry(&vfs, &tools, reply, outcome),
+        );
+    }
+
+    fn unlink(&self, _ctx: &Context<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let name = name.as_bytes();
+        if let Some(refused) = self.refuse_gone(parent, name) {
+            return reply.error(refused);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let name = name.to_vec();
+        self.drive(
+            async move { vfs.unlink(parent, &name).await },
+            move |done| {
+                answer_empty(reply, done);
+            },
+        );
+    }
+
+    fn rmdir(&self, _ctx: &Context<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let name = name.as_bytes();
+        if let Some(refused) = self.refuse_gone(parent, name) {
+            return reply.error(refused);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let name = name.to_vec();
+        self.drive(async move { vfs.rmdir(parent, &name).await }, move |done| {
+            answer_empty(reply, done);
+        });
+    }
+
+    fn rename(&self, _ctx: &Context<'_>, parent: u64, args: &Rename<'_>, reply: ReplyEmpty) {
+        let (name, new_name) = (args.name.as_bytes(), args.newname.as_bytes());
+        let new_parent = args.newparent;
+        if let Some(refused) = self
+            .refuse_gone(parent, name)
+            .or_else(|| self.refuse_new(new_parent, new_name))
+        {
+            return reply.error(refused);
+        }
+        if args.flags & !(NOREPLACE | EXCHANGE) != 0 {
+            // RENAME_WHITEOUT and what may come: not kept by a repository.
+            return reply.error(FuseErrno::EINVAL);
+        }
+        let flags = RenameFlags {
+            no_replace: args.flags & NOREPLACE != 0,
+            exchange: args.flags & EXCHANGE != 0,
+        };
+        let vfs = Arc::clone(&self.vfs);
+        let (name, new_name) = (name.to_vec(), new_name.to_vec());
+        self.drive(
+            async move {
+                vfs.rename(parent, &name, new_parent, &new_name, flags)
+                    .await
+            },
+            move |done| answer_empty(reply, done),
+        );
+    }
+
+    fn open(&self, _ctx: &Context<'_>, ino: u64, args: &Open, reply: ReplyOpen) {
+        if ino == URD_FILE_INO {
+            let access = OFlags::from_bits_retain(args.flags) & OFlags::RWMODE;
+            if access != OFlags::RDONLY {
+                return reply.error(FuseErrno::EACCES);
+            }
+            return reply.opened(0, urd_fuse::abi::fopen::DIRECT_IO);
+        }
+        if ino == URD_DIR_INO {
+            return reply.error(FuseErrno::EISDIR);
+        }
+        let flags = open_flags(args.flags, false);
+        let vfs = Arc::clone(&self.vfs);
+        self.drive(
+            async move { vfs.open(ino, flags).await },
+            move |opened| match opened {
+                Ok(opened) => reply.opened(opened.fh, fopen(&opened)),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn read(&self, _ctx: &Context<'_>, ino: u64, args: &Read, reply: ReplyData) {
+        if ino == URD_FILE_INO {
+            let bytes = self.urd.as_deref().unwrap_or_default();
+            let start = usize::try_from(args.offset)
+                .unwrap_or(usize::MAX)
+                .min(bytes.len());
+            let end = start
+                .saturating_add(usize::try_from(args.size).unwrap_or(usize::MAX))
+                .min(bytes.len());
+            return reply.data(&bytes[start..end]);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let (fh, offset, size) = (args.fh, args.offset, args.size);
+        self.drive(
+            async move { vfs.read(ino, fh, offset, size).await },
+            move |read| match read {
+                Ok(bytes) => reply.data(&bytes),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn write(&self, _ctx: &Context<'_>, ino: u64, args: &Write<'_>, reply: ReplyWrite) {
+        if Self::is_synthetic(ino) {
+            return reply.error(FuseErrno::EBADF);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let (fh, offset, data) = (args.fh, args.offset, args.data.to_vec());
+        self.drive(
+            async move { vfs.write(ino, fh, offset, &data).await },
+            move |written| match written {
+                Ok(size) => reply.written(size),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn flush(&self, _ctx: &Context<'_>, ino: u64, args: &Flush, reply: ReplyEmpty) {
+        if Self::is_synthetic(ino) {
+            return reply.ok();
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let fh = args.fh;
+        self.drive(async move { vfs.flush(ino, fh).await }, move |done| {
+            answer_empty(reply, done);
+        });
+    }
+
+    fn release(&self, _ctx: &Context<'_>, ino: u64, args: &Release, reply: ReplyEmpty) {
+        if Self::is_synthetic(ino) {
+            return reply.ok();
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let fh = args.fh;
+        self.drive(async move { vfs.release(ino, fh).await }, move |done| {
+            answer_empty(reply, done);
+        });
+    }
+
+    fn fsync(&self, _ctx: &Context<'_>, ino: u64, args: &Fsync, reply: ReplyEmpty) {
+        if Self::is_synthetic(ino) {
+            return reply.ok();
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let (fh, datasync) = (args.fh, args.datasync);
+        self.drive(
+            async move { vfs.fsync(ino, fh, datasync).await },
+            move |done| answer_empty(reply, done),
+        );
+    }
+
+    fn opendir(&self, _ctx: &Context<'_>, ino: u64, _args: &Open, reply: ReplyOpen) {
+        if ino == URD_DIR_INO {
+            return reply.opened(0, 0);
+        }
+        if ino == URD_FILE_INO {
+            return reply.error(FuseErrno::ENOTDIR);
+        }
+        let vfs = Arc::clone(&self.vfs);
+        self.drive(
+            async move { vfs.opendir(ino).await },
+            move |opened| match opened {
+                Ok(fh) => reply.opened(fh, 0),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn readdir(&self, _ctx: &Context<'_>, ino: u64, args: &Read, mut reply: ReplyDirectory) {
+        if ino == URD_DIR_INO {
+            let entries: [(u64, FileType, &str); 3] = [
+                (URD_DIR_INO, FileType::Directory, "."),
+                (ROOT, FileType::Directory, ".."),
+                (URD_FILE_INO, FileType::RegularFile, URD_FILE_NAME),
+            ];
+            for (index, (number, kind, name)) in entries.iter().enumerate().skip(offset(args)) {
+                if !reply.push(*number, index as u64 + 1, *kind, OsStr::new(name)) {
+                    break;
+                }
+            }
+            return reply.ok();
+        }
+        let added = self.added(ino);
+        let mut start = args.offset;
+        // What the mount adds: `.`, `..`, and `.urd` at the top.
+        while start < added {
+            let (number, kind, name) = match start {
+                0 => (ino, FileType::Directory, "."),
+                1 => (ino, FileType::Directory, ".."),
+                _ => (URD_DIR_INO, FileType::Directory, URD_DIR_NAME),
+            };
+            if !reply.push(number, start + 1, kind, OsStr::new(name)) {
+                return reply.ok();
+            }
+            start += 1;
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let hidden = Arc::clone(&self.hidden);
+        let urd = self.urd.is_some();
+        let fh = args.fh;
+        self.drive(
+            async move {
+                let mut last = 0;
+                let listed = vfs
+                    .readdir(ino, fh, start - added, false, &mut |entry: DirEntry<'_>| {
+                        // A step of the core that stopped for a fetch gives its entries
+                        // again: each is taken once.
+                        if entry.next <= last {
+                            return true;
+                        }
+                        if left_out(&hidden, urd, ino, entry.name.as_bytes()) {
+                            last = entry.next;
+                            return true;
+                        }
+                        let taken = reply.push(
+                            entry.ino,
+                            entry.next + added,
+                            file_type(entry.kind),
+                            OsStr::new(entry.name),
+                        );
+                        if taken {
+                            last = entry.next;
+                        }
+                        taken
+                    })
+                    .await;
+                (listed, reply)
+            },
+            move |(listed, reply)| match listed {
+                Ok(()) => reply.ok(),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn readdirplus(
+        &self,
+        _ctx: &Context<'_>,
+        ino: u64,
+        args: &Read,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        if ino == URD_DIR_INO {
+            return self.list_urd_plus(args, reply);
+        }
+        let added = self.added(ino);
+        let mut start = args.offset;
+        let dir_attr = FuseAttr {
+            ino,
+            mode: libc_mode(Kind::Dir),
+            ..FuseAttr::default()
+        };
+        let mut used = 0;
+        while start < added {
+            let (entry, name) = match start {
+                0 => (dot(dir_attr), "."),
+                1 => (dot(dir_attr), ".."),
+                _ => (self.urd_entry(URD_DIR_INO), URD_DIR_NAME),
+            };
+            if !reply.push(&entry, start + 1, OsStr::new(name)) {
+                let _ = reply.ok();
+                return;
+            }
+            used += urd_fuse::abi::direntplus_size(name.len());
+            start += 1;
+        }
+        // The core counts a lookup for each entry it gives, under its lock: the entries
+        // are taken while they fit, then given to the kernel once the lock is let go, with
+        // what the core says of each, changed or not.
+        let mut room = usize::try_from(args.size)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(used);
+        let vfs = Arc::clone(&self.vfs);
+        let hidden = Arc::clone(&self.hidden);
+        let urd = self.urd.is_some();
+        let tools = self.tools();
+        let pusher = tools.clone();
+        let fh = args.fh;
+        self.drive(
+            async move {
+                let tools = pusher;
+                let mut last = 0;
+                let mut taken: Vec<(String, Attr, u64)> = Vec::new();
+                // Lookups counted for entries not given: to give back.
+                let mut again: Vec<u64> = Vec::new();
+                let listed = vfs
+                    .readdir(ino, fh, start - added, true, &mut |entry: DirEntry<'_>| {
+                        let Some(attr) = entry.attr else {
+                            return false;
+                        };
+                        if entry.next <= last || left_out(&hidden, urd, ino, entry.name.as_bytes())
+                        {
+                            // Given again by a step that stopped for a fetch, or left out:
+                            // taken, and so counted, but not given.
+                            last = last.max(entry.next);
+                            again.push(entry.ino);
+                            return true;
+                        }
+                        let size = urd_fuse::abi::direntplus_size(entry.name.len());
+                        if size > room {
+                            return false;
+                        }
+                        room -= size;
+                        last = entry.next;
+                        taken.push((entry.name.to_owned(), attr, entry.next));
+                        true
+                    })
+                    .await;
+                for ino in again {
+                    vfs.forget(ino, 1);
+                }
+                let mut given = Vec::with_capacity(taken.len());
+                if listed.is_ok() {
+                    for (name, attr, next) in taken {
+                        let fuse = tools.entry(
+                            &Entry {
+                                attr,
+                                generation: 0,
+                            },
+                            vfs.is_changed(attr.ino),
+                        );
+                        if reply.push(&fuse, next + added, OsStr::new(&name)) {
+                            given.push(attr.ino);
+                        } else {
+                            vfs.forget(attr.ino, 1);
+                        }
+                    }
+                } else {
+                    for (_, attr, _) in taken {
+                        vfs.forget(attr.ino, 1);
+                    }
+                }
+                (vfs, listed, given, reply)
+            },
+            move |(vfs, listed, given, reply)| match listed {
+                Ok(()) => {
+                    if tools.lost(reply.ok()) {
+                        for ino in given {
+                            vfs.forget(ino, 1);
+                        }
+                    }
+                }
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn releasedir(&self, _ctx: &Context<'_>, ino: u64, args: &Release, reply: ReplyEmpty) {
+        if Self::is_synthetic(ino) {
+            return reply.ok();
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let fh = args.fh;
+        self.drive(async move { vfs.releasedir(ino, fh).await }, move |done| {
+            answer_empty(reply, done);
+        });
+    }
+
+    fn fsyncdir(&self, _ctx: &Context<'_>, ino: u64, args: &Fsync, reply: ReplyEmpty) {
+        if Self::is_synthetic(ino) {
+            return reply.ok();
+        }
+        let vfs = Arc::clone(&self.vfs);
+        let (fh, datasync) = (args.fh, args.datasync);
+        self.drive(
+            async move { vfs.fsyncdir(ino, fh, datasync).await },
+            move |done| answer_empty(reply, done),
+        );
+    }
+
+    fn statfs(&self, _ctx: &Context<'_>, _ino: u64, reply: ReplyStatfs) {
+        let vfs = Arc::clone(&self.vfs);
+        self.drive(
+            async move { vfs.statfs(ROOT).await },
+            move |stat| match stat {
+                Ok(stat) => reply.statfs(&Statfs {
+                    blocks: stat.blocks,
+                    bfree: stat.blocks_free,
+                    bavail: stat.blocks_available,
+                    files: stat.files,
+                    ffree: stat.files_free,
+                    bsize: stat.block_size,
+                    namelen: stat.name_max,
+                    frsize: stat.block_size,
+                }),
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+
+    fn create(&self, _ctx: &Context<'_>, parent: u64, args: &Create<'_>, reply: ReplyCreate) {
+        let name = args.name.as_bytes();
+        if let Some(refused) = self.refuse_new(parent, name) {
+            return reply.error(refused);
+        }
+        let exclusive = OFlags::from_bits_retain(args.flags).contains(OFlags::EXCL);
+        let flags = open_flags(args.flags, exclusive);
+        let vfs = Arc::clone(&self.vfs);
+        let tools = self.tools();
+        let name = name.to_vec();
+        let mode = args.mode;
+        self.drive(
+            async move {
+                let outcome = vfs.create(parent, &name, mode, flags).await;
+                (vfs, outcome)
+            },
+            move |(vfs, outcome)| match outcome {
+                Ok((entry, opened)) => {
+                    let ino = entry.attr.ino;
+                    let fuse = tools.entry(&entry, vfs.is_changed(ino));
+                    let delivery = reply.created(&fuse, opened.fh, fopen(&opened));
+                    if tools.lost(delivery) {
+                        // No reference, and no open file either: no RELEASE will come.
+                        vfs.forget(ino, 1);
+                        let release = Arc::clone(&vfs);
+                        tokio::spawn(async move {
+                            let _ = release.release(ino, opened.fh).await;
+                        });
+                    }
+                }
+                Err(error) => reply.error(errno(error)),
+            },
+        );
+    }
+}
+
+impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
+    /// Why an entry may not be outcome at `parent`'s `name`, if it may not: in `.urd`, at
+    /// `.urd`'s own name (it is there), or where a folder is left out.
+    fn refuse_new(&self, parent: u64, name: &[u8]) -> Option<FuseErrno> {
+        if Self::is_synthetic(parent) {
+            Some(FuseErrno::EACCES)
+        } else if self.is_urd(parent, name) {
+            Some(FuseErrno::EEXIST)
+        } else if self.is_hidden(parent, name) {
+            Some(FuseErrno::EACCES)
+        } else {
+            None
+        }
+    }
+
+    /// Lists `.urd`, with attributes.
+    fn list_urd_plus(&self, args: &Read, mut reply: ReplyDirectoryPlus) {
+        let entries: [(FuseEntry, &str); 3] = [
+            (dot(self.urd_attr(URD_DIR_INO)), "."),
+            (dot(self.urd_attr(URD_DIR_INO)), ".."),
+            (self.urd_entry(URD_FILE_INO), URD_FILE_NAME),
+        ];
+        for (index, (entry, name)) in entries.iter().enumerate().skip(offset(args)) {
+            if !reply.push(entry, index as u64 + 1, OsStr::new(name)) {
+                break;
+            }
+        }
+        // `.urd` counts no reference.
+        let _ = reply.ok();
+    }
+
+    /// Why `parent`'s entry `name` may not be removed or moved, if it may not.
+    fn refuse_gone(&self, parent: u64, name: &[u8]) -> Option<FuseErrno> {
+        if Self::is_synthetic(parent) || self.is_urd(parent, name) {
+            Some(FuseErrno::EPERM)
+        } else if self.is_hidden(parent, name) {
+            Some(FuseErrno::ENOENT)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether the core's entry `name` of `dir` is left out of a listing: a folder hidden, or
+/// an entry of the base named as the mount's own folder.
+fn left_out(hidden: &Hidden, urd: bool, dir: u64, name: &[u8]) -> bool {
+    (urd && dir == ROOT && name == URD_DIR_NAME.as_bytes())
+        || hidden.get(&dir).is_some_and(|names| names.contains(name))
+}
+
+/// Where a listing of a fixed folder starts, for the kernel's offset.
+fn offset(args: &Read) -> usize {
+    usize::try_from(args.offset).unwrap_or(usize::MAX)
+}
+
+/// The entry of `.` or `..` in a listing with attributes: no node, which the kernel takes
+/// as no lookup.
+fn dot(attr: FuseAttr) -> FuseEntry {
+    FuseEntry {
+        ino: 0,
+        generation: 0,
+        attr,
+        entry_ttl: Duration::ZERO,
+        attr_ttl: Duration::ZERO,
+    }
+}
+
+/// Answers a call that outcome an entry: the entry, whose lookup is given back if the kernel
+/// didn't take it.
+fn answer_entry<E: Env, S: Source, O: Overlay<File = FileOf<E>>>(
+    vfs: &Vfs<E, S, O>,
+    tools: &Tools,
+    reply: ReplyEntry,
+    outcome: Result<Entry, Errno>,
+) {
+    match outcome {
+        Ok(entry) => {
+            let ino = entry.attr.ino;
+            let delivery = reply.entry(&tools.entry(&entry, vfs.is_changed(ino)));
+            if tools.lost(delivery) {
+                vfs.forget(ino, 1);
+            }
+        }
+        Err(error) => reply.error(errno(error)),
+    }
+}
+
+fn answer_empty(reply: ReplyEmpty, done: Result<(), Errno>) {
+    match done {
+        Ok(()) => reply.ok(),
+        Err(error) => reply.error(errno(error)),
+    }
+}
+
+/// Tells the kernel what changes it didn't make left stale, as the core names it.
+pub struct Invalidator {
+    connection: Connection,
+    stats: Arc<Stats>,
+}
+
+impl Invalidator {
+    /// The invalidator of the mount of `connection`.
+    pub fn new(connection: Connection, stats: Arc<Stats>) -> Self {
+        Self { connection, stats }
+    }
+
+    /// Sends a notification for each of `invalidations`: an entry dropped, or the
+    /// attributes and pages of an inode. A notification about what the kernel doesn't
+    /// hold is a success. Blocks while the kernel takes it: not to be called while a
+    /// request on the same node waits for an answer from the caller.
+    ///
+    /// # Errors
+    ///
+    /// The first failure of the device; the notifications after it are still sent.
+    pub fn send(&self, invalidations: &[Invalidation]) -> std::io::Result<()> {
+        let mut first = Ok(());
+        for invalidation in invalidations {
+            let sent = match invalidation {
+                Invalidation::Entry { parent, name } => self
+                    .connection
+                    .inval_entry(*parent, OsStr::new(name.as_str())),
+                Invalidation::Inode { ino } => self.connection.inval_inode(*ino, 0, 0),
+            };
+            match sent {
+                Ok(()) => {
+                    self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    if first.is_ok() {
+                        first = Err(error);
+                    }
+                }
+            }
+        }
+        first
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_goes_to_the_kernel_and_back_whole() {
+        for time in [
+            UNIX_EPOCH,
+            UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789),
+            UNIX_EPOCH - Duration::new(5, 0),
+            UNIX_EPOCH - Duration::new(5, 250_000_000),
+        ] {
+            assert_eq!(system_time(timestamp(time)), time, "{time:?}");
+        }
+        assert_eq!(
+            timestamp(UNIX_EPOCH - Duration::new(5, 250_000_000)),
+            Timestamp {
+                secs: -6,
+                nanos: 750_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn the_flags_of_an_open_say_how_the_file_is_used() {
+        let raw = |flags: OFlags| flags.bits();
+        assert_eq!(
+            open_flags(raw(OFlags::RDONLY), false),
+            OpenFlags::read_only()
+        );
+        assert_eq!(
+            open_flags(raw(OFlags::RDWR), false),
+            OpenFlags::read_write()
+        );
+        let written = open_flags(raw(OFlags::WRONLY | OFlags::APPEND | OFlags::TRUNC), true);
+        assert!(!written.read && written.write && written.append && written.truncate);
+        assert!(written.exclusive);
+    }
+
+    #[test]
+    fn each_error_of_the_core_is_the_kernel_s_own() {
+        assert_eq!(errno(Errno::NoEnt), FuseErrno::ENOENT);
+        assert_eq!(errno(Errno::NotEmpty), FuseErrno::ENOTEMPTY);
+        assert_eq!(
+            errno(Errno::IlSeq).raw(),
+            rustix::io::Errno::ILSEQ.raw_os_error()
+        );
+        assert_eq!(errno(Errno::Loop), FuseErrno::ELOOP);
+    }
+}
