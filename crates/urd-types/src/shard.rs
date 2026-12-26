@@ -464,7 +464,7 @@ use crate::schema::MapBuilder;
 pub(crate) use build::{Builder, Built, Kept, Top};
 #[cfg(test)]
 pub(crate) use decode::first_cut;
-pub(crate) use decode::{Decoded, Item, decode};
+pub(crate) use decode::{Decoded, Item, Layout, Skim, decode, layout, layout_built};
 pub(crate) use diff::Compare;
 pub(crate) use read::{AsyncWalk, Start, Walk, lookup, lookup_async, read_object};
 pub(crate) use update::update;
@@ -1449,8 +1449,12 @@ pub(crate) fn entries_size<M: Map>(pointers: &[M::Pointer]) -> u64 {
 pub(crate) trait Map: Sized {
     /// The type of the object a root id names.
     const ROOT_TYPE: ObjectType;
+    /// What the object a root id names is called in errors.
+    const ROOT_WHAT: &'static str;
     /// The type of the other nodes.
     const SHARD_TYPE: ObjectType;
+    /// What the other nodes are called in errors.
+    const SHARD_WHAT: &'static str;
     /// Whether the object a root id names may be a flat map. If not, the map is always
     /// sharded, and its root has a level and at least two pointers.
     const FLAT_ROOT: bool;
@@ -1504,18 +1508,73 @@ pub(crate) trait Map: Sized {
     /// The encoding of a pointer, as a generic value: the reference.
     #[cfg(test)]
     fn pointer_value(pointer: &Self::Pointer) -> Value;
-    /// Reads the next item straight from its bytes: an entry or a pointer, as its shape
-    /// says, each element checked.
-    fn read_item(reader: &mut Reader<'_>) -> Result<Item<Self>, ObjectError>;
-    /// Checks what the entries of one node must obey besides the rules of sharded maps.
-    fn check_entries(entries: &[EntryOf<Self>]) -> Result<(), ObjectError> {
+    /// Reads the next item straight from its bytes, each element checked, its key included,
+    /// and builds it: an entry or a pointer, as its shape says, with what
+    /// [`skim_item`](Self::skim_item) gives of it.
+    fn read_item(reader: &mut Reader<'_>) -> Result<(Skim<Self>, Item<Self>), ObjectError>;
+    /// Reads the next item as [`read_item`](Self::read_item) does, each element checked, with
+    /// the same error for the same bytes, without building it: where its key is, what it
+    /// counts, and what a pointer says of its node.
+    fn skim_item(reader: &mut Reader<'_>) -> Result<Skim<Self>, ObjectError>;
+    /// Checks what the entries of one node must obey besides the rules of sharded maps, from
+    /// the bytes of each, in order.
+    fn check_entries<'a>(entries: impl Iterator<Item = &'a [u8]>) -> Result<(), ObjectError> {
         let _ = entries;
         Ok(())
     }
-    /// Decodes the object a root id names, alone (see [`decode`]).
-    fn decode_root(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError>;
-    /// Decodes a node below the root, alone (see [`decode`]).
-    fn decode_shard(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError>;
+    /// Decodes the object a root id names, alone, and builds its items (see [`decode`]).
+    fn decode_root(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
+        decode(
+            bytes,
+            Self::ROOT_TYPE,
+            Self::ROOT_WHAT,
+            params,
+            Self::FLAT_ROOT,
+        )
+    }
+    /// Decodes a node below the root, alone, and builds its items (see [`decode`]).
+    fn decode_shard(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
+        decode(bytes, Self::SHARD_TYPE, Self::SHARD_WHAT, params, false)
+    }
+    /// Decodes the object a root id names, alone, without building its items (see
+    /// [`layout`]).
+    fn layout_root(
+        bytes: &[u8],
+        params: Params,
+        record: bool,
+    ) -> Result<Layout<Self>, ObjectError> {
+        layout(
+            bytes,
+            Self::ROOT_TYPE,
+            Self::ROOT_WHAT,
+            params,
+            Self::FLAT_ROOT,
+            record,
+        )
+    }
+    /// Decodes a node below the root, alone, and builds its items, with its layout (see
+    /// [`layout_built`]).
+    fn layout_shard_built(
+        bytes: &[u8],
+        params: Params,
+    ) -> Result<(Layout<Self>, Node<Self>), ObjectError> {
+        layout_built(bytes, Self::SHARD_TYPE, Self::SHARD_WHAT, params, false)
+    }
+    /// Decodes a node below the root, alone, without building its items (see [`layout`]).
+    fn layout_shard(
+        bytes: &[u8],
+        params: Params,
+        record: bool,
+    ) -> Result<Layout<Self>, ObjectError> {
+        layout(
+            bytes,
+            Self::SHARD_TYPE,
+            Self::SHARD_WHAT,
+            params,
+            false,
+            record,
+        )
+    }
 }
 
 /// An entry of a map: its key and its value.
@@ -1535,38 +1594,6 @@ impl<M: Map> Node<M> {
         match self {
             Self::Entries(_) => 0,
             Self::Pointers(level, _) => level.get(),
-        }
-    }
-
-    /// The key of the first item.
-    fn first_key(&self) -> Option<&M::Key> {
-        match self {
-            Self::Entries(entries) => entries.first().map(|(key, _)| key),
-            Self::Pointers(_, pointers) => pointers.first().map(M::first),
-        }
-    }
-
-    /// The key of the last item.
-    fn last_key(&self) -> Option<&M::Key> {
-        match self {
-            Self::Entries(entries) => entries.last().map(|(key, _)| key),
-            Self::Pointers(_, pointers) => pointers.last().map(M::first),
-        }
-    }
-
-    /// The totals of the entries in and below the node.
-    fn totals(&self) -> M::Totals {
-        match self {
-            Self::Entries(entries) => entries
-                .iter()
-                .fold(M::Totals::default(), |sum, (_, value)| {
-                    M::add(sum, M::entry_totals(value))
-                }),
-            Self::Pointers(_, pointers) => {
-                pointers.iter().fold(M::Totals::default(), |sum, pointer| {
-                    M::add(sum, M::totals(pointer))
-                })
-            }
         }
     }
 }

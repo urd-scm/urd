@@ -5,8 +5,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
+use std::ops::Range;
 
-use super::{ChangesetError, FileChange, file_change_len, read_path, write_file_change};
+use super::{ChangesetError, FileChange, file_change_len, write_file_change};
 #[cfg(test)]
 use super::{file_change_value, path_value};
 use crate::Hash;
@@ -18,8 +19,8 @@ use crate::object::{Object, ObjectError, ObjectType};
 use crate::path::{self, RepoPath};
 use crate::schema;
 use crate::shard::{
-    self, AsyncWalk, BuildError, Builder, Built, Decoded, Fetch, FetchError, Item, LayoutError,
-    Map, MapKind, NewObject, Node, Params, ReadError, Ready, Start, Walk,
+    self, AsyncWalk, BuildError, Builder, Built, Fetch, FetchError, Item, LayoutError, Map,
+    MapKind, NewObject, Node, Params, ReadError, Ready, Skim, Start, Walk,
 };
 
 /// The file changes of a changeset: in it, or in a sharded list it names. See the
@@ -522,10 +523,10 @@ pub fn lookup_file_change<R: FnMut(Hash) -> Option<Vec<u8>>>(
     path: &RepoPath,
     read: R,
 ) -> Result<Option<FileChange>, ReadError> {
-    shard::lookup::<FileChangeMap, RepoPath, R>(
+    shard::lookup::<FileChangeMap, R>(
         Params::of(MapKind::FileChanges),
         top.hash(),
-        path,
+        path.as_str().as_bytes(),
         read,
     )
 }
@@ -542,10 +543,10 @@ pub async fn lookup_file_change_async<F: Fetch>(
     path: &RepoPath,
     fetch: F,
 ) -> Result<Option<FileChange>, FetchError<F::Error>> {
-    shard::lookup_async::<FileChangeMap, RepoPath, F>(
+    shard::lookup_async::<FileChangeMap, F>(
         Params::of(MapKind::FileChanges),
         top.hash(),
-        path,
+        path.as_str().as_bytes(),
         fetch,
     )
     .await
@@ -628,7 +629,9 @@ pub(crate) enum FileChangeMap {}
 
 impl Map for FileChangeMap {
     const ROOT_TYPE: ObjectType = ObjectType::FileChangeList;
+    const ROOT_WHAT: &'static str = "file change list";
     const SHARD_TYPE: ObjectType = ObjectType::FileChangeList;
+    const SHARD_WHAT: &'static str = "file change list";
     const FLAT_ROOT: bool = false;
     /// The deletion of a path of one byte: `[path, {}]`.
     const SMALLEST_ITEM: usize = 1 + 2 + 1;
@@ -715,45 +718,110 @@ impl Map for FileChangeMap {
         pointer_value(pointer)
     }
 
-    fn read_item(reader: &mut Reader<'_>) -> Result<Item<Self>, ObjectError> {
-        // A change is `[path, change]`, a pointer `[first path, node id, count, size]`.
-        const WHAT: &str = "file change entry";
-        Ok(match schema::read_array(reader, WHAT)? {
-            2 => {
-                let path = read_path(reader, "file change path")?;
-                Item::Entry(path, FileChange::read(reader)?)
-            }
-            4 => Item::Pointer(FileChangePointer {
-                first: read_path(reader, "file change pointer path")?,
-                node: FileChangeListId::from_hash(schema::read_hash(
-                    reader,
-                    "file change pointer id",
-                )?),
-                count: schema::read_unsigned(reader, "file change pointer count")?,
-                entries_size: schema::read_unsigned(reader, "file change pointer size")?,
+    fn read_item(reader: &mut Reader<'_>) -> Result<(Skim<Self>, Item<Self>), ObjectError> {
+        let (key, path, parts) = read_parts(reader)?;
+        let skim = skim(key, &parts);
+        let path = RepoPath::checked(path.to_owned());
+        let item = match parts {
+            Parts::Entry(change) => Item::Entry(path, change),
+            Parts::Pointer {
+                id,
+                count,
+                entries_size,
+            } => Item::Pointer(FileChangePointer {
+                first: path,
+                node: FileChangeListId::from_hash(id),
+                count,
+                entries_size,
             }),
-            _ => return Err(ObjectError::Malformed(WHAT)),
-        })
+        };
+        Ok((skim, item))
+    }
+
+    fn skim_item(reader: &mut Reader<'_>) -> Result<Skim<Self>, ObjectError> {
+        let (key, _, parts) = read_parts(reader)?;
+        Ok(skim(key, &parts))
     }
 
     /// No changed path holds the next one, unless it is deleted.
-    fn check_entries(changes: &[(RepoPath, FileChange)]) -> Result<(), ObjectError> {
+    fn check_entries<'a>(changes: impl Iterator<Item = &'a [u8]>) -> Result<(), ObjectError> {
         let mut previous = None;
-        for (path, change) in changes {
-            check_nesting(previous, path)?;
-            previous = Some((path, *change == FileChange::Delete));
+        for bytes in changes {
+            // A change is `[path, change]`, and a deletion the empty map.
+            let mut reader = Reader::new(bytes);
+            schema::read_array(&mut reader, "file change entry")?;
+            let path = schema::read_text(&mut reader, "file change path")?;
+            let deleted = schema::read_map(&mut reader, "file change")? == 0;
+            if let Some((outer, false)) = previous
+                && path::is_ancestor(outer, path)
+            {
+                return Err(ChangesetError::PathConflict {
+                    path: RepoPath::checked(outer.to_owned()),
+                    descendant: RepoPath::checked(path.to_owned()),
+                }
+                .into());
+            }
+            previous = Some((path, deleted));
         }
         Ok(())
     }
+}
 
-    fn decode_root(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
-        Self::decode_shard(bytes, params)
+/// What an item of a list of file changes whose key is at `key` says, read as `parts`.
+fn skim(key: Range<usize>, parts: &Parts) -> Skim<FileChangeMap> {
+    match *parts {
+        Parts::Entry(_) => Skim {
+            key,
+            totals: 1,
+            pointer: None,
+        },
+        Parts::Pointer {
+            id,
+            count,
+            entries_size,
+        } => Skim {
+            key,
+            totals: count,
+            pointer: Some((id, entries_size)),
+        },
     }
+}
 
-    fn decode_shard(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
-        let ty = ObjectType::FileChangeList;
-        shard::decode(bytes, ty, "file change list", params, false)
-    }
+/// An item of a list of file changes as read, but for its path.
+enum Parts {
+    /// A change.
+    Entry(FileChange),
+    /// A pointer to a node of the level below.
+    Pointer {
+        id: Hash,
+        count: u64,
+        entries_size: u64,
+    },
+}
+
+/// Reads the next item of a list of file changes, each element checked, its path included,
+/// and gives its path as it is in the input, and where, with the rest of it.
+fn read_parts<'a>(reader: &mut Reader<'a>) -> Result<(Range<usize>, &'a str, Parts), ObjectError> {
+    // A change is `[path, change]`, a pointer `[first path, node id, count, size]`.
+    const WHAT: &str = "file change entry";
+    let (shape, what) = match schema::read_array(reader, WHAT)? {
+        2 => (2, "file change path"),
+        4 => (4, "file change pointer path"),
+        _ => return Err(ObjectError::Malformed(WHAT)),
+    };
+    let path = schema::read_text(reader, what)?;
+    let end = reader.offset();
+    path::check_path(path.as_bytes())?;
+    let parts = if shape == 2 {
+        Parts::Entry(FileChange::read(reader)?)
+    } else {
+        Parts::Pointer {
+            id: schema::read_hash(reader, "file change pointer id")?,
+            count: schema::read_unsigned(reader, "file change pointer count")?,
+            entries_size: schema::read_unsigned(reader, "file change pointer size")?,
+        }
+    };
+    Ok((end - path.len()..end, path, parts))
 }
 
 #[cfg(test)]

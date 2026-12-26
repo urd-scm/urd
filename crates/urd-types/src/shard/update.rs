@@ -401,7 +401,7 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
             let place = Place {
                 parent_level,
                 last,
-                upper: whole.upper.as_ref(),
+                upper: whole.upper.as_ref().map(M::key_bytes),
             };
             let Decoded { node, tested, .. } =
                 descend_decoded::<M, F>(self.params, self.fetch, &whole.pointer, &place).await?;
@@ -479,7 +479,7 @@ impl<M: Map, F: Fetch> Update<'_, M, F> {
             let place = Place {
                 parent_level,
                 last,
-                upper: upper.as_ref(),
+                upper: upper.as_ref().map(M::key_bytes),
             };
             let decoded =
                 descend_decoded::<M, F>(self.params, self.fetch, &pointer, &place).await?;

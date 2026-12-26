@@ -49,14 +49,14 @@ impl Name {
     /// The first rule broken, as a [`PathError`].
     pub fn new(name: impl Into<String>) -> Result<Self, PathError> {
         let name = name.into();
-        if name.is_empty() {
-            return Err(PathError::Empty);
-        }
-        if let Some(position) = name.find('/') {
-            return Err(PathError::Slash { position });
-        }
-        check_component(&name, 0)?;
+        check_name(name.as_bytes())?;
         Ok(Self(name))
+    }
+
+    /// A name already checked, as [`check_name`] checks it.
+    pub(crate) fn checked(name: String) -> Self {
+        debug_assert_eq!(check_name(name.as_bytes()), Ok(()));
+        Self(name)
     }
 
     /// The name as a string.
@@ -121,18 +121,14 @@ impl RepoPath {
     /// The first rule broken, as a [`PathError`].
     pub fn new(path: impl Into<String>) -> Result<Self, PathError> {
         let path = path.into();
-        if path.is_empty() {
-            return Err(PathError::Empty);
-        }
-        if path.len() > MAX_PATH_LEN {
-            return Err(PathError::TooLong { len: path.len() });
-        }
-        let mut start = 0;
-        for component in path.split('/') {
-            check_component(component, start)?;
-            start += component.len() + 1;
-        }
+        check_path(path.as_bytes())?;
         Ok(Self(path))
+    }
+
+    /// A path already checked, as [`check_path`] checks it.
+    pub(crate) fn checked(path: String) -> Self {
+        debug_assert_eq!(check_path(path.as_bytes()), Ok(()));
+        Self(path)
     }
 
     /// The path as a string.
@@ -177,10 +173,7 @@ impl RepoPath {
     /// Whether `other` is strictly inside this path: `a` is an ancestor of `a/b` and
     /// `a/b/c`, but not of `a` or `ab`.
     pub fn is_ancestor_of(&self, other: &Self) -> bool {
-        other
-            .0
-            .strip_prefix(&self.0)
-            .is_some_and(|rest| rest.starts_with('/'))
+        is_ancestor(&self.0, &other.0)
     }
 }
 
@@ -244,12 +237,68 @@ pub(crate) fn compare_paths(a: &[u8], b: &[u8]) -> Ordering {
     }
 }
 
+/// Whether the path `other` is strictly inside the path `path`: see
+/// [`RepoPath::is_ancestor_of`].
+pub(crate) fn is_ancestor(path: &str, other: &str) -> bool {
+    other
+        .strip_prefix(path)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Checks the rules of a [`Name`], as [`Name::new`] does, on its bytes, without making one:
+/// not empty, no `/`, then the rules of a component. The first rule broken is the error.
+pub(crate) fn check_name(name: &[u8]) -> Result<(), PathError> {
+    if name.is_empty() {
+        return Err(PathError::Empty);
+    }
+    // One pass over the bytes for the two a name can't hold. A `/` is refused first,
+    // wherever it is, so past a NUL the rest is searched for one.
+    if let Some(at) = name.iter().position(|&b| b == b'/' || b == 0) {
+        if let Some(slash) = name[at..].iter().position(|&b| b == b'/') {
+            return Err(PathError::Slash {
+                position: at + slash,
+            });
+        }
+        return Err(PathError::Nul { position: at });
+    }
+    if name.len() > MAX_NAME_LEN {
+        return Err(PathError::NameTooLong {
+            position: 0,
+            len: name.len(),
+        });
+    }
+    if name == b"." || name == b".." {
+        return Err(PathError::DotName { position: 0 });
+    }
+    Ok(())
+}
+
+/// Checks the rules of a [`RepoPath`], as [`RepoPath::new`] does, on its bytes, without
+/// making one.
+///
+/// The whole length is checked first, then the components from left to right; within a
+/// component: empty, NUL, length, then `.` and `..`.
+pub(crate) fn check_path(path: &[u8]) -> Result<(), PathError> {
+    if path.is_empty() {
+        return Err(PathError::Empty);
+    }
+    if path.len() > MAX_PATH_LEN {
+        return Err(PathError::TooLong { len: path.len() });
+    }
+    let mut start = 0;
+    for component in path.split(|&b| b == b'/') {
+        check_component(component, start)?;
+        start += component.len() + 1;
+    }
+    Ok(())
+}
+
 /// Checks one component that starts at byte `start` of its path.
-fn check_component(component: &str, start: usize) -> Result<(), PathError> {
+fn check_component(component: &[u8], start: usize) -> Result<(), PathError> {
     if component.is_empty() {
         return Err(PathError::EmptyName { position: start });
     }
-    if let Some(i) = component.bytes().position(|b| b == 0) {
+    if let Some(i) = component.iter().position(|&b| b == 0) {
         return Err(PathError::Nul {
             position: start + i,
         });
@@ -260,7 +309,7 @@ fn check_component(component: &str, start: usize) -> Result<(), PathError> {
             len: component.len(),
         });
     }
-    if component == "." || component == ".." {
+    if component == b"." || component == b".." {
         return Err(PathError::DotName { position: start });
     }
     Ok(())

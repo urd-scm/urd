@@ -387,18 +387,43 @@ pub(crate) struct Head {
 /// no byte after the last item ([`is_empty`](Self::is_empty)).
 pub(crate) struct Reader<'a> {
     rest: &'a [u8],
+    /// The length of the whole input.
+    len: usize,
 }
 
 impl<'a> Reader<'a> {
     /// A reader of `bytes`, from the start.
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        Self { rest: bytes }
+        Self {
+            rest: bytes,
+            len: bytes.len(),
+        }
     }
 
     /// The number of bytes not read yet. The size of an item is how much reading it took off.
     #[inline]
     pub(crate) fn remaining(&self) -> usize {
         self.rest.len()
+    }
+
+    /// The number of bytes read: where the next item starts in the input.
+    #[inline]
+    pub(crate) fn offset(&self) -> usize {
+        self.len - self.rest.len()
+    }
+
+    /// The bytes not read yet.
+    #[inline]
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        self.rest
+    }
+
+    /// Moves past the next `len` bytes, which a caller read from [`rest`](Self::rest): no
+    /// further than the end.
+    #[inline]
+    pub(crate) fn skip(&mut self, len: usize) {
+        debug_assert!(len <= self.rest.len());
+        self.rest = self.rest.get(len..).unwrap_or_default();
     }
 
     /// Whether every byte was read.
@@ -466,6 +491,18 @@ impl<'a> Reader<'a> {
     #[inline]
     pub(crate) fn take_text(&mut self, len: u64) -> Result<&'a str, DecodeError> {
         std::str::from_utf8(self.take(len)?).map_err(|_| DecodeError::InvalidUtf8)
+    }
+
+    /// Takes the `len` bytes of a text string whose head was read, checked as
+    /// [`take_text`](Self::take_text) checks them, as bytes.
+    #[inline]
+    pub(crate) fn take_text_bytes(&mut self, len: u64) -> Result<&'a [u8], DecodeError> {
+        let bytes = self.take(len)?;
+        // ASCII is UTF-8, and most text is ASCII: the whole check only for the rest.
+        if !bytes.is_ascii() && std::str::from_utf8(bytes).is_err() {
+            return Err(DecodeError::InvalidUtf8);
+        }
+        Ok(bytes)
     }
 
     /// Reads a byte string of exactly 32 bytes: `None` for one of another length, or for

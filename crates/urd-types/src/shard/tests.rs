@@ -471,7 +471,7 @@ fn check_layout<M: Subject>(entries: &[(M::Key, M::Value)]) {
         assert!(key == expected);
     }
     for (key, value) in entries.iter().step_by(7) {
-        let found = lookup::<M, M::Key, _>(params, root, key, reader(&store)).unwrap();
+        let found = lookup::<M, _>(params, root, M::key_bytes(key), reader(&store)).unwrap();
         let found = found.map(|found| M::entry_value(key, &found));
         assert_eq!(found, Some(M::entry_value(key, value)));
     }

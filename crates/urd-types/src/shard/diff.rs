@@ -23,30 +23,43 @@
 
 use std::cmp::Ordering;
 
-use super::read::{Frame, Place, Start, descend, load_root, seek};
-use super::{Change, DiffError, Fetch, Map, Params, Side};
+use super::read::{Frame, Place, Start, View, descend, load_root, seek, upper_key};
+use super::{Change, DiffError, EntryOf, Fetch, FetchError, Map, Params, ReadError, Side};
 use crate::Hash;
 
-/// What comes next on one side.
-enum Head<M: Map> {
+/// What comes next on one side: an item of a node on the path, by the depth of the node in
+/// the stack and the item's place in it.
+#[derive(Clone, Copy)]
+enum Head {
     /// An entry.
-    Entry(M::Key, M::Value),
+    Entry { depth: usize, index: usize },
     /// A pointer to a node not read yet.
-    Pointer(Unread<M>),
+    Pointer(Unread),
 }
 
 /// A pointer to a node not read yet, and the place of that node: what reading it takes.
-struct Unread<M: Map> {
-    pointer: M::Pointer,
+#[derive(Clone, Copy)]
+struct Unread {
+    /// The depth in the stack of the node that holds the pointer.
+    depth: usize,
+    /// The place of the pointer in that node.
+    index: usize,
+    /// The node it names.
+    id: Hash,
     /// The level of the node that holds the pointer.
     parent_level: u8,
     /// Whether the node it names is the last of its level.
     last: bool,
-    /// The first key of the next node of that level, if any.
-    upper: Option<M::Key>,
+    /// The first key of the next node of that level, if any: see [`Frame::upper`].
+    upper: Option<(usize, usize)>,
 }
 
 /// One side of a comparison: a walk over one map, which can pass over a node unread.
+///
+/// A head names an item of a node on the stack, and a frame names the first key of the node
+/// after its own by an item of a node below it on the stack: neither is popped while they
+/// are there, since a node is popped only once its items are all taken and the nodes read
+/// through it are popped.
 struct Walk<M: Map> {
     side: Side,
     /// The root, until it is read.
@@ -55,7 +68,7 @@ struct Walk<M: Map> {
     start: Option<Start<M::Key>>,
     /// The nodes read on the path to the head, from the root.
     stack: Vec<Frame<M>>,
-    head: Option<Head<M>>,
+    head: Option<Head>,
 }
 
 impl<M: Map> Walk<M> {
@@ -67,6 +80,11 @@ impl<M: Map> Walk<M> {
             stack: Vec::new(),
             head: None,
         }
+    }
+
+    /// The error of this side.
+    fn wrong<E>(&self, error: impl Into<FetchError<E>>) -> DiffError<E> {
+        DiffError::of(self.side, error.into())
     }
 
     /// Takes the frame of a node just read: moved to the place of the start, until the walk
@@ -83,53 +101,60 @@ impl<M: Map> Walk<M> {
         fetch: &mut F,
     ) -> Result<(), DiffError<F::Error>> {
         if let Some(root) = self.root.take() {
-            let side = self.side;
-            let node = load_root::<M, F>(params, root, fetch)
+            let node = load_root::<M, F>(params, root, fetch, false)
                 .await
-                .map_err(|error| DiffError::of(side, error))?;
+                .map_err(|error| self.wrong(error))?;
             self.push(Frame::new(node, true, None));
         }
         Ok(())
     }
 
+    /// The node at `depth` on the stack.
+    fn node(&self, depth: usize) -> &View<M> {
+        &self.stack[depth].node
+    }
+
+    /// The key of the item `index` of the node at `depth`, as bytes.
+    fn key(&self, depth: usize, index: usize) -> &[u8] {
+        self.node(depth).key(index)
+    }
+
+    /// The entry `index` of the node at `depth`, built.
+    fn entry(&self, depth: usize, index: usize) -> Result<EntryOf<M>, ReadError> {
+        self.node(depth).entry(index)
+    }
+
     /// Makes what comes next the head, if there is no head: the next entry of the node of
     /// level 0 being read, or else the next pointer of the lowest node with one left. No
     /// head after that is the end of the map.
-    fn fill(&mut self) {
+    fn fill(&mut self) -> Result<(), ReadError> {
         if self.head.is_some() {
-            return;
+            return Ok(());
         }
-        while let Some(frame) = self.stack.last_mut() {
-            match frame {
-                Frame::Entries(entries) => {
-                    if let Some((key, value)) = entries.next() {
-                        self.head = Some(Head::Entry(key, value));
-                        return;
-                    }
-                }
-                Frame::Pointers {
-                    level,
-                    pointers,
-                    next,
-                    last,
-                    upper,
-                } => {
-                    if let Some(pointer) = pointers.get(*next) {
-                        let pointer = pointer.clone();
-                        *next += 1;
-                        let child_upper = pointers
-                            .get(*next)
-                            .map(|pointer| M::first(pointer).clone())
-                            .or_else(|| upper.clone());
-                        self.head = Some(Head::Pointer(Unread {
-                            pointer,
-                            parent_level: *level,
-                            last: *last && *next == pointers.len(),
-                            upper: child_upper,
-                        }));
-                        return;
-                    }
-                }
+        loop {
+            let depth = self.stack.len().wrapping_sub(1);
+            let Some(frame) = self.stack.last_mut() else {
+                return Ok(());
+            };
+            let index = frame.next;
+            if index < frame.node.len() {
+                frame.next += 1;
+                let frame = &self.stack[depth];
+                let head = if frame.node.level() == 0 {
+                    Head::Entry { depth, index }
+                } else {
+                    let (last, upper) = frame.below(depth, index);
+                    Head::Pointer(Unread {
+                        depth,
+                        index,
+                        id: frame.node.pointer(index)?.id,
+                        parent_level: frame.node.level(),
+                        last,
+                        upper,
+                    })
+                };
+                self.head = Some(head);
+                return Ok(());
             }
             self.stack.pop();
         }
@@ -141,21 +166,27 @@ impl<M: Map> Walk<M> {
         &mut self,
         params: Params,
         fetch: &mut F,
-        pointer: Unread<M>,
+        pointer: Unread,
     ) -> Result<(), DiffError<F::Error>> {
         let place = Place {
             parent_level: pointer.parent_level,
             last: pointer.last,
-            upper: pointer.upper.as_ref(),
+            upper: upper_key(&self.stack, pointer.upper),
         };
-        let side = self.side;
-        let node = descend::<M, F>(params, fetch, &pointer.pointer, &place)
+        let pointing = self
+            .node(pointer.depth)
+            .pointer(pointer.index)
+            .map_err(|error| self.wrong(error))?;
+        let node = descend::<M, F>(params, fetch, &pointing, &place, false)
             .await
-            .map_err(|error| DiffError::of(side, error))?;
+            .map_err(|error| self.wrong(error))?;
         self.push(Frame::new(node, pointer.last, pointer.upper));
         Ok(())
     }
 }
+
+/// A key whose entry differs, and what each side holds there.
+type Differs<M> = (<M as Map>::Key, Change<<M as Map>::Value>);
 
 /// A comparison of two maps, which reads from a store it is given at each step: a comparison
 /// of whole trees runs one per directory on its path, all from one store.
@@ -218,75 +249,130 @@ where
         self.before.start(params, fetch).await?;
         self.after.start(params, fetch).await?;
         loop {
-            self.before.fill();
-            self.after.fill();
-            // Both heads are taken; what is not used goes back.
-            match (self.before.head.take(), self.after.head.take()) {
+            self.before
+                .fill()
+                .map_err(|error| self.before.wrong(error))?;
+            self.after.fill().map_err(|error| self.after.wrong(error))?;
+            let (before, after) = (&self.before, &self.after);
+            // A head is taken when it is used, and left for the next step when it is not.
+            match (before.head, after.head) {
                 (None, None) => return Ok(None),
-                (Some(Head::Entry(key, value)), None) => {
+                (Some(Head::Entry { depth, index }), None) => {
+                    let (key, value) = self.removed(depth, index)?;
                     return Ok(Some((key, Change::Removed(value))));
                 }
-                (None, Some(Head::Entry(key, value))) => {
+                (None, Some(Head::Entry { depth, index })) => {
+                    let (key, value) = self.added(depth, index)?;
                     return Ok(Some((key, Change::Added(value))));
                 }
                 (Some(Head::Pointer(pointer)), None) => {
+                    self.before.head = None;
                     self.before.descend(params, fetch, pointer).await?;
                 }
                 (None, Some(Head::Pointer(pointer))) => {
+                    self.after.head = None;
                     self.after.descend(params, fetch, pointer).await?;
                 }
-                (Some(Head::Entry(key, before)), Some(Head::Entry(other, after))) => {
-                    match key.cmp(&other) {
-                        Ordering::Less => {
-                            self.after.head = Some(Head::Entry(other, after));
-                            return Ok(Some((key, Change::Removed(before))));
-                        }
-                        Ordering::Greater => {
-                            self.before.head = Some(Head::Entry(key, before));
-                            return Ok(Some((other, Change::Added(after))));
-                        }
-                        Ordering::Equal => {
-                            if before != after {
-                                return Ok(Some((key, Change::Changed { before, after })));
-                            }
-                        }
+                (Some(Head::Entry { depth, index }), Some(Head::Entry { depth: d, index: i })) => {
+                    if let Some(change) = self.entries((depth, index), (d, i))? {
+                        return Ok(Some(change));
                     }
                 }
-                (Some(Head::Entry(key, value)), Some(Head::Pointer(pointer))) => {
-                    if key < *M::first(&pointer.pointer) {
-                        self.after.head = Some(Head::Pointer(pointer));
+                (Some(Head::Entry { depth, index }), Some(Head::Pointer(pointer))) => {
+                    let first = after.key(pointer.depth, pointer.index);
+                    if M::compare_key_bytes(before.key(depth, index), first) == Ordering::Less {
+                        let (key, value) = self.removed(depth, index)?;
                         return Ok(Some((key, Change::Removed(value))));
                     }
-                    self.before.head = Some(Head::Entry(key, value));
+                    self.after.head = None;
                     self.after.descend(params, fetch, pointer).await?;
                 }
-                (Some(Head::Pointer(pointer)), Some(Head::Entry(key, value))) => {
-                    if key < *M::first(&pointer.pointer) {
-                        self.before.head = Some(Head::Pointer(pointer));
+                (Some(Head::Pointer(pointer)), Some(Head::Entry { depth, index })) => {
+                    let first = before.key(pointer.depth, pointer.index);
+                    if M::compare_key_bytes(after.key(depth, index), first) == Ordering::Less {
+                        let (key, value) = self.added(depth, index)?;
                         return Ok(Some((key, Change::Added(value))));
                     }
-                    self.after.head = Some(Head::Entry(key, value));
+                    self.before.head = None;
                     self.before.descend(params, fetch, pointer).await?;
                 }
-                (Some(Head::Pointer(before)), Some(Head::Pointer(after))) => {
+                (Some(Head::Pointer(first)), Some(Head::Pointer(other))) => {
                     // By key, then the higher node first.
-                    let order = M::first(&before.pointer)
-                        .cmp(M::first(&after.pointer))
-                        .then(after.parent_level.cmp(&before.parent_level));
+                    let order = M::compare_key_bytes(
+                        before.key(first.depth, first.index),
+                        after.key(other.depth, other.index),
+                    )
+                    .then(other.parent_level.cmp(&first.parent_level));
                     match order {
                         // The same node at the same place on both sides: passed over.
-                        Ordering::Equal if M::id(&before.pointer) == M::id(&after.pointer) => {}
+                        Ordering::Equal if first.id == other.id => {
+                            self.before.head = None;
+                            self.after.head = None;
+                        }
                         Ordering::Less | Ordering::Equal => {
-                            self.after.head = Some(Head::Pointer(after));
-                            self.before.descend(params, fetch, before).await?;
+                            self.before.head = None;
+                            self.before.descend(params, fetch, first).await?;
                         }
                         Ordering::Greater => {
-                            self.before.head = Some(Head::Pointer(before));
-                            self.after.descend(params, fetch, after).await?;
+                            self.after.head = None;
+                            self.after.descend(params, fetch, other).await?;
                         }
                     }
                 }
             }
         }
+    }
+
+    /// Compares the heads of both sides, entries at `before` and `after` (depth and index):
+    /// what differs, if anything, taking the heads it uses.
+    fn entries<E>(
+        &mut self,
+        (depth, index): (usize, usize),
+        (other_depth, other_index): (usize, usize),
+    ) -> Result<Option<Differs<M>>, DiffError<E>> {
+        let (before, after) = (&self.before, &self.after);
+        let key = before.key(depth, index);
+        Ok(
+            match M::compare_key_bytes(key, after.key(other_depth, other_index)) {
+                Ordering::Less => {
+                    let (key, value) = self.removed(depth, index)?;
+                    Some((key, Change::Removed(value)))
+                }
+                Ordering::Greater => {
+                    let (key, value) = self.added(other_depth, other_index)?;
+                    Some((key, Change::Added(value)))
+                }
+                // Two entries of one map are equal exactly when their bytes are, their
+                // encoding being canonical: those that differ are built, and their values
+                // compared all the same.
+                Ordering::Equal
+                    if before.node(depth).item(index)
+                        == after.node(other_depth).item(other_index) =>
+                {
+                    self.before.head = None;
+                    self.after.head = None;
+                    None
+                }
+                Ordering::Equal => {
+                    let (key, before) = self.removed(depth, index)?;
+                    let (_, after) = self.added(other_depth, other_index)?;
+                    (before != after).then_some((key, Change::Changed { before, after }))
+                }
+            },
+        )
+    }
+
+    /// Takes the head of the side before, entry `index` of its node at `depth`, built.
+    fn removed<E>(&mut self, depth: usize, index: usize) -> Result<EntryOf<M>, DiffError<E>> {
+        self.before.head = None;
+        let side = &self.before;
+        side.entry(depth, index).map_err(|error| side.wrong(error))
+    }
+
+    /// Takes the head of the side after, entry `index` of its node at `depth`, built.
+    fn added<E>(&mut self, depth: usize, index: usize) -> Result<EntryOf<M>, DiffError<E>> {
+        self.after.head = None;
+        let side = &self.after;
+        side.entry(depth, index).map_err(|error| side.wrong(error))
     }
 }

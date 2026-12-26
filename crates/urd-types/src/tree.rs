@@ -66,20 +66,21 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroU8;
+use std::ops::Range;
 
 use crate::Hash;
 #[cfg(test)]
 use crate::cbor::Value;
-use crate::cbor::{self, Reader};
+use crate::cbor::{self, DecodeError, Reader};
 use crate::changeset::FileKind;
 use crate::id::{ContentId, TreeId, TreeKind, TreeShardId, TreeShardKind};
 use crate::object::{Object, ObjectError, ObjectType};
-use crate::path::{Name, PathError, RepoPath};
+use crate::path::{self, Name, PathError, RepoPath};
 use crate::schema;
 use crate::shard::{
-    self, AsyncWalk, BuildError, Builder, Built, Change, Compare, Decoded, DiffError, Fetch,
-    FetchError, Item, LayoutError, Map, MapKind, NewObject, Node, Params, ReadError, Ready, Start,
-    Top, UpdateError, Walk,
+    self, AsyncWalk, BuildError, Builder, Built, Change, Compare, DiffError, Fetch, FetchError,
+    Item, LayoutError, Map, MapKind, NewObject, Node, Params, ReadError, Ready, Skim, Start, Top,
+    UpdateError, Walk,
 };
 
 /// The contents of a directory, by name. See the [module documentation](self).
@@ -616,7 +617,12 @@ pub fn lookup<R: FnMut(Hash) -> Option<Vec<u8>>>(
     name: &str,
     read: R,
 ) -> Result<Option<Entry>, ReadError> {
-    shard::lookup::<TreeMap, str, R>(Params::of(MapKind::Tree), root.hash(), name, read)
+    shard::lookup::<TreeMap, R>(
+        Params::of(MapKind::Tree),
+        root.hash(),
+        name.as_bytes(),
+        read,
+    )
 }
 
 /// The entry `name` of the tree whose id is `root`, read from a store that may wait: as
@@ -631,8 +637,13 @@ pub async fn lookup_async<F: Fetch>(
     name: &str,
     fetch: F,
 ) -> Result<Option<Entry>, FetchError<F::Error>> {
-    shard::lookup_async::<TreeMap, str, F>(Params::of(MapKind::Tree), root.hash(), name, fetch)
-        .await
+    shard::lookup_async::<TreeMap, F>(
+        Params::of(MapKind::Tree),
+        root.hash(),
+        name.as_bytes(),
+        fetch,
+    )
+    .await
 }
 
 /// Checks that the tree whose id is `root` is laid out as the rule says: that building it
@@ -1209,7 +1220,9 @@ pub(crate) struct Totals {
 
 impl Map for TreeMap {
     const ROOT_TYPE: ObjectType = ObjectType::Tree;
+    const ROOT_WHAT: &'static str = "tree";
     const SHARD_TYPE: ObjectType = ObjectType::TreeShard;
+    const SHARD_WHAT: &'static str = "tree shard";
     const FLAT_ROOT: bool = true;
     /// A file with a name of one byte and a size under 24: `[name, 0, id, size]`.
     const SMALLEST_ITEM: usize = 1 + 2 + 1 + 34 + 1;
@@ -1313,16 +1326,51 @@ impl Map for TreeMap {
         pointer_value(pointer)
     }
 
-    fn read_item(reader: &mut Reader<'_>) -> Result<Item<Self>, ObjectError> {
-        read_item(reader)
+    fn read_item(reader: &mut Reader<'_>) -> Result<(Skim<Self>, Item<Self>), ObjectError> {
+        let (key, name, parts) = read_parts(reader)?;
+        let skim = skim(key, &parts);
+        let name = std::str::from_utf8(name).map_err(|_| DecodeError::InvalidUtf8)?;
+        let name = Name::checked(name.to_owned());
+        let item = match parts {
+            Parts::Entry(entry) => Item::Entry(name, entry),
+            Parts::Pointer {
+                id,
+                totals,
+                entries_size,
+            } => Item::Pointer(TreePointer {
+                first: name,
+                shard: TreeShardId::from_hash(id),
+                rollup: totals.rollup,
+                count: totals.count,
+                entries_size,
+            }),
+        };
+        Ok((skim, item))
     }
 
-    fn decode_root(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
-        shard::decode(bytes, ObjectType::Tree, "tree", params, true)
+    fn skim_item(reader: &mut Reader<'_>) -> Result<Skim<Self>, ObjectError> {
+        let (key, _, parts) = read_parts(reader)?;
+        Ok(skim(key, &parts))
     }
+}
 
-    fn decode_shard(bytes: &[u8], params: Params) -> Result<Decoded<Self>, ObjectError> {
-        shard::decode(bytes, ObjectType::TreeShard, "tree shard", params, false)
+/// What an item of a tree whose key is at `key` says, read as `parts`.
+fn skim(key: Range<usize>, parts: &Parts) -> Skim<TreeMap> {
+    match *parts {
+        Parts::Entry(entry) => Skim {
+            key,
+            totals: TreeMap::entry_totals(&entry),
+            pointer: None,
+        },
+        Parts::Pointer {
+            id,
+            totals,
+            entries_size,
+        } => Skim {
+            key,
+            totals,
+            pointer: Some((id, entries_size)),
+        },
     }
 }
 
@@ -1424,13 +1472,32 @@ fn pointer_value(pointer: &TreePointer) -> Value {
 /// Reads an item of a tree straight from its bytes: an entry, or a pointer, as its type
 /// says. Its shape is checked as its encoding writes it: the number of elements its type
 /// has, each of its type.
-fn read_item(reader: &mut Reader<'_>) -> Result<Item<TreeMap>, ObjectError> {
+/// An item of a tree as read, but for its name.
+enum Parts {
+    /// An entry.
+    Entry(Entry),
+    /// A pointer to a shard.
+    Pointer {
+        id: Hash,
+        totals: Totals,
+        entries_size: u64,
+    },
+}
+
+/// Reads the next item of a tree, each element checked, its name included, and gives the
+/// bytes of its name, and where they are in the input, with the rest of it.
+fn read_parts<'a>(reader: &mut Reader<'a>) -> Result<(Range<usize>, &'a [u8], Parts), ObjectError> {
     const WHAT: &str = "tree entry";
+    if let Some(parts) = read_written(reader) {
+        return Ok(parts);
+    }
     let len = schema::read_array(reader, WHAT)?;
     if len < 2 {
         return Err(ObjectError::Malformed(WHAT));
     }
-    let name = Name::new(schema::read_text(reader, "tree entry name")?)?;
+    let name = schema::read_text_bytes(reader, "tree entry name")?;
+    let end = reader.offset();
+    path::check_name(name)?;
     let code = schema::read_unsigned(reader, "tree entry type")?;
     let (shape, what) = match code {
         POINTER => (8, "tree pointer"),
@@ -1440,40 +1507,146 @@ fn read_item(reader: &mut Reader<'_>) -> Result<Item<TreeMap>, ObjectError> {
     if len != shape {
         return Err(ObjectError::Malformed(what));
     }
-    Ok(match code {
-        POINTER => Item::Pointer(TreePointer {
-            first: name,
-            shard: TreeShardId::from_hash(schema::read_hash(reader, "tree pointer id")?),
-            rollup: Rollup {
-                files: schema::read_unsigned(reader, "rollup")?,
-                dirs: schema::read_unsigned(reader, "rollup")?,
-                bytes: schema::read_unsigned(reader, "rollup")?,
+    let parts = match code {
+        POINTER => Parts::Pointer {
+            id: schema::read_hash(reader, "tree pointer id")?,
+            totals: Totals {
+                rollup: read_rollup(reader)?,
+                count: schema::read_unsigned(reader, "tree pointer count")?,
             },
-            count: schema::read_unsigned(reader, "tree pointer count")?,
             entries_size: schema::read_unsigned(reader, "tree pointer size")?,
+        },
+        DIR => Parts::Entry(Entry::Dir {
+            tree: TreeId::from_hash(schema::read_hash(reader, "tree entry id")?),
+            rollup: read_rollup(reader)?,
         }),
-        DIR => Item::Entry(
-            name,
-            Entry::Dir {
-                tree: TreeId::from_hash(schema::read_hash(reader, "tree entry id")?),
-                rollup: Rollup {
-                    files: schema::read_unsigned(reader, "rollup")?,
-                    dirs: schema::read_unsigned(reader, "rollup")?,
-                    bytes: schema::read_unsigned(reader, "rollup")?,
-                },
-            },
-        ),
         code => {
             let kind =
                 FileKind::from_code(code).ok_or(ObjectError::Malformed("tree entry type"))?;
-            Item::Entry(
-                name,
-                Entry::File {
-                    content: ContentId::from_hash(schema::read_hash(reader, "tree entry id")?),
-                    size: schema::read_unsigned(reader, "file size")?,
-                    kind,
-                },
-            )
+            Parts::Entry(Entry::File {
+                content: ContentId::from_hash(schema::read_hash(reader, "tree entry id")?),
+                size: schema::read_unsigned(reader, "file size")?,
+                kind,
+            })
         }
+    };
+    Ok((end - name.len()..end, name, parts))
+}
+
+/// Reads the next item as [`read_parts`] reads it when it has the shape a tree writes most:
+/// a name of ASCII in a text of at most 255 bytes, a kind of one byte, every head in its
+/// shortest form. Gives what [`read_parts`] gives for it; and `None`, having read nothing,
+/// for anything else, which [`read_parts`] then reads, and accepts or refuses.
+fn read_written<'a>(reader: &mut Reader<'a>) -> Option<(Range<usize>, &'a [u8], Parts)> {
+    let input = reader.rest();
+    let (&head, rest) = input.split_first()?;
+    let shape = match head {
+        0x84 => 4,
+        0x86 => 6,
+        0x88 => 8,
+        _ => return None,
+    };
+    let (&head, rest) = rest.split_first()?;
+    let (len, rest) = match head {
+        0x61..=0x77 => (usize::from(head - 0x60), rest),
+        0x78 => match rest.split_first()? {
+            (&len, rest) if len >= 24 => (usize::from(len), rest),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let start = reader.offset() + (input.len() - rest.len());
+    let (name, rest) = rest.split_at_checked(len)?;
+    if !name.is_ascii() || path::check_name(name).is_err() {
+        return None;
+    }
+    let (&code, rest) = rest.split_first()?;
+    let expected = match u64::from(code) {
+        POINTER => 8,
+        DIR => 6,
+        0..=2 => 4,
+        _ => return None,
+    };
+    if shape != expected {
+        return None;
+    }
+    let ([0x58, 0x20], rest) = rest.split_first_chunk::<2>()? else {
+        return None;
+    };
+    let (id, rest) = rest.split_first_chunk::<32>()?;
+    let id = Hash::from_bytes(*id);
+    let mut rest = rest;
+    let mut next = || {
+        let (value, after) = written_unsigned(rest)?;
+        rest = after;
+        Some(value)
+    };
+    let parts = match u64::from(code) {
+        POINTER => {
+            let rollup = Rollup {
+                files: next()?,
+                dirs: next()?,
+                bytes: next()?,
+            };
+            let count = next()?;
+            Parts::Pointer {
+                id,
+                totals: Totals { rollup, count },
+                entries_size: next()?,
+            }
+        }
+        DIR => Parts::Entry(Entry::Dir {
+            tree: TreeId::from_hash(id),
+            rollup: Rollup {
+                files: next()?,
+                dirs: next()?,
+                bytes: next()?,
+            },
+        }),
+        code => Parts::Entry(Entry::File {
+            content: ContentId::from_hash(id),
+            size: next()?,
+            kind: FileKind::from_code(code)?,
+        }),
+    };
+    reader.skip(input.len() - rest.len());
+    Some((start..start + len, name, parts))
+}
+
+/// The unsigned integer at the start of `bytes`, if its head is in its shortest form, and the
+/// bytes after it.
+fn written_unsigned(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let (&head, rest) = bytes.split_first()?;
+    match head {
+        0..=23 => Some((u64::from(head), rest)),
+        24 => match rest.split_first()? {
+            (&value, rest) if value >= 24 => Some((u64::from(value), rest)),
+            _ => None,
+        },
+        25 => {
+            let (value, rest) = rest.split_first_chunk::<2>()?;
+            let value = u16::from_be_bytes(*value);
+            (value > 0xff).then_some((u64::from(value), rest))
+        }
+        26 => {
+            let (value, rest) = rest.split_first_chunk::<4>()?;
+            let value = u32::from_be_bytes(*value);
+            (value > 0xffff).then_some((u64::from(value), rest))
+        }
+        27 => {
+            let (value, rest) = rest.split_first_chunk::<8>()?;
+            let value = u64::from_be_bytes(*value);
+            (value > 0xffff_ffff).then_some((value, rest))
+        }
+        _ => None,
+    }
+}
+
+/// Reads the totals of a directory: `files, dirs, bytes`.
+fn read_rollup(reader: &mut Reader<'_>) -> Result<Rollup, ObjectError> {
+    Ok(Rollup {
+        files: schema::read_unsigned(reader, "rollup")?,
+        dirs: schema::read_unsigned(reader, "rollup")?,
+        bytes: schema::read_unsigned(reader, "rollup")?,
     })
 }
