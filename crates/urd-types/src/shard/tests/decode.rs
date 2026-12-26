@@ -1,5 +1,8 @@
 //! The decoders of nodes against the reference, the decoders as they were first written:
-//! both must refuse the same bytes, and accept the others as the same node.
+//! both must refuse the same bytes, and accept the others as the same node. And against the
+//! oracle, the decoder as it was before nodes were read without building their items
+//! ([`old`]): the same error for the bytes refused, the same node and the same facts for the
+//! others.
 //!
 //! The bytes come from the builders, with small constants and with the real ones; from
 //! those nodes changed by one byte; and from values shaped like nodes, with items right or
@@ -14,14 +17,14 @@ use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
 
-use super::{FILE_CHANGES, Subject, TREE, file_changes, hash, tree_entries};
+use super::{FILE_CHANGES, Subject, TREE, file_changes, hash, old, tree_entries};
 use crate::Hash;
 use crate::cbor::{self, Value};
 use crate::changeset::{FileChange, FileChangeList, FileChangeMap, FileChangesBuilder, FileKind};
 use crate::id::{ChangesetId, ContentId, TreeId};
 use crate::object::{ObjectError, ObjectType};
 use crate::path::{Name, RepoPath};
-use crate::shard::{Decoded, Map, MapKind, NewObject, Params, reference};
+use crate::shard::{Decoded, Map, MapKind, NewObject, Node, Params, reference};
 use crate::tree::{Entry, Rollup, TreeBuilder, TreeMap, TreeRoot, TreeShard};
 
 /// Both results the same: both refusals, or the same node. Says whether it was accepted.
@@ -40,8 +43,57 @@ fn same<T: PartialEq + Debug>(
     }
 }
 
+/// The decoder and the old one, its oracle, give exactly the same: the same error, or the
+/// same node with the same facts.
+fn same_as_old<M: Map>(
+    new: Result<Decoded<M>, ObjectError>,
+    old: Result<old::Decoded<M>, ObjectError>,
+    bytes: &[u8],
+) where
+    M::Key: Debug + PartialEq,
+    M::Value: Debug + PartialEq,
+    M::Pointer: Debug + PartialEq,
+{
+    let (new, old) = match (new, old) {
+        (Ok(new), Ok(old)) => (new, old),
+        (Err(new), Err(old)) => {
+            assert_eq!(
+                new, old,
+                "the decoder and the old one refuse {bytes:02x?} differently"
+            );
+            return;
+        }
+        (new, old) => panic!(
+            "the decoder and the old one disagree on {bytes:02x?}: {:?}, and {:?}",
+            new.err(),
+            old.err()
+        ),
+    };
+    match (&new.node, &old.node) {
+        (Node::Entries(new), Node::Entries(old)) => assert_eq!(new, old, "the entries"),
+        (Node::Pointers(new_level, new), Node::Pointers(old_level, old)) => {
+            assert_eq!((new_level, new), (old_level, old), "the pointers");
+        }
+        _ => panic!("the decoder and the old one give nodes of two kinds for {bytes:02x?}"),
+    }
+    assert_eq!(
+        new.entries_size, old.entries_size,
+        "the size of the entries"
+    );
+    assert_eq!(new.closed, old.closed, "whether the node ends at a cut");
+    assert_eq!(new.sizes, old.sizes, "the size of each item");
+    assert_eq!(new.items, old.items, "where the items are");
+    assert_eq!(
+        new.tested, old.tested,
+        "what the hash test said of each item"
+    );
+}
+
 /// Decodes `bytes` both ways as an object of type `ty`, with the constants `params`, and
 /// checks that they agree. Says whether they were accepted.
+///
+/// The decoder agrees exactly with the old one, its oracle, too: the same error for bytes
+/// refused.
 ///
 /// Of a node accepted, what decoding found besides the node, which the readers and updates
 /// use, is also what the reference measures by encoding the node: the size of its entries,
@@ -50,6 +102,11 @@ fn same<T: PartialEq + Debug>(
 fn agree(ty: ObjectType, bytes: &[u8], params: Params) -> bool {
     match ty {
         ObjectType::Tree => {
+            same_as_old(
+                TreeMap::decode_root(bytes, params),
+                old::decode_root::<TreeMap>(bytes, params),
+                bytes,
+            );
             let new = TreeRoot::decode_with(bytes, params);
             let accepted = same(new, reference::tree_root(bytes, params), bytes);
             if accepted {
@@ -60,6 +117,11 @@ fn agree(ty: ObjectType, bytes: &[u8], params: Params) -> bool {
             accepted
         }
         ObjectType::TreeShard => {
+            same_as_old(
+                TreeMap::decode_shard(bytes, params),
+                old::decode_shard::<TreeMap>(bytes, params),
+                bytes,
+            );
             let new = TreeShard::decode_with(bytes, params);
             let accepted = same(new, reference::tree_shard(bytes, params), bytes);
             if accepted {
@@ -73,6 +135,16 @@ fn agree(ty: ObjectType, bytes: &[u8], params: Params) -> bool {
             accepted
         }
         ObjectType::FileChangeList => {
+            same_as_old(
+                FileChangeMap::decode_root(bytes, params),
+                old::decode_root::<FileChangeMap>(bytes, params),
+                bytes,
+            );
+            same_as_old(
+                FileChangeMap::decode_shard(bytes, params),
+                old::decode_shard::<FileChangeMap>(bytes, params),
+                bytes,
+            );
             let new = FileChangeList::decode_with(bytes, params);
             let accepted = same(new, reference::file_change_list(bytes, params), bytes);
             if accepted {

@@ -27,6 +27,7 @@ use crate::tree::{self, Entry, Rollup, Tree, TreeBuilder, TreeMap};
 mod decode;
 mod encode;
 mod flat;
+mod old;
 
 /// Small constants for trees: the largest generated entry is 72 bytes, the largest pointer
 /// 90. A pointer alone may reach the minimum, so that the rule that a node above level 0 holds
