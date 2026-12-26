@@ -520,11 +520,22 @@ impl<E: Env> Workspaces<E> {
 }
 
 /// Unmounts what a daemon that died left at `top`: a folder that answers `ENOTCONN`.
+///
+/// The kernel still answers for what it kept of the dead mount, as the attributes of its
+/// top, until they expire: a name it never looked up is asked instead, which only the
+/// daemon could answer.
 async fn clean<E: Env>(env: &E, top: &Path) {
-    let (fs, at) = (env.fs().clone(), top.to_path_buf());
+    let probe = match env.random_u64() {
+        Ok(random) => top.join(format!(".urd-probe-{random:016x}")),
+        Err(error) => {
+            tracing::warn!(top = %top.display(), %error, "no name to look for what a daemon that died left");
+            return;
+        }
+    };
+    let fs = env.fs().clone();
     let left = env
         .blocking(move || {
-            fs.metadata(&at).err().is_some_and(|error| {
+            fs.metadata(&probe).err().is_some_and(|error| {
                 error.raw_os_error() == Some(rustix::io::Errno::NOTCONN.raw_os_error())
             })
         })
