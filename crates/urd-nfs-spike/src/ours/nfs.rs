@@ -5,14 +5,11 @@
 //! - WRITE answers `UNSTABLE` with a verifier of the run, and COMMIT is the core's `fsync`:
 //!   the client keeps what it wrote until a COMMIT of the same run says it is durable, and
 //!   sends it again after a restart. A WRITE asked stable is synced before its answer.
-//! - READDIR and READDIRPLUS: the cookie of an entry is its place in a listing taken when the
-//!   client starts at cookie 0, kept as a handle of the core under a verifier until the
-//!   client reaches its end. `.` is 1, `..` is 2. A verifier no longer known (a restart, or
-//!   past the bound) takes the listing again and goes on at the same place.
+//! - READDIR and READDIRPLUS: the cookie of an entry is a hash of its name, and a folder is
+//!   listed in the order of the hashes, so a place in it holds whatever changes between two
+//!   pages and across restarts, with no state and no verifier. `.` is 1, `..` is 2.
 //! - ACCESS answers from the permission bits; the owner of every inode is the server's user.
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use urd_vfs::{Attr, DirEntry, Errno, Kind, OpenFlags, RenameFlags, RequestFs, SetAttr, TimeSet};
@@ -140,58 +137,15 @@ fn entry_size(len: usize) -> usize {
     4 + 8 + 4 + len.next_multiple_of(4) + 8
 }
 
-/// The listings READDIR goes through, by verifier.
-#[derive(Debug, Default)]
-pub struct Snapshots {
-    inner: Mutex<(BTreeMap<u64, (u64, u64)>, u64)>,
-}
-
-const SNAPSHOTS: usize = 1024;
-
-impl Snapshots {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (BTreeMap<u64, (u64, u64)>, u64)> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// The cookie of a name: 64-bit FNV-1a, halved (some clients take cookies as signed) and
+/// kept above `..`.
+fn cookie_of(name: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in name {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-
-    fn get(&self, dir: u64, verf: u64) -> Option<u64> {
-        match self.lock().0.get(&verf) {
-            Some((at, fh)) if *at == dir => Some(*fh),
-            _ => None,
-        }
-    }
-
-    /// Keeps the listing `fh` of `dir`: its verifier, and the listings to close past the
-    /// bound.
-    fn put(&self, dir: u64, fh: u64, start: u64) -> (u64, Vec<(u64, u64)>) {
-        let mut inner = self.lock();
-        if inner.1 == 0 {
-            inner.1 = start;
-        }
-        inner.1 += 1;
-        let verf = inner.1;
-        inner.0.insert(verf, (dir, fh));
-        let mut close = Vec::new();
-        while inner.0.len() > SNAPSHOTS {
-            if let Some((_, old)) = inner.0.pop_first() {
-                close.push(old);
-            }
-        }
-        (verf, close)
-    }
-
-    fn remove(&self, verf: u64) -> Option<(u64, u64)> {
-        self.lock().0.remove(&verf)
-    }
-
-    pub fn len(&self) -> usize {
-        self.lock().0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
+    (hash >> 1).max(3)
 }
 
 impl<F: RequestFs + 'static> Server<F> {
@@ -779,27 +733,24 @@ impl<F: RequestFs + 'static> Server<F> {
                 return Ok(());
             }
         };
-        let kept = if cookie > 2 {
-            self.dirs.get(dir, verf)
-        } else {
-            None
+        let _ = verf;
+        // The whole listing, in the order of the cookies: a place in it is the cookie of the
+        // last name the client had, and no change of the folder moves it.
+        let mut names = match self.listing(dir).await {
+            Ok(names) => names,
+            Err(error) => {
+                e.u32(status(error));
+                self.post_op(e, Some(&dattr));
+                return Ok(());
+            }
         };
-        let (verf, fh) = match kept {
-            Some(fh) => (verf, fh),
-            None => match self.snapshot(dir).await {
-                Ok(pair) => pair,
-                Err(error) => {
-                    e.u32(status(error));
-                    self.post_op(e, Some(&dattr));
-                    return Ok(());
-                }
-            },
-        };
+        names.sort_unstable_by_key(|(cookie, _, _)| *cookie);
         // The reply's body starts after the RPC header and the record mark.
         let body = 28;
         e.u32(OK);
         self.post_op(e, Some(&dattr));
-        e.u64(verf);
+        // No verifier: the cookies hold without one.
+        e.u64(0);
         let mut dir_used = 0usize;
         let mut full = false;
         let fits = |e: &Enc, name: usize, dir_used: &mut usize| {
@@ -832,50 +783,27 @@ impl<F: RequestFs + 'static> Server<F> {
         }
         let mut eof = !full;
         if !full {
-            let mark = (e.len(), dir_used);
-            let mut fh = fh;
-            let mut verf = verf;
-            for attempt in 0..2 {
-                let mut add = |entry: DirEntry<'_>| {
-                    if !fits(e, entry.name.len(), &mut dir_used) {
-                        eof = false;
-                        return false;
-                    }
-                    e.bool(true)
-                        .u64(entry.ino)
-                        .opaque(entry.name.as_bytes())
-                        .u64(entry.next + 2);
-                    if plus {
-                        self.post_op(e, entry.attr.as_ref());
-                        self.post_fh(e, entry.ino);
-                    }
-                    true
-                };
-                match self
-                    .fs
-                    .readdir(dir, fh, cookie.saturating_sub(2), plus, &mut add)
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(Errno::BadF) if attempt == 0 => {
-                        e.buf.truncate(mark.0);
-                        dir_used = mark.1;
-                        eof = true;
-                        self.dirs.remove(verf);
-                        match self.snapshot(dir).await {
-                            Ok((v, f)) => {
-                                (verf, fh) = (v, f);
-                                let at = mark.0 - 8;
-                                e.buf[at..at + 8].copy_from_slice(&verf.to_be_bytes());
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    Err(_) => break,
+            let from = names.partition_point(|(at, _, _)| *at <= cookie);
+            for (at, name, ino) in &names[from..] {
+                if !fits(e, name.len(), &mut dir_used) {
+                    eof = false;
+                    break;
                 }
-            }
-            if eof && let Some((dir, fh)) = self.dirs.remove(verf) {
-                let _ = self.fs.releasedir(dir, fh).await;
+                // With attributes: looked up now, so they are those of this moment.
+                let attr = if plus {
+                    match self.fs.lookup(dir, name).await {
+                        Ok(entry) => Some(entry.attr),
+                        // Gone since the listing: left out.
+                        Err(_) => continue,
+                    }
+                } else {
+                    None
+                };
+                e.bool(true).u64(*ino).opaque(name).u64(*at);
+                if plus {
+                    self.post_op(e, attr.as_ref());
+                    self.post_fh(e, *ino);
+                }
             }
         }
         e.bool(false).bool(eof);
@@ -890,14 +818,20 @@ impl<F: RequestFs + 'static> Server<F> {
         }
     }
 
-    /// A new listing of `dir`, kept: its verifier and handle.
-    async fn snapshot(&self, dir: u64) -> Result<(u64, u64), Errno> {
+    /// The names of `dir`, each with its cookie and inode number.
+    async fn listing(&self, dir: u64) -> Result<Vec<(u64, Vec<u8>, u64)>, Errno> {
         let fh = self.fs.opendir(dir).await?;
-        let (verf, close) = self.dirs.put(dir, fh, (self.verifier & 0xffff_ffff) << 32);
-        for (dir, fh) in close {
-            let _ = self.fs.releasedir(dir, fh).await;
-        }
-        Ok((verf, fh))
+        let mut names = Vec::new();
+        let listed = self
+            .fs
+            .readdir(dir, fh, 0, false, &mut |entry: DirEntry<'_>| {
+                let name = entry.name.as_bytes().to_vec();
+                names.push((cookie_of(&name), name, entry.ino));
+                true
+            })
+            .await;
+        let _ = self.fs.releasedir(dir, fh).await;
+        listed.map(|()| names)
     }
 
     async fn fsstat(&self, a: &mut Dec<'_>, e: &mut Enc) -> R {

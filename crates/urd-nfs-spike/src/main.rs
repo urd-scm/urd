@@ -195,15 +195,8 @@ fn serve(opts: &Opts) -> io::Result<()> {
             }
             "fuse" => {
                 let at = PathBuf::from(opts.get("mountpoint")?);
-                let served = urd_node::mount::Served::new(
-                    &env,
-                    Arc::clone(&vfs),
-                    &at,
-                    urd_node::mount::ServeOptions::default(),
-                )
-                .await?;
+                fuse = Some(fuse_mount(&env, &vfs, &at).await?);
                 bound = 0;
-                fuse = Some(served);
             }
             other => return Err(io::Error::other(format!("no layer {other}"))),
         }
@@ -269,11 +262,43 @@ fn serve(opts: &Opts) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 type Served = urd_node::mount::Served<
     RealEnv,
     MemSource,
     urd_vfs::StoreOverlay<RealEnv, urd_meta::LocalMeta<RealEnv>>,
 >;
+
+#[cfg(target_os = "linux")]
+async fn fuse_mount(env: &RealEnv, vfs: &Arc<SpikeVfs>, at: &Path) -> io::Result<Served> {
+    urd_node::mount::Served::new(
+        env,
+        Arc::clone(vfs),
+        at,
+        urd_node::mount::ServeOptions::default(),
+    )
+    .await
+}
+
+/// The daemon's FUSE mount is Linux's only: elsewhere there is none.
+#[cfg(not(target_os = "linux"))]
+enum Served {}
+
+#[cfg(not(target_os = "linux"))]
+impl Served {
+    async fn invalidate(&self) -> io::Result<usize> {
+        match *self {}
+    }
+
+    async fn unmount(self) -> io::Result<()> {
+        match self {}
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn fuse_mount(_: &RealEnv, _: &Arc<SpikeVfs>, _: &Path) -> io::Result<Served> {
+    Err(io::Error::other("the FUSE mount is Linux's only"))
+}
 
 /// One connection of the control socket: a command per line, an answer per line.
 async fn control_session(
@@ -363,11 +388,10 @@ async fn control_session(
                         .map(|(p, n)| format!("{}:{}", proc_name(p), n.load(Relaxed)))
                         .collect();
                     format!(
-                        "inline={} later={} handles={} listings={} inodes={} procs={}\n",
+                        "inline={} later={} handles={} inodes={} procs={}\n",
                         server.stats.inline.load(Relaxed),
                         server.stats.later.load(Relaxed),
                         server.handles.len(),
-                        server.dirs.len(),
                         vfs.loaded_inodes(),
                         procs.join(",")
                     )
@@ -443,6 +467,17 @@ fn touch_paths(top: &Path, paths: &[String]) -> usize {
 
 // ---------------------------------------------------------------------------------------
 // materialize, compare
+
+/// How a node of the mount differs from the model's.
+fn describe(mount: Option<&Node>, model: Option<&Node>) -> String {
+    let show = |node: Option<&Node>| match node {
+        None => "missing".to_owned(),
+        Some(Node::Dir { perm }) => format!("dir {perm:o}"),
+        Some(Node::File { perm, data }) => format!("file {perm:o} {} bytes", data.len()),
+        Some(Node::Link(target)) => format!("link to {}", String::from_utf8_lossy(target)),
+    };
+    format!("mount {} model {}", show(mount), show(model))
+}
 
 fn materialize(opts: &Opts) -> io::Result<()> {
     let items = base::load(opts.get("base")?, &opts.repo())?;
@@ -815,7 +850,7 @@ impl Side {
             CWD,
             self.at(path),
             flags | OFlags::CLOEXEC,
-            Mode::from_raw_mode(mode),
+            Mode::from_raw_mode(mode as _),
         )
         .map_err(raw)?;
         self.handles.push(fd);
@@ -907,8 +942,8 @@ impl Side {
                     .map(|stat| {
                         let kind = stat.st_mode & 0o170_000;
                         Answer::Stat(Seen {
-                            kind,
-                            perm: stat.st_mode & 0o7777,
+                            kind: u32::from(kind),
+                            perm: u32::from(stat.st_mode & 0o7777),
                             size: (kind != 0o040_000).then_some(stat.st_size as u64),
                             nlink: None,
                         })
@@ -927,7 +962,7 @@ impl Side {
                     Ok(meta) if meta.is_dir() => mode | 0o700,
                     _ => *mode,
                 };
-                rustix::fs::chmodat(CWD, &at, Mode::from_raw_mode(mode), AtFlags::empty())
+                rustix::fs::chmodat(CWD, &at, Mode::from_raw_mode(mode as _), AtFlags::empty())
                     .map(|()| Answer::Done)
                     .map_err(raw)
             }
@@ -964,7 +999,7 @@ impl Side {
                 .map(|()| Answer::Done)
                 .map_err(raw),
             Op::Mkdir { path, mode } => {
-                rustix::fs::mkdirat(CWD, self.at(path), Mode::from_raw_mode(*mode))
+                rustix::fs::mkdirat(CWD, self.at(path), Mode::from_raw_mode(*mode as _))
                     .map(|()| Answer::Done)
                     .map_err(raw)
             }
@@ -1089,8 +1124,9 @@ fn model(opts: &Opts) -> io::Result<()> {
                     .find(|k| a.get(*k) != b.get(*k))
                     .cloned()
                     .unwrap_or_default();
+                let what = describe(a.get(&first), b.get(&first));
                 failed = Some(format!(
-                    "case {case}: the trees differ after the calls, first at {first}"
+                    "case {case}: the trees differ after the calls, first at {first}: {what}"
                 ));
                 *by_op.entry("tree").or_default() += 1;
             }
@@ -1437,14 +1473,70 @@ fn bench(opts: &Opts) -> io::Result<()> {
                     fs::Permissions::from_mode(0o755),
                 )?;
             }
-            fs::remove_dir_all(&top)?;
-            "ops=2600".to_owned()
+            let made_ms = start.elapsed().as_secs_f64() * 1e3;
+            // The removal as the standard library makes it: names removed while the folder
+            // is read. Then what is left, if anything, and why.
+            let removed = fs::remove_dir_all(&top).map_err(|e| e.raw_os_error());
+            let all_ms = start.elapsed().as_secs_f64() * 1e3;
+            let left = leftovers(&top);
+            let _ = remove_tree(&top);
+            format!(
+                "ops=2600 made_ms={made_ms:.1} all_ms={all_ms:.1} remove_dir_all={removed:?} left={left}"
+            )
         }
         other => return Err(io::Error::other(format!("no workload {other}"))),
     };
     let ms = start.elapsed().as_secs_f64() * 1e3;
     println!("bench {label} {workload} ms={ms:.1} {detail}");
     Ok(())
+}
+
+/// What is left under `top`: the count, and a few names, of which `.nfs` ones are the
+/// client's renames of files removed while open.
+fn leftovers(top: &Path) -> String {
+    let mut names = Vec::new();
+    let mut stack = vec![top.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path.clone());
+            }
+            names.push(
+                path.strip_prefix(top)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    let silly = names
+        .iter()
+        .filter(|n| n.rsplit('/').next().unwrap_or("").starts_with(".nfs"))
+        .count();
+    let count = names.len();
+    names.sort();
+    names.truncate(4);
+    format!("{count}(nfs-renamed {silly}){names:?}")
+}
+
+/// Removes `top` whole, each folder read to its end before any of its names is removed.
+fn remove_tree(top: &Path) -> io::Result<()> {
+    if !top.exists() {
+        return Ok(());
+    }
+    let entries: Vec<_> = fs::read_dir(top)?.flatten().collect();
+    for entry in entries {
+        if entry.file_type()?.is_dir() {
+            remove_tree(&entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::remove_dir(top)
 }
 
 // ---------------------------------------------------------------------------------------

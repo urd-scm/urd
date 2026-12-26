@@ -117,3 +117,21 @@ jobs:
         run: cargo test --release -p urd-nfs-spike --test protocol -- --nocapture --test-threads 1
       - name: Real mounts, checks and measurements
         run: bash crates/urd-nfs-spike/mounts.sh
+
+  # The same on macOS, whose kernel has an NFS client and no FUSE.
+  nfs-spike-macos:
+    name: nfs spike (macOS mounts)
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 300
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release -p urd-nfs-spike
+      - name: Checks at the protocol level
+        run: cargo test --release -p urd-nfs-spike --test protocol -- --nocapture --test-threads 1
+      - name: Real mounts, checks and measurements
+        run: bash crates/urd-nfs-spike/mounts.sh

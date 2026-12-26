@@ -421,6 +421,66 @@ fn a_large_folder_lists_whole() {
     }
 }
 
+/// A folder emptied while it is listed, as a recursive removal does it: a page read, its
+/// names removed, the next page asked from the last cookie. Every name must come once.
+#[test]
+fn a_folder_emptied_while_listed() {
+    let mut items = Items::new();
+    items.insert("big".into(), Item::Dir);
+    for k in 0..3000 {
+        items.insert(format!("big/entry-{k:05}"), file(b"x", false));
+    }
+    println!("\n== a folder emptied while it is listed");
+    for layer in Layer::ALL {
+        let scratch = Scratch::new("emptied", layer);
+        let (running, _, _) = start(layer, &scratch, &items);
+        let mut c = Client::connect(&running.addr()).unwrap();
+        let top = c.mount().unwrap();
+        let dir = c.walk(&top, "big").unwrap().1.unwrap();
+        let (mut cookie, mut verf) = (0u64, 0u64);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pages = 0;
+        let mut error = None;
+        loop {
+            pages += 1;
+            let page = match c.readdirplus(&dir, cookie, verf, 8192, 8192) {
+                Ok(page) if page.status == 0 => page,
+                Ok(page) => {
+                    error = Some(format!("status {}", page.status));
+                    break;
+                }
+                Err(e) => {
+                    error = Some(e.to_string());
+                    break;
+                }
+            };
+            for entry in &page.entries {
+                cookie = entry.cookie;
+                if entry.name == b"." || entry.name == b".." {
+                    continue;
+                }
+                seen.insert(entry.name.clone());
+                c.remove(&dir, &entry.name).unwrap();
+            }
+            verf = page.verf;
+            if page.eof || pages > 1000 {
+                break;
+            }
+        }
+        let left = c
+            .list(&dir, false, 65_536)
+            .map(|entries| entries.len().saturating_sub(2));
+        println!(
+            "- {}: {pages} pages, {} names seen, left after: {left:?}, error: {error:?}",
+            layer.name(),
+            seen.len()
+        );
+        assert_eq!(seen.len(), 3000);
+        assert_eq!(left.unwrap(), 0);
+        running.stop().unwrap();
+    }
+}
+
 /// A handle taken before the server restarts, used after.
 #[test]
 fn handles_across_a_restart() {

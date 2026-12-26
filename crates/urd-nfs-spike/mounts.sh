@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# The real mounts of the comparison, on a Linux machine with passwordless sudo: the workspace
+# The real mounts of the comparison, on Linux or macOS with passwordless sudo: the workspace
 # served over NFSv3 by each layer and mounted by the kernel's client, beside the daemon's FUSE
 # mount and a folder of the disk. Prints `RESULT` lines; unmounts and stops what it started on
 # exit.
 #
-# Sections (all by default, or those named): proto model restart stale bench writes
+# Sections (all by default, or those named): proto model listing restart stale bench writes
 #
 # Targets: fuse; ours; ours-stable (the overlay made durable before a change of names or
 # attributes is answered); nfsserve (handles of the process); nfsserve-stable (handles of the
 # workspace); nfsserve-stable-sync (and durable before a change or a write is answered).
 
-set -uo pipefail
+set -o pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BIN=${BIN:-$ROOT/target/release/urd-nfs-spike}
@@ -19,14 +19,32 @@ PORT=${PORT:-20490}
 MNT=$W/mnt
 CONTROL=${CONTROL:-$W/control}
 ROUNDS=${ROUNDS:-3}
-SECTIONS=${*:-proto model restart stale bench writes}
+SECTIONS=${*:-proto model listing restart stale bench writes}
 SERVER_PID=
 
 mkdir -p "$W" "$MNT"
 
+OS=$(uname)
+if [ "$OS" = Darwin ]; then
+    DISK=apfs
+    NFS_OPTS="vers=3,tcp,port=$PORT,mountport=$PORT,nolocks,locallocks,soft,rsize=1048576,wsize=1048576"
+    DROP="sudo purge"
+    is_mounted() { mount | grep -q " on $MNT "; }
+    force_unmount() { sudo umount -f "$MNT"; }
+else
+    DISK=ext4
+    NFS_OPTS="vers=3,proto=tcp,port=$PORT,mountport=$PORT,mountproto=tcp,mountvers=3,nolock,soft,timeo=100,retrans=3,rsize=1048576,wsize=1048576"
+    DROP="echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null"
+    is_mounted() { mountpoint -q "$MNT"; }
+    force_unmount() { sudo umount -f -l "$MNT" 2>/dev/null || fusermount3 -u -z "$MNT" 2>/dev/null; }
+fi
+
+# The daemon's FUSE mount is Linux's only.
+skip() { [ "$1" = fuse ] && [ "$OS" = Darwin ]; }
+
 cleanup() {
-    if mountpoint -q "$MNT"; then
-        sudo umount -f -l "$MNT" 2>/dev/null || fusermount3 -u -z "$MNT" 2>/dev/null
+    if is_mounted; then
+        force_unmount
     fi
     if [ -n "$SERVER_PID" ]; then
         kill -TERM "$SERVER_PID" 2>/dev/null
@@ -38,9 +56,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
-NFS_OPTS="vers=3,proto=tcp,port=$PORT,mountport=$PORT,mountproto=tcp,mountvers=3,nolock,soft,timeo=100,retrans=3,rsize=1048576,wsize=1048576"
-
 log() { echo "== $*"; }
+
+# A command stopped after N seconds (no `timeout` on macOS).
+within() {
+    local secs=$1
+    shift
+    perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
+}
+
+now_ms() { perl -MTime::HiRes=time -e 'printf "%.0f\n", time * 1000'; }
 
 layer_of() {
     case $1 in
@@ -106,12 +131,12 @@ mount_nfs() {
 }
 
 unmount_nfs() {
-    sudo umount "$MNT" 2>/dev/null || sudo umount -f -l "$MNT"
+    sudo umount "$MNT" 2>/dev/null || force_unmount
 }
 
 drop_caches() {
     sync
-    echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+    eval "$DROP"
 }
 
 fresh_state() {
@@ -140,9 +165,14 @@ unmount_and_stop() {
 section() { [[ " $SECTIONS " == *" $1 "* ]]; }
 
 uname -a
-mount.nfs -V 2>&1 | head -1 || true
-nproc
-free -g | head -2
+if [ "$OS" = Darwin ]; then
+    sw_vers
+    sysctl -n hw.ncpu hw.memsize
+else
+    mount.nfs -V 2>&1 | head -1 || true
+    nproc
+    free -g | head -2
+fi
 
 # ---------------------------------------------------------------------------------------
 if section proto; then
@@ -170,6 +200,7 @@ if section model; then
     for seed in 1 2 3; do
         spec="model:$seed:64"
         for target in fuse ours ours-stable nfsserve; do
+            if skip "$target"; then continue; fi
             rm -rf "$W/model"
             "$BIN" materialize --base "$spec" --to "$W/model" || exit 1
             state=$(fresh_state)
@@ -192,6 +223,42 @@ if section model; then
 fi
 
 # ---------------------------------------------------------------------------------------
+if section listing; then
+    log "a folder of 5,000 names listed through the mount, then removed"
+    rm -rf "$W/disk-wide"
+    "$BIN" materialize --base wide --to "$W/disk-wide" || exit 1
+    for target in ext4 fuse ours nfsserve; do
+        if skip "$target"; then continue; fi
+        if [ "$target" = ext4 ]; then
+            dir=$W/disk-wide
+        else
+            serve_and_mount "$target" wide "" "" || exit 1
+            dir=$MNT
+        fi
+        label=${target/ext4/$DISK}
+        for how in "ls" "ls -l" "find"; do
+            # shellcheck disable=SC2086
+            within 120 $how "$dir/wide" >"$W/listing.out" 2>"$W/listing.err"
+            status=$?
+            echo "RESULT listing $label $how lines=$(wc -l <"$W/listing.out" | tr -d ' ') status=$status err=$(head -c 200 "$W/listing.err" | tr '\n' ' ')"
+        done
+        for tree in wide deep; do
+            start=$(now_ms)
+            within 120 rm -rf "$dir/$tree" 2>"$W/listing.err"
+            status=$?
+            end=$(now_ms)
+            left=$(find "$dir/$tree" 2>/dev/null | wc -l | tr -d ' ')
+            echo "RESULT listing $label rm -rf $tree status=$status ms=$((end - start)) left=$left err=$(head -c 200 "$W/listing.err" | tr '\n' ' ')"
+        done
+        if [ "$target" = ext4 ]; then
+            rm -rf "$W/disk-wide"
+        else
+            unmount_and_stop "$target"
+        fi
+    done
+fi
+
+# ---------------------------------------------------------------------------------------
 if section restart; then
     log "a restart of the server under a mount that stays: a stop (TERM) and a crash (KILL)"
     for case in ours:TERM ours:KILL ours-stable:KILL nfsserve:TERM nfsserve-stable:TERM nfsserve-stable:KILL nfsserve-stable-sync:KILL; do
@@ -199,15 +266,20 @@ if section restart; then
         signal=${case#*:}
         state=$(fresh_state)
         start_server "$target" gen-small "" "$state" || exit 1
-        mount_nfs || exit 1
+        # Hard: the client waits for the server to come back rather than failing calls.
+        mount_nfs hard || exit 1
         # The new server on the same state; then the client's caches of what is not open are
         # dropped (written pages stay), so that what follows asks the new server.
         cat >"$W/restart.sh" <<EOF
 "$BIN" serve --layer $(layer_of "$target") $(args_of "$target") --base gen-small --state "$state" --port $PORT --control "$CONTROL" --repo "$ROOT" >"$W/server2.out" 2>"$W/server2.err" &
 echo \$! >"$W/restarted.pid"
-for _ in \$(seq 1 600); do
+started=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
+for _ in \$(seq 1 900); do
     if grep -q '^ready' "$W/server2.out" 2>/dev/null; then
-        echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+        ready=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
+        $DROP
+        dropped=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
+        echo "ready_after_ms=\$((ready - started)) drop_ms=\$((dropped - ready))" >"$W/restart-timing"
         exit 0
     fi
     sleep 0.1
@@ -215,7 +287,9 @@ done
 exit 1
 EOF
         old=$SERVER_PID
+        rm -f "$W/restart-timing"
         "$BIN" restart --mount "$MNT" --pid "$old" --script "$W/restart.sh" --signal "$signal" | sed "s/^/RESULT restart $target $signal /"
+        echo "RESULT restart $target $signal timing $(cat "$W/restart-timing" 2>/dev/null) | $(head -1 "$W/server2.out") | $(tail -2 "$W/server2.err" | tr '\n' ' ')"
         wait "$old" 2>/dev/null
         SERVER_PID=$(cat "$W/restarted.pid")
         rm -f "$W/restarted.pid"
@@ -242,6 +316,7 @@ if section stale; then
             read -r probe variant <<<"$run"
             if [ "$base" != gen-small ] && [ "$probe" != all ]; then continue; fi
             target=${variant%%:*}
+            if skip "$target"; then continue; fi
             opt=""
             if [[ "$variant" == *:* ]]; then opt=${variant#*:}; fi
             extra=""
@@ -277,9 +352,13 @@ if section bench; then
             workloads="find ls stat read1000"
             if [ "$spec" = gen ]; then workloads="$workloads big"; fi
             for workload in $workloads; do
-                for target in ext4 fuse ours nfsserve ours-ac0; do
-                    if [ "$target" = ours-ac0 ] && [ "$round" != 1 ]; then continue; fi
-                    label="$target $spec r$round"
+                for target in ext4 fuse ours nfsserve ours-ac0 ours-rdirplus; do
+                    if skip "$target"; then continue; fi
+                    case "$target" in
+                    ours-ac0 | ours-rdirplus) if [ "$round" != 1 ]; then continue; fi ;;
+                    esac
+                    if [ "$target" = ours-rdirplus ] && [ "$OS" != Darwin ]; then continue; fi
+                    label="${target/ext4/$DISK} $spec r$round"
                     if [ "$target" = ext4 ]; then
                         dir=$W/ext4-gen
                         if [ "$spec" != gen ]; then dir=$W/ext4-urd; fi
@@ -290,16 +369,17 @@ if section bench; then
                     fi
                     serve_target=$target
                     extra=""
-                    if [ "$target" = ours-ac0 ]; then
-                        serve_target=ours
-                        extra="actimeo=0"
-                    fi
+                    case "$target" in
+                    ours-ac0) serve_target=ours extra="actimeo=0" ;;
+                    # The macOS client lists with READDIR and looks each name up unless asked.
+                    ours-rdirplus) serve_target=ours extra="rdirplus" ;;
+                    esac
                     serve_and_mount "$serve_target" "$spec" "" "$extra" || exit 1
                     drop_caches
                     "$BIN" bench --dir "$MNT" --base "$spec" --repo "$ROOT" --workload "$workload" --label "$label cold" | sed 's/^/RESULT /'
                     "$BIN" bench --dir "$MNT" --base "$spec" --repo "$ROOT" --workload "$workload" --label "$label warm" | sed 's/^/RESULT /'
                     if [ "$serve_target" = ours ]; then
-                        echo "RESULT stats $label $workload $(timeout 5 "$BIN" ask --control "$CONTROL" --command stats 2>/dev/null || true)"
+                        echo "RESULT stats $label $workload $("$BIN" ask --control "$CONTROL" --command stats 2>/dev/null || true)"
                     fi
                     unmount_and_stop "$serve_target"
                 done
@@ -315,8 +395,9 @@ if section writes; then
     for round in 1 2 3; do
         for workload in write meta; do
             for target in ext4 fuse ours ours-stable nfsserve nfsserve-stable-sync; do
+                if skip "$target"; then continue; fi
                 if [ "$target" = ext4 ]; then
-                    "$BIN" bench --dir "$W/ext4-w" --workload "$workload" --label "$target r$round" | sed 's/^/RESULT /'
+                    "$BIN" bench --dir "$W/ext4-w" --workload "$workload" --label "$DISK r$round" | sed 's/^/RESULT /'
                     continue
                 fi
                 serve_and_mount "$target" gen-small "" "" || exit 1

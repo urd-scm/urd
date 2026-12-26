@@ -4,8 +4,8 @@
 //! What the trait gives and takes shapes the mapping:
 //! - LOOKUP gives a file id only: the crate asks GETATTR next, a second call of the core.
 //! - READDIR(PLUS) pages by "the entries after this file id": no verifier reaches the trait,
-//!   so the adapter keeps the last listing of each folder, with the place of each id it gave,
-//!   and takes a new one when the client starts again (`start_after` 0). Plain READDIR never
+//!   so the adapter lists the folder whole at each page, in the order of the ids, and goes
+//!   on at the first id past the one given, which holds across changes. Plain READDIR never
 //!   passes the cookie on (`readdir_simple` has none): a folder larger than one page is
 //!   listed from its start again at each call.
 //! - WRITE is answered `FILE_SYNC` by the crate, and COMMIT is not served: the core's
@@ -15,8 +15,7 @@
 //! - File handles: by default the crate's, which carry the time the process started and
 //!   go stale at every restart; `stable_handles` gives the workspace's salt instead.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -63,17 +62,10 @@ fn time_of(time: &nfstime3) -> SystemTime {
     UNIX_EPOCH + std::time::Duration::new(u64::from(time.seconds), time.nseconds.min(999_999_999))
 }
 
-/// The last listing of a folder: the core's handle, and the place after each id given.
-struct Listing {
-    fh: u64,
-    after: BTreeMap<u64, u64>,
-}
-
 /// The core, as `nfsserve` calls it.
 pub struct Theirs<F> {
     pub fs: Arc<F>,
     pub handles: Handles,
-    listings: Mutex<BTreeMap<u64, Listing>>,
     uid: u32,
     gid: u32,
     /// Handles that stay valid across restarts: the workspace's salt.
@@ -95,7 +87,6 @@ impl<F: RequestFs + 'static> Theirs<F> {
         Self {
             fs,
             handles: Handles::default(),
-            listings: Mutex::new(BTreeMap::new()),
             uid: rustix::process::getuid().as_raw(),
             gid: rustix::process::getgid().as_raw(),
             stable_handles,
@@ -163,19 +154,6 @@ impl<F: RequestFs + 'static> Theirs<F> {
         let uid = matches!(attr.uid, set_uid3::uid(uid) if uid != self.uid);
         let gid = matches!(attr.gid, set_gid3::gid(gid) if gid != self.gid);
         !uid && !gid
-    }
-
-    fn listings(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, Listing>> {
-        self.listings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    async fn close_listing(&self, dir: u64) {
-        let old = self.listings().remove(&dir);
-        if let Some(old) = old {
-            let _ = self.fs.releasedir(dir, old.fh).await;
-        }
     }
 }
 
@@ -356,61 +334,37 @@ impl<F: RequestFs + 'static> NFSFileSystem for Theirs<F> {
         start_after: fileid3,
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3> {
-        // The place to go on from: in the folder's last listing, if it gave that id.
-        let kept = if start_after == 0 {
-            None
-        } else {
-            self.listings()
-                .get(&dirid)
-                .and_then(|listing| listing.after.get(&start_after).map(|at| (listing.fh, *at)))
-        };
-        let (fh, offset, skip_to) = match kept {
-            Some((fh, at)) => (fh, at, None),
-            None => {
-                self.close_listing(dirid).await;
-                let fh = self.fs.opendir(dirid).await.map_err(status)?;
-                self.listings().insert(
-                    dirid,
-                    Listing {
-                        fh,
-                        after: BTreeMap::new(),
-                    },
-                );
-                (fh, 0, (start_after != 0).then_some(start_after))
-            }
-        };
+        // The crate goes on after the id of the last entry it gave: the whole listing in the
+        // order of the ids, so that place holds whatever changes between two pages.
+        let fh = self.fs.opendir(dirid).await.map_err(status)?;
+        let mut names = Vec::new();
+        let listed = self
+            .fs
+            .readdir(dirid, fh, 0, false, &mut |entry: urd_vfs::DirEntry<'_>| {
+                names.push((entry.ino, entry.name.as_bytes().to_vec()));
+                true
+            })
+            .await;
+        let _ = self.fs.releasedir(dirid, fh).await;
+        listed.map_err(status)?;
+        names.sort_unstable();
+        let from = names.partition_point(|(ino, _)| *ino <= start_after);
         let mut entries = Vec::new();
-        let mut skipping = skip_to;
         let mut end = true;
-        let mut given = Vec::new();
-        let mut add = |entry: urd_vfs::DirEntry<'_>| {
-            if let Some(after) = skipping {
-                if entry.ino == after {
-                    skipping = None;
-                }
-                given.push((entry.ino, entry.next));
-                return true;
-            }
+        for (ino, name) in &names[from..] {
             if entries.len() >= max_entries {
                 end = false;
-                return false;
+                break;
             }
-            given.push((entry.ino, entry.next));
+            // Gone since the listing: left out.
+            let Ok(entry) = self.fs.lookup(dirid, name).await else {
+                continue;
+            };
             entries.push(NfsDirEntry {
-                fileid: entry.ino,
-                name: entry.name.as_bytes().into(),
-                attr: entry.attr.map(|attr| self.fattr(&attr)).unwrap_or_default(),
+                fileid: *ino,
+                name: name.clone().into(),
+                attr: self.fattr(&entry.attr),
             });
-            true
-        };
-        self.fs
-            .readdir(dirid, fh, offset, true, &mut add)
-            .await
-            .map_err(status)?;
-        if end {
-            self.close_listing(dirid).await;
-        } else if let Some(listing) = self.listings().get_mut(&dirid) {
-            listing.after.extend(given);
         }
         Ok(ReadDirResult { entries, end })
     }

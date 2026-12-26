@@ -24,8 +24,6 @@ use urd_vfs::{ROOT, RequestFs};
 use crate::handles::Handles;
 use crate::xdr::Dec;
 
-pub use nfs::Snapshots;
-
 pub const NFS_PROGRAM: u32 = 100_003;
 pub const MOUNT_PROGRAM: u32 = 100_005;
 
@@ -44,7 +42,6 @@ pub struct Stats {
 pub struct Server<F> {
     pub fs: Arc<F>,
     pub handles: Handles,
-    pub dirs: Snapshots,
     /// Makes the file handles of this workspace: kept across restarts.
     pub salt: u64,
     /// Changes at each start: a client whose writes were answered "unstable" by another run
@@ -65,7 +62,6 @@ impl<F: RequestFs + 'static> Server<F> {
         Self {
             fs,
             handles: Handles::default(),
-            dirs: Snapshots::default(),
             salt,
             verifier,
             uid: rustix::process::getuid().as_raw(),

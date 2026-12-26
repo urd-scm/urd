@@ -366,6 +366,33 @@ pub fn load(spec: &str, repo: &Path) -> io::Result<Items> {
         Ok(generated(true))
     } else if spec == "gen-small" {
         Ok(generated(false))
+    } else if spec == "wide" {
+        // One folder of 5,000 small files, and one of 100 folders of 10.
+        let mut items = Items::new();
+        items.insert("wide".into(), Item::Dir);
+        for k in 0..5000 {
+            items.insert(
+                format!("wide/entry-{k:05}.txt"),
+                Item::File {
+                    exec: false,
+                    data: Arc::from(&b"x\n"[..]),
+                },
+            );
+        }
+        items.insert("deep".into(), Item::Dir);
+        for d in 0..100 {
+            items.insert(format!("deep/d{d:03}"), Item::Dir);
+            for f in 0..10 {
+                items.insert(
+                    format!("deep/d{d:03}/f{f}.txt"),
+                    Item::File {
+                        exec: false,
+                        data: Arc::from(&b"y\n"[..]),
+                    },
+                );
+            }
+        }
+        Ok(items)
     } else if spec == "gen-small-next" {
         Ok(generated_next(generated(false)))
     } else if spec == "gen-next" {
