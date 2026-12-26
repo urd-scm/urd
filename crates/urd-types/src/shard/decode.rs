@@ -40,7 +40,7 @@ use std::cmp::Ordering;
 use std::num::NonZeroU8;
 use std::ops::Range;
 
-use super::{Cutter, ITEMS, LEVEL, Map, Node, Params, Role, ShardError};
+use super::{Cutter, EntryOf, ITEMS, LEVEL, Map, Node, Params, Role, ShardError};
 use crate::Hash;
 use crate::cbor::{DecodeError, Reader};
 use crate::object::{self, ObjectError, ObjectType};
@@ -88,6 +88,12 @@ pub(crate) struct Decoded<M: Map> {
     /// every item of a flat map, which is not cut. An update that makes the node again from
     /// the same items need not run it again.
     pub(crate) tested: Vec<Option<bool>>,
+}
+
+/// The items of a node, built as decoding reads them: entries or pointers, as the first is.
+pub(crate) struct Built<M: Map> {
+    entries: Vec<EntryOf<M>>,
+    pointers: Vec<M::Pointer>,
 }
 
 /// Where an item is in the bytes of its node.
@@ -195,31 +201,14 @@ impl<M: Map> Layout<M> {
         M::skim_item(&mut Reader::new(self.item(bytes, i)))
     }
 
-    /// The node of this layout, whose items, built in order, are `items`.
-    fn node(&self, items: Vec<Item<M>>) -> Result<Node<M>, ObjectError> {
-        Ok(match NonZeroU8::new(self.level) {
-            None => Node::Entries(
-                items
-                    .into_iter()
-                    .map(|item| match item {
-                        Item::Entry(key, value) => Ok((key, value)),
-                        // Decoding refused a pointer in a node of level 0.
-                        Item::Pointer(_) => Err(ShardError::PointerAtLevelZero),
-                    })
-                    .collect::<Result<_, _>>()?,
-            ),
-            Some(level) => Node::Pointers(
-                level,
-                items
-                    .into_iter()
-                    .map(|item| match item {
-                        Item::Pointer(pointer) => Ok(pointer),
-                        // Decoding refused an entry in a node above level 0.
-                        Item::Entry(..) => Err(ShardError::EntryAboveLevelZero),
-                    })
-                    .collect::<Result<_, _>>()?,
-            ),
-        })
+    /// The node of this layout, whose items, built in order, are `built`.
+    fn node(&self, built: Built<M>) -> Node<M> {
+        // Decoding refused the items of the other kind than its level says.
+        debug_assert!(built.entries.is_empty() || built.pointers.is_empty());
+        match NonZeroU8::new(self.level) {
+            None => Node::Entries(built.entries),
+            Some(level) => Node::Pointers(level, built.pointers),
+        }
     }
 
     /// The decoded node `node`, with the facts of this layout.
@@ -261,9 +250,12 @@ pub(crate) fn layout_built<M: Map>(
     params: Params,
     flat_root: bool,
 ) -> Result<(Layout<M>, Node<M>), ObjectError> {
-    let mut items = Vec::new();
-    let layout = read::<M>(bytes, ty, what, params, flat_root, true, Some(&mut items))?;
-    let node = layout.node(items)?;
+    let mut built = Built {
+        entries: Vec::new(),
+        pointers: Vec::new(),
+    };
+    let layout = read::<M>(bytes, ty, what, params, flat_root, true, Some(&mut built))?;
+    let node = layout.node(built);
     Ok((layout, node))
 }
 
@@ -289,7 +281,7 @@ fn read<M: Map>(
     params: Params,
     flat_root: bool,
     record: bool,
-    built: Option<&mut Vec<Item<M>>>,
+    built: Option<&mut Built<M>>,
 ) -> Result<Layout<M>, ObjectError> {
     let payload = object::payload(bytes, ty)?;
     // Where the payload starts in the bytes: the place of an item there is its place in them.
@@ -479,7 +471,7 @@ impl<M: Map> Items<M> {
         reader: &mut Reader<'_>,
         bytes: &[u8],
         what: &'static str,
-        mut built: Option<&mut Vec<Item<M>>>,
+        mut built: Option<&mut Built<M>>,
     ) -> Result<(), ObjectError> {
         let count = schema::read_array(reader, what)?;
         if count == 0 {
@@ -492,9 +484,7 @@ impl<M: Map> Items<M> {
             .unwrap_or(usize::MAX)
             .min(reader.remaining() / M::SMALLEST_ITEM);
         self.places.reserve(room);
-        if let Some(built) = built.as_deref_mut() {
-            built.reserve(room);
-        }
+
         let first = reader.offset();
         for _ in 0..count {
             let start = reader.offset();
@@ -502,7 +492,16 @@ impl<M: Map> Items<M> {
                 let (skim, item) = M::read_item(reader)?;
                 let size = reader.offset() - start;
                 if self.push(bytes, start, size, &skim)? {
-                    built.push(item);
+                    match item {
+                        Item::Entry(key, value) => {
+                            built.entries.reserve(room);
+                            built.entries.push((key, value));
+                        }
+                        Item::Pointer(pointer) => {
+                            built.pointers.reserve(room);
+                            built.pointers.push(pointer);
+                        }
+                    }
                 }
             } else {
                 let skim = M::skim_item(reader)?;
