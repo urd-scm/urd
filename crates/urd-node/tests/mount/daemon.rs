@@ -1,11 +1,14 @@
 //! Working copies mounted by a daemon: their base read from its cache, fetched upstream as
 //! it is read and once; their changes kept across its restarts; a marker under each mount
 //! that names it while it is not mounted; unmounted and forgotten when asked, their folders
-//! left empty. One the daemon could not mount at its start is tried again until it mounts.
+//! left empty. One the daemon could not mount at its start is tried again until it mounts;
+//! the files mounts read are evicted past the bound of the caches, but those open and the
+//! changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,6 +18,7 @@ use urd_env::RealEnv;
 use urd_proto::node::v1 as pn;
 use urd_store::{MemObjects, ObjectBackend};
 use urd_types::Hash;
+use urd_types::id::ContentId;
 use urd_types::object::ObjectType;
 
 use crate::rpc::trees::Counting;
@@ -341,6 +345,116 @@ fn a_working_copy_the_daemon_could_not_mount_at_its_start_is_tried_again_until_i
     );
     rt.block_on(control.unmount(pn::UnmountRequest {
         workspace: first.id.clone(),
+        ..Default::default()
+    }))
+    .unwrap();
+    assert!(!mounted_at(&one));
+    rt.block_on(daemon.stop());
+}
+
+/// The bytes of the `n`th file of a tree of large files: 64 KiB, each its own.
+fn large(n: usize) -> Vec<u8> {
+    let mut bytes = format!("the large file {n}\n").into_bytes();
+    bytes.resize(64 << 10, b'a' + (n % 26) as u8);
+    bytes
+}
+
+/// The file of the content `data` in the daemon's folder of the files mounts read,
+/// `files`, if it holds it.
+fn content_file(files: &Path, data: &[u8]) -> Option<PathBuf> {
+    let hex = ContentId::of(data).to_string();
+    fs::read_dir(files)
+        .ok()?
+        .map(|entry| entry.unwrap().path().join(&hex[..2]).join(&hex[2..]))
+        .find(|path| path.exists())
+}
+
+/// The bytes of the files under `dir`, and in its folders.
+fn bytes_under(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                bytes_under(&entry.path())
+            } else {
+                meta.len()
+            }
+        })
+        .sum()
+}
+
+#[test]
+fn the_files_mounts_read_are_evicted_past_the_bound_but_those_open_and_the_changes() {
+    if !can_mount() {
+        return;
+    }
+    let _one = one_at_a_time();
+    let scratch = Scratch::new("bound");
+    let rt = runtime();
+    let count = 24;
+    let kept: BTreeMap<String, BaseItem> = (0..count)
+        .map(|n| {
+            let data = large(n);
+            (format!("f{n:02}"), BaseItem::File { exec: false, data })
+        })
+        .collect();
+    let up = rt.block_on(Upstream::start(&kept));
+    let node = scratch.path("node");
+    let limit = 256 << 10;
+    let options = urd_node::NodeOptions::default()
+        .with_mounts(true)
+        .with_cache_limit(limit);
+    let daemon = rt.block_on(Daemon::start_with(&node, options));
+    let control = daemon.control();
+    let one = scratch.path("one");
+    let mounted = rt.block_on(control.mount(up.mount(&one))).unwrap();
+    assert!(mounted.mounted, "{mounted:?}");
+
+    // One file held open, one changed, then every other read: far past the bound.
+    let mut open = fs::File::open(one.join("f00")).unwrap();
+    let changed = one.join("f01");
+    assert_eq!(fs::read(&changed).unwrap(), large(1));
+    let mut appended = fs::OpenOptions::new().append(true).open(&changed).unwrap();
+    appended.write_all(b"and a line more\n").unwrap();
+    drop(appended);
+    for n in 2..count {
+        assert_eq!(fs::read(one.join(format!("f{n:02}"))).unwrap(), large(n));
+    }
+    let files = node.join("files");
+
+    // The janitor brings the files read under the bound.
+    rt.block_on(async {
+        for _ in 0..200 {
+            if bytes_under(&files) <= limit {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "the files read take {} bytes, past the bound of {limit}",
+            bytes_under(&files)
+        );
+    });
+    // The open file is kept, and reads whole; the change too.
+    assert!(content_file(&files, &large(0)).is_some());
+    let mut read = Vec::new();
+    open.read_to_end(&mut read).unwrap();
+    assert_eq!(read, large(0));
+    let mut whole = large(1);
+    whole.extend_from_slice(b"and a line more\n");
+    assert_eq!(fs::read(&changed).unwrap(), whole);
+    // The first read, used least lately, is gone; read again, it is fetched again.
+    assert!(content_file(&files, &large(2)).is_none());
+    assert_eq!(fs::read(one.join("f02")).unwrap(), large(2));
+    assert!(content_file(&files, &large(2)).is_some());
+    drop(open);
+    rt.block_on(control.unmount(pn::UnmountRequest {
+        workspace: mounted.id.clone(),
+        discard: true,
         ..Default::default()
     }))
     .unwrap();
