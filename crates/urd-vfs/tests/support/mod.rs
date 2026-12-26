@@ -60,7 +60,12 @@ pub fn build_base(
         if kept.contains_key(path) {
             continue;
         }
-        if *item != BaseItem::Dir && kept.keys().any(|p| p.starts_with(&format!("{path}/"))) {
+        let below = format!("{path}/");
+        let has_below = kept
+            .range(below.clone()..)
+            .next()
+            .is_some_and(|(p, _)| p.starts_with(&below));
+        if *item != BaseItem::Dir && has_below {
             continue;
         }
         for depth in 1..names.len() {
@@ -74,14 +79,15 @@ pub fn build_base(
 
 fn build_dir(source: &MemSource, kept: &BTreeMap<String, BaseItem>, dir: &str) -> TreeId {
     let mut tree = Tree::default();
-    for (path, item) in kept {
-        let rest = if dir.is_empty() {
-            path.as_str()
-        } else {
-            match path.strip_prefix(&format!("{dir}/")) {
-                Some(rest) => rest,
-                None => continue,
-            }
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    // The paths below `dir` follow each other in the map.
+    for (path, item) in kept.range(prefix.clone()..) {
+        let Some(rest) = path.strip_prefix(&prefix) else {
+            break;
         };
         if rest.contains('/') {
             continue;
