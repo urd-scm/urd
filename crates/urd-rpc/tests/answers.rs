@@ -341,25 +341,56 @@ impl urd_proto::regions::v1::Regions for ToldRegions {
     }
 }
 
-#[test]
-fn regions_no_repository_holds_and_a_change_of_another_region_are_wrong_answers() {
-    use urd_proto::regions::v1 as pr;
-
-    let region = |id: &str, folder: &str| pr::Region {
+/// A region of a told answer, active.
+fn told_region(id: &str, folder: &str) -> urd_proto::regions::v1::Region {
+    urd_proto::regions::v1::Region {
         id: id.to_owned(),
         folder: folder.to_owned(),
-        state: buffa::EnumValue::Known(pr::RegionState::REGION_STATE_ACTIVE),
+        state: buffa::EnumValue::Known(urd_proto::regions::v1::RegionState::REGION_STATE_ACTIVE),
         ..Default::default()
-    };
-    let change = |id: &str, before: Option<pr::Region>, after: Option<pr::Region>| pr::Change {
+    }
+}
+
+/// A change of the region `id` in a told log, from `before` to `after`.
+fn told_change(
+    id: &str,
+    before: Option<urd_proto::regions::v1::Region>,
+    after: Option<urd_proto::regions::v1::Region>,
+) -> urd_proto::regions::v1::Change {
+    urd_proto::regions::v1::Change {
         sequence: 1,
         millis: 1,
         id: id.to_owned(),
         before: before.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
         after: after.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
         ..Default::default()
+    }
+}
+
+/// A server of the repository `mono` whose regions answer `list` and `log`.
+async fn told(
+    env: &RealEnv,
+    list: Vec<urd_proto::regions::v1::Region>,
+    log: Vec<urd_proto::regions::v1::Change>,
+) -> Server {
+    use urd_proto::regions::v1 as pr;
+    let regions = ToldRegions {
+        list: pr::ListResponse {
+            regions: list,
+            ..Default::default()
+        },
+        log: pr::LogResponse {
+            changes: log,
+            ..Default::default()
+        },
     };
-    let malformed = |answer: Result<String, Error>| match answer {
+    let service = connectrpc::ConnectRpcService::new(pr::RegionsServer::new(regions));
+    Server::with_router(env, axum::Router::new().nest_service("/mono", service)).await
+}
+
+/// Checks that `answer` is a wrong answer of the server.
+fn malformed<T: std::fmt::Debug>(answer: Result<T, Error>) {
+    match answer {
         Err(Error::Transport(transport)) => {
             assert_eq!(
                 transport.kind,
@@ -368,89 +399,50 @@ fn regions_no_repository_holds_and_a_change_of_another_region_are_wrong_answers(
             );
         }
         other => panic!("a wrong answer taken: {other:?}"),
-    };
+    }
+}
+
+#[test]
+fn regions_no_repository_holds_are_a_wrong_answer() {
     run(async {
         let env = RealEnv::new();
-        let told = |list: Vec<pr::Region>, log: Vec<pr::Change>| ToldRegions {
-            list: pr::ListResponse {
-                regions: list,
-                ..Default::default()
-            },
-            log: pr::LogResponse {
-                changes: log,
-                ..Default::default()
-            },
-        };
-        let cases = [
-            // What a repository holds: taken.
-            (
-                told(
-                    vec![region("hr", "people"), region("ops", "deploy")],
-                    vec![change("hr", None, Some(region("hr", "people")))],
-                ),
-                true,
-            ),
+        // What a repository holds: taken.
+        let held = vec![told_region("hr", "people"), told_region("ops", "deploy")];
+        let server = told(&env, held, Vec::new()).await;
+        let access = server.client(&env, "mono").region_access().await.unwrap();
+        assert_eq!(access.map.len(), 2);
+        server.stop().await;
+        for wrong in [
             // Two regions of one id, over two folders.
-            (
-                told(
-                    vec![region("hr", "people"), region("hr", "deploy")],
-                    Vec::new(),
-                ),
-                false,
-            ),
+            vec![told_region("hr", "people"), told_region("hr", "deploy")],
             // Two regions over one folder.
-            (
-                told(
-                    vec![region("hr", "people"), region("ops", "people")],
-                    Vec::new(),
-                ),
-                false,
-            ),
-        ];
-        for (n, (regions, taken)) in cases.into_iter().enumerate() {
-            let router = axum::Router::new().nest_service(
-                "/mono",
-                connectrpc::ConnectRpcService::new(pr::RegionsServer::new(regions)),
-            );
-            let server = Server::with_router(&env, router).await;
-            let client = server.client(&env, "mono");
-            let answer = client
-                .region_access()
-                .await
-                .map(|access| format!("{access:?}"));
-            if taken {
-                assert!(answer.is_ok(), "{n}: {answer:?}");
-            } else {
-                malformed(answer);
-            }
+            vec![told_region("hr", "people"), told_region("ops", "people")],
+        ] {
+            let server = told(&env, wrong, Vec::new()).await;
+            malformed(server.client(&env, "mono").region_access().await);
             server.stop().await;
         }
-        // A change that holds a region of another id, before or after it, or holds none.
-        let changes = [
-            change("hr", Some(region("ops", "deploy")), None),
-            change("hr", None, Some(region("ops", "deploy"))),
-            change(
-                "hr",
-                Some(region("hr", "people")),
-                Some(region("ops", "deploy")),
-            ),
-            change("hr", None, None),
-        ];
-        for wrong in changes {
-            let router = axum::Router::new().nest_service(
-                "/mono",
-                connectrpc::ConnectRpcService::new(pr::RegionsServer::new(told(
-                    Vec::new(),
-                    vec![wrong.clone()],
-                ))),
-            );
-            let server = Server::with_router(&env, router).await;
-            let client = server.client(&env, "mono");
-            let answer = client
-                .region_log(None, None, 10)
-                .await
-                .map(|page| format!("{page:?}"));
-            malformed(answer);
+    });
+}
+
+#[test]
+fn a_change_of_the_log_that_holds_another_region_or_none_is_a_wrong_answer() {
+    run(async {
+        let env = RealEnv::new();
+        let own = told_change("hr", None, Some(told_region("hr", "people")));
+        let server = told(&env, Vec::new(), vec![own]).await;
+        let page = server.client(&env, "mono").region_log(None, None, 10).await;
+        assert_eq!(page.unwrap().changes.len(), 1);
+        server.stop().await;
+        let (hr, ops) = (told_region("hr", "people"), told_region("ops", "deploy"));
+        for wrong in [
+            told_change("hr", Some(ops.clone()), None),
+            told_change("hr", None, Some(ops.clone())),
+            told_change("hr", Some(hr), Some(ops)),
+            told_change("hr", None, None),
+        ] {
+            let server = told(&env, Vec::new(), vec![wrong]).await;
+            malformed(server.client(&env, "mono").region_log(None, None, 10).await);
             server.stop().await;
         }
     });
