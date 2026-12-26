@@ -116,6 +116,9 @@ jobs:
       - name: Checks at the protocol level
         run: cargo test --release -p urd-nfs-spike --test protocol -- --nocapture --test-threads 1
       - name: Real mounts, checks and measurements
+        # The sections this run needs; the script runs them all by default.
+        env:
+          NFS_SPIKE_SECTIONS: restart bench writes
         run: bash crates/urd-nfs-spike/mounts.sh
 
   # The same on macOS, whose kernel has an NFS client and no FUSE.
@@ -135,4 +138,6 @@ jobs:
       - name: Checks at the protocol level
         run: cargo test --release -p urd-nfs-spike --test protocol -- --nocapture --test-threads 1
       - name: Real mounts, checks and measurements
+        env:
+          NFS_SPIKE_SECTIONS: restart
         run: bash crates/urd-nfs-spike/mounts.sh

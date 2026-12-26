@@ -244,7 +244,8 @@ fn serve(opts: &Opts) -> io::Result<()> {
                 }
             }
         }
-        // Stop: close the handles kept, make every change durable.
+        // Stop: answer nothing more, close the handles kept, make every change durable.
+        urd_nfs_spike::norefs::stop();
         if let Some(server) = &ours_server {
             handles::close_all(&*vfs, &server.handles).await;
         }

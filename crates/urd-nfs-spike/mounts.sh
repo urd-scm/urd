@@ -19,7 +19,7 @@ PORT=${PORT:-20490}
 MNT=$W/mnt
 CONTROL=${CONTROL:-$W/control}
 ROUNDS=${ROUNDS:-3}
-SECTIONS=${*:-proto model listing restart stale bench writes}
+SECTIONS=${*:-${NFS_SPIKE_SECTIONS:-proto model listing restart stale bench writes}}
 SERVER_PID=
 
 mkdir -p "$W" "$MNT"
@@ -142,8 +142,19 @@ mount_nfs() {
     sudo mount -t nfs -o "$NFS_OPTS${extra:+,$extra}" 127.0.0.1:/ "$MNT"
 }
 
+# As root, stopped by SIGKILL after N seconds: an unmount can wait on the server for good.
+sudo_within() {
+    local secs=$1
+    shift
+    if [ "$OS" = Darwin ]; then
+        sudo perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
+    else
+        sudo timeout -s KILL "$secs" "$@"
+    fi
+}
+
 unmount_nfs() {
-    sudo umount "$MNT" 2>/dev/null || force_unmount
+    sudo_within 60 umount "$MNT" 2>/dev/null || force_unmount
 }
 
 drop_caches() {
@@ -302,13 +313,26 @@ EOF
         status=$?
         sed "s/^/RESULT restart $target $signal /" "$W/restart.out"
         if [ "$status" != 0 ]; then
-            echo "RESULT restart $target $signal stopped: status $status (a call still waiting on the mount)"
+            echo "RESULT restart $target $signal ended with status $status"
         fi
         echo "RESULT restart $target $signal timing $(cat "$W/restart-timing" 2>/dev/null) | $(head -1 "$W/server2.out") | $(tail -2 "$W/server2.err" | tr '\n' ' ')"
+        echo "-- the old server's end"
+        for _ in $(seq 1 100); do
+            kill -0 "$old" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$old" 2>/dev/null; then
+            echo "RESULT restart $target $signal the old server still runs 10 s later"
+            kill -KILL "$old" 2>/dev/null
+        fi
         wait "$old" 2>/dev/null
         SERVER_PID=$(cat "$W/restarted.pid")
         rm -f "$W/restarted.pid"
-        unmount_nfs || force_unmount
+        echo "-- unmount"
+        start=$(now_ms)
+        unmount_nfs
+        echo "RESULT restart $target $signal unmounted in $(($(now_ms) - start)) ms"
+        echo "-- the new server's end"
         stop_server
     done
 fi
