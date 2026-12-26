@@ -352,9 +352,14 @@ impl Daemon {
     /// Starts the daemon of the folder `dir`, on the current runtime, and waits until it
     /// serves.
     pub(crate) async fn start(dir: &Path) -> Self {
+        Self::start_with(dir, urd_node::NodeOptions::default().with_mounts(true)).await
+    }
+
+    /// Starts the daemon of the folder `dir` with `options`, on the current runtime, and
+    /// waits until it serves.
+    pub(crate) async fn start_with(dir: &Path, options: urd_node::NodeOptions) -> Self {
         use urd_env::{Listener as _, Net as _};
         let env = RealEnv::new();
-        let options = urd_node::NodeOptions::default().with_mounts(true);
         let node = urd_node::Node::open(env.clone(), dir, options)
             .await
             .unwrap();
