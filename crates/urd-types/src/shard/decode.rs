@@ -40,7 +40,7 @@ use std::cmp::Ordering;
 use std::num::NonZeroU8;
 use std::ops::Range;
 
-use super::{Cutter, EntryOf, ITEMS, LEVEL, Map, Node, Params, Role, ShardError};
+use super::{Checked, Cutter, EntryOf, ITEMS, LEVEL, Map, Node, Params, Role, ShardError};
 use crate::Hash;
 use crate::cbor::{DecodeError, Reader};
 use crate::object::{self, ObjectError, ObjectType};
@@ -131,6 +131,14 @@ impl<M: Map> Layout<M> {
     /// The node's level.
     pub(crate) fn level(&self) -> u8 {
         self.level
+    }
+
+    /// What checking the node alone found, besides that it is right, for a reader that reads
+    /// it again: see [`Checked`].
+    pub(crate) fn checked(&self) -> Checked {
+        Checked {
+            closed: self.closed,
+        }
     }
 
     /// The number of items.
@@ -254,7 +262,16 @@ pub(crate) fn layout_built<M: Map>(
         entries: Vec::new(),
         pointers: Vec::new(),
     };
-    let layout = read::<M>(bytes, ty, what, params, flat_root, true, Some(&mut built))?;
+    let layout = read::<M>(
+        bytes,
+        ty,
+        what,
+        params,
+        flat_root,
+        true,
+        None,
+        Some(&mut built),
+    )?;
     let node = layout.node(built);
     Ok((layout, node))
 }
@@ -262,6 +279,14 @@ pub(crate) fn layout_built<M: Map>(
 /// Decodes the node of type `ty` whose bytes are `bytes`, alone, and checks the rules of one
 /// node with the constants `params`, as [`decode`] does, without building its items: where
 /// they are. With `record`, it keeps what the hash test said of each item.
+///
+/// `known`: what checking these bytes in full found before, if a reader did, with the same
+/// type and constants (see [Nodes checked once](super::Fetch#nodes-checked-once)). Then,
+/// unless `record` asks for the hash tests, the checks that only refuse are not run again:
+/// the cut rule over the items, and what the entries of a map obey besides
+/// ([`Map::check_entries`]); whether the node ends at a cut is taken from `known`. Those
+/// checks depend only on the bytes, the type and the constants, so they would find the
+/// same again. The items are read as always, to know where they are, with what they count.
 pub(crate) fn layout<M: Map>(
     bytes: &[u8],
     ty: ObjectType,
@@ -269,11 +294,16 @@ pub(crate) fn layout<M: Map>(
     params: Params,
     flat_root: bool,
     record: bool,
+    known: Option<Checked>,
 ) -> Result<Layout<M>, ObjectError> {
-    read::<M>(bytes, ty, what, params, flat_root, record, None)
+    read::<M>(bytes, ty, what, params, flat_root, record, known, None)
 }
 
 /// [`layout`], building the items it keeps into `built`, if given.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the constants, the role and what is known of a node, as a reader knows them"
+)]
 fn read<M: Map>(
     bytes: &[u8],
     ty: ObjectType,
@@ -281,6 +311,7 @@ fn read<M: Map>(
     params: Params,
     flat_root: bool,
     record: bool,
+    known: Option<Checked>,
     built: Option<&mut Built<M>>,
 ) -> Result<Layout<M>, ObjectError> {
     let payload = object::payload(bytes, ty)?;
@@ -356,6 +387,13 @@ fn read<M: Map>(
         totals,
         tested: Vec::new(),
     };
+    // Checked in full before, these bytes obey the rule: no cut before their last item.
+    if let Some(known) = known
+        && !record
+    {
+        layout.closed = known.closed;
+        return Ok(layout);
+    }
     // Past the flat limit, a flat map is one node of the rule: no cut before its last item
     // either. It is not cut, so what the hash test said of its items is not kept.
     let checked = role != Role::Flat || size > params.flat;

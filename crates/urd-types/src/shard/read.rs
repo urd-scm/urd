@@ -25,8 +25,8 @@
 use std::cmp::Ordering;
 
 use super::{
-    Decoded, EntryOf, Fetch, FetchError, Item, Layout, LayoutError, Map, Params, ReadError, Ready,
-    ShardError, infallible, now,
+    Checked, Decoded, EntryOf, Fetch, FetchError, Item, Layout, LayoutError, Map, Params,
+    ReadError, Ready, ShardError, infallible, now,
 };
 use crate::Hash;
 use crate::object::{ObjectError, ObjectType};
@@ -162,6 +162,26 @@ impl<'a, M: Map> Pointing<'a, M> {
     }
 }
 
+/// Decodes the node `hash`, whose bytes `fetch` gave and which hash to it, alone, with
+/// `decode`: checked in full, and noted as checked to `fetch`, unless `fetch` remembers that
+/// it was. A node it remembers is decoded without being checked alone again (see
+/// [Nodes checked once](super::Fetch#nodes-checked-once)).
+///
+/// Why it is safe: the bytes were compared with `hash` before they came here, so they are
+/// the bytes that were checked in full, which those checks would find right again.
+fn decode_node<M: Map, F: Fetch>(
+    fetch: &mut F,
+    hash: Hash,
+    decode: impl FnOnce(Option<Checked>) -> Result<Layout<M>, ObjectError>,
+) -> Result<Layout<M>, ReadError> {
+    let known = fetch.checked(hash);
+    let layout = decode(known).map_err(|error| ReadError::Object { hash, error })?;
+    if known.is_none() {
+        fetch.note_checked(hash, layout.checked());
+    }
+    Ok(layout)
+}
+
 /// Reads and decodes the object a root id names, alone. If the map is never flat, checks what
 /// the root of a tree shows alone, since a node of the same type may break it: that the root
 /// has a level and two pointers, which carry more than the flat limit of entries.
@@ -174,8 +194,9 @@ pub(crate) async fn load_root<M: Map, F: Fetch>(
     record: bool,
 ) -> Result<View<M>, FetchError<F::Error>> {
     let bytes = fetch_object(fetch, root, M::ROOT_TYPE).await?;
-    let layout = M::layout_root(&bytes, params, record)
-        .map_err(|error| ReadError::Object { hash: root, error })?;
+    let layout = decode_node(fetch, root, |known| {
+        M::layout_root(&bytes, params, record, known)
+    })?;
     check_root::<M>(
         params,
         root,
@@ -243,8 +264,9 @@ pub(crate) async fn fetch_node<M: Map, F: Fetch>(
     record: bool,
 ) -> Result<View<M>, FetchError<F::Error>> {
     let bytes = fetch_object(fetch, id, M::SHARD_TYPE).await?;
-    let layout = M::layout_shard(&bytes, params, record)
-        .map_err(|error| ReadError::Object { hash: id, error })?;
+    let layout = decode_node(fetch, id, |known| {
+        M::layout_shard(&bytes, params, record, known)
+    })?;
     Ok(View {
         hash: id,
         bytes,

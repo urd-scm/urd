@@ -244,6 +244,11 @@
 //! [`changeset::check_file_changes_async`](crate::changeset::check_file_changes_async) read
 //! the whole map. A reader asks for one object at a time, never ahead.
 //!
+//! A store may remember the nodes a reader checked in full ([`Fetch::checked`]). Read again,
+//! such a node is checked against its id, and against the pointer to it and its place, as
+//! every node is, but not alone again: what one object proves depends on its bytes alone,
+//! which its id names. [`CheckedNodes`] is a bounded memory for it.
+//!
 //! [`tree::entries_after_async`](crate::tree::entries_after_async) and
 //! [`changeset::file_changes_after_async`](crate::changeset::file_changes_after_async) walk
 //! over the entries after a given key, which need not be in the map: what a caller that lists
@@ -983,14 +988,29 @@ impl CheckedNodes {
 
     /// What was noted of the node `hash`, if it holds it.
     pub fn get(&self, hash: Hash) -> Option<Checked> {
-        let _ = hash;
-        None
+        match self.slots.get(self.slot(hash)) {
+            Some(&Some((held, checked))) if held == hash => Some(checked),
+            _ => None,
+        }
     }
 
     /// Notes what a reader found checking the node `hash` in full, in place of the node that
     /// held its slot.
     pub fn insert(&mut self, hash: Hash, checked: Checked) {
-        let _ = (hash, checked);
+        let slot = self.slot(hash);
+        if let Some(slot) = self.slots.get_mut(slot) {
+            *slot = Some((hash, checked));
+        }
+    }
+
+    /// The slot of the id `hash`: its first four bytes, of which as many low bits as the
+    /// capacity needs. An id is a BLAKE3 hash, so its bytes are spread evenly.
+    fn slot(&self, hash: Hash) -> usize {
+        let first = hash.as_bytes()[..4]
+            .iter()
+            .fold(0, |index: usize, &byte| index << 8 | usize::from(byte));
+        // The capacity is a power of two, at most 2^24: these are the low bits.
+        first & (self.slots.len() - 1)
     }
 }
 
@@ -1697,11 +1717,12 @@ pub(crate) trait Map: Sized {
         decode(bytes, Self::SHARD_TYPE, Self::SHARD_WHAT, params, false)
     }
     /// Decodes the object a root id names, alone, without building its items (see
-    /// [`layout`]).
+    /// [`layout`]); without checking it alone again if it was `known`.
     fn layout_root(
         bytes: &[u8],
         params: Params,
         record: bool,
+        known: Option<Checked>,
     ) -> Result<Layout<Self>, ObjectError> {
         layout(
             bytes,
@@ -1710,6 +1731,7 @@ pub(crate) trait Map: Sized {
             params,
             Self::FLAT_ROOT,
             record,
+            known,
         )
     }
     /// Decodes a node below the root, alone, and builds its items, with its layout (see
@@ -1720,11 +1742,13 @@ pub(crate) trait Map: Sized {
     ) -> Result<(Layout<Self>, Node<Self>), ObjectError> {
         layout_built(bytes, Self::SHARD_TYPE, Self::SHARD_WHAT, params, false)
     }
-    /// Decodes a node below the root, alone, without building its items (see [`layout`]).
+    /// Decodes a node below the root, alone, without building its items (see [`layout`]);
+    /// without checking it alone again if it was `known`.
     fn layout_shard(
         bytes: &[u8],
         params: Params,
         record: bool,
+        known: Option<Checked>,
     ) -> Result<Layout<Self>, ObjectError> {
         layout(
             bytes,
@@ -1733,6 +1757,7 @@ pub(crate) trait Map: Sized {
             params,
             false,
             record,
+            known,
         )
     }
 }
