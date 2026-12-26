@@ -73,6 +73,9 @@ pub(crate) struct FileBody<F> {
     pub(crate) dirty: bool,
     /// A handle was given the file of the content cache to pass reads through.
     pub(crate) backed: bool,
+    /// The overlay's file is a copy of this content of the base, not yet synced: until it
+    /// is, the record names the base's content, which a crash can't take.
+    pub(crate) copied: Option<(ContentId, u64)>,
 }
 
 pub(crate) enum Content<F> {
@@ -208,6 +211,7 @@ impl<F: urd_env::File> Node<F> {
                     generation: 0,
                     dirty: false,
                     backed: false,
+                    copied: None,
                 }),
             ),
             BaseEntry::Dir { tree, .. } => (
@@ -250,7 +254,10 @@ impl<F: urd_env::File> Node<F> {
                     content: *id,
                     size: *size,
                 },
-                Content::Overlay { .. } => NodeWhat::File,
+                Content::Overlay { .. } => match file.copied {
+                    Some((content, size)) => NodeWhat::BaseFile { content, size },
+                    None => NodeWhat::File,
+                },
             },
             Body::Link(link) => match (&link.base, &link.target) {
                 (Some((content, size)), _) => NodeWhat::BaseSymlink {
@@ -787,6 +794,23 @@ impl<F: urd_env::File> State<F> {
                 }
             }
         }
+    }
+
+    /// Takes word that the copy `file` of the file `ino` is synced: its record may name it
+    /// now, if it is still the inode's file and in the tree.
+    pub(crate) fn settle_copy(&mut self, ino: u64, file: &Arc<F>) {
+        let Some(node) = self.nodes.get_mut(&ino) else {
+            return;
+        };
+        let Body::File(body) = &mut node.body else {
+            return;
+        };
+        let same =
+            matches!(&body.content, Content::Overlay { file: own, .. } if Arc::ptr_eq(own, file));
+        if !same || body.copied.take().is_none() || !node.changed || node.parent == 0 {
+            return;
+        }
+        let _ = self.record(ino);
     }
 
     /// Reads the whole content of `file`, of length `size` at most.

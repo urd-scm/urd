@@ -92,6 +92,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             size: if empty { 0 } else { size },
         };
         body.hash = Some(if empty { ContentId::of(b"") } else { id });
+        body.copied = (!empty).then_some((id, size));
         body.generation += 1;
         if body.backed {
             state
@@ -494,6 +495,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             generation: 0,
             dirty: false,
             backed: false,
+            copied: None,
         });
         let perm = u16::try_from(mode & 0o7777).unwrap_or(0o644);
         let node = self.new_node(name.clone(), perm, body);
@@ -795,10 +797,16 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
             })
             .await?;
         if let Some(file) = file {
+            let synced = Arc::clone(&file);
             self.env
-                .blocking(move || file.sync_data())
+                .blocking(move || synced.sync_data())
                 .await
                 .map_err(|error| Errno::of_io(&error))?;
+            self.run(|state| {
+                state.settle_copy(ino, &file);
+                Ok(())
+            })
+            .await?;
         }
         self.overlay
             .sync()

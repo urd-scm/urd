@@ -223,8 +223,35 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
     ///
     /// If the overlay fails.
     pub async fn sync(&self) -> Result<(), VfsError> {
+        // The copies first: their records may name them once their bytes are durable.
+        let copies: Vec<(u64, Arc<FileOf<E>>)> = self
+            .lock()
+            .nodes
+            .iter()
+            .filter_map(|(ino, node)| match &node.body {
+                Body::File(file) if file.copied.is_some() => match &file.content {
+                    Content::Overlay { file, .. } => Some((*ino, Arc::clone(file))),
+                    Content::Base { .. } => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if !copies.is_empty() {
+            let files: Vec<Arc<FileOf<E>>> =
+                copies.iter().map(|(_, file)| Arc::clone(file)).collect();
+            self.env
+                .blocking(move || {
+                    files
+                        .iter()
+                        .try_for_each(|file| urd_env::File::sync_data(file.as_ref()))
+                })
+                .await?;
+        }
         {
             let mut state = self.lock();
+            for (ino, file) in &copies {
+                state.settle_copy(*ino, file);
+            }
             let dirty: Vec<u64> = state
                 .nodes
                 .iter()
