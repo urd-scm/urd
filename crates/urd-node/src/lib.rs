@@ -41,9 +41,12 @@
 //! # What it keeps
 //!
 //! Its caches take at most a bound on the disk ([`NodeOptions::with_cache_limit`],
-//! [`DEFAULT_CACHE_LIMIT`] by default): past it, it evicts whole caches of repositories, the
-//! one used least lately first, never one under a call (see [`USED_FILE`] and
-//! [`TRASH_PREFIX`] for what that leaves in their folders).
+//! [`DEFAULT_CACHE_LIMIT`] by default), with the files its virtual working copies read:
+//! past it, it evicts whole caches of repositories and files read, the one used least
+//! lately first, never a cache under a call (see [`USED_FILE`] and [`TRASH_PREFIX`] for
+//! what that leaves in their folders), nor a file read that is open or was read a moment
+//! ago. The changes of a working copy are never evicted: they are its own, kept in its
+//! folder, not in the caches.
 //!
 //! # Its folder
 //!
@@ -52,6 +55,7 @@
 //! | [`LOCK_FILE`] | held alone by the daemon while it runs: empty, never removed |
 //! | [`DAEMON_FILE`] | the port it listens on and its secret, readable by its owner alone |
 //! | [`CACHE_DIR`] | a folder per server ([`cache_dir`]), and in it a cache per repository ([`repo_cache_dir`]) |
+//! | [`FILES_DIR`] | the files virtual working copies read, on Linux: a folder per repository read with the same regions |
 //!
 //! The folder, the folder of caches, and the folder of each server and of each cache in it
 //! are its owner's alone (mode `0700`) on the systems that have owners of files: the daemon
@@ -99,8 +103,8 @@ use urd_types::Hash;
 
 pub use control::{CONTROL_PATH, Control, control};
 pub use place::{
-    CACHE_DIR, DAEMON_DRAFT, DAEMON_FILE, DAEMON_MARK, Found, LOCK_FILE, Place, SECRET_HEADER,
-    Secret, UPSTREAM_HEADER, cache_dir, default_folder, find, repo_cache_dir,
+    CACHE_DIR, DAEMON_DRAFT, DAEMON_FILE, DAEMON_MARK, FILES_DIR, Found, LOCK_FILE, Place,
+    SECRET_HEADER, Secret, UPSTREAM_HEADER, cache_dir, default_folder, find, repo_cache_dir,
 };
 pub use room::{TRASH_PREFIX, USED_FILE, Usage, usage};
 
@@ -149,8 +153,9 @@ impl NodeOptions {
     }
 
     /// The same options, the caches bounded by `limit` bytes on the disk:
-    /// [`DEFAULT_CACHE_LIMIT`] by default. Past it, the daemon evicts the caches of
-    /// repositories used least lately, whole, once no call uses them.
+    /// [`DEFAULT_CACHE_LIMIT`] by default, the files virtual working copies read counted.
+    /// Past it, the daemon evicts what was used least lately: caches of repositories,
+    /// whole, once no call uses them, and files read that are not open.
     #[must_use]
     pub fn with_cache_limit(mut self, limit: u64) -> Self {
         self.cache_limit = limit;

@@ -1,5 +1,6 @@
 //! The room the caches take on the disk: measured, bounded ([`NodeOptions::with_cache_limit`]),
-//! and kept under the bound by evicting caches whole, the one used least lately first.
+//! and kept under the bound by evicting what was used least lately first: caches of
+//! repositories, whole, and the files virtual working copies read.
 //!
 //! # What is evicted
 //!
@@ -9,18 +10,34 @@
 //! entries naming what is gone. A whole cache goes at once, and leaves nothing behind that
 //! names it. What a cache held is fetched again, by the next call that asks for it.
 //!
+//! A file that virtual working copies read, in the daemon's folder [`FILES_DIR`]: each is
+//! the content of a file of a base, written once, whole, and never changed, so each goes
+//! alone. A working copy that reads it anew fetches it again. One that read it keeps it
+//! open until the kernel forgets the file: its name goes at once, its bytes only then.
+//!
+//! Never evicted: a file a working copy holds open now, and one read a moment ago
+//! ([`PASS_AFTER`]), which a working copy may be opening; the changes of a working copy,
+//! which it keeps in its own folder, never in [`FILES_DIR`], even those that began as a
+//! file read there; and a file being written. A change on an open file of the base copies
+//! the file read first: one evicted in that moment fails the change, which a try again
+//! makes.
+//!
 //! # When
 //!
 //! A pass measures every cache in the folder after each write to a cache, a moment later
-//! ([`PASS_AFTER`]), and at the daemon's start. While they take more than the bound, it
-//! evicts the cache used least lately, then the next. A cache under a call — a fetch in
-//! flight, an answer still being read from it, an opening — is never evicted: it is passed
-//! over, and the pass comes back once the call ended. So a cache alone past the bound is
-//! evicted after its calls, not under them.
+//! ([`PASS_AFTER`]), and at the daemon's start. The files read it measures at the start,
+//! and again when they may take the caches past the bound: as each is fetched, what it
+//! adds is counted. While all take more than the bound, it evicts what was used least
+//! lately, then the next. A cache under a call — a fetch in flight, an answer still being
+//! read from it, an opening — is never evicted: it is passed over, as a file read open or
+//! read a moment ago is, and the pass comes back once the call ended, or the file was
+//! closed. So a cache alone past the bound is evicted after its calls, not under them.
 //!
 //! The time a cache was last used is kept in memory as calls come, and written in its
 //! folder ([`USED_FILE`]) at each pass and at the daemon's stop, so that the order outlives
-//! the daemon. A cache whose time is lost, or never written, is the first to go.
+//! the daemon. A cache whose time is lost, or never written, is the first to go. A file read
+//! was last used when it was last opened since the daemon started, which is kept in memory
+//! only, or else when it was fetched, as its time on the disk says.
 //!
 //! # A crash
 //!
@@ -32,6 +49,8 @@
 //!
 //! [`NodeOptions::with_cache_limit`]: crate::NodeOptions::with_cache_limit
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -42,7 +61,7 @@ use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
 
 use crate::Shared;
 use crate::origin::{Origins, Taken};
-use crate::place::{CACHE_DIR, remove_tree};
+use crate::place::{CACHE_DIR, FILES_DIR, remove_tree};
 
 /// How long after a write to a cache the next pass measures them: the writes of a fetch
 /// come many at a time, and are measured together.
@@ -59,10 +78,13 @@ pub const TRASH_PREFIX: &str = "_evicted-";
 /// What the caches of a daemon take on the disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// The bytes of their files.
+    /// The bytes of their files: of the caches of repositories, and of the files virtual
+    /// working copies read.
     pub bytes: u64,
     /// How many caches there are: one per repository of a server.
     pub caches: usize,
+    /// How many files virtual working copies read are kept.
+    pub files: usize,
 }
 
 /// What the caches in the daemon's folder `dir` take on the disk, measured now: whether a
@@ -72,12 +94,110 @@ pub struct Usage {
 ///
 /// If the disk fails. A folder without caches takes nothing.
 pub async fn usage<E: Env>(env: &E, dir: &Path) -> io::Result<Usage> {
-    let (fs, cache) = (env.fs().clone(), dir.join(CACHE_DIR));
-    let caches = env.blocking(move || measure(&fs, &cache)).await?;
+    let (fs, cache, files) = (env.fs().clone(), dir.join(CACHE_DIR), dir.join(FILES_DIR));
+    let (caches, files) = env
+        .blocking(move || Ok::<_, io::Error>((measure(&fs, &cache)?, contents(&fs, &files)?)))
+        .await?;
     Ok(Usage {
-        bytes: caches.iter().map(|kept| kept.bytes).sum(),
+        bytes: caches
+            .iter()
+            .map(|kept| kept.bytes)
+            .sum::<u64>()
+            .saturating_add(files.bytes),
         caches: caches.len(),
+        files: files.kept.len(),
     })
+}
+
+/// The files virtual working copies read that are open now, and when each was last opened
+/// since the daemon started: what a pass needs to evict them, the one used least lately
+/// first, and never one open.
+// Shown by the mounts, which are on Linux alone.
+#[cfg_attr(not(target_os = "linux"), allow(unreachable_pub))]
+pub struct Held {
+    /// The time now, in milliseconds since the Unix epoch.
+    clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    state: Mutex<HeldState>,
+    /// Told when a file is closed while the caches are over the bound: a pass follows.
+    wake: std::sync::Arc<Notify>,
+    /// Whether the last pass left the caches over the bound.
+    over: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct HeldState {
+    /// How many handles hold each file open.
+    open: BTreeMap<PathBuf, usize>,
+    /// When each was last opened or closed.
+    used: BTreeMap<PathBuf, u64>,
+}
+
+impl fmt::Debug for Held {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Held")
+    }
+}
+
+impl Held {
+    /// None held, the time read from `env`; `wake` told of a file closed while the caches
+    /// are over the bound.
+    pub(crate) fn new<E: Env>(env: E, wake: std::sync::Arc<Notify>) -> Self {
+        Self {
+            clock: Box::new(move || millis(env.now())),
+            state: Mutex::default(),
+            wake,
+            over: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, HeldState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The file `path` is opened once more.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open(&self, path: &Path) {
+        let now = (self.clock)();
+        let mut state = self.state();
+        *state.open.entry(path.to_path_buf()).or_default() += 1;
+        state.used.insert(path.to_path_buf(), now);
+    }
+
+    /// A handle on the file `path` is closed.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn close(&self, path: &Path) {
+        let now = (self.clock)();
+        let mut state = self.state();
+        let mut closed = false;
+        if let Some(count) = state.open.get_mut(path) {
+            *count -= 1;
+            if *count == 0 {
+                state.open.remove(path);
+                closed = true;
+            }
+        }
+        state.used.insert(path.to_path_buf(), now);
+        drop(state);
+        // Kept as it was open, it may go now.
+        if closed && self.over.load(std::sync::atomic::Ordering::Relaxed) {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Whether the file `path` is open, and when it was last opened or closed, if it was
+    /// since the daemon started.
+    fn seen(&self, path: &Path) -> (bool, Option<u64>) {
+        let state = self.state();
+        (state.open.contains_key(path), state.used.get(path).copied())
+    }
+
+    /// Forgets the times of the files that are not open and not in `kept`: they are gone.
+    fn keep_only(&self, kept: &[Content]) {
+        let mut state = self.state();
+        let HeldState { open, used } = &mut *state;
+        let found: BTreeSet<&Path> = kept.iter().map(|content| content.path.as_path()).collect();
+        used.retain(|path, _| open.contains_key(path) || found.contains(path.as_path()));
+    }
 }
 
 /// The bound of a daemon's caches, and what keeps them under it.
@@ -85,29 +205,61 @@ pub(crate) struct Room {
     /// The bound, in bytes.
     pub(crate) limit: u64,
     /// Told of each write to a cache: a pass follows.
-    pub(crate) wrote: Notify,
+    pub(crate) wrote: std::sync::Arc<Notify>,
     /// Held by each opening of a cache, and by an eviction from the moment it picks its
     /// cache until the folder is out of the way: so no cache is opened in a folder that is
     /// being evicted.
     pub(crate) openings: tokio::sync::Mutex<()>,
     /// What the caches took at the end of the last pass.
     usage: Mutex<Usage>,
+    /// The files read that virtual working copies hold open, and when each was used.
+    pub(crate) held: std::sync::Arc<Held>,
+    /// What the files read take, in bytes and in files: as last measured, with what each
+    /// fetch since added; `None` until a pass measures them.
+    files: Mutex<Option<(u64, usize)>>,
 }
 
 impl Room {
-    /// The room of caches bounded by `limit` bytes.
-    pub(crate) fn new(limit: u64) -> Self {
+    /// The room of caches bounded by `limit` bytes, the time read from `env`.
+    pub(crate) fn new<E: Env>(limit: u64, env: E) -> Self {
+        let wrote = std::sync::Arc::new(Notify::new());
         Self {
             limit,
-            wrote: Notify::new(),
+            held: std::sync::Arc::new(Held::new(env, std::sync::Arc::clone(&wrote))),
+            wrote,
             openings: tokio::sync::Mutex::new(()),
             usage: Mutex::default(),
+            files: Mutex::default(),
         }
     }
 
     /// What the caches took at the end of the last pass.
     pub(crate) fn usage(&self) -> Usage {
         *self.usage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A virtual working copy fetched a content of `bytes`, which it keeps in a file read:
+    /// a pass follows.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fetched(&self, bytes: u64) {
+        if let Some((total, count)) = self
+            .files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            *total = total.saturating_add(bytes);
+            *count += 1;
+        }
+        self.wrote.notify_one();
+    }
+
+    fn files(&self) -> Option<(u64, usize)> {
+        *self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_files(&self, files: (u64, usize)) {
+        *self.files.lock().unwrap_or_else(PoisonError::into_inner) = Some(files);
     }
 }
 
@@ -165,6 +317,103 @@ fn bytes_of<F: Fs>(fs: &F, dir: &Path) -> io::Result<u64> {
         });
     }
     Ok(bytes)
+}
+
+/// A file read, kept in the daemon's folder of the files read.
+#[derive(Debug)]
+struct Content {
+    path: PathBuf,
+    bytes: u64,
+    /// When it was written, in milliseconds since the Unix epoch.
+    written: u64,
+}
+
+/// The files read in the folder `files`, and the bytes of everything in it.
+#[derive(Debug, Default)]
+struct Contents {
+    kept: Vec<Content>,
+    bytes: u64,
+}
+
+/// Measures the files read in the daemon's folder `files`: in the folder of each set of
+/// them, each file in a folder named by two hexadecimal digits. Anything else there — a
+/// file being written — is counted, but never evicted. What vanishes as it is measured is
+/// not counted.
+fn contents<F: Fs>(fs: &F, files: &Path) -> io::Result<Contents> {
+    let mut found = Contents::default();
+    for (set, entry) in listed(fs, files)? {
+        if entry.kind != EntryKind::Dir {
+            found.bytes = found.bytes.saturating_add(len_of(&entry));
+            continue;
+        }
+        let set = files.join(set);
+        for (name, entry) in listed(fs, &set)? {
+            let path = set.join(&name);
+            if entry.kind != EntryKind::Dir {
+                found.bytes = found.bytes.saturating_add(len_of(&entry));
+                continue;
+            }
+            if !is_prefix(&name) {
+                found.bytes = found.bytes.saturating_add(bytes_of(fs, &path)?);
+                continue;
+            }
+            for (name, entry) in listed(fs, &path)? {
+                match entry.kind {
+                    EntryKind::File => {
+                        found.bytes = found.bytes.saturating_add(entry.len);
+                        found.kept.push(Content {
+                            path: path.join(name),
+                            bytes: entry.len,
+                            written: millis(entry.modified),
+                        });
+                    }
+                    EntryKind::Dir => {
+                        let bytes = bytes_of(fs, &path.join(name))?;
+                        found.bytes = found.bytes.saturating_add(bytes);
+                    }
+                    EntryKind::Symlink | EntryKind::Other => {}
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The bytes of the entry, if it is a file.
+fn len_of(entry: &urd_env::Metadata) -> u64 {
+    if entry.kind == EntryKind::File {
+        entry.len
+    } else {
+        0
+    }
+}
+
+/// Whether `name` is that of a folder of files read: two lowercase hexadecimal digits.
+fn is_prefix(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.len() == 2
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+/// Removes the files read `paths`: the bytes of those removed, and how many. One already
+/// gone counts as none; one that does not go is said.
+fn remove_contents<F: Fs>(fs: &F, paths: &[(PathBuf, u64)]) -> (u64, usize) {
+    let (mut bytes, mut count) = (0_u64, 0);
+    for (path, len) in paths {
+        match fs.remove_file(path) {
+            Ok(()) => {
+                bytes = bytes.saturating_add(*len);
+                count += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(file = %path.display(), %error, "a file read was not evicted");
+            }
+        }
+    }
+    (bytes, count)
 }
 
 /// Whether `name`, in the folder of a server, is that of a cache being removed.
@@ -232,9 +481,25 @@ pub(crate) async fn janitor<E: Env>(shared: std::sync::Arc<Shared<E>>) {
     }
 }
 
-/// Measures the caches, and evicts the ones used least lately while they take more than
-/// the bound; saves when each opened cache was last used. Whether they are still over the
-/// bound, with a cache passed over as it was under a call.
+/// What a pass may evict, the one used least lately first.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Candidate {
+    /// A cache of a repository, in its folder.
+    Cache { path: PathBuf, bytes: u64 },
+    /// A file read.
+    File { path: PathBuf, bytes: u64 },
+}
+
+/// The order a pass evicts in: by the time each was last used, then the caches first.
+fn in_order(mut candidates: Vec<(u64, Candidate)>) -> Vec<(u64, Candidate)> {
+    candidates.sort();
+    candidates
+}
+
+/// Measures the caches, and the files read when they may take all past the bound; evicts
+/// what was used least lately while all take more than the bound; saves when each opened
+/// cache was last used. Whether they are still over the bound, with a cache or a file
+/// passed over as it was in use.
 async fn pass<E: Env>(origins: &Origins<E>) -> bool {
     let (env, room) = (&origins.env, &origins.room);
     let (fs, cache) = (env.fs().clone(), origins.dir.join(CACHE_DIR));
@@ -246,38 +511,136 @@ async fn pass<E: Env>(origins: &Origins<E>) -> bool {
         }
     };
     let used = origins.used();
-    let mut caches: Vec<(u64, PathBuf, u64)> = measured
-        .into_iter()
-        .map(|kept| {
-            let time = used.get(&kept.path).copied().max(kept.used).unwrap_or(0);
-            (time, kept.path, kept.bytes)
-        })
-        .collect();
+    let mut candidates: Vec<(u64, Candidate)> = Vec::new();
     let mut usage = Usage {
-        bytes: caches.iter().map(|(_, _, bytes)| bytes).sum(),
-        caches: caches.len(),
+        bytes: measured.iter().map(|kept| kept.bytes).sum(),
+        caches: measured.len(),
+        files: 0,
     };
+    for kept in measured {
+        let time = used.get(&kept.path).copied().max(kept.used).unwrap_or(0);
+        let (path, bytes) = (kept.path, kept.bytes);
+        candidates.push((time, Candidate::Cache { path, bytes }));
+    }
+    let files = files_read(origins, usage.bytes, &mut candidates).await;
+    usage.bytes = usage.bytes.saturating_add(files.0);
+    usage.files = files.1;
     let mut busy = false;
     if usage.bytes > room.limit {
-        caches.sort();
-        for (time, path, bytes) in &caches {
-            if usage.bytes <= room.limit || origins.stopping.is_closed() {
+        // A file read a moment ago may be being opened: it stays, until the next pass.
+        let lately = millis(env.now()).saturating_sub(millis_of(PASS_AFTER));
+        let mut doomed: Vec<(PathBuf, u64)> = Vec::new();
+        let mut doomed_bytes = 0_u64;
+        for (time, candidate) in in_order(candidates) {
+            if usage.bytes.saturating_sub(doomed_bytes) <= room.limit
+                || origins.stopping.is_closed()
+            {
                 break;
             }
-            match evict(origins, path, *time).await {
-                Evicted::Yes => {
-                    tracing::info!(cache = %path.display(), bytes, limit = room.limit, "a cache was evicted");
-                    usage.bytes -= bytes;
-                    usage.caches -= 1;
+            match candidate {
+                Candidate::File { path, bytes } => {
+                    if time > lately {
+                        busy = true;
+                        continue;
+                    }
+                    doomed_bytes = doomed_bytes.saturating_add(bytes);
+                    doomed.push((path, bytes));
                 }
-                Evicted::Busy => busy = true,
-                Evicted::Failed => {}
+                Candidate::Cache { path, bytes } => {
+                    // The files picked before it go first.
+                    let (gone, count) = evict_files(env, room, std::mem::take(&mut doomed)).await;
+                    (doomed_bytes, usage.bytes) = (0, usage.bytes.saturating_sub(gone));
+                    usage.files = usage.files.saturating_sub(count);
+                    if usage.bytes <= room.limit {
+                        break;
+                    }
+                    match evict(origins, &path, time).await {
+                        Evicted::Yes => {
+                            tracing::info!(cache = %path.display(), bytes, limit = room.limit, "a cache was evicted");
+                            usage.bytes = usage.bytes.saturating_sub(bytes);
+                            usage.caches -= 1;
+                        }
+                        Evicted::Busy => busy = true,
+                        Evicted::Failed => {}
+                    }
+                }
             }
         }
+        let (gone, count) = evict_files(env, room, doomed).await;
+        usage.bytes = usage.bytes.saturating_sub(gone);
+        usage.files = usage.files.saturating_sub(count);
     }
     *room.usage.lock().unwrap_or_else(PoisonError::into_inner) = usage;
+    room.held.over.store(
+        usage.bytes > room.limit,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     origins.save_used().await;
     busy && usage.bytes > room.limit
+}
+
+/// What the files read take, in bytes and in files: measured, with each that may be
+/// evicted added to `candidates`, when they are not known or may take the caches, of
+/// `caches` bytes, past the bound; else as counted since they last were.
+async fn files_read<E: Env>(
+    origins: &Origins<E>,
+    caches: u64,
+    candidates: &mut Vec<(u64, Candidate)>,
+) -> (u64, usize) {
+    let (env, room) = (&origins.env, &origins.room);
+    if let Some((bytes, count)) = room.files()
+        && caches.saturating_add(bytes) <= room.limit
+    {
+        return (bytes, count);
+    }
+    let (fs, files) = (env.fs().clone(), origins.dir.join(FILES_DIR));
+    let found = match env.blocking(move || contents(&fs, &files)).await {
+        Ok(found) => found,
+        Err(error) => {
+            tracing::warn!(%error, "the files read were not measured");
+            return room.files().unwrap_or_default();
+        }
+    };
+    room.held.keep_only(&found.kept);
+    let measured = (found.bytes, found.kept.len());
+    room.set_files(measured);
+    for content in found.kept {
+        let (open, seen) = room.held.seen(&content.path);
+        if open {
+            continue;
+        }
+        let time = seen.unwrap_or(0).max(content.written);
+        let (path, bytes) = (content.path, content.bytes);
+        candidates.push((time, Candidate::File { path, bytes }));
+    }
+    measured
+}
+
+/// Removes the files read `doomed`, and counts what they took no more: the bytes and the
+/// files removed.
+async fn evict_files<E: Env>(env: &E, room: &Room, doomed: Vec<(PathBuf, u64)>) -> (u64, usize) {
+    if doomed.is_empty() {
+        return (0, 0);
+    }
+    let fs = env.fs().clone();
+    let (bytes, count) = env.blocking(move || remove_contents(&fs, &doomed)).await;
+    if count > 0 {
+        tracing::info!(
+            files = count,
+            bytes,
+            limit = room.limit,
+            "files read were evicted"
+        );
+    }
+    if let Some((total, kept)) = room.files() {
+        room.set_files((total.saturating_sub(bytes), kept.saturating_sub(count)));
+    }
+    (bytes, count)
+}
+
+/// `wait` in milliseconds.
+fn millis_of(wait: Duration) -> u64 {
+    u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// What became of a cache a pass meant to evict.
@@ -337,4 +700,120 @@ fn move_away<F: Fs>(fs: &F, from: &Path, name: &str) -> io::Result<PathBuf> {
     fs.rename(from, &to)?;
     fs.sync_dir(parent)?;
     Ok(to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new, empty folder in the system's temporary folder, named after `what`.
+    fn scratch(env: &urd_env::RealEnv, what: &str) -> PathBuf {
+        let name = format!("urd-room-{what}-{:016x}", env.random_u64().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        env.fs().create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes `len` bytes at `path`, making its folder.
+    fn write<F: Fs>(fs: &F, path: &Path, len: usize) {
+        fs.create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs.open(path, &OpenOptions::create_new()).unwrap();
+        file.write_all_at(&vec![b'x'; len], 0).unwrap();
+    }
+
+    #[test]
+    fn the_files_read_are_those_under_folders_of_two_digits_and_the_rest_is_counted_alone() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "contents");
+        let files = dir.join(FILES_DIR);
+        // No folder: nothing.
+        let none = contents(fs, &files).unwrap();
+        assert_eq!((none.kept.len(), none.bytes), (0, 0));
+
+        let set = files.join("0123456789abcdef");
+        write(fs, &set.join("ab").join("cdef01"), 3);
+        write(fs, &set.join("9f").join("00aa"), 4);
+        // Being written, and not a folder of contents: counted, never evicted.
+        write(fs, &set.join("tmp").join("0001"), 5);
+        write(fs, &set.join("AB").join("cdef"), 6);
+        write(fs, &files.join("stray"), 7);
+        let found = contents(fs, &files).unwrap();
+        let mut kept: Vec<(PathBuf, u64)> = found
+            .kept
+            .iter()
+            .map(|content| (content.path.clone(), content.bytes))
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                (set.join("9f").join("00aa"), 4),
+                (set.join("ab").join("cdef01"), 3),
+            ]
+        );
+        assert_eq!(found.bytes, 3 + 4 + 5 + 6 + 7);
+        assert!(found.kept.iter().all(|content| content.written > 0));
+
+        // Removed, they count no more; one already gone, as none.
+        let doomed = vec![
+            (set.join("ab").join("cdef01"), 3),
+            (set.join("ab").join("gone"), 9),
+        ];
+        assert_eq!(remove_contents(fs, &doomed), (3, 1));
+        assert_eq!(contents(fs, &files).unwrap().bytes, 4 + 5 + 6 + 7);
+        remove_tree(fs, &dir).unwrap();
+    }
+
+    #[test]
+    fn what_was_used_least_lately_goes_first_and_a_cache_before_a_file_of_its_time() {
+        let file = |name: &str| Candidate::File {
+            path: PathBuf::from(name),
+            bytes: 1,
+        };
+        let cache = |name: &str| Candidate::Cache {
+            path: PathBuf::from(name),
+            bytes: 1,
+        };
+        let order = in_order(vec![
+            (30, file("c")),
+            (10, file("a")),
+            (20, file("b")),
+            (20, cache("mono")),
+            (0, cache("never-said")),
+        ]);
+        let names: Vec<(u64, &Candidate)> = order.iter().map(|(time, it)| (*time, it)).collect();
+        assert_eq!(
+            names,
+            [
+                (0, &cache("never-said")),
+                (10, &file("a")),
+                (20, &cache("mono")),
+                (20, &file("b")),
+                (30, &file("c")),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_read_is_open_until_each_of_its_handles_closes_and_its_time_is_kept_while_it_is_there()
+    {
+        let held = Held::new(urd_env::RealEnv::new(), std::sync::Arc::new(Notify::new()));
+        let (a, b) = (Path::new("/f/ab/cd"), Path::new("/f/ab/ef"));
+        assert_eq!(held.seen(a), (false, None));
+        held.open(a);
+        held.open(a);
+        held.close(a);
+        let (open, used) = held.seen(a);
+        assert!(open);
+        assert!(used.is_some_and(|used| used > 0));
+        held.close(a);
+        assert!(!held.seen(a).0);
+        held.open(b);
+        // Gone from the disk, a closed file's time is forgotten; an open one keeps it.
+        held.keep_only(&[]);
+        assert_eq!(held.seen(a), (false, None));
+        assert!(held.seen(b).0 && held.seen(b).1.is_some());
+    }
 }

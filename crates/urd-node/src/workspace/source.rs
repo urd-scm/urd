@@ -155,14 +155,18 @@ impl<E: Env> Source for CacheSource<E> {
 
     async fn content(&self, id: ContentId) -> io::Result<Option<Vec<u8>>> {
         self.stats.contents.fetch_add(1, Ordering::Relaxed);
-        if let Some(bytes) = self.object(Namespace::PUBLIC, id.hash()).await? {
-            return Ok(Some(bytes));
-        }
+        let mut found = self.object(Namespace::PUBLIC, id.hash()).await?;
         for ns in &self.regions {
-            if let Some(bytes) = self.object(ns, id.hash()).await? {
-                return Ok(Some(bytes));
+            if found.is_some() {
+                break;
             }
+            found = self.object(ns, id.hash()).await?;
         }
-        Ok(None)
+        // The workspace keeps it in a file read, which counts toward the bound of the caches.
+        if let Some(bytes) = &found {
+            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            self.shared.origins.room.fetched(len);
+        }
+        Ok(found)
     }
 }

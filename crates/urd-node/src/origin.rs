@@ -74,11 +74,11 @@ impl<E: Env> Origins<E> {
     /// bytes.
     pub(crate) fn new(env: E, dir: &Path, limit: u64) -> Self {
         Self {
+            room: Arc::new(Room::new(limit, env.clone())),
             env,
             dir: dir.to_path_buf(),
             open: Mutex::default(),
             stopping: Arc::new(Semaphore::new(0)),
-            room: Arc::new(Room::new(limit)),
         }
     }
 
