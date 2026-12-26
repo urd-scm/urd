@@ -142,6 +142,7 @@ A repository is two stores and one library in front of them:
 | `urd-cli` | the `urd` command: arguments, output, failures, configuration | built |
 | `urd-engine` | the interface to a repository, and the engine behind it | in progress |
 | `urd-git` | git's objects read and written byte for byte, for import and export | in progress |
+| `urd-fuse` | the FUSE protocol over `/dev/fuse` on Linux: the kernel's structures, mounting without privileges, a session of worker threads, replies and notifications | built |
 
 "In progress" means not on the main branch yet.
 
