@@ -18,6 +18,11 @@
 //! mount leaves the tree of folders at once, but its connection lasts until its last user
 //! lets go, and the session serves those users until then; once the session's descriptors
 //! are closed too, their calls fail with `ENOTCONN`.
+//!
+//! The serving process can make its own mount busy: a child it starts gets a copy of every
+//! file it holds open, in the mount too, until the child execs (descriptors opened by std
+//! close on exec). A process that opens files in its own mount and starts processes may
+//! see an unmount refused for that moment.
 
 #![allow(
     unsafe_code,
