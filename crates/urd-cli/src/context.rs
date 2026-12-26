@@ -254,7 +254,8 @@ impl<E: Env> Context<E> {
     ///
     /// # Errors
     ///
-    /// `not-a-repository` if there is none there; `io` if the disk fails.
+    /// `not-a-repository` if there is none there; `virtual-working-copy` if it is a virtual
+    /// working copy, `not-mounted` if one that is not mounted; `io` if the disk fails.
     pub async fn repository(&mut self) -> Result<Location, Failure> {
         let location = self.located().await?;
         if self.mounted().await?.is_some() {
@@ -268,7 +269,8 @@ impl<E: Env> Context<E> {
     ///
     /// # Errors
     ///
-    /// `not-a-repository` if there is no repository there; `io` if the disk fails.
+    /// `not-a-repository` if there is no repository there; `not-mounted` if it is a virtual
+    /// working copy that is not mounted (see [`mounted::of`]); `io` if the disk fails.
     pub async fn mounted(&mut self) -> Result<Option<Mounted>, Failure> {
         match &self.mounted {
             Looked::Materialized => return Ok(None),
@@ -344,13 +346,15 @@ impl<E: Env> Context<E> {
             return Ok(self.config.insert(config));
         }
         let user = config::user_file(self.vars.system(), &self.vars, &self.cwd);
-        // Outside a repository, there is only the user's file.
+        // Outside a repository, there is only the user's file; and in a virtual working copy,
+        // whose `.urd` holds none, which leaves the commands that need none to work there
+        // while it is not mounted.
         let repository = match self.repository().await {
             Ok(location) => Some(location.dir.join(config::FILE_NAME)),
             Err(failure)
                 if matches!(
                     failure.code,
-                    Code::NotARepository | Code::VirtualWorkingCopy
+                    Code::NotARepository | Code::VirtualWorkingCopy | Code::NotMounted
                 ) =>
             {
                 None

@@ -165,11 +165,13 @@ pub enum Code {
     VirtualWorkingCopy,
     /// No daemon of the machine runs to mount a virtual working copy.
     NoDaemon,
+    /// A command in a virtual working copy that is not mounted.
+    NotMounted,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 60] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -229,6 +231,7 @@ impl Code {
         Self::RegionsChanged,
         Self::VirtualWorkingCopy,
         Self::NoDaemon,
+        Self::NotMounted,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -293,6 +296,7 @@ impl Code {
             Self::RegionsChanged => "regions-changed",
             Self::VirtualWorkingCopy => "virtual-working-copy",
             Self::NoDaemon => "no-daemon",
+            Self::NotMounted => "not-mounted",
         }
     }
 
@@ -338,6 +342,7 @@ impl Code {
             | Self::UncommittedChanges
             | Self::VirtualWorkingCopy
             | Self::NoDaemon
+            | Self::NotMounted
             | Self::NotEmpty
             | Self::NoSuchWorkspace
             | Self::WorkspaceExists
@@ -841,6 +846,18 @@ pub enum Details {
         #[serde(serialize_with = "optional_path_text")]
         dir: Option<PathBuf>,
     },
+    /// Of `not-mounted`.
+    NotMounted {
+        /// The top of the working copy: its folder, which the daemon mounts.
+        #[serde(serialize_with = "path_text")]
+        top: PathBuf,
+        /// The folder of the daemon that keeps it, which mounts it again when it starts.
+        #[serde(serialize_with = "path_text")]
+        dir: PathBuf,
+        /// Why that daemon, which runs, has it not mounted, in its words; `None` if it does
+        /// not run.
+        error: Option<String>,
+    },
 }
 
 /// A commit that does not verify, as a document writes it.
@@ -948,6 +965,7 @@ impl Details {
             Self::RegionsChanged {} => Code::RegionsChanged,
             Self::VirtualWorkingCopy { .. } => Code::VirtualWorkingCopy,
             Self::NoDaemon { .. } => Code::NoDaemon,
+            Self::NotMounted { .. } => Code::NotMounted,
         }
     }
 }
