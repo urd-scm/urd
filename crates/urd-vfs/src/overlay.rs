@@ -1,0 +1,233 @@
+//! The overlay: what the workspace changed, behind [`Overlay`].
+//!
+//! The core keeps its state in memory, and tells the overlay each change as a group of
+//! [`StateOp`]s, in order, without waiting: a call that changes the tree answers at once.
+//! The overlay makes them durable at [`Overlay::sync`], which the core calls for `fsync`,
+//! and which a daemon calls now and then. After a crash, the overlay gives back the groups
+//! up to some point, each whole or not at all: the state of the workspace at some moment
+//! after its last sync.
+//!
+//! The state is made of these records:
+//!
+//! - the **workspace**: its base tree, and the time shown for the base's entries;
+//! - a **node** for each inode that changed ([`NodeRecord`]): a file copied into the overlay,
+//!   a file or a directory moved or with other attributes, a new file, link or directory;
+//! - the **deltas** of each directory the overlay owns: for a name, the inode now there, or
+//!   nothing where the directory's tree had an entry that was removed. A directory's entries
+//!   are those of the tree it came from, changed by its deltas;
+//! - the **blocks** of numbers: the first inode number of the entries of a directory of the
+//!   base, numbered together, in the order of their names, when it was first listed;
+//! - the **journal** ([`JournalEntry`]), the first number of each run, and the **high
+//!   mark** of inode numbers: no number at or above it was given.
+//!
+//! A changed file's content is in a file of the overlay of its own, named by its inode
+//! number.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use urd_types::id::{ContentId, TreeId};
+use urd_types::path::Name;
+
+use crate::error::VfsError;
+use crate::journal::JournalEntry;
+
+/// The workspace: its base, and when it was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceRecord {
+    /// The tree the workspace shows, changed by its overlay.
+    pub base: TreeId,
+    /// The time shown for the entries of the base, which carry none.
+    pub created: SystemTime,
+}
+
+/// What a changed inode is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeWhat {
+    /// A file whose content is still the base's: it moved, or its attributes changed.
+    BaseFile {
+        /// Its content.
+        content: ContentId,
+        /// Its size.
+        size: u64,
+    },
+    /// A link whose target is still the base's content: it moved, or its times changed.
+    BaseSymlink {
+        /// Its target, as a content.
+        content: ContentId,
+        /// The length of its target.
+        size: u64,
+    },
+    /// A file whose content is in the overlay's file of this inode.
+    File,
+    /// A link.
+    Symlink {
+        /// Its target, as given.
+        target: Vec<u8>,
+    },
+    /// A directory the overlay owns: the entries of `original`, changed by its deltas.
+    Dir {
+        /// The tree it came from; none for a directory made in the workspace.
+        original: Option<TreeId>,
+    },
+}
+
+/// The record of a changed inode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeRecord {
+    /// What it is.
+    pub what: NodeWhat,
+    /// Its permission bits.
+    pub perm: u16,
+    /// The time of the last change to its content.
+    pub mtime: SystemTime,
+    /// The time of the last change to the inode.
+    pub ctime: SystemTime,
+}
+
+/// A change to the overlay's state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateOp {
+    /// Sets the workspace.
+    Workspace(WorkspaceRecord),
+    /// Sets the record of an inode.
+    Node(u64, NodeRecord),
+    /// Removes the record of an inode.
+    RemoveNode(u64),
+    /// Sets what a directory holds at a name: an inode, or nothing where its tree has an
+    /// entry.
+    Delta {
+        /// The directory.
+        dir: u64,
+        /// The name.
+        name: Name,
+        /// The inode there, or `None` for an entry of the tree removed.
+        ino: Option<u64>,
+    },
+    /// Removes a delta: the directory's tree says again what is at the name.
+    RemoveDelta {
+        /// The directory.
+        dir: u64,
+        /// The name.
+        name: Name,
+    },
+    /// Sets the first number of the block of a directory's entries.
+    Block {
+        /// The directory.
+        dir: u64,
+        /// The number of its first entry.
+        first: u64,
+    },
+    /// Removes the block of a directory that is gone.
+    RemoveBlock(u64),
+    /// Adds an entry to the journal.
+    Journal(JournalEntry),
+    /// Removes the entry of the journal of this number.
+    RemoveJournal(u64),
+    /// Records the first number of a run.
+    Run {
+        /// The run.
+        run: u64,
+        /// Its first number.
+        start: u64,
+    },
+    /// Raises the high mark of inode numbers.
+    HighWater(u64),
+}
+
+/// The whole state of an overlay, as it was found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The workspace, or `None` for a new one.
+    pub workspace: Option<WorkspaceRecord>,
+    /// The records of the changed inodes.
+    pub nodes: BTreeMap<u64, NodeRecord>,
+    /// The deltas, by directory.
+    pub deltas: BTreeMap<u64, BTreeMap<Name, Option<u64>>>,
+    /// The first number of each directory's block.
+    pub blocks: BTreeMap<u64, u64>,
+    /// The journal.
+    pub journal: Vec<JournalEntry>,
+    /// The first number of each run.
+    pub runs: BTreeMap<u64, u64>,
+    /// The high mark of inode numbers.
+    pub high_water: u64,
+}
+
+/// Where the changes of a workspace live: the core's own store ([`StoreOverlay`]) now; the
+/// real disk, for a backend whose system owns the changed files, later.
+///
+/// [`StoreOverlay`]: crate::StoreOverlay
+pub trait Overlay: Send + Sync + 'static {
+    /// A file of the overlay, read and written at offsets.
+    type File: urd_env::File;
+
+    /// The state the overlay holds.
+    ///
+    /// # Errors
+    ///
+    /// If the store fails, or holds what this code can't read.
+    fn load(&self) -> impl Future<Output = Result<Snapshot, VfsError>> + Send;
+
+    /// Applies a group of changes to the state, whole and in order after the groups before,
+    /// without waiting for it to be durable.
+    ///
+    /// # Errors
+    ///
+    /// If the store failed or refuses the group: then the overlay may have applied part of
+    /// what came before, and a sync fails.
+    fn apply(&self, ops: Vec<StateOp>) -> io::Result<()>;
+
+    /// Makes every group applied before durable, with the files the overlay made: their
+    /// names, not their contents, which [`urd_env::File::sync_data`] makes durable. Then
+    /// removes the files whose removal was asked before.
+    ///
+    /// # Errors
+    ///
+    /// If the disk or the store fails.
+    fn sync(&self) -> impl Future<Output = io::Result<()>> + Send;
+
+    /// Makes the empty file of the inode `ino`, or empties the one there.
+    ///
+    /// # Errors
+    ///
+    /// If the disk fails.
+    fn create_file(&self, ino: u64) -> io::Result<Self::File>;
+
+    /// Makes the file of the inode `ino` a copy of the file at `from`, a path of the same
+    /// file system as the content cache: a clone where the file system can, a copy
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// If the disk fails.
+    fn copy_file(&self, ino: u64, from: &Path) -> io::Result<Self::File>;
+
+    /// Opens the file of the inode `ino`, to read and write.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::NotFound`] if there is none, or the disk fails.
+    fn open_file(&self, ino: u64) -> io::Result<Self::File>;
+
+    /// Removes the file of the inode `ino`, once the groups applied before are durable: a
+    /// crash before that finds the file still there.
+    ///
+    /// # Errors
+    ///
+    /// If the disk fails.
+    fn remove_file(&self, ino: u64) -> io::Result<()>;
+
+    /// The inodes whose files the overlay holds, for a check at opening.
+    ///
+    /// # Errors
+    ///
+    /// If the disk fails.
+    fn files(&self) -> io::Result<Vec<u64>>;
+
+    /// The path of the file of the inode `ino`, for a backend that passes reads through.
+    fn file_path(&self, ino: u64) -> Option<PathBuf>;
+}
