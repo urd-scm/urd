@@ -482,6 +482,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
+dependencies = [
+ "pin-project-lite",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -530,6 +546,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-fuse"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "tracing",
+]
+
+[[package]]
 name = "urd-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -539,6 +563,7 @@ dependencies = [
  "urd-derive",
  "urd-engine",
  "urd-env",
+ "urd-fuse",
  "urd-git",
  "urd-import",
  "urd-meta",
@@ -571,6 +596,7 @@ dependencies = [
  "urd-engine",
  "urd-env",
  "urd-git",
+ "urd-store",
  "urd-types",
 ]
 

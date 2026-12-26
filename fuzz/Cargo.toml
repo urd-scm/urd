@@ -1,7 +1,7 @@
 # Coverage-guided fuzz targets for the decoders, the tree update and the tree comparison of
 # `urd-types`, the tree that `urd-derive` makes of changes, the merge of `urd-text`, the
-# readers of git's objects in `urd-git`, and the import of a stream by `urd-import`, run with
-# `cargo fuzz` (libFuzzer). See README.md.
+# readers of git's objects in `urd-git`, the import of a stream by `urd-import`, and the
+# parser of FUSE requests in `urd-fuse`, run with `cargo fuzz` (libFuzzer). See README.md.
 #
 # This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
 # `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
@@ -29,6 +29,7 @@ tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"
 urd-derive = { path = "../crates/urd-derive" }
 urd-engine = { path = "../crates/urd-engine" }
 urd-env = { path = "../crates/urd-env" }
+urd-fuse = { path = "../crates/urd-fuse" }
 urd-git = { path = "../crates/urd-git" }
 urd-import = { path = "../crates/urd-import" }
 urd-meta = { path = "../crates/urd-meta" }
@@ -182,6 +183,13 @@ bench = false
 [[bin]]
 name = "import_stream"
 path = "fuzz_targets/import_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuse_request"
+path = "fuzz_targets/fuse_request.rs"
 test = false
 doc = false
 bench = false

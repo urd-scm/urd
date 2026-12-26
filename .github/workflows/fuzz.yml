@@ -12,6 +12,7 @@ on:
       - "crates/urd-derive/**"
       - "crates/urd-import/**"
       - "crates/urd-engine/**"
+      - "crates/urd-fuse/**"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
   workflow_dispatch:
