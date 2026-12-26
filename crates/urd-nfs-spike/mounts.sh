@@ -399,13 +399,8 @@ if section restart; then
         signal=${case#*:}
         state=$(fresh_state)
         start_server "$target" gen-small "" "$state" || exit 1
-        # macOS: hard, the client waits for the server to come back. Linux: soft with long
-        # timeouts, since a check left waiting there on written pages could not be stopped.
-        if [ "$OS" = Darwin ]; then
-            mount_nfs hard || exit 1
-        else
-            mount_nfs timeo=300,retrans=2 || exit 1
-        fi
+        # Hard: the client waits for the server to come back rather than failing calls.
+        mount_nfs hard || exit 1
         # The new server on the same state. The check then times its first call, drops what
         # the client keeps of what is not open (written pages stay), and asks the new server.
         cat >"$W/restart.sh" <<EOF

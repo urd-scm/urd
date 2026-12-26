@@ -1688,6 +1688,16 @@ fn restart(opts: &Opts) -> io::Result<()> {
     let mount = PathBuf::from(opts.get("mount")?);
     let pid: i32 = opts.get("pid")?.parse().map_err(io::Error::other)?;
     let script = opts.get("script")?;
+    // The restart's own process, made now and started later: a process made while files of
+    // the mount are open closes its copies of them as it starts the script, and Linux's
+    // client writes a file's pages back at each close, to a server that only the script
+    // would bring back.
+    let mut helper = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("read _ && exec sh \"$0\"")
+        .arg(script)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
     // Hold: a folder as the working directory, a file open, a path whose handle is cached.
     let dir = mount.join("top00/s001");
     let file_path = dir.join("f2.txt");
@@ -1717,7 +1727,10 @@ fn restart(opts: &Opts) -> io::Result<()> {
     let made_meta = fs::metadata(made_dir.join("inner.txt"))?;
     rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), signal)?;
     let start = Instant::now();
-    let status = std::process::Command::new("sh").arg(script).status()?;
+    if let Some(mut go) = helper.stdin.take() {
+        Write::write_all(&mut go, b"go\n")?;
+    }
+    let status = helper.wait()?;
     println!(
         "restart server back after {:.0} ms (script {status})",
         start.elapsed().as_secs_f64() * 1e3
