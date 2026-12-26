@@ -25,8 +25,14 @@
     reason = "a model test names each call in one place, with sizes that fit"
 )]
 
+// The repositories in memory and the servers on the loopback of the tests of the client and
+// server of objects, upstream of the daemon.
+#[path = "../../../urd-rpc/tests/common/mod.rs"]
+mod rpc;
+
 mod support;
 
+mod daemon;
 mod invalidate;
 mod model;
 mod shown;

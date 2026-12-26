@@ -15,8 +15,10 @@ use urd_env::{Env, RealEnv};
 use urd_meta::MemMeta;
 use urd_node::mount::{ServeOptions, Served};
 use urd_types::changeset::FileKind;
-use urd_types::id::TreeId;
+use urd_types::id::{ContentId, TreeId};
+use urd_types::object::ObjectType;
 use urd_types::path::Name;
+use urd_types::shard::NewObject;
 use urd_types::tree::{Entry, Tree};
 use urd_vfs::{FileCache, MemSource, Options, StoreOverlay, Vfs};
 
@@ -142,13 +144,46 @@ pub(crate) fn kept(items: &[(String, BaseItem)]) -> BTreeMap<String, BaseItem> {
 
 /// Builds the tree of `kept` into `source`.
 pub(crate) fn build(source: &MemSource, kept: &BTreeMap<String, BaseItem>) -> TreeId {
-    build_dir(source, kept, "").0
+    build_with(kept, &mut |ty, object| match ty {
+        ObjectType::Content => {
+            source.put_content(&object.bytes);
+        }
+        _ => source.put_node(object),
+    })
+}
+
+/// The objects of the tree of `kept`, its contents and its nodes, and its id: what a store
+/// upstream holds.
+pub(crate) fn objects(kept: &BTreeMap<String, BaseItem>) -> (TreeId, Vec<NewObject>) {
+    let mut all = Vec::new();
+    let id = build_with(kept, &mut |_, object| all.push(object));
+    (id, all)
+}
+
+fn build_with(
+    kept: &BTreeMap<String, BaseItem>,
+    sink: &mut dyn FnMut(ObjectType, NewObject),
+) -> TreeId {
+    build_dir(kept, "", sink).0
+}
+
+fn content(data: &[u8], sink: &mut dyn FnMut(ObjectType, NewObject)) -> ContentId {
+    let id = ContentId::of(data);
+    sink(
+        ObjectType::Content,
+        NewObject {
+            ty: ObjectType::Content,
+            hash: id.hash(),
+            bytes: data.to_vec(),
+        },
+    );
+    id
 }
 
 fn build_dir(
-    source: &MemSource,
     kept: &BTreeMap<String, BaseItem>,
     dir: &str,
+    sink: &mut dyn FnMut(ObjectType, NewObject),
 ) -> (TreeId, urd_types::tree::Rollup) {
     let mut tree = Tree::default();
     let prefix = if dir.is_empty() {
@@ -166,7 +201,7 @@ fn build_dir(
         let name = Name::new(rest).unwrap();
         let entry = match item {
             BaseItem::File { exec, data } => Entry::File {
-                content: source.put_content(data),
+                content: content(data, sink),
                 size: data.len() as u64,
                 kind: if *exec {
                     FileKind::Executable
@@ -175,19 +210,25 @@ fn build_dir(
                 },
             },
             BaseItem::Link(target) => Entry::File {
-                content: source.put_content(target),
+                content: content(target, sink),
                 size: target.len() as u64,
                 kind: FileKind::Symlink,
             },
             BaseItem::Dir => {
-                let (sub, rollup) = build_dir(source, kept, path);
+                let (sub, rollup) = build_dir(kept, path, sink);
                 Entry::Dir { tree: sub, rollup }
             }
         };
         tree.entries.insert(name, entry);
     }
     let rollup = tree.rollup();
-    (tree.build(|object| source.put_node(object)), rollup)
+    (
+        tree.build(|object| {
+            let ty = object.ty;
+            sink(ty, object);
+        }),
+        rollup,
+    )
 }
 
 /// Writes the items of `kept` in the folder `top`, as a materialized working copy holds
@@ -280,4 +321,69 @@ pub(crate) fn runtime() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+/// A daemon that serves working copies, in this process, on its own folder.
+pub(crate) struct Daemon {
+    pub(crate) found: urd_node::Found,
+    pub(crate) view: urd_node::NodeView<RealEnv>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<Result<(), urd_node::NodeError>>>,
+}
+
+impl Daemon {
+    /// Starts the daemon of the folder `dir`, on the current runtime, and waits until it
+    /// serves.
+    pub(crate) async fn start(dir: &Path) -> Self {
+        use urd_env::{Listener as _, Net as _};
+        let env = RealEnv::new();
+        let options = urd_node::NodeOptions::default().with_mounts(true);
+        let node = urd_node::Node::open(env.clone(), dir, options)
+            .await
+            .unwrap();
+        let view = node.view();
+        let listener = env.net().bind(0).await.unwrap();
+        let port = listener.local_port().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(node.run(listener, async move {
+            drop(stopped.await);
+        }));
+        let found = loop {
+            if let Some(found) = urd_node::find(&env, dir).await.unwrap()
+                && found.port == port
+            {
+                break found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        };
+        Self {
+            found,
+            view,
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+
+    /// The client of its own service.
+    pub(crate) fn control(&self) -> urd_node::Control {
+        urd_node::control(&RealEnv::new(), &self.found).unwrap()
+    }
+
+    /// Stops it, which unmounts its working copies, and waits for its end.
+    pub(crate) async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+        if let Some(task) = self.task.take() {
+            task.await.unwrap().unwrap();
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.send(()).ok();
+        }
+    }
 }
