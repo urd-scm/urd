@@ -691,7 +691,7 @@ impl FileChange {
     /// Reads a change straight from its bytes, as [`from_value`](Self::from_value) reads it
     /// from a value: the empty map, or the fields 0 to 2 and maybe 3, in order, each once,
     /// each of its type.
-    fn read(reader: &mut Reader<'_>) -> Result<Self, ObjectError> {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, ObjectError> {
         const WHAT: &str = "file change";
         let fields = schema::read_map(reader, WHAT)?;
         if fields == 0 {
