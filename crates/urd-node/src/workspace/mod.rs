@@ -429,12 +429,6 @@ impl<E: Env> Workspaces<E> {
         }
         let changeset = id_text(&request.changeset, "changeset")?;
         let root_tree = id_text(&request.root_tree, "root_tree")?;
-        if Followed::parse(&request.follows).is_none() {
-            return Err(ConnectError::invalid_argument(format!(
-                "follows: {:?} names neither a workspace nor a ref",
-                request.follows
-            )));
-        }
         let mut kept = self.kept.lock().await;
         if kept.values().any(|kept| kept.record.top == top) {
             return Err(ConnectError::already_exists(format!(
