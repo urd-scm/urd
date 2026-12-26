@@ -1,6 +1,6 @@
 //! The virtual working copies of the daemon, on Linux: each a workspace of `urd-vfs` mounted
 //! at a folder of its user ([`crate::mount`]), its base read from the daemon's cache of its
-//! repository ([`source`]), its changes kept in the daemon's folder.
+//! repository, its changes kept in the daemon's folder.
 //!
 //! # Where they live
 //!
@@ -14,7 +14,8 @@
 //! mounts every working copy it keeps when it starts, after unmounting what a daemon that
 //! died left there; makes their changes durable now and then ([`SYNC_EVERY`]), and tells
 //! the kernel what changes it didn't make left stale; and unmounts them when it stops,
-//! keeping them for its next start. [`Workspaces::unmount`] forgets one, with its changes.
+//! keeping them for its next start. An unmount ([`Control::unmount`](crate::Control::unmount))
+//! forgets one, with its changes.
 
 mod service;
 mod source;
