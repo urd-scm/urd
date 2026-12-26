@@ -70,6 +70,8 @@
 
 mod flight;
 mod gate;
+#[cfg(target_os = "linux")]
+pub mod mount;
 mod objects;
 mod origin;
 mod place;

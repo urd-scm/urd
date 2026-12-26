@@ -2625,18 +2625,22 @@ dependencies = [
  "connectrpc",
  "futures-util",
  "http",
+ "proptest",
+ "rustix",
  "tokio",
  "tracing",
  "urd-auth",
  "urd-derive",
  "urd-engine",
  "urd-env",
+ "urd-fuse",
  "urd-local",
  "urd-meta",
  "urd-proto",
  "urd-rpc",
  "urd-store",
  "urd-types",
+ "urd-vfs",
 ]
 
 [[package]]
