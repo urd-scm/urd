@@ -1,5 +1,6 @@
 //! The contract can fail: small broken stores, each a wrapper of `MemObjects` with one bug,
-//! and the contract refuses each, naming the promise it breaks.
+//! in the public namespace or in those of regions, and the contract refuses each, naming
+//! the promise it breaks.
 
 #![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
 
@@ -8,10 +9,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use urd_store::contract::{self, Outcome, Promise};
 use urd_store::{
-    MAX_VALUE_LEN, MemObjects, ObjectBackend, Put, SetOnce, StoreError, Stored, check_object,
-    check_record,
+    MAX_VALUE_LEN, MemObjects, Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError,
+    Stored, check_object, check_record,
 };
 use urd_types::Hash;
+use urd_types::frame::{self, Codec, Frame};
 use urd_types::object::ObjectType;
 
 /// One bug each.
@@ -317,4 +319,283 @@ async fn a_broken_store_passes_the_calls_its_bug_does_not_touch() {
         let value = store.record(b"k").await.unwrap();
         assert_eq!(value, kept.then(|| b"v".to_vec()), "{bug:?}");
     }
+}
+
+/// One bug each, in the namespaces of regions.
+#[derive(Clone, Copy, Debug)]
+enum RegionBug {
+    /// `regions_held` names none, as a store that keeps no regions.
+    HoldsNone,
+    /// `drop_region` drops nothing, as a store that keeps no regions.
+    DropsNothing,
+    /// `get_in` of an object a region lacks finds it in the public namespace.
+    GetsFromPublic,
+    /// `frame_in` of an object a region lacks finds its frame in the public namespace.
+    FramesFromPublic,
+    /// `frame_in` in a region gives a frame whose last byte of payload is another.
+    FramesOtherBytes,
+    /// `frame_in` in a region gives a frame tagged with the other type of files.
+    FramesOtherType,
+    /// `put_frame_in` in a region stores in the public namespace.
+    PutsFramesInPublic,
+    /// `put_in` in a region stores in the public namespace an object of a type that lives
+    /// only there, and says so.
+    TakesAnyType,
+    /// `put_in` in a region says "stored" for bytes that don't hash to their id, and stores
+    /// nothing.
+    AcceptsWrongIdsInRegions,
+}
+
+const REGION_BUGS: [RegionBug; 9] = [
+    RegionBug::HoldsNone,
+    RegionBug::DropsNothing,
+    RegionBug::GetsFromPublic,
+    RegionBug::FramesFromPublic,
+    RegionBug::FramesOtherBytes,
+    RegionBug::FramesOtherType,
+    RegionBug::PutsFramesInPublic,
+    RegionBug::TakesAnyType,
+    RegionBug::AcceptsWrongIdsInRegions,
+];
+
+#[derive(Clone)]
+struct BrokenRegions {
+    bug: RegionBug,
+    inner: MemObjects,
+}
+
+/// The frame `bytes`, whole and of a region's object, made again with `change` applied.
+fn reframed(bytes: &[u8], change: impl FnOnce(&mut Frame<'_>, &mut Vec<u8>)) -> Vec<u8> {
+    let (mut frame, _) = frame::decode(bytes).unwrap();
+    let mut payload = frame.payload.to_vec();
+    assert_eq!(frame.codec, Codec::None);
+    change(&mut frame, &mut payload);
+    frame.payload = &payload;
+    let mut out = Vec::new();
+    frame::encode(&frame, &mut out).unwrap();
+    out
+}
+
+impl ObjectBackend for BrokenRegions {
+    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+        self.inner.put(ty, id, bytes).await
+    }
+
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        self.inner.get(id).await
+    }
+
+    async fn has(&self, id: Hash) -> Result<bool, StoreError> {
+        self.inner.has(id).await
+    }
+
+    async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
+        self.inner.set_record(key, value).await
+    }
+
+    async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.record(key).await
+    }
+
+    async fn put_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        if !ns.is_public() {
+            match self.bug {
+                RegionBug::TakesAnyType if !ns.admits(ty) => {
+                    return self.inner.put(ty, id, bytes).await;
+                }
+                RegionBug::AcceptsWrongIdsInRegions if ty.hash(&bytes) != id => {
+                    return Ok(Put::Stored);
+                }
+                _ => {}
+            }
+        }
+        self.inner.put_in(ns, ty, id, bytes).await
+    }
+
+    async fn put_frame_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+        frame: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        if !ns.is_public() && matches!(self.bug, RegionBug::PutsFramesInPublic) {
+            return self.inner.put_frame(ty, id, bytes, frame).await;
+        }
+        self.inner.put_frame_in(ns, ty, id, bytes, frame).await
+    }
+
+    async fn get_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Stored>, StoreError> {
+        let found = self.inner.get_in(ns, id).await?;
+        if found.is_none() && !ns.is_public() && matches!(self.bug, RegionBug::GetsFromPublic) {
+            return self.inner.get(id).await;
+        }
+        Ok(found)
+    }
+
+    async fn frame_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        let found = self.inner.frame_in(ns, id).await?;
+        if ns.is_public() {
+            return Ok(found);
+        }
+        Ok(match (self.bug, found) {
+            (RegionBug::FramesFromPublic, None) => self.inner.frame(id).await?,
+            (RegionBug::FramesOtherBytes, Some(bytes)) => Some(reframed(&bytes, |_, payload| {
+                if let Some(last) = payload.last_mut() {
+                    *last ^= 1;
+                }
+            })),
+            (RegionBug::FramesOtherType, Some(bytes)) => Some(reframed(&bytes, |frame, _| {
+                frame.tag = if frame.tag == ObjectType::Content.tag() {
+                    ObjectType::Chunk.tag()
+                } else {
+                    ObjectType::Content.tag()
+                };
+            })),
+            (_, found) => found,
+        })
+    }
+
+    async fn has_in(&self, ns: &Namespace, id: Hash) -> Result<bool, StoreError> {
+        self.inner.has_in(ns, id).await
+    }
+
+    async fn regions_held(&self) -> Result<Vec<RegionId>, StoreError> {
+        match self.bug {
+            RegionBug::HoldsNone => Ok(Vec::new()),
+            _ => self.inner.regions_held().await,
+        }
+    }
+
+    async fn drop_region(&self, region: &RegionId) -> Result<(), StoreError> {
+        match self.bug {
+            RegionBug::DropsNothing => Ok(()),
+            _ => self.inner.drop_region(region).await,
+        }
+    }
+}
+
+#[tokio::test]
+async fn check_regions_refuses_each_store_broken_in_a_region() {
+    // Each bug where the contract meets it first: the promise, and when and what it saw.
+    for bug in REGION_BUGS {
+        let (promise, seen) = match bug {
+            RegionBug::HoldsNone => (
+                Promise::Dropped,
+                "after a record in each of two regions: the regions held are []",
+            ),
+            RegionBug::DropsNothing => (Promise::Dropped, "after a drop: the regions held are"),
+            RegionBug::GetsFromPublic => (Promise::Namespaces, "after a public put: get of"),
+            RegionBug::FramesFromPublic => (Promise::Namespaces, "after a public put: frame of"),
+            RegionBug::FramesOtherBytes | RegionBug::FramesOtherType => {
+                (Promise::Namespaces, "after a first put: frame of")
+            }
+            RegionBug::PutsFramesInPublic => {
+                (Promise::Namespaces, "after a put with its frame: get of")
+            }
+            RegionBug::TakesAnyType => (Promise::Namespaces, "answered Stored, not a refusal"),
+            RegionBug::AcceptsWrongIdsInRegions => (
+                Promise::Checked,
+                "of bytes that don't hash to their id answered Stored",
+            ),
+        };
+        let store = async || BrokenRegions {
+            bug,
+            inner: MemObjects::new(),
+        };
+        match contract::check_regions(store).await {
+            Ok(()) => panic!("check_regions passed a store with the bug {bug:?}"),
+            Err(violation) => {
+                assert_eq!(violation.promise(), promise, "{bug:?}: {violation}");
+                assert!(violation.message().contains(seen), "{bug:?}: {violation}");
+            }
+        }
+    }
+}
+
+/// A store in memory that refuses a frame given with an object unless it is the object's.
+#[derive(Clone, Default)]
+struct ChecksFrames(MemObjects);
+
+impl ObjectBackend for ChecksFrames {
+    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+        self.0.put(ty, id, bytes).await
+    }
+
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        self.0.get(id).await
+    }
+
+    async fn has(&self, id: Hash) -> Result<bool, StoreError> {
+        self.0.has(id).await
+    }
+
+    async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
+        self.0.set_record(key, value).await
+    }
+
+    async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.record(key).await
+    }
+
+    async fn put_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        self.0.put_in(ns, ty, id, bytes).await
+    }
+
+    async fn put_frame_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+        frame: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        let theirs = frame::decode(&frame).is_ok_and(|(decoded, used)| {
+            used == frame.len()
+                && decoded.id == id
+                && decoded.tag == ty.tag()
+                && decoded.codec == Codec::None
+                && decoded.payload == bytes.as_slice()
+        });
+        if !theirs {
+            return Err(StoreError::failed("a frame that is not the object's"));
+        }
+        self.0.put_frame_in(ns, ty, id, bytes, frame).await
+    }
+
+    async fn get_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Stored>, StoreError> {
+        self.0.get_in(ns, id).await
+    }
+
+    async fn has_in(&self, ns: &Namespace, id: Hash) -> Result<bool, StoreError> {
+        self.0.has_in(ns, id).await
+    }
+
+    async fn regions_held(&self) -> Result<Vec<RegionId>, StoreError> {
+        self.0.regions_held().await
+    }
+
+    async fn drop_region(&self, region: &RegionId) -> Result<(), StoreError> {
+        self.0.drop_region(region).await
+    }
+}
+
+#[tokio::test]
+async fn check_regions_gives_the_frame_of_the_object_it_puts_with_one() {
+    contract::check_regions(async || ChecksFrames::default())
+        .await
+        .unwrap();
 }

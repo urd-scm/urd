@@ -66,6 +66,7 @@ fn only_the_bytes_of_files_live_in_a_region() {
     }
     assert_eq!(Namespace::of(None), Namespace::Public);
     assert_eq!(Namespace::of(Some(RegionId::new("a").unwrap())), a);
+    assert_eq!(Namespace::from(RegionId::new("a").unwrap()), a);
     assert_eq!(a.region().unwrap().as_str(), "a");
     assert!(Namespace::default().is_public());
 }

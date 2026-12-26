@@ -233,7 +233,8 @@ async fn expect_held<B: ObjectBackend>(
 
 /// A region dropped holds nothing, neither objects nor records under its prefix, and is no
 /// longer held; the public namespace, another region and the other records are as they
-/// were; a drop again changes nothing, and a put afterwards stores again.
+/// were; a drop again changes nothing, and a put afterwards stores again. A region that
+/// holds a record alone is held.
 async fn a_dropped_region_holds_nothing<B: ObjectBackend>(store: &B) -> Result<(), Violation> {
     let (a, b) = two_regions()?;
     let public = Namespace::PUBLIC;
@@ -242,11 +243,6 @@ async fn a_dropped_region_holds_nothing<B: ObjectBackend>(store: &B) -> Result<(
         .map(|bytes| Object::new(ObjectType::Content, bytes))
         .collect();
     expect_held(store, &[], "in a new store").await?;
-    for object in &objects {
-        for ns in [public, &a, &b] {
-            expect_put_in(store, ns, object, Put::Stored, "a put before a drop").await?;
-        }
-    }
     let record = |ns: &Namespace| match ns.region() {
         Some(region) => [&crate::region_records_prefix(region)[..], b"info"].concat(),
         None => b"content/info".to_vec(),
@@ -259,6 +255,12 @@ async fn a_dropped_region_holds_nothing<B: ObjectBackend>(store: &B) -> Result<(
             "a record of {ns} answered {}",
             result(&answer, |set| format!("{set:?}"))
         );
+    }
+    expect_held(store, &[&a, &b], "after a record in each of two regions").await?;
+    for object in &objects {
+        for ns in [public, &a, &b] {
+            expect_put_in(store, ns, object, Put::Stored, "a put before a drop").await?;
+        }
     }
     expect_held(store, &[&a, &b], "after puts in two regions").await?;
     let Some(region) = a.region() else {
