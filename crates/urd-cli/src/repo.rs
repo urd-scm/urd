@@ -418,7 +418,7 @@ pub async fn clients<E: Env>(
 
 /// The client of the repository at `url`, with the token the user keeps for its server, and
 /// that token.
-async fn with_token<E: Env>(
+pub(crate) async fn with_token<E: Env>(
     context: &Context<E>,
     url: &RepoUrl,
 ) -> Result<(RemoteClient, Option<urd_auth::Token>), Failure> {

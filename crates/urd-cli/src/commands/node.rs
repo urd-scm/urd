@@ -1,5 +1,6 @@
 //! `urd node`: the daemon of this machine, in the foreground, until it is asked to stop;
-//! `urd node status`: whether it runs, and what its caches take on the disk.
+//! `urd node status`: whether it runs, what its caches take on the disk, and the virtual
+//! working copies it mounts (on Linux).
 //!
 //! It is the one command that listens to the process's signals: Ctrl-C, or `SIGTERM` on the
 //! systems that have it, stops it, after the calls under way.
@@ -53,6 +54,26 @@ pub struct Status {
     /// The most they take: the running daemon's bound, or else the one a daemon started now
     /// would have.
     pub limit: u64,
+    /// The virtual working copies the running daemon keeps, in the order of their folders.
+    pub mounts: Vec<MountEntry>,
+}
+
+/// A virtual working copy of the daemon, as `urd node status` writes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MountEntry {
+    /// The folder it is mounted at.
+    pub top: String,
+    /// Its id, at the daemon.
+    pub workspace: String,
+    /// The URL of its repository.
+    pub url: String,
+    /// What it follows: `workspace NAME` or `ref NAME`.
+    pub follows: String,
+    /// Whether it is mounted now.
+    pub mounted: bool,
+    /// Why it is not, if it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl Document for Status {
@@ -72,7 +93,22 @@ impl Answer for Status {
             size(self.limit),
             self.caches,
             if self.caches == 1 { "" } else { "s" }
-        )
+        )?;
+        for mount in &self.mounts {
+            match &mount.error {
+                None => writeln!(
+                    out,
+                    "{} mounts {} ({})",
+                    mount.top, mount.url, mount.follows
+                )?,
+                Some(error) => writeln!(
+                    out,
+                    "{} is not mounted ({}, {}): {error}",
+                    mount.top, mount.url, mount.follows
+                )?,
+            }
+        }
+        Ok(())
     }
 }
 
@@ -142,13 +178,51 @@ pub async fn status<E: Env>(context: &mut Context<E>) -> Result<Status, Failure>
         Some(limit) => limit,
         None => cache_limit(context).await?,
     };
+    let mut mounts = Vec::new();
+    if cfg!(target_os = "linux")
+        && let Some(found) = &found
+    {
+        match listed(&env, found).await {
+            Ok(listed) => mounts = listed,
+            Err(why) => context.warn(format!("can't list the daemon's working copies: {why}")),
+        }
+    }
     Ok(Status {
         dir: dir.display().to_string(),
         port: found.map(|found| found.port),
         bytes: usage.bytes,
         caches: usage.caches,
         limit,
+        mounts,
     })
+}
+
+/// The virtual working copies of the daemon `found`, in the order of their folders; or why
+/// they can't be listed.
+async fn listed<E: Env>(env: &E, found: &urd_node::Found) -> Result<Vec<MountEntry>, String> {
+    let control = urd_node::control(env, found).map_err(|error| error.why.to_owned())?;
+    let listed = match control.list().await {
+        Ok(listed) => listed,
+        // A daemon that mounts nothing serves no such service.
+        Err(urd_engine::Error::Transport(urd_engine::Transport {
+            kind: urd_engine::TransportKind::NoRepository,
+            ..
+        })) => Vec::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut mounts: Vec<MountEntry> = listed
+        .into_iter()
+        .map(|workspace| MountEntry {
+            top: workspace.top,
+            workspace: workspace.id,
+            url: workspace.url,
+            follows: workspace.follows,
+            mounted: workspace.mounted,
+            error: (!workspace.error.is_empty()).then_some(workspace.error),
+        })
+        .collect();
+    mounts.sort_by(|a, b| a.top.cmp(&b.top));
+    Ok(mounts)
 }
 
 /// Runs `urd node`: serves the daemon of the machine on a free port of the loopback, from
@@ -166,7 +240,10 @@ pub async fn run<E: Env>(
     let env = context.env().clone();
     let dir = folder(context)?;
     let limit = cache_limit(context).await?;
-    let options = NodeOptions::default().with_cache_limit(limit);
+    // On Linux it mounts the virtual working copies too.
+    let options = NodeOptions::default()
+        .with_cache_limit(limit)
+        .with_mounts(cfg!(target_os = "linux"));
     let daemon = Node::open(env.clone(), &dir, options)
         .await
         .map_err(|error| failed(&error, &dir))?;

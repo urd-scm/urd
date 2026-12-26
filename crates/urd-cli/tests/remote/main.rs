@@ -16,6 +16,8 @@ mod exit;
 mod guards;
 mod interrupted;
 mod links;
+#[cfg(target_os = "linux")]
+mod mounts;
 mod node;
 mod node_speed;
 mod regions;

@@ -382,7 +382,7 @@ pub fn refuse(changes: &[&Change], what: &str, named: bool) -> Result<(), Failur
 }
 
 /// How many paths of the changes a refusal of a working copy that holds some names.
-const SHOWN_PATHS: usize = 10;
+pub(crate) const SHOWN_PATHS: usize = 10;
 
 /// The failure of a workspace `name` that is not there.
 pub fn no_such_workspace(name: &WorkspaceName) -> Failure {

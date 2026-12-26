@@ -61,7 +61,7 @@ pub enum Command {
         dir: Option<PathBuf>,
     },
     /// Show which files differ from the head, and what can't be tracked
-    Status,
+    Status(StatusArgs),
     /// Record every change of the working copy as a changeset, the new head
     Commit {
         /// The message: each -m is a paragraph
@@ -115,6 +115,8 @@ pub enum Command {
     Clone(CloneArgs),
     /// Move the working copy to the head of the workspace or the ref it follows on the server
     Sync,
+    /// End a virtual working copy: unmount it, and forget it with what it holds
+    Unmount(UnmountArgs),
     /// Make, list, show or delete workspaces, and read their logs
     Ws(WsArgs),
     /// Follow another workspace, or a ref, with the files of its head
@@ -197,7 +199,7 @@ pub struct NodeArgs {
 /// The commands of `urd node`.
 #[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
 pub enum NodeCommand {
-    /// Show whether the daemon runs, and what its caches take on the disk
+    /// Show whether the daemon runs, what its caches take on the disk, and what it mounts
     Status,
 }
 
@@ -354,7 +356,8 @@ pub struct PublishArgs {
 /// The arguments of `urd clone`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
 pub struct CloneArgs {
-    /// Write the files of the head in the working copy (the only kind of clone there is)
+    /// Write the files of the head in the working copy, instead of a virtual working copy
+    /// that the machine's daemon mounts, its files fetched as they are read (Linux)
     #[arg(long)]
     pub materialized: bool,
     /// The repository's URL, as in `https://host/name`
@@ -370,6 +373,26 @@ pub struct CloneArgs {
     /// at the head of `main`
     #[arg(long, value_name = "NAME", value_parser = workspace_name)]
     pub workspace: Option<WorkspaceName>,
+}
+
+/// The arguments of `urd status`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct StatusArgs {
+    /// Only the files that changed since the status that gave TOKEN (a virtual working copy)
+    #[arg(long, value_name = "TOKEN")]
+    pub since: Option<String>,
+}
+
+/// The arguments of `urd unmount`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Args)]
+pub struct UnmountArgs {
+    /// The top of the virtual working copy: the one the working directory is in if none is
+    /// given
+    #[arg(value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+    /// Forget its changes too: else a working copy with changes is not unmounted
+    #[arg(long)]
+    pub discard: bool,
 }
 
 /// The arguments of `urd ws`.

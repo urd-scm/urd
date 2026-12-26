@@ -13,6 +13,8 @@ name = "urd"
 path = "src/main.rs"
 
 [dependencies]
+# The messages of the daemon's virtual working copies, with `urd-proto`.
+buffa.workspace = true
 clap.workspace = true
 jiff.workspace = true
 serde.workspace = true
@@ -35,6 +37,7 @@ urd-local = { path = "../urd-local" }
 urd-meta.workspace = true
 # The daemon of the machine: `urd node`, and the reads and fetches through it.
 urd-node = { path = "../urd-node" }
+urd-proto.workspace = true
 # The client of a repository on a server.
 urd-rpc = { path = "../urd-rpc" }
 # The objects a remote repository's cache keeps.
