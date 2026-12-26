@@ -1,0 +1,31 @@
+[package]
+name = "urd-nfs-spike"
+description = "An exploratory comparison: the core of a workspace served over NFSv3 on loopback, through nfsserve and through a thin layer of our own."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "urd-nfs-spike"
+path = "src/main.rs"
+
+[dependencies]
+# The trait of nfsserve is an async_trait.
+async-trait = "0.1.89"
+nfsserve = "0.11.0"
+rustix = { workspace = true, features = ["fs", "process"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+urd-env.workspace = true
+urd-meta.workspace = true
+urd-types.workspace = true
+urd-vfs = { path = "../urd-vfs" }
+
+# The FUSE mount the NFS mounts are measured beside: the daemon's own.
+[target.'cfg(target_os = "linux")'.dependencies]
+urd-node = { path = "../urd-node" }
+
+[lints]
+workspace = true
