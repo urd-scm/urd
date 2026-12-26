@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use urd_types::Hash;
 use urd_types::id::ContentId;
-use urd_types::shard::{Fetch, NewObject};
+use urd_types::shard::{Checked, CheckedNodes, Fetch, NewObject};
 
 /// The objects of the base: the nodes of its trees, and the contents of its files.
 ///
@@ -32,14 +32,41 @@ pub trait Source: Send + Sync + 'static {
     fn content(&self, id: ContentId) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send;
 }
 
-/// The reader of trees over a [`Source`].
-pub(crate) struct Nodes<'a, S>(pub(crate) &'a S);
+/// The most nodes of trees a workspace remembers having checked: 16,384, which take 528 KiB
+/// (see [`CheckedNodes`]). A node it remembers, read again, is checked against its id and
+/// its place in its tree, not alone again; one it forgot is checked in full again.
+pub(crate) const CHECKED_NODES: usize = 1 << 14;
+
+/// The reader of trees over a [`Source`], which remembers in `checked` the nodes it checked
+/// in full (see [`Fetch::checked`]): what the source gives for a node it remembers is still
+/// checked against the node's id, before anything else.
+pub(crate) struct Nodes<'a, S> {
+    source: &'a S,
+    checked: &'a Mutex<CheckedNodes>,
+}
+
+impl<'a, S> Nodes<'a, S> {
+    /// The reader of the trees of `source`, remembering the nodes checked in `checked`.
+    pub(crate) fn new(source: &'a S, checked: &'a Mutex<CheckedNodes>) -> Self {
+        Self { source, checked }
+    }
+}
 
 impl<S: Source> Fetch for Nodes<'_, S> {
     type Error = io::Error;
 
     fn fetch(&mut self, hash: Hash) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + Send {
-        self.0.tree_node(hash)
+        self.source.tree_node(hash)
+    }
+
+    fn checked(&mut self, hash: Hash) -> Option<Checked> {
+        let checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        checked.get(hash)
+    }
+
+    fn note_checked(&mut self, hash: Hash, checked: Checked) {
+        let mut memory = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
+        memory.insert(hash, checked);
     }
 }
 
@@ -119,5 +146,79 @@ impl Source for MemSource {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         future::ready(Ok(contents.get(&id).map(|bytes| bytes.to_vec())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, PoisonError};
+
+    use futures_util::FutureExt;
+    use urd_types::id::TreeId;
+    use urd_types::object::ObjectType;
+    use urd_types::path::Name;
+    use urd_types::shard::{CheckedNodes, FetchError, NewObject, ReadError};
+    use urd_types::tree::{Entry, Tree};
+
+    use super::{MemSource, Nodes};
+
+    /// A directory of 1,000 files, sharded, built into `source`: its id and its entries.
+    fn directory(source: &MemSource) -> (TreeId, Tree) {
+        let tree = Tree {
+            entries: (0..1_000_u32)
+                .map(|i| {
+                    let name = Name::new(format!("file{i:04}")).unwrap();
+                    let entry = Entry::File {
+                        content: urd_types::id::ContentId::of(&i.to_le_bytes()),
+                        size: 10,
+                        kind: urd_types::changeset::FileKind::Regular,
+                    };
+                    (name, entry)
+                })
+                .collect(),
+        };
+        let id = tree.build(|object| source.put_node(object));
+        (id, tree)
+    }
+
+    fn read(
+        id: TreeId,
+        source: &MemSource,
+        checked: &Mutex<CheckedNodes>,
+    ) -> Result<Tree, FetchError<std::io::Error>> {
+        Tree::read_async(id, Nodes::new(source, checked))
+            .now_or_never()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_reader_of_trees_remembers_the_nodes_it_checked_and_refuses_one_whose_bytes_change() {
+        let source = MemSource::new();
+        let (id, tree) = directory(&source);
+        let checked = Mutex::new(CheckedNodes::new(64));
+        assert_eq!(read(id, &source, &checked).unwrap(), tree);
+        let remembered = |hash| {
+            checked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(hash)
+                .is_some()
+        };
+        assert!(remembered(id.hash()), "the root is remembered");
+        assert_eq!(read(id, &source, &checked).unwrap(), tree, "read again");
+
+        // The root, remembered, given other bytes: those of an empty tree.
+        let empty = Tree::default();
+        let mut bytes = Vec::new();
+        empty.build(|object| bytes = object.bytes);
+        source.put_node(NewObject {
+            ty: ObjectType::Tree,
+            hash: id.hash(),
+            bytes,
+        });
+        match read(id, &source, &checked) {
+            Err(FetchError::Read(ReadError::WrongHash(hash))) => assert_eq!(hash, id.hash()),
+            other => panic!("the root's other bytes are refused, not {other:?}"),
+        }
     }
 }

@@ -11,13 +11,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use urd_env::{Env, FileOf};
 use urd_types::id::TreeId;
 use urd_types::path::{Name, RepoPath};
+use urd_types::shard::CheckedNodes;
 use urd_types::tree::Tree;
 
 use crate::cache::FileCache;
 use crate::error::{Errno, VfsError};
 use crate::journal::{JournalKind, JournalToken, Since};
 use crate::overlay::Overlay;
-use crate::source::{Nodes, Source};
+use crate::source::{CHECKED_NODES, Nodes, Source};
 use crate::status::{Status, StatusSince};
 
 use state::{Body, Content, Listing, State, Stop};
@@ -96,6 +97,10 @@ pub struct Vfs<E: Env, S, O> {
     /// The last status, by the journal number it saw; held while one is made, so that
     /// another waits for it.
     status: tokio::sync::Mutex<Option<(u64, Arc<Status>)>>,
+    /// The nodes of trees read from `source` and checked in full, at most
+    /// [`CHECKED_NODES`]: read again, they are checked against their ids and their places,
+    /// not alone again. Held only to look one up or note one, never while a fetch waits.
+    checked: Mutex<CheckedNodes>,
 }
 
 impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
@@ -126,6 +131,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             options,
             state: Mutex::new(state),
             status: tokio::sync::Mutex::new(None),
+            checked: Mutex::new(CheckedNodes::new(CHECKED_NODES)),
         })
     }
 
@@ -146,6 +152,11 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
 
     fn lock(&self) -> MutexGuard<'_, State<FileOf<E>>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The reader of the base's trees, which remembers the nodes it checked.
+    fn nodes(&self) -> Nodes<'_, S> {
+        Nodes::new(&self.source, &self.checked)
     }
 
     /// Runs `step` on the state until it ends: whenever it stops for a tree or a content,
@@ -211,7 +222,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         if let Some(listing) = self.lock().trees.get(&id) {
             return Ok(Arc::clone(listing));
         }
-        let tree = Tree::read_async(id, Nodes(&self.source))
+        let tree = Tree::read_async(id, self.nodes())
             .await
             .map_err(|_| Errno::Io)?;
         let listing: Arc<Listing> = tree.entries.into_iter().collect::<Vec<_>>().into();

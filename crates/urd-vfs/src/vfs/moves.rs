@@ -39,7 +39,7 @@ use crate::error::{Errno, VfsError};
 use crate::journal::JournalKind;
 use crate::overlay::{Overlay, PinRecord, StateOp, WorkspaceRecord};
 use crate::request::ROOT;
-use crate::source::{Nodes, Source};
+use crate::source::Source;
 use crate::status::FileInfo;
 use crate::vfs::state::{
     Body, Changes, Content, EXEC_PERM, FILE_PERM, Node, State, Stop, base_kind, find_entry, patched,
@@ -1535,7 +1535,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         let failed = |errno: Errno| VfsError::Io(io::Error::other(errno.to_string()));
         let source = |error: &dyn std::fmt::Display| VfsError::Source(error.to_string());
         let names = join_all(wants.names.into_iter().map(|(a, b)| async move {
-            let mut diff = tree::diff_async(a, b, Nodes(&self.source));
+            let mut diff = tree::diff_async(a, b, self.nodes());
             let mut changes = Vec::new();
             while let Some(item) = diff.next().await {
                 changes.push(item.map_err(|error| source(&error))?);
@@ -1543,7 +1543,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             Ok::<_, VfsError>(((a, b), Arc::new(changes)))
         }));
         let files = join_all(wants.files.into_iter().map(|(a, b)| async move {
-            let mut diff = tree::diff_files_async(Some(a), Some(b), Nodes(&self.source));
+            let mut diff = tree::diff_files_async(Some(a), Some(b), self.nodes());
             let mut files = Vec::new();
             while let Some(item) = diff.next().await {
                 files.push(item.map_err(|error| source(&error))?);
