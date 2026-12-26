@@ -40,8 +40,8 @@ type Found = BTreeMap<&'static str, Option<Vec<u8>>>;
 
 const PATHS: [&str; 8] = [
     "new",
-    "d2/new",
-    "d2/x",
+    "sub/new",
+    "sub/x",
     "base.txt",
     "dir/inner.txt",
     "dir/big",
@@ -163,18 +163,18 @@ async fn script(vfs: &SimVfs, done: &Acks) -> Result<(), Errno> {
     vfs.release(file, opened.fh).await?;
     done.set(vfs, 2);
     // 3. A new directory, and a file in it.
-    let d2 = vfs.mkdir(ROOT, b"d2", 0o755).await?.attr.ino;
+    let sub = vfs.mkdir(ROOT, b"sub", 0o755).await?.attr.ino;
     sync_dir(vfs, ROOT).await?;
-    let (entry, opened) = vfs.create(d2, b"x", 0o644, rw).await?;
+    let (entry, opened) = vfs.create(sub, b"x", 0o644, rw).await?;
     write_synced(vfs, entry.attr.ino, opened.fh, 0, b"x").await?;
     vfs.release(entry.attr.ino, opened.fh).await?;
-    sync_dir(vfs, d2).await?;
+    sync_dir(vfs, sub).await?;
     done.set(vfs, 3);
     // 4. A rename from one directory to another.
-    vfs.rename(ROOT, b"new", d2, b"new", RenameFlags::default())
+    vfs.rename(ROOT, b"new", sub, b"new", RenameFlags::default())
         .await?;
     sync_dir(vfs, ROOT).await?;
-    sync_dir(vfs, d2).await?;
+    sync_dir(vfs, sub).await?;
     done.set(vfs, 4);
     // 5. A removal of a file of the base.
     let dir = walk(vfs, "dir").await?;
@@ -211,7 +211,7 @@ async fn script(vfs: &SimVfs, done: &Acks) -> Result<(), Errno> {
     vfs.sync().await.map_err(|_| Errno::Io)?;
     done.set(vfs, 8);
     // Then a write that nothing acknowledges.
-    let x = walk(vfs, "d2/x").await?;
+    let x = walk(vfs, "sub/x").await?;
     let opened = vfs.open(x, rw).await?;
     vfs.write(x, opened.fh, 0, b"unsynced").await?;
     vfs.release(x, opened.fh).await?;
@@ -350,7 +350,7 @@ fn check(acknowledged: u64, found: &Found, what: &str) {
     if acknowledged >= 1 {
         // The rename is whole or not made: the file is at one name.
         let at_old = get("new");
-        let at_new = get("d2/new");
+        let at_new = get("sub/new");
         assert!(
             at_old.is_some() != at_new.is_some(),
             "{what}: the file is at both names or none: {at_old:?} {at_new:?}"
@@ -371,9 +371,9 @@ fn check(acknowledged: u64, found: &Found, what: &str) {
         );
     }
     if acknowledged >= 3 {
-        let x = get("d2/x").unwrap();
+        let x = get("sub/x").unwrap();
         // The write after it, unsynced, may be there, whole or torn.
-        assert!((1..=8).contains(&x.len()), "{what}: d2/x is {x:?}");
+        assert!((1..=8).contains(&x.len()), "{what}: sub/x is {x:?}");
     }
     if acknowledged >= 4 {
         assert_eq!(get("new"), None, "{what}: new");

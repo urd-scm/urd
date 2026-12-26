@@ -132,7 +132,7 @@ fn lookup_getattr_and_readdir_show_a_tree_without_fetching_any_content() {
         ("src/main.rs", file(b"fn main() {}")),
         ("src/lib/mod.rs", file(b"mod x;")),
         ("README", file(b"readme")),
-        ("docs/a/b/c.md", file(b"c")),
+        ("guide/a/b/c.md", file(b"c")),
         ("bin/run", BaseItem::Link(b"../src/main.rs".to_vec())),
     ]);
     let place = Place::new("no-fetch", source.clone(), base, Options::default());
@@ -359,7 +359,7 @@ fn a_copy_while_a_handle_passes_reads_through_names_the_inode_to_invalidate() {
 
 #[test]
 fn lookups_that_ignore_case_find_an_entry_whatever_its_case() {
-    let items = [("Readme.md", file(b"readme")), ("Docs/a.txt", file(b"a"))];
+    let items = [("Readme.md", file(b"readme")), ("Guide/a.txt", file(b"a"))];
     let (source, base_id) = base(&items);
     let options = Options {
         case_insensitive: true,
@@ -371,8 +371,8 @@ fn lookups_that_ignore_case_find_an_entry_whatever_its_case() {
         let readme = walk(&vfs, "Readme.md").await.unwrap();
         assert_eq!(walk(&vfs, "README.MD").await.unwrap(), readme);
         assert_eq!(
-            walk(&vfs, "docs/A.TXT").await,
-            walk(&vfs, "Docs/a.txt").await
+            walk(&vfs, "guide/A.TXT").await,
+            walk(&vfs, "Guide/a.txt").await
         );
 
         // A name made where an entry folds to it is that entry.
@@ -393,7 +393,7 @@ fn lookups_that_ignore_case_find_an_entry_whatever_its_case() {
             Errno::Exist
         );
         assert_eq!(
-            vfs.mkdir(ROOT, b"docs", 0o755).await.unwrap_err(),
+            vfs.mkdir(ROOT, b"guide", 0o755).await.unwrap_err(),
             Errno::Exist
         );
 
@@ -415,7 +415,7 @@ fn lookups_that_ignore_case_find_an_entry_whatever_its_case() {
         assert_eq!(
             names,
             [
-                ("Docs".to_owned(), walk(&vfs, "Docs").await.unwrap()),
+                ("Guide".to_owned(), walk(&vfs, "Guide").await.unwrap()),
                 ("README.md".to_owned(), readme)
             ]
         );
@@ -428,7 +428,7 @@ fn lookups_that_ignore_case_find_an_entry_whatever_its_case() {
     runtime().block_on(async {
         let vfs = place.open().await;
         assert_eq!(walk(&vfs, "README.MD").await, Err(Errno::NoEnt));
-        vfs.mkdir(ROOT, b"docs", 0o755).await.unwrap();
+        vfs.mkdir(ROOT, b"guide", 0o755).await.unwrap();
     });
     place.remove();
 }
