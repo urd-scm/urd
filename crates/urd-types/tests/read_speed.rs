@@ -10,13 +10,17 @@
 //!   directory of 1,000 files (a root and shards, each about 1.2 KB), and in one of 20,000
 //!   files (three levels). Each lookup reads the nodes on its path from a map, as a store in
 //!   memory gives them (copied), and checks them against their ids. Beside it, the hashing
-//!   of the nodes each lookup reads.
+//!   of the nodes each lookup reads. Then the same lookups through a store that remembers
+//!   the nodes checked ([`Fetch::checked`]): every node new to it, as a first read finds
+//!   them; and every node checked once before, as the second and later reads of a directory
+//!   find them.
 //! - **Decoding one node**: a flat tree of about 64 KiB, whose names pass no hash test, so
 //!   that the cut rule is checked at every entry past the minimum; and a shard of about
 //!   2 KiB. Beside each, its bytes hashed, the cut rule alone over its keys and sizes, and the
 //!   hash test alone of each key.
 //! - **A comparison of two directories of 1,000 files that differ in one**: what a move of
-//!   a workspace runs for each directory it goes into.
+//!   a workspace runs for each directory it goes into; then again through a store that
+//!   remembers the nodes checked, every node checked once before.
 //!
 //! Each line gives the median of the runs, with the load of the machine beside each run. A
 //! run is timed by the time its thread spent on a processor, where the system tells it
@@ -37,8 +41,12 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::future::{self, Future};
 use std::hint::black_box;
+use std::pin::pin;
 use std::sync::LazyLock;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use urd_types::Hash;
@@ -46,7 +54,7 @@ use urd_types::changeset::FileKind;
 use urd_types::id::{ContentId, TreeId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::Name;
-use urd_types::shard::{Cutter, MapKind, boundary_hash};
+use urd_types::shard::{Checked, CheckedNodes, Cutter, Fetch, MapKind, boundary_hash};
 use urd_types::tree::{self, Entry, Rollup, Tree, TreeRoot, TreeShard};
 
 /// The number of runs: `URD_READ_RUNS`, 9 by default.
@@ -129,6 +137,42 @@ impl Store {
     /// The bytes of `hash`, copied, as a store in memory gives them.
     fn read(&self, hash: Hash) -> Option<Vec<u8>> {
         self.0.get(&hash).cloned()
+    }
+}
+
+/// A store in memory, read through, that remembers the nodes checked.
+struct Remembering<'a> {
+    store: &'a Store,
+    memory: CheckedNodes,
+}
+
+impl Fetch for Remembering<'_> {
+    type Error = Infallible;
+
+    fn fetch(
+        &mut self,
+        hash: Hash,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, Infallible>> + Send {
+        future::ready(Ok(self.store.read(hash)))
+    }
+
+    fn checked(&mut self, hash: Hash) -> Option<Checked> {
+        self.memory.get(hash)
+    }
+
+    fn note_checked(&mut self, hash: Hash, checked: Checked) {
+        self.memory.insert(hash, checked);
+    }
+}
+
+/// The output of `future`, which a store in memory makes ready at its first poll.
+fn ready<T>(future: impl Future<Output = T>) -> T {
+    match pin!(future)
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+    {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("a store in memory made a reader wait"),
     }
 }
 
@@ -254,6 +298,53 @@ fn lookups(what: &str, tree: &Tree, levels: usize) {
         assert!(found.unwrap().is_some());
     });
     ratio(&format!("{what}: a lookup"), looked_up, hashing);
+    // A memory of one node, made for each lookup: every node is new to it.
+    let new_nodes = time(
+        &format!("{what}: a lookup, its nodes new to a store that remembers"),
+        2_000,
+        |i| {
+            let name = names[i % names.len()];
+            let mut fetch = Remembering {
+                store: &store,
+                memory: CheckedNodes::new(1),
+            };
+            let found = ready(tree::lookup_async(
+                root,
+                black_box(name.as_str()),
+                &mut fetch,
+            ));
+            assert!(found.unwrap().is_some());
+        },
+    );
+    ratio(
+        &format!("{what}: a lookup, its nodes new to a store that remembers"),
+        new_nodes,
+        hashing,
+    );
+    // Every node of the directory checked once before.
+    let mut fetch = Remembering {
+        store: &store,
+        memory: CheckedNodes::new(16_384),
+    };
+    assert_eq!(ready(Tree::read_async(root, &mut fetch)).unwrap(), *tree);
+    let again = time(
+        &format!("{what}: a lookup, its nodes checked once before"),
+        2_000,
+        |i| {
+            let name = names[i % names.len()];
+            let found = ready(tree::lookup_async(
+                root,
+                black_box(name.as_str()),
+                &mut fetch,
+            ));
+            assert!(found.unwrap().is_some());
+        },
+    );
+    ratio(
+        &format!("{what}: a lookup, its nodes checked once before"),
+        again,
+        hashing,
+    );
 }
 
 #[test]
@@ -393,6 +484,26 @@ fn a_comparison_of_two_directories_of_1000_files_that_differ_in_one() {
         assert!(items.next().is_none());
     });
     ratio(&format!("{what}: the comparison"), compared, hashing);
+    let mut fetch = Remembering {
+        store: &store,
+        memory: CheckedNodes::new(16_384),
+    };
+    let compare = |fetch: &mut Remembering<'_>| {
+        let mut items = tree::diff_async(Some(before), Some(after), fetch);
+        assert!(ready(items.next()).unwrap().is_ok());
+        assert!(ready(items.next()).is_none());
+    };
+    compare(&mut fetch);
+    let again = time(
+        &format!("{what}: the comparison, its nodes checked once before"),
+        2_000,
+        |_| compare(&mut fetch),
+    );
+    ratio(
+        &format!("{what}: the comparison, its nodes checked once before"),
+        again,
+        hashing,
+    );
 }
 
 /// The directories measured have the shapes the measurements say.
