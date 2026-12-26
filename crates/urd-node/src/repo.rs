@@ -161,6 +161,10 @@ fn root_tree_key(changeset: ChangesetId) -> Vec<u8> {
     key
 }
 
+// The service of the repository calls only the forms of the calls of contents that take a
+// namespace, and the daemon serves objects itself (`crate::objects`): the forms without a
+// namespace, which the trait requires, are here those in the public namespace. The puts of
+// framed contents are the trait's: they put the bytes alone, as the server's client does.
 impl<E: Env> RepoApi for NodeRepo<E> {
     async fn has_contents(&self, ids: &[ContentId]) -> Result<Vec<bool>, Error> {
         self.has_contents_in(Namespace::PUBLIC, ids).await
@@ -180,22 +184,6 @@ impl<E: Env> RepoApi for NodeRepo<E> {
         contents: Vec<Vec<u8>>,
     ) -> Result<Vec<ContentId>, Error> {
         self.written(self.upstream.put_contents_in(ns, contents).await)
-    }
-
-    async fn put_framed_contents(
-        &self,
-        contents: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<Vec<ContentId>, Error> {
-        self.put_framed_contents_in(Namespace::PUBLIC, contents)
-            .await
-    }
-
-    async fn put_framed_contents_in(
-        &self,
-        ns: &Namespace,
-        contents: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<Vec<ContentId>, Error> {
-        self.written(self.upstream.put_framed_contents_in(ns, contents).await)
     }
 
     async fn put_change_lists(&self, nodes: Vec<Vec<u8>>) -> Result<Vec<FileChangeListId>, Error> {
