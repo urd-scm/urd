@@ -641,8 +641,8 @@ pub fn not_mounted(top: &Path, node: &Path, why: Why) -> Failure {
                     "{top_text} is a virtual working copy that is not mounted: its daemon \
                      could not mount it: {error}"
                 ),
-                "start `urd node` again to mount it again; `urd unmount --discard` ends it, \
-                 losing its changes"
+                "its daemon tries again to mount it, as `urd node status` says; `urd \
+                 unmount --discard` ends it, losing its changes"
                     .to_owned(),
                 Some(error),
             )

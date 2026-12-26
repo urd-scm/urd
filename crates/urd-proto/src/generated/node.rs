@@ -666,6 +666,18 @@ pub struct Workspace {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
     )]
     pub version: u64,
+    /// When the daemon tries again to mount it, if it is not mounted and a try may mount it:
+    /// in milliseconds since the Unix epoch. 0 if it is mounted, or if no try would mount it,
+    /// as its record is wrong: an unmount that discards its changes ends it then.
+    ///
+    /// Field 11: `next_try`
+    #[serde(
+        rename = "nextTry",
+        alias = "next_try",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub next_try: u64,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -683,6 +695,7 @@ impl ::core::fmt::Debug for Workspace {
             .field("error", &self.error)
             .field("hidden", &self.hidden)
             .field("version", &self.version)
+            .field("next_try", &self.next_try)
             .finish()
     }
 }
@@ -743,6 +756,9 @@ impl ::buffa::Message for Workspace {
         if self.version != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.version) as u64;
         }
+        if self.next_try != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.next_try) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -782,6 +798,9 @@ impl ::buffa::Message for Workspace {
         }
         if self.version != 0u64 {
             ::buffa::types::put_uint64_field(10u32, self.version, buf);
+        }
+        if self.next_try != 0u64 {
+            ::buffa::types::put_uint64_field(11u32, self.next_try, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -870,6 +889,13 @@ impl ::buffa::Message for Workspace {
                 )?;
                 self.version = ::buffa::types::decode_uint64(buf)?;
             }
+            11u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.next_try = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -888,6 +914,7 @@ impl ::buffa::Message for Workspace {
         self.error.clear();
         self.hidden.clear();
         self.version = 0u64;
+        self.next_try = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -4332,6 +4359,12 @@ pub mod __buffa {
             ///
             /// Field 10: `version`
             pub version: u64,
+            /// When the daemon tries again to mount it, if it is not mounted and a try may mount it:
+            /// in milliseconds since the Unix epoch. 0 if it is mounted, or if no try would mount it,
+            /// as its record is wrong: an unmount that discards its changes ends it then.
+            ///
+            /// Field 11: `next_try`
+            pub next_try: u64,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for WorkspaceView<'a> {
@@ -4433,6 +4466,13 @@ pub mod __buffa {
                         )?;
                         view.version = ::buffa::types::decode_uint64(&mut cur)?;
                     }
+                    11u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.next_try = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
                     9u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -4477,6 +4517,7 @@ pub mod __buffa {
                     error: self.error.to_string(),
                     hidden: self.hidden.iter().map(|s| s.to_string()).collect(),
                     version: self.version,
+                    next_try: self.next_try,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -4530,6 +4571,11 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::uint64_encoded_len(self.version) as u64;
                 }
+                if self.next_try != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.next_try) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -4570,6 +4616,9 @@ pub mod __buffa {
                 }
                 if self.version != 0u64 {
                     ::buffa::types::put_uint64_field(10u32, self.version, buf);
+                }
+                if self.next_try != 0u64 {
+                    ::buffa::types::put_uint64_field(11u32, self.next_try, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -4632,6 +4681,13 @@ pub mod __buffa {
                         .serialize_entry(
                             "version",
                             &::buffa::json_helpers::ProtoJson(&self.version),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.next_try) {
+                    __map
+                        .serialize_entry(
+                            "nextTry",
+                            &::buffa::json_helpers::ProtoJson(&self.next_try),
                         )?;
                 }
                 __map.end()
@@ -4797,6 +4853,15 @@ pub mod __buffa {
             #[must_use]
             pub fn version(&self) -> u64 {
                 self.0.reborrow().version
+            }
+            /// When the daemon tries again to mount it, if it is not mounted and a try may mount it:
+            /// in milliseconds since the Unix epoch. 0 if it is mounted, or if no try would mount it,
+            /// as its record is wrong: an unmount that discards its changes ends it then.
+            ///
+            /// Field 11: `next_try`
+            #[must_use]
+            pub fn next_try(&self) -> u64 {
+                self.0.reborrow().next_try
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<WorkspaceView<'static>>>

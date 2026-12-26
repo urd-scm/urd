@@ -200,7 +200,8 @@ fn unreadable(top: &Path, node: &Path, error: String) -> Failure {
         top.display()
     );
     failure.hint = Some(
-        "lose them with `urd unmount --discard`, or start `urd node` again to mount it again"
+        "lose them with `urd unmount --discard`, or wait for its daemon to mount it again, \
+         as `urd node status` says it tries"
             .to_owned(),
     );
     failure
