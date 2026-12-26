@@ -1557,7 +1557,10 @@ fn read_written<'a>(reader: &mut Reader<'a>) -> Option<(Range<usize>, &'a [u8], 
     };
     let start = reader.offset() + (input.len() - rest.len());
     let (name, rest) = rest.split_at_checked(len)?;
-    if !name.is_ascii() || path::check_name(name).is_err() {
+    // What `check_name` refuses besides a `/` or a NUL: an empty name, `.` and `..`. A text
+    // of these heads is never longer than a name may be.
+    const { assert!(path::MAX_NAME_LEN >= 255) };
+    if !plain_ascii(name) || name == b"." || name == b".." || name.is_empty() {
         return None;
     }
     let (&code, rest) = rest.split_first()?;
@@ -1613,6 +1616,25 @@ fn read_written<'a>(reader: &mut Reader<'a>) -> Option<(Range<usize>, &'a [u8], 
     Some((start..start + len, name, parts))
 }
 
+/// Whether `name` is ASCII and holds neither a `/` nor a NUL, read eight bytes at a time.
+fn plain_ascii(name: &[u8]) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const SLASHES: u64 = 0x2f2f_2f2f_2f2f_2f2f;
+    // Whether a byte of `word` is NUL, `/`, or not ASCII: a byte is zero exactly when
+    // subtracting one from it borrows into its high bit, which was clear.
+    let refused = |word: u64| {
+        let nul = word.wrapping_sub(ONES) & !word;
+        let slash = (word ^ SLASHES).wrapping_sub(ONES) & !(word ^ SLASHES);
+        (nul | slash | word) & HIGH != 0
+    };
+    let (words, rest) = name.as_chunks::<8>();
+    let mut last = [b'a'; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    !words.iter().any(|word| refused(u64::from_le_bytes(*word)))
+        && !refused(u64::from_le_bytes(last))
+}
+
 /// The unsigned integer at the start of `bytes`, if its head is in its shortest form, and the
 /// bytes after it.
 fn written_unsigned(bytes: &[u8]) -> Option<(u64, &[u8])> {
@@ -1649,4 +1671,25 @@ fn read_rollup(reader: &mut Reader<'_>) -> Result<Rollup, ObjectError> {
         dirs: schema::read_unsigned(reader, "rollup")?,
         bytes: schema::read_unsigned(reader, "rollup")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_ascii;
+
+    #[test]
+    fn a_plain_name_is_one_of_ascii_without_a_slash_or_a_nul() {
+        // Each byte at each place of names of 0 to 24 bytes, the others plain.
+        for len in 0..=24 {
+            for at in 0..len {
+                for byte in 0..=u8::MAX {
+                    let mut name = vec![b'n'; len];
+                    name[at] = byte;
+                    let plain = byte.is_ascii() && byte != b'/' && byte != 0;
+                    assert_eq!(plain_ascii(&name), plain, "{byte:#04x} at {at} of {len}");
+                }
+            }
+            assert!(plain_ascii(&vec![b'n'; len]));
+        }
+    }
 }
