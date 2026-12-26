@@ -64,3 +64,12 @@ crates/urd-cli/src/revision.rs --test=revision
 crates/urd-cli/src/testing.rs --lib
 crates/urd-cli/src/tokens.rs --test=remote
 crates/urd-cli/src/url.rs --test=remote
+
+# urd-node: its virtual working copies, and its own service that answers for them, through
+# real mounts; the rest through the calls of a daemon. The folders and files named first, as
+# the last line matches every file of the package.
+crates/urd-node/src/mount/* --lib --test=mount
+crates/urd-node/src/workspace/* --lib --test=mount
+crates/urd-node/src/control.rs --lib --test=mount
+crates/urd-node/src/lib.rs --lib --test=node --test=mount
+crates/urd-node/src/* --lib --test=node
