@@ -282,62 +282,6 @@ if section listing; then
 fi
 
 # ---------------------------------------------------------------------------------------
-if section restart; then
-    log "a restart of the server under a mount that stays: a stop (TERM) and a crash (KILL)"
-    for case in ours:TERM ours:KILL ours-stable:KILL nfsserve:TERM nfsserve-stable:TERM nfsserve-stable:KILL nfsserve-stable-sync:KILL; do
-        target=${case%%:*}
-        signal=${case#*:}
-        state=$(fresh_state)
-        start_server "$target" gen-small "" "$state" || exit 1
-        # Hard: the client waits for the server to come back rather than failing calls.
-        mount_nfs hard || exit 1
-        # The new server on the same state. The check then times its first call, drops what
-        # the client keeps of what is not open (written pages stay), and asks the new server.
-        cat >"$W/restart.sh" <<EOF
-"$BIN" serve --layer $(layer_of "$target") $(args_of "$target") --base gen-small --state "$state" --port $PORT --control "$CONTROL" --repo "$ROOT" >"$W/server2.out" 2>"$W/server2.err" &
-echo \$! >"$W/restarted.pid"
-started=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
-for _ in \$(seq 1 1800); do
-    if grep -q '^ready' "$W/server2.out" 2>/dev/null; then
-        ready=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
-        echo "ready_after_ms=\$((ready - started))" >"$W/restart-timing"
-        exit 0
-    fi
-    sleep 0.1
-done
-exit 1
-EOF
-        old=$SERVER_PID
-        rm -f "$W/restart-timing"
-        within_kill 420 "$BIN" restart --mount "$MNT" --pid "$old" --script "$W/restart.sh" --signal "$signal" --drop "$DROP" >"$W/restart.out"
-        status=$?
-        sed "s/^/RESULT restart $target $signal /" "$W/restart.out"
-        if [ "$status" != 0 ]; then
-            echo "RESULT restart $target $signal ended with status $status"
-        fi
-        echo "RESULT restart $target $signal timing $(cat "$W/restart-timing" 2>/dev/null) | $(head -1 "$W/server2.out") | $(tail -2 "$W/server2.err" | tr '\n' ' ')"
-        echo "-- the old server's end"
-        for _ in $(seq 1 100); do
-            kill -0 "$old" 2>/dev/null || break
-            sleep 0.1
-        done
-        if kill -0 "$old" 2>/dev/null; then
-            echo "RESULT restart $target $signal the old server still runs 10 s later"
-            kill -KILL "$old" 2>/dev/null
-        fi
-        wait "$old" 2>/dev/null
-        SERVER_PID=$(cat "$W/restarted.pid")
-        rm -f "$W/restarted.pid"
-        echo "-- unmount"
-        start=$(now_ms)
-        unmount_nfs
-        echo "RESULT restart $target $signal unmounted in $(($(now_ms) - start)) ms"
-        echo "-- the new server's end"
-        stop_server
-    done
-fi
-
-# ---------------------------------------------------------------------------------------
 if section stale; then
     log "stale reads after a move of the base"
     # Each kind of check alone (a list or an open refreshes what the client caches for the
@@ -444,6 +388,83 @@ if section writes; then
                 unmount_and_stop "$target"
             done
         done
+    done
+fi
+
+# ---------------------------------------------------------------------------------------
+if section restart; then
+    log "a restart of the server under a mount that stays: a stop (TERM) and a crash (KILL)"
+    for case in ours:TERM ours:KILL ours-stable:KILL nfsserve:TERM nfsserve-stable:TERM nfsserve-stable:KILL nfsserve-stable-sync:KILL; do
+        target=${case%%:*}
+        signal=${case#*:}
+        state=$(fresh_state)
+        start_server "$target" gen-small "" "$state" || exit 1
+        # macOS: hard, the client waits for the server to come back. Linux: soft with long
+        # timeouts, since a check left waiting there on written pages could not be stopped.
+        if [ "$OS" = Darwin ]; then
+            mount_nfs hard || exit 1
+        else
+            mount_nfs timeo=300,retrans=2 || exit 1
+        fi
+        # The new server on the same state. The check then times its first call, drops what
+        # the client keeps of what is not open (written pages stay), and asks the new server.
+        cat >"$W/restart.sh" <<EOF
+"$BIN" serve --layer $(layer_of "$target") $(args_of "$target") --base gen-small --state "$state" --port $PORT --control "$CONTROL" --repo "$ROOT" >"$W/server2.out" 2>"$W/server2.err" &
+echo \$! >"$W/restarted.pid"
+started=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
+for _ in \$(seq 1 1800); do
+    if grep -q '^ready' "$W/server2.out" 2>/dev/null; then
+        ready=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
+        echo "ready_after_ms=\$((ready - started))" >"$W/restart-timing"
+        exit 0
+    fi
+    sleep 0.1
+done
+exit 1
+EOF
+        old=$SERVER_PID
+        rm -f "$W/restart-timing"
+        "$BIN" restart --mount "$MNT" --pid "$old" --script "$W/restart.sh" --signal "$signal" --drop "$DROP" >"$W/restart.out" &
+        check=$!
+        # A watchdog: what the check, the servers and the sockets are doing if it lasts.
+        (
+            sleep 300
+            if kill -0 "$check" 2>/dev/null; then
+                echo "RESULT restart $target $signal still running after 300 s:"
+                ps -eo pid,stat,wchan:32,args 2>/dev/null | grep -E 'urd-nfs-spike|PID' | grep -v grep
+                ss -tanp 2>/dev/null | grep ":$PORT" | head -10
+                sudo cat "/proc/$check/stack" 2>/dev/null | head -20
+                kill -KILL "$check" 2>/dev/null
+            fi
+        ) &
+        watchdog=$!
+        wait "$check"
+        status=$?
+        kill "$watchdog" 2>/dev/null
+        wait "$watchdog" 2>/dev/null
+        sed "s/^/RESULT restart $target $signal /" "$W/restart.out"
+        if [ "$status" != 0 ]; then
+            echo "RESULT restart $target $signal ended with status $status"
+        fi
+        echo "RESULT restart $target $signal timing $(cat "$W/restart-timing" 2>/dev/null) | $(head -1 "$W/server2.out") | $(tail -2 "$W/server2.err" | tr '\n' ' ')"
+        echo "-- the old server's end"
+        for _ in $(seq 1 100); do
+            kill -0 "$old" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$old" 2>/dev/null; then
+            echo "RESULT restart $target $signal the old server still runs 10 s later"
+            kill -KILL "$old" 2>/dev/null
+        fi
+        wait "$old" 2>/dev/null
+        SERVER_PID=$(cat "$W/restarted.pid")
+        rm -f "$W/restarted.pid"
+        echo "-- unmount"
+        start=$(now_ms)
+        unmount_nfs
+        echo "RESULT restart $target $signal unmounted in $(($(now_ms) - start)) ms"
+        echo "-- the new server's end"
+        stop_server
     done
 fi
 
