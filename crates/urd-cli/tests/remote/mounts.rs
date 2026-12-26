@@ -41,11 +41,11 @@ use crate::server::{Running, token_of};
 use crate::support::{Ran, mkdir, write};
 
 /// A person's variables.
-type Vars = BTreeMap<String, OsString>;
+pub(crate) type Vars = BTreeMap<String, OsString>;
 
 /// Whether mounts can be made here: skips (printing why) or fails, as
 /// `URD_FUSE_MOUNT_TESTS=required` asks.
-fn can_mount() -> bool {
+pub(crate) fn can_mount() -> bool {
     let missing = if !Path::new("/dev/fuse").exists() {
         Some("there is no /dev/fuse")
     } else if Command::new("fusermount3").arg("-V").output().is_err() {
@@ -66,14 +66,14 @@ fn can_mount() -> bool {
 
 /// Held by each test that mounts: one at a time, so that a process one starts can't hold
 /// the files of another's mount while it forks.
-fn one_at_a_time() -> MutexGuard<'static, ()> {
+pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
     static MOUNTS: Mutex<()> = Mutex::new(());
     MOUNTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A new folder under the build's folder for tests: when dropped, what is mounted under it
 /// is unmounted, lazily, and it is removed.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     fn new(what: &str) -> Self {
@@ -103,7 +103,7 @@ impl Drop for Scratch {
 }
 
 /// The mount points under `dir`, as the process's table of mounts names them.
-fn mounted_under(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn mounted_under(dir: &Path) -> Vec<PathBuf> {
     let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     table
         .lines()
@@ -114,14 +114,14 @@ fn mounted_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Whether `top` is a mount point.
-fn is_mounted(top: &Path) -> bool {
+pub(crate) fn is_mounted(top: &Path) -> bool {
     mounted_under(top).iter().any(|point| point == top)
 }
 
 /// Runs `test` on a runtime of several threads, with the real disk and network, in a new
 /// scratch folder under the build's, with a server of the repository `mono` on the loopback;
 /// unless mounts can't be made here.
-fn on_mounts<F, Fut>(what: &str, test: F)
+pub(crate) fn on_mounts<F, Fut>(what: &str, test: F)
 where
     F: FnOnce(RealEnv, PathBuf, Running) -> Fut,
     Fut: Future<Output = ()>,
@@ -148,19 +148,19 @@ where
 }
 
 /// A daemon in the test's process that mounts, its folder `dir`.
-async fn mounting(env: &RealEnv, dir: &Path) -> Daemon {
+pub(crate) async fn mounting(env: &RealEnv, dir: &Path) -> Daemon {
     Daemon::start_with(env, dir, NodeOptions::default().with_mounts(true)).await
 }
 
 /// Runs `work` on a thread that may block, as a look through the kernel at a mount does:
 /// the daemon that answers it runs on the test's runtime.
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     tokio::task::spawn_blocking(work).await.unwrap()
 }
 
 /// The paths of the files and links under `top`, from it, each with what `lstat` says of its
 /// kind and size, and its mode: no file read. `.urd` is left out.
-fn listed(top: &Path) -> BTreeMap<String, (char, u64, u32)> {
+pub(crate) fn listed(top: &Path) -> BTreeMap<String, (char, u64, u32)> {
     let mut found = BTreeMap::new();
     let mut dirs = vec![(top.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = dirs.pop() {
@@ -188,12 +188,12 @@ fn listed(top: &Path) -> BTreeMap<String, (char, u64, u32)> {
 }
 
 /// The document `json`.
-fn doc(json: &str) -> Value {
+pub(crate) fn doc(json: &str) -> Value {
     serde_json::from_str(json).unwrap_or_else(|error| panic!("{error}: {json}"))
 }
 
 /// Checks that `ran` failed with `code` and `exit`, and gives its document.
-fn failed(ran: &Ran, code: &str, exit: Exit) -> Value {
+pub(crate) fn failed(ran: &Ran, code: &str, exit: Exit) -> Value {
     assert_eq!(ran.exit, exit, "{ran:?}");
     let failure = doc(&ran.out);
     assert_eq!(failure["code"], code, "{ran:?}");
@@ -201,7 +201,7 @@ fn failed(ran: &Ran, code: &str, exit: Exit) -> Value {
 }
 
 /// The id at its daemon of the virtual working copy at `top`, from its `.urd/mount`.
-async fn workspace_of(top: &Path) -> String {
+pub(crate) async fn workspace_of(top: &Path) -> String {
     let path = top.join(".urd").join("mount");
     let text = blocking(move || fs::read_to_string(path).unwrap()).await;
     let mount = doc(&text);
@@ -211,13 +211,13 @@ async fn workspace_of(top: &Path) -> String {
 
 /// The changes of the document of a status, without what can differ between a virtual
 /// working copy and a materialized one: nothing.
-fn changes(status: &Value) -> Value {
+pub(crate) fn changes(status: &Value) -> Value {
     status["changes"].clone()
 }
 
 /// Makes the same changes in the working copy `top`: one file changed, one added in a new
 /// folder, one removed, one made executable, and a link added.
-fn change(top: &Path) {
+pub(crate) fn change(top: &Path) {
     fs::write(top.join("dir1").join("file1.txt"), b"another text\n").unwrap();
     fs::create_dir_all(top.join("new")).unwrap();
     fs::write(top.join("new").join("added.txt"), b"added\n").unwrap();
@@ -367,12 +367,7 @@ fn the_status_of_a_virtual_working_copy_is_a_materialized_clone_s_also_since_a_t
         failed(&ran, "usage", Exit::Error);
 
         // The commands that don't work in one yet refuse, from the top and below it.
-        for line in [
-            &["commit", "-m", "a change"][..],
-            &["sync"],
-            &["switch", "main"],
-            &["log"],
-        ] {
+        for line in [&["log"][..], &["show"]] {
             let mut json = line.to_vec();
             json.push("--json");
             for cwd in [v.clone(), v.join("dir1")] {
@@ -495,11 +490,11 @@ fn a_region_the_user_does_not_read_is_left_out_of_the_mount() {
 
 /// `urd node` as a process of its own, its folder, home and configuration the test's, killed
 /// when dropped.
-struct Process(Child);
+pub(crate) struct Process(pub(crate) Child);
 
 impl Process {
     /// Starts `urd node` on the folder `dir`, in the home `home`, and waits until it serves.
-    async fn start(env: &RealEnv, dir: &Path, home: &Path) -> Self {
+    pub(crate) async fn start(env: &RealEnv, dir: &Path, home: &Path) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_urd"))
             .arg("node")
             .env("URD_NODE_DIR", dir)
@@ -529,7 +524,7 @@ impl Process {
     }
 
     /// Kills the daemon at once, as a crash does, and waits for its end.
-    fn kill(&mut self) {
+    pub(crate) fn kill(&mut self) {
         let _ = self.0.kill();
         self.0.wait().unwrap();
     }
@@ -594,21 +589,21 @@ fn a_crash_of_the_daemon_leaves_a_dead_mount_that_its_next_start_mounts_again_wi
 }
 
 /// The files of the measured repository, and its folders.
-const SPEED_FILES: usize = 80_000;
-const SPEED_FOLDERS: usize = 5_000;
+pub(crate) const SPEED_FILES: usize = 80_000;
+pub(crate) const SPEED_FOLDERS: usize = 5_000;
 
 /// The files changed for the measured status.
-const SPEED_CHANGED: usize = 100;
+pub(crate) const SPEED_CHANGED: usize = 100;
 
 /// The median of `times`, and its tenth and ninetieth hundredths.
-fn spread(mut times: Vec<Duration>) -> (Duration, Duration, Duration) {
+pub(crate) fn spread(mut times: Vec<Duration>) -> (Duration, Duration, Duration) {
     times.sort_unstable();
     let at = |part: usize| times[(times.len() - 1) * part / 100];
     (at(50), at(10), at(90))
 }
 
 /// The time of `work`, boxed: the futures of commands are large.
-fn timed<'a, T: 'a>(
+pub(crate) fn timed<'a, T: 'a>(
     work: impl Future<Output = T> + 'a,
 ) -> std::pin::Pin<Box<dyn Future<Output = (T, Duration)> + 'a>> {
     Box::pin(async move {
@@ -619,7 +614,7 @@ fn timed<'a, T: 'a>(
 }
 
 /// Generates the measured tree in `a`, commits it, and publishes it to `server`.
-async fn speed_tree(env: &RealEnv, a: &Path, vars: &Vars, server: &Running) {
+pub(crate) async fn speed_tree(env: &RealEnv, a: &Path, vars: &Vars, server: &Running) {
     mkdir(env, a).await;
     ok(env, a, vars, &["init"]).await;
     let at = a.to_path_buf();

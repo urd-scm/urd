@@ -19,9 +19,19 @@
 //!    be moved: the ref is moved forward to the base. Missing: it is made at the base.
 //!    Anywhere else: `diverged`, and nothing changes.
 //!
+//! In a virtual working copy, the changes stay: the workspace or the ref is read on the
+//! server as above, and the daemon moves the working copy where it goes, merging its
+//! changes into the changeset there (see [`mounted::move_to`]). A file both changed is
+//! merged if their changes don't overlap, and holds both between conflict markers if they
+//! do; the other clashes keep the working copy's side. Each is a conflict of the answer,
+//! and the command still succeeds. The kernel is told of every file the move changed, so
+//! that what a program reads next, through a file it holds open too, is the new file.
+//!
 //! The answer is the document `urd.sync.v1`: the ref, or the workspace, the changesets the
 //! working copy was and is at, what was done (`up-to-date`, `forward` when the files moved,
-//! `ahead` or `made`), and the files written and removed.
+//! `ahead` or `made`), the files written and removed, and, in a virtual working copy, the
+//! files whose changes were merged and the conflicts (each with its path, its kind, and the
+//! file at the base, in the working copy and in the changeset moved to).
 
 use std::io;
 
@@ -38,11 +48,13 @@ use crate::failure::{Details, Failure};
 use crate::follow;
 use crate::git::IgnoreRules;
 use crate::materialize::{Moved, materialize, record_links_as_files};
+use crate::mounted::{self, ConflictEntry, Mounted};
 use crate::output::{Answer, Document};
 use crate::progress::{self, Line};
 use crate::remote::{Remote, objects_failure};
 use crate::repo::{self, Access, engine_failure};
 use crate::repository::Location;
+use crate::url::RepoUrl;
 
 /// The answer of `urd sync`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -65,6 +77,14 @@ pub struct Sync {
     pub written: u64,
     /// The files removed.
     pub removed: u64,
+    /// The files whose changes in the working copy were merged with the changeset moved
+    /// to: in a virtual working copy only.
+    pub merged: Vec<String>,
+    /// The conflicts of that merge.
+    pub conflicts: Vec<ConflictEntry>,
+    /// Whether the working copy is virtual, whose files no sync writes.
+    #[serde(skip)]
+    pub mounted: bool,
 }
 
 impl Document for Sync {
@@ -80,16 +100,41 @@ impl Answer for Sync {
             .or(self.workspace.as_deref())
             .unwrap_or_default();
         match self.action {
+            "forward" if self.mounted => writeln!(out, "{name}: moved to {at}")?,
             "forward" => writeln!(
                 out,
                 "{name}: moved to {at}: {} files written, {} removed",
                 self.written, self.removed
-            ),
-            "ahead" => writeln!(out, "{name}: moved forward on the server to {at}"),
-            "made" => writeln!(out, "{name}: made on the server at {at}"),
-            _ => writeln!(out, "{name}: up to date at {at}"),
+            )?,
+            "ahead" => writeln!(out, "{name}: moved forward on the server to {at}")?,
+            "made" => writeln!(out, "{name}: made on the server at {at}")?,
+            _ => writeln!(out, "{name}: up to date at {at}")?,
         }
+        write_conflicts(&self.conflicts, out)
     }
+}
+
+/// The lines of `conflicts` for a person, and what to do with them.
+pub(crate) fn write_conflicts(
+    conflicts: &[ConflictEntry],
+    out: &mut dyn io::Write,
+) -> io::Result<()> {
+    for conflict in conflicts {
+        writeln!(out, "{}", conflict.text())?;
+    }
+    if !conflicts.is_empty() {
+        writeln!(
+            out,
+            "{} {}: settle each, then commit",
+            conflicts.len(),
+            if conflicts.len() == 1 {
+                "conflict"
+            } else {
+                "conflicts"
+            }
+        )?;
+    }
+    Ok(())
 }
 
 /// Runs `urd sync`, a line of progress on `err` at a terminal.
@@ -103,6 +148,9 @@ pub async fn run<E: Env>(
     context: &mut Context<E>,
     err: &mut dyn io::Write,
 ) -> Result<Sync, Failure> {
+    if let Some(mounted) = context.mounted().await? {
+        return Box::pin(of_mounted(context, &mounted)).await;
+    }
     let location = context.repository().await?;
     let rules = context.ignore_rules().await?;
     let env = context.env().clone();
@@ -219,6 +267,106 @@ pub async fn sync<E: Env>(
         action,
         written: moved.written + more.written,
         removed: moved.removed + more.removed,
+        merged: Vec::new(),
+        conflicts: Vec::new(),
+        mounted: false,
+    })
+}
+
+/// Syncs the virtual working copy `mounted`: the workspace or the ref it follows read on
+/// the server, as for a materialized one, and the daemon moving it there with its changes.
+///
+/// # Errors
+///
+/// As [`run`], but for `uncommitted-changes`; `changed-during-call` if another command
+/// moved the working copy meanwhile.
+async fn of_mounted<E: Env>(context: &Context<E>, mounted: &Mounted) -> Result<Sync, Failure> {
+    let location = Location::of_top(mounted.top.clone());
+    let control = mounted::control(context.env(), &mounted.node).await?;
+    let kept = mounted::held(&control, mounted).await?;
+    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let failed = |error: &Error| engine_failure(error, &location);
+    let base = kept.changeset;
+    let (action, target) = match &kept.follows {
+        Follows::Workspace(name) => {
+            let now = client
+                .workspace(name)
+                .await
+                .map_err(|e| failed(&e))?
+                .ok_or_else(|| no_such_workspace(name))?;
+            match now.head {
+                Some(head) if head != base => ("forward", Some((head, now.version))),
+                // Where nothing moved but its version, as after a workspace put back and
+                // forward again, the working copy takes it, or its commit would be refused.
+                Some(_) if now.version != kept.version => ("up-to-date", Some((base, now.version))),
+                Some(_) => ("up-to-date", None),
+                None => {
+                    return Err(Failure::new(
+                        format!(
+                            "the workspace {name} has no changeset on the server: a virtual \
+                             working copy can't follow it there"
+                        ),
+                        Some("`urd switch` follows another workspace or a ref".to_owned()),
+                        Details::NoSuchWorkspace {
+                            workspace: name.to_string(),
+                        },
+                    ));
+                }
+            }
+        }
+        Follows::Ref(name) => match client.reference(name).await.map_err(|e| failed(&e))? {
+            None => {
+                let rules = RefRules {
+                    moves: Moves::Forward,
+                };
+                client
+                    .make_ref(name, base, rules)
+                    .await
+                    .map_err(|e| failed(&e))?;
+                ("made", None)
+            }
+            Some(now) if now.head == base => ("up-to-date", None),
+            Some(now) => {
+                if client
+                    .is_ancestor(base, now.head)
+                    .await
+                    .map_err(|e| failed(&e))?
+                {
+                    ("forward", Some((now.head, kept.version + 1)))
+                } else if client
+                    .is_ancestor(now.head, base)
+                    .await
+                    .map_err(|e| failed(&e))?
+                {
+                    client
+                        .move_ref(name, base, now.version)
+                        .await
+                        .map_err(|e| failed(&e))?;
+                    ("ahead", None)
+                } else {
+                    return Err(diverged(name, Some(base), now.head));
+                }
+            }
+        },
+    };
+    let mut moved = mounted::MovedTo::default();
+    let mut to = base;
+    if let Some((head, version)) = target {
+        let tree = client.root_tree(head).await.map_err(|e| failed(&e))?;
+        moved = mounted::move_to(&control, mounted, base, (head, tree, version), None).await?;
+        to = head;
+    }
+    Ok(Sync {
+        reference: kept.follows.reference().map(ToString::to_string),
+        workspace: kept.follows.workspace().map(ToString::to_string),
+        from: Some(base.to_string()),
+        to: Some(to.to_string()),
+        action,
+        written: 0,
+        removed: 0,
+        merged: moved.merged,
+        conflicts: moved.conflicts,
+        mounted: true,
     })
 }
 
@@ -294,7 +442,7 @@ async fn sync_ref<E: Env>(
                     .map_err(|e| failed(&e))?;
                 "ahead"
             } else {
-                return Err(diverged(name, checkout, now.head));
+                return Err(diverged(name, checkout.base, now.head));
             }
         }
     };
@@ -450,10 +598,10 @@ pub async fn move_to<E: Env>(
     Ok(moved)
 }
 
-/// The failure of a working copy at `checkout` whose ref `reference` went elsewhere, to
+/// The failure of a working copy at `base` whose ref `reference` went elsewhere, to
 /// `head`.
-fn diverged(reference: &RefName, checkout: &Checkout, head: ChangesetId) -> Failure {
-    let base = checkout.base.map(|base| base.to_string());
+fn diverged(reference: &RefName, base: Option<ChangesetId>, head: ChangesetId) -> Failure {
+    let base = base.map(|base| base.to_string());
     Failure::new(
         format!(
             "the working copy and `{reference}` went separate ways: the ref is at {head} on the \

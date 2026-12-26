@@ -484,6 +484,7 @@ fn what(message: &str) -> commit::What {
             email: "ada@example.com".to_owned(),
         },
         offset: Some(0),
+        only: Vec::new(),
     }
 }
 

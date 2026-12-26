@@ -1,5 +1,5 @@
-//! `urd commit -m <MESSAGE>...`: records every change of the working copy as a changeset,
-//! the new head of the workspace.
+//! `urd commit -m <MESSAGE>... [PATH]...`: records every change of the working copy, or
+//! those of the files and folders named, as a changeset, the new head of the workspace.
 //!
 //! In this order, each step stopping the command if it fails, with nothing before it to
 //! undo:
@@ -10,7 +10,9 @@
 //! 2. **Who.** The identity of the configuration (`no-identity` if missing), before any
 //!    work.
 //! 3. **The status**, as `urd status` takes it (see [`repo::scan`]), with the head of the
-//!    workspace and its version.
+//!    workspace and its version; with paths, only the changes at them or below. A path
+//!    given is taken from the working directory, its `.` and `..` as written: one outside
+//!    the working copy is `usage`, and its top names every change.
 //! 4. A problem in it is `problems`, which lists them; no change is `nothing-to-commit`. A
 //!    change in a region the user doesn't write, as the regions the status went by say, is
 //!    `denied`, naming the region: nothing is sent, and the file stays as it is.
@@ -43,10 +45,18 @@
 //! A crash at any point leaves the repository whole: the head is the old one or the new
 //! one, and the next status says which. The stat cache was saved at step 3, so a status
 //! right after a commit reads no file that did not move.
+//!
+//! In a virtual working copy, the command takes the message, the author, the time and a
+//! fresh change id as above, then the daemon does the steps 3 to 7 on the server, from the
+//! status it keeps and the files it holds, and builds the changeset as here, with the same
+//! code ([`urd_wc::commit`]): the same edits make the same changeset. Once the server took
+//! it, the daemon moves the working copy onto it. A refusal of the server leaves the
+//! working copy as it was; a daemon that stops between the two finishes the move when it
+//! starts again, once the server's head says it took the changeset.
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Serialize, Serializer};
@@ -54,22 +64,23 @@ use urd_engine::{
     Error, MAX_CALL_BYTES, MAX_ITEMS, RegionAccess, RegionMap, RepoApi, Workspace, WorkspaceName,
 };
 use urd_env::Env;
+use urd_proto::node::v1 as pn;
 use urd_store::{Namespace, RegionId};
-use urd_types::changeset::{
-    BuiltFileChanges, Changeset, FileChange, FileChangesBuilder, Person, Timestamp,
-};
+use urd_types::changeset::{BuiltFileChanges, Person, Timestamp};
 use urd_types::id::{ChangeId, ChangesetId, ContentId};
 use urd_types::object::{Object, ObjectType};
 use urd_types::path::RepoPath;
 use urd_types::shard::NewObject;
+use urd_wc::commit::Record;
 use urd_wc::{Change, FileState, VerifyError, read_verified};
 
 use crate::checkout::Follows;
-use crate::commands::status::{problem_entry, problem_line, system_path};
+use crate::commands::status::{bad_answer, id_of, problem_entry, problem_line, system_path};
 use crate::context::Context;
 use crate::failure::{Code, Details, Failure, WorkspaceEntry};
 use crate::follow;
 use crate::git::IgnoreRules;
+use crate::mounted::{self, Mounted};
 use crate::output::{Answer, Document};
 use crate::remote::Remote;
 use crate::repo::{self, FAULT_HINT, engine_failure, for_person};
@@ -127,21 +138,32 @@ impl Answer for Commit {
     }
 }
 
-/// Runs `urd commit`, whose message is the paragraphs `messages`.
+/// Runs `urd commit`, whose message is the paragraphs `messages`, of the changes at `paths`,
+/// or every change if none is given.
 ///
 /// # Errors
 ///
 /// See the [module documentation](self) for each, in order.
-pub async fn run<E: Env>(messages: &[String], context: &mut Context<E>) -> Result<Commit, Failure> {
+pub async fn run<E: Env>(
+    messages: &[String],
+    paths: &[PathBuf],
+    context: &mut Context<E>,
+) -> Result<Commit, Failure> {
     let message = message_of(messages)?;
     let author = context.identity().await?;
+    if let Some(mounted) = context.mounted().await? {
+        let what = (message, author);
+        return Box::pin(of_mounted(context, &mounted, what, paths)).await;
+    }
     let location = context.repository().await?;
+    let only = named_paths(&location, context.cwd(), paths)?;
     let rules = context.ignore_rules().await?;
     let env = context.env().clone();
     let what = What {
         message,
         author,
         offset: context.utc_offset(),
+        only,
     };
     let repo = repo::open_api(context, &location, repo::Access::Deferred).await?;
     let follows = repo.follows();
@@ -215,6 +237,192 @@ fn retold(mut failure: Failure, follows: &Follows, remote: bool) -> Failure {
     failure
 }
 
+/// The paths of the repository at `location` that `paths`, given on the command line from
+/// `cwd`, name: each joined to `cwd`, its `.` and `..` taken as written. The top names
+/// every path: then there are none.
+///
+/// # Errors
+///
+/// `usage` for a path outside the working copy, or one that is no path of a repository.
+pub(crate) fn named_paths(
+    location: &Location,
+    cwd: &Path,
+    paths: &[PathBuf],
+) -> Result<Vec<RepoPath>, Failure> {
+    let mut named = Vec::with_capacity(paths.len());
+    for given in paths {
+        let mut full = PathBuf::new();
+        for part in cwd.join(given).components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    full.pop();
+                }
+                part => full.push(part),
+            }
+        }
+        let outside = || {
+            Failure::new(
+                format!(
+                    "{} is not in the working copy at {}",
+                    given.display(),
+                    location.top.display()
+                ),
+                Some("name files and folders of the working copy".to_owned()),
+                Details::Usage {
+                    problem: "invalid-value",
+                    argument: Some("PATH".to_owned()),
+                    value: Some(given.display().to_string()),
+                    suggestions: Vec::new(),
+                },
+            )
+        };
+        let inside = full.strip_prefix(&location.top).map_err(|_| outside())?;
+        if inside.as_os_str().is_empty() {
+            return Ok(Vec::new());
+        }
+        let parts: Option<Vec<&str>> = inside
+            .components()
+            .map(|part| part.as_os_str().to_str())
+            .collect();
+        let path = parts
+            .and_then(|parts| RepoPath::new(parts.join("/")).ok())
+            .ok_or_else(outside)?;
+        named.push(path);
+    }
+    Ok(named)
+}
+
+/// Whether the change at `path` is among those of `only`: at one of them or below; every
+/// change if `only` is empty.
+fn among(only: &[RepoPath], path: &RepoPath) -> bool {
+    only.is_empty()
+        || only
+            .iter()
+            .any(|named| named == path || named.is_ancestor_of(path))
+}
+
+/// Records the changes of the virtual working copy `mounted` at `paths`, or every change,
+/// as `what` says: the message and the author. The daemon does it, as the [module
+/// documentation](self) says.
+///
+/// # Errors
+///
+/// As [`run`]; `no-daemon` if the daemon of the working copy does not run.
+async fn of_mounted<E: Env>(
+    context: &mut Context<E>,
+    mounted: &Mounted,
+    (message, author): (String, Person),
+    paths: &[PathBuf],
+) -> Result<Commit, Failure> {
+    let location = Location::of_top(mounted.top.clone());
+    let only = named_paths(&location, context.cwd(), paths)?;
+    let env = context.env().clone();
+    let offset_minutes = context.utc_offset().unwrap_or_else(|| {
+        context.warn(
+            "the local time zone is unknown: the time of the changeset is recorded in UTC"
+                .to_owned(),
+        );
+        0
+    });
+    let request = pn::CommitRequest {
+        workspace: mounted.workspace.clone(),
+        message,
+        author_name: author.name,
+        author_email: author.email,
+        millis: millis(&env),
+        offset_minutes: offset_minutes.into(),
+        change_id: change_id(&env)?.as_bytes().to_vec(),
+        paths: only.iter().map(|path| path.as_str().to_owned()).collect(),
+        ..Default::default()
+    };
+    let control = mounted::control(&env, &mounted.node).await?;
+    let answer = match control.commit(request).await {
+        Ok(answer) => answer,
+        Err(Error::Moved { now }) => {
+            let held = mounted::held(&control, mounted).await?;
+            let mut failure = match &held.follows {
+                Follows::Workspace(name) => moved(name, held.version, now),
+                Follows::Ref(_) => engine_failure(&Error::Moved { now }, &location),
+            };
+            failure.hint = Some(
+                "another moved it on the server: bring the working copy to it with `urd sync`, \
+                 then commit again"
+                    .to_owned(),
+            );
+            return Err(failure);
+        }
+        Err(error) => return Err(engine_failure(&error, &location)),
+    };
+    let head = answer
+        .workspace
+        .as_option()
+        .map(|workspace| mounted::held_of(workspace, &location))
+        .transpose()?
+        .map(|held| held.changeset);
+    if let Some(refused) = answer.refused.as_option() {
+        return Err(refusal(refused, head, &location, context.cwd()));
+    }
+    for warning in answer.warnings {
+        context.warn(warning);
+    }
+    let id = |bytes: &[u8]| {
+        id_of(bytes)
+            .map(ChangesetId::from_hash)
+            .map_err(|error| bad_answer(&location, &error))
+    };
+    Ok(Commit {
+        changeset: id(&answer.changeset)?,
+        parents: answer
+            .parents
+            .iter()
+            .map(|parent| id(parent))
+            .collect::<Result<_, _>>()?,
+        added: answer.added,
+        modified: answer.modified,
+        removed: answer.removed,
+    })
+}
+
+/// The failure of a commit that the daemon refused as `refused`, in the working copy at
+/// `location` on `head`, for a call in `cwd`.
+fn refusal(
+    refused: &pn::Refused,
+    head: Option<ChangesetId>,
+    location: &Location,
+    cwd: &Path,
+) -> Failure {
+    let path = RepoPath::new(&refused.path).ok();
+    match refused.refusal {
+        buffa::EnumValue::Known(pn::Refusal::REFUSAL_NOTHING_TO_COMMIT) => {
+            let mut failure = nothing_to_commit(head);
+            failure.message.clone_from(&refused.message);
+            failure
+        }
+        buffa::EnumValue::Known(pn::Refusal::REFUSAL_CHANGED_DURING_READ) => match path {
+            Some(path) => read_failure(VerifyError::Changed, &path, location, cwd, "commit"),
+            None => bad_answer(location, &refused.message),
+        },
+        buffa::EnumValue::Known(pn::Refusal::REFUSAL_DENIED) => Failure::new(
+            refused.message.clone(),
+            Some(format!(
+                "nothing was sent, and the file is as it was; `urd region show {}` names the \
+                 region's people, whom an admin of the repository changes",
+                refused.region
+            )),
+            Details::Denied {
+                detail: format!("not of the writers of the region {}", refused.region),
+            },
+        ),
+        buffa::EnumValue::Known(pn::Refusal::REFUSAL_MOVED) => Failure::new(
+            format!("{}: {}", location.top.display(), refused.message),
+            Some("run the command again".to_owned()),
+            Details::ChangedDuringCall {},
+        ),
+        _ => bad_answer(location, &refused.message),
+    }
+}
+
 /// The failure of a commit whose close, its barrier, failed: `io`. Its changeset may or may
 /// not be recorded.
 fn durability_failure(error: &(dyn std::error::Error + 'static), location: &Location) -> Failure {
@@ -261,6 +469,8 @@ pub struct What {
     pub author: Person,
     /// The offset of the local time zone from UTC, in minutes, if the program could tell it.
     pub offset: Option<i16>,
+    /// The paths whose changes it records, files or folders: every change if empty.
+    pub only: Vec<RepoPath>,
 }
 
 /// Records every change of the working copy at `location` through `api`, as the steps 3 to
@@ -281,7 +491,10 @@ pub async fn commit<E: Env, A: RepoApi>(
 ) -> Result<Commit, Failure> {
     let scanned = repo::scan(env, api, location, rules, warnings).await?;
     let Workspace { head, version } = scanned.workspace;
-    let (status, access) = (scanned.status, scanned.access);
+    let (mut status, access) = (scanned.status, scanned.access);
+    status
+        .changes
+        .retain(|change| among(&what.only, change.path()));
     if !status.problems.is_empty() {
         return Err(problems(&status, location, cwd));
     }
@@ -315,18 +528,16 @@ pub async fn commit<E: Env, A: RepoApi>(
         );
         0
     });
-    let mut changeset = Changeset::new(
-        what.author,
-        Timestamp {
+    let record = Record {
+        message: what.message,
+        author: what.author,
+        time: Timestamp {
             millis: millis(env),
             offset_minutes,
         },
-    );
-    changeset.parents.clone_from(&parents);
-    changeset.message = what.message;
-    changeset.file_changes = built.file_changes;
-    changeset.change_id = Some(change_id(env)?);
-    let bytes = changeset.to_bytes();
+        change_id: change_id(env)?,
+    };
+    let bytes = urd_wc::commit::changeset(&parents, built, record).to_bytes();
     let made = ChangesetId::from_hash(ObjectType::Changeset.hash(&bytes));
 
     let workspace = WorkspaceName::default_workspace();
@@ -400,10 +611,7 @@ async fn follow_regions<E: Env>(
 }
 
 /// The file changes that record `changes`, built on `parents`, the nodes of a sharded list
-/// given to `sink`: a change for each file added or modified, a deletion for each file
-/// removed. But a file removed below a path that becomes a file has no deletion: writing
-/// that file removes what the directory held, and the rules of changesets refuse a change
-/// inside a path that is written.
+/// given to `sink`, as every working copy builds them ([`urd_wc::commit::file_changes`]).
 ///
 /// # Errors
 ///
@@ -413,35 +621,7 @@ pub fn file_changes(
     changes: &[Change],
     sink: impl FnMut(NewObject),
 ) -> Result<BuiltFileChanges, Failure> {
-    let mut builder = FileChangesBuilder::new(parents, sink);
-    // The last path written: the paths inside it come right after it, in the order of
-    // paths.
-    let mut written: Option<&RepoPath> = None;
-    for change in changes {
-        let path = change.path();
-        let file_change = match change.now() {
-            Some(now) => {
-                written = Some(path);
-                file_change(now)
-            }
-            None if written.is_some_and(|file| file.is_ancestor_of(path)) => continue,
-            None => FileChange::Delete,
-        };
-        builder
-            .push(path.clone(), file_change)
-            .map_err(|error| refused_here(&error))?;
-    }
-    builder.finish().map_err(|error| refused_here(&error))
-}
-
-/// The change that writes `state` at a path.
-fn file_change(state: &FileState) -> FileChange {
-    FileChange::Change {
-        content: state.content,
-        size: state.size,
-        kind: state.kind,
-        copy_from: None,
-    }
+    urd_wc::commit::file_changes(parents, changes, sink).map_err(|error| refused_here(&error))
 }
 
 /// The time of the environment's clock, in milliseconds since the Unix epoch.

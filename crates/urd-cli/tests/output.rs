@@ -38,7 +38,7 @@ Usage: urd [OPTIONS] [COMMAND]
 Commands:
   init     Make a repository, its working copy the current directory or DIR
   status   Show which files differ from the head, and what can't be tracked
-  commit   Record every change of the working copy as a changeset, the new head
+  commit   Record the changes of the working copy, or of some paths, as a changeset, the new head
   log      Show the history: changesets and their ancestors, each before its parents
   show     Show a changeset, and what it changed against its first parent
   diff     Show what differs between two changesets, or between one and the files on disk
@@ -120,10 +120,12 @@ const STATUS_NODE: &str = concat!(
 );
 
 const COMMIT_NODE: &str = concat!(
-    r#"{"name":"commit","about":"Record every change of the working copy as a changeset, "#,
-    r#"the new head","options":[{"long":"message","short":"m","value":"MESSAGE","#,
+    r#"{"name":"commit","about":"Record the changes of the working copy, or of some paths, "#,
+    r#"as a changeset, the new head","options":[{"long":"message","short":"m","value":"MESSAGE","#,
     r#""required":true,"repeats":true,"global":false,"#,
-    r#""help":"The message: each -m is a paragraph"}],"arguments":[],"commands":[]}"#,
+    r#""help":"The message: each -m is a paragraph"}],"arguments":[{"name":"PATH","required":false,"#,
+    r#""repeats":true,"help":"Record the changes of these files and folders only, each from the "#,
+    r#"working directory: every change if none is given"}],"commands":[]}"#,
 );
 
 const LOG_NODE: &str = concat!(

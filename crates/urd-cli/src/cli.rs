@@ -62,7 +62,7 @@ pub enum Command {
     },
     /// Show which files differ from the head, and what can't be tracked
     Status(StatusArgs),
-    /// Record every change of the working copy as a changeset, the new head
+    /// Record the changes of the working copy, or of some paths, as a changeset, the new head
     Commit {
         /// The message: each -m is a paragraph
         #[arg(
@@ -73,6 +73,10 @@ pub enum Command {
             action = ArgAction::Append
         )]
         messages: Vec<String>,
+        /// Record the changes of these files and folders only, each from the working
+        /// directory: every change if none is given
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
     },
     /// Show the history: changesets and their ancestors, each before its parents
     Log(LogArgs),
