@@ -595,4 +595,163 @@ mod tests {
             repo_cache_dir(dir, "https://other.example", "mono")
         );
     }
+
+    /// A new, empty folder in the system's temporary folder, named after `what`.
+    fn scratch(env: &urd_env::RealEnv, what: &str) -> PathBuf {
+        let name = format!("urd-node-{what}-{:016x}", env.random_u64().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        env.fs().create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes an empty file at `path`.
+    fn touch<F: Fs>(fs: &F, path: &Path) {
+        drop(fs.open(path, &OpenOptions::create_new()).unwrap());
+    }
+
+    #[test]
+    fn every_old_cache_is_removed_and_a_folder_of_caches_that_is_missing_holds_none() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "old-caches");
+        let cache = dir.join(CACHE_DIR);
+        // No folder of caches: nothing to remove.
+        remove_old_caches(fs, &cache).unwrap();
+
+        // The folder of a server of the new layout, first in the order of names, holds
+        // caches of repositories alone; that of another server, after it, holds a store of
+        // the old layout beside the cache of a repository.
+        let (new, old) = (cache.join("a-server"), cache.join("b-server"));
+        fs.create_dir_all(&new.join("mono").join(urd_local::OBJECTS_DIR))
+            .unwrap();
+        touch(fs, &new.join("mono").join(urd_local::FORMAT_FILE));
+        fs.create_dir_all(&old.join(urd_local::OBJECTS_DIR).join("segments"))
+            .unwrap();
+        fs.create_dir_all(&old.join("mono")).unwrap();
+        touch(fs, &old.join("mono").join(urd_local::FORMAT_FILE));
+        for file in [
+            urd_local::FORMAT_FILE,
+            urd_local::LOCK_FILE,
+            urd_local::INTENT_FILE,
+        ] {
+            touch(fs, &old.join(file));
+        }
+        touch(
+            fs,
+            &old.join(urd_local::OBJECTS_DIR).join("segments").join("1"),
+        );
+        remove_old_caches(fs, &cache).unwrap();
+        let names = |path: &Path| -> Vec<OsString> {
+            fs.read_dir(path)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect()
+        };
+        assert_eq!(names(&old), [OsString::from("mono")]);
+        assert_eq!(names(&new), [OsString::from("mono")]);
+        assert!(
+            fs.metadata(&old.join("mono").join(urd_local::FORMAT_FILE))
+                .is_ok()
+        );
+        assert!(
+            fs.metadata(&new.join("mono").join(urd_local::FORMAT_FILE))
+                .is_ok()
+        );
+
+        // A folder of caches that is no folder is a failure of the disk, not an empty one.
+        let file = dir.join("file");
+        touch(fs, &file);
+        assert!(remove_old_caches(fs, &file).is_err());
+        remove_tree(fs, &dir).unwrap();
+        assert!(fs.metadata(&dir).is_err());
+    }
+
+    /// Gives `path` the permission bits `mode`.
+    #[cfg(unix)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test takes away its own rights on a folder, as a disk that refuses"
+    )]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_tree_that_is_missing_is_removed_and_one_the_disk_refuses_to_remove_is_a_failure() {
+        let env = urd_env::RealEnv::new();
+        let fs = env.fs();
+        let dir = scratch(&env, "remove-tree");
+        remove_tree(fs, &dir.join("missing")).unwrap();
+        let file = dir.join("file");
+        touch(fs, &file);
+        #[cfg(unix)]
+        {
+            // A path through a file is no path the disk can look at.
+            let through = remove_tree(fs, &file.join("inner")).unwrap_err();
+            assert_eq!(through.kind(), io::ErrorKind::NotADirectory);
+        }
+        remove_tree(fs, &file).unwrap();
+        fs.create_dir_all(&dir.join("tree").join("inner")).unwrap();
+        touch(fs, &dir.join("tree").join("inner").join("file"));
+        touch(fs, &dir.join("tree").join("file"));
+        remove_tree(fs, &dir.join("tree")).unwrap();
+        assert!(fs.metadata(&dir.join("tree")).is_err());
+        #[cfg(unix)]
+        refused_removals(fs, &dir);
+        remove_tree(fs, &dir).unwrap();
+        assert!(fs.metadata(&dir).is_err());
+    }
+
+    /// What can't be removed for want of the rights in the folder `dir` is a failure: a file
+    /// or a folder in a folder its owner may not write, a file in a folder it may not
+    /// write, a folder it may not search; the folder left as it was found.
+    #[cfg(unix)]
+    fn refused_removals<F: Fs>(fs: &F, dir: &Path) {
+        let (locked, full) = (dir.join("locked"), dir.join("full"));
+        fs.create_dir_all(&locked.join("folder")).unwrap();
+        touch(fs, &locked.join("file"));
+        touch(fs, &locked.join("folder").join("file"));
+        fs.create_dir_all(&full).unwrap();
+        touch(fs, &full.join("file"));
+        set_mode(&locked, 0o500);
+        set_mode(&full, 0o500);
+        // The owner's rights are not checked for a user who may do anything.
+        if fs
+            .open(&locked.join("probe"), &OpenOptions::create_new())
+            .is_ok()
+        {
+            set_mode(&locked, 0o700);
+            set_mode(&full, 0o700);
+            return;
+        }
+        let refused = |path: &Path| remove_tree(fs, path).unwrap_err().kind();
+        assert_eq!(
+            refused(&locked.join("file")),
+            io::ErrorKind::PermissionDenied
+        );
+        // The file in the folder goes; the folder itself, in `locked`, can't.
+        assert_eq!(
+            refused(&locked.join("folder")),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(fs.metadata(&locked.join("folder").join("file")).is_err());
+        // The file the folder refuses to give up is the failure, not the folder left full.
+        assert_eq!(refused(&full), io::ErrorKind::PermissionDenied);
+        assert!(fs.metadata(&full.join("file")).is_ok());
+
+        // A folder of caches whose server's folder can't be searched: whether it holds a
+        // store of the old layout can't be known.
+        let cache = dir.join("cache");
+        fs.create_dir_all(&cache.join("server")).unwrap();
+        set_mode(&cache.join("server"), 0o600);
+        assert_eq!(
+            remove_old_caches(fs, &cache).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        set_mode(&cache.join("server"), 0o700);
+        set_mode(&locked, 0o700);
+        set_mode(&full, 0o700);
+    }
 }
