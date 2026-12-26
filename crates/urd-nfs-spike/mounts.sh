@@ -4,7 +4,11 @@
 # mount and a folder of the disk. Prints `RESULT` lines; unmounts and stops what it started on
 # exit.
 #
-# Sections (all by default, or those named): proto model restart stale bench
+# Sections (all by default, or those named): proto model restart stale bench writes
+#
+# Targets: fuse; ours; ours-stable (the overlay made durable before a change of names or
+# attributes is answered); nfsserve (handles of the process); nfsserve-stable (handles of the
+# workspace); nfsserve-stable-sync (and durable before a change or a write is answered).
 
 set -uo pipefail
 
@@ -13,8 +17,9 @@ BIN=${BIN:-$ROOT/target/release/urd-nfs-spike}
 W=${W:-$ROOT/target/nfs-spike-run}
 PORT=${PORT:-20490}
 MNT=$W/mnt
+CONTROL=${CONTROL:-$W/control}
 ROUNDS=${ROUNDS:-3}
-SECTIONS=${*:-proto model restart stale bench}
+SECTIONS=${*:-proto model restart stale bench writes}
 SERVER_PID=
 
 mkdir -p "$W" "$MNT"
@@ -37,15 +42,33 @@ NFS_OPTS="vers=3,proto=tcp,port=$PORT,mountport=$PORT,mountproto=tcp,mountvers=3
 
 log() { echo "== $*"; }
 
-# start_server LAYER BASE NEXT STATE [ARGS...]: starts the server, waits for its ready line.
+layer_of() {
+    case $1 in
+    ours*) echo ours ;;
+    nfsserve-stable*) echo nfsserve-stable ;;
+    nfsserve*) echo nfsserve ;;
+    *) echo "$1" ;;
+    esac
+}
+
+args_of() {
+    case $1 in
+    ours-stable) echo --stable-meta ;;
+    nfsserve-stable-sync) echo --stable-meta --sync-writes ;;
+    *) echo "" ;;
+    esac
+}
+
+# start_server TARGET BASE NEXT STATE [ARGS...]: starts the server, waits for its ready line.
 start_server() {
-    local layer=$1 base=$2 next=$3 state=$4
+    local target=$1 base=$2 next=$3 state=$4
     shift 4
     local nextargs=()
     if [ -n "$next" ]; then nextargs=(--next "$next"); fi
     : >"$W/server.out"
-    "$BIN" serve --layer "$layer" --base "$base" "${nextargs[@]}" --state "$state" \
-        --port "$PORT" --control "$W/control" --repo "$ROOT" --mountpoint "$MNT" "$@" \
+    # shellcheck disable=SC2046
+    "$BIN" serve --layer "$(layer_of "$target")" $(args_of "$target") --base "$base" "${nextargs[@]}" \
+        --state "$state" --port "$PORT" --control "$CONTROL" --repo "$ROOT" --mountpoint "$MNT" "$@" \
         >"$W/server.out" 2>"$W/server.err" &
     SERVER_PID=$!
     for _ in $(seq 1 1800); do
@@ -96,22 +119,19 @@ fresh_state() {
     echo "$W/state"
 }
 
-# serve_and_mount TARGET BASE [NEXT] [NFS-EXTRA] [SERVER ARGS...]: a fresh workspace, served
-# and mounted at $MNT (TARGET: ours, nfsserve, nfsserve-stable, fuse).
+# serve_and_mount TARGET BASE NEXT NFS-EXTRA [SERVER ARGS...]: a fresh workspace, served and
+# mounted at $MNT.
 serve_and_mount() {
-    local target=$1 base=$2 next=${3:-} extra=${4:-}
-    shift 4 2>/dev/null || shift $#
-    local state
-    state=$(fresh_state)
-    start_server "$target" "$base" "$next" "$state" "$@" || return 1
+    local target=$1 base=$2 next=$3 extra=$4
+    shift 4
+    start_server "$target" "$base" "$next" "$(fresh_state)" "$@" || return 1
     if [ "$target" != fuse ]; then
         mount_nfs "$extra" || return 1
     fi
 }
 
 unmount_and_stop() {
-    local target=$1
-    if [ "$target" != fuse ]; then
+    if [ "$1" != fuse ]; then
         unmount_nfs
     fi
     stop_server
@@ -126,7 +146,7 @@ free -g | head -2
 
 # ---------------------------------------------------------------------------------------
 if section proto; then
-    log "protocol-level latency, no kernel between (generated tree)"
+    log "protocol-level latency, no kernel between"
     for layer in ours nfsserve; do
         # Each kind of call on a fresh server, then one kind sustained, then threads and a
         # large read.
@@ -149,14 +169,16 @@ if section model; then
     log "model check through real mounts: random calls, the same on a folder of the disk"
     for seed in 1 2 3; do
         spec="model:$seed:64"
-        for target in fuse ours nfsserve; do
+        for target in fuse ours ours-stable nfsserve; do
             rm -rf "$W/model"
             "$BIN" materialize --base "$spec" --to "$W/model" || exit 1
             state=$(fresh_state)
             start_server "$target" "$spec" "" "$state" || exit 1
-            if [ "$target" != fuse ]; then mount_nfs || exit 1; fi
             nfsflag=()
-            if [ "$target" != fuse ]; then nfsflag=(--nfs); fi
+            if [ "$target" != fuse ]; then
+                mount_nfs || exit 1
+                nfsflag=(--nfs)
+            fi
             "$BIN" model --mount "$MNT" --model "$W/model" --cases 64 --steps 80 --seed "$seed" "${nfsflag[@]}" |
                 sed "s/^/RESULT model $target seed=$seed /"
             # The tree once the server has stopped and started again on the same state.
@@ -171,19 +193,29 @@ fi
 
 # ---------------------------------------------------------------------------------------
 if section restart; then
-    log "a restart of the server under a mount that stays"
-    for target in ours nfsserve nfsserve-stable; do
+    log "a restart of the server under a mount that stays: a stop (TERM) and a crash (KILL)"
+    for case in ours:TERM ours:KILL ours-stable:KILL nfsserve:TERM nfsserve-stable:TERM nfsserve-stable:KILL nfsserve-stable-sync:KILL; do
+        target=${case%%:*}
+        signal=${case#*:}
         state=$(fresh_state)
         start_server "$target" gen-small "" "$state" || exit 1
         mount_nfs || exit 1
+        # The new server on the same state; then the client's caches of what is not open are
+        # dropped (written pages stay), so that what follows asks the new server.
         cat >"$W/restart.sh" <<EOF
-"$BIN" serve --layer $target --base gen-small --state "$state" --port $PORT --control "$W/control" --repo "$ROOT" >"$W/server2.out" 2>"$W/server2.err" &
+"$BIN" serve --layer $(layer_of "$target") $(args_of "$target") --base gen-small --state "$state" --port $PORT --control "$CONTROL" --repo "$ROOT" >"$W/server2.out" 2>"$W/server2.err" &
 echo \$! >"$W/restarted.pid"
-for _ in \$(seq 1 600); do grep -q '^ready' "$W/server2.out" 2>/dev/null && exit 0; sleep 0.1; done
+for _ in \$(seq 1 600); do
+    if grep -q '^ready' "$W/server2.out" 2>/dev/null; then
+        echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null
+        exit 0
+    fi
+    sleep 0.1
+done
 exit 1
 EOF
         old=$SERVER_PID
-        "$BIN" restart --mount "$MNT" --pid "$old" --script "$W/restart.sh" | sed "s/^/RESULT restart $target /"
+        "$BIN" restart --mount "$MNT" --pid "$old" --script "$W/restart.sh" --signal "$signal" | sed "s/^/RESULT restart $target $signal /"
         wait "$old" 2>/dev/null
         SERVER_PID=$(cat "$W/restarted.pid")
         rm -f "$W/restarted.pid"
@@ -195,19 +227,30 @@ fi
 # ---------------------------------------------------------------------------------------
 if section stale; then
     log "stale reads after a move of the base"
-    # (target, options) pairs: NFS mount options, or the server's touch of the changed paths.
+    # Each kind of check alone (a list or an open refreshes what the client caches for the
+    # others), then all of them, on the generated tree; then all of them on the repository.
+    runs=(
+        "stat fuse" "stat ours" "stat ours:age=30" "stat ours:actimeo=1" "stat ours:touch" "stat nfsserve"
+        "held fuse" "held ours" "held ours:age=30" "held ours:touch" "held nfsserve"
+        "list fuse" "list ours" "list ours:touch" "list nfsserve"
+        "read fuse" "read ours" "read nfsserve"
+        "all fuse" "all ours" "all ours:actimeo=0" "all ours:touch" "all nfsserve" "all nfsserve:touch"
+    )
     for trees in "gen-small gen-small-next" "git:HEAD~100 git:HEAD"; do
-        set -- $trees
-        base=$1
-        next=$2
-        for variant in fuse ours:default ours:actimeo=1 ours:actimeo=0 ours:touch ours:lookupcache=none,actimeo=0 nfsserve:default nfsserve:touch; do
+        read -r base next <<<"$trees"
+        for run in "${runs[@]}"; do
+            read -r probe variant <<<"$run"
+            if [ "$base" != gen-small ] && [ "$probe" != all ]; then continue; fi
             target=${variant%%:*}
-            opt=${variant#*:}
+            opt=""
+            if [[ "$variant" == *:* ]]; then opt=${variant#*:}; fi
             extra=""
             args=()
+            stale_args=()
             case "$opt" in
-            default | fuse) ;;
+            "") ;;
             touch) args=(--touch "$MNT") ;;
+            age=*) stale_args=(--age "${opt#age=}") ;;
             *) extra=$opt ;;
             esac
             if ! serve_and_mount "$target" "$base" "$next" "$extra" "${args[@]}"; then
@@ -215,8 +258,9 @@ if section stale; then
                 stop_server
                 continue
             fi
-            "$BIN" stale --mount "$MNT" --control "$W/control" --base "$base" --next "$next" \
-                --repo "$ROOT" --hold 100 --timeout 75 | sed "s/^/RESULT stale $variant $base /"
+            "$BIN" stale --mount "$MNT" --control "$CONTROL" --base "$base" --next "$next" \
+                --repo "$ROOT" --hold 100 --timeout 90 --probe "$probe" "${stale_args[@]}" |
+                sed "s/^/RESULT stale $probe $variant $base /"
             unmount_and_stop "$target"
         done
     done
@@ -255,29 +299,30 @@ if section bench; then
                     "$BIN" bench --dir "$MNT" --base "$spec" --repo "$ROOT" --workload "$workload" --label "$label cold" | sed 's/^/RESULT /'
                     "$BIN" bench --dir "$MNT" --base "$spec" --repo "$ROOT" --workload "$workload" --label "$label warm" | sed 's/^/RESULT /'
                     if [ "$serve_target" = ours ]; then
-                        echo "RESULT stats $label $workload $(timeout 5 "$BIN" ask --control "$W/control" --command stats 2>/dev/null || true)"
+                        echo "RESULT stats $label $workload $(timeout 5 "$BIN" ask --control "$CONTROL" --command stats 2>/dev/null || true)"
                     fi
                     unmount_and_stop "$serve_target"
                 done
             done
         done
     done
-    log "writes: 64 MiB in 1 MiB pieces, then fsync"
-    for target in ext4 fuse ours nfsserve nfsserve-sync; do
-        for round in 1 2 3; do
-            if [ "$target" = ext4 ]; then
-                "$BIN" bench --dir "$W/ext4-gen" --workload write --label "$target r$round" | sed 's/^/RESULT /'
-                continue
-            fi
-            serve_target=$target
-            args=()
-            if [ "$target" = nfsserve-sync ]; then
-                serve_target=nfsserve
-                args=(--sync-writes)
-            fi
-            serve_and_mount "$serve_target" gen-small "" "" "${args[@]}" || exit 1
-            "$BIN" bench --dir "$MNT" --workload write --label "$target r$round" | sed 's/^/RESULT /'
-            unmount_and_stop "$serve_target"
+fi
+
+# ---------------------------------------------------------------------------------------
+if section writes; then
+    log "writes: 64 MiB in 1 MiB pieces then fsync; changes of names and attributes (meta)"
+    mkdir -p "$W/ext4-w"
+    for round in 1 2 3; do
+        for workload in write meta; do
+            for target in ext4 fuse ours ours-stable nfsserve nfsserve-stable-sync; do
+                if [ "$target" = ext4 ]; then
+                    "$BIN" bench --dir "$W/ext4-w" --workload "$workload" --label "$target r$round" | sed 's/^/RESULT /'
+                    continue
+                fi
+                serve_and_mount "$target" gen-small "" "" || exit 1
+                "$BIN" bench --dir "$MNT" --workload "$workload" --label "$target r$round" | sed 's/^/RESULT /'
+                unmount_and_stop "$target"
+            done
         done
     done
 fi

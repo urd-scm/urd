@@ -53,6 +53,9 @@ pub struct Server<F> {
     pub uid: u32,
     pub gid: u32,
     pub stats: Stats,
+    /// The whole overlay made durable before a change of names or attributes is answered,
+    /// as NFSv3 asks of a server.
+    pub stable_meta: bool,
 }
 
 type Later = Pin<Box<dyn Future<Output = Vec<u8>> + Send>>;
@@ -68,6 +71,7 @@ impl<F: RequestFs + 'static> Server<F> {
             uid: rustix::process::getuid().as_raw(),
             gid: rustix::process::getgid().as_raw(),
             stats: Stats::default(),
+            stable_meta: false,
         }
     }
 
@@ -144,7 +148,19 @@ impl<F: RequestFs + 'static> Server<F> {
                 if let Some(count) = self.stats.procs.get(call.proc_ as usize) {
                     count.fetch_add(1, Ordering::Relaxed);
                 }
-                Box::pin(Arc::clone(self).nfs(call, record))
+                // SETATTR, CREATE, MKDIR, SYMLINK, REMOVE, RMDIR, RENAME.
+                if self.stable_meta && matches!(call.proc_, 2 | 8 | 9 | 10 | 12 | 13 | 14) {
+                    let this = Arc::clone(self);
+                    Box::pin(async move {
+                        let fs = Arc::clone(&this.fs);
+                        let reply = this.nfs(call, record).await;
+                        // A failed sync leaves the reply as it is: the next one tries again.
+                        let _ = crate::handles::stable(&*fs).await;
+                        reply
+                    })
+                } else {
+                    Box::pin(Arc::clone(self).nfs(call, record))
+                }
             }
             (MOUNT_PROGRAM, 3) => return Ok(self.mount(call, &record)),
             (NFS_PROGRAM, _) => return Ok(rpc::prog_mismatch(call.xid, 3)),

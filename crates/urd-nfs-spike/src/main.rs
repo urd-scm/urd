@@ -175,14 +175,17 @@ fn serve(opts: &Opts) -> io::Result<()> {
             "ours" => {
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
                 bound = listener.local_addr()?.port();
-                let server = Arc::new(ours::Server::new(Arc::new(NoRefs(Arc::clone(&vfs))), salt, verifier));
+                let mut server = ours::Server::new(Arc::new(NoRefs(Arc::clone(&vfs))), salt, verifier);
+                server.stable_meta = opts.flag("stable-meta");
+                let server = Arc::new(server);
                 ours_server = Some(Arc::clone(&server));
                 tokio::spawn(server.serve(listener));
             }
             "nfsserve" | "nfsserve-stable" => {
                 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
                 let stable = (layer == "nfsserve-stable").then_some(salt);
-                let fs = theirs::Theirs::new(Arc::new(NoRefs(Arc::clone(&vfs))), stable, opts.flag("sync-writes"));
+                let mut fs = theirs::Theirs::new(Arc::new(NoRefs(Arc::clone(&vfs))), stable, opts.flag("sync-writes"));
+                fs.stable_meta = opts.flag("stable-meta");
                 let listener = NFSTcpListener::bind(&format!("127.0.0.1:{port}"), fs).await?;
                 bound = listener.get_listen_port();
                 theirs_fs = Some(());
@@ -1163,6 +1166,13 @@ fn stale(opts: &Opts) -> io::Result<()> {
     let after = base::load(opts.get("next")?, &repo)?;
     let hold = opts.num("hold", 100) as usize;
     let timeout = Duration::from_secs(opts.num("timeout", 75));
+    // Which checks run in each round: all of them (stat, list, held, read, in that order), or
+    // one alone, since a list or an open refreshes what the client caches for the others.
+    let probe = opts.opt("probe").unwrap_or("all").to_owned();
+    let runs = |name: &str| probe == "all" || probe == name;
+    // Seconds of stat rounds before the move: each that finds the attributes unchanged lets
+    // the client keep them longer, up to its maximum.
+    let age = Duration::from_secs(opts.num("age", 0));
     let changed = base::changed(&before, &after);
     let mut dirs: Vec<String> = changed
         .iter()
@@ -1185,6 +1195,13 @@ fn stale(opts: &Opts) -> io::Result<()> {
     for dir in &dirs {
         let _ = fs::read_dir(mount.join(dir)).map(|entries| entries.count());
     }
+    let aging = Instant::now();
+    while aging.elapsed() < age {
+        for path in changed.iter().chain(&dirs) {
+            let _ = fs::symlink_metadata(mount.join(path));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
     // Files held open across the move: changed in content, files on both sides.
     let held: Vec<(String, fs::File)> = changed
         .iter()
@@ -1202,7 +1219,8 @@ fn stale(opts: &Opts) -> io::Result<()> {
     let moved = ask(&control, "move")?;
     let start = Instant::now();
     println!(
-        "stale changed={} dirs={} held={} server: {moved}",
+        "stale probe={probe} age_s={} changed={} dirs={} held={} server: {moved}",
+        age.as_secs(),
         changed.len(),
         dirs.len(),
         held.len()
@@ -1252,10 +1270,26 @@ fn stale(opts: &Opts) -> io::Result<()> {
         let t = start.elapsed().as_secs_f64();
         // Attributes first: a read opens the file, which asks the server again.
         let counts = [
-            changed.iter().filter(|p| !check_stat(p)).count(),
-            dirs.iter().filter(|d| !check_list(d)).count(),
-            held.iter().filter(|h| !check_held(h)).count(),
-            changed.iter().filter(|p| !check_read(p)).count(),
+            if runs("stat") {
+                changed.iter().filter(|p| !check_stat(p)).count()
+            } else {
+                0
+            },
+            if runs("list") {
+                dirs.iter().filter(|d| !check_list(d)).count()
+            } else {
+                0
+            },
+            if runs("held") {
+                held.iter().filter(|h| !check_held(h)).count()
+            } else {
+                0
+            },
+            if runs("read") {
+                changed.iter().filter(|p| !check_read(p)).count()
+            } else {
+                0
+            },
         ];
         if first.is_none() {
             first = Some(counts);
@@ -1377,6 +1411,34 @@ fn bench(opts: &Opts) -> io::Result<()> {
             drop(file);
             fs::remove_file(&path)?;
             "bytes=67108864".to_owned()
+        }
+        "meta" => {
+            // Changes of names and attributes, as a build or a checkout makes them: 100
+            // folders, 1,000 small files made and written, 200 renamed, 200 made executable,
+            // then all removed. No fsync: what the server must make durable before it answers.
+            let top = dir.join("meta-bench");
+            fs::create_dir(&top)?;
+            for d in 0..100 {
+                fs::create_dir(top.join(format!("d{d}")))?;
+            }
+            for f in 0..1000 {
+                fs::write(top.join(format!("d{}/f{f}", f % 100)), b"0123456789abcdef")?;
+            }
+            for f in 0..200 {
+                let d = f % 100;
+                fs::rename(
+                    top.join(format!("d{d}/f{f}")),
+                    top.join(format!("d{d}/r{f}")),
+                )?;
+            }
+            for f in 200..400 {
+                fs::set_permissions(
+                    top.join(format!("d{}/f{f}", f % 100)),
+                    fs::Permissions::from_mode(0o755),
+                )?;
+            }
+            fs::remove_dir_all(&top)?;
+            "ops=2600".to_owned()
         }
         other => return Err(io::Error::other(format!("no workload {other}"))),
     };
@@ -1549,10 +1611,18 @@ fn restart(opts: &Opts) -> io::Result<()> {
     let written = mount.join("restart-written.txt");
     let mut wfile = fs::File::create(&written)?;
     Write::write_all(&mut wfile, b"written before the restart\n")?;
-    rustix::process::kill_process(
-        rustix::process::Pid::from_raw(pid).unwrap(),
-        rustix::process::Signal::TERM,
-    )?;
+    // A stop (TERM, the server syncs) or a crash (KILL, what was not synced is lost).
+    let signal = match opts.opt("signal").unwrap_or("TERM") {
+        "KILL" => rustix::process::Signal::KILL,
+        _ => rustix::process::Signal::TERM,
+    };
+    // Made and named just before: a folder and a file in it, whose creation the server
+    // answered as done.
+    let made_dir = mount.join("restart-made");
+    let _ = fs::create_dir(&made_dir);
+    fs::write(made_dir.join("inner.txt"), b"made before the restart\n")?;
+    let made_meta = fs::metadata(made_dir.join("inner.txt"))?;
+    rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), signal)?;
     let start = Instant::now();
     let status = std::process::Command::new("sh").arg(script).status()?;
     println!(
@@ -1575,16 +1645,28 @@ fn restart(opts: &Opts) -> io::Result<()> {
     let synced = wfile.sync_all().map_err(|e| e.raw_os_error());
     drop(wfile);
     let content = fs::read(&written).map_err(|e| e.raw_os_error());
+    // The file made before: still there, the same inode, the same bytes.
+    let made_now = fs::metadata(made_dir.join("inner.txt")).map_err(|e| e.raw_os_error());
+    let made_same = matches!(&made_now, Ok(m) if m.ino() == made_meta.ino());
+    let made_read = fs::read(made_dir.join("inner.txt")).map_err(|e| e.raw_os_error());
+    // What the server itself has now, under the names: listed afresh.
+    let made_listed = fs::read_dir(&made_dir)
+        .map(|e| e.flatten().count())
+        .map_err(|e| e.raw_os_error());
     println!(
-        "restart held_read={} cwd={cwd_list:?} stat={stat:?} list={listing:?} write_fsync={synced:?} written_ok={}",
+        "restart held_read={} cwd={cwd_list:?} stat={stat:?} list={listing:?} write_fsync={synced:?} written_ok={} made_stat={:?} made_same_ino={made_same} made_read_ok={} made_listed={made_listed:?}",
         if held_ok {
             "ok".to_owned()
         } else {
             format!("{read:?}")
         },
-        matches!(&content, Ok(c) if c == b"written before the restart\nand after\n")
+        matches!(&content, Ok(c) if c == b"written before the restart\nand after\n"),
+        made_now.as_ref().map(|_| ()),
+        matches!(&made_read, Ok(c) if c == b"made before the restart\n"),
     );
     let _ = fs::remove_file(&written);
+    let _ = fs::remove_file(made_dir.join("inner.txt"));
+    let _ = fs::remove_dir(&made_dir);
     drop(held);
     drop(cwd);
     let _ = OsStr::new("");

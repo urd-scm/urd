@@ -200,3 +200,12 @@ pub async fn close_all<F: RequestFs>(fs: &F, handles: &Handles) {
         let _ = fs.release(ino, fh).await;
     }
 }
+
+/// Makes every change the core recorded so far durable: an `fsyncdir` of the top, which
+/// syncs the whole overlay.
+pub async fn stable<F: RequestFs>(fs: &F) -> Result<(), Errno> {
+    let fh = fs.opendir(1).await?;
+    let synced = fs.fsyncdir(1, fh, false).await;
+    let _ = fs.releasedir(1, fh).await;
+    synced
+}

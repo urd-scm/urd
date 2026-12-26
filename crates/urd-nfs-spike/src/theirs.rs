@@ -28,7 +28,7 @@ use nfsserve::nfs::{
 use nfsserve::vfs::{DirEntry as NfsDirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 use urd_vfs::{Attr, Errno, Kind, OpenFlags, ROOT, RenameFlags, RequestFs, SetAttr, TimeSet};
 
-use crate::handles::{self, Handles};
+use crate::handles::{self, Handles, stable};
 
 /// The core's error as the crate's status.
 pub fn status(errno: Errno) -> nfsstat3 {
@@ -82,6 +82,9 @@ pub struct Theirs<F> {
     generation: u64,
     /// An `fsync` after each WRITE, which the crate answers `FILE_SYNC`.
     pub sync_writes: bool,
+    /// The whole overlay made durable before a change of names or attributes is answered,
+    /// as NFSv3 asks of a server.
+    pub stable_meta: bool,
 }
 
 impl<F: RequestFs + 'static> Theirs<F> {
@@ -98,7 +101,16 @@ impl<F: RequestFs + 'static> Theirs<F> {
             stable_handles,
             generation,
             sync_writes,
+            stable_meta: false,
         }
+    }
+
+    /// With `stable_meta`: every change recorded so far made durable.
+    async fn stable<T>(&self, answer: Result<T, nfsstat3>) -> Result<T, nfsstat3> {
+        if self.stable_meta && answer.is_ok() {
+            stable(&*self.fs).await.map_err(status)?;
+        }
+        answer
     }
 
     fn fattr(&self, attr: &Attr) -> fattr3 {
@@ -198,11 +210,13 @@ impl<F: RequestFs + 'static> NFSFileSystem for Theirs<F> {
             return Err(nfsstat3::NFS3ERR_PERM);
         }
         let change = Self::set(&setattr)?;
-        self.fs
+        let answer = self
+            .fs
             .setattr(id, None, change)
             .await
             .map(|attr| self.fattr(&attr))
-            .map_err(status)
+            .map_err(status);
+        self.stable(answer).await
     }
 
     async fn read(
@@ -258,7 +272,7 @@ impl<F: RequestFs + 'static> NFSFileSystem for Theirs<F> {
         } else {
             entry.attr
         };
-        Ok((ino, self.fattr(&attr)))
+        self.stable(Ok((ino, self.fattr(&attr)))).await
     }
 
     async fn create_exclusive(
@@ -279,7 +293,7 @@ impl<F: RequestFs + 'static> NFSFileSystem for Theirs<F> {
         for (ino, fh) in close {
             let _ = self.fs.release(ino, fh).await;
         }
-        Ok(entry.attr.ino)
+        self.stable(Ok(entry.attr.ino)).await
     }
 
     async fn mkdir(
@@ -292,7 +306,8 @@ impl<F: RequestFs + 'static> NFSFileSystem for Theirs<F> {
             .mkdir(dirid, &dirname.0, 0o755)
             .await
             .map_err(status)?;
-        Ok((entry.attr.ino, self.fattr(&entry.attr)))
+        self.stable(Ok((entry.attr.ino, self.fattr(&entry.attr))))
+            .await
     }
 
     async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
@@ -306,7 +321,7 @@ impl<F: RequestFs + 'static> NFSFileSystem for Theirs<F> {
         if let Some(fh) = self.handles.take(entry.attr.ino) {
             let _ = self.fs.release(entry.attr.ino, fh).await;
         }
-        Ok(())
+        self.stable(Ok(())).await
     }
 
     async fn rename(
@@ -332,7 +347,7 @@ impl<F: RequestFs + 'static> NFSFileSystem for Theirs<F> {
         {
             let _ = self.fs.release(entry.attr.ino, fh).await;
         }
-        Ok(())
+        self.stable(Ok(())).await
     }
 
     async fn readdir(
@@ -412,7 +427,8 @@ impl<F: RequestFs + 'static> NFSFileSystem for Theirs<F> {
             .symlink(dirid, &linkname.0, &symlink.0)
             .await
             .map_err(status)?;
-        Ok((entry.attr.ino, self.fattr(&entry.attr)))
+        self.stable(Ok((entry.attr.ino, self.fattr(&entry.attr))))
+            .await
     }
 
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
