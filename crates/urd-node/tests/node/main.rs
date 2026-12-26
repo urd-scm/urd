@@ -13,6 +13,7 @@
 #[path = "../../../urd-rpc/tests/common/mod.rs"]
 mod rpc;
 
+mod answers;
 mod cache;
 mod calls;
 mod common;
