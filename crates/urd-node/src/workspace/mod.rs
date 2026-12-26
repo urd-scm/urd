@@ -24,6 +24,14 @@
 //! ([`Control::unmount`](crate::Control::unmount)) forgets one, with its changes and its
 //! marker: its folder is left empty.
 //!
+//! One it can't mount at its start (its folder is not there yet, the kernel refuses the
+//! mount, the disk fails) it keeps, with why, and tries again while it runs:
+//! [`RETRY_FIRST`] later, then twice as long after each try that fails, up to
+//! [`RETRY_MOST`]. The list of working copies says why each is not mounted, and when the
+//! next try comes. One whose record names no repository, no tree, or a folder that is none,
+//! or whose changes don't read, is never tried again, as no try would mount it: an unmount
+//! that discards its changes ends it. A record that does not read at all is not kept.
+//!
 //! # The token it fetches with
 //!
 //! A working copy fetches, commits and moves with its user's own token for its server: the
@@ -63,7 +71,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use connectrpc::ConnectError;
 use serde::{Deserialize, Serialize};
@@ -78,7 +86,7 @@ use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::RepoPath;
 use urd_vfs::{
     FileCache, JournalToken, MoveLabels, MoveReport, Options, Overlay as _, Status, StoreOverlay,
-    Vfs,
+    Vfs, VfsError,
 };
 
 pub(crate) use service::WorkspaceService;
@@ -107,6 +115,13 @@ pub const FILES_DIR: &str = "files";
 
 /// How often the daemon makes the changes of its working copies durable, at most.
 pub const SYNC_EVERY: Duration = Duration::from_secs(5);
+
+/// How long after a working copy failed to mount at the daemon's start the daemon tries
+/// again: each try that fails doubles the wait, up to [`RETRY_MOST`].
+pub const RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait between two tries to mount a working copy.
+pub const RETRY_MOST: Duration = Duration::from_mins(5);
 
 /// What the record of a working copy says: the schema of [`RECORD_FILE`].
 const RECORD_SCHEMA: &str = "urd.workspace.v1";
@@ -176,11 +191,58 @@ struct Kept<E: Env> {
     record: Record,
     served: Option<Served<E, CacheSource<E>, Overlay<E>>>,
     error: Option<String>,
+    /// When the daemon tries again to mount it, if it is not mounted and a try may.
+    retry: Option<Retry>,
     stats: Option<Arc<SourceStats>>,
     /// Held by a commit, a move or an unmount of the working copy: one at a time.
     busy: Arc<tokio::sync::Mutex<()>>,
     /// The token its record kept, if an older daemon wrote it.
     legacy: Arc<Legacy>,
+}
+
+/// Why a working copy did not mount.
+struct Failed {
+    error: String,
+    /// Whether no try would mount it, as its record is wrong.
+    lasting: bool,
+}
+
+impl From<String> for Failed {
+    /// A failure that a later try may not meet.
+    fn from(error: String) -> Self {
+        Self {
+            error,
+            lasting: false,
+        }
+    }
+}
+
+/// When the daemon tries again to mount a working copy.
+#[derive(Clone, Copy, Debug)]
+struct Retry {
+    /// The wait before this try: the next waits twice as long.
+    wait: Duration,
+    /// When it comes.
+    at: SystemTime,
+}
+
+impl Retry {
+    /// The first try after a failure at `now`.
+    fn first(now: SystemTime) -> Self {
+        Self::after(RETRY_FIRST, now)
+    }
+
+    /// The try after this one, which failed at `now`.
+    fn next(self, now: SystemTime) -> Self {
+        Self::after(self.wait.saturating_mul(2).min(RETRY_MOST), now)
+    }
+
+    fn after(wait: Duration, now: SystemTime) -> Self {
+        Self {
+            wait,
+            at: now.checked_add(wait).unwrap_or(now),
+        }
+    }
 }
 
 /// What a commit or a move of a mounted working copy holds of it, out of the lock of the
@@ -249,8 +311,8 @@ impl<E: Env> Workspaces<E> {
         self.dir.join(WORKSPACES_DIR).join(id)
     }
 
-    /// Mounts every working copy kept: one that fails to mount is kept, with why. The
-    /// calls wait until it ends.
+    /// Mounts every working copy kept: one that fails to mount is kept, with why, and when
+    /// it is tried again. The calls wait until it ends.
     pub(crate) async fn start(&self) {
         self.mount_kept().await;
         self.started.store(true, Ordering::Release);
@@ -299,7 +361,8 @@ impl<E: Env> Workspaces<E> {
                     let id = record.id.clone();
                     let kept = self.open(record).await;
                     if let Some(error) = &kept.error {
-                        tracing::warn!(%id, %error, "a working copy did not mount");
+                        let again = kept.retry.map(|retry| retry.wait);
+                        tracing::warn!(%id, %error, ?again, "a working copy did not mount");
                     }
                     self.kept.lock().await.insert(id, kept);
                 }
@@ -320,14 +383,16 @@ impl<E: Env> Workspaces<E> {
                 record,
                 served: Some(served),
                 error: None,
+                retry: None,
                 stats: Some(stats),
                 busy,
                 legacy,
             },
-            Err(error) => Kept {
+            Err(failed) => Kept {
                 record,
                 served: None,
-                error: Some(error),
+                error: Some(failed.error),
+                retry: (!failed.lasting).then(|| Retry::first(self.shared.env.now())),
                 stats: None,
                 busy,
                 legacy,
@@ -354,21 +419,29 @@ impl<E: Env> Workspaces<E> {
         Ok((client, followed))
     }
 
+    /// The working copy of `record`, mounted at its folder, and what its source counts; or
+    /// why not, and whether a later try may mount it.
     async fn serve(
         &self,
         record: &mut Record,
         legacy: &Arc<Legacy>,
-    ) -> Result<(Served<E, CacheSource<E>, Overlay<E>>, Arc<SourceStats>), String> {
+    ) -> Result<(Served<E, CacheSource<E>, Overlay<E>>, Arc<SourceStats>), Failed> {
         let env = &self.shared.env;
-        let (origin, repo) =
-            split_url(&record.url).ok_or_else(|| format!("{} names no repository", record.url))?;
+        // What the record says wrong, no try mends.
+        let lasting = |error: String| Failed {
+            error,
+            lasting: true,
+        };
+        let (origin, repo) = split_url(&record.url)
+            .ok_or_else(|| lasting(format!("{} names no repository", record.url)))?;
         let mut root: Hash = record
             .root_tree
             .parse()
-            .map_err(|_| "its root tree is no id".to_owned())?;
+            .map_err(|_| lasting("its root tree is no id".to_owned()))?;
         let mut regions = Vec::new();
         for region in &record.regions {
-            let id = RegionId::new(region).map_err(|why| format!("region {region}: {why}"))?;
+            let id =
+                RegionId::new(region).map_err(|why| lasting(format!("region {region}: {why}")))?;
             regions.push(Namespace::of(Some(id)));
         }
         let hidden = record
@@ -376,7 +449,7 @@ impl<E: Env> Workspaces<E> {
             .iter()
             .map(|path| RepoPath::new(path.as_str()))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("a folder left out: {error}"))?;
+            .map_err(|error| lasting(format!("a folder left out: {error}")))?;
         let opened = self.shared.origins.open(&origin).await?;
         let source = CacheSource::new(
             Arc::clone(&self.shared),
@@ -416,7 +489,14 @@ impl<E: Env> Workspaces<E> {
             Options::default(),
         )
         .await
-        .map_err(|error| format!("its workspace: {error}"))?;
+        .map_err(|error| {
+            // Changes that don't read, or on another base, no try mends.
+            let lasting = matches!(error, VfsError::Corrupt(_) | VfsError::OtherBase);
+            Failed {
+                error: format!("its workspace: {error}"),
+                lasting,
+            }
+        })?;
         if record.pending.is_some() {
             if let Err(error) = self.finish(record, &vfs, legacy).await {
                 tracing::warn!(id = %record.id, %error, "a move under way when the daemon stopped is not finished yet");
@@ -503,6 +583,7 @@ impl<E: Env> Workspaces<E> {
             .await
             .map_err(unavailable("writing the working copy's record"))?;
         let opened = self.open(record).await;
+        // A new one that does not mount is not kept, nor tried again.
         if let Some(error) = opened.error {
             let (fs, folder, top) = (env.fs().clone(), self.folder(&id), opened.record.top);
             let _ = env
@@ -622,8 +703,7 @@ impl<E: Env> Workspaces<E> {
             };
             (Arc::clone(served.vfs()), workspace(kept))
         };
-        let failed =
-            |error: urd_vfs::VfsError| ConnectError::unavailable(format!("its status: {error}"));
+        let failed = |error: VfsError| ConnectError::unavailable(format!("its status: {error}"));
         // What a status says changed outlives a crash of the daemon: made durable first.
         vfs.sync().await.map_err(failed)?;
         let (changes, token, complete) = if request.since.is_empty() {
@@ -994,6 +1074,90 @@ impl<E: Env> Workspaces<E> {
         Ok(report)
     }
 
+    /// How long until the next try to mount a working copy that is not mounted, if one is
+    /// to come.
+    async fn next_try(&self) -> Option<Duration> {
+        let now = self.shared.env.now();
+        self.kept
+            .lock()
+            .await
+            .values()
+            .filter(|kept| kept.served.is_none())
+            .filter_map(|kept| kept.retry)
+            .map(|retry| retry.at.duration_since(now).unwrap_or_default())
+            .min()
+    }
+
+    /// Tries to mount again each working copy whose try is due, one after the other, until
+    /// the daemon stops.
+    async fn retry_due(&self, stopping: &tokio::sync::Semaphore) {
+        let now = self.shared.env.now();
+        let due: Vec<String> = self
+            .kept
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, kept)| {
+                kept.served.is_none() && kept.retry.is_some_and(|retry| retry.at <= now)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            if stopping.is_closed() {
+                return;
+            }
+            self.retry(&id).await;
+        }
+    }
+
+    /// Tries to mount again the working copy `id`, if it is kept and not mounted: it is
+    /// mounted, its error gone; or it waits for the next try, its error the new one.
+    async fn retry(&self, id: &str) {
+        let env = &self.shared.env;
+        let (busy, legacy) = {
+            let kept = self.kept.lock().await;
+            let Some(kept) = kept.get(id) else {
+                return;
+            };
+            (Arc::clone(&kept.busy), Arc::clone(&kept.legacy))
+        };
+        // An unmount of it ends first, or waits for the try.
+        let _busy = busy.lock().await;
+        let record = {
+            let kept = self.kept.lock().await;
+            match kept.get(id) {
+                Some(kept) if kept.served.is_none() && kept.retry.is_some() => kept.record.clone(),
+                _ => return,
+            }
+        };
+        let mut record = record;
+        clean(env, &record.top).await;
+        let served = self.serve(&mut record, &legacy).await;
+        let mut kept = self.kept.lock().await;
+        let Some(kept) = kept.get_mut(id) else {
+            return;
+        };
+        kept.record = record;
+        match served {
+            Ok((served, stats)) => {
+                tracing::info!(%id, top = %kept.record.top.display(), "a working copy is mounted at last");
+                kept.served = Some(served);
+                kept.stats = Some(stats);
+                kept.error = None;
+                kept.retry = None;
+            }
+            Err(failed) => {
+                kept.retry = kept
+                    .retry
+                    .filter(|_| !failed.lasting)
+                    .map(|retry| retry.next(env.now()));
+                let again = kept.retry.map(|retry| retry.wait);
+                tracing::warn!(%id, error = %failed.error, ?again, "a working copy did not mount again");
+                kept.error = Some(failed.error);
+            }
+        }
+    }
+
     /// Every working copy kept.
     pub(crate) async fn list(&self) -> Vec<pn::Workspace> {
         self.kept.lock().await.values().map(workspace).collect()
@@ -1095,6 +1259,10 @@ fn workspace<E: Env>(kept: &Kept<E>) -> pn::Workspace {
         error: kept.error.clone().unwrap_or_default(),
         hidden: record.hidden.clone(),
         version: record.version,
+        next_try: kept
+            .retry
+            .filter(|_| kept.served.is_none())
+            .map_or(0, |retry| crate::room::millis(retry.at)),
         ..Default::default()
     }
 }
@@ -1319,24 +1487,38 @@ fn remove_all<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
     fs.remove_dir(path)
 }
 
-/// Mounts the working copies kept, then ticks them every [`SYNC_EVERY`], until `stopping`
-/// is closed.
+/// Mounts the working copies kept, then ticks them every [`SYNC_EVERY`], and tries again to
+/// mount those that did not mount when each try is due, until `stopping` is closed. A try
+/// under way ends before it returns.
 pub(crate) async fn ticker<E: Env>(
     workspaces: Arc<Workspaces<E>>,
     stopping: Arc<tokio::sync::Semaphore>,
 ) {
     tokio::select! {
         biased;
-        _ = stopping.acquire() => {}
+        _ = stopping.acquire() => return,
         () = workspaces.start() => {}
     }
-    loop {
-        tokio::select! {
-            biased;
-            _ = stopping.acquire() => return,
-            () = tokio::time::sleep(SYNC_EVERY) => workspaces.tick().await,
+    let ticks = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopping.acquire() => return,
+                () = tokio::time::sleep(SYNC_EVERY) => workspaces.tick().await,
+            }
         }
-    }
+    };
+    let tries = async {
+        // A try is made only after the one before failed: none comes from elsewhere.
+        while let Some(wait) = workspaces.next_try().await {
+            tokio::select! {
+                biased;
+                _ = stopping.acquire() => return,
+                () = tokio::time::sleep(wait) => workspaces.retry_due(&stopping).await,
+            }
+        }
+    };
+    tokio::join!(ticks, tries);
 }
 
 #[cfg(test)]
@@ -1354,6 +1536,21 @@ mod tests {
         // Written again, nothing under way is left out.
         let written = serde_json::to_value(&record).unwrap();
         assert!(written.get("pending").is_none(), "{written}");
+    }
+
+    #[test]
+    fn a_try_to_mount_again_waits_twice_as_long_as_the_one_before_up_to_the_most() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut retry = Retry::first(now);
+        assert_eq!((retry.wait, retry.at), (RETRY_FIRST, now + RETRY_FIRST));
+        let mut waits = vec![retry.wait];
+        for _ in 0..12 {
+            retry = retry.next(now);
+            waits.push(retry.wait);
+        }
+        let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300, 300]);
+        assert_eq!(retry.at, now + RETRY_MOST);
     }
 
     #[test]

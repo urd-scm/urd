@@ -58,6 +58,10 @@ message Workspace {
   // The version of what it follows at its changeset, as the server gave it: for a ref,
   // how many times its changeset moved.
   uint64 version = 10;
+  // When the daemon tries again to mount it, if it is not mounted and a try may mount it:
+  // in milliseconds since the Unix epoch. 0 if it is mounted, or if no try would mount it,
+  // as its record is wrong: an unmount that discards its changes ends it then.
+  uint64 next_try = 11;
 }
 
 message MountRequest {

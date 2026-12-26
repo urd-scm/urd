@@ -11,9 +11,13 @@
 //! Its virtual working copies fetch with the token the user keeps for each server (see
 //! [`tokens`]), as it is when they fetch: a login or a logout holds for them at once. If it
 //! was started with `URD_TOKEN`, they send that one to every server, as a command does.
+//!
+//! `urd node status` says why one is not mounted, and when the daemon tries again to mount
+//! it, if a try may.
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use urd_env::{Env, Listener, Net};
@@ -79,6 +83,13 @@ pub struct MountEntry {
     /// Why it is not, if it is not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// When the daemon tries again to mount it, if it is not mounted and a try may mount
+    /// it: in milliseconds since the Unix epoch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_try: Option<u64>,
+    /// How long until that try, when the daemon was asked, in whole seconds rounded up.
+    #[serde(skip)]
+    pub next_try_in: Option<u64>,
 }
 
 impl Document for Status {
@@ -106,11 +117,17 @@ impl Answer for Status {
                     "{} mounts {} ({})",
                     mount.top, mount.url, mount.follows
                 )?,
-                Some(error) => writeln!(
-                    out,
-                    "{} is not mounted ({}, {}): {error}",
-                    mount.top, mount.url, mount.follows
-                )?,
+                Some(error) => {
+                    let again = match mount.next_try_in {
+                        Some(secs) => format!(" (next try in {secs} s)"),
+                        None => String::new(),
+                    };
+                    writeln!(
+                        out,
+                        "{} is not mounted ({}, {}): {error}{again}",
+                        mount.top, mount.url, mount.follows
+                    )?;
+                }
             }
         }
         Ok(())
@@ -215,15 +232,26 @@ async fn listed<E: Env>(env: &E, found: &urd_node::Found) -> Result<Vec<MountEnt
         })) => Vec::new(),
         Err(error) => return Err(error.to_string()),
     };
+    let now = env
+        .now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
     let mut mounts: Vec<MountEntry> = listed
         .into_iter()
-        .map(|workspace| MountEntry {
-            top: workspace.top,
-            workspace: workspace.id,
-            url: workspace.url,
-            follows: workspace.follows,
-            mounted: workspace.mounted,
-            error: (!workspace.error.is_empty()).then_some(workspace.error),
+        .map(|workspace| {
+            let next_try = (workspace.next_try != 0).then_some(workspace.next_try);
+            MountEntry {
+                top: workspace.top,
+                workspace: workspace.id,
+                url: workspace.url,
+                follows: workspace.follows,
+                mounted: workspace.mounted,
+                error: (!workspace.error.is_empty()).then_some(workspace.error),
+                next_try,
+                next_try_in: next_try.map(|at| at.saturating_sub(now).div_ceil(1_000)),
+            }
         })
         .collect();
     mounts.sort_by(|a, b| a.top.cmp(&b.top));

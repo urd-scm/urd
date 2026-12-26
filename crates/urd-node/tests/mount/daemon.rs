@@ -317,6 +317,7 @@ fn a_working_copy_the_daemon_could_not_mount_at_its_start_is_tried_again_until_i
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(!kept[0].mounted, "{kept:?}");
     assert!(kept[0].error.contains(one.to_str().unwrap()), "{kept:?}");
+    assert!(kept[0].next_try > 0, "{kept:?}");
     assert!(!mounted_at(&one));
 
     // Once the folder is back, a try mounts it, and the error is gone.
@@ -332,6 +333,7 @@ fn a_working_copy_the_daemon_could_not_mount_at_its_start_is_tried_again_until_i
         panic!("the working copy was never mounted again");
     });
     assert!(again[0].error.is_empty(), "{again:?}");
+    assert_eq!(again[0].next_try, 0, "{again:?}");
     assert!(mounted_at(&one));
     assert_eq!(
         fs::read(one.join("folder03/f5.txt")).unwrap(),
