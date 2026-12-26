@@ -22,7 +22,8 @@
 //! mounts the working copy at the directory, at the head of what it follows (see
 //! [`mounted`]): it fetches nothing but the top of the head's tree, the rest
 //! as it is read, into its one cache; the folders of the regions the user doesn't read are
-//! left out. It keeps the token it fetches with, and the changes, in its folder, and mounts
+//! left out. It fetches with its user's own token for the server, as `urd login` keeps it
+//! (or the `URD_TOKEN` it was started with), keeps the changes in its folder, and mounts
 //! the working copy again when it starts. Without a daemon it is `no-daemon`; elsewhere than
 //! Linux, a clone without `--materialized` is refused. A repository with no changeset yet
 //! is refused too (`virtual-working-copy`): nothing would be in it, and a commit can't be
@@ -284,7 +285,7 @@ async fn mount<E: Env>(args: &CloneArgs, context: &mut Context<E>) -> Result<Clo
         .ok_or_else(|| mounted::no_daemon(None, "a virtual working copy"))?;
     let control = mounted::control(&env, &node).await?;
     check_empty(&env, &top).await?;
-    let (client, token) = repo::with_token(context, &url).await?;
+    let client = repo::client(context, &url).await?;
     let fallback = context.identity().await.ok().map(|person| person.name);
     let follows = follows(&client, &location, args, reference, fallback).await?;
     let failed = |error: &urd_engine::Error| repo::engine_failure(error, &location);
@@ -319,9 +320,9 @@ async fn mount<E: Env>(args: &CloneArgs, context: &mut Context<E>) -> Result<Clo
     };
     let root = client.root_tree(head).await.map_err(|e| failed(&e))?;
     let access = client.region_access().await.map_err(|e| failed(&e))?;
+    // No token: the daemon fetches with its user's own.
     let request = pn::MountRequest {
         url: url.to_string(),
-        token: token.map_or_else(String::new, |token| token.as_str().to_owned()),
         top: top_text,
         changeset: head.hash().as_bytes().to_vec(),
         root_tree: root.hash().as_bytes().to_vec(),

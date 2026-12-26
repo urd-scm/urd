@@ -63,8 +63,10 @@ message Workspace {
 message MountRequest {
   // The repository, as a URL, such as `https://host/mono`.
   string url = 1;
-  // The token the daemon fetches with, kept with the working copy; empty for none.
-  string token = 2;
+  // Was the token the daemon fetched with, kept with the working copy: the daemon now
+  // fetches with its user's own token for the server, and keeps none.
+  reserved 2;
+  reserved "token";
   // The folder to mount at, absolute: empty or missing.
   string top = 3;
   // The changeset: 32 bytes.

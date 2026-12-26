@@ -150,7 +150,7 @@ fn the_same_edits_make_the_same_changeset_and_diff_in_a_virtual_and_a_materializ
         let vars = person(&root.join("home"), false);
         published(&env, &root.join("a"), &vars, &server, 30).await;
         let node = root.join("node");
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
         let url = server.url();
         // Each in a workspace of its own, made at the head of `main`.
@@ -218,7 +218,7 @@ fn a_commit_of_some_paths_leaves_the_others_and_a_refused_one_leaves_the_mount_a
         let vars = person(&root.join("home"), false);
         published(&env, &root.join("a"), &vars, &server, 30).await;
         let node = root.join("node");
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
         let url = server.url();
         let cloned = doc(&ok(&env, &root, &vars, &["clone", &url, "v", "--json"]).await);
@@ -312,7 +312,7 @@ fn a_sync_merges_local_changes_shows_clashes_and_the_kernel_reads_the_new_files_
         let vars = person(&root.join("home"), false);
         published(&env, &root.join("a"), &vars, &server, 30).await;
         let node = root.join("node");
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
         let url = server.url();
         let cloned = doc(&ok(&env, &root, &vars, &["clone", &url, "v", "--json"]).await);
@@ -433,7 +433,7 @@ fn a_switch_moves_a_virtual_working_copy_to_another_workspace_or_a_ref_with_its_
         let vars = person(&root.join("home"), false);
         published(&env, &root.join("a"), &vars, &server, 30).await;
         let node = root.join("node");
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
         let url = server.url();
         ok(&env, &root, &vars, &["clone", &url, "v"]).await;
@@ -832,7 +832,7 @@ fn mount_speed_of_writes_a_new_workspace_a_status_a_commit_and_a_sync() {
         let a = root.join("a");
         speed_tree(&env, &a, &vars, &server).await;
         let node = root.join("node");
-        let daemon = mounting(&env, &node).await;
+        let daemon = mounting(&env, &node, &vars).await;
         let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
         let url = server.url();
         // The same tree in git: a repository of its own, its bare clone the server.

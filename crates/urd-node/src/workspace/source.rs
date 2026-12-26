@@ -7,7 +7,6 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use urd_auth::Token;
 use urd_env::Env;
 use urd_store::{Namespace, ObjectBackend};
 use urd_types::Hash;
@@ -15,6 +14,7 @@ use urd_types::id::ContentId;
 use urd_types::tree::Tree;
 use urd_vfs::Source;
 
+use super::tokens::{Legacy, UserTokens};
 use crate::Shared;
 use crate::objects::{authorize_token, fly};
 use crate::origin::Origin;
@@ -36,7 +36,9 @@ pub(crate) struct CacheSource<E: Env> {
     shared: Arc<Shared<E>>,
     origin: Arc<Origin<E>>,
     repo: String,
-    token: Option<Token>,
+    /// The tokens of the daemon's user, and the one the working copy's record kept: each
+    /// fetch sends the one they give then.
+    tokens: (Arc<UserTokens<E>>, Arc<Legacy>),
     /// The namespaces of the regions whose contents the user reads: a content not in the
     /// public namespace is looked for in each.
     regions: Vec<Namespace>,
@@ -50,7 +52,7 @@ impl<E: Env> CacheSource<E> {
         shared: Arc<Shared<E>>,
         origin: Arc<Origin<E>>,
         repo: String,
-        token: Option<Token>,
+        tokens: (Arc<UserTokens<E>>, Arc<Legacy>),
         regions: Vec<Namespace>,
     ) -> Self {
         let mut empty = (Hash::from_bytes([0; Hash::LEN]), Vec::new());
@@ -60,7 +62,7 @@ impl<E: Env> CacheSource<E> {
             shared,
             origin,
             repo,
-            token,
+            tokens,
             regions,
             stats: Arc::new(SourceStats::default()),
             empty,
@@ -74,10 +76,15 @@ impl<E: Env> CacheSource<E> {
     /// The bytes of the object `id` in the namespace `ns`, or `None` if the server lacks
     /// it there.
     async fn object(&self, ns: &Namespace, id: Hash) -> io::Result<Option<Vec<u8>>> {
+        let (tokens, legacy) = &self.tokens;
+        let token = tokens
+            .token(&self.origin.name, legacy)
+            .await
+            .map_err(io::Error::other)?;
         let held = authorize_token(
             &self.shared,
             &self.origin,
-            self.token.as_ref(),
+            token.as_ref(),
             &self.repo,
             ns,
             &[id],
@@ -110,7 +117,7 @@ impl<E: Env> CacheSource<E> {
                 Arc::clone(&self.origin),
                 Arc::clone(&cache),
                 (self.repo.clone(), ns.clone()),
-                self.token.clone(),
+                token,
                 number,
                 flown,
             ));

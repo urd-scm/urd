@@ -7,6 +7,10 @@
 //!
 //! Its caches take at most the bound that `URD_NODE_CACHE_LIMIT` says, else the user's
 //! configuration (`node.cache-limit`), else [`DEFAULT_CACHE_LIMIT`].
+//!
+//! Its virtual working copies fetch with the token the user keeps for each server (see
+//! [`tokens`]), as it is when they fetch: a login or a logout holds for them at once. If it
+//! was started with `URD_TOKEN`, they send that one to every server, as a command does.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,6 +24,7 @@ use crate::failure::{Details, Failure};
 use crate::node;
 use crate::output::{Answer, Document};
 use crate::progress::size;
+use crate::tokens;
 
 /// What `urd node` says once its daemon stopped.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -240,10 +245,16 @@ pub async fn run<E: Env>(
     let env = context.env().clone();
     let dir = folder(context)?;
     let limit = cache_limit(context).await?;
-    // On Linux it mounts the virtual working copies too.
-    let options = NodeOptions::default()
+    // On Linux it mounts the virtual working copies too, which fetch with the user's token.
+    let mut options = NodeOptions::default()
         .with_cache_limit(limit)
         .with_mounts(cfg!(target_os = "linux"));
+    if let Some(file) = tokens::file(context.vars(), context.cwd()) {
+        options = options.with_tokens_file(file);
+    }
+    if let Some(token) = tokens::from_var(context.vars())? {
+        options = options.with_token(token);
+    }
     let daemon = Node::open(env.clone(), &dir, options)
         .await
         .map_err(|error| failed(&error, &dir))?;
