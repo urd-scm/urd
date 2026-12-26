@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use urd_env::{Env, File as _, FileOf, Fs, OpenOptions};
+use urd_env::{Env, FileOf, Fs, OpenOptions};
 use urd_meta::{
     KeyRange, Limits, LocalMeta, LocalOptions, MemMeta, MetaBackend, MetaError, Txn, Write,
 };
@@ -82,7 +82,7 @@ impl<E: Env> StoreOverlay<E, LocalMeta<E>> {
     pub async fn open_local(env: E, dir: &Path) -> Result<Self, VfsError> {
         let state = dir.join(STATE_DIR);
         let (fs, at) = (env.fs().clone(), state.clone());
-        env.blocking(move || fs.create_dir_all(&at)).await?;
+        env.blocking(move || create_dir_durable(&fs, &at)).await?;
         let options = LocalOptions {
             defer: true,
             ..LocalOptions::default()
@@ -113,7 +113,7 @@ impl<E: Env, M: StateStore> StoreOverlay<E, M> {
     pub async fn new(env: E, dir: &Path, meta: M) -> Result<Self, VfsError> {
         let files = dir.join(FILES_DIR);
         let (fs, at) = (env.fs().clone(), files.clone());
-        env.blocking(move || fs.create_dir_all(&at)).await?;
+        env.blocking(move || create_dir_durable(&fs, &at)).await?;
         Ok(Self {
             env,
             files,
@@ -175,6 +175,36 @@ fn write_size(write: &Write) -> usize {
         Write::Delete(key) => key.len(),
         Write::Append { prefix, value } => prefix.len() + value.len(),
     }
+}
+
+/// Makes the directory `path` and its missing parents, and makes their entries durable:
+/// those of the directories made, and those of `path` and of its parent, which a process
+/// that stopped before may have made without syncing them.
+fn create_dir_durable<F: Fs>(fs: &F, path: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut at = Some(path);
+    while let Some(dir) = at {
+        match fs.metadata(dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(dir),
+            _ => break,
+        }
+        at = dir.parent();
+    }
+    fs.create_dir_all(path)?;
+    let mut synced = Vec::new();
+    for dir in missing.into_iter().chain(Some(path)).chain(path.parent()) {
+        let Some(up) = dir.parent() else { continue };
+        let up = if up.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            up
+        };
+        if !synced.contains(&up) {
+            fs.sync_dir(up)?;
+            synced.push(up);
+        }
+    }
+    Ok(())
 }
 
 #[allow(
@@ -281,19 +311,10 @@ impl<E: Env, M: StateStore> Overlay for StoreOverlay<E, M> {
     }
 
     fn copy_file(&self, ino: u64, from: &Path) -> io::Result<Self::File> {
-        let source = self.env.fs().open(from, &OpenOptions::read_only())?;
-        let file = self.create_file(ino)?;
-        let mut buf = vec![0; 1 << 20];
-        let mut offset = 0;
-        loop {
-            let read = source.read_at(&mut buf, offset)?;
-            if read == 0 {
-                break;
-            }
-            file.write_all_at(&buf[..read], offset)?;
-            offset += read as u64;
-        }
-        Ok(file)
+        let path = self.path(ino);
+        self.pending().made = true;
+        self.env.fs().copy_file(from, &path)?;
+        self.env.fs().open(&path, &OpenOptions::read_write())
     }
 
     fn open_file(&self, ino: u64) -> io::Result<Self::File> {

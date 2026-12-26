@@ -219,6 +219,7 @@ fn node_of<O: Overlay>(
             generation: 0,
             dirty: false,
             backed: false,
+            copied: None,
         }),
         NodeWhat::File => {
             files.insert(ino);
@@ -239,6 +240,7 @@ fn node_of<O: Overlay>(
                 generation: 0,
                 dirty: false,
                 backed: false,
+                copied: None,
             })
         }
         NodeWhat::BaseSymlink { content, size } => Body::Link(LinkBody {
