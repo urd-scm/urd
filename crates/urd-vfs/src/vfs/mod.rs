@@ -420,6 +420,15 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         std::mem::take(&mut self.lock().invalidations)
     }
 
+    /// Whether the inode `ino` changed: the overlay holds a record of it (a file copied
+    /// or moved, an entry made, a directory above a change), as it holds one of the top
+    /// directory from the start. An inode the core doesn't hold in memory holds no change.
+    /// For a backend that lets the kernel keep the base's entries longer than the changed
+    /// ones.
+    pub fn is_changed(&self, ino: u64) -> bool {
+        self.lock().nodes.get(&ino).is_some_and(|node| node.changed)
+    }
+
     /// The number of inodes in memory.
     pub fn loaded_inodes(&self) -> usize {
         self.lock().nodes.len()
