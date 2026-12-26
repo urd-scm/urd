@@ -121,7 +121,8 @@ jobs:
   # The same on macOS, whose kernel has an NFS client and no FUSE.
   nfs-spike-macos:
     name: nfs spike (macOS mounts)
-    runs-on: macos-latest
+    # The arm64 machines are scarce: the last Intel ones.
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7

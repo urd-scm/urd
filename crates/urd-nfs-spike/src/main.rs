@@ -1721,6 +1721,23 @@ fn restart(opts: &Opts) -> io::Result<()> {
         "restart server back after {:.0} ms (script {status})",
         start.elapsed().as_secs_f64() * 1e3
     );
+    // The first call that must reach the server: a name never looked up. How long the
+    // client takes to come back to it.
+    let first = Instant::now();
+    let reached = fs::symlink_metadata(mount.join("top00/s002/f3.txt"))
+        .map(|_| ())
+        .map_err(|e| e.raw_os_error());
+    println!(
+        "restart first call after {:.0} ms: {reached:?}",
+        first.elapsed().as_secs_f64() * 1e3
+    );
+    // Then what the client keeps of what is not open, dropped: what follows asks the server.
+    if let Some(drop) = opts.opt("drop") {
+        let _ = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(drop)
+            .status();
+    }
     let mut again = vec![0; buf.len() + 1];
     let read = rustix::io::pread(&held, &mut again, 0).map_err(|e| e.raw_os_error());
     let held_ok = matches!(read, Ok(n) if again[..n] == buf[..]);

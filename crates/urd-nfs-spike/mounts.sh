@@ -65,6 +65,18 @@ within() {
     perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
 }
 
+# The same, by SIGKILL on Linux: a process waiting on a hard mount wakes only for a fatal
+# signal.
+within_kill() {
+    if [ "$OS" = Darwin ]; then
+        within "$@"
+    else
+        local secs=$1
+        shift
+        timeout -s KILL "$secs" "$@"
+    fi
+}
+
 now_ms() { perl -MTime::HiRes=time -e 'printf "%.0f\n", time * 1000'; }
 
 layer_of() {
@@ -268,18 +280,16 @@ if section restart; then
         start_server "$target" gen-small "" "$state" || exit 1
         # Hard: the client waits for the server to come back rather than failing calls.
         mount_nfs hard || exit 1
-        # The new server on the same state; then the client's caches of what is not open are
-        # dropped (written pages stay), so that what follows asks the new server.
+        # The new server on the same state. The check then times its first call, drops what
+        # the client keeps of what is not open (written pages stay), and asks the new server.
         cat >"$W/restart.sh" <<EOF
 "$BIN" serve --layer $(layer_of "$target") $(args_of "$target") --base gen-small --state "$state" --port $PORT --control "$CONTROL" --repo "$ROOT" >"$W/server2.out" 2>"$W/server2.err" &
 echo \$! >"$W/restarted.pid"
 started=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
-for _ in \$(seq 1 900); do
+for _ in \$(seq 1 1800); do
     if grep -q '^ready' "$W/server2.out" 2>/dev/null; then
         ready=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
-        $DROP
-        dropped=\$(perl -MTime::HiRes=time -e 'printf "%.0f", time * 1000')
-        echo "ready_after_ms=\$((ready - started)) drop_ms=\$((dropped - ready))" >"$W/restart-timing"
+        echo "ready_after_ms=\$((ready - started))" >"$W/restart-timing"
         exit 0
     fi
     sleep 0.1
@@ -288,12 +298,17 @@ exit 1
 EOF
         old=$SERVER_PID
         rm -f "$W/restart-timing"
-        "$BIN" restart --mount "$MNT" --pid "$old" --script "$W/restart.sh" --signal "$signal" | sed "s/^/RESULT restart $target $signal /"
+        within_kill 420 "$BIN" restart --mount "$MNT" --pid "$old" --script "$W/restart.sh" --signal "$signal" --drop "$DROP" >"$W/restart.out"
+        status=$?
+        sed "s/^/RESULT restart $target $signal /" "$W/restart.out"
+        if [ "$status" != 0 ]; then
+            echo "RESULT restart $target $signal stopped: status $status (a call still waiting on the mount)"
+        fi
         echo "RESULT restart $target $signal timing $(cat "$W/restart-timing" 2>/dev/null) | $(head -1 "$W/server2.out") | $(tail -2 "$W/server2.err" | tr '\n' ' ')"
         wait "$old" 2>/dev/null
         SERVER_PID=$(cat "$W/restarted.pid")
         rm -f "$W/restarted.pid"
-        unmount_nfs
+        unmount_nfs || force_unmount
         stop_server
     done
 fi
