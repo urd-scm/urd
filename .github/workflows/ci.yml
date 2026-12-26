@@ -61,7 +61,14 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # fusermount3, for the tests of urd-fuse that mount a filesystem without privileges.
+      - name: Install fuse3
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y fuse3
       - run: cargo test --workspace --all-targets --all-features
+        env:
+          # The mount tests fail, rather than skip, if they can't mount on Linux.
+          URD_FUSE_MOUNT_TESTS: ${{ runner.os == 'Linux' && 'required' || '' }}
       - run: cargo test --workspace --doc --all-features
 
   msrv:
