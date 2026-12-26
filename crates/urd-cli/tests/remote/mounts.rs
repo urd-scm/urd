@@ -574,7 +574,12 @@ fn a_crash_of_the_daemon_leaves_a_dead_mount_that_its_next_start_mounts_again_wi
         assert!(is_mounted(&top));
 
         let daemon = Process::start(&env, &node, &home).await;
-        // It mounts again in the background: a status waits for it.
+        // It mounts again in the background, the folder empty for a moment between the
+        // unmount of the dead mount and the new one: the list of its mounts waits for it.
+        let listing = doc(&ok(&env, &root, &vars, &["node", "status", "--json"]).await);
+        let mounts = listing["mounts"].as_array().unwrap();
+        assert_eq!(mounts.len(), 1, "{listing}");
+        assert_eq!(mounts[0]["mounted"], true, "{listing}");
         let after = doc(&ok(&env, &top, &vars, &["status", "--json"]).await);
         assert_eq!(changes(&after), changes(&before), "{after}");
         let at = top.clone();
