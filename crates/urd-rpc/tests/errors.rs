@@ -823,3 +823,41 @@ fn a_name_an_error_holds_comes_back_up_to_its_bound() {
         server.stop().await;
     });
 }
+
+#[test]
+fn the_code_of_a_refusal_says_whether_the_caller_or_the_call_is_wrong() {
+    use connectrpc::ErrorCode;
+    let code = |refusal: Refusal| urd_rpc::connect_error(&Error::Refused(refusal)).code;
+    // A changeset that changes a region its maker does not write: a question of who calls.
+    // Any other refusal of a changeset: of what the call holds.
+    for why in changeset_refusals() {
+        let expected = if matches!(why, ChangesetRefusal::NotWriter { .. }) {
+            ErrorCode::PermissionDenied
+        } else {
+            ErrorCode::InvalidArgument
+        };
+        let refusal = Refusal::Changeset {
+            index: 0,
+            id: changeset(20),
+            why: Box::new(why.clone()),
+        };
+        assert_eq!(code(refusal), expected, "{why:?}");
+    }
+    // A change of a region refused for a user's name or its size: of what the call holds;
+    // for what the repository holds: a precondition.
+    for why in region_refusals() {
+        let expected = if matches!(
+            why,
+            RegionRefusal::BadUser { .. } | RegionRefusal::TooLarge { .. }
+        ) {
+            ErrorCode::InvalidArgument
+        } else {
+            ErrorCode::FailedPrecondition
+        };
+        let refusal = Refusal::Region {
+            region: region("ops"),
+            why: why.clone(),
+        };
+        assert_eq!(code(refusal), expected, "{why:?}");
+    }
+}

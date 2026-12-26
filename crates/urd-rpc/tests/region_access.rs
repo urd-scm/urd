@@ -435,6 +435,13 @@ fn the_regions_are_managed_over_the_wire_by_an_admin_and_listed_by_any_reader() 
             admin.region_log(None, None, 10).await.unwrap(),
             checked.engine.region_log(None, None, 10).await.unwrap()
         );
+        // A page that ends before the last change says so.
+        let short = admin.region_log(None, None, 2).await.unwrap();
+        assert!(short.more);
+        assert_eq!(
+            short,
+            checked.engine.region_log(None, None, 2).await.unwrap()
+        );
         let page = admin
             .region_log(Some(&id("ops")), Some(log.changes[2].sequence), 10)
             .await

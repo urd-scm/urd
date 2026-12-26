@@ -2,7 +2,9 @@
 //! that ends before the last item says so; the rest of a page of history keeps what it
 //! excludes; more changesets, or commits of a source, start with some digits than an answer
 //! names; the changes of a changeset and the files that differ come with their kinds, their
-//! copies and both their sides; and why a tree has no git id comes for every reason.
+//! copies and both their sides; and why a tree has no git id comes for every reason. Regions
+//! a repository can't hold, two of one id, or a change that holds another region than its
+//! own, are a wrong answer.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,6 +16,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use common::fake::Fails;
@@ -278,5 +281,177 @@ fn every_reason_a_tree_has_no_git_id_comes_back_as_itself() {
             assert_eq!(answer.unwrap(), Err(why.clone()));
         }
         server.stop().await;
+    });
+}
+
+/// A server of regions that answers as it is told: its list, and its log, whatever is asked.
+struct ToldRegions {
+    list: urd_proto::regions::v1::ListResponse,
+    log: urd_proto::regions::v1::LogResponse,
+}
+
+#[allow(
+    refining_impl_trait,
+    reason = "each answer is of the call's own message"
+)]
+impl urd_proto::regions::v1::Regions for ToldRegions {
+    fn list(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, urd_proto::regions::v1::ListRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<urd_proto::regions::v1::ListResponse>> + Send
+    {
+        std::future::ready(connectrpc::Response::ok(self.list.clone()))
+    }
+
+    fn show(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, urd_proto::regions::v1::ShowRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<urd_proto::regions::v1::ShowResponse>> + Send
+    {
+        std::future::ready(Err(connectrpc::ConnectError::unimplemented("not told")))
+    }
+
+    fn set(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, urd_proto::regions::v1::SetRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<urd_proto::regions::v1::SetResponse>> + Send
+    {
+        std::future::ready(Err(connectrpc::ConnectError::unimplemented("not told")))
+    }
+
+    fn remove(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, urd_proto::regions::v1::RemoveRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<urd_proto::regions::v1::RemoveResponse>> + Send
+    {
+        std::future::ready(Err(connectrpc::ConnectError::unimplemented("not told")))
+    }
+
+    fn log(
+        &self,
+        _: connectrpc::RequestContext,
+        _: connectrpc::ServiceRequest<'_, urd_proto::regions::v1::LogRequest>,
+    ) -> impl Future<Output = connectrpc::ServiceResult<urd_proto::regions::v1::LogResponse>> + Send
+    {
+        std::future::ready(connectrpc::Response::ok(self.log.clone()))
+    }
+}
+
+#[test]
+fn regions_no_repository_holds_and_a_change_of_another_region_are_wrong_answers() {
+    use urd_proto::regions::v1 as pr;
+
+    let region = |id: &str, folder: &str| pr::Region {
+        id: id.to_owned(),
+        folder: folder.to_owned(),
+        state: buffa::EnumValue::Known(pr::RegionState::REGION_STATE_ACTIVE),
+        ..Default::default()
+    };
+    let change = |id: &str, before: Option<pr::Region>, after: Option<pr::Region>| pr::Change {
+        sequence: 1,
+        millis: 1,
+        id: id.to_owned(),
+        before: before.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
+        after: after.map_or_else(buffa::MessageField::none, buffa::MessageField::some),
+        ..Default::default()
+    };
+    let malformed = |answer: Result<String, Error>| match answer {
+        Err(Error::Transport(transport)) => {
+            assert_eq!(
+                transport.kind,
+                urd_engine::TransportKind::Malformed,
+                "{transport:?}"
+            );
+        }
+        other => panic!("a wrong answer taken: {other:?}"),
+    };
+    run(async {
+        let env = RealEnv::new();
+        let told = |list: Vec<pr::Region>, log: Vec<pr::Change>| ToldRegions {
+            list: pr::ListResponse {
+                regions: list,
+                ..Default::default()
+            },
+            log: pr::LogResponse {
+                changes: log,
+                ..Default::default()
+            },
+        };
+        let cases = [
+            // What a repository holds: taken.
+            (
+                told(
+                    vec![region("hr", "people"), region("ops", "deploy")],
+                    vec![change("hr", None, Some(region("hr", "people")))],
+                ),
+                true,
+            ),
+            // Two regions of one id, over two folders.
+            (
+                told(
+                    vec![region("hr", "people"), region("hr", "deploy")],
+                    Vec::new(),
+                ),
+                false,
+            ),
+            // Two regions over one folder.
+            (
+                told(
+                    vec![region("hr", "people"), region("ops", "people")],
+                    Vec::new(),
+                ),
+                false,
+            ),
+        ];
+        for (n, (regions, taken)) in cases.into_iter().enumerate() {
+            let router = axum::Router::new().nest_service(
+                "/mono",
+                connectrpc::ConnectRpcService::new(pr::RegionsServer::new(regions)),
+            );
+            let server = Server::with_router(&env, router).await;
+            let client = server.client(&env, "mono");
+            let answer = client
+                .region_access()
+                .await
+                .map(|access| format!("{access:?}"));
+            if taken {
+                assert!(answer.is_ok(), "{n}: {answer:?}");
+            } else {
+                malformed(answer);
+            }
+            server.stop().await;
+        }
+        // A change that holds a region of another id, before or after it, or holds none.
+        let changes = [
+            change("hr", Some(region("ops", "deploy")), None),
+            change("hr", None, Some(region("ops", "deploy"))),
+            change(
+                "hr",
+                Some(region("hr", "people")),
+                Some(region("ops", "deploy")),
+            ),
+            change("hr", None, None),
+        ];
+        for wrong in changes {
+            let router = axum::Router::new().nest_service(
+                "/mono",
+                connectrpc::ConnectRpcService::new(pr::RegionsServer::new(told(
+                    Vec::new(),
+                    vec![wrong.clone()],
+                ))),
+            );
+            let server = Server::with_router(&env, router).await;
+            let client = server.client(&env, "mono");
+            let answer = client
+                .region_log(None, None, 10)
+                .await
+                .map(|page| format!("{page:?}"));
+            malformed(answer);
+            server.stop().await;
+        }
     });
 }
