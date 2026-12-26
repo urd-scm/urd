@@ -459,6 +459,6 @@ fn a_virtual_clone_is_refused_elsewhere_than_linux_with_a_hint_of_a_materialized
         assert_eq!(ran.exit, urd_cli::Exit::Error, "{ran:?}");
         assert!(ran.out.contains(r#""code":"usage""#), "{ran:?}");
         assert!(ran.out.contains("--materialized"), "{ran:?}");
-        assert!(!root.join("v").exists());
+        assert!(env.fs().metadata(&root.join("v")).is_err());
     });
 }
