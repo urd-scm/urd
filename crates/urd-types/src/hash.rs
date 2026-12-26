@@ -12,6 +12,9 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::OnceLock;
+
+use blake3::hazmat::{self, ContextKey, HasherExt};
 
 /// A 256-bit BLAKE3 digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -33,10 +36,22 @@ impl Hash {
 
     /// Hashes `bytes` in `domain` (see the [module documentation](self)).
     pub fn of(domain: Domain, bytes: &[u8]) -> Self {
-        match domain.context() {
-            Some(context) => Self(blake3::derive_key(context, bytes)),
-            None => Self(*blake3::hash(bytes).as_bytes()),
-        }
+        // `blake3::derive_key(context, bytes)`, from the key the context derives, which is
+        // derived once per domain rather than at each hash.
+        static KEYS: [OnceLock<ContextKey>; 8] = [const { OnceLock::new() }; 8];
+        let Some(context) = domain.context() else {
+            return Self(*blake3::hash(bytes).as_bytes());
+        };
+        let derived;
+        let key = if let Some(key) = KEYS.get(domain as usize) {
+            key.get_or_init(|| hazmat::hash_derive_key_context(context))
+        } else {
+            derived = hazmat::hash_derive_key_context(context);
+            &derived
+        };
+        let mut hasher = blake3::Hasher::new_from_context_key(key);
+        hasher.update(bytes);
+        Self(*hasher.finalize().as_bytes())
     }
 }
 
