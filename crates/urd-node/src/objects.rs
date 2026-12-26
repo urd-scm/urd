@@ -772,3 +772,88 @@ where
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use urd_env::{Listener as _, Net as _, RealEnv};
+    use urd_types::frame::{self, Codec, Frame};
+    use urd_types::object::ObjectType;
+
+    use super::*;
+    use crate::origin::Origins;
+    use crate::place::Secret;
+    use crate::trust::Trust;
+
+    /// The frame of the contents `bytes`, not compressed.
+    fn framed(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        frame::encode(
+            &Frame {
+                id: ObjectType::Content.hash(bytes),
+                tag: ObjectType::Content.tag(),
+                codec: Codec::None,
+                raw_len: u32::try_from(bytes.len()).unwrap(),
+                payload: bytes,
+            },
+            &mut out,
+        )
+        .unwrap();
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flight_lands_from_the_cache_what_a_flight_that_ended_since_kept_there() {
+        let env = RealEnv::new();
+        let name = format!("urd-node-fly-{:016x}", env.random_u64().unwrap());
+        let dir = std::env::temp_dir().join(name);
+        // A server that is not there: a flight that asks it anything fails.
+        let port = env.net().bind(0).await.unwrap().local_port().unwrap();
+        let shared = Arc::new(Shared {
+            env: env.clone(),
+            secret: Secret::generate(&env).unwrap(),
+            trust: Trust::new(Duration::from_secs(300)),
+            origins: Origins::new(env.clone(), &dir, u64::MAX),
+        });
+        let origin = shared
+            .origins
+            .open(&format!("http://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        let cache = origin.cache("mono").await.unwrap();
+        // The call found the cache without the content; another flight kept it there since,
+        // and ended; the call's flight starts.
+        let bytes = b"kept since".to_vec();
+        let id = ObjectType::Content.hash(&bytes);
+        let joined = cache.flights.join(Namespace::PUBLIC, &[id]);
+        cache
+            .keep(
+                Namespace::PUBLIC,
+                ObjectType::Content,
+                id,
+                bytes.clone(),
+                framed(&bytes),
+            )
+            .await;
+        let (number, flown) = joined.flight.unwrap();
+        fly(
+            Arc::clone(&shared),
+            Arc::clone(&origin),
+            Arc::clone(&cache),
+            ("mono".to_owned(), Namespace::Public),
+            None,
+            number,
+            flown,
+        )
+        .await;
+        let (_, wait) = joined.waits.into_iter().next().unwrap();
+        let landed = wait.await.unwrap().unwrap().unwrap();
+        let (frame, _) = frame::decode(&landed).unwrap();
+        assert_eq!(frame.unpack().unwrap().as_ref(), bytes.as_slice());
+        drop(cache);
+        shared.origins.stop_watches();
+        shared.origins.close().await.unwrap();
+        crate::place::remove_tree(env.fs(), &dir).unwrap();
+    }
+}
