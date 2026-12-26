@@ -97,6 +97,16 @@ pub async fn of<E: Env>(
             }
             read(env, &path).await
         }
+        // The folder changed between the search and now, as when a daemon that just started
+        // unmounts the dead mount there before it mounts it again: once it has, the file is
+        // read again.
+        Ok(None)
+            if cfg!(target_os = "linux")
+                && gone(env, &location.dir).await
+                && keeps(env, node, &location.top).await =>
+        {
+            read(env, &path).await
+        }
         read => read,
     };
     let Some(bytes) = read.map_err(|error| Failure::io("can't read", Some(&path), &error))? else {
@@ -133,19 +143,35 @@ pub async fn of<E: Env>(
 /// found, only of an empty folder, so that a command outside any working copy doesn't call
 /// the daemon, and only on Linux.
 pub async fn remounted<E: Env>(env: &E, node: Option<&Path>, dir: &Path) -> bool {
+    if !cfg!(target_os = "linux") || node.is_none() {
+        return false;
+    }
+    let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+    let empty = env
+        .blocking(move || fs.read_dir(&at).is_ok_and(|entries| entries.is_empty()))
+        .await;
+    empty && keeps(env, node, dir).await
+}
+
+/// Whether the directory `dir` is gone.
+async fn gone<E: Env>(env: &E, dir: &Path) -> bool {
+    let (fs, at) = (env.fs().clone(), dir.to_path_buf());
+    env.blocking(move || {
+        fs.metadata(&at)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    })
+    .await
+}
+
+/// Whether a working copy that the machine's daemon, in the folder `node`, keeps mounted
+/// holds `dir`, once the daemon mounted again those it keeps; only on Linux.
+async fn keeps<E: Env>(env: &E, node: Option<&Path>, dir: &Path) -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
     let Some(node) = node else {
         return false;
     };
-    let (fs, at) = (env.fs().clone(), dir.to_path_buf());
-    let empty = env
-        .blocking(move || fs.read_dir(&at).is_ok_and(|entries| entries.is_empty()))
-        .await;
-    if !empty {
-        return false;
-    }
     let Ok(Some(found)) = urd_node::find(env, node).await else {
         return false;
     };
