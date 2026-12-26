@@ -59,7 +59,8 @@
 //!   nothing if it is left out, a problem otherwise (see "Repositories inside").
 //!
 //! [`status`] answers the question; [`read_verified`] reads a file for a commit, and checks
-//! that it still holds what the status said.
+//! that it still holds what the status said; [`commit`] builds the changeset that records
+//! the changes.
 //!
 //! # Reading a file
 //!
@@ -387,6 +388,7 @@ macro_rules! planted {
 
 mod base;
 mod cache;
+pub mod commit;
 mod filter;
 pub mod ignore;
 mod join;
