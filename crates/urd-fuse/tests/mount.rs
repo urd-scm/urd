@@ -1064,17 +1064,20 @@ fn a_mount_fusermount3_refuses_is_an_error() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A mount no [`Mount`] holds, unmounted lazily when dropped: so that a test that fails
+/// leaves nothing mounted.
+struct Left(PathBuf);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        let _ = mount::unmount(&self.0, true);
+    }
+}
+
 #[test]
 fn a_mount_whose_process_died_is_unmounted_by_its_folder() {
     if !can_mount() {
         return;
-    }
-    /// Unmounts what the test left, if it fails.
-    struct Left(PathBuf);
-    impl Drop for Left {
-        fn drop(&mut self) {
-            let _ = mount::unmount(&self.0, true);
-        }
     }
     let _one_at_a_time = one_at_a_time();
     let dir = test_dir("left");
