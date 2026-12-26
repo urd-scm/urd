@@ -287,8 +287,12 @@ async fn post_head(checked: &Checked, method: &str, token: Option<&str>, length:
         .to_owned()
 }
 
-/// Every method of every service the definitions in `urd-proto` declare, as
-/// `(package.Service, Method)`.
+/// The package of the daemon of a machine, whose service no server of repositories serves:
+/// the daemon's secret guards it, not a token.
+const NODE_PACKAGE: &str = "urd.node.";
+
+/// Every method of every service of a repository the definitions in `urd-proto` declare,
+/// as `(package.Service, Method)`: those of [`NODE_PACKAGE`] left out.
 fn declared_methods() -> BTreeSet<(String, String)> {
     let env = RealEnv::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../urd-proto/proto");
@@ -318,7 +322,9 @@ fn declared_methods() -> BTreeSet<(String, String)> {
                     rest.trim_end_matches(';').trim().clone_into(&mut package);
                 } else if let Some(rest) = line.strip_prefix("service ") {
                     rest.trim_end_matches('{').trim().clone_into(&mut service);
-                } else if let Some(rest) = line.strip_prefix("rpc ") {
+                } else if let Some(rest) = line.strip_prefix("rpc ")
+                    && !package.starts_with(NODE_PACKAGE)
+                {
                     let method = rest.split('(').next().unwrap().trim().to_owned();
                     methods.insert((format!("{package}.{service}"), method));
                 }
