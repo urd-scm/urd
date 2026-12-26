@@ -42,6 +42,24 @@ fn push_all(cutter: &mut Cutter, key: &[u8], sizes: &[usize]) -> Vec<bool> {
 }
 
 #[test]
+fn the_boundary_hash_is_its_definition_for_keys_of_every_length() {
+    // Keys up to the longest path, around the 63 bytes that fit with the level in one block.
+    let lengths = (0..=200).chain([255, 256, 1_023, 1_024, 1_025, 2_008, MAX_PATH_LEN]);
+    for len in lengths {
+        let key: Vec<u8> = (0..len)
+            .map(|i| b'a' + u8::try_from(i % 26).unwrap())
+            .collect();
+        for level in [0, 1, 2, 7, 255] {
+            assert_eq!(
+                shard::boundary_hash(level, &key),
+                reference_hash(level, &key),
+                "level {level}, a key of {len} bytes"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_constants_are_frozen() {
     assert_eq!(LIMIT, 65_472);
     assert_eq!(ENTRY_ESTIMATE, 40);

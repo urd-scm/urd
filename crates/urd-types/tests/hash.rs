@@ -1,5 +1,7 @@
 //! Specification of `urd_types::hash`.
 
+#![allow(clippy::unwrap_used, reason = "test helpers may panic on bad fixtures")]
+
 use std::str::FromStr;
 
 use urd_types::hash::ParseHashError;
@@ -198,4 +200,37 @@ fn length_is_counted_in_bytes_not_chars() {
     // 64 chars but 65 bytes.
     let text = format!("{}é", &ABC[..63]);
     assert_eq!(Hash::from_str(&text), Err(ParseHashError::WrongLength(65)));
+}
+
+#[test]
+fn a_hash_is_blake3_in_its_domain_at_every_length() {
+    // Lengths around a block (64 bytes) and a chunk (1,024 bytes), and past a node's limit.
+    let lengths = [
+        0, 1, 63, 64, 65, 127, 128, 1_023, 1_024, 1_025, 2_048, 2_049, 4_097, 65_537,
+    ];
+    let domains = [
+        Domain::Content,
+        Domain::Chunk,
+        Domain::Changeset,
+        Domain::Tree,
+        Domain::Patch,
+        Domain::TreeShard,
+        Domain::FileChangeList,
+    ];
+    for len in lengths {
+        let input: Vec<u8> = (0..len)
+            .map(|i| u8::try_from(i * 7 % 251).unwrap())
+            .collect();
+        for domain in domains {
+            let expected = match domain.context() {
+                Some(context) => blake3::derive_key(context, &input),
+                None => *blake3::hash(&input).as_bytes(),
+            };
+            assert_eq!(
+                Hash::of(domain, &input),
+                Hash::from_bytes(expected),
+                "{domain:?}, {len} bytes"
+            );
+        }
+    }
 }
