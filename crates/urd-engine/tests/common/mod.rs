@@ -10,6 +10,7 @@
     reason = "test helpers, each test file uses a part of them, and they may panic on bad fixtures"
 )]
 
+pub mod bare;
 pub mod files;
 pub mod history;
 pub mod rules;

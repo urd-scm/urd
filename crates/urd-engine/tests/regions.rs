@@ -1,18 +1,25 @@
 //! An engine with regions: the contents of a path in a region put, checked and read in the
 //! region's namespace, and missing for it elsewhere; a region the repository does not have
-//! refused; and the changesets, trees and their ids the same with regions or without.
+//! refused; and the changesets, trees and their ids the same with regions or without. The
+//! regions are kept up to the largest value of the metadata store, and an implementation
+//! that keeps none has none and refuses every one.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 mod common;
 
+use common::bare::Bare;
 use common::stores::Counting;
 use common::{
     Clock, EPOCH_MILLIS, Repo, changes, changeset, content, default_ws, encoded, path, refusal,
     refused, run, write,
 };
 use urd_derive::ContentInfo;
-use urd_engine::{ChangesetRefusal, Engine, Initialised, Refusal, Region, RegionMap, RepoApi};
+use urd_engine::state::encode_regions;
+use urd_engine::{
+    ChangesetRefusal, Engine, Initialised, Refusal, Region, RegionAccess, RegionLogPage, RegionMap,
+    RegionRefusal, RepoApi,
+};
 use urd_meta::MemMeta;
 use urd_store::{MemObjects, Namespace, ObjectBackend, ObjectBackendExt, RegionId};
 use urd_types::changeset::Changeset;
@@ -80,6 +87,54 @@ fn the_innermost_region_holds_a_path() {
     );
     let collected: RegionMap = map.regions().into_iter().cloned().collect();
     assert_eq!(collected, map);
+}
+
+#[test]
+fn a_region_holds_its_folder_and_what_is_inside_it_and_a_map_knows_where_regions_are() {
+    let hr = Region::new(id("hr"), path("people"));
+    for (inside, held) in [
+        ("people", true),
+        ("people/ada.txt", true),
+        ("people/pay/2026.csv", true),
+        ("peoples", false),
+        ("peoples/a.txt", false),
+        ("people.txt", false),
+        ("src/people", false),
+    ] {
+        assert_eq!(hr.holds(&path(inside)), held, "{inside}");
+    }
+
+    let map = regions();
+    assert_eq!(map.len(), 2);
+    assert_eq!(RegionMap::new().len(), 0);
+    // A directory touches a region if it is the folder of one, inside one or holds one; the
+    // root holds every region.
+    for (dir, touched) in [
+        ("", true),
+        ("people", true),
+        ("people/pay", true),
+        ("people/pay/2026", true),
+        ("people/a", true),
+        ("peoples", false),
+        ("src", false),
+    ] {
+        assert_eq!(map.touches(dir), touched, "{dir:?}");
+    }
+    assert!(!RegionMap::new().touches(""));
+    let one = RegionMap::new().with(Region::new(id("pay"), path("people/pay")));
+    assert!(one.touches("people"));
+    assert!(one.touches("people/pay"));
+    assert!(!one.touches("people/payroll"));
+    // A region strictly inside a folder: not the folder itself.
+    for (folder, holds) in [
+        ("people", true),
+        ("people/pay", false),
+        ("people/pay/2026", false),
+        ("peoples", false),
+        ("src", false),
+    ] {
+        assert_eq!(map.has_inside(&path(folder)), holds, "{folder}");
+    }
 }
 
 #[test]
@@ -423,5 +478,127 @@ fn creating_a_changeset_in_a_region_reads_no_content() {
         assert_eq!(log.records_of(b"content/region/hr/info/1/"), 1);
         assert_eq!(log.records_of(b"content/region/pay/info/1/"), 1);
         assert_eq!(log.records_of(b"content/info/1/"), 0);
+    });
+}
+
+#[test]
+fn an_implementation_that_keeps_no_regions_has_none_and_refuses_every_one() {
+    run(async {
+        let repo = Repo::new().await;
+        let bare = Bare(&repo.engine);
+        let hr = id("hr");
+        let refused = Refusal::UnknownRegion { region: hr.clone() };
+        assert_eq!(bare.regions().await.unwrap(), RegionMap::new());
+        assert_eq!(bare.region(&hr).await.unwrap(), None);
+        assert_eq!(bare.region_access().await.unwrap(), RegionAccess::default());
+        let people = Region::new(hr.clone(), path("people"));
+        assert_eq!(refusal(bare.set_region(&people).await), refused);
+        assert_eq!(refusal(bare.remove_region(&hr).await), refused);
+        assert_eq!(
+            bare.region_log(None, None, 10).await.unwrap(),
+            RegionLogPage::default()
+        );
+        assert_eq!(
+            refusal(bare.region_log(Some(&hr), None, 0).await),
+            Refusal::ZeroLimit
+        );
+        assert_eq!(bare.withdrawn(&[]).await.unwrap(), None);
+        // The public namespace is that of the calls without one; a region's is refused.
+        let ids = bare
+            .put_contents_in(&Namespace::Public, vec![content(1)])
+            .await
+            .unwrap();
+        assert_eq!(
+            bare.has_contents_in(&Namespace::Public, &ids)
+                .await
+                .unwrap(),
+            [true]
+        );
+        assert_eq!(
+            bare.read_content_in(&Namespace::Public, ids[0])
+                .await
+                .unwrap(),
+            Some(content(1))
+        );
+        assert_eq!(
+            refusal(bare.put_contents_in(&region("hr"), vec![content(2)]).await),
+            refused
+        );
+        assert_eq!(
+            refusal(bare.has_contents_in(&region("hr"), &ids).await),
+            refused
+        );
+        assert_eq!(
+            refusal(bare.read_content_in(&region("hr"), ids[0]).await),
+            refused
+        );
+    });
+}
+
+/// The region `name` over the folder `name`, read by `count` users of `len` bytes each,
+/// every name its own.
+fn read_by(name: &str, count: usize, len: usize) -> Region {
+    let users = (0..count).map(|n| {
+        let user = format!("{name}-{n}-");
+        format!("{user:x<len$}")
+    });
+    Region::new(id(name), path(name)).reading(users)
+}
+
+#[test]
+fn the_regions_are_kept_up_to_the_largest_value_and_refused_past_it() {
+    run(async {
+        let repo = Repo::new().await;
+        let engine = &repo.engine;
+        let max = urd_meta::Limits::default().max_value_len;
+        // Four regions of about a quarter of a megabyte each: each change logged fits too.
+        for name in ["r0", "r1", "r2", "r3"] {
+            engine.set_region(&read_by(name, 950, 250)).await.unwrap();
+        }
+        let before = engine.regions().await.unwrap();
+        let len = |region: &Region| encode_regions(&before.clone().with(region.clone())).len();
+        // A fifth that makes them exactly as large as a value may be: as many users as fit,
+        // then names made longer, each byte of a name a byte of the value.
+        let mut count = (max - len(&read_by("r4", 0, 250))) / 252;
+        while len(&read_by("r4", count, 250)) > max {
+            count -= 1;
+        }
+        while len(&read_by("r4", count + 1, 250)) <= max {
+            count += 1;
+        }
+        let mut users: Vec<String> = read_by("r4", count, 250).readers.into_iter().collect();
+        let region_of =
+            |users: &[String]| Region::new(id("r4"), path("r4")).reading(users.iter().cloned());
+        for at in 0..users.len() {
+            let short = max - len(&region_of(&users));
+            if short == 0 {
+                break;
+            }
+            let room = urd_engine::MAX_USER_LEN - users[at].len();
+            users[at].extend(std::iter::repeat_n('x', short.min(room)));
+        }
+        let last = region_of(&users);
+        assert_eq!(len(&last), max);
+        engine.set_region(&last).await.unwrap();
+        assert_eq!(engine.region(&id("r4")).await.unwrap(), Some(last.clone()));
+
+        // One more user, of a byte: too large, and nothing changes.
+        let past = last.clone().reading(["a"]);
+        let refused = refusal(engine.set_region(&past).await);
+        assert_eq!(
+            refused,
+            Refusal::Region {
+                region: id("r4"),
+                why: RegionRefusal::TooLarge { len: max + 2, max }
+            }
+        );
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "region r4: the regions would take {} bytes, more than {max}",
+                max + 2
+            )
+        );
+        assert_eq!(engine.region(&id("r4")).await.unwrap(), Some(last));
     });
 }

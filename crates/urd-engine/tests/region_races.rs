@@ -1,6 +1,6 @@
 //! A region set while changesets are made known, through two engines over the same stores:
 //! no lock, and never a region active over a folder that a known changeset has files in
-//! with its contents outside the region.
+//! with its contents outside the region; nor a changeset left unknown by a region elsewhere.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
@@ -154,6 +154,39 @@ fn a_changeset_whose_index_lost_the_race_to_a_region_is_checked_again_against_it
             plain.make_ref(&RefName::new("leak").unwrap(), raced, rules).await,
             Err(Error::Refused(Refusal::UnknownChangeset(id))) if id == raced
         ));
+    });
+}
+
+#[test]
+fn a_changeset_stored_without_its_index_entry_is_known_once_checked_against_the_regions() {
+    run(async {
+        let (plain, objects, meta, first, version) = repository().await;
+        let (paused, reached, go) = Paused::on(meta, b"idx/cs/");
+        let creator = Engine::open(Clock::new(), objects, paused).await.unwrap();
+        plain
+            .put_contents_in(&Namespace::Public, vec![content(2)])
+            .await
+            .unwrap();
+        let (bytes, stored) = of_file(&[first], "people/ada.txt", 2);
+
+        // The creation stops before the index entry: the changeset is stored, unknown.
+        let ws = default_ws();
+        let creation = creator.create_changesets(&ws, vec![bytes], version);
+        tokio::select! {
+            created = creation => panic!("made known through a paused store: {created:?}"),
+            told = reached => told.unwrap(),
+        }
+        drop(go);
+        let rules = RefRules::default();
+        let name = RefName::new("kept").unwrap();
+        // Meanwhile a folder it has no file in becomes a region.
+        let wiki = Region::new(RegionId::new("wiki").unwrap(), path("wiki"));
+        plain.set_region(&wiki).await.unwrap();
+
+        // Named, it is checked against the regions as they are now: its contents are where
+        // they want them, and it is known.
+        plain.make_ref(&name, stored, rules).await.unwrap();
+        assert_eq!(plain.reference(&name).await.unwrap().unwrap().head, stored);
     });
 }
 

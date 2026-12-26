@@ -225,6 +225,48 @@ impl<B: ObjectBackend> ObjectBackend for InFlight<B> {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>> + Send {
         self.inner.record(key)
     }
+
+    async fn put_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        in_flight(&self.counts, async {
+            self.inner.put_in(ns, ty, id, bytes).await
+        })
+        .await
+    }
+
+    fn get_in(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+    ) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
+        self.inner.get_in(ns, id)
+    }
+
+    fn has_in(
+        &self,
+        ns: &Namespace,
+        id: Hash,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        self.inner.has_in(ns, id)
+    }
+
+    fn regions_held(
+        &self,
+    ) -> impl Future<Output = Result<Vec<urd_store::RegionId>, StoreError>> + Send {
+        self.inner.regions_held()
+    }
+
+    fn drop_region(
+        &self,
+        region: &urd_store::RegionId,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        self.inner.drop_region(region)
+    }
 }
 
 /// How a call of a [`FaultyMeta`] fails.

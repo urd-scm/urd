@@ -1,24 +1,28 @@
 //! The record of the regions and who reads and writes them: set, listed, shown, logged and
 //! removed; refused over a folder with files in history; a checked engine reading and
 //! writing only where its user may; and a removal that copies the region's contents where
-//! its files fall, finished when it stopped half way.
+//! its files fall, but those of the regions inside it, a batch at a time, finished when it
+//! stopped half way.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
 mod common;
 
+use common::stores::InFlight;
 use common::{
-    EPOCH_MILLIS, MemEngine, Repo, changes, changeset, content, default_ws, encoded, path, refusal,
-    refused, run, write,
+    Clock, EPOCH_MILLIS, MemEngine, Repo, changes, changeset, content, default_ws, encoded, path,
+    refusal, refused, run, write,
 };
 use urd_engine::state::{
-    REGION_LOG_PREFIX, REGIONS_KEY, decode_regions, encode_region_change, encode_regions,
+    REGION_LOG_PREFIX, REGIONS_KEY, decode_region_change, decode_regions, encode_region_change,
+    encode_regions,
 };
 use urd_engine::{
-    ChangesetRefusal, Refusal, Region, RegionChange, RegionMap, RegionRefusal, RegionState, RepoApi,
+    ChangesetRefusal, Engine, Refusal, Region, RegionChange, RegionMap, RegionRefusal, RegionState,
+    RepoApi,
 };
-use urd_meta::{MetaBackend, Txn, Write};
-use urd_store::{Namespace, ObjectBackend, RegionId};
+use urd_meta::{MemMeta, MetaBackend, Txn, Write};
+use urd_store::{MemObjects, Namespace, ObjectBackend, RegionId};
 use urd_types::changeset::FileChange;
 use urd_types::id::{ChangesetId, ContentId};
 
@@ -603,6 +607,129 @@ fn removing_a_region_copies_its_contents_where_its_files_fall() {
 }
 
 #[test]
+fn removing_a_region_copies_its_files_but_those_of_a_region_inside_it_wherever_a_directory_is() {
+    run(async {
+        let repo = Repo::new().await;
+        let engine = &repo.engine;
+        // `inner` over `people/b/pay`: of the same directory at `people/a` and `people/b`,
+        // the file `pay/f` is in `hr` at the first, in `inner` at the second.
+        let inner = Region::new(id("inner"), path("people/b/pay"));
+        engine.set_region(&hr()).await.unwrap();
+        engine.set_region(&inner).await.unwrap();
+        let (first, _) = commit(
+            engine,
+            &[],
+            &[
+                ("people/a/g", 2),
+                ("people/a/pay/f", 1),
+                ("people/b/g", 2),
+                ("people/b/pay/f", 1),
+                ("people/h", 3),
+            ],
+            1,
+        )
+        .await;
+        let a = engine.entry(first, &path("people/a")).await.unwrap();
+        let b = engine.entry(first, &path("people/b")).await.unwrap();
+        assert_eq!(a, b, "one directory at both paths");
+        let ids = |ns: &[u64]| {
+            ns.iter()
+                .map(|&n| ContentId::of(&content(n)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            engine.has_contents(&ids(&[1, 2, 3])).await.unwrap(),
+            [false; 3]
+        );
+
+        // The directory is walked at each path: `people/a/pay/f` is public now.
+        engine.remove_region(&id("hr")).await.unwrap();
+        assert_eq!(
+            engine.has_contents(&ids(&[1, 2, 3])).await.unwrap(),
+            [true; 3]
+        );
+        assert_eq!(
+            engine
+                .has_contents_in(&ns("inner"), &ids(&[1]))
+                .await
+                .unwrap(),
+            [true]
+        );
+        assert_eq!(
+            engine.regions().await.unwrap(),
+            RegionMap::new().with(inner)
+        );
+    });
+}
+
+/// An engine over a store that counts the puts in flight at once, with `hr`, at a changeset
+/// whose files in `people` hold `contents`, put in `hr`.
+async fn removable(
+    contents: Vec<Vec<u8>>,
+) -> (
+    Engine<Clock, InFlight<MemObjects>, MemMeta>,
+    InFlight<MemObjects>,
+) {
+    let objects = InFlight::new(MemObjects::new());
+    let (engine, _) = Engine::init(Clock::new(), objects.clone(), MemMeta::new())
+        .await
+        .unwrap();
+    engine.set_region(&hr()).await.unwrap();
+    for bytes in &contents {
+        engine
+            .put_contents_in(&ns("hr"), vec![bytes.clone()])
+            .await
+            .unwrap();
+    }
+    let files: Vec<(String, FileChange)> = contents
+        .iter()
+        .enumerate()
+        .map(|(n, bytes)| (format!("people/f{n}"), write(bytes)))
+        .collect();
+    let made = changeset(
+        &[],
+        changes(
+            files
+                .iter()
+                .map(|(file, change)| (file.as_str(), change.clone())),
+        ),
+        EPOCH_MILLIS,
+    );
+    let (bytes, _) = encoded(&made);
+    engine
+        .create_changesets(&default_ws(), vec![bytes], 1)
+        .await
+        .unwrap();
+    objects.take_most();
+    (engine, objects)
+}
+
+#[test]
+fn a_removal_puts_what_it_copies_256_contents_or_8_mib_at_a_time() {
+    run(async {
+        // Small contents: 256 in a put, then the rest.
+        let (engine, objects) = removable((0..300).map(content).collect()).await;
+        engine.remove_region(&id("hr")).await.unwrap();
+        assert_eq!(objects.take_most(), 256);
+        assert_eq!(
+            engine
+                .has_contents(&[ContentId::of(&content(299))])
+                .await
+                .unwrap(),
+            [true]
+        );
+
+        // Large ones: those that reach 8 MiB in a put, then the rest.
+        let large: Vec<Vec<u8>> = (0..4).map(|n| vec![n; 3 << 20]).collect();
+        let (engine, objects) = removable(large.clone()).await;
+        engine.remove_region(&id("hr")).await.unwrap();
+        assert_eq!(objects.take_most(), 3);
+        let ids: Vec<ContentId> = large.iter().map(|bytes| ContentId::of(bytes)).collect();
+        assert_eq!(engine.has_contents(&ids).await.unwrap(), [true; 4]);
+    });
+}
+
+#[test]
 fn a_removal_stopped_after_its_record_is_finished_when_the_repository_opens() {
     run(async {
         let repo = Repo::new().await;
@@ -679,4 +806,78 @@ fn the_record_decodes_only_as_it_is_written() {
     assert!(decode_regions(REGIONS_KEY, &encode_regions(&unnormal)).is_err());
     // Nor is an empty list of regions.
     assert!(decode_regions(REGIONS_KEY, &[0xa1, 0x00, 0x80]).is_err());
+}
+
+#[test]
+fn the_record_holds_no_regions_out_of_order_two_over_one_folder_or_an_empty_list_of_users() {
+    // The bytes of each region in a record of it alone, after the map's key and the list's
+    // length.
+    let alone = |region: Region| encode_regions(&RegionMap::new().with(region))[3..].to_vec();
+    let record = |regions: &[Vec<u8>]| {
+        let mut bytes = vec![0xa1, 0x00, 0x80 + u8::try_from(regions.len()).unwrap()];
+        for region in regions {
+            bytes.extend_from_slice(region);
+        }
+        bytes
+    };
+    let (a, b) = (id("a"), id("b"));
+    let in_order = record(&[
+        alone(Region::new(a.clone(), path("x"))),
+        alone(Region::new(b.clone(), path("y"))),
+    ]);
+    assert!(decode_regions(REGIONS_KEY, &in_order).is_ok());
+    for wrong in [
+        // Out of the order of their ids.
+        record(&[
+            alone(Region::new(b.clone(), path("y"))),
+            alone(Region::new(a.clone(), path("x"))),
+        ]),
+        // Two over one folder.
+        record(&[
+            alone(Region::new(a.clone(), path("x"))),
+            alone(Region::new(b.clone(), path("x"))),
+        ]),
+    ] {
+        assert!(decode_regions(REGIONS_KEY, &wrong).is_err(), "{wrong:x?}");
+    }
+    // `{0: "a", 1: "x"}`, then with readers, `2: []`: never written so.
+    let plain = [0xa2, 0x00, 0x61, b'a', 0x01, 0x61, b'x'];
+    assert_eq!(alone(Region::new(a.clone(), path("x"))), plain);
+    let mut empty = vec![0xa3];
+    empty.extend_from_slice(&plain[1..]);
+    empty.extend_from_slice(&[0x02, 0x80]);
+    assert!(decode_regions(REGIONS_KEY, &record(&[plain.to_vec()])).is_ok());
+    assert!(decode_regions(REGIONS_KEY, &record(&[empty])).is_err());
+}
+
+#[test]
+fn a_change_of_the_log_holds_a_region_of_its_own_id() {
+    let change = |before: Option<Region>, after: Option<Region>| RegionChange {
+        sequence: 0,
+        millis: EPOCH_MILLIS,
+        by: None,
+        region: id("hr"),
+        before,
+        after,
+    };
+    let decoded = |change: &RegionChange| {
+        decode_region_change(REGION_LOG_PREFIX, 0, &encode_region_change(change))
+    };
+    for good in [
+        change(None, Some(hr().normalized())),
+        change(Some(hr().normalized()), None),
+        change(Some(hr().normalized()), Some(hr().normalized())),
+    ] {
+        assert_eq!(decoded(&good).unwrap(), good);
+    }
+    let other = pay().normalized();
+    for wrong in [
+        change(None, None),
+        change(Some(other.clone()), None),
+        change(None, Some(other.clone())),
+        change(Some(other.clone()), Some(hr().normalized())),
+        change(Some(hr().normalized()), Some(other)),
+    ] {
+        assert!(decoded(&wrong).is_err(), "{wrong:?}");
+    }
 }
