@@ -2646,6 +2646,7 @@ dependencies = [
  "urd-store",
  "urd-types",
  "urd-vfs",
+ "urd-wc",
 ]
 
 [[package]]

@@ -45,6 +45,8 @@ serde_json.workspace = true
 urd-fuse = { path = "../urd-fuse" }
 urd-meta.workspace = true
 urd-vfs = { path = "../urd-vfs" }
+# The changeset of a working copy's changes, built as a materialized working copy builds it.
+urd-wc = { path = "../urd-wc" }
 
 [dev-dependencies]
 # The router of a server in the tests.

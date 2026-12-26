@@ -26,6 +26,13 @@ service Workspaces {
   rpc Status(StatusRequest) returns (StatusResponse);
   // Every working copy of the daemon, mounted or not.
   rpc List(ListRequest) returns (ListResponse);
+  // Records the changes of a working copy, or those of some paths, as a changeset on the
+  // server, made as a materialized working copy makes it, then moves the working copy
+  // onto it: the changes committed are changes no more.
+  rpc Commit(CommitRequest) returns (CommitResponse);
+  // Moves a working copy to another changeset, merging its changes into it: what it
+  // follows may change too.
+  rpc Move(MoveRequest) returns (MoveResponse);
 }
 
 // A working copy of the daemon.
@@ -48,6 +55,9 @@ message Workspace {
   string error = 8;
   // The folders it leaves out, those of the regions its user doesn't read.
   repeated string hidden = 9;
+  // The version of what it follows at its changeset, as the server gave it: for a ref,
+  // how many times its changeset moved.
+  uint64 version = 10;
 }
 
 message MountRequest {
@@ -67,6 +77,8 @@ message MountRequest {
   repeated string hidden = 7;
   // The regions whose contents the user reads, by id.
   repeated string regions = 8;
+  // The version of what it follows at the changeset, as the server gave it: 0 for a ref.
+  uint64 version = 9;
 }
 
 message MountResponse {
@@ -139,4 +151,126 @@ message ListRequest {}
 
 message ListResponse {
   repeated Workspace workspaces = 1;
+}
+
+message CommitRequest {
+  // The working copy's id.
+  string workspace = 1;
+  // The changeset's message.
+  string message = 2;
+  // Its author.
+  string author_name = 3;
+  string author_email = 4;
+  // When it was written: milliseconds since the Unix epoch, UTC.
+  int64 millis = 5;
+  // The offset of the time zone it was written in from UTC, in minutes.
+  sint32 offset_minutes = 6;
+  // The logical change it is a version of: 16 bytes.
+  bytes change_id = 7;
+  // The paths whose changes it records, a file's or a folder's, from the top: every
+  // change if none.
+  repeated string paths = 8;
+}
+
+// Why a call changed nothing, where the daemon refused before the server was asked.
+enum Refusal {
+  REFUSAL_UNSPECIFIED = 0;
+  // No change to commit, at the paths asked.
+  REFUSAL_NOTHING_TO_COMMIT = 1;
+  // A file changed between the status and its read: worth a second call.
+  REFUSAL_CHANGED_DURING_READ = 2;
+  // A change in a region the user doesn't write, or doesn't read.
+  REFUSAL_DENIED = 3;
+  // The working copy moved since the call was asked: worth a second call.
+  REFUSAL_MOVED = 4;
+}
+
+message Refused {
+  Refusal refusal = 1;
+  // What refused, for a person.
+  string message = 2;
+  // The path it is about, if any.
+  string path = 3;
+  // The region it is about, if any.
+  string region = 4;
+}
+
+message CommitResponse {
+  // The changeset made, 32 bytes; empty if the commit was refused.
+  bytes changeset = 1;
+  // Its parents.
+  repeated bytes parents = 2;
+  // The files it added, modified and removed.
+  uint64 added = 3;
+  uint64 modified = 4;
+  uint64 removed = 5;
+  // Why the daemon refused it, if it did: nothing was sent.
+  Refused refused = 6;
+  // What went wrong after the changeset was made, for a person: as a ref that could
+  // not be moved forward to it.
+  repeated string warnings = 7;
+  // The working copy, once on it.
+  Workspace workspace = 8;
+}
+
+message MoveRequest {
+  // The working copy's id.
+  string workspace = 1;
+  // The changeset it is expected on: the move is refused if it is on another.
+  bytes from = 2;
+  // The changeset to move to: 32 bytes.
+  bytes changeset = 3;
+  // Its root tree: 32 bytes.
+  bytes root_tree = 4;
+  // The version of what it follows there.
+  uint64 version = 5;
+  // What it follows there; empty for what it follows now.
+  string follows = 6;
+}
+
+// Why a path could not be merged.
+enum ConflictKind {
+  CONFLICT_KIND_UNSPECIFIED = 0;
+  // Lines changed both ways: the file holds the merge with markers.
+  CONFLICT_KIND_MARKERS = 1;
+  // A side is not text: the working copy keeps its own.
+  CONFLICT_KIND_BINARY = 2;
+  // A side is too large to merge: the working copy keeps its own.
+  CONFLICT_KIND_TOO_LARGE = 3;
+  // The kind of file changed both ways.
+  CONFLICT_KIND_KIND = 4;
+  // A link changed on a side.
+  CONFLICT_KIND_LINK = 5;
+  // Removed in the working copy, changed in the other.
+  CONFLICT_KIND_REMOVED_LOCALLY = 6;
+  // Changed in the working copy, removed in the other.
+  CONFLICT_KIND_REMOVED_IN_OTHER = 7;
+  // A file in the working copy where the other has a folder.
+  CONFLICT_KIND_LOCAL_FILE_OTHER_DIR = 8;
+  // A folder with changes in the working copy where the other has a file.
+  CONFLICT_KIND_LOCAL_DIR_OTHER_FILE = 9;
+}
+
+// A path a move could not merge, with its three sides: a side without a file there has
+// none.
+message Conflict {
+  string path = 1;
+  ConflictKind kind = 2;
+  // The file of the changeset it moved from.
+  FileState base = 3;
+  // The working copy's.
+  FileState local = 4;
+  // The file of the changeset it moved to.
+  FileState other = 5;
+}
+
+message MoveResponse {
+  // The working copy, once moved.
+  Workspace workspace = 1;
+  // The files whose changes were merged with the other side's cleanly.
+  repeated string merged = 2;
+  // The paths that could not be merged.
+  repeated Conflict conflicts = 3;
+  // Why the daemon refused the move, if it did: nothing moved.
+  Refused refused = 4;
 }
