@@ -910,7 +910,7 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
     /// the block's token is the job's, the names on the disk that `ignoring` does not leave
     /// out are the block's, the cache vouches for every file of the block and its kind is
     /// the one the base gives, every subdirectory of the block is a directory, and the
-    /// ignore files, read as `ignores`, hold what the block recorded.
+    /// ignore files, read as `ignores`, can be applied and hold what the block recorded.
     fn level_again(
         &self,
         job: &DirJob,
@@ -919,7 +919,9 @@ impl<E: Env, B: BaseTree, F: Filter> Scan<'_, E, B, F> {
         ignores: &[IgnoreRead],
     ) -> Option<Level> {
         let (old, token) = (self.old?, job.token?);
-        if !job.in_base {
+        // An ignore file that can't be applied is a problem, which only a directory judged
+        // entry by entry reports, whether the file is left out or not.
+        if !job.in_base || ignores.iter().any(|read| read.problem.is_some()) {
             return None;
         }
         let block = old.block(job.dir.as_ref())?;
@@ -1775,7 +1777,7 @@ fn holds(read: &IgnoreRead, entry: &Entry, base: FileKind) -> bool {
     let Found::Read(reading) = &read.found else {
         return false;
     };
-    if read.problem.is_some() || reading.link || reading.stat != entry.stat() {
+    if reading.link || reading.stat != entry.stat() {
         return false;
     }
     // As if links were made, whatever the options: an ignore file applies as a regular
