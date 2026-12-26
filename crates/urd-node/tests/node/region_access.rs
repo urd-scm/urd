@@ -1,22 +1,27 @@
 //! The people of a region through the daemon: what it holds of a region goes only to a
-//! token the server lately let read that region, never to one it only let write there; the
-//! calls on regions are relayed; and a cache of the layout before caches were kept per
-//! repository is removed when the daemon opens, the caches beside it kept.
+//! token the server lately let read that region, never to one it only let write there, and
+//! to one the server answers an expansion of the region as soon as the answer starts, until
+//! the server refuses it one; the calls on regions are relayed; and a cache of the layout
+//! before caches were kept per repository is removed when the daemon opens, the caches
+//! beside it kept.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use urd_auth::{Grant, Op, Repos, RootKey, Token, Verifier};
-use urd_engine::{Engine, Error, Refusal, Region, RepoApi};
+use tokio::sync::Notify;
+use urd_auth::{Grant, Op, Repos, Revoked, RootKey, Token, Verifier};
+use urd_engine::{Engine, Error, Refusal, Region, RepoApi, WorkspaceName};
 use urd_env::{Env, Fs as _, RealEnv};
 use urd_meta::MemMeta;
 use urd_rpc::{Guard, ObjectStore, ObjectsError, Part, RemoteClient, Resolve, ServiceOptions};
-use urd_store::{MemObjects, Namespace, RegionId};
+use urd_store::{MemObjects, Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored};
 use urd_types::Hash;
-use urd_types::id::ContentId;
+use urd_types::id::{ContentId, TreeId};
+use urd_types::object::ObjectType;
 
 use crate::common::{Daemon, options};
-use crate::rpc::{MemEngine, Scratch, Server, content, path, run};
+use crate::rpc::{MemEngine, Scratch, Server, changeset, content, encoded, path, run, write};
 
 fn hr() -> Namespace {
     Namespace::Region(RegionId::new("hr").unwrap())
@@ -33,7 +38,7 @@ fn people(readers: &[&str], writers: &[&str]) -> Region {
 /// their access to its regions, as the server's daemon serves it.
 struct Acting {
     engine: Arc<MemEngine<RealEnv>>,
-    objects: MemObjects,
+    objects: Budgeted,
 }
 
 impl Resolve for Acting {
@@ -56,12 +61,111 @@ impl Resolve for Acting {
     }
 }
 
+/// A store in memory whose reads of objects are counted against a budget, if it has one:
+/// past it, they wait until it is raised.
+#[derive(Clone)]
+struct Budgeted {
+    inner: MemObjects,
+    budget: Arc<Budget>,
+}
+
+/// How many reads of objects may go on: `None` for any.
+#[derive(Default)]
+struct Budget {
+    left: Mutex<Option<usize>>,
+    raised: Notify,
+}
+
+impl Budget {
+    /// Lets `left` reads more go on, any for `None`.
+    fn set(&self, left: Option<usize>) {
+        *self.left.lock().unwrap() = left;
+        self.raised.notify_waiters();
+    }
+
+    /// Waits until a read may go on, and counts it.
+    async fn pass(&self) {
+        loop {
+            let raised = self.raised.notified();
+            {
+                let mut left = self.left.lock().unwrap();
+                match *left {
+                    None => return,
+                    Some(0) => {}
+                    Some(n) => {
+                        *left = Some(n - 1);
+                        return;
+                    }
+                }
+            }
+            raised.await;
+        }
+    }
+}
+
+impl ObjectBackend for Budgeted {
+    async fn put(&self, ty: ObjectType, id: Hash, bytes: Vec<u8>) -> Result<Put, StoreError> {
+        self.inner.put(ty, id, bytes).await
+    }
+
+    async fn get(&self, id: Hash) -> Result<Option<Stored>, StoreError> {
+        self.budget.pass().await;
+        self.inner.get(id).await
+    }
+
+    async fn frame(&self, id: Hash) -> Result<Option<Vec<u8>>, StoreError> {
+        self.budget.pass().await;
+        self.inner.frame(id).await
+    }
+
+    async fn has(&self, id: Hash) -> Result<bool, StoreError> {
+        self.inner.has(id).await
+    }
+
+    async fn set_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<SetOnce, StoreError> {
+        self.inner.set_record(key, value).await
+    }
+
+    async fn record(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.record(key).await
+    }
+
+    async fn put_in(
+        &self,
+        ns: &Namespace,
+        ty: ObjectType,
+        id: Hash,
+        bytes: Vec<u8>,
+    ) -> Result<Put, StoreError> {
+        self.inner.put_in(ns, ty, id, bytes).await
+    }
+
+    async fn get_in(&self, ns: &Namespace, id: Hash) -> Result<Option<Stored>, StoreError> {
+        self.budget.pass().await;
+        self.inner.get_in(ns, id).await
+    }
+
+    async fn has_in(&self, ns: &Namespace, id: Hash) -> Result<bool, StoreError> {
+        self.inner.has_in(ns, id).await
+    }
+
+    async fn regions_held(&self) -> Result<Vec<RegionId>, StoreError> {
+        self.inner.regions_held().await
+    }
+
+    async fn drop_region(&self, region: &RegionId) -> Result<(), StoreError> {
+        self.inner.drop_region(region).await
+    }
+}
+
 /// A server of `mono`, with the region `hr` read by ada and written by grace, that checks
 /// the tokens of its key; and a daemon in front of it.
 struct Served {
     env: RealEnv,
     key: RootKey,
+    verifier: Arc<Verifier>,
     engine: Arc<MemEngine<RealEnv>>,
+    budget: Arc<Budget>,
     server: Server,
     daemon: Daemon<RealEnv>,
     _scratch: Scratch,
@@ -73,6 +177,7 @@ impl Served {
         let key = RootKey::generate(&env).unwrap();
         let verifier = Arc::new(Verifier::new(key.public()));
         let objects = MemObjects::new();
+        let budget = Arc::new(Budget::default());
         let (engine, _) = Engine::init(env.clone(), objects.clone(), MemMeta::new())
             .await
             .unwrap();
@@ -87,7 +192,10 @@ impl Served {
         )));
         let acting = Acting {
             engine: Arc::clone(&engine),
-            objects,
+            objects: Budgeted {
+                inner: objects,
+                budget: Arc::clone(&budget),
+            },
         };
         let server = Server::with_router(&env, urd_rpc::router_with(acting, &guarded)).await;
         let scratch = Scratch::new();
@@ -95,7 +203,9 @@ impl Served {
         Self {
             env,
             key,
+            verifier,
             engine,
+            budget,
             server,
             daemon,
             _scratch: scratch,
@@ -339,5 +449,141 @@ fn a_cache_of_the_old_layout_is_removed_when_the_daemon_opens_and_the_others_kep
         }
         assert!(fs.metadata(&repo.join(urd_local::FORMAT_FILE)).is_ok());
         assert!(fs.metadata(&repo.join(urd_local::OBJECTS_DIR)).is_ok());
+    });
+}
+
+fn hr_id() -> RegionId {
+    RegionId::new("hr").unwrap()
+}
+
+/// Makes in `mono` a changeset of `README`, public, and of `people/a.txt`, `people/b.txt`
+/// and `people/c.txt`, in `hr`: the root tree of its files, and the ids of the three in
+/// `hr`.
+async fn people_tree(served: &Served) -> (TreeId, Vec<Hash>) {
+    let engine = &served.engine;
+    engine.put_contents(vec![content(20)]).await.unwrap();
+    let mut changes = BTreeMap::from([(path("README"), write(&content(20)))]);
+    let mut secrets = Vec::new();
+    for (n, file) in [
+        (21, "people/a.txt"),
+        (22, "people/b.txt"),
+        (23, "people/c.txt"),
+    ] {
+        let bytes = content(n);
+        engine
+            .put_contents_in(&hr(), vec![bytes.clone()])
+            .await
+            .unwrap();
+        changes.insert(path(file), write(&bytes));
+        secrets.push(ContentId::of(&bytes).hash());
+    }
+    let (bytes, head) = encoded(&changeset(&[], changes, 1_767_225_600_000));
+    let workspace = WorkspaceName::default_workspace();
+    let version = engine
+        .workspace(&workspace)
+        .await
+        .unwrap()
+        .map_or(0, |workspace| workspace.version);
+    engine
+        .create_changesets(&workspace, vec![bytes], version)
+        .await
+        .unwrap();
+    (engine.root_tree(head).await.unwrap(), secrets)
+}
+
+#[test]
+fn a_reader_the_server_no_longer_lets_expand_a_region_is_trusted_there_no_more() {
+    run(async {
+        let served = Served::start().await;
+        let (root, secrets) = people_tree(&served).await;
+        // Ada reads a content of the region: the daemon holds it, and trusts her there.
+        let ada = served.client("ada", Op::Read);
+        assert_eq!(
+            got(ada.objects().get_in(&hr(), &secrets[..1]).await)
+                .await
+                .unwrap(),
+            secrets[..1]
+        );
+        // She is no longer of the region: the server refuses her an expansion that lists
+        // it, and the daemon hears that refusal.
+        served
+            .engine
+            .set_region(&people(&[], &["grace"]))
+            .await
+            .unwrap();
+        let expanded = ada
+            .objects()
+            .expand_in(root, None, Some(1 << 20), &[hr_id()])
+            .await;
+        assert!(matches!(
+            refused(got(expanded).await),
+            Refusal::NotReader { .. }
+        ));
+        // So what the daemon holds of the region is refused her, as the server refuses it.
+        assert!(matches!(
+            refused(got(ada.objects().get_in(&hr(), &secrets[..1]).await).await),
+            Refusal::NotReader { .. }
+        ));
+        served.stop().await;
+    });
+}
+
+#[test]
+fn a_token_is_trusted_in_a_region_once_the_server_s_answer_to_an_expansion_of_it_starts() {
+    run(async {
+        let served = Served::start().await;
+        let (root, secrets) = people_tree(&served).await;
+        served
+            .engine
+            .set_region(&people(&["ada", "bob"], &["grace"]))
+            .await
+            .unwrap();
+        // Bob reads a content of the region: the daemon holds it.
+        let bob = served.client("bob", Op::Read);
+        got(bob.objects().get_in(&hr(), &secrets[..1]).await)
+            .await
+            .unwrap();
+        // Ada, never trusted in the region, expands the tree with it. The server reads the
+        // public objects (the root, `README`, `people`) and the first content of the
+        // region, then waits: the public part of the answer is sent, the rest is not.
+        served.budget.set(Some(4));
+        let token = served.token("ada", Op::Read);
+        let ada = served
+            .daemon
+            .client(&served.server.url("mono"))
+            .with_token(&token);
+        let mut answer = ada
+            .objects()
+            .expand_in(root, None, Some(1 << 20), &[hr_id()])
+            .await
+            .unwrap();
+        let first = answer.next().await.unwrap().unwrap();
+        assert_eq!(
+            (first.namespace.clone(), first.objects.len()),
+            (Namespace::Public, 3)
+        );
+        // The answer started: the daemon trusts her token in the region, even revoked on the
+        // server since, and serves her what it holds there without asking the server.
+        served
+            .verifier
+            .revoke(Revoked::none().with(&token.ids().unwrap()[0]).unwrap());
+        assert_eq!(
+            got(ada.objects().get_in(&hr(), &secrets[..1]).await)
+                .await
+                .unwrap(),
+            secrets[..1]
+        );
+        // And the expansion goes on to its end.
+        served.budget.set(None);
+        let mut contents = Vec::new();
+        while let Some(part) = answer.next().await.unwrap() {
+            assert_eq!(part.namespace, hr());
+            contents.extend(part.objects.iter().map(|object| object.id));
+        }
+        contents.sort();
+        let mut expected = secrets.clone();
+        expected.sort();
+        assert_eq!(contents, expected);
+        served.stop().await;
     });
 }
