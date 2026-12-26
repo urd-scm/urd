@@ -323,6 +323,14 @@ fn past_the_limit_the_cache_used_least_lately_is_evicted_and_the_other_serves() 
         // Room for either, not for both.
         let limit = a_bytes + b_bytes - a_bytes.min(b_bytes) / 2;
         let env = &two.env;
+        // The folders of both caches are there, empty, as the daemon starts: each pass
+        // before the eviction counts two caches, so the first to say one is the pass that
+        // evicted `a`. Else the pass at the start could find the folder of `a` as its cache
+        // is made, empty, and say so until the pass that evicts it ends, after its folder
+        // is gone.
+        for name in ["a", "b"] {
+            env.fs().create_dir_all(&two.cache(&dir, name)).unwrap();
+        }
 
         let daemon = Daemon::start(env, &dir, options().with_cache_limit(limit)).await;
         assert_eq!(daemon.view.cache_limit(), limit);
