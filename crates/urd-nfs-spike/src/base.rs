@@ -366,6 +366,8 @@ pub fn load(spec: &str, repo: &Path) -> io::Result<Items> {
         Ok(generated(true))
     } else if spec == "gen-small" {
         Ok(generated(false))
+    } else if spec == "gen-small-next" {
+        Ok(generated_next(generated(false)))
     } else if spec == "gen-next" {
         Ok(generated_next(generated(true)))
     } else if let Some(rev) = spec.strip_prefix("git:") {

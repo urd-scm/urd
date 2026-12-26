@@ -95,3 +95,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # An exploratory comparison, not for merging: the core served over NFSv3 by two layers,
+  # mounted by the kernel's client, beside the FUSE mount and the disk.
+  nfs-spike:
+    name: nfs spike (real mounts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The repository's own history is one of the trees served.
+          fetch-depth: 300
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nfs-common and fuse3
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3
+      - name: Build
+        run: cargo build --release -p urd-nfs-spike
+      - name: Checks at the protocol level
+        run: cargo test --release -p urd-nfs-spike --test protocol -- --nocapture --test-threads 1
+      - name: Real mounts, checks and measurements
+        run: bash crates/urd-nfs-spike/mounts.sh

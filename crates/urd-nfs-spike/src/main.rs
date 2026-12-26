@@ -70,6 +70,11 @@ fn main() {
         "bench" => bench(&opts),
         "proto" => proto(&opts),
         "restart" => restart(&opts),
+        "ask" => ask(
+            Path::new(opts.get("control").unwrap_or("control")),
+            opts.opt("command").unwrap_or("stats"),
+        )
+        .map(|answer| println!("{answer}")),
         other => Err(io::Error::other(format!("no command {other}"))),
     };
     if let Err(error) = outcome {
@@ -1390,20 +1395,30 @@ fn percentiles(mut samples: Vec<f64>) -> (f64, f64, f64) {
     (at(0.5), at(0.99), mean)
 }
 
-fn timed(count: usize, mut call: impl FnMut() -> io::Result<()>) -> io::Result<(f64, f64, f64)> {
+/// Times `count` calls: p50, p99 and mean of all, and the p50 of the first and the last
+/// thousand (a cost that grows with the calls shows there).
+fn timed(count: usize, mut call: impl FnMut() -> io::Result<()>) -> io::Result<[f64; 5]> {
     let mut samples = Vec::with_capacity(count);
     for _ in 0..count {
         let start = Instant::now();
         call()?;
         samples.push(start.elapsed().as_secs_f64() * 1e6);
     }
-    Ok(percentiles(samples))
+    let window = samples.len().min(1000);
+    let first = percentiles(samples[..window].to_vec()).0;
+    let last = percentiles(samples[samples.len() - window..].to_vec()).0;
+    let (p50, p99, mean) = percentiles(samples);
+    Ok([p50, p99, mean, first, last])
 }
 
 fn proto(opts: &Opts) -> io::Result<()> {
     let addr = opts.get("addr")?.to_owned();
     let label = opts.opt("label").unwrap_or("");
     let count = opts.num("count", 20_000) as usize;
+    let only = opts
+        .opt("only")
+        .unwrap_or("null,getattr,lookup,access,read4k,readdirplus,parallel,big");
+    let wants = |name: &str| only.split(',').any(|w| w == name);
     let mut c = client::Client::connect(&addr)?;
     let top = c.mount()?;
     let (_, dir) = c.walk(&top, "top00/s000")?;
@@ -1413,30 +1428,46 @@ fn proto(opts: &Opts) -> io::Result<()> {
     // Warm: the folder listed, the file's content fetched.
     c.list(&dir, true, 65_536)?;
     c.read(&file, 0, 4096)?;
-    let results = [
-        ("null", timed(count, || c.null())?),
-        ("getattr", timed(count, || c.getattr(&file).map(|_| ()))?),
-        (
+    let mut results = Vec::new();
+    if wants("null") {
+        results.push(("null", timed(count, || c.null())?));
+    }
+    if wants("getattr") {
+        results.push(("getattr", timed(count, || c.getattr(&file).map(|_| ()))?));
+    }
+    if wants("lookup") {
+        results.push((
             "lookup",
             timed(count, || c.lookup(&dir, b"f0.txt").map(|_| ()))?,
-        ),
-        (
+        ));
+    }
+    if wants("access") {
+        results.push((
             "access",
             timed(count, || c.access(&file, 0x3f).map(|_| ()))?,
-        ),
-        (
+        ));
+    }
+    if wants("read4k") {
+        results.push((
             "read4k",
             timed(count, || c.read(&file, 0, 4096).map(|_| ()))?,
-        ),
-        (
+        ));
+    }
+    if wants("readdirplus") {
+        results.push((
             "readdirplus",
             timed(count / 4, || {
                 c.readdirplus(&dir, 0, 0, 65_536, 65_536).map(|_| ())
             })?,
-        ),
-    ];
-    for (name, (p50, p99, mean)) in results {
-        println!("proto {label} {name} p50_us={p50:.1} p99_us={p99:.1} mean_us={mean:.1}");
+        ));
+    }
+    for (name, [p50, p99, mean, first, last]) in results {
+        println!(
+            "proto {label} {name} p50_us={p50:.1} p99_us={p99:.1} mean_us={mean:.1} p50_first1k_us={first:.1} p50_last1k_us={last:.1}"
+        );
+    }
+    if !wants("parallel") {
+        return proto_big(&mut c, &top, label, wants("big"));
     }
     // Throughput: threads, a connection each, GETATTR in a loop.
     for threads in [1usize, 8] {
@@ -1465,8 +1496,15 @@ fn proto(opts: &Opts) -> io::Result<()> {
         let rate = (threads * per) as f64 / start.elapsed().as_secs_f64();
         println!("proto {label} getattr_parallel threads={threads} ops_per_s={rate:.0}");
     }
-    // A large read through the protocol: 64 MiB of the large file, 1 MiB at a time.
-    if let (0, Some(big)) = c.walk(&top, base::BIG)? {
+    proto_big(&mut c, &top, label, wants("big"))
+}
+
+/// A large read through the protocol: the large file, 1 MiB at a time.
+fn proto_big(c: &mut client::Client, top: &[u8], label: &str, wanted: bool) -> io::Result<()> {
+    if !wanted {
+        return Ok(());
+    }
+    if let (0, Some(big)) = c.walk(top, base::BIG)? {
         c.read(&big, 0, 1 << 20)?;
         for round in ["cold", "warm"] {
             let start = Instant::now();
