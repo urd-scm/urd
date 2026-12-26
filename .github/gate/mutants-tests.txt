@@ -4,4 +4,63 @@
 # slow where a package has many test programs, since each mutant builds them all.
 crates/urd-import/src/export.rs --lib --test=export_git --test=export_law --test=export_made --test=export_unusual --test=export_from
 crates/urd-import/src/export/* --lib --test=export_git --test=export_law --test=export_made --test=export_unusual --test=export_from
-crates/urd-cli/src/commands/export* --test=export_git --test=export --test=output
+# urd-env: the simulation and its tests are built only with the feature `sim`.
+crates/urd-env/* --features=sim
+# urd-cli: each file runs the test programs that together reach every line of it that any test
+# reaches, as a build with coverage measured them, picked for the most lines per minute of build,
+# and those written for what it does. The unit tests (--lib) run only where they reach the file.
+crates/urd-cli/src/access.rs --lib --test=remote
+crates/urd-cli/src/api.rs --lib --test=remote --test=workspaces
+crates/urd-cli/src/changeset.rs --lib --test=documents --test=remote
+crates/urd-cli/src/checkout.rs --lib --test=remote
+crates/urd-cli/src/cli.rs --test=documents --test=help_tree --test=import --test=import_verify --test=output --test=remote
+crates/urd-cli/src/commands/cat.rs --lib --test=documents --test=reading --test=remote
+crates/urd-cli/src/commands/clone.rs --test=remote
+crates/urd-cli/src/commands/commit.rs --lib --test=binary --test=commit --test=power --test=props --test=remote
+crates/urd-cli/src/commands/diff.rs --test=documents --test=model --test=parts --test=reading --test=remote
+crates/urd-cli/src/commands/export* --lib --test=export --test=export_git --test=remote
+crates/urd-cli/src/commands/help.rs --test=help_tree --test=output --test=refs
+crates/urd-cli/src/commands/import.rs --test=import --test=import_power
+crates/urd-cli/src/commands/import_stream.rs --test=import_stream
+crates/urd-cli/src/commands/init.rs --test=init
+crates/urd-cli/src/commands/log.rs --lib --test=documents --test=read_cost --test=reading --test=resolve
+crates/urd-cli/src/commands/login.rs --test=remote
+crates/urd-cli/src/commands/ls.rs --test=documents --test=model --test=reading --test=remote
+crates/urd-cli/src/commands/mod.rs --test=documents
+crates/urd-cli/src/commands/node.rs --test=remote
+crates/urd-cli/src/commands/promote.rs --test=remote --test=workspaces
+crates/urd-cli/src/commands/publish.rs --test=remote
+crates/urd-cli/src/commands/refs.rs --test=refs
+crates/urd-cli/src/commands/region.rs --test=remote
+crates/urd-cli/src/commands/remote.rs --test=remote
+crates/urd-cli/src/commands/show.rs --test=documents --test=model --test=reading
+crates/urd-cli/src/commands/status.rs --test=commit --test=nested --test=remote --test=status
+crates/urd-cli/src/commands/switch.rs --test=remote --test=workspaces
+crates/urd-cli/src/commands/sync.rs --test=remote --test=workspaces
+crates/urd-cli/src/commands/tags.rs --test=refs
+crates/urd-cli/src/commands/undo.rs --test=workspaces
+crates/urd-cli/src/commands/verify.rs --test=import_verify
+crates/urd-cli/src/commands/version.rs --test=binary --test=output
+crates/urd-cli/src/commands/ws.rs --lib --test=remote --test=workspaces
+crates/urd-cli/src/config.rs --test=config --test=remote --test=workspaces
+crates/urd-cli/src/context.rs --test=config --test=nested --test=remote
+crates/urd-cli/src/failure.rs --lib --test=codes --test=commit --test=config --test=documents --test=export --test=export_git --test=import_stream --test=import_verify --test=init --test=output --test=parts --test=remote --test=resolve --test=status --test=workspaces
+crates/urd-cli/src/follow.rs --test=remote
+crates/urd-cli/src/git.rs --lib --test=git_rules --test=init --test=remote
+crates/urd-cli/src/git/configuration.rs --lib --test=git_rules
+crates/urd-cli/src/lib.rs --lib --test=binary --test=export_git --test=import --test=import_stream --test=output --test=parts --test=refs --test=remote
+crates/urd-cli/src/main.rs --test=binary
+crates/urd-cli/src/materialize.rs --lib --test=remote --test=workspaces
+crates/urd-cli/src/names.rs --test=refs
+crates/urd-cli/src/node.rs --lib --test=remote
+crates/urd-cli/src/output.rs --lib --test=output --test=parts
+crates/urd-cli/src/patch.rs --lib --test=patch --test=patch_git --test=remote
+crates/urd-cli/src/progress.rs --lib
+crates/urd-cli/src/remote.rs --lib --test=remote
+crates/urd-cli/src/repo.rs --lib --test=commit --test=cost --test=export_git --test=init --test=parts --test=reading --test=remote --test=status --test=together
+crates/urd-cli/src/repository.rs --test=repository
+crates/urd-cli/src/resolve.rs --test=parts --test=reading --test=resolve --test=view
+crates/urd-cli/src/revision.rs --test=revision
+crates/urd-cli/src/testing.rs --lib
+crates/urd-cli/src/tokens.rs --test=remote
+crates/urd-cli/src/url.rs --test=remote
