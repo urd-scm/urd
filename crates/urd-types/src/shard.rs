@@ -449,6 +449,8 @@ use std::pin::pin;
 use std::sync::LazyLock;
 use std::task::{Context, Poll, Waker};
 
+use blake3::hazmat::{self, ContextKey, HasherExt};
+
 use crate::Hash;
 #[cfg(test)]
 use crate::cbor::Value;
@@ -575,13 +577,22 @@ impl MapKind {
 /// `blake3::derive_key("urd v1 shard boundary", level ‖ key)`.
 pub fn boundary_hash(level: u8, key: &[u8]) -> u64 {
     // The key derived from the context is the same for every hash: it is derived once, and
-    // the hasher that holds it is copied for each key, which spares a compression of the
-    // context each time. The hash is the one a new hasher gives.
-    static BOUNDARY: LazyLock<blake3::Hasher> =
-        LazyLock::new(|| blake3::Hasher::new_derive_key(BOUNDARY_CONTEXT));
-    let mut hasher = BOUNDARY.clone();
-    hasher.update(&[level]);
-    hasher.update(key);
+    // each hash starts from it, which spares a compression of the context each time, and the
+    // copy of a whole hasher. The hash is the one `blake3::derive_key` gives.
+    static CONTEXT_KEY: LazyLock<ContextKey> =
+        LazyLock::new(|| hazmat::hash_derive_key_context(BOUNDARY_CONTEXT));
+    let mut hasher = blake3::Hasher::new_from_context_key(&CONTEXT_KEY);
+    // The level and the key in one piece, when they fit in a block: a key is most often a
+    // name of a few dozen bytes.
+    let mut block = [0; blake3::BLOCK_LEN];
+    block[0] = level;
+    if let Some(rest) = block.get_mut(1..=key.len()) {
+        rest.copy_from_slice(key);
+        hasher.update(&block[..=key.len()]);
+    } else {
+        hasher.update(&[level]);
+        hasher.update(key);
+    }
     let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hasher.finalize().as_bytes();
     u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
 }
