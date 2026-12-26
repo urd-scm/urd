@@ -352,14 +352,27 @@ async fn authorize<E: Env>(
     ns: &Namespace,
     ids: &[Hash],
 ) -> Result<Option<Vec<bool>>, ConnectError> {
-    if shared.trust.trusted(repo, ns, caller.key()) {
+    authorize_token(shared, &caller.origin, caller.token.as_ref(), repo, ns, ids).await
+}
+
+/// [`authorize`], for `token` and the server of `origin`: for a call of the daemon's own,
+/// as a mount's fetch.
+pub(crate) async fn authorize_token<E: Env>(
+    shared: &Shared<E>,
+    origin: &Origin<E>,
+    token: Option<&Token>,
+    repo: &str,
+    ns: &Namespace,
+    ids: &[Hash],
+) -> Result<Option<Vec<bool>>, ConnectError> {
+    let key = trust::key(token);
+    if shared.trust.trusted(repo, ns, key) {
         return Ok(None);
     }
-    let client = caller.origin.client(repo, caller.token.as_ref())?;
+    let client = origin.client(repo, token)?;
     let held = client.objects().has_in(ns, ids).await;
-    noted(shared, repo, ns, caller, held)
-        .map(Some)
-        .map_err(|error| relayed(&error))
+    note(shared, repo, ns, key, held.as_ref().err());
+    held.map(Some).map_err(|error| relayed(&error))
 }
 
 /// `result`, the answer of the server to a call with the caller's token in the namespace
@@ -440,7 +453,7 @@ fn failure(error: ObjectsError, exhausted: bool) -> Failure {
 /// Flies the flight `number` of `ids`, in the namespace `ns` of the repository `repo` of the
 /// server of `origin`, whose cache is `cache`, with `token`: gets them upstream, keeps each
 /// in the cache, then lands it.
-async fn fly<E: Env>(
+pub(crate) async fn fly<E: Env>(
     shared: Arc<Shared<E>>,
     origin: Arc<Origin<E>>,
     cache: Arc<RepoCache<E>>,

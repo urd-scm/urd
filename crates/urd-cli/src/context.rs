@@ -14,6 +14,7 @@ use urd_types::changeset::Person;
 use crate::config::{self, Config};
 use crate::failure::{Code, Failure};
 use crate::git::IgnoreRules;
+use crate::mounted::{self, Mounted};
 use crate::repository::{self, Location, Origin};
 
 /// The variable that names the top of the working copy, as `-R` does.
@@ -90,6 +91,8 @@ pub struct Context<E: Env> {
     repository_option: Option<PathBuf>,
     warnings: Vec<String>,
     location: Option<Location>,
+    /// Whether the repository found is a virtual working copy, once looked at.
+    mounted: Looked,
     config: Option<Config>,
     /// Tells the offset of the local time zone, in minutes, if it can.
     utc_offset: fn() -> Option<i16>,
@@ -132,6 +135,17 @@ impl fmt::Debug for Stdin {
     }
 }
 
+/// What the repository found was seen to be.
+#[derive(Clone, Debug)]
+enum Looked {
+    /// Not looked at yet.
+    Not,
+    /// A materialized working copy.
+    Materialized,
+    /// A virtual working copy.
+    Mounted(Mounted),
+}
+
 impl<E: Env> Context<E> {
     /// The context of a call in the working directory `cwd`, with the variables `vars`.
     pub fn new(env: E, cwd: PathBuf, vars: Vars) -> Self {
@@ -142,6 +156,7 @@ impl<E: Env> Context<E> {
             repository_option: None,
             warnings: Vec::new(),
             location: None,
+            mounted: Looked::Not,
             config: None,
             utc_offset: || None,
             terminals: (false, false),
@@ -241,18 +256,81 @@ impl<E: Env> Context<E> {
     ///
     /// `not-a-repository` if there is none there; `io` if the disk fails.
     pub async fn repository(&mut self) -> Result<Location, Failure> {
+        let location = self.located().await?;
+        if self.mounted().await?.is_some() {
+            return Err(mounted::refused(&location.top));
+        }
+        Ok(location)
+    }
+
+    /// The virtual working copy the call is in, if it is in one: where the repository is
+    /// found ([`repository`](Self::repository)) is one the machine's daemon mounts.
+    ///
+    /// # Errors
+    ///
+    /// `not-a-repository` if there is no repository there; `io` if the disk fails.
+    pub async fn mounted(&mut self) -> Result<Option<Mounted>, Failure> {
+        match &self.mounted {
+            Looked::Materialized => return Ok(None),
+            Looked::Mounted(mounted) => return Ok(Some(mounted.clone())),
+            Looked::Not => {}
+        }
+        let location = self.located().await?;
+        let node = crate::node::folder(&self.vars);
+        // Boxed: every command that needs the repository waits for it, and the daemon's
+        // calls it may make are large.
+        let mounted = Box::pin(mounted::of(&self.env, node.as_deref(), &location)).await?;
+        self.mounted = match &mounted {
+            Some(mounted) => Looked::Mounted(mounted.clone()),
+            None => Looked::Materialized,
+        };
+        Ok(mounted)
+    }
+
+    /// Where the repository is, virtual or not.
+    async fn located(&mut self) -> Result<Location, Failure> {
         if let Some(location) = &self.location {
             return Ok(location.clone());
         }
-        let location = if let Some(dir) = &self.repository_option {
-            repository::at(&self.env, &self.cwd.join(dir), Origin::Option).await?
-        } else if let Some(dir) = self.vars.get(REPOSITORY_VAR) {
-            repository::at(&self.env, &self.cwd.join(dir), Origin::Variable).await?
-        } else {
-            repository::find(&self.env, &self.cwd).await?
+        let location = match self.search().await {
+            // A daemon that just started may not have mounted its working copies again yet:
+            // once it has, the search is made again.
+            Err(failure)
+                if failure.code == Code::NotARepository
+                    && Box::pin(mounted::remounted(
+                        &self.env,
+                        crate::node::folder(&self.vars).as_deref(),
+                        &self.search_start(),
+                    ))
+                    .await =>
+            {
+                self.search().await?
+            }
+            found => found?,
         };
         self.location = Some(location.clone());
         Ok(location)
+    }
+
+    /// Where the repository is, as [`located`](Self::located) looks for it once.
+    async fn search(&self) -> Result<Location, Failure> {
+        if let Some(dir) = &self.repository_option {
+            repository::at(&self.env, &self.cwd.join(dir), Origin::Option).await
+        } else if let Some(dir) = self.vars.get(REPOSITORY_VAR) {
+            repository::at(&self.env, &self.cwd.join(dir), Origin::Variable).await
+        } else {
+            repository::find(&self.env, &self.cwd).await
+        }
+    }
+
+    /// Where the search for the repository starts: the directory `-R` or the variable
+    /// names, else the working directory.
+    fn search_start(&self) -> PathBuf {
+        match (&self.repository_option, self.vars.get(REPOSITORY_VAR)) {
+            (Some(dir), _) => self.cwd.join(dir),
+            (None, Some(dir)) => self.cwd.join(dir),
+            (None, None) => self.cwd.clone(),
+        }
     }
 
     /// The configuration: the user's file, then the repository's if the call is in one,
@@ -269,7 +347,14 @@ impl<E: Env> Context<E> {
         // Outside a repository, there is only the user's file.
         let repository = match self.repository().await {
             Ok(location) => Some(location.dir.join(config::FILE_NAME)),
-            Err(failure) if failure.code == Code::NotARepository => None,
+            Err(failure)
+                if matches!(
+                    failure.code,
+                    Code::NotARepository | Code::VirtualWorkingCopy
+                ) =>
+            {
+                None
+            }
             Err(failure) => return Err(failure),
         };
         let (config, warnings) = config::load(

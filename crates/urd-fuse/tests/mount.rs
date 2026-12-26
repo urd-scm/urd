@@ -1063,3 +1063,41 @@ fn a_mount_fusermount3_refuses_is_an_error() {
     assert_eq!(e.kind(), ErrorKind::InvalidInput);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A mount no [`Mount`] holds, unmounted lazily when dropped: so that a test that fails
+/// leaves nothing mounted.
+struct Left(PathBuf);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        let _ = mount::unmount(&self.0, true);
+    }
+}
+
+#[test]
+fn a_mount_whose_process_died_is_unmounted_by_its_folder() {
+    if !can_mount() {
+        return;
+    }
+    let _one_at_a_time = one_at_a_time();
+    let dir = test_dir("left");
+    let point = dir.join("mnt");
+    fs::create_dir(&point).unwrap();
+    let (mount, fd) = Mount::new(&point, &MountOptions::new()).unwrap();
+    let left = Left(point.clone());
+    // What a process that dies after its start leaves: the mount, and no one to answer it.
+    mount.keep();
+    drop(Session::new(fd, &Config::default()).unwrap());
+    let e = fs::metadata(&point).unwrap_err();
+    // ENOTCONN.
+    assert_eq!(e.raw_os_error(), Some(107), "{e}");
+    mount::unmount(&point, true).unwrap();
+    assert!(!mounted_at(&point));
+    assert!(fs::metadata(&point).unwrap().is_dir());
+    assert!(
+        mount::unmount(&point, false).is_err(),
+        "nothing is mounted there"
+    );
+    drop(left);
+    let _ = fs::remove_dir_all(&dir);
+}

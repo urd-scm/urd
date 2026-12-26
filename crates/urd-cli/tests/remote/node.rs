@@ -30,9 +30,12 @@ pub(crate) struct Daemon {
 impl Daemon {
     /// A daemon whose folder is `dir`, found there once this returns.
     pub(crate) async fn start(env: &RealEnv, dir: &Path) -> Self {
-        let node = Node::open(env.clone(), dir, NodeOptions::default())
-            .await
-            .unwrap();
+        Self::start_with(env, dir, NodeOptions::default()).await
+    }
+
+    /// A daemon whose folder is `dir`, with `options`, found there once this returns.
+    pub(crate) async fn start_with(env: &RealEnv, dir: &Path, options: NodeOptions) -> Self {
+        let node = Node::open(env.clone(), dir, options).await.unwrap();
         let view = node.view();
         let listener = env.net().bind(0).await.unwrap();
         let port = listener.local_port().unwrap();
@@ -77,7 +80,10 @@ async fn found(env: &RealEnv, dir: &Path, port: Option<u16>) -> Found {
 }
 
 /// The variables of `vars`, with each name of `set` set to its value.
-fn with(vars: &BTreeMap<String, OsString>, set: &[(&str, &Path)]) -> BTreeMap<String, OsString> {
+pub(crate) fn with(
+    vars: &BTreeMap<String, OsString>,
+    set: &[(&str, &Path)],
+) -> BTreeMap<String, OsString> {
     let mut vars = vars.clone();
     for (name, value) in set {
         vars.insert((*name).to_owned(), value.as_os_str().to_owned());
@@ -87,7 +93,7 @@ fn with(vars: &BTreeMap<String, OsString>, set: &[(&str, &Path)]) -> BTreeMap<St
 
 /// Makes a repository in `top` with `count` files in a few directories, published to
 /// `server` as `main`.
-async fn published(
+pub(crate) async fn published(
     env: &RealEnv,
     top: &Path,
     vars: &BTreeMap<String, OsString>,
@@ -406,7 +412,7 @@ fn the_status_of_the_daemon_shows_what_its_caches_take_and_their_bound() {
             out,
             format!(
                 "{{\"schema\":\"urd.node.status.v1\",\"dir\":\"{dir}\",\"port\":null,\"bytes\":0,\
-                 \"caches\":0,\"limit\":3145728}}\n"
+                 \"caches\":0,\"limit\":3145728,\"mounts\":[]}}\n"
             )
         );
 
@@ -439,5 +445,20 @@ fn the_status_of_the_daemon_shows_what_its_caches_take_and_their_bound() {
         assert_eq!(ran.exit, urd_cli::Exit::Error, "{ran:?}");
         assert!(ran.out.contains(r#""code":"usage""#), "{ran:?}");
         server.stop().await;
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_virtual_clone_is_refused_elsewhere_than_linux_with_a_hint_of_a_materialized_one() {
+    on_loopback(|env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 3).await;
+        let ran =
+            crate::common::urd(&env, &root, &vars, &["clone", &server.url(), "v", "--json"]).await;
+        assert_eq!(ran.exit, urd_cli::Exit::Error, "{ran:?}");
+        assert!(ran.out.contains(r#""code":"usage""#), "{ran:?}");
+        assert!(ran.out.contains("--materialized"), "{ran:?}");
+        assert!(!root.join("v").exists());
     });
 }

@@ -109,10 +109,12 @@ fn all_holds_every_code() {
             | Code::Followed
             | Code::NoSuchRegion
             | Code::ChangedDuringCall
-            | Code::RegionsChanged => {}
+            | Code::RegionsChanged
+            | Code::VirtualWorkingCopy
+            | Code::NoDaemon => {}
         }
     }
-    assert_eq!(Code::ALL.len(), 57);
+    assert_eq!(Code::ALL.len(), 59);
 }
 
 #[test]

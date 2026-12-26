@@ -19,6 +19,13 @@
 //! that can't be applied, and directories that hold a repository of their own, which
 //! nothing leaves out. It exits with 0 whatever it finds.
 //!
+//! **A virtual working copy** (see [`mounted`]): the daemon that mounts it
+//! answers, from what it saw written, without reading the files again. The answer has no
+//! problems, as such an entry can't be made there, and gives a `token`: `--since TOKEN`
+//! then gives only the files that changed since that answer, and says whether the daemon
+//! knew each change since (`complete`), giving every file that differs when it did not.
+//! `--since` is refused elsewhere.
+//!
 //! **Regions**: the folder of a region the user doesn't read is left out of the working copy
 //! (see [`access`](crate::access)), and of the head's tree the status compares it with:
 //! nothing of it is ever said removed. A file the user puts there is said added, and
@@ -26,19 +33,24 @@
 //! of it is refused.
 
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Serialize, Serializer};
 use urd_engine::RegionAccess;
 use urd_env::Env;
+use urd_proto::node::v1 as pn;
 use urd_types::changeset::FileKind;
-use urd_types::id::ChangesetId;
+use urd_types::hash::Hash;
+use urd_types::id::{ChangesetId, ContentId};
 use urd_types::path::{PathError, RepoPath};
 use urd_wc::{Change, FileState, Problem, ProblemKind};
 
+use crate::cli::StatusArgs;
 use crate::context::Context;
-use crate::failure::Failure;
+use crate::failure::{Details, Failure};
+use crate::mounted::{self, Mounted};
 use crate::output::{Answer, Document};
 use crate::repo::{self, for_person};
 use crate::repository::Location;
@@ -54,6 +66,13 @@ pub struct Status {
     pub changes: Vec<ChangeEntry>,
     /// What can't be tracked, in the order of paths.
     pub problems: Vec<ProblemEntry>,
+    /// Of a virtual working copy: the token of this answer, for a later `--since`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// With `--since`: whether the daemon knew every change since the token; when not,
+    /// `changes` holds every file that differs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
     /// The answer for a person: one line per change, then one per problem.
     #[serde(skip)]
     pub text: String,
@@ -134,13 +153,30 @@ impl Answer for Status {
     }
 }
 
-/// Runs `urd status`.
+/// Runs `urd status`, of the files that changed since `args.since` if given.
 ///
 /// # Errors
 ///
 /// `not-a-repository` if there is none; the failures of opening it
 /// ([`repo::open_reading`]); `io` if a file or a directory of the working copy can't be read.
-pub async fn run<E: Env>(context: &mut Context<E>) -> Result<Status, Failure> {
+/// In a virtual working copy, `no-daemon` if its daemon does not run, and the daemon's
+/// failures; elsewhere, `usage` with `--since`.
+pub async fn run<E: Env>(args: &StatusArgs, context: &mut Context<E>) -> Result<Status, Failure> {
+    if let Some(mounted) = context.mounted().await? {
+        return of_mounted(context, &mounted, args.since.as_deref()).await;
+    }
+    if args.since.is_some() {
+        return Err(Failure::new(
+            "--since works in a virtual working copy only",
+            Some("run `urd status` without it".to_owned()),
+            Details::Usage {
+                problem: "invalid-value",
+                argument: Some("--since".to_owned()),
+                value: args.since.clone(),
+                suggestions: Vec::new(),
+            },
+        ));
+    }
     let location = context.repository().await?;
     let rules = context.ignore_rules().await?;
     let env = context.env().clone();
@@ -198,8 +234,115 @@ pub(crate) fn answer(scanned: &repo::Scanned, location: &Location, cwd: &Path) -
         head: scanned.workspace.head,
         changes: entries,
         problems: status.problems.iter().map(problem_entry).collect(),
+        token: None,
+        complete: None,
         text,
     }
+}
+
+/// The status of the virtual working copy `mounted`, as its daemon gives it: of the files
+/// that changed since `since` if given.
+///
+/// # Errors
+///
+/// `no-daemon` if its daemon does not run; the daemon's failures.
+async fn of_mounted<E: Env>(
+    context: &Context<E>,
+    mounted: &Mounted,
+    since: Option<&str>,
+) -> Result<Status, Failure> {
+    let location = Location::of_top(mounted.top.clone());
+    let control = mounted::control(context.env(), &mounted.node).await?;
+    let answer = control
+        .status(&mounted.workspace, since)
+        .await
+        .map_err(|error| repo::engine_failure(&error, &location))?;
+    let mut entries = Vec::with_capacity(answer.changes.len());
+    let mut text = String::new();
+    for change in &answer.changes {
+        let entry = mounted_change(change, &location)?;
+        let letter = match entry.change {
+            "added" => 'A',
+            "removed" => 'D',
+            _ => 'M',
+        };
+        let path = RepoPath::new(&entry.path).map_err(|error| bad_answer(&location, &error))?;
+        let path = for_person(context.cwd(), &system_path(&location.top, &path));
+        let _ = writeln!(text, "{letter}  {}", path.display());
+        entries.push(entry);
+    }
+    if text.is_empty() {
+        text.push_str("no changes\n");
+    }
+    let head = answer
+        .workspace
+        .as_option()
+        .map(|workspace| id_of(&workspace.changeset))
+        .transpose()
+        .map_err(|error| bad_answer(&location, &error))?
+        .map(ChangesetId::from_hash);
+    Ok(Status {
+        head,
+        changes: entries,
+        problems: Vec::new(),
+        token: Some(answer.token.clone()),
+        complete: since.map(|_| answer.complete),
+        text,
+    })
+}
+
+/// The entry of the change `change` of a daemon's answer, for the working copy at
+/// `location`.
+fn mounted_change(change: &pn::Change, location: &Location) -> Result<ChangeEntry, Failure> {
+    let state = |state: &pn::FileState| -> Result<StateEntry, String> {
+        let kind = match state.kind {
+            buffa::EnumValue::Known(pn::FileKind::FILE_KIND_REGULAR) => FileKind::Regular,
+            buffa::EnumValue::Known(pn::FileKind::FILE_KIND_EXECUTABLE) => FileKind::Executable,
+            buffa::EnumValue::Known(pn::FileKind::FILE_KIND_SYMLINK) => FileKind::Symlink,
+            other => return Err(format!("a file of no kind it knows: {other:?}")),
+        };
+        Ok(StateEntry {
+            content: ContentId::from_hash(id_of(&state.content)?).to_string(),
+            size: state.size,
+            kind: kind_word(kind),
+        })
+    };
+    let was = change.before.as_option().map(state).transpose();
+    let now = change.after.as_option().map(state).transpose();
+    let (was, now) = was
+        .and_then(|was| Ok((was, now?)))
+        .map_err(|error| bad_answer(location, &error))?;
+    let word = match (&was, &now) {
+        (None, Some(_)) => "added",
+        (Some(_), None) => "removed",
+        (Some(_), Some(_)) => "modified",
+        (None, None) => return Err(bad_answer(location, &"a change of no file")),
+    };
+    Ok(ChangeEntry {
+        path: change.path.clone(),
+        change: word,
+        was,
+        now,
+        restricted: false,
+        region: None,
+    })
+}
+
+/// The id of 32 `bytes`.
+fn id_of(bytes: &[u8]) -> Result<Hash, String> {
+    <[u8; Hash::LEN]>::try_from(bytes)
+        .map(Hash::from_bytes)
+        .map_err(|_| format!("an id of {} bytes", bytes.len()))
+}
+
+/// The failure of a daemon's answer that does not read, for the working copy at
+/// `location`: `why`.
+fn bad_answer(location: &Location, why: &dyn std::fmt::Display) -> Failure {
+    Failure::io(
+        "the daemon gave a status that does not read",
+        Some(&location.top),
+        &io::Error::new(io::ErrorKind::InvalidData, why.to_string()),
+    )
 }
 
 /// `entry`, of the file at `path`, with what the regions `access` say of it: whether the

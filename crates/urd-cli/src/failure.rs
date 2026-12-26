@@ -161,11 +161,15 @@ pub enum Code {
     /// A commit made for regions that changed on the server since the working copy
     /// followed them.
     RegionsChanged,
+    /// A command that does not run yet in a virtual working copy.
+    VirtualWorkingCopy,
+    /// No daemon of the machine runs to mount a virtual working copy.
+    NoDaemon,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 59] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -223,6 +227,8 @@ impl Code {
         Self::NoSuchRegion,
         Self::ChangedDuringCall,
         Self::RegionsChanged,
+        Self::VirtualWorkingCopy,
+        Self::NoDaemon,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -285,6 +291,8 @@ impl Code {
             Self::NoSuchRegion => "no-such-region",
             Self::ChangedDuringCall => "changed-during-call",
             Self::RegionsChanged => "regions-changed",
+            Self::VirtualWorkingCopy => "virtual-working-copy",
+            Self::NoDaemon => "no-daemon",
         }
     }
 
@@ -328,6 +336,8 @@ impl Code {
             | Self::NotRemote
             | Self::NotPublished
             | Self::UncommittedChanges
+            | Self::VirtualWorkingCopy
+            | Self::NoDaemon
             | Self::NotEmpty
             | Self::NoSuchWorkspace
             | Self::WorkspaceExists
@@ -406,7 +416,8 @@ pub enum Details {
         #[serde(serialize_with = "path_text")]
         start: PathBuf,
         /// What named it: `working-directory` (searched up from there), `--repository` or
-        /// `URD_REPOSITORY` (only there).
+        /// `URD_REPOSITORY` (only there); `unmount` for the folder of `urd unmount`, where no
+        /// virtual working copy is.
         from: &'static str,
     },
     /// Of `invalid-config`.
@@ -818,6 +829,18 @@ pub enum Details {
     ChangedDuringCall {},
     /// Of `regions-changed`.
     RegionsChanged {},
+    /// Of `virtual-working-copy`.
+    VirtualWorkingCopy {
+        /// The top of the working copy.
+        #[serde(serialize_with = "path_text")]
+        top: PathBuf,
+    },
+    /// Of `no-daemon`.
+    NoDaemon {
+        /// The daemon's folder, if one is named: `None` if the daemon is turned off.
+        #[serde(serialize_with = "optional_path_text")]
+        dir: Option<PathBuf>,
+    },
 }
 
 /// A commit that does not verify, as a document writes it.
@@ -923,6 +946,8 @@ impl Details {
             Self::NoSuchRegion { .. } => Code::NoSuchRegion,
             Self::ChangedDuringCall {} => Code::ChangedDuringCall,
             Self::RegionsChanged {} => Code::RegionsChanged,
+            Self::VirtualWorkingCopy { .. } => Code::VirtualWorkingCopy,
+            Self::NoDaemon { .. } => Code::NoDaemon,
         }
     }
 }

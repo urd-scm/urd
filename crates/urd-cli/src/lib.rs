@@ -140,7 +140,7 @@
 //! | `already-remote` | 1 | `urd publish` in a repository that has a server already |
 //! | `not-remote` | 1 | `urd sync` or `urd region` in a repository without a server |
 //! | `not-published` | 1 | the check that ends `urd publish` found a ref whose head or tree differ on the server: the repository stays local |
-//! | `uncommitted-changes` | 1 | `urd sync`, `urd switch`, `urd undo` or `urd restore` of a working copy that holds changes: commit them first |
+//! | `uncommitted-changes` | 1 | `urd sync`, `urd switch`, `urd undo` or `urd restore` of a working copy that holds changes: commit them first; `urd unmount` of one without `--discard` |
 //! | `diverged` | 2 | `urd sync` where the working copy and the ref it follows went separate ways, neither ahead of the other |
 //! | `not-empty` | 1 | `urd clone` into a directory that holds files |
 //! | `no-such-workspace` | 1 | a workspace named is not there, or the one the working copy follows is gone |
@@ -154,6 +154,8 @@
 //! | `no-such-region` | 1 | `urd region show` or `urd region remove` of a region the repository does not have |
 //! | `changed-during-call` | 4 | the repository changed under a call each time it was tried, as when a region is set while changesets are made known: nothing was written, and the command run again goes through |
 //! | `regions-changed` | 2 | a commit made for the regions the working copy knew, which changed on the server since: nothing was committed, and the working copy follows them for the commit run again |
+//! | `virtual-working-copy` | 1 | a command that does not run yet in a virtual working copy, one the machine's daemon mounts: there, `urd status` and `urd unmount` do |
+//! | `no-daemon` | 1 | `urd clone` of a virtual working copy, or `urd unmount`, with no daemon of the machine running to mount it, or the daemon turned off |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -178,8 +180,10 @@
 //!   directory, anywhere, inside another working copy too; run again after a crash, it
 //!   finishes it. In a git checkout the repository follows git's ignore rules, and git
 //!   leaves `.urd` out (see [`commands::init`]).
-//! - `urd status` lists the files that differ from the head of the workspace, and what
-//!   can't be tracked; it is computed whole, never paged (see [`commands::status`]).
+//! - `urd status [--since TOKEN]` lists the files that differ from the head of the
+//!   workspace, and what can't be tracked; it is computed whole, never paged (see
+//!   [`commands::status`]). In a virtual working copy the daemon answers it, and `--since`
+//!   gives only the files that changed since an earlier answer.
 //! - `urd commit -m <MESSAGE>...` records every change of the working copy as a changeset,
 //!   the new head (see [`commands::commit`]).
 //! - `urd log [REVISION]... [--exclude REVISION]...` shows the history, each changeset
@@ -252,6 +256,13 @@
 //! daemon, a command goes to the server; a daemon that fails a call leaves the rest of the
 //! command to the server (see [`node`]).
 //!
+//! On Linux the daemon also mounts virtual working copies: `urd clone URL [DIR]` without
+//! `--materialized` asks it to mount the repository at `DIR`, whose files it fetches as they
+//! are read, into the one cache, and whose changes it keeps in its folder; it mounts them
+//! again when it starts. In one, `urd status` asks the daemon, `urd unmount` ends it, and
+//! the other commands that need a repository refuse with `virtual-working-copy` (see
+//! [`mounted`]). Elsewhere, a clone is `--materialized`.
+//!
 //! # Revisions
 //!
 //! A command that takes a changeset reads it in this grammar (see [`revision`]; `urd help
@@ -306,6 +317,7 @@ pub mod failure;
 pub mod follow;
 pub mod git;
 pub mod materialize;
+pub mod mounted;
 pub mod names;
 pub mod node;
 pub mod output;
@@ -429,7 +441,7 @@ pub fn wants_threads(args: &[OsString]) -> bool {
 }
 
 /// Runs one of the commands of remote repositories: `remote`, `login`, `logout`,
-/// `publish`, `clone` and `sync`; and `node`, the daemon that serves them.
+/// `publish`, `clone`, `sync` and `unmount`; and `node`, the daemon that serves them.
 async fn dispatch_remote<E: Env>(
     command: Command,
     context: &mut Context<E>,
@@ -448,6 +460,7 @@ async fn dispatch_remote<E: Env>(
         Command::Publish(args) => reply(commands::publish::run(&args, context, err).await),
         Command::Clone(args) => reply(commands::clone::run(&args, context, err).await),
         Command::Sync => reply(commands::sync::run(context, err).await),
+        Command::Unmount(args) => reply(commands::unmount::run(&args, context).await),
         Command::Node(args) => match args.command {
             None => reply(commands::node::run(context, err).await),
             Some(NodeCommand::Status) => reply(commands::node::status(context).await),
@@ -649,7 +662,7 @@ async fn dispatch<E: Env>(
     let json = line.json;
     match line.command {
         Some(Command::Init { dir }) => reply(commands::init::run(dir, context).await),
-        Some(Command::Status) => reply(commands::status::run(context).await),
+        Some(Command::Status(args)) => reply(Box::pin(commands::status::run(&args, context)).await),
         Some(Command::Commit { messages }) => {
             reply(commands::commit::run(&messages, context).await)
         }
@@ -696,6 +709,7 @@ async fn dispatch<E: Env>(
             | Command::Publish(_)
             | Command::Clone(_)
             | Command::Sync
+            | Command::Unmount(_)
             | Command::Node(_)),
         ) => Box::pin(dispatch_remote(command, context, err)).await,
         Some(

@@ -1,0 +1,94 @@
+//! The daemon's own service, `urd.node.v1.Workspaces`, over its working copies.
+
+use std::sync::Arc;
+
+use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
+use urd_env::Env;
+use urd_proto::node::v1 as pn;
+use urd_types::changeset::FileKind;
+use urd_vfs::{Change, FileInfo};
+
+use super::Workspaces;
+
+/// The service of the working copies of a daemon.
+pub(crate) struct WorkspaceService<E: Env> {
+    pub(crate) workspaces: Arc<Workspaces<E>>,
+}
+
+#[allow(
+    refining_impl_trait,
+    reason = "each answer is of the call's own message"
+)]
+impl<E: Env> pn::Workspaces for WorkspaceService<E> {
+    async fn mount(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pn::MountRequest>,
+    ) -> ServiceResult<pn::MountResponse> {
+        self.workspaces.ready().await;
+        let workspace = self.workspaces.mount(request.to_owned_message()).await?;
+        Response::ok(pn::MountResponse {
+            workspace: buffa::MessageField::some(workspace),
+            ..Default::default()
+        })
+    }
+
+    async fn unmount(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pn::UnmountRequest>,
+    ) -> ServiceResult<pn::UnmountResponse> {
+        self.workspaces.ready().await;
+        let lazily = self.workspaces.unmount(&request.to_owned_message()).await?;
+        Response::ok(pn::UnmountResponse {
+            lazily,
+            ..Default::default()
+        })
+    }
+
+    async fn status(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pn::StatusRequest>,
+    ) -> ServiceResult<pn::StatusResponse> {
+        self.workspaces.ready().await;
+        Response::ok(self.workspaces.status(&request.to_owned_message()).await?)
+    }
+
+    async fn list(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, pn::ListRequest>,
+    ) -> ServiceResult<pn::ListResponse> {
+        self.workspaces.ready().await;
+        Response::ok(pn::ListResponse {
+            workspaces: self.workspaces.list().await,
+            ..Default::default()
+        })
+    }
+}
+
+/// The message of the change `change`.
+pub(super) fn change(change: &Change) -> pn::Change {
+    pn::Change {
+        path: change.path.as_str().to_owned(),
+        before: change.before.as_ref().map(state).into(),
+        after: change.after.as_ref().map(state).into(),
+        ..Default::default()
+    }
+}
+
+/// The message of the file `info`.
+fn state(info: &FileInfo) -> pn::FileState {
+    pn::FileState {
+        kind: match info.kind {
+            FileKind::Regular => pn::FileKind::FILE_KIND_REGULAR,
+            FileKind::Executable => pn::FileKind::FILE_KIND_EXECUTABLE,
+            FileKind::Symlink => pn::FileKind::FILE_KIND_SYMLINK,
+        }
+        .into(),
+        content: info.content.hash().as_bytes().to_vec(),
+        size: info.size,
+        ..Default::default()
+    }
+}

@@ -1,0 +1,164 @@
+//! The daemon's own service, `urd.node.v1.Workspaces`: the virtual working copies it mounts,
+//! asked of it by its user, on the loopback, at [`CONTROL_PATH`]. A call carries the
+//! daemon's secret, as every call to it does, and names no server.
+//!
+//! [`Control`] is its client. The daemon serves it on Linux, where it mounts; elsewhere a
+//! call fails, as a call of a service a server doesn't serve.
+
+use connectrpc::{ConnectError, Interceptor, RequestHead};
+use http::HeaderValue;
+use urd_engine::Error;
+use urd_env::Env;
+use urd_proto::node::v1 as pn;
+use urd_rpc::{InvalidUrl, RemoteClient};
+
+use crate::place::{Found, SECRET_HEADER, Secret};
+
+/// The first component of the path of each call of the daemon's own service, where a
+/// call of a repository names the repository: a name no server gives a repository, as it
+/// starts with `~`.
+pub const CONTROL_PATH: &str = "~node";
+
+/// The client of a daemon's own service.
+#[derive(Clone, Debug)]
+pub struct Control {
+    client: RemoteClient,
+}
+
+/// The client of the own service of the daemon `found`.
+///
+/// # Errors
+///
+/// [`InvalidUrl`] if its secret can't be a header's value.
+pub fn control<E: Env>(env: &E, found: &Found) -> Result<Control, InvalidUrl> {
+    let url = format!("http://127.0.0.1:{}/{CONTROL_PATH}", found.port);
+    let client = RemoteClient::new(env, &url)?;
+    let mut secret =
+        HeaderValue::try_from(found.secret.as_str().to_owned()).map_err(|_| InvalidUrl {
+            url: url.clone(),
+            why: "the daemon's secret is no header's value",
+        })?;
+    secret.set_sensitive(true);
+    Ok(Control {
+        client: client.with_headers(move |headers| {
+            headers.insert(SECRET_HEADER, secret.clone());
+        }),
+    })
+}
+
+impl Control {
+    /// Mounts a working copy as `request` says, and gives it.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal, or the failure of the call.
+    pub async fn mount(&self, request: pn::MountRequest) -> Result<pn::Workspace, Error> {
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .mount_with_options(request, options)
+                    .await
+            })
+            .await?;
+        let answer = answer.into_owned();
+        answer
+            .workspace
+            .into_option()
+            .ok_or_else(|| missing("the working copy mounted"))
+    }
+
+    /// Unmounts and forgets a working copy as `request` says: whether a program still used
+    /// it, which leaves it mounted until the last lets go.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal (as for a working copy with changes not discarded), or the
+    /// failure of the call.
+    pub async fn unmount(&self, request: pn::UnmountRequest) -> Result<bool, Error> {
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .unmount_with_options(request, options)
+                    .await
+            })
+            .await?;
+        Ok(answer.into_owned().lazily)
+    }
+
+    /// The status of the working copy `workspace`: every file that differs from its
+    /// changeset's, or those that changed since the token `since`.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal, or the failure of the call.
+    pub async fn status(
+        &self,
+        workspace: &str,
+        since: Option<&str>,
+    ) -> Result<pn::StatusResponse, Error> {
+        let request = pn::StatusRequest {
+            workspace: workspace.to_owned(),
+            since: since.unwrap_or_default().to_owned(),
+            ..Default::default()
+        };
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .status_with_options(request, options)
+                    .await
+            })
+            .await?;
+        Ok(answer.into_owned())
+    }
+
+    /// Every working copy of the daemon.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the call.
+    pub async fn list(&self) -> Result<Vec<pn::Workspace>, Error> {
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .list_with_options(pn::ListRequest::default(), options)
+                    .await
+            })
+            .await?;
+        Ok(answer.into_owned().workspaces)
+    }
+}
+
+/// The failure of an answer that lacks `what`.
+fn missing(what: &str) -> Error {
+    Error::Transport(urd_engine::Transport {
+        kind: urd_engine::TransportKind::Malformed,
+        detail: format!("the daemon's answer lacks {what}"),
+    })
+}
+
+/// The interceptor of the daemon's own service: a call that doesn't carry the daemon's
+/// secret is refused before anything is read.
+pub(crate) struct SecretGate {
+    pub(crate) secret: Secret,
+}
+
+#[connectrpc::async_trait]
+impl Interceptor for SecretGate {
+    async fn intercept_head(&self, head: &mut RequestHead<'_>) -> Result<(), ConnectError> {
+        let given = head
+            .header(SECRET_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if self.secret.matches(given.as_bytes()) {
+            Ok(())
+        } else {
+            Err(ConnectError::unauthenticated(format!(
+                "the call does not carry the daemon's secret in its header {SECRET_HEADER}"
+            )))
+        }
+    }
+}
