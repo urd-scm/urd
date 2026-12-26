@@ -4,7 +4,10 @@
 //! an earlier one; the commands that don't work in one yet refuse; a region the user doesn't
 //! read is left out; a crash of the daemon leaves a dead mount that its next start mounts
 //! again with its changes; one that is not mounted refuses, rather than leave the commands
-//! to a working copy around it; and an unmount leaves nothing mounted, and the folder empty.
+//! to a working copy around it; an unmount leaves nothing mounted, and the folder empty;
+//! and the daemon fetches with the token its user keeps now, so that a logout ends its
+//! access, a token an older daemon kept in a record serving only until the user's own is
+//! seen.
 //!
 //! They mount through the kernel without privileges, so they need `/dev/fuse` and
 //! `fusermount3`: they are skipped without, and fail instead with
@@ -31,14 +34,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
-use urd_auth::Op;
+use urd_auth::{Op, Token};
 use urd_cli::Exit;
 use urd_env::{Env, Net, RealEnv};
 use urd_node::NodeOptions;
 
 use crate::common::{ok, person, urd, urd_in};
 use crate::node::{Daemon, published, with};
-use crate::server::{Running, token_of};
+use crate::server::{Running, data_folder, token_of};
 use crate::support::{Ran, mkdir, snapshot, write};
 
 /// A person's variables.
@@ -544,7 +547,19 @@ pub(crate) struct Process(pub(crate) Child);
 impl Process {
     /// Starts `urd node` on the folder `dir`, in the home `home`, and waits until it serves.
     pub(crate) async fn start(env: &RealEnv, dir: &Path, home: &Path) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_urd"))
+        Self::start_with(env, dir, home, None).await
+    }
+
+    /// Starts `urd node` as [`start`](Self::start) does, with `token` in `URD_TOKEN` if
+    /// given: in its environment, never on its command line.
+    pub(crate) async fn start_with(
+        env: &RealEnv,
+        dir: &Path,
+        home: &Path,
+        token: Option<&Token>,
+    ) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_urd"));
+        command
             .arg("node")
             .env("URD_NODE_DIR", dir)
             .env("HOME", home)
@@ -552,6 +567,11 @@ impl Process {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
             .env_remove("URD_NODE")
+            .env_remove("URD_TOKEN");
+        if let Some(token) = token {
+            command.env("URD_TOKEN", token.as_str());
+        }
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -779,6 +799,168 @@ fn an_unmount_leaves_the_folder_empty_and_a_marker_no_daemon_keeps_is_cleared() 
         assert_eq!(unmounted["schema"], "urd.unmount.v1", "{unmounted}");
         assert_eq!(names_in(&w).await, Vec::<String>::new());
         daemon.stop().await;
+    });
+}
+
+/// The number Linux gives an error of the disk, `EIO`: what a read through a mount answers
+/// when the daemon could not fetch the file.
+const EIO: i32 = 5;
+
+/// Longer than the daemon keeps what it read of its user's file of tokens.
+const TOKENS_SEEN: Duration = Duration::from_millis(1_200);
+
+/// Reads the file at `path` through the kernel: its bytes, or the number of the system's
+/// error.
+async fn read_through(path: PathBuf) -> Result<Vec<u8>, Option<i32>> {
+    blocking(move || fs::read(path).map_err(|error| error.raw_os_error())).await
+}
+
+/// Keeps `token` for the server of `url` with `urd login`, in the home of `vars`.
+async fn login(env: &RealEnv, cwd: &Path, vars: &Vars, url: &str, token: &Token) {
+    let ran = urd_in(env, cwd, vars, &["login", url], token.as_str().as_bytes()).await;
+    assert_eq!(ran.exit, Exit::Ok, "{ran:?}");
+}
+
+/// The record that the daemon of the folder `node` keeps of the working copy `id`.
+fn record_of(node: &Path, id: &str) -> PathBuf {
+    node.join("workspaces").join(id).join("record.json")
+}
+
+/// Whether the record of the working copy `id` of the daemon of `node` keeps a token: its
+/// value is never shown.
+fn keeps_token(node: &Path, id: &str) -> bool {
+    let record: Value = serde_json::from_slice(&fs::read(record_of(node, id)).unwrap()).unwrap();
+    record.get("token").is_some_and(|token| !token.is_null())
+}
+
+#[test]
+fn a_virtual_working_copy_fetches_with_the_token_its_user_keeps_now() {
+    on_mounts("tokens", |env, root, server| async move {
+        let home = root.join("home");
+        let vars = person(&home, false);
+        published(&env, &root.join("a"), &vars, &server, 12).await;
+        let node = root.join("node");
+        let mut daemon = Process::start(&env, &node, &home).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let url = server.url();
+        ok(&env, &root, &vars, &["clone", &url, "v", "--ref", "main"]).await;
+        let top = root.join("v");
+        let id = workspace_of(&top).await;
+        let file = |n: usize| top.join(format!("dir{n}")).join(format!("file{n}.txt"));
+        // The daemon keeps no token of its own: it reads its user's, as `urd login` keeps it.
+        assert!(
+            !keeps_token(&node, &id),
+            "the record of the working copy keeps a token"
+        );
+        assert!(read_through(file(0)).await.is_ok());
+
+        // Logged out, the user's daemon is too: its next fetch is refused.
+        ok(&env, &root, &vars, &["logout", &url]).await;
+        tokio::time::sleep(TOKENS_SEEN).await;
+        assert_eq!(read_through(file(1)).await, Err(Some(EIO)));
+
+        // A token of another server is refused as well; a good one is taken at once, without
+        // a restart.
+        let other = root.join("other");
+        data_folder(&env, &other).await;
+        let foreign = token_of(&env, &other, "ada", Op::Read).await;
+        login(&env, &root, &vars, &url, &foreign).await;
+        tokio::time::sleep(TOKENS_SEEN).await;
+        assert_eq!(read_through(file(2)).await, Err(Some(EIO)));
+        login(&env, &root, &vars, &url, &server.read).await;
+        tokio::time::sleep(TOKENS_SEEN).await;
+        assert!(
+            read_through(file(1))
+                .await
+                .unwrap()
+                .starts_with(b"the file 1\n")
+        );
+        assert!(
+            read_through(file(2))
+                .await
+                .unwrap()
+                .starts_with(b"the file 2\n")
+        );
+
+        // A daemon started with URD_TOKEN sends that one, whatever the file keeps.
+        ok(&env, &root, &vars, &["logout", &url]).await;
+        daemon.kill();
+        let daemon = Process::start_with(&env, &node, &home, Some(&server.read)).await;
+        up(&env, &node, &top).await;
+        assert!(
+            read_through(file(3))
+                .await
+                .unwrap()
+                .starts_with(b"the file 3\n")
+        );
+        ok(&env, &root, &vars, &["unmount", "v"]).await;
+        assert!(!is_mounted(&top));
+        drop(daemon);
+    });
+}
+
+#[test]
+fn a_token_an_older_daemon_kept_in_a_record_serves_until_the_user_s_own_is_seen() {
+    on_mounts("old-token", |env, root, server| async move {
+        let home = root.join("home");
+        let vars = person(&home, false);
+        published(&env, &root.join("a"), &vars, &server, 12).await;
+        let node = root.join("node");
+        let mut daemon = Process::start(&env, &node, &home).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let url = server.url();
+        ok(&env, &root, &vars, &["clone", &url, "v", "--ref", "main"]).await;
+        let top = root.join("v");
+        let id = workspace_of(&top).await;
+        let file = |n: usize| top.join(format!("dir{n}")).join(format!("file{n}.txt"));
+        daemon.kill();
+        // The record holds the token, as an older daemon kept it, and the user's file none.
+        let path = record_of(&node, &id);
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["token"] = Value::from(server.write.as_str());
+        fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+        ok(&env, &root, &vars, &["logout", &url]).await;
+
+        // The daemon fetches with it, and commits with it; the record, written again, keeps
+        // it no more.
+        let daemon = Process::start(&env, &node, &home).await;
+        up(&env, &node, &top).await;
+        assert!(
+            read_through(file(0))
+                .await
+                .unwrap()
+                .starts_with(b"the file 0\n")
+        );
+        let at = file(0);
+        blocking(move || fs::write(at, b"changed\n").unwrap()).await;
+        ok(&env, &top, &vars, &["commit", "-m", "with the old token"]).await;
+        assert!(
+            !keeps_token(&node, &id),
+            "the record of the working copy keeps a token"
+        );
+        assert!(
+            read_through(file(1))
+                .await
+                .unwrap()
+                .starts_with(b"the file 1\n")
+        );
+
+        // Once the user keeps one, the daemon takes theirs, and forgets the record's: a
+        // logout then ends its access.
+        login(&env, &root, &vars, &url, &server.read).await;
+        tokio::time::sleep(TOKENS_SEEN).await;
+        assert!(
+            read_through(file(2))
+                .await
+                .unwrap()
+                .starts_with(b"the file 2\n")
+        );
+        ok(&env, &root, &vars, &["logout", &url]).await;
+        tokio::time::sleep(TOKENS_SEEN).await;
+        assert_eq!(read_through(file(3)).await, Err(Some(EIO)));
+        ok(&env, &root, &vars, &["unmount", "v"]).await;
+        assert!(!is_mounted(&top));
+        drop(daemon);
     });
 }
 
