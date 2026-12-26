@@ -294,21 +294,8 @@ async fn of_mounted<E: Env>(
 /// The entry of the change `change` of a daemon's answer, for the working copy at
 /// `location`.
 fn mounted_change(change: &pn::Change, location: &Location) -> Result<ChangeEntry, Failure> {
-    let state = |state: &pn::FileState| -> Result<StateEntry, String> {
-        let kind = match state.kind {
-            buffa::EnumValue::Known(pn::FileKind::FILE_KIND_REGULAR) => FileKind::Regular,
-            buffa::EnumValue::Known(pn::FileKind::FILE_KIND_EXECUTABLE) => FileKind::Executable,
-            buffa::EnumValue::Known(pn::FileKind::FILE_KIND_SYMLINK) => FileKind::Symlink,
-            other => return Err(format!("a file of no kind it knows: {other:?}")),
-        };
-        Ok(StateEntry {
-            content: ContentId::from_hash(id_of(&state.content)?).to_string(),
-            size: state.size,
-            kind: kind_word(kind),
-        })
-    };
-    let was = change.before.as_option().map(state).transpose();
-    let now = change.after.as_option().map(state).transpose();
+    let was = change.before.as_option().map(mounted_state).transpose();
+    let now = change.after.as_option().map(mounted_state).transpose();
     let (was, now) = was
         .and_then(|was| Ok((was, now?)))
         .map_err(|error| bad_answer(location, &error))?;
@@ -328,8 +315,41 @@ fn mounted_change(change: &pn::Change, location: &Location) -> Result<ChangeEntr
     })
 }
 
+/// The entry of the file `state` of a daemon's answer; or what is wrong with it.
+pub(crate) fn mounted_state(state: &pn::FileState) -> Result<StateEntry, String> {
+    mounted_file(state).map(|state| state_entry(&state))
+}
+
+/// The file `state` of a daemon's answer; or what is wrong with it.
+pub(crate) fn mounted_file(state: &pn::FileState) -> Result<FileState, String> {
+    let kind = match state.kind {
+        buffa::EnumValue::Known(pn::FileKind::FILE_KIND_REGULAR) => FileKind::Regular,
+        buffa::EnumValue::Known(pn::FileKind::FILE_KIND_EXECUTABLE) => FileKind::Executable,
+        buffa::EnumValue::Known(pn::FileKind::FILE_KIND_SYMLINK) => FileKind::Symlink,
+        other => return Err(format!("a file of no kind it knows: {other:?}")),
+    };
+    Ok(FileState {
+        content: ContentId::from_hash(id_of(&state.content)?),
+        size: state.size,
+        kind,
+    })
+}
+
+/// The change `change` of a daemon's answer; or what is wrong with it.
+pub(crate) fn mounted_wc_change(change: &pn::Change) -> Result<Change, String> {
+    let path = RepoPath::new(&change.path).map_err(|error| error.to_string())?;
+    let was = change.before.as_option().map(mounted_file).transpose()?;
+    let now = change.after.as_option().map(mounted_file).transpose()?;
+    match (was, now) {
+        (None, Some(now)) => Ok(Change::Added { path, now }),
+        (Some(was), None) => Ok(Change::Removed { path, was }),
+        (Some(was), Some(now)) => Ok(Change::Modified { path, was, now }),
+        (None, None) => Err("a change of no file".to_owned()),
+    }
+}
+
 /// The id of 32 `bytes`.
-fn id_of(bytes: &[u8]) -> Result<Hash, String> {
+pub(crate) fn id_of(bytes: &[u8]) -> Result<Hash, String> {
     <[u8; Hash::LEN]>::try_from(bytes)
         .map(Hash::from_bytes)
         .map_err(|_| format!("an id of {} bytes", bytes.len()))
@@ -337,7 +357,7 @@ fn id_of(bytes: &[u8]) -> Result<Hash, String> {
 
 /// The failure of a daemon's answer that does not read, for the working copy at
 /// `location`: `why`.
-fn bad_answer(location: &Location, why: &dyn std::fmt::Display) -> Failure {
+pub(crate) fn bad_answer(location: &Location, why: &dyn std::fmt::Display) -> Failure {
     Failure::io(
         "the daemon gave a status that does not read",
         Some(&location.top),

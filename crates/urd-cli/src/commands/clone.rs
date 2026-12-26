@@ -288,19 +288,23 @@ async fn mount<E: Env>(args: &CloneArgs, context: &mut Context<E>) -> Result<Clo
     let fallback = context.identity().await.ok().map(|person| person.name);
     let follows = follows(&client, &location, args, reference, fallback).await?;
     let failed = |error: &urd_engine::Error| repo::engine_failure(error, &location);
-    let head = match &follows {
-        Follows::Ref(name) => client
-            .reference(name)
-            .await
-            .map_err(|e| failed(&e))?
-            .map(|found| found.head),
-        Follows::Workspace(name) => {
+    // A ref's version counts the moves of the working copy, from none.
+    let (head, version) = match &follows {
+        Follows::Ref(name) => (
             client
+                .reference(name)
+                .await
+                .map_err(|e| failed(&e))?
+                .map(|found| found.head),
+            0,
+        ),
+        Follows::Workspace(name) => {
+            let now = client
                 .workspace(name)
                 .await
                 .map_err(|e| failed(&e))?
-                .ok_or_else(|| no_such_workspace(name))?
-                .head
+                .ok_or_else(|| no_such_workspace(name))?;
+            (now.head, now.version)
         }
     };
     let Some(head) = head else {
@@ -328,6 +332,7 @@ async fn mount<E: Env>(args: &CloneArgs, context: &mut Context<E>) -> Result<Clo
             .map(|region| region.folder.as_str().to_owned())
             .collect(),
         regions: access.reads.iter().map(ToString::to_string).collect(),
+        version,
         ..Default::default()
     };
     control.mount(request).await.map_err(|e| failed(&e))?;

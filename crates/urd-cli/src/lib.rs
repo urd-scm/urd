@@ -259,9 +259,11 @@
 //! On Linux the daemon also mounts virtual working copies: `urd clone URL [DIR]` without
 //! `--materialized` asks it to mount the repository at `DIR`, whose files it fetches as they
 //! are read, into the one cache, and whose changes it keeps in its folder; it mounts them
-//! again when it starts. In one, `urd status` asks the daemon, `urd unmount` ends it, and
-//! the other commands that need a repository refuse with `virtual-working-copy` (see
-//! [`mounted`]). Elsewhere, a clone is `--materialized`.
+//! again when it starts. In one, `urd status` and `urd diff` ask the daemon, `urd commit`
+//! has it record the changes on the server, `urd sync` and `urd switch` have it move the
+//! working copy with its changes, `urd unmount` ends it, and the other commands that need a
+//! repository refuse with `virtual-working-copy` (see [`mounted`]). Elsewhere, a clone is
+//! `--materialized`.
 //!
 //! # Revisions
 //!
@@ -663,8 +665,8 @@ async fn dispatch<E: Env>(
     match line.command {
         Some(Command::Init { dir }) => reply(commands::init::run(dir, context).await),
         Some(Command::Status(args)) => reply(Box::pin(commands::status::run(&args, context)).await),
-        Some(Command::Commit { messages }) => {
-            reply(commands::commit::run(&messages, context).await)
+        Some(Command::Commit { messages, paths }) => {
+            reply(commands::commit::run(&messages, &paths, context).await)
         }
         Some(Command::Log(args)) if json => document(commands::log::document(&args, context).await),
         Some(Command::Log(args)) => {
@@ -807,9 +809,9 @@ mod tests {
 
     use super::*;
 
-    /// The size of the future a function of two arguments gives: the function is not
+    /// The size of the future a function of three arguments gives: the function is not
     /// called.
-    fn size2<A, B, F: Future>(_: impl FnOnce(A, B) -> F) -> usize {
+    fn size3<A, B, C, F: Future>(_: impl FnOnce(A, B, C) -> F) -> usize {
         size_of::<F>()
     }
 
@@ -830,7 +832,7 @@ mod tests {
         for (name, size, bound) in [
             ("run", size4(run::<SimEnv>), 8_704),
             ("dispatch", size4(dispatch::<SimEnv>), 7_680),
-            ("commit", size2(commands::commit::run::<SimEnv>), 6_144),
+            ("commit", size3(commands::commit::run::<SimEnv>), 6_144),
         ] {
             assert!(
                 size <= bound,

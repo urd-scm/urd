@@ -251,6 +251,7 @@ fn the_syncs_of_a_commit_of_ten_files_each_with_its_call() {
                     email: "ada@example.com".to_owned(),
                 },
                 offset: Some(0),
+                only: Vec::new(),
             };
             let mut warnings = Vec::new();
             let rules = IgnoreRules::urd();
@@ -567,6 +568,7 @@ async fn commit_with_spy<E: Env>(
             email: "ada@example.com".to_owned(),
         },
         offset: Some(0),
+        only: Vec::new(),
     };
     let rules = IgnoreRules::urd();
     let made = commit::commit(

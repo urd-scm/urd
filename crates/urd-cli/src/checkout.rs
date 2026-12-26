@@ -48,6 +48,16 @@ pub enum Follows {
 }
 
 impl Follows {
+    /// What `text` names, as [`Display`](std::fmt::Display) writes it: `workspace NAME` or
+    /// `ref NAME`; `None` if it names neither.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.split_once(' ')? {
+            ("workspace", name) => WorkspaceName::new(name).ok().map(Self::Workspace),
+            ("ref", name) => RefName::new(name).ok().map(Self::Ref),
+            _ => None,
+        }
+    }
+
     /// The ref it is, if it is one.
     pub fn reference(&self) -> Option<&RefName> {
         match self {

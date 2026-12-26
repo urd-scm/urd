@@ -17,8 +17,13 @@
 //! A working copy of a local repository follows a workspace of it: `--ref` is for a working
 //! copy of a repository on a server (`not-remote` otherwise).
 //!
+//! In a virtual working copy, the changes stay: the daemon moves it to the head of the
+//! workspace or the ref, merging its changes there as a sync does (see
+//! [`sync`](crate::commands::sync)), and it follows them from then on.
+//!
 //! The answer is the document `urd.switch.v1`: the workspace or the ref followed, the
-//! changesets the working copy was and is at, and the files written and removed.
+//! changesets the working copy was and is at, the files written and removed, and, in a
+//! virtual working copy, the files merged and the conflicts, as `urd.sync.v1` gives them.
 
 use std::io;
 
@@ -32,16 +37,18 @@ use urd_types::id::ChangesetId;
 use crate::api::Api;
 use crate::checkout::{self, Follows};
 use crate::cli::SwitchArgs;
-use crate::commands::sync::{clean, move_to, no_such_workspace};
+use crate::commands::sync::{clean, move_to, no_such_workspace, write_conflicts};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::follow;
 use crate::git::IgnoreRules;
 use crate::materialize::{Moved, StoreTrees, materialize, record_links_as_files};
+use crate::mounted::{self, ConflictEntry, Mounted};
 use crate::output::{Answer, Document};
 use crate::progress::Line;
 use crate::repo::{self, Access, Opened, engine_failure};
 use crate::repository::Location;
+use crate::url::RepoUrl;
 
 /// The answer of `urd switch`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -60,6 +67,14 @@ pub struct Switched {
     pub written: u64,
     /// The files removed.
     pub removed: u64,
+    /// The files whose changes in the working copy were merged with the changeset moved
+    /// to: in a virtual working copy only.
+    pub merged: Vec<String>,
+    /// The conflicts of that merge.
+    pub conflicts: Vec<ConflictEntry>,
+    /// Whether the working copy is virtual, whose files no switch writes.
+    #[serde(skip)]
+    pub mounted: bool,
 }
 
 impl Document for Switched {
@@ -74,13 +89,18 @@ impl Answer for Switched {
             (None, None) => String::new(),
         };
         let at = self.to.as_deref().map_or("no changeset", |to| to);
-        writeln!(
-            out,
-            "following {what} at {}: {} files written, {} removed",
-            short_text(at),
-            self.written,
-            self.removed
-        )
+        if self.mounted {
+            writeln!(out, "following {what} at {}", short_text(at))?;
+        } else {
+            writeln!(
+                out,
+                "following {what} at {}: {} files written, {} removed",
+                short_text(at),
+                self.written,
+                self.removed
+            )?;
+        }
+        write_conflicts(&self.conflicts, out)
     }
 }
 
@@ -162,6 +182,9 @@ pub async fn run<E: Env>(
     context: &mut Context<E>,
     err: &mut dyn io::Write,
 ) -> Result<Switched, Failure> {
+    if let Some(mounted) = context.mounted().await? {
+        return Box::pin(of_mounted(args, context, &mounted)).await;
+    }
     let location = context.repository().await?;
     let rules = context.ignore_rules().await?;
     let env = context.env().clone();
@@ -185,6 +208,93 @@ pub async fn run<E: Env>(
         context.warn(warning);
     }
     switched
+}
+
+/// Switches the virtual working copy `mounted` as `args` says: the workspace or the ref
+/// read on the server, and the daemon moving the working copy there with its changes.
+///
+/// # Errors
+///
+/// As [`run`], but for `uncommitted-changes`; `changed-during-call` if another command
+/// moved the working copy meanwhile.
+async fn of_mounted<E: Env>(
+    args: &SwitchArgs,
+    context: &Context<E>,
+    mounted: &Mounted,
+) -> Result<Switched, Failure> {
+    let location = Location::of_top(mounted.top.clone());
+    let control = mounted::control(context.env(), &mounted.node).await?;
+    let kept = mounted::held(&control, mounted).await?;
+    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let failed = |error: urd_engine::Error| engine_failure(&error, &location);
+    let (follows, head, version) = match (&args.workspace, &args.reference) {
+        (Some(name), _) => {
+            let now = client
+                .workspace(name)
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| no_such_workspace(name))?;
+            (Follows::Workspace(name.clone()), now.head, now.version)
+        }
+        (None, Some(reference)) => {
+            let found = client
+                .reference(reference)
+                .await
+                .map_err(failed)?
+                .ok_or_else(|| no_such_reference(reference))?;
+            (
+                Follows::Ref(reference.clone()),
+                Some(found.head),
+                kept.version + 1,
+            )
+        }
+        (None, None) => return Err(missing_destination()),
+    };
+    let Some(head) = head else {
+        return Err(Failure::new(
+            format!(
+                "{follows} has no changeset on the server: a virtual working copy can't follow it"
+            ),
+            Some("switch to a workspace or a ref with changesets".to_owned()),
+            Details::NoSuchWorkspace {
+                workspace: follows.to_string(),
+            },
+        ));
+    };
+    let tree = client.root_tree(head).await.map_err(failed)?;
+    let moved = mounted::move_to(
+        &control,
+        mounted,
+        kept.changeset,
+        (head, tree, version),
+        Some(&follows),
+    )
+    .await?;
+    Ok(Switched {
+        workspace: follows.workspace().map(ToString::to_string),
+        reference: follows.reference().map(ToString::to_string),
+        from: Some(kept.changeset.to_string()),
+        to: Some(head.to_string()),
+        written: 0,
+        removed: 0,
+        merged: moved.merged,
+        conflicts: moved.conflicts,
+        mounted: true,
+    })
+}
+
+/// The failure of a switch that names neither a workspace nor a ref.
+fn missing_destination() -> Failure {
+    Failure::new(
+        "name a workspace to switch to, or a ref with --ref",
+        Some("`urd help switch` tells what it accepts".to_owned()),
+        Details::Usage {
+            problem: "missing-argument",
+            argument: Some("WORKSPACE".to_owned()),
+            value: None,
+            suggestions: Vec::new(),
+        },
+    )
 }
 
 /// Switches the working copy of `opened` as `args` says.
@@ -236,18 +346,7 @@ async fn switch<E: Env, M: MetaBackend>(
                 version: None,
             }
         }
-        (None, None) => {
-            return Err(Failure::new(
-                "name a workspace to switch to, or a ref with --ref",
-                Some("`urd help switch` tells what it accepts".to_owned()),
-                Details::Usage {
-                    problem: "missing-argument",
-                    argument: Some("WORKSPACE".to_owned()),
-                    value: None,
-                    suggestions: Vec::new(),
-                },
-            ));
-        }
+        (None, None) => return Err(missing_destination()),
     };
     let scanned = repo::scan(env, &opened.engine, location, rules, warnings).await?;
     match opened.remote() {
@@ -285,6 +384,9 @@ async fn switch<E: Env, M: MetaBackend>(
         to: id(head),
         written: moved.written,
         removed: moved.removed,
+        merged: Vec::new(),
+        conflicts: Vec::new(),
+        mounted: false,
     })
 }
 

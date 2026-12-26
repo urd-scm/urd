@@ -32,6 +32,10 @@
 //! **Regions**: the contents of a file are read in the region its path is in. A file of a
 //! region the user doesn't read is shown restricted: its sizes and ids, never its bytes
 //! (`restricted` in a document, a line `Restricted files … differ` in the patch).
+//!
+//! **In a virtual working copy**, the diff is of the head and the files: the status is the
+//! daemon's, the new side of a file read through the mount, the old side from the server.
+//! `--from` and `--to` are refused with `virtual-working-copy`.
 
 use std::path::Path;
 
@@ -48,18 +52,21 @@ use urd_wc::{Change as WcChange, FileState, read_verified};
 use crate::cli::DiffArgs;
 use crate::commands::commit::read_failure;
 use crate::commands::status::{
-    ChangeEntry, ProblemEntry, change_entry, problem_entry, problem_text, state_entry,
+    ChangeEntry, ProblemEntry, bad_answer, change_entry, mounted_wc_change, problem_entry,
+    problem_text, state_entry,
 };
 use crate::commands::{document_limit, person_page};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::git::IgnoreRules;
+use crate::mounted::{self, Mounted};
 use crate::output::{Document, Parts, Stop};
 use crate::patch::{self, Sealed, Side};
 use crate::repo::{self, engine_failure, store_dir};
 use crate::repository::Location;
 use crate::resolve::Resolver;
 use crate::revision;
+use crate::url::RepoUrl;
 
 /// The document of `urd diff`: a page of the files that differ.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -115,6 +122,18 @@ pub struct Asked<'a> {
 /// The failures of finding and opening the repository, of the revisions and of the
 /// engine; against the disk, `io` if the working copy can't be read.
 pub async fn document<E: Env>(args: &DiffArgs, context: &mut Context<E>) -> Result<Diff, Failure> {
+    if let Some(mounted) = context.mounted().await? {
+        let (head, changes) = Box::pin(mounted_status(args, context, &mounted)).await?;
+        let limit = document_limit(args.limit);
+        let (changes, more) = cut(&changes, args.after.as_ref(), Some(limit));
+        return Ok(Diff {
+            from: head.map(|id| id.to_string()),
+            to: None,
+            changes: changes.iter().map(change_entry).collect(),
+            more,
+            problems: Vec::new(),
+        });
+    }
     let location = context.repository().await?;
     let rules = rules(args, context).await?;
     let env = context.env().clone();
@@ -159,6 +178,9 @@ pub async fn text<E: Env>(
     context: &mut Context<E>,
     parts: &mut Parts<'_>,
 ) -> Result<(), Stop> {
+    if let Some(mounted) = context.mounted().await? {
+        return Box::pin(mounted_text(args, context, &mounted, parts)).await;
+    }
     let location = context.repository().await?;
     let rules = rules(args, context).await?;
     let env = context.env().clone();
@@ -187,6 +209,89 @@ pub async fn text<E: Env>(
     }
     .await;
     repo.close(context).await;
+    for warning in warnings {
+        context.warn(warning);
+    }
+    written
+}
+
+/// The head of the virtual working copy `mounted` and its changes, as its daemon gives
+/// them, for a diff of `args`.
+///
+/// # Errors
+///
+/// `virtual-working-copy` with `--from` or `--to`; `no-daemon` if the daemon of the working
+/// copy does not run; the daemon's failures.
+async fn mounted_status<E: Env>(
+    args: &DiffArgs,
+    context: &Context<E>,
+    mounted: &Mounted,
+) -> Result<(Option<ChangesetId>, Vec<WcChange>), Failure> {
+    if args.from.is_some() || args.to.is_some() {
+        let mut failure = mounted::refused(&mounted.top);
+        failure.message = format!(
+            "{} is a virtual working copy, where `urd diff` compares the head with the files: \
+             --from and --to are not taken there yet",
+            mounted.top.display()
+        );
+        failure.hint = Some("clone with --materialized to compare changesets".to_owned());
+        return Err(failure);
+    }
+    let location = Location::of_top(mounted.top.clone());
+    let control = mounted::control(context.env(), &mounted.node).await?;
+    let answer = control
+        .status(&mounted.workspace, None)
+        .await
+        .map_err(|error| engine_failure(&error, &location))?;
+    let head = match answer.workspace.as_option() {
+        Some(workspace) => Some(mounted::held_of(workspace, &location)?.changeset),
+        None => None,
+    };
+    let changes = answer
+        .changes
+        .iter()
+        .map(mounted_wc_change)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| bad_answer(&location, &error))?;
+    Ok((head, changes))
+}
+
+/// Writes the patch of the virtual working copy `mounted` as `args` says, to `parts`: the
+/// old side of each file read from the server, the new side through the mount.
+///
+/// # Errors
+///
+/// As [`text`].
+async fn mounted_text<E: Env>(
+    args: &DiffArgs,
+    context: &mut Context<E>,
+    mounted: &Mounted,
+    parts: &mut Parts<'_>,
+) -> Result<(), Stop> {
+    let (_, changes) = mounted_status(args, context, mounted).await?;
+    let location = Location::of_top(mounted.top.clone());
+    let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+    let env = context.env().clone();
+    let cwd = context.cwd().to_path_buf();
+    let asked = Asked {
+        after: args.after.as_ref(),
+        limit: args.limit,
+        context: args.context.unwrap_or(urd_text::CONTEXT),
+    };
+    let mut warnings = Vec::new();
+    // A mount holds links as links.
+    let disk = (location.top.as_path(), cwd.as_path(), true);
+    let written = write_disk(
+        &env,
+        &client,
+        &location,
+        disk,
+        &changes,
+        &asked,
+        parts,
+        &mut warnings,
+    )
+    .await;
     for warning in warnings {
         context.warn(warning);
     }
@@ -313,50 +418,85 @@ pub async fn write<E: Env, A: RepoApi>(
         Sides::Disk { from } => {
             let status = repo::scan_against(env, api, location, from, rules, warnings).await?;
             warn_problems(&status, location, cwd, warnings);
-            let access = regions(api, location).await?;
-            let (changes, more) = cut(&status.changes, asked.after, asked.limit);
-            for change in changes {
-                let path = change.path();
-                let was = match change.was() {
-                    Some(was) => Some(content_at(api, location, &access, path, was.content).await?),
-                    None => None,
-                };
-                // A file the base holds in a region the user doesn't read.
-                if matches!(was, Some(None)) {
-                    let sealed = |state: &FileState| Sealed {
-                        kind: state.kind,
-                        size: state.size,
-                        content: state.content,
-                    };
-                    let (was, now) = (change.was().map(sealed), change.now().map(sealed));
-                    parts.write(|out| patch::write_restricted(out, path, was, now))?;
-                    continue;
-                }
-                let was = was.flatten();
-                let now = match change.now() {
-                    Some(now) => Some(
-                        read_verified(env, &location.top, path, now, rules.makes_links())
-                            .await
-                            .map_err(|error| read_failure(error, path, location, cwd, "diff"))?,
-                    ),
-                    None => None,
-                };
-                let was = change.was().zip(was.as_deref()).map(|(state, bytes)| Side {
-                    kind: state.kind,
-                    bytes,
-                });
-                let now = change.now().zip(now.as_deref()).map(|(state, bytes)| Side {
-                    kind: state.kind,
-                    bytes,
-                });
-                parts.write(|out| patch::write_file(out, path, was, now, asked.context))?;
-            }
-            if more && let Some(last) = changes.last() {
-                warnings.push(more_files(last.path()));
-            }
-            Ok(())
+            let disk = (location.top.as_path(), cwd, rules.makes_links());
+            write_disk(
+                env,
+                api,
+                location,
+                disk,
+                &status.changes,
+                asked,
+                parts,
+                warnings,
+            )
+            .await
         }
     }
+}
+
+/// Writes the patch of `changes`, the status of the files on disk, as `asked` says, to
+/// `parts`: the old side of each file read through `api`, the new side from the disk at
+/// `top`, links as links if the system makes them (`links`); for a call in `cwd`.
+///
+/// # Errors
+///
+/// As [`text`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the place of the call, the disk, the changes, what it asks, and where it writes"
+)]
+async fn write_disk<E: Env, A: RepoApi>(
+    env: &E,
+    api: &A,
+    location: &Location,
+    (top, cwd, links): (&Path, &Path, bool),
+    changes: &[WcChange],
+    asked: &Asked<'_>,
+    parts: &mut Parts<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<(), Stop> {
+    let access = regions(api, location).await?;
+    let (changes, more) = cut(changes, asked.after, asked.limit);
+    for change in changes {
+        let path = change.path();
+        let was = match change.was() {
+            Some(was) => Some(content_at(api, location, &access, path, was.content).await?),
+            None => None,
+        };
+        // A file the base holds in a region the user doesn't read.
+        if matches!(was, Some(None)) {
+            let sealed = |state: &FileState| Sealed {
+                kind: state.kind,
+                size: state.size,
+                content: state.content,
+            };
+            let (was, now) = (change.was().map(sealed), change.now().map(sealed));
+            parts.write(|out| patch::write_restricted(out, path, was, now))?;
+            continue;
+        }
+        let was = was.flatten();
+        let now = match change.now() {
+            Some(now) => Some(
+                read_verified(env, top, path, now, links)
+                    .await
+                    .map_err(|error| read_failure(error, path, location, cwd, "diff"))?,
+            ),
+            None => None,
+        };
+        let was = change.was().zip(was.as_deref()).map(|(state, bytes)| Side {
+            kind: state.kind,
+            bytes,
+        });
+        let now = change.now().zip(now.as_deref()).map(|(state, bytes)| Side {
+            kind: state.kind,
+            bytes,
+        });
+        parts.write(|out| patch::write_file(out, path, was, now, asked.context))?;
+    }
+    if more && let Some(last) = changes.last() {
+        warnings.push(more_files(last.path()));
+    }
+    Ok(())
 }
 
 /// The changes of `changes` after `after`, at most `limit`, and whether more follow them.
