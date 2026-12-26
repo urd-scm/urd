@@ -154,6 +154,12 @@ impl FakeKernel {
         (i32_at(&msg, 4), msg[16..].to_vec())
     }
 
+    /// Takes no more replies, as a kernel that no longer waits for them: writing one then
+    /// fails. (`/dev/fuse` fails such a write with `ENOENT`; a socket, with `EPIPE`.)
+    pub(crate) fn stop_taking_replies(&self) {
+        rustix::net::shutdown(&self.ours, rustix::net::Shutdown::Read).unwrap();
+    }
+
     /// Whether a message is waiting, without waiting for one.
     pub(crate) fn pending(&self) -> bool {
         let mut buf = [0u8; 1];

@@ -10,6 +10,14 @@
 //! unanswered answers `EIO` and logs a warning, so a request is never left waiting; a
 //! handler that panics answers `EIO` the same way. A reply the kernel no longer waits for
 //! (its caller was interrupted, or the connection ended) is dropped without an error.
+//!
+//! # References to nodes
+//!
+//! The answers that hand the kernel a node ([`ReplyEntry::entry`], [`ReplyCreate`]'s, and
+//! [`ReplyDirectoryPlus::ok`] for each entry) give it a lookup reference, which it gives
+//! back with FORGET. They say whether the kernel took them: a [`Delivery`]. A filesystem
+//! that counts references counts one only for [`Delivery::Delivered`]; the kernel sends no
+//! FORGET for an answer it didn't take.
 
 use std::ffi::OsStr;
 use std::os::fd::{AsFd, OwnedFd};
@@ -24,6 +32,37 @@ use crate::abi::{self, fopen};
 use crate::device;
 use crate::passthrough::BackingId;
 use crate::request::Timestamp;
+
+/// Whether the kernel took an answer that hands it references to nodes: see
+/// [References to nodes](self#references-to-nodes).
+#[must_use = "a lost answer handed the kernel no reference: the filesystem must not count one"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// The kernel took the answer, and with it a lookup reference to each node it hands
+    /// over, which it gives back with FORGET in time.
+    Delivered,
+    /// The kernel took no answer: it no longer waited for it (the request was interrupted
+    /// and ended, or queued again by [`Connection::resend`](crate::Connection::resend)),
+    /// it refused it, or the connection is gone. It holds no reference from this answer,
+    /// will send no FORGET for it, and holds no open file from it (no RELEASE either): the
+    /// filesystem must not count them.
+    Lost,
+}
+
+impl Delivery {
+    /// Whether the kernel took the answer.
+    pub fn is_delivered(self) -> bool {
+        self == Delivery::Delivered
+    }
+
+    fn of(taken: bool) -> Delivery {
+        if taken {
+            Delivery::Delivered
+        } else {
+            Delivery::Lost
+        }
+    }
+}
 
 /// The attributes of a node, as `stat(2)` shows them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -191,10 +230,11 @@ struct Reply {
 }
 
 impl Reply {
-    fn send(mut self, error: i32, parts: &[&[u8]]) {
-        if let Some(fd) = self.fd.take() {
-            send(&fd, self.unique, self.opcode, error, parts);
-        }
+    /// Writes the answer; whether the kernel took it.
+    fn send(mut self, error: i32, parts: &[&[u8]]) -> bool {
+        self.fd
+            .take()
+            .is_some_and(|fd| send(&fd, self.unique, self.opcode, error, parts))
     }
 
     fn ok(self) {
@@ -206,15 +246,20 @@ impl Reply {
     }
 }
 
-/// Writes a reply, and logs what goes wrong: there is no one else to tell.
-fn send(fd: &OwnedFd, unique: u64, opcode: u32, error: i32, parts: &[&[u8]]) {
+/// Writes a reply, and logs what goes wrong: there is no one else to tell. Whether the
+/// kernel took it: it takes a reply whole or not at all.
+fn send(fd: &OwnedFd, unique: u64, opcode: u32, error: i32, parts: &[&[u8]]) -> bool {
     match device::write_message(fd.as_fd(), unique, error, parts) {
-        Ok(()) => {}
+        Ok(()) => true,
         // The kernel no longer waits for the request: its caller was interrupted, or the
         // connection ended.
-        Err(e) if matches!(e.raw_os_error(), Some(code) if code == Raw::NOENT.raw_os_error() || code == Raw::NODEV.raw_os_error()) =>
-            {}
-        Err(e) => tracing::warn!(unique, opcode, error, "a reply was not taken: {e}"),
+        Err(e) if matches!(e.raw_os_error(), Some(code) if code == Raw::NOENT.raw_os_error() || code == Raw::NODEV.raw_os_error()) => {
+            false
+        }
+        Err(e) => {
+            tracing::warn!(unique, opcode, error, "a reply was not taken: {e}");
+            false
+        }
     }
 }
 
@@ -397,9 +442,11 @@ pub struct ReplyEntry {
 }
 
 impl ReplyEntry {
-    /// Answers the node `entry`.
-    pub fn entry(self, entry: &Entry) {
-        self.reply.send(0, &[&entry.encode().to_bytes()]);
+    /// Answers the node `entry`, which hands the kernel a lookup reference to it if it
+    /// takes the answer: see [`Delivery`]. A node id of 0 is a negative entry, as
+    /// [`negative`](ReplyEntry::negative) answers, and hands over nothing.
+    pub fn entry(self, entry: &Entry) -> Delivery {
+        Delivery::of(self.reply.send(0, &[&entry.encode().to_bytes()]))
     }
 
     /// Answers that the name has no node, which the kernel may remember for `ttl` (an
@@ -519,21 +566,32 @@ pub struct ReplyCreate {
 }
 
 impl ReplyCreate {
-    /// Answers the new node `entry` and its open file `fh` with the flags `flags`.
-    pub fn created(self, entry: &Entry, fh: u64, flags: u32) {
-        self.send(entry, &open_out(fh, flags, None, false));
+    /// Answers the new node `entry` and its open file `fh` with the flags `flags`, which
+    /// hands the kernel a lookup reference to the node and the open file if it takes the
+    /// answer: see [`Delivery`].
+    pub fn created(self, entry: &Entry, fh: u64, flags: u32) -> Delivery {
+        self.send(entry, &open_out(fh, flags, None, false))
     }
 
     /// Answers the new node `entry` and its open file `fh`, passed through to `backing`:
-    /// see [`ReplyOpen::passthrough`].
-    pub fn created_passthrough(self, entry: &Entry, fh: u64, flags: u32, backing: &BackingId) {
+    /// see [`ReplyOpen::passthrough`], and [`created`](ReplyCreate::created) for the
+    /// [`Delivery`].
+    pub fn created_passthrough(
+        self,
+        entry: &Entry,
+        fh: u64,
+        flags: u32,
+        backing: &BackingId,
+    ) -> Delivery {
         let open = open_out(fh, flags, Some(backing), self.passthrough);
-        self.send(entry, &open);
+        self.send(entry, &open)
     }
 
-    fn send(self, entry: &Entry, open: &abi::OpenOut) {
-        self.reply
-            .send(0, &[&entry.encode().to_bytes(), &open.to_bytes()]);
+    fn send(self, entry: &Entry, open: &abi::OpenOut) -> Delivery {
+        Delivery::of(
+            self.reply
+                .send(0, &[&entry.encode().to_bytes(), &open.to_bytes()]),
+        )
     }
 }
 
@@ -631,7 +689,8 @@ impl ReplyCopy {
             let out = abi::CopyFileRangeOut {
                 bytes_copied: copied,
             };
-            return self.reply.send(0, &[&out.to_bytes()]);
+            self.reply.send(0, &[&out.to_bytes()]);
+            return;
         }
         match u32::try_from(copied) {
             Ok(size) => {
@@ -725,8 +784,11 @@ impl ReplyDirectoryPlus {
         true
     }
 
-    /// Answers the entries added: none means the end of the directory.
-    pub fn ok(self) {
-        self.reply.send(0, &[&self.buf]);
+    /// Answers the entries added: none means the end of the directory. If the kernel takes
+    /// the answer ([`Delivery::Delivered`]), it took a lookup reference to the node of each
+    /// entry added with a node id other than 0, except `.` and `..`; if it doesn't
+    /// ([`Delivery::Lost`]), it took none.
+    pub fn ok(self) -> Delivery {
+        Delivery::of(self.reply.send(0, &[&self.buf]))
     }
 }

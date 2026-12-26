@@ -61,7 +61,8 @@ impl Filesystem for Counted {
     fn lookup(&self, _: &Context<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         self.requests.fetch_add(1, Ordering::Relaxed);
         if parent == ROOT_ID && name == "file" {
-            reply.entry(&Entry {
+            // Nothing is counted: this filesystem never forgets its one file.
+            let _ = reply.entry(&Entry {
                 ino: FILE,
                 generation: 0,
                 attr: self.attr(FILE),
