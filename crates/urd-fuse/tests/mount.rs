@@ -5,6 +5,10 @@
 //! (`CARGO_TARGET_TMPDIR`), and unmounts even when it fails. Without `/dev/fuse` or
 //! `fusermount3` the tests are skipped with the reason printed, unless
 //! `URD_FUSE_MOUNT_TESTS=required` (as in CI), which makes that a failure.
+//!
+//! The tests mount one at a time: a test that starts a process (`fusermount3`) while another
+//! holds a file open in its mount gives the child a copy of that file until it execs, and
+//! the other test, unmounting then, would find its mount busy.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -28,7 +32,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use urd_fuse::abi::{ROOT_ID, init_flags};
@@ -557,6 +561,14 @@ struct TestMount {
     dir: PathBuf,
     mounted: Option<urd_fuse::Mounted>,
     state: Arc<Mutex<State>>,
+    /// Dropped last, once the mount is gone.
+    _one_at_a_time: MutexGuard<'static, ()>,
+}
+
+/// Held by a test for as long as it mounts: see the top of the file.
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    static MOUNTING: Mutex<()> = Mutex::new(());
+    MOUNTING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A new folder of the test's own under the build's folder for tests.
@@ -608,6 +620,7 @@ impl TestMount {
         if !can_mount() {
             return None;
         }
+        let serial = one_at_a_time();
         let dir = test_dir(name);
         let point = dir.join("mnt");
         fs::create_dir(&point).unwrap();
@@ -629,6 +642,7 @@ impl TestMount {
             dir,
             mounted: Some(mounted),
             state,
+            _one_at_a_time: serial,
         })
     }
 
@@ -920,6 +934,7 @@ fn a_connection_taken_over_goes_on_without_a_second_init() {
     if !can_mount() {
         return;
     }
+    let _one_at_a_time = one_at_a_time();
     let dir = test_dir("takeover");
     let point = dir.join("mnt");
     fs::create_dir(&point).unwrap();
@@ -954,6 +969,7 @@ fn a_mount_fusermount3_refuses_is_an_error() {
     if !can_mount() {
         return;
     }
+    let _one_at_a_time = one_at_a_time();
     let dir = test_dir("refused");
     let e = Mount::new(&dir.join("not-there"), &MountOptions::new()).unwrap_err();
     assert!(e.to_string().contains("fusermount3"), "{e}");
