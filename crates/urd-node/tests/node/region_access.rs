@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use tokio::sync::Notify;
 use urd_auth::{Grant, Op, Repos, Revoked, RootKey, Token, Verifier};
-use urd_engine::{Engine, Error, Refusal, Region, RepoApi, WorkspaceName};
+use urd_engine::{Engine, Error, Refusal, Region, RepoApi, TransportKind, WorkspaceName};
 use urd_env::{Env, Fs as _, RealEnv};
 use urd_meta::MemMeta;
+use urd_node::NodeOptions;
 use urd_rpc::{Guard, ObjectStore, ObjectsError, Part, RemoteClient, Resolve, ServiceOptions};
 use urd_store::{MemObjects, Namespace, ObjectBackend, Put, RegionId, SetOnce, StoreError, Stored};
 use urd_types::Hash;
@@ -22,6 +23,7 @@ use urd_types::object::ObjectType;
 
 use crate::common::{Daemon, options};
 use crate::rpc::{MemEngine, Scratch, Server, changeset, content, encoded, path, run, write};
+use crate::trust::answer_kind;
 
 fn hr() -> Namespace {
     Namespace::Region(RegionId::new("hr").unwrap())
@@ -173,6 +175,11 @@ struct Served {
 
 impl Served {
     async fn start() -> Self {
+        Self::start_with(options()).await
+    }
+
+    /// The server, and a daemon with the options `options` in front of it.
+    async fn start_with(options: NodeOptions) -> Self {
         let env = RealEnv::new();
         let key = RootKey::generate(&env).unwrap();
         let verifier = Arc::new(Verifier::new(key.public()));
@@ -199,7 +206,7 @@ impl Served {
         };
         let server = Server::with_router(&env, urd_rpc::router_with(acting, &guarded)).await;
         let scratch = Scratch::new();
-        let daemon = Daemon::start(&env, &scratch.dir.join("node"), options()).await;
+        let daemon = Daemon::start(&env, &scratch.dir.join("node"), options).await;
         Self {
             env,
             key,
@@ -584,6 +591,45 @@ fn a_token_is_trusted_in_a_region_once_the_server_s_answer_to_an_expansion_of_it
         let mut expected = secrets.clone();
         expected.sort();
         assert_eq!(contents, expected);
+        served.stop().await;
+    });
+}
+
+#[test]
+fn the_trust_an_expansion_gives_runs_from_the_start_of_its_answer_not_from_its_end() {
+    run(async {
+        // A window of trust shorter than the answer below takes.
+        let window = Duration::from_secs(2);
+        let served = Served::start_with(options().with_trust(window)).await;
+        let (root, secrets) = people_tree(&served).await;
+        // Ada expands the tree with the region: the server sends the public part of the
+        // answer, then waits.
+        served.budget.set(Some(4));
+        let token = served.token("ada", Op::Read);
+        let ada = served
+            .daemon
+            .client(&served.server.url("mono"))
+            .with_token(&token);
+        let mut answer = ada
+            .objects()
+            .expand_in(root, None, Some(1 << 20), &[hr_id()])
+            .await
+            .unwrap();
+        answer.next().await.unwrap().unwrap();
+        // Her token is revoked on the server, and the window runs out before the answer ends.
+        served
+            .verifier
+            .revoke(Revoked::none().with(&token.ids().unwrap()[0]).unwrap());
+        tokio::time::sleep(window + Duration::from_millis(500)).await;
+        served.budget.set(None);
+        while answer.next().await.unwrap().is_some() {}
+        // The server accepted her token as its answer started, longer ago than the window:
+        // what the daemon holds of the region is hers only once the server says so again,
+        // and it refuses.
+        assert_eq!(
+            answer_kind(ada.objects().get_in(&hr(), &secrets[..1]).await).await,
+            TransportKind::Unauthenticated
+        );
         served.stop().await;
     });
 }
