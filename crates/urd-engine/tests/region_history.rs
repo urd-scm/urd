@@ -2,7 +2,7 @@
 //! contents of every past version of its files copied into its namespace, served to its
 //! readers meanwhile from where they were, then the public copies no public path uses
 //! withdrawn, and the region active; changesets made during the copy, and removals during
-//! and after it.
+//! and after it. A copy reads every changeset the repository knows, however many.
 
 #![allow(clippy::unwrap_used, clippy::panic, reason = "tests")]
 
@@ -532,5 +532,47 @@ fn a_region_inside_another_copies_from_it_and_its_removal_keeps_its_contents_the
         for n in [1, 2, 3] {
             assert!(!public(engine, n).await, "{n}");
         }
+    });
+}
+
+#[test]
+fn a_copy_reads_every_changeset_past_a_page_of_the_index() {
+    run(async {
+        let repo = Repo::new().await;
+        let engine = &repo.engine;
+        // More changesets than a page of the index, each with a version of a file of the
+        // folder that no other has.
+        let count = 1_001;
+        engine
+            .put_contents((0..count).map(content).collect())
+            .await
+            .unwrap();
+        let mut batch = Vec::new();
+        let mut parents = Vec::new();
+        for n in 0..count {
+            let next = changeset(
+                &parents,
+                changes([("people/ada.txt", file(n))]),
+                EPOCH_MILLIS + i64::try_from(n).unwrap(),
+            );
+            let (bytes, id) = encoded(&next);
+            batch.push(bytes);
+            parents = vec![id];
+        }
+        engine
+            .create_changesets(&default_ws(), batch, 1)
+            .await
+            .unwrap();
+
+        engine.set_region(&hr()).await.unwrap();
+        assert_eq!(engine.copy_regions().await.unwrap(), [hr_id()]);
+        let ids: Vec<ContentId> = (0..count).map(id).collect();
+        let ada = engine.clone().checked_for("ada");
+        let held = ada.has_contents_in(&hr_ns(), &ids).await.unwrap();
+        let missing: Vec<u64> = (0..count)
+            .zip(held)
+            .filter_map(|(n, held)| (!held).then_some(n))
+            .collect();
+        assert_eq!(missing, Vec::<u64>::new());
     });
 }
