@@ -277,7 +277,9 @@ impl<E: Env> Context<E> {
         }
         let location = self.located().await?;
         let node = crate::node::folder(&self.vars);
-        let mounted = mounted::of(&self.env, node.as_deref(), &location).await?;
+        // Boxed: every command that needs the repository waits for it, and the daemon's
+        // calls it may make are large.
+        let mounted = Box::pin(mounted::of(&self.env, node.as_deref(), &location)).await?;
         self.mounted = match &mounted {
             Some(mounted) => Looked::Mounted(mounted.clone()),
             None => Looked::Materialized,
