@@ -2,7 +2,8 @@
 //! public one when it names none; `Expand` with the contents of the public namespace and of
 //! the regions it lists, each read from the namespace of its path; the calls on contents of
 //! the repository's service the same; and a region the repository does not have refused
-//! with `not_found`, naming it, as every region is by a server that keeps none.
+//! with `not_found`, naming it, as every region is by a server that keeps none. An
+//! expansion through regions gives what one without them gives, at every depth and size.
 
 #![allow(
     clippy::unwrap_used,
@@ -13,10 +14,10 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use common::trees::whole;
+use common::trees::{Shape, random_tree, whole};
 use common::{MemEngine, Server, Stores, changeset, content, encoded, path, run, write};
 use urd_derive::ContentInfo;
 use urd_engine::{Engine, Error, Initialised, Refusal, Region, RegionMap, RepoApi};
@@ -561,9 +562,82 @@ fn a_directory_that_touches_no_region_is_walked_once_wherever_it_is_met() {
             frames.unwrap();
         }
         let read = store.take();
-        let distinct: std::collections::BTreeSet<_> = read.iter().collect();
+        let distinct: BTreeSet<_> = read.iter().collect();
         // The root, the twenty `dirNN`, `lib`, `a`, `b` and the one content of `f`.
         assert_eq!(distinct.len(), 25);
         assert_eq!(read.len(), distinct.len(), "a node read twice");
+    });
+}
+
+#[test]
+fn an_expansion_through_a_region_at_each_directory_gives_what_one_without_regions_gives() {
+    use futures_util::StreamExt as _;
+    use urd_types::tree::{self, Entry};
+
+    run(async {
+        // Large directories, cut into shards, at every depth.
+        let made = random_tree(
+            11,
+            Shape {
+                depth: 3,
+                width: 6,
+                file: 2_000,
+            },
+        );
+        let store = MemObjects::new();
+        made.put_into(&store).await;
+        // A region over each directory of the root, whose namespace holds every content.
+        let mut map = RegionMap::new();
+        let mut listed = Vec::new();
+        let read = |id: Hash| made.objects.get(&id).map(|(_, bytes)| bytes.clone());
+        for (n, entry) in tree::entries(made.root, read).enumerate() {
+            let (name, entry) = entry.unwrap();
+            if matches!(entry, Entry::Dir { .. }) {
+                let region = id(&format!("r{n}"));
+                map = map.with(Region::new(region.clone(), path(name.as_str())));
+                listed.push(region);
+            }
+        }
+        assert!(listed.len() >= 3, "{listed:?}");
+        for region in &listed {
+            let ns = Namespace::Region(region.clone());
+            for content in made.contents.keys() {
+                let bytes = made.objects[content].1.clone();
+                store
+                    .put_in(&ns, ObjectType::Content, *content, bytes)
+                    .await
+                    .unwrap();
+            }
+        }
+        // A size some file has exactly.
+        let sizes: BTreeSet<u64> = made.contents.values().copied().collect();
+        let exact = *sizes.iter().nth(sizes.len() / 2).unwrap();
+        for depth in [None, Some(0), Some(1), Some(2)] {
+            for up_to in [None, Some(0), Some(exact), Some(u64::MAX)] {
+                let objects = urd_rpc::ObjectStore::new(store.clone()).with_regions(map.clone());
+                let mut answer =
+                    urd_rpc::expanded_in(objects, made.root.hash(), depth, up_to, listed.clone())
+                        .await
+                        .unwrap()
+                        .body;
+                let mut given = BTreeSet::new();
+                while let Some(frames) = answer.next().await {
+                    let frames = frames.unwrap();
+                    assert!(
+                        frames.missing.is_empty(),
+                        "depth {depth:?}, up to {up_to:?}"
+                    );
+                    for frame in &frames.frames {
+                        let (frame, _) = urd_types::frame::decode(frame).unwrap();
+                        given.insert(frame.id);
+                    }
+                }
+                assert_eq!(
+                    given,
+                    made.closure(depth, up_to),
+                    "depth {depth:?}, contents up to {up_to:?}"
+                );
+            }
+        }
     });
 }

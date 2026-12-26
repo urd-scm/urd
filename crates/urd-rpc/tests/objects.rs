@@ -1,7 +1,8 @@
 //! The service of objects: `Get` gives each object asked once, as its frame, in parts of
 //! about a mebibyte of frames, and names the ones the repository lacks; `Expand` gives
 //! every node under a root, each after the node that names it, down to a depth, with the
-//! contents up to a size; `Has` gives a bit per id, each at its place; `Put` stores
+//! contents up to a size, and refuses to name more objects than it gives; `Has` gives a bit
+//! per id, each at its place; `Put` stores
 //! contents, chunks and nodes of lists of file changes, and refuses
 //! anything else, or any frame that is not the object it names, storing nothing of the
 //! call. The client checks every frame it is given, and refuses one that is not what it
@@ -261,6 +262,58 @@ fn expand_gives_every_node_after_the_node_that_names_it_down_to_a_depth() {
             }
         }
         served.server.stop().await;
+    });
+}
+
+#[test]
+fn expand_of_more_objects_than_an_expansion_gives_is_refused_for_its_size() {
+    use futures_util::StreamExt as _;
+    use urd_types::changeset::FileKind;
+    use urd_types::path::Name;
+    use urd_types::tree::{Entry, Tree};
+
+    run(async {
+        // A directory of as many files as an expansion gives, each of contents of its own,
+        // which the store need not hold: they are counted as they are named, before any is
+        // read.
+        let mut tree = Tree::default();
+        for n in 0..urd_rpc::MAX_EXPANDED {
+            tree.entries.insert(
+                Name::new(format!("f{n:06}")).unwrap(),
+                Entry::File {
+                    content: ContentId::of(&n.to_le_bytes()),
+                    size: 8,
+                    kind: FileKind::Regular,
+                },
+            );
+        }
+        let store = urd_store::MemObjects::new();
+        let mut built = Vec::new();
+        let root = tree.build(|object| built.push(object));
+        for object in built {
+            store
+                .put(object.ty, object.hash, object.bytes)
+                .await
+                .unwrap();
+        }
+        let objects = urd_rpc::ObjectStore::new(store);
+        let mut answer = urd_rpc::expanded(objects, root.hash(), None, Some(u64::MAX))
+            .await
+            .unwrap()
+            .body;
+        let mut refused = None;
+        while let Some(frames) = answer.next().await {
+            if let Err(error) = frames {
+                refused = Some(error);
+                break;
+            }
+        }
+        let error = refused.expect("an expansion past its size given whole");
+        assert_eq!(
+            error.code,
+            connectrpc::ErrorCode::ResourceExhausted,
+            "{error:?}"
+        );
     });
 }
 
