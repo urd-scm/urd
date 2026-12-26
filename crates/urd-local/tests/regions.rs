@@ -1,7 +1,7 @@
 //! The stores of the regions of a repository: each in `regions/<id>/`, made by the first put
 //! in its region and never by a read, its index under a prefix of its own, surviving a close
 //! and a crash, read by a repository open for reading without a write; and the public
-//! namespace as it was.
+//! namespace as it was. A disk that fails fails the call, which says what failed.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,11 +12,12 @@
 mod support;
 
 use std::cell::Cell;
+use std::error::Error as _;
 use std::path::{Path, PathBuf};
 
-use support::{Machine, in_sim, init, mark, open, repo};
-use urd_env::sim::SimEnv;
-use urd_env::{EntryKind, Env, Fs};
+use support::{HOST, Machine, in_sim, init, mark, open, repo};
+use urd_env::sim::{DiskFaults, SimEnv};
+use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
 use urd_local::{CallError, Local, OBJECT_INDEX_PREFIX, Options, REGION_INDEX_PREFIX, REGIONS_DIR};
 use urd_meta::{KeyRange, MetaBackend};
 use urd_store::contract;
@@ -421,4 +422,217 @@ fn a_region_never_put_into_is_dropped_as_it_is_whether_or_not_another_was() {
         assert!(local.has_in(&region("b"), id).await.unwrap());
         local.close().await.unwrap();
     });
+}
+
+/// Makes a file at `path`, as something left there.
+fn left(env: &SimEnv, path: &Path) {
+    let file = env.fs().open(path, &OpenOptions::create_new()).unwrap();
+    file.write_all_at(b"left", 0).unwrap();
+}
+
+/// The error of the repository a failure of the store gives.
+fn cause(error: &StoreError) -> &CallError {
+    match error {
+        StoreError::Failed(cause) => cause.downcast_ref::<CallError>().unwrap(),
+        other => panic!("not a failure of the store: {other:?}"),
+    }
+}
+
+#[test]
+fn a_disk_that_fails_to_read_the_regions_fails_the_calls_that_read_them_naming_what_failed() {
+    let mut machine = Machine::new(11);
+    let (id, bytes) = content(3, 1000);
+    let local = machine.run(move |env| async move {
+        let local = init(&env).await.unwrap();
+        local
+            .put_in(&region("a"), ObjectType::Content, id, bytes)
+            .await
+            .unwrap();
+        local
+    });
+    let failing = DiskFaults {
+        read_error: 1.0,
+        ..DiskFaults::default()
+    };
+    machine.sim.set_disk_faults(HOST, failing).unwrap();
+    let (held, read) = machine.run(move |_| async move {
+        let held = local.regions_held().await;
+        // The store of a region not opened yet: its folder is looked for first.
+        let read = local.get_in(&region("b"), id).await;
+        std::mem::forget(local);
+        (held, read)
+    });
+    let error = held.unwrap_err();
+    let why = cause(&error);
+    assert!(matches!(why, CallError::RegionsDir(_)), "{why:?}");
+    assert_eq!(
+        why.to_string(),
+        "the folder of the stores of the regions can't be read: injected read fault"
+    );
+    assert_eq!(why.source().unwrap().to_string(), "injected read fault");
+    let error = read.unwrap_err();
+    let why = cause(&error);
+    assert!(
+        matches!(why, CallError::Region { region, .. } if region.as_str() == "b"),
+        "{why:?}"
+    );
+    assert_eq!(
+        why.to_string(),
+        "the store of objects of region b failed: disk error: injected read fault"
+    );
+    assert_eq!(
+        why.source().unwrap().to_string(),
+        "disk error: injected read fault"
+    );
+}
+
+/// A repository with the store of region `b`, and an empty folder that a drop of region `a`
+/// set aside and did not remove; with the faults `faults` on its disk from then on.
+fn half_dropped(seed: u64, faults: DiskFaults) -> (Machine, Local<SimEnv>) {
+    let mut machine = Machine::new(seed);
+    let local = machine.run(|env| async move {
+        let local = init(&env).await.unwrap();
+        let (id, bytes) = content(6, 1000);
+        local
+            .put_in(&region("b"), ObjectType::Content, id, bytes)
+            .await
+            .unwrap();
+        env.fs()
+            .create_dir_all(&repo().join(REGIONS_DIR).join(".a"))
+            .unwrap();
+        local
+    });
+    machine.sim.set_disk_faults(HOST, faults).unwrap();
+    (machine, local)
+}
+
+#[test]
+fn a_drop_that_cannot_remove_the_folder_it_set_aside_or_make_that_durable_fails() {
+    let id_a = RegionId::new("a").unwrap();
+    let cases = [
+        // The folder is not removed: it stays, named held.
+        (
+            DiskFaults {
+                write_error: 1.0,
+                ..DiskFaults::default()
+            },
+            false,
+        ),
+        // It is removed, but not durably.
+        (
+            DiskFaults {
+                sync_error: 1.0,
+                ..DiskFaults::default()
+            },
+            true,
+        ),
+    ];
+    for (seed, (faults, removes)) in (12..).zip(cases) {
+        let (mut machine, local) = half_dropped(seed, faults.clone());
+        let (dropped, local) = machine.run({
+            let id_a = id_a.clone();
+            move |_| async move { (local.drop_region(&id_a).await, local) }
+        });
+        assert!(dropped.is_err(), "{faults:?}: {dropped:?}");
+        machine
+            .sim
+            .set_disk_faults(HOST, DiskFaults::default())
+            .unwrap();
+        let id_a = id_a.clone();
+        machine.run(move |env| async move {
+            let aside = repo().join(REGIONS_DIR).join(".a");
+            assert_eq!(is_dir(&env, &aside), !removes);
+            let held = local.regions_held().await.unwrap();
+            assert_eq!(held.contains(&id_a), !removes, "{held:?}");
+            // Done again on a disk that works, it finishes.
+            local.drop_region(&id_a).await.unwrap();
+            assert!(!is_dir(&env, &aside));
+            assert_eq!(
+                local.regions_held().await.unwrap(),
+                [RegionId::new("b").unwrap()]
+            );
+            local.close().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn a_drop_removes_the_folder_it_set_aside_whatever_it_holds() {
+    let mut machine = Machine::new(14);
+    machine.run(|env| async move {
+        let local = init(&env).await.unwrap();
+        // What a drop of `a` set aside, with folders in it.
+        let aside = repo().join(REGIONS_DIR).join(".a");
+        env.fs().create_dir_all(&aside.join("sub/deeper")).unwrap();
+        for file in ["f", "sub/g", "sub/deeper/h"] {
+            left(&env, &aside.join(file));
+        }
+        let id_a = RegionId::new("a").unwrap();
+        assert_eq!(
+            local.regions_held().await.unwrap(),
+            std::slice::from_ref(&id_a)
+        );
+        local.drop_region(&id_a).await.unwrap();
+        assert!(!is_dir(&env, &aside));
+        assert_eq!(local.regions_held().await.unwrap(), Vec::<RegionId>::new());
+        local.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_drop_fails_rather_than_leave_what_it_cannot_list_in_the_place_it_sets_a_store_aside() {
+    let mut machine = Machine::new(15);
+    machine.run(|env| async move {
+        let local = init(&env).await.unwrap();
+        let (id, bytes) = content(8, 1000);
+        local
+            .put_in(&region("b"), ObjectType::Content, id, bytes)
+            .await
+            .unwrap();
+        // A file where a drop of `a` sets its store aside: no folder to list and remove.
+        let aside = repo().join(REGIONS_DIR).join(".a");
+        left(&env, &aside);
+        let id_a = RegionId::new("a").unwrap();
+        let error = local.drop_region(&id_a).await.unwrap_err();
+        assert!(
+            matches!(cause(&error), CallError::Region { region, .. } if *region == id_a),
+            "{error:?}"
+        );
+        assert!(env.fs().metadata(&aside).is_ok());
+        local.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_drop_that_fails_names_the_write_that_failed_not_the_folder_it_left_full() {
+    // On a disk whose writes fail half the time, a drop that empties the folder it set
+    // aside fails at the file it can't remove, or at the folder: never because the folder
+    // still holds that file.
+    let mut failed = 0;
+    for seed in 100..132 {
+        let mut machine = Machine::new(seed);
+        let local = machine.run(|env| async move {
+            let local = init(&env).await.unwrap();
+            let aside = repo().join(REGIONS_DIR).join(".a");
+            env.fs().create_dir_all(&aside).unwrap();
+            left(&env, &aside.join("f"));
+            local
+        });
+        let faults = DiskFaults {
+            write_error: 0.5,
+            ..DiskFaults::default()
+        };
+        machine.sim.set_disk_faults(HOST, faults).unwrap();
+        let dropped = machine.run(move |_| async move {
+            let dropped = local.drop_region(&RegionId::new("a").unwrap()).await;
+            std::mem::forget(local);
+            dropped
+        });
+        if let Err(error) = dropped {
+            failed += 1;
+            let why = cause(&error).to_string();
+            assert!(why.ends_with("injected write fault"), "seed {seed}: {why}");
+        }
+    }
+    assert!(failed > 0);
 }
