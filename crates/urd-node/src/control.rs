@@ -5,6 +5,7 @@
 //! [`Control`] is its client. The daemon serves it on Linux, where it mounts; elsewhere a
 //! call fails, as a call of a service a server doesn't serve.
 
+#[cfg(target_os = "linux")]
 use connectrpc::{ConnectError, Interceptor, RequestHead};
 use http::HeaderValue;
 use urd_engine::Error;
@@ -12,7 +13,9 @@ use urd_env::Env;
 use urd_proto::node::v1 as pn;
 use urd_rpc::{InvalidUrl, RemoteClient};
 
-use crate::place::{Found, SECRET_HEADER, Secret};
+#[cfg(target_os = "linux")]
+use crate::place::Secret;
+use crate::place::{Found, SECRET_HEADER};
 
 /// The first component of the path of each call of the daemon's own service, where a
 /// call of a repository names the repository: a name no server gives a repository, as it
@@ -141,11 +144,13 @@ fn missing(what: &str) -> Error {
 }
 
 /// The interceptor of the daemon's own service: a call that doesn't carry the daemon's
-/// secret is refused before anything is read.
+/// secret is refused before anything is read. Only the mounts, on Linux, serve this service.
+#[cfg(target_os = "linux")]
 pub(crate) struct SecretGate {
     pub(crate) secret: Secret,
 }
 
+#[cfg(target_os = "linux")]
 #[connectrpc::async_trait]
 impl Interceptor for SecretGate {
     async fn intercept_head(&self, head: &mut RequestHead<'_>) -> Result<(), ConnectError> {
