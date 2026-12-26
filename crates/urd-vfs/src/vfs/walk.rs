@@ -24,7 +24,7 @@ use crate::request::ROOT;
 use crate::source::{Nodes, Source};
 use crate::status::{Change, FileInfo, Status};
 use crate::vfs::Vfs;
-use crate::vfs::state::{Body, Content, Listing, State};
+use crate::vfs::state::{Body, Content, Listing, Pending, State, listed_in};
 
 /// A changed entry, as the picture holds it.
 enum Cur<F> {
@@ -55,6 +55,8 @@ enum Known<F> {
 struct DirSnap<F> {
     original: Option<TreeId>,
     listing: Option<Arc<Listing>>,
+    /// The listing still to make, after a move of the base.
+    pending: Option<Pending>,
     deltas: Vec<(Name, Cur<F>)>,
 }
 
@@ -117,6 +119,7 @@ impl<F: urd_env::File> State<F> {
             return DirSnap {
                 original: None,
                 listing: None,
+                pending: None,
                 deltas: Vec::new(),
             };
         };
@@ -171,13 +174,14 @@ impl<F: urd_env::File> State<F> {
         DirSnap {
             original: body.original,
             listing: body.listing.clone(),
+            pending: body.pending.clone(),
             deltas,
         }
     }
 }
 
 /// The content id of the whole of `file`, read in pieces.
-fn hash_file<F: urd_env::File>(file: &F) -> Result<(ContentId, u64), Errno> {
+pub(super) fn hash_file<F: urd_env::File>(file: &F) -> Result<(ContentId, u64), Errno> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0; 1 << 16];
     let mut offset = 0;
@@ -286,6 +290,16 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         changes: &mut BTreeMap<RepoPath, Change>,
     ) -> Result<(), VfsError> {
         let level = dir.original.is_some() && dir.original == base;
+        if level && dir.listing.is_none() && dir.pending.is_some() {
+            for (name, cur) in &dir.deltas {
+                let path = join(path.as_ref(), name)?;
+                let entry = listed_in(None, dir.pending.as_ref(), name.as_str())
+                    .ok()
+                    .flatten();
+                compare(path, cur, entry.as_ref(), jobs, changes);
+            }
+            return Ok(());
+        }
         let base_listing = match (&dir.listing, level) {
             (Some(listing), true) => Arc::clone(listing),
             _ => self.listing_of(base).await?,

@@ -17,7 +17,9 @@ use urd_types::path::{Name, RepoPath};
 
 use crate::error::VfsError;
 use crate::journal::{JournalEntry, JournalKind};
-use crate::overlay::{NodeRecord, NodeWhat, Overlay, Snapshot, StateOp, WorkspaceRecord};
+use crate::overlay::{
+    NodeRecord, NodeWhat, Overlay, PinRecord, Snapshot, StateOp, WorkspaceRecord,
+};
 
 /// A metadata store that can make every transaction answered so far durable.
 pub trait StateStore: MetaBackend {
@@ -344,8 +346,8 @@ impl<E: Env, M: StateStore> Overlay for StoreOverlay<E, M> {
 // ----- the encoding of the records -----
 //
 // Keys: `w` the workspace, `h` the high mark, `n<ino>` a node, `d<dir><name>` a delta,
-// `b<dir>` a block, `j<seq>` a journal entry, `r<run>` a run; numbers as 8 big-endian
-// bytes. Values start with the version of their format, 1.
+// `b<dir>` a block, `p<dir><name>` a pin, `j<seq>` a journal entry, `r<run>` a run;
+// numbers as 8 big-endian bytes. Values start with the version of their format, 1.
 
 const VERSION: u8 = 1;
 
@@ -356,10 +358,14 @@ fn key(tag: u8, number: u64) -> Vec<u8> {
     key
 }
 
-fn delta_key(dir: u64, name: &Name) -> Vec<u8> {
-    let mut key = key(b'd', dir);
+fn named_key(tag: u8, dir: u64, name: &Name) -> Vec<u8> {
+    let mut key = key(tag, dir);
     key.extend_from_slice(name.as_str().as_bytes());
     key
+}
+
+fn delta_key(dir: u64, name: &Name) -> Vec<u8> {
+    named_key(b'd', dir, name)
 }
 
 fn encode_op(op: &StateOp) -> Write {
@@ -380,12 +386,29 @@ fn encode_op(op: &StateOp) -> Write {
             Write::Put(delta_key(*dir, name), value)
         }
         StateOp::RemoveDelta { dir, name } => Write::Delete(delta_key(*dir, name)),
-        StateOp::Block { dir, first } => {
+        StateOp::Block { dir, first, tree } => {
             let mut value = vec![VERSION];
             value.extend_from_slice(&first.to_be_bytes());
+            if let Some(tree) = tree {
+                value.extend_from_slice(tree.hash().as_bytes());
+            }
             Write::Put(key(b'b', *dir), value)
         }
         StateOp::RemoveBlock(dir) => Write::Delete(key(b'b', *dir)),
+        StateOp::Pin { dir, name, pin } => {
+            let mut value = vec![VERSION];
+            let flags = u8::from(pin.ino.is_some()) | (u8::from(pin.below.is_some()) << 1);
+            value.push(flags);
+            if let Some(ino) = pin.ino {
+                value.extend_from_slice(&ino.to_be_bytes());
+            }
+            put_time(&mut value, pin.time);
+            if let Some(below) = pin.below {
+                put_time(&mut value, below);
+            }
+            Write::Put(named_key(b'p', *dir, name), value)
+        }
+        StateOp::RemovePin { dir, name } => Write::Delete(named_key(b'p', *dir, name)),
         StateOp::Journal(entry) => Write::Put(key(b'j', entry.seq), encode_entry(entry)),
         StateOp::RemoveJournal(seq) => Write::Delete(key(b'j', *seq)),
         StateOp::Run { run, start } => {
@@ -409,7 +432,12 @@ fn encode_node(record: &NodeRecord) -> Vec<u8> {
             value.extend_from_slice(content.hash().as_bytes());
             value.extend_from_slice(&size.to_be_bytes());
         }
-        NodeWhat::File => value.push(1),
+        NodeWhat::File { file } => {
+            value.push(1);
+            if let Some(file) = file {
+                value.extend_from_slice(&file.to_be_bytes());
+            }
+        }
         NodeWhat::BaseSymlink { content, size } => {
             value.push(4);
             value.extend_from_slice(content.hash().as_bytes());
@@ -419,11 +447,25 @@ fn encode_node(record: &NodeRecord) -> Vec<u8> {
             value.push(2);
             put_bytes(&mut value, target);
         }
-        NodeWhat::Dir { original } => {
+        NodeWhat::Dir {
+            original,
+            stamp: None,
+        } => {
             value.push(3);
             if let Some(tree) = original {
                 value.extend_from_slice(tree.hash().as_bytes());
             }
+        }
+        NodeWhat::Dir {
+            original,
+            stamp: Some(stamp),
+        } => {
+            value.push(5);
+            value.push(u8::from(original.is_some()));
+            if let Some(tree) = original {
+                value.extend_from_slice(tree.hash().as_bytes());
+            }
+            put_time(&mut value, *stamp);
         }
     }
     value.extend_from_slice(&record.perm.to_be_bytes());
@@ -604,7 +646,38 @@ fn decode_record(snapshot: &mut Snapshot, key: &[u8], value: &[u8]) -> Result<()
             let dir = number(key, "a block")?;
             let mut reader = Reader::new(value, "a block")?;
             snapshot.blocks.insert(dir, reader.u64()?);
+            if !reader.bytes.is_empty() {
+                snapshot
+                    .numbering
+                    .insert(dir, TreeId::from_hash(reader.hash()?));
+            }
             reader.end()?;
+        }
+        Some(b'p') => {
+            let dir = number(key, "a pin")?;
+            let name = std::str::from_utf8(&key[9..])
+                .ok()
+                .and_then(|name| Name::new(name).ok())
+                .ok_or("the name of a pin")?;
+            let mut reader = Reader::new(value, "a pin")?;
+            let flags = reader.u8()?;
+            let ino = if flags & 1 == 0 {
+                None
+            } else {
+                Some(reader.u64()?)
+            };
+            let time = reader.time()?;
+            let below = if flags & 2 == 0 {
+                None
+            } else {
+                Some(reader.time()?)
+            };
+            reader.end()?;
+            snapshot
+                .pins
+                .entry(dir)
+                .or_default()
+                .insert(name, PinRecord { ino, time, below });
         }
         Some(b'j') => {
             let seq = number(key, "a journal entry")?;
@@ -641,7 +714,14 @@ fn decode_node(value: &[u8]) -> Result<NodeRecord, String> {
             content: ContentId::from_hash(reader.hash()?),
             size: reader.u64()?,
         },
-        1 => NodeWhat::File,
+        1 => NodeWhat::File {
+            // The file's own number is there if the rest is longer than the attributes.
+            file: if reader.bytes.len() > 2 + 24 {
+                Some(reader.u64()?)
+            } else {
+                None
+            },
+        },
         4 => NodeWhat::BaseSymlink {
             content: ContentId::from_hash(reader.hash()?),
             size: reader.u64()?,
@@ -656,7 +736,21 @@ fn decode_node(value: &[u8]) -> Result<NodeRecord, String> {
             } else {
                 None
             };
-            NodeWhat::Dir { original }
+            NodeWhat::Dir {
+                original,
+                stamp: None,
+            }
+        }
+        5 => {
+            let original = if reader.u8()? == 0 {
+                None
+            } else {
+                Some(TreeId::from_hash(reader.hash()?))
+            };
+            NodeWhat::Dir {
+                original,
+                stamp: Some(reader.time()?),
+            }
         }
         other => return Err(format!("a node of kind {other}")),
     };
@@ -686,6 +780,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one record after another")]
     fn every_record_reads_back_as_it_was_written() {
         let tree = TreeId::of(b"t");
         let name = Name::new("a b").unwrap();
@@ -701,18 +796,40 @@ mod tests {
                     size: 1,
                 }),
             ),
-            StateOp::Node(4, record(NodeWhat::File)),
+            StateOp::Node(4, record(NodeWhat::File { file: None })),
+            StateOp::Node(8, record(NodeWhat::File { file: Some(90) })),
             StateOp::Node(
                 5,
                 record(NodeWhat::Symlink {
                     target: b"../t".to_vec(),
                 }),
             ),
-            StateOp::Node(6, record(NodeWhat::Dir { original: None })),
+            StateOp::Node(
+                6,
+                record(NodeWhat::Dir {
+                    original: None,
+                    stamp: None,
+                }),
+            ),
             StateOp::Node(
                 7,
                 record(NodeWhat::Dir {
                     original: Some(tree),
+                    stamp: None,
+                }),
+            ),
+            StateOp::Node(
+                9,
+                record(NodeWhat::Dir {
+                    original: Some(tree),
+                    stamp: Some(UNIX_EPOCH + Duration::new(4, 2)),
+                }),
+            ),
+            StateOp::Node(
+                10,
+                record(NodeWhat::Dir {
+                    original: None,
+                    stamp: Some(UNIX_EPOCH - Duration::new(4, 2)),
                 }),
             ),
             StateOp::Delta {
@@ -725,7 +842,34 @@ mod tests {
                 name: name.clone(),
                 ino: None,
             },
-            StateOp::Block { dir: 1, first: 2 },
+            StateOp::Block {
+                dir: 1,
+                first: 2,
+                tree: None,
+            },
+            StateOp::Block {
+                dir: 7,
+                first: 20,
+                tree: Some(tree),
+            },
+            StateOp::Pin {
+                dir: 7,
+                name: name.clone(),
+                pin: PinRecord {
+                    ino: Some(33),
+                    time: UNIX_EPOCH + Duration::new(6, 1),
+                    below: Some(UNIX_EPOCH + Duration::new(5, 1)),
+                },
+            },
+            StateOp::Pin {
+                dir: 1,
+                name: name.clone(),
+                pin: PinRecord {
+                    ino: None,
+                    time: UNIX_EPOCH,
+                    below: None,
+                },
+            },
             StateOp::Journal(JournalEntry {
                 seq: 1,
                 kind: JournalKind::Renamed {
@@ -743,14 +887,48 @@ mod tests {
             };
             decode_record(&mut snapshot, &key, &value).unwrap();
         }
-        assert_eq!(snapshot.nodes.len(), 5);
+        assert_eq!(snapshot.nodes.len(), 8);
         assert_eq!(
             snapshot.nodes[&7].what,
             NodeWhat::Dir {
-                original: Some(tree)
+                original: Some(tree),
+                stamp: None,
             }
         );
-        assert_eq!(snapshot.nodes[&6].what, NodeWhat::Dir { original: None });
+        assert_eq!(
+            snapshot.nodes[&6].what,
+            NodeWhat::Dir {
+                original: None,
+                stamp: None,
+            }
+        );
+        assert_eq!(snapshot.nodes[&4].what, NodeWhat::File { file: None });
+        assert_eq!(snapshot.nodes[&8].what, NodeWhat::File { file: Some(90) });
+        assert_eq!(
+            snapshot.nodes[&9].what,
+            NodeWhat::Dir {
+                original: Some(tree),
+                stamp: Some(UNIX_EPOCH + Duration::new(4, 2)),
+            }
+        );
+        assert_eq!(
+            snapshot.nodes[&10].what,
+            NodeWhat::Dir {
+                original: None,
+                stamp: Some(UNIX_EPOCH - Duration::new(4, 2)),
+            }
+        );
+        assert_eq!(snapshot.numbering[&7], tree);
+        assert!(!snapshot.numbering.contains_key(&1));
+        assert_eq!(
+            snapshot.pins[&7][&name],
+            PinRecord {
+                ino: Some(33),
+                time: UNIX_EPOCH + Duration::new(6, 1),
+                below: Some(UNIX_EPOCH + Duration::new(5, 1)),
+            }
+        );
+        assert_eq!(snapshot.pins[&1][&name].ino, None);
         assert_eq!(
             snapshot.nodes[&3],
             record(NodeWhat::BaseFile {

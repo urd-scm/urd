@@ -2721,10 +2721,12 @@ name = "urd-vfs"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "futures-util",
  "proptest",
  "tokio",
  "urd-env",
  "urd-meta",
+ "urd-text",
  "urd-types",
 ]
 

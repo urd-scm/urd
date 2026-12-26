@@ -35,7 +35,8 @@ pub enum JournalKind {
         /// Where it was.
         from: RepoPath,
     },
-    /// Someone outside the core said that the path may have changed.
+    /// The path, and everything below it, may have changed without a call of the mount:
+    /// someone outside the core said so, or a move of the base changed it.
     Notified,
 }
 

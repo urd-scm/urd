@@ -40,6 +40,8 @@ pub(crate) fn build<E: Env, O: Overlay<File = urd_env::FileOf<E>>>(
         mut nodes,
         mut deltas,
         blocks,
+        numbering,
+        pins,
         journal,
         runs,
         high_water,
@@ -75,10 +77,22 @@ pub(crate) fn build<E: Env, O: Overlay<File = urd_env::FileOf<E>>>(
     for (&dir, &first) in &blocks {
         by_first.insert(first, dir);
     }
+    let mut pinned = BTreeMap::new();
+    for (&dir, names) in &pins {
+        for (name, pin) in names {
+            if let Some(ino) = pin.ino {
+                pinned.insert(ino, (dir, name.clone()));
+            }
+        }
+    }
     let state = State {
         nodes: state_nodes,
         dir_first: blocks,
         blocks: by_first,
+        numbering,
+        pins,
+        pinned,
+        retired: BTreeSet::new(),
         trees: BTreeMap::new(),
         next_ino,
         high_water: next_ino + RESERVE,
@@ -86,6 +100,7 @@ pub(crate) fn build<E: Env, O: Overlay<File = urd_env::FileOf<E>>>(
         next_fh: 1,
         journal,
         invalidations: Vec::new(),
+        base: workspace.base,
         created: workspace.created,
         clean: 0,
         ops: Vec::new(),
@@ -113,6 +128,7 @@ fn workspace_of<E: Env>(
             let root = NodeRecord {
                 what: NodeWhat::Dir {
                     original: Some(base),
+                    stamp: None,
                 },
                 perm: crate::vfs::state::DIR_PERM,
                 mtime: created,
@@ -221,12 +237,13 @@ fn node_of<O: Overlay>(
             backed: false,
             copied: None,
         }),
-        NodeWhat::File => {
-            files.insert(ino);
-            let file = match overlay.open_file(ino) {
+        NodeWhat::File { file } => {
+            let key = file.unwrap_or(ino);
+            files.insert(key);
+            let file = match overlay.open_file(key) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    overlay.create_file(ino)?
+                    overlay.create_file(key)?
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -235,6 +252,7 @@ fn node_of<O: Overlay>(
                 content: Content::Overlay {
                     file: Arc::new(file),
                     size,
+                    key,
                 },
                 hash: None,
                 generation: 0,
@@ -251,11 +269,14 @@ fn node_of<O: Overlay>(
             base: None,
             target: Some(target.into()),
         }),
-        NodeWhat::Dir { original } => Body::Dir(DirBody {
+        NodeWhat::Dir { original, stamp } => Body::Dir(DirBody {
             original,
             listing: None,
             deltas: Some(deltas),
             fold: None,
+            stamp,
+            numbered: None,
+            pending: None,
         }),
     };
     Ok(Node {

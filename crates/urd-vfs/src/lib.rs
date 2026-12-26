@@ -45,10 +45,65 @@
 //! - It tells a backend what the kernel may hold that a change made stale
 //!   ([`Invalidation`]), so that it sends the notifications of its protocol.
 //!
+//! # Moving the base
+//!
+//! [`Vfs::move_base`] moves a workspace from its base to another tree, keeping what the
+//! workspace changed. Its cost follows what differs between the two trees and what the
+//! workspace loaded or changed there, never the size of the trees: it compares the trees
+//! going down only where they differ, and goes into a directory only if the core numbered
+//! its entries or the overlay changed it. Below any other, the workspace shows the new tree
+//! as it is, without reading it. A directory it goes into lists the new tree's entries from
+//! the old ones and what differs, made when they are next needed.
+//!
+//! An entry the workspace didn't change takes the new tree's. It keeps its inode number if
+//! it stays of its kind (file, directory, link); otherwise its number goes and the new entry
+//! gets another. A path the workspace changed is merged, with the old base as the base of
+//! the merge, the workspace as one side and the new tree as the other:
+//!
+//! - A side that didn't change takes the other's; two sides that changed alike stay so, and
+//!   a path whose change in the workspace is the new tree's is no longer a change.
+//! - A file both sides changed is merged by kind (regular or executable) and by content.
+//!   Contents are merged line by line if all three are text and none is larger than
+//!   [`Options::max_merge_bytes`]: a clean merge becomes the file
+//!   ([`MoveReport::merged`]); otherwise the file holds the merge with conflict markers, the
+//!   lines of each clash between them, named by [`MoveLabels`]. A file made on both sides is
+//!   merged so too, from an empty base.
+//! - Where the sides can't be combined, the workspace keeps what it has, and the move
+//!   reports a [`Conflict`] with the three sides: a content that is not text or too large, a
+//!   kind changed both ways, a link changed on one side, a file removed in the workspace and
+//!   changed in the new tree (it stays removed; for a directory, one conflict for each file
+//!   the new tree made or changed in it), a file changed in the workspace and removed in the
+//!   new tree (it stays), a file in the workspace where the new tree has a directory, or a
+//!   directory where it has a file (the workspace's stays, and the new tree's is not there).
+//! - A directory the new tree removed goes, unless the workspace has changes in it.
+//!
+//! Every entry the move changed shows the time of the move, and so does every directory
+//! with a change below it. The move gives the kernel an [`Invalidation`] for each entry
+//! whose number changed or went, and for each inode whose attributes, content or entries
+//! changed. A name the kernel looked up and found absent is an entry too: the move names
+//! those of the directories it goes into; a backend that keeps negative entries elsewhere
+//! raises its kernel's epoch after a move. A handle open on a file whose content the move
+//! changed reads the new content, except one that passes reads through to the kernel,
+//! which reads the content it opened until it is opened again.
+//!
+//! The move is durable as one step, when it returns: the overlay takes it as one group,
+//! and its merges are in files of their own, synced before. After a crash, the workspace
+//! is on the old base or the new one, never between; its base is the overlay's
+//! [`Snapshot::workspace`], and moving again to the new one finishes a move cut short.
+//!
+//! A token of the journal taken before a move stays complete after it: the move adds a
+//! [`JournalKind::Notified`] entry for each path whose file or whose change it changed, or
+//! for a directory it didn't go into, which stands for every path below it. A status
+//! after the move compares with the new base.
+//!
+//! Lookups that ignore case are not looked at by a move: a name of the new tree that
+//! differs from one of the workspace only by case shows as a second entry.
+//!
 //! Paths inside the core are paths of the repository ([`RepoPath`](urd_types::path::RepoPath))
 //! and names; files are reached only through the environment of `urd-env`.
 
 mod cache;
+mod conflict;
 mod error;
 mod journal;
 mod overlay;
@@ -59,9 +114,10 @@ mod store;
 mod vfs;
 
 pub use cache::FileCache;
+pub use conflict::{Conflict, ConflictKind, MoveLabels, MoveReport};
 pub use error::{Errno, VfsError};
 pub use journal::{JournalEntry, JournalKind, JournalToken, ParseTokenError, Since};
-pub use overlay::{NodeRecord, NodeWhat, Overlay, Snapshot, StateOp, WorkspaceRecord};
+pub use overlay::{NodeRecord, NodeWhat, Overlay, PinRecord, Snapshot, StateOp, WorkspaceRecord};
 pub use request::{
     Attr, DirEntry, Entry, Kind, OpenFlags, Opened, ROOT, RenameFlags, RequestFs, SetAttr, StatFs,
     TimeSet,

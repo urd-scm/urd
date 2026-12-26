@@ -73,14 +73,21 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             return Ok(());
         };
         let empty = empty || size == 0;
-        let file = if empty {
-            self.overlay.create_file(ino).map_err(|e| io(&e))?
+        if !empty && self.cache.open_content(id).map_err(|e| io(&e))?.is_none() {
+            return Err(Stop::Content(id));
+        }
+        // The file numbered as the inode, unless a move of the base let it go and its
+        // removal may not be done yet.
+        let key = if state.retired.contains(&ino) {
+            state.alloc(1)
         } else {
-            if self.cache.open_content(id).map_err(|e| io(&e))?.is_none() {
-                return Err(Stop::Content(id));
-            }
+            ino
+        };
+        let file = if empty {
+            self.overlay.create_file(key).map_err(|e| io(&e))?
+        } else {
             self.overlay
-                .copy_file(ino, &self.cache.path(id))
+                .copy_file(key, &self.cache.path(id))
                 .map_err(|e| io(&e))?
         };
         let node = state.node_mut(ino)?;
@@ -90,6 +97,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         body.content = Content::Overlay {
             file: Arc::new(file),
             size: if empty { 0 } else { size },
+            key,
         };
         body.hash = Some(if empty { ContentId::of(b"") } else { id });
         body.copied = (!empty).then_some((id, size));
@@ -111,7 +119,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         let Body::File(body) = &mut node.body else {
             return Err(Errno::Inval.into());
         };
-        if let Content::Overlay { file, size: len } = &mut body.content
+        if let Content::Overlay {
+            file, size: len, ..
+        } = &mut body.content
             && *len != size
         {
             file.set_len(size).map_err(|e| io(&e))?;
@@ -192,7 +202,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                 body.backed = true;
                 (true, Some(self.cache.path(*id)))
             }
-            Content::Overlay { .. } => (false, self.overlay.file_path(ino)),
+            Content::Overlay { key, .. } => (false, self.overlay.file_path(*key)),
         };
         Ok(Opened {
             fh,
@@ -490,6 +500,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             content: Content::Overlay {
                 file: Arc::new(file),
                 size: 0,
+                key: ino,
             },
             hash: Some(ContentId::of(b"")),
             generation: 0,
@@ -627,6 +638,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
                 listing: Some(Arc::from(Vec::new())),
                 deltas: Some(std::collections::BTreeMap::new()),
                 fold: None,
+                stamp: None,
+                numbered: None,
+                pending: None,
             });
             let perm = u16::try_from(mode & 0o7777).unwrap_or(0o755);
             let node = self.new_node(name.clone(), perm, body);
@@ -697,17 +711,31 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
                 if !handle.read {
                     return Err(Errno::BadF.into());
                 }
-                let Body::File(body) = &state.node(ino)?.body else {
+                let Body::File(body) = &mut state.node_mut(ino)?.body else {
                     return Err(Errno::BadF.into());
                 };
-                match &body.content {
-                    Content::Base { id, file: None, .. } => Err(Stop::Content(*id)),
+                match &mut body.content {
+                    // A move of the base gave an open file another content of the base.
+                    Content::Base {
+                        id,
+                        file: slot @ None,
+                        size,
+                    } => {
+                        let file = self
+                            .cache
+                            .open_content(*id)
+                            .map_err(|e| io(&e))?
+                            .ok_or(Stop::Content(*id))?;
+                        let file = Arc::new(file);
+                        *slot = Some(Arc::clone(&file));
+                        Ok((file, *size))
+                    }
                     Content::Base {
                         file: Some(file),
                         size,
                         ..
                     }
-                    | Content::Overlay { file, size } => Ok((Arc::clone(file), *size)),
+                    | Content::Overlay { file, size, .. } => Ok((Arc::clone(file), *size)),
                 }
             })
             .await?;
@@ -743,7 +771,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
             let Body::File(body) = &mut node.body else {
                 return Err(Errno::BadF.into());
             };
-            let Content::Overlay { file, size } = &mut body.content else {
+            let Content::Overlay { file, size, .. } = &mut body.content else {
                 return Err(Errno::Io.into());
             };
             let at = if append { *size } else { offset };
