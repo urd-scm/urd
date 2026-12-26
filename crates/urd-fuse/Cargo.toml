@@ -1,0 +1,22 @@
+[package]
+name = "urd-fuse"
+description = "The FUSE protocol spoken over /dev/fuse on Linux: the kernel's structures, mounting, a session of worker threads, replies and notifications."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# FUSE is Linux's: on other systems the crate is empty, so that the workspace builds there.
+# `rustix` reads and writes the device, passes descriptors and calls its ioctls, which
+# keeps the unsafe code to the ioctls and the start of `fusermount3`.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs", "net"] }
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["fs", "net"] }
+
+[lints]
+workspace = true

@@ -2550,6 +2550,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-fuse"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "tracing",
+]
+
+[[package]]
 name = "urd-git"
 version = "0.0.0"
 dependencies = [
