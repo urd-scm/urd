@@ -12,7 +12,7 @@ publish.workspace = true
 # The names of the folders of the caches, and the keys of the tokens it trusts, in memory.
 blake3.workspace = true
 # The service of objects it serves, its interceptor, and the errors of its calls.
-connectrpc = { workspace = true, features = ["server"] }
+connectrpc = { workspace = true, features = ["client", "server"] }
 # The streams of its answers, and the puts of a part all at once.
 futures-util.workspace = true
 # The headers of its calls.
@@ -27,7 +27,7 @@ urd-engine = { path = "../urd-engine" }
 urd-env.workspace = true
 # The cache: a store of objects and records, one per server.
 urd-local = { path = "../urd-local" }
-urd-proto.workspace = true
+urd-proto = { workspace = true, features = ["client"] }
 # The client of the servers upstream, and the server of its own calls.
 urd-rpc = { path = "../urd-rpc" }
 urd-store.workspace = true
@@ -36,7 +36,12 @@ urd-types.workspace = true
 # The virtual working copies it mounts, on Linux: the FUSE protocol, the core of a workspace,
 # the store of its overlay, and the flags and ids of the system.
 [target.'cfg(target_os = "linux")'.dependencies]
+# Axum, to route the daemon's own service beside the repositories'; buffa, for its messages.
+axum.workspace = true
+buffa.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
 urd-fuse = { path = "../urd-fuse" }
 urd-meta.workspace = true
 urd-vfs = { path = "../urd-vfs" }

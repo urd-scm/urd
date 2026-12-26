@@ -68,6 +68,7 @@
 //! can take is one no daemon holds, whatever file a daemon that died left, so a client never
 //! waits on a dead daemon's port.
 
+mod control;
 mod flight;
 mod gate;
 #[cfg(target_os = "linux")]
@@ -79,6 +80,8 @@ mod refs;
 mod repo;
 mod room;
 mod trust;
+#[cfg(target_os = "linux")]
+pub mod workspace;
 
 use std::fmt;
 use std::future::Future;
@@ -93,6 +96,7 @@ use urd_env::{Env, Fs, Listener, LockKind, LockOf};
 use urd_rpc::{InvalidUrl, RemoteClient, ServiceOptions};
 use urd_types::Hash;
 
+pub use control::{CONTROL_PATH, Control, control};
 pub use place::{
     CACHE_DIR, DAEMON_DRAFT, DAEMON_FILE, DAEMON_MARK, Found, LOCK_FILE, Place, SECRET_HEADER,
     Secret, UPSTREAM_HEADER, cache_dir, default_folder, find, repo_cache_dir,
@@ -112,6 +116,7 @@ pub const DEFAULT_CACHE_LIMIT: u64 = 10 << 30;
 pub struct NodeOptions {
     trust: Duration,
     cache_limit: u64,
+    mounts: bool,
 }
 
 impl Default for NodeOptions {
@@ -119,6 +124,7 @@ impl Default for NodeOptions {
         Self {
             trust: DEFAULT_TRUST,
             cache_limit: DEFAULT_CACHE_LIMIT,
+            mounts: false,
         }
     }
 }
@@ -149,6 +155,21 @@ impl NodeOptions {
     /// How many bytes the caches take on the disk at most.
     pub fn cache_limit(&self) -> u64 {
         self.cache_limit
+    }
+
+    /// The same options, the daemon serving virtual working copies if `mounts`: on Linux,
+    /// it mounts those it keeps when it starts, mounts new ones when asked
+    /// ([`Control::mount`]), and unmounts them when it stops. Off by default, and on other
+    /// systems.
+    #[must_use]
+    pub fn with_mounts(mut self, mounts: bool) -> Self {
+        self.mounts = mounts;
+        self
+    }
+
+    /// Whether the daemon serves virtual working copies.
+    pub fn mounts(&self) -> bool {
+        self.mounts
     }
 }
 
@@ -209,6 +230,9 @@ pub struct Node<E: Env> {
     dir: PathBuf,
     shared: Arc<Shared<E>>,
     lock: LockOf<E>,
+    /// Its virtual working copies, if it serves them.
+    #[cfg(target_os = "linux")]
+    workspaces: Option<Arc<workspace::Workspaces<E>>>,
 }
 
 impl<E: Env> fmt::Debug for Node<E> {
@@ -282,10 +306,18 @@ impl<E: Env> Node<E> {
             secret,
             trust: trust::Trust::new(options.trust),
         });
+        #[cfg(target_os = "linux")]
+        let workspaces = options
+            .mounts
+            .then(|| Arc::new(workspace::Workspaces::new(Arc::clone(&shared), dir)));
+        #[cfg(not(target_os = "linux"))]
+        let _ = options.mounts;
         Ok(Self {
             dir: dir.to_path_buf(),
             shared,
             lock,
+            #[cfg(target_os = "linux")]
+            workspaces,
         })
     }
 
@@ -293,6 +325,8 @@ impl<E: Env> Node<E> {
     pub fn view(&self) -> NodeView<E> {
         NodeView {
             shared: Arc::clone(&self.shared),
+            #[cfg(target_os = "linux")]
+            workspaces: self.workspaces.clone(),
         }
     }
 
@@ -329,7 +363,7 @@ impl<E: Env> Node<E> {
         let options = ServiceOptions::default().with_interceptor(Arc::new(gate::Gate {
             shared: Arc::clone(&self.shared),
         }));
-        let router = urd_rpc::router_with_objects(
+        let repos = urd_rpc::router_with_objects(
             repo::NodeResolver {
                 shared: Arc::clone(&self.shared),
             },
@@ -338,6 +372,24 @@ impl<E: Env> Node<E> {
             }),
             &options,
         );
+        #[cfg(target_os = "linux")]
+        let (router, ticker) = match &self.workspaces {
+            Some(workspaces) => {
+                // Mounted as the daemon serves: a server upstream that doesn't answer
+                // delays the calls of working copies alone.
+                let ticker = tokio::spawn(workspace::ticker(
+                    Arc::clone(workspaces),
+                    Arc::clone(&self.shared.origins.stopping),
+                ));
+                (
+                    control_router(&self.shared, workspaces, repos),
+                    Some(ticker),
+                )
+            }
+            None => (repos, None),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let router = repos;
         let origins = &self.shared.origins;
         urd_rpc::serve(listener, router, async move {
             stop.await;
@@ -347,6 +399,13 @@ impl<E: Env> Node<E> {
         .await;
         // No eviction runs as the caches close.
         let _ = janitor.await;
+        #[cfg(target_os = "linux")]
+        if let Some(workspaces) = &self.workspaces {
+            if let Some(ticker) = ticker {
+                let _ = ticker.await;
+            }
+            workspaces.stop().await;
+        }
         let removed = place::remove(&self.shared.env, &self.dir).await;
         let closed = self.shared.origins.close().await;
         drop(self.lock);
@@ -359,15 +418,40 @@ impl<E: Env> Node<E> {
     }
 }
 
+/// The router of the daemon: its own service at [`CONTROL_PATH`], the repositories' at
+/// every other path.
+#[cfg(target_os = "linux")]
+fn control_router<E: Env>(
+    shared: &Arc<Shared<E>>,
+    workspaces: &Arc<workspace::Workspaces<E>>,
+    repos: axum::Router,
+) -> axum::Router {
+    let service = connectrpc::ConnectRpcService::new(
+        urd_proto::node::v1::WorkspacesServer::from_arc(Arc::new(workspace::WorkspaceService {
+            workspaces: Arc::clone(workspaces),
+        })),
+    )
+    .with_interceptor_arc(Arc::new(control::SecretGate {
+        secret: shared.secret.clone(),
+    }));
+    axum::Router::new()
+        .nest_service(&format!("/{CONTROL_PATH}"), service)
+        .fallback_service(repos)
+}
+
 /// What a daemon holds, read as it serves.
 pub struct NodeView<E: Env> {
     shared: Arc<Shared<E>>,
+    #[cfg(target_os = "linux")]
+    workspaces: Option<Arc<workspace::Workspaces<E>>>,
 }
 
 impl<E: Env> Clone for NodeView<E> {
     fn clone(&self) -> Self {
         Self {
             shared: Arc::clone(&self.shared),
+            #[cfg(target_os = "linux")]
+            workspaces: self.workspaces.clone(),
         }
     }
 }
@@ -388,6 +472,13 @@ impl<E: Env> NodeView<E> {
     /// How many bytes the caches take on the disk at most.
     pub fn cache_limit(&self) -> u64 {
         self.shared.origins.room.limit
+    }
+
+    /// What the base of the working copy `id` was asked, and fetched upstream, if the
+    /// daemon serves it mounted.
+    #[cfg(target_os = "linux")]
+    pub async fn workspace_stats(&self, id: &str) -> Option<Arc<workspace::SourceStats>> {
+        self.workspaces.as_ref()?.stats(id).await
     }
 
     /// The refs of the repository `repo` of the server of `origin`, as the daemon keeps
