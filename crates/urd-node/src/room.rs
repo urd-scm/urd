@@ -116,9 +116,11 @@ pub async fn usage<E: Env>(env: &E, dir: &Path) -> io::Result<Usage> {
 #[cfg_attr(not(target_os = "linux"), allow(unreachable_pub))]
 pub struct Held {
     /// The time now, in milliseconds since the Unix epoch.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
     state: Mutex<HeldState>,
     /// Told when a file is closed while the caches are over the bound: a pass follows.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     wake: std::sync::Arc<Notify>,
     /// Whether the last pass left the caches over the bound.
     over: std::sync::atomic::AtomicBool,
