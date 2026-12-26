@@ -1,6 +1,7 @@
 //! Working copies mounted by a daemon: their base read from its cache, fetched upstream as
-//! it is read and once; their changes kept across its restarts; unmounted and forgotten
-//! when asked.
+//! it is read and once; their changes kept across its restarts; a marker under each mount
+//! that names it while it is not mounted; unmounted and forgotten when asked, their folders
+//! left empty.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -8,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use rustix::fs::{Mode, OFlags};
 use urd_env::RealEnv;
 use urd_proto::node::v1 as pn;
 use urd_store::{MemObjects, ObjectBackend};
@@ -127,6 +129,30 @@ fn listed(top: &Path) -> BTreeMap<String, (bool, u64)> {
     all
 }
 
+/// The names in the folder `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The document of the marker in the folder `dir`, the `.urd` of a folder under its mount.
+fn marker_in(dir: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(dir.join("unmounted")).unwrap()).unwrap()
+}
+
+/// The marker of the working copy `id` of the daemon whose folder is `node`.
+fn marked(id: &str, node: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "schema": "urd.unmounted.v1",
+        "workspace": id,
+        "node": node,
+    })
+}
+
 #[test]
 fn a_daemon_mounts_working_copies_that_fetch_each_content_once_and_outlive_its_restart() {
     if !can_mount() {
@@ -180,6 +206,16 @@ fn a_daemon_mounts_working_copies_that_fetch_each_content_once_and_outlive_its_r
         !mounted_at(&one) && !mounted_at(&two),
         "the daemon unmounts at its stop"
     );
+    // Under each mount, a marker names the working copy and the daemon: a command run in
+    // the folder while it is not mounted finds it there, not a working copy above.
+    for (top, id) in [(&one, &first.id), (&two, &second.id)] {
+        assert_eq!(names_in(&top.join(".urd")), ["unmounted"]);
+        assert_eq!(marker_in(&top.join(".urd")), marked(id, &node));
+    }
+    // One made before markers is marked at the next start: looked at under the mount, by
+    // the folder opened before it.
+    fs::remove_dir_all(two.join(".urd")).unwrap();
+    let under = fs::File::open(&two).unwrap();
     let daemon = rt.block_on(Daemon::start(&node));
     let control = daemon.control();
     // Its calls wait until it mounted again what it keeps.
@@ -189,6 +225,19 @@ fn a_daemon_mounts_working_copies_that_fetch_each_content_once_and_outlive_its_r
         mounted_at(&one) && mounted_at(&two),
         "and mounts again at its start"
     );
+    // The mount hides the marker.
+    assert_eq!(names_in(&one.join(".urd")), ["mount"]);
+    let urd = rustix::fs::openat(
+        &under,
+        ".urd",
+        OFlags::RDONLY | OFlags::DIRECTORY,
+        Mode::empty(),
+    );
+    let urd = fs::File::from(urd.unwrap());
+    let marker = rustix::fs::openat(&urd, "unmounted", OFlags::RDONLY, Mode::empty()).unwrap();
+    let marker: serde_json::Value = serde_json::from_reader(fs::File::from(marker)).unwrap();
+    assert_eq!(marker, marked(&second.id, &node));
+    drop((urd, under));
     assert_eq!(fs::read(one.join(path)).unwrap(), b"changed\n");
     let status = rt.block_on(control.status(&first.id, None)).unwrap();
     assert_eq!(status.changes.len(), 1);
@@ -232,6 +281,8 @@ fn a_daemon_mounts_working_copies_that_fetch_each_content_once_and_outlive_its_r
     }))
     .unwrap();
     assert!(!mounted_at(&one));
+    // Forgotten, a working copy leaves its folder empty, the marker gone with it.
+    assert_eq!(fs::read_dir(&one).unwrap().count(), 0);
     assert_eq!(rt.block_on(control.list()).unwrap(), []);
     rt.block_on(daemon.stop());
     let daemon = rt.block_on(Daemon::start(&node));
