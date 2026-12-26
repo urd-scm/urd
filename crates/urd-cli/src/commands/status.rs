@@ -19,7 +19,7 @@
 //! that can't be applied, and directories that hold a repository of their own, which
 //! nothing leaves out. It exits with 0 whatever it finds.
 //!
-//! **A virtual working copy** (see [`mounted`](crate::mounted)): the daemon that mounts it
+//! **A virtual working copy** (see [`mounted`]): the daemon that mounts it
 //! answers, from what it saw written, without reading the files again. The answer has no
 //! problems, as such an entry can't be made there, and gives a `token`: `--since TOKEN`
 //! then gives only the files that changed since that answer, and says whether the daemon

@@ -1,5 +1,5 @@
 //! `urd unmount [DIR] [--discard]`: ends a virtual working copy (see
-//! [`mounted`](crate::mounted)): its daemon unmounts it, and forgets it with what it kept of
+//! [`mounted`]): its daemon unmounts it, and forgets it with what it kept of
 //! it. The folder is left empty.
 //!
 //! The working copy is the one at `DIR`, else the one the working directory is in. Its
