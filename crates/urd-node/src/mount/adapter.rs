@@ -1159,6 +1159,23 @@ impl Invalidator {
         }
         first
     }
+
+    /// Raises the epoch of the mount: every name the kernel cached is looked up again.
+    /// Whether the kernel took it: one too old to (before FUSE 7.44) is no failure.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the device.
+    pub fn inc_epoch(&self) -> std::io::Result<bool> {
+        match self.connection.inc_epoch() {
+            Ok(()) => {
+                self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
 use urd_env::Env;
 use urd_proto::node::v1 as pn;
 use urd_types::changeset::FileKind;
-use urd_vfs::{Change, FileInfo};
+use urd_vfs::{Change, Conflict, ConflictKind, FileInfo};
 
 use super::Workspaces;
 
@@ -65,6 +65,51 @@ impl<E: Env> pn::Workspaces for WorkspaceService<E> {
             workspaces: self.workspaces.list().await,
             ..Default::default()
         })
+    }
+
+    async fn commit(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pn::CommitRequest>,
+    ) -> ServiceResult<pn::CommitResponse> {
+        self.workspaces.ready().await;
+        // Boxed: a commit holds the calls of its server, which are large.
+        let made = Box::pin(self.workspaces.commit(request.to_owned_message())).await?;
+        Response::ok(made)
+    }
+
+    async fn r#move(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pn::MoveRequest>,
+    ) -> ServiceResult<pn::MoveResponse> {
+        self.workspaces.ready().await;
+        let moved = Box::pin(self.workspaces.move_to(request.to_owned_message())).await?;
+        Response::ok(moved)
+    }
+}
+
+/// The message of the conflict `conflict`.
+pub(super) fn conflict(conflict: &Conflict) -> pn::Conflict {
+    use pn::ConflictKind as K;
+    pn::Conflict {
+        path: conflict.path.as_str().to_owned(),
+        kind: match conflict.kind {
+            ConflictKind::Markers => K::CONFLICT_KIND_MARKERS,
+            ConflictKind::Binary => K::CONFLICT_KIND_BINARY,
+            ConflictKind::TooLarge => K::CONFLICT_KIND_TOO_LARGE,
+            ConflictKind::Kind => K::CONFLICT_KIND_KIND,
+            ConflictKind::Link => K::CONFLICT_KIND_LINK,
+            ConflictKind::RemovedLocally => K::CONFLICT_KIND_REMOVED_LOCALLY,
+            ConflictKind::RemovedInOther => K::CONFLICT_KIND_REMOVED_IN_OTHER,
+            ConflictKind::LocalFileOtherDir => K::CONFLICT_KIND_LOCAL_FILE_OTHER_DIR,
+            ConflictKind::LocalDirOtherFile => K::CONFLICT_KIND_LOCAL_DIR_OTHER_FILE,
+        }
+        .into(),
+        base: conflict.base.as_ref().map(state).into(),
+        local: conflict.local.as_ref().map(state).into(),
+        other: conflict.other.as_ref().map(state).into(),
+        ..Default::default()
     }
 }
 

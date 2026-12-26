@@ -117,6 +117,43 @@ impl Control {
         Ok(answer.into_owned())
     }
 
+    /// Records the changes of a working copy as `request` says, as a changeset on its
+    /// server, and moves it onto it.
+    ///
+    /// # Errors
+    ///
+    /// The server's refusal, as its own error (as `Moved` when another moved the
+    /// workspace), or the failure of the call. A refusal of the daemon's own is in the
+    /// answer.
+    pub async fn commit(&self, request: pn::CommitRequest) -> Result<pn::CommitResponse, Error> {
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .commit_with_options(request, options)
+                    .await
+            })
+            .await?;
+        Ok(answer.into_owned())
+    }
+
+    /// Moves a working copy to a changeset as `request` says, merging its changes into it.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the call. A refusal of the daemon's own is in the answer.
+    pub async fn move_to(&self, request: pn::MoveRequest) -> Result<pn::MoveResponse, Error> {
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .move_with_options(request, options)
+                    .await
+            })
+            .await?;
+        Ok(answer.into_owned())
+    }
+
     /// Every working copy of the daemon.
     ///
     /// # Errors

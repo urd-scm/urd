@@ -16,7 +16,27 @@
 //! the kernel what changes it didn't make left stale; and unmounts them when it stops,
 //! keeping them for its next start. An unmount ([`Control::unmount`](crate::Control::unmount))
 //! forgets one, with its changes.
+//!
+//! # Commits and moves
+//!
+//! A commit ([`Control::commit`](crate::Control::commit)) takes the changes from the core's
+//! status, sends their contents to the server, each in the namespace of its path, and
+//! builds the changeset as a materialized working copy builds it ([`urd_wc::commit`]), from
+//! the message, author, time and change id the command gives: the same edits make the same
+//! changeset. Once the server took it, the working copy's base moves to its tree
+//! ([`Vfs::move_base`]), where the changes it recorded are changes no more. A move
+//! ([`Control::move_to`](crate::Control::move_to)), of a sync or a switch, moves the base to
+//! a changeset the command read on the server, merging the changes into it. One commit or
+//! move of a working copy at a time; after each, the kernel is told what it made stale, and
+//! its epoch raised.
+//!
+//! Each names where it goes in the record first, durably ([`Pending`]): a daemon that
+//! stops before the end finishes it when it starts again, before it mounts the working
+//! copy, or before the next commit or move. A commit whose answer was lost goes on once the
+//! server's head says it took the changeset, and is forgotten if it did not: the working
+//! copy is where the server's head says.
 
+mod commit;
 mod service;
 mod source;
 
@@ -31,21 +51,27 @@ use std::time::Duration;
 use connectrpc::ConnectError;
 use serde::{Deserialize, Serialize};
 use urd_auth::Token;
+use urd_engine::{Error, RepoApi as _};
 use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
 use urd_meta::LocalMeta;
 use urd_proto::node::v1 as pn;
+use urd_rpc::RemoteClient;
 use urd_store::{Namespace, RegionId};
 use urd_types::Hash;
-use urd_types::id::TreeId;
+use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::RepoPath;
-use urd_vfs::{FileCache, JournalToken, Options, Status, StoreOverlay, Vfs};
+use urd_vfs::{
+    FileCache, JournalToken, MoveLabels, MoveReport, Options, Overlay as _, Status, StoreOverlay,
+    Vfs,
+};
 
 pub(crate) use service::WorkspaceService;
 pub use source::SourceStats;
 
 use crate::Shared;
 use crate::gate::split_url;
-use crate::mount::{ServeOptions, Served};
+use crate::mount::{Notifier, ServeOptions, Served};
+use commit::{Followed, Prepared};
 use source::CacheSource;
 
 /// The folder of the working copies, in the daemon's folder.
@@ -82,6 +108,33 @@ struct Record {
     follows: String,
     hidden: Vec<String>,
     regions: Vec<String>,
+    /// The version of what it follows at its changeset, as the server gave it: for a ref,
+    /// how many times its changeset moved.
+    #[serde(default)]
+    version: u64,
+    /// Where it is going, written before it goes: see [`Pending`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Pending>,
+}
+
+/// Where a working copy is going, written in its record before it goes, durably: a commit
+/// sent to the server, whose answer may be lost to a crash, or a move to a changeset. A
+/// working copy that finds it in its record, at the daemon's start or before its next
+/// commit or move, finishes the move: for a commit, once the server's head says it took
+/// the changeset; else it forgets it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Pending {
+    /// The changeset.
+    changeset: String,
+    /// Its root tree, once known: a commit's is known once the server took it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_tree: Option<String>,
+    /// The version of what it follows there, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<u64>,
+    /// What it follows there, if not what it follows now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    follows: Option<String>,
 }
 
 type Overlay<E> = StoreOverlay<E, LocalMeta<E>>;
@@ -93,6 +146,26 @@ struct Kept<E: Env> {
     served: Option<Served<E, CacheSource<E>, Overlay<E>>>,
     error: Option<String>,
     stats: Option<Arc<SourceStats>>,
+    /// Held by a commit, a move or an unmount of the working copy: one at a time.
+    busy: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// What a commit or a move of a mounted working copy holds of it, out of the lock of the
+/// working copies.
+struct Held<E: Env> {
+    id: String,
+    vfs: Arc<WorkspaceVfs<E>>,
+    notifier: Notifier<E, CacheSource<E>, Overlay<E>>,
+    busy: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// Where a move takes a working copy.
+struct Target {
+    changeset: Hash,
+    tree: Hash,
+    version: u64,
+    /// What it follows there, if not what it follows now.
+    follows: Option<String>,
 }
 
 /// The working copies of a daemon.
@@ -200,27 +273,51 @@ impl<E: Env> Workspaces<E> {
         }
     }
 
-    /// The working copy of `record`, mounted at its folder; or why not.
-    async fn open(&self, record: Record) -> Kept<E> {
-        match self.serve(&record).await {
+    /// The working copy of `record`, mounted at its folder; or why not. A move its record
+    /// names as under way is finished first, as [`Pending`] says.
+    async fn open(&self, mut record: Record) -> Kept<E> {
+        let busy = Arc::default();
+        match self.serve(&mut record).await {
             Ok((served, stats)) => Kept {
                 record,
                 served: Some(served),
                 error: None,
                 stats: Some(stats),
+                busy,
             },
             Err(error) => Kept {
                 record,
                 served: None,
                 error: Some(error),
                 stats: None,
+                busy,
             },
         }
     }
 
+    /// The client of the repository of `record` on its server, with its token, and what
+    /// it follows there.
+    async fn upstream(&self, record: &Record) -> Result<(RemoteClient, Followed), String> {
+        let (origin, repo) =
+            split_url(&record.url).ok_or_else(|| format!("{} names no repository", record.url))?;
+        let token = record
+            .token
+            .as_deref()
+            .map(str::parse::<Token>)
+            .transpose()
+            .map_err(|_| "its token is malformed".to_owned())?;
+        let followed = Followed::parse(&record.follows)
+            .ok_or_else(|| format!("it follows {:?}, which names nothing", record.follows))?;
+        let opened = self.shared.origins.open(&origin).await?;
+        let client = opened
+            .client(&repo, token.as_ref())
+            .map_err(|error| error.to_string())?;
+        Ok((client, followed))
+    }
+
     async fn serve(
         &self,
-        record: &Record,
+        record: &mut Record,
     ) -> Result<(Served<E, CacheSource<E>, Overlay<E>>, Arc<SourceStats>), String> {
         let env = &self.shared.env;
         let (origin, repo) =
@@ -231,7 +328,7 @@ impl<E: Env> Workspaces<E> {
             .map(str::parse::<Token>)
             .transpose()
             .map_err(|_| "its token is malformed".to_owned())?;
-        let root: Hash = record
+        let mut root: Hash = record
             .root_tree
             .parse()
             .map_err(|_| "its root tree is no id".to_owned())?;
@@ -258,6 +355,17 @@ impl<E: Env> Workspaces<E> {
         let overlay = Overlay::open_local(env.clone(), &self.folder(&record.id).join(OVERLAY_DIR))
             .await
             .map_err(|error| format!("its changes: {error}"))?;
+        if record.pending.is_some() {
+            // A move under way when the daemon stopped may have moved the changes already:
+            // they are opened on the base they hold.
+            let held = overlay
+                .load()
+                .await
+                .map_err(|error| format!("its changes: {error}"))?;
+            if let Some(workspace) = held.workspace {
+                root = workspace.base.hash();
+            }
+        }
         let files = self
             .dir
             .join(FILES_DIR)
@@ -275,6 +383,13 @@ impl<E: Env> Workspaces<E> {
         )
         .await
         .map_err(|error| format!("its workspace: {error}"))?;
+        if record.pending.is_some() {
+            if let Err(error) = self.finish(record, &vfs).await {
+                tracing::warn!(id = %record.id, %error, "a move under way when the daemon stopped is not finished yet");
+            }
+            // Nothing of the working copy is in the kernel yet.
+            drop(vfs.take_invalidations());
+        }
         let urd = serde_json::json!({
             "schema": MOUNT_SCHEMA,
             "workspace": record.id,
@@ -314,6 +429,12 @@ impl<E: Env> Workspaces<E> {
         }
         let changeset = id_text(&request.changeset, "changeset")?;
         let root_tree = id_text(&request.root_tree, "root_tree")?;
+        if Followed::parse(&request.follows).is_none() {
+            return Err(ConnectError::invalid_argument(format!(
+                "follows: {:?} names neither a workspace nor a ref",
+                request.follows
+            )));
+        }
         let mut kept = self.kept.lock().await;
         if kept.values().any(|kept| kept.record.top == top) {
             return Err(ConnectError::already_exists(format!(
@@ -337,6 +458,8 @@ impl<E: Env> Workspaces<E> {
             follows: request.follows.clone(),
             hidden: request.hidden.clone(),
             regions: request.regions.clone(),
+            version: request.version,
+            pending: None,
         };
         let (fs, folder, written) = (env.fs().clone(), self.folder(&id), record.clone());
         env.blocking(move || write_record(&fs, &folder, &written))
@@ -358,6 +481,13 @@ impl<E: Env> Workspaces<E> {
     /// used its folder.
     pub(crate) async fn unmount(&self, request: &pn::UnmountRequest) -> Result<bool, ConnectError> {
         let env = &self.shared.env;
+        // A commit or a move of it under way ends first.
+        let busy = {
+            let kept = self.kept.lock().await;
+            let id = Self::named(&kept, &request.workspace, &request.top)?;
+            Arc::clone(&kept[&id].busy)
+        };
+        let _busy = busy.lock().await;
         let mut kept = self.kept.lock().await;
         let id = Self::named(&kept, &request.workspace, &request.top)?;
         if !request.discard
@@ -470,6 +600,347 @@ impl<E: Env> Workspaces<E> {
         })
     }
 
+    /// Records the changes of the working copy `request` names, or those of its paths, as
+    /// a changeset on the server, built as a materialized working copy builds it; then
+    /// moves the working copy onto it.
+    ///
+    /// The changeset is named in the working copy's record before the server is asked
+    /// ([`Pending`]): if the daemon stops before the move, its next start asks the server
+    /// whether it took it, and finishes the move if it did. A refusal of the server leaves
+    /// the working copy as it was.
+    pub(crate) async fn commit(
+        &self,
+        request: pn::CommitRequest,
+    ) -> Result<pn::CommitResponse, ConnectError> {
+        let held = self.hold(&request.workspace).await?;
+        let _busy = held.busy.lock().await;
+        let mut record = self.settle(&held).await?;
+        let (client, followed) = self
+            .upstream(&record)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        let parent = changeset_of(&record)?;
+        let made = match commit::prepare(&held.vfs, &client, parent, &request).await? {
+            Prepared::Refused(refused) => {
+                return Ok(pn::CommitResponse {
+                    refused: buffa::MessageField::some(refused),
+                    workspace: buffa::MessageField::some(self.message(&held.id).await?),
+                    ..Default::default()
+                });
+            }
+            Prepared::Made(made) => made,
+        };
+        record.pending = Some(Pending {
+            changeset: made.id.hash().to_string(),
+            ..Pending::default()
+        });
+        self.save(&record)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        let sent = match &followed {
+            Followed::Workspace(name) => client
+                .create_changesets(name, vec![made.bytes.clone()], record.version)
+                .await
+                .map(|created| created.version),
+            Followed::Ref(_) => client
+                .put_changesets(vec![made.bytes.clone()])
+                .await
+                .map(|_| record.version + 1),
+        };
+        let version = match sent {
+            Ok(version) => version,
+            Err(error) => {
+                let refused = matches!(error, Error::Moved { .. } | Error::Refused(_));
+                // An answer lost on the way: the server's head says whether it took it.
+                let taken = if refused {
+                    Ok(None)
+                } else {
+                    commit::taken(&client, &followed, made.id, record.version).await
+                };
+                match taken {
+                    Ok(Some(version)) => version,
+                    Ok(None) => {
+                        record.pending = None;
+                        self.save(&record)
+                            .await
+                            .map_err(ConnectError::unavailable)?;
+                        return Err(commit::upstream(&error));
+                    }
+                    // Not known: the working copy asks again before its next commit or move.
+                    Err(_) => return Err(commit::upstream(&error)),
+                }
+            }
+        };
+        let warnings = match &followed {
+            Followed::Ref(name) => commit::follow_ref(&client, name, parent, made.id).await,
+            Followed::Workspace(_) => Vec::new(),
+        };
+        let tree = client
+            .root_tree(made.id)
+            .await
+            .map_err(|error| commit::upstream(&error))?;
+        let target = Target {
+            changeset: made.id.hash(),
+            tree: tree.hash(),
+            version,
+            follows: None,
+        };
+        // Taken: a daemon that stops from here on finishes the move without the server.
+        record.pending = Some(Pending {
+            changeset: made.id.hash().to_string(),
+            root_tree: Some(tree.hash().to_string()),
+            version: Some(version),
+            follows: None,
+        });
+        self.save(&record)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        self.go(&mut record, &held.vfs, &target)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        tell(&held).await;
+        Ok(pn::CommitResponse {
+            changeset: made.id.hash().as_bytes().to_vec(),
+            parents: made
+                .parents
+                .iter()
+                .map(|parent| parent.hash().as_bytes().to_vec())
+                .collect(),
+            added: made.added,
+            modified: made.modified,
+            removed: made.removed,
+            warnings,
+            workspace: buffa::MessageField::some(self.message(&held.id).await?),
+            ..Default::default()
+        })
+    }
+
+    /// Moves the working copy `request` names to the changeset it names, merging its
+    /// changes into it: refused if the working copy is no longer on the changeset the
+    /// request expects. The move is named in the working copy's record before it starts,
+    /// so that the daemon's next start finishes one it cut.
+    pub(crate) async fn move_to(
+        &self,
+        request: pn::MoveRequest,
+    ) -> Result<pn::MoveResponse, ConnectError> {
+        let held = self.hold(&request.workspace).await?;
+        let _busy = held.busy.lock().await;
+        let mut record = self.settle(&held).await?;
+        let from = id_text(&request.from, "from")?;
+        let changeset = id_text(&request.changeset, "changeset")?;
+        let tree = id_text(&request.root_tree, "root_tree")?;
+        let follows = (!request.follows.is_empty()).then(|| request.follows.clone());
+        if let Some(follows) = &follows
+            && Followed::parse(follows).is_none()
+        {
+            return Err(ConnectError::invalid_argument(format!(
+                "follows: {follows:?} names neither a workspace nor a ref"
+            )));
+        }
+        if from != record.changeset {
+            return Ok(pn::MoveResponse {
+                refused: buffa::MessageField::some(commit::refused(
+                    pn::Refusal::REFUSAL_MOVED,
+                    format!(
+                        "the working copy moved to {} meanwhile, from {from}",
+                        record.changeset
+                    ),
+                )),
+                workspace: buffa::MessageField::some(self.message(&held.id).await?),
+                ..Default::default()
+            });
+        }
+        let target = Target {
+            changeset: parse_hash(&changeset)?,
+            tree: parse_hash(&tree)?,
+            version: request.version,
+            follows: follows.clone(),
+        };
+        record.pending = Some(Pending {
+            changeset,
+            root_tree: Some(tree),
+            version: Some(request.version),
+            follows,
+        });
+        self.save(&record)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        let report = self
+            .go(&mut record, &held.vfs, &target)
+            .await
+            .map_err(ConnectError::unavailable)?;
+        tell(&held).await;
+        Ok(pn::MoveResponse {
+            workspace: buffa::MessageField::some(self.message(&held.id).await?),
+            merged: report
+                .merged
+                .iter()
+                .map(|path| path.as_str().to_owned())
+                .collect(),
+            conflicts: report.conflicts.iter().map(service::conflict).collect(),
+            ..Default::default()
+        })
+    }
+
+    /// What a commit or a move of the working copy `id`, mounted, holds of it.
+    async fn hold(&self, id: &str) -> Result<Held<E>, ConnectError> {
+        let kept = self.kept.lock().await;
+        let id = Self::named(&kept, id, "")?;
+        let kept = &kept[&id];
+        let Some(served) = &kept.served else {
+            return Err(ConnectError::unavailable(format!(
+                "the working copy at {} is not mounted: {}",
+                kept.record.top.display(),
+                kept.error.as_deref().unwrap_or("unknown")
+            )));
+        };
+        Ok(Held {
+            id,
+            vfs: Arc::clone(served.vfs()),
+            notifier: served.notifier(),
+            busy: Arc::clone(&kept.busy),
+        })
+    }
+
+    /// The record of the working copy `id`, as kept now.
+    async fn record(&self, id: &str) -> Result<Record, ConnectError> {
+        self.kept
+            .lock()
+            .await
+            .get(id)
+            .map(|kept| kept.record.clone())
+            .ok_or_else(|| ConnectError::not_found(format!("no working copy {id}")))
+    }
+
+    /// The message of the working copy `id`, as kept now.
+    async fn message(&self, id: &str) -> Result<pn::Workspace, ConnectError> {
+        self.kept
+            .lock()
+            .await
+            .get(id)
+            .map(workspace)
+            .ok_or_else(|| ConnectError::not_found(format!("no working copy {id}")))
+    }
+
+    /// Writes `record` in the folder of its working copy, durably, and keeps it.
+    async fn save(&self, record: &Record) -> Result<(), String> {
+        let env = &self.shared.env;
+        let (fs, folder, written) = (env.fs().clone(), self.folder(&record.id), record.clone());
+        env.blocking(move || write_record(&fs, &folder, &written))
+            .await
+            .map_err(|error| format!("writing the working copy's record: {error}"))?;
+        if let Some(kept) = self.kept.lock().await.get_mut(&record.id) {
+            kept.record = record.clone();
+        }
+        Ok(())
+    }
+
+    /// The record of the working copy `held`, once the move its record names as under way
+    /// is finished, if one is; the kernel told what it made stale.
+    ///
+    /// # Errors
+    ///
+    /// `unavailable` if it can't be finished yet, as the server can't say whether it took
+    /// a commit: nothing else may move the working copy until it is.
+    async fn settle(&self, held: &Held<E>) -> Result<Record, ConnectError> {
+        let mut record = self.record(&held.id).await?;
+        if record.pending.is_some() {
+            let finished = self.finish(&mut record, &held.vfs).await;
+            match finished {
+                Ok(Some(_)) => tell(held).await,
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(ConnectError::unavailable(format!(
+                        "a commit or a move of the working copy under way is not finished:                          {error}"
+                    )));
+                }
+            }
+        }
+        Ok(record)
+    }
+
+    /// Finishes on `vfs` the move that `record` names as under way: a commit whose root
+    /// tree is not known yet goes on only once the server's head says it took the
+    /// changeset, and is forgotten if it did not. The record is written again once done;
+    /// the report of the move, if one was made.
+    async fn finish(
+        &self,
+        record: &mut Record,
+        vfs: &WorkspaceVfs<E>,
+    ) -> Result<Option<MoveReport>, String> {
+        let Some(pending) = record.pending.clone() else {
+            return Ok(None);
+        };
+        let changeset: Hash = pending
+            .changeset
+            .parse()
+            .map_err(|_| "the changeset under way is no id".to_owned())?;
+        let target = if let (Some(tree), Some(version)) = (&pending.root_tree, pending.version) {
+            Target {
+                changeset,
+                tree: tree
+                    .parse()
+                    .map_err(|_| "the tree under way is no id".to_owned())?,
+                version,
+                follows: pending.follows.clone(),
+            }
+        } else {
+            let (client, followed) = self.upstream(record).await?;
+            let id = ChangesetId::from_hash(changeset);
+            let taken = commit::taken(&client, &followed, id, record.version)
+                .await
+                .map_err(|error| format!("whether the server took {id}: {error}"))?;
+            let Some(version) = taken else {
+                tracing::info!(id = %record.id, changeset = %id, "a commit the server did not take is forgotten");
+                record.pending = None;
+                self.save(record).await?;
+                return Ok(None);
+            };
+            if let Followed::Ref(name) = &followed
+                && let Ok(parent) = record.changeset.parse::<Hash>()
+            {
+                let from = ChangesetId::from_hash(parent);
+                for warning in commit::follow_ref(&client, name, from, id).await {
+                    tracing::warn!(id = %record.id, %warning, "a ref was not moved to a commit");
+                }
+            }
+            let tree = client
+                .root_tree(id)
+                .await
+                .map_err(|error| format!("the tree of {id}: {error}"))?;
+            Target {
+                changeset,
+                tree: tree.hash(),
+                version,
+                follows: pending.follows.clone(),
+            }
+        };
+        tracing::info!(id = %record.id, changeset = %target.changeset, "a move under way is finished");
+        self.go(record, vfs, &target).await.map(Some)
+    }
+
+    /// Moves `vfs` to `target`, then its record, durably.
+    async fn go(
+        &self,
+        record: &mut Record,
+        vfs: &WorkspaceVfs<E>,
+        target: &Target,
+    ) -> Result<MoveReport, String> {
+        let report = vfs
+            .move_base(TreeId::from_hash(target.tree), &MoveLabels::default())
+            .await
+            .map_err(|error| format!("moving its base: {error}"))?;
+        record.changeset = target.changeset.to_string();
+        record.root_tree = target.tree.to_string();
+        record.version = target.version;
+        if let Some(follows) = &target.follows {
+            record.follows.clone_from(follows);
+        }
+        record.pending = None;
+        self.save(record).await?;
+        Ok(report)
+    }
+
     /// Every working copy kept.
     pub(crate) async fn list(&self) -> Vec<pn::Workspace> {
         self.kept.lock().await.values().map(workspace).collect()
@@ -570,6 +1041,7 @@ fn workspace<E: Env>(kept: &Kept<E>) -> pn::Workspace {
         mounted: kept.served.is_some(),
         error: kept.error.clone().unwrap_or_default(),
         hidden: record.hidden.clone(),
+        version: record.version,
         ..Default::default()
     }
 }
@@ -591,6 +1063,25 @@ fn id_text(bytes: &[u8], field: &str) -> Result<String, ConnectError> {
                 Hash::LEN
             ))
         })
+}
+
+/// The changeset the working copy of `record` is on.
+fn changeset_of(record: &Record) -> Result<ChangesetId, ConnectError> {
+    parse_hash(&record.changeset).map(ChangesetId::from_hash)
+}
+
+/// The id written `text`.
+fn parse_hash(text: &str) -> Result<Hash, ConnectError> {
+    text.parse()
+        .map_err(|_| ConnectError::internal(format!("{text}: no id")))
+}
+
+/// Tells the kernel of the mount of `held` what a move of its base made stale. A failure
+/// is logged.
+async fn tell<E: Env>(held: &Held<E>) {
+    if let Err(error) = held.notifier.tell(true).await {
+        tracing::warn!(id = %held.id, %error, "the kernel was not told what a move made stale");
+    }
 }
 
 /// A new id of a working copy: 16 hexadecimal digits.
@@ -717,5 +1208,48 @@ pub(crate) async fn ticker<E: Env>(
             _ = stopping.acquire() => return,
             () = tokio::time::sleep(SYNC_EVERY) => workspaces.tick().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_of_before_commits_reads_with_no_version_and_nothing_under_way() {
+        let text = r#"{"schema":"urd.workspace.v1","id":"0123456789abcdef","top":"/w",
+            "url":"http://127.0.0.1:1/mono","token":null,"changeset":"aa","root_tree":"bb",
+            "follows":"ref main","hidden":[],"regions":[]}"#;
+        let record: Record = serde_json::from_str(text).unwrap();
+        assert_eq!(record.version, 0);
+        assert_eq!(record.pending, None);
+        // Written again, nothing under way is left out.
+        let written = serde_json::to_value(&record).unwrap();
+        assert!(written.get("pending").is_none(), "{written}");
+    }
+
+    #[test]
+    fn a_move_under_way_is_written_in_the_record_and_read_back() {
+        let text = r#"{"schema":"urd.workspace.v1","id":"0123456789abcdef","top":"/w",
+            "url":"http://127.0.0.1:1/mono","token":null,"changeset":"aa","root_tree":"bb",
+            "follows":"ref main","hidden":[],"regions":[],"version":3,
+            "pending":{"changeset":"cc"}}"#;
+        let mut record: Record = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            record.pending,
+            Some(Pending {
+                changeset: "cc".to_owned(),
+                ..Pending::default()
+            })
+        );
+        record.pending = Some(Pending {
+            changeset: "cc".to_owned(),
+            root_tree: Some("dd".to_owned()),
+            version: Some(4),
+            follows: Some("workspace ada".to_owned()),
+        });
+        let again: Record = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+        assert_eq!(again.pending, record.pending);
+        assert_eq!(again.version, 3);
     }
 }

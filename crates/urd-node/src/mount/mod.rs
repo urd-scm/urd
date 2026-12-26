@@ -128,17 +128,17 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O> {
     ///
     /// The first failure of the device.
     pub async fn invalidate(&self) -> io::Result<usize> {
-        let invalidations = self.vfs.take_invalidations();
-        if invalidations.is_empty() {
-            return Ok(0);
+        self.notifier().tell(false).await
+    }
+
+    /// What tells the kernel what is stale, for a call that changes the workspace while
+    /// it is served, as a move of its base.
+    pub fn notifier(&self) -> Notifier<E, S, O> {
+        Notifier {
+            env: self.env.clone(),
+            vfs: Arc::clone(&self.vfs),
+            invalidator: Arc::clone(&self.invalidator),
         }
-        let count = invalidations.len();
-        let invalidator = Arc::clone(&self.invalidator);
-        // A notification blocks while the kernel takes it: off the runtime's threads.
-        self.env
-            .blocking(move || invalidator.send(&invalidations))
-            .await?;
-        Ok(count)
     }
 
     /// Unmounts at once, after making the workspace's changes durable; the workers end
@@ -156,6 +156,55 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O> {
         };
         self.env.blocking(move || mounted.unmount()).await?;
         synced.map_err(|error| io::Error::other(error.to_string()))
+    }
+}
+
+/// Tells the kernel of a mount what changes it didn't make left stale: a handle that a call
+/// holds while the mount serves.
+pub struct Notifier<E: Env, S: Source, O: Overlay<File = FileOf<E>>> {
+    env: E,
+    vfs: Arc<Vfs<E, S, O>>,
+    invalidator: Arc<Invalidator>,
+}
+
+impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Clone for Notifier<E, S, O> {
+    fn clone(&self) -> Self {
+        Self {
+            env: self.env.clone(),
+            vfs: Arc::clone(&self.vfs),
+            invalidator: Arc::clone(&self.invalidator),
+        }
+    }
+}
+
+impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Notifier<E, S, O> {
+    /// Sends a notification for each invalidation the core names; after a move of the base
+    /// (`moved`), raises the kernel's epoch too, so that the names it found absent in the
+    /// directories the move didn't go into are looked up again. A kernel too old to take
+    /// that (before FUSE 7.44) is not told: those absences expire in [`SHORT_TTL`]. How many
+    /// notifications were sent.
+    ///
+    /// # Errors
+    ///
+    /// The first failure of the device.
+    pub async fn tell(&self, moved: bool) -> io::Result<usize> {
+        let invalidations = self.vfs.take_invalidations();
+        if invalidations.is_empty() && !moved {
+            return Ok(0);
+        }
+        let count = invalidations.len();
+        let invalidator = Arc::clone(&self.invalidator);
+        // A notification blocks while the kernel takes it: off the runtime's threads.
+        self.env
+            .blocking(move || {
+                invalidator.send(&invalidations)?;
+                if moved {
+                    invalidator.inc_epoch()?;
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await?;
+        Ok(count)
     }
 }
 

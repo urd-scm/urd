@@ -158,6 +158,417 @@ impl ::buffa::Enumeration for FileKind {
         ]
     }
 }
+/// Why a call changed nothing, where the daemon refused before the server was asked.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum Refusal {
+    REFUSAL_UNSPECIFIED = 0i32,
+    /// No change to commit, at the paths asked.
+    REFUSAL_NOTHING_TO_COMMIT = 1i32,
+    /// A file changed between the status and its read: worth a second call.
+    REFUSAL_CHANGED_DURING_READ = 2i32,
+    /// A change in a region the user doesn't write, or doesn't read.
+    REFUSAL_DENIED = 3i32,
+    /// The working copy moved since the call was asked: worth a second call.
+    REFUSAL_MOVED = 4i32,
+}
+impl Refusal {
+    ///Idiomatic alias for [`Self::REFUSAL_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::REFUSAL_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::REFUSAL_NOTHING_TO_COMMIT`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const NothingToCommit: Self = Self::REFUSAL_NOTHING_TO_COMMIT;
+    ///Idiomatic alias for [`Self::REFUSAL_CHANGED_DURING_READ`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const ChangedDuringRead: Self = Self::REFUSAL_CHANGED_DURING_READ;
+    ///Idiomatic alias for [`Self::REFUSAL_DENIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Denied: Self = Self::REFUSAL_DENIED;
+    ///Idiomatic alias for [`Self::REFUSAL_MOVED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Moved: Self = Self::REFUSAL_MOVED;
+}
+impl ::core::default::Default for Refusal {
+    fn default() -> Self {
+        Self::REFUSAL_UNSPECIFIED
+    }
+}
+impl ::serde::Serialize for Refusal {
+    fn serialize<S: ::serde::Serializer>(
+        &self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        s.serialize_str(::buffa::Enumeration::proto_name(self))
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for Refusal {
+    fn deserialize<D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        struct _V;
+        impl ::serde::de::Visitor<'_> for _V {
+            type Value = Refusal;
+            fn expecting(
+                &self,
+                f: &mut ::core::fmt::Formatter<'_>,
+            ) -> ::core::fmt::Result {
+                f.write_str(
+                    concat!("a string, integer, or null for ", stringify!(Refusal)),
+                )
+            }
+            fn visit_str<E: ::serde::de::Error>(
+                self,
+                v: &str,
+            ) -> ::core::result::Result<Refusal, E> {
+                <Refusal as ::buffa::Enumeration>::from_proto_name(v)
+                    .ok_or_else(|| { ::serde::de::Error::unknown_variant(v, &[]) })
+            }
+            fn visit_i64<E: ::serde::de::Error>(
+                self,
+                v: i64,
+            ) -> ::core::result::Result<Refusal, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <Refusal as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_u64<E: ::serde::de::Error>(
+                self,
+                v: u64,
+            ) -> ::core::result::Result<Refusal, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <Refusal as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_unit<E: ::serde::de::Error>(
+                self,
+            ) -> ::core::result::Result<Refusal, E> {
+                ::core::result::Result::Ok(::core::default::Default::default())
+            }
+        }
+        d.deserialize_any(_V)
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for Refusal {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+impl ::buffa::Enumeration for Refusal {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::REFUSAL_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::REFUSAL_NOTHING_TO_COMMIT),
+            2i32 => ::core::option::Option::Some(Self::REFUSAL_CHANGED_DURING_READ),
+            3i32 => ::core::option::Option::Some(Self::REFUSAL_DENIED),
+            4i32 => ::core::option::Option::Some(Self::REFUSAL_MOVED),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::REFUSAL_UNSPECIFIED => "REFUSAL_UNSPECIFIED",
+            Self::REFUSAL_NOTHING_TO_COMMIT => "REFUSAL_NOTHING_TO_COMMIT",
+            Self::REFUSAL_CHANGED_DURING_READ => "REFUSAL_CHANGED_DURING_READ",
+            Self::REFUSAL_DENIED => "REFUSAL_DENIED",
+            Self::REFUSAL_MOVED => "REFUSAL_MOVED",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "REFUSAL_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::REFUSAL_UNSPECIFIED)
+            }
+            "REFUSAL_NOTHING_TO_COMMIT" => {
+                ::core::option::Option::Some(Self::REFUSAL_NOTHING_TO_COMMIT)
+            }
+            "REFUSAL_CHANGED_DURING_READ" => {
+                ::core::option::Option::Some(Self::REFUSAL_CHANGED_DURING_READ)
+            }
+            "REFUSAL_DENIED" => ::core::option::Option::Some(Self::REFUSAL_DENIED),
+            "REFUSAL_MOVED" => ::core::option::Option::Some(Self::REFUSAL_MOVED),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::REFUSAL_UNSPECIFIED,
+            Self::REFUSAL_NOTHING_TO_COMMIT,
+            Self::REFUSAL_CHANGED_DURING_READ,
+            Self::REFUSAL_DENIED,
+            Self::REFUSAL_MOVED,
+        ]
+    }
+}
+/// Why a path could not be merged.
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum ConflictKind {
+    CONFLICT_KIND_UNSPECIFIED = 0i32,
+    /// Lines changed both ways: the file holds the merge with markers.
+    CONFLICT_KIND_MARKERS = 1i32,
+    /// A side is not text: the working copy keeps its own.
+    CONFLICT_KIND_BINARY = 2i32,
+    /// A side is too large to merge: the working copy keeps its own.
+    CONFLICT_KIND_TOO_LARGE = 3i32,
+    /// The kind of file changed both ways.
+    CONFLICT_KIND_KIND = 4i32,
+    /// A link changed on a side.
+    CONFLICT_KIND_LINK = 5i32,
+    /// Removed in the working copy, changed in the other.
+    CONFLICT_KIND_REMOVED_LOCALLY = 6i32,
+    /// Changed in the working copy, removed in the other.
+    CONFLICT_KIND_REMOVED_IN_OTHER = 7i32,
+    /// A file in the working copy where the other has a folder.
+    CONFLICT_KIND_LOCAL_FILE_OTHER_DIR = 8i32,
+    /// A folder with changes in the working copy where the other has a file.
+    CONFLICT_KIND_LOCAL_DIR_OTHER_FILE = 9i32,
+}
+impl ConflictKind {
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::CONFLICT_KIND_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_MARKERS`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Markers: Self = Self::CONFLICT_KIND_MARKERS;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_BINARY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Binary: Self = Self::CONFLICT_KIND_BINARY;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_TOO_LARGE`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const TooLarge: Self = Self::CONFLICT_KIND_TOO_LARGE;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_KIND`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Kind: Self = Self::CONFLICT_KIND_KIND;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_LINK`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Link: Self = Self::CONFLICT_KIND_LINK;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_REMOVED_LOCALLY`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const RemovedLocally: Self = Self::CONFLICT_KIND_REMOVED_LOCALLY;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_REMOVED_IN_OTHER`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const RemovedInOther: Self = Self::CONFLICT_KIND_REMOVED_IN_OTHER;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_LOCAL_FILE_OTHER_DIR`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const LocalFileOtherDir: Self = Self::CONFLICT_KIND_LOCAL_FILE_OTHER_DIR;
+    ///Idiomatic alias for [`Self::CONFLICT_KIND_LOCAL_DIR_OTHER_FILE`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const LocalDirOtherFile: Self = Self::CONFLICT_KIND_LOCAL_DIR_OTHER_FILE;
+}
+impl ::core::default::Default for ConflictKind {
+    fn default() -> Self {
+        Self::CONFLICT_KIND_UNSPECIFIED
+    }
+}
+impl ::serde::Serialize for ConflictKind {
+    fn serialize<S: ::serde::Serializer>(
+        &self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        s.serialize_str(::buffa::Enumeration::proto_name(self))
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for ConflictKind {
+    fn deserialize<D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        struct _V;
+        impl ::serde::de::Visitor<'_> for _V {
+            type Value = ConflictKind;
+            fn expecting(
+                &self,
+                f: &mut ::core::fmt::Formatter<'_>,
+            ) -> ::core::fmt::Result {
+                f.write_str(
+                    concat!("a string, integer, or null for ", stringify!(ConflictKind)),
+                )
+            }
+            fn visit_str<E: ::serde::de::Error>(
+                self,
+                v: &str,
+            ) -> ::core::result::Result<ConflictKind, E> {
+                <ConflictKind as ::buffa::Enumeration>::from_proto_name(v)
+                    .ok_or_else(|| { ::serde::de::Error::unknown_variant(v, &[]) })
+            }
+            fn visit_i64<E: ::serde::de::Error>(
+                self,
+                v: i64,
+            ) -> ::core::result::Result<ConflictKind, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <ConflictKind as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_u64<E: ::serde::de::Error>(
+                self,
+                v: u64,
+            ) -> ::core::result::Result<ConflictKind, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <ConflictKind as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_unit<E: ::serde::de::Error>(
+                self,
+            ) -> ::core::result::Result<ConflictKind, E> {
+                ::core::result::Result::Ok(::core::default::Default::default())
+            }
+        }
+        d.deserialize_any(_V)
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for ConflictKind {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+impl ::buffa::Enumeration for ConflictKind {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_MARKERS),
+            2i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_BINARY),
+            3i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_TOO_LARGE),
+            4i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_KIND),
+            5i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_LINK),
+            6i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_REMOVED_LOCALLY),
+            7i32 => ::core::option::Option::Some(Self::CONFLICT_KIND_REMOVED_IN_OTHER),
+            8i32 => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_LOCAL_FILE_OTHER_DIR)
+            }
+            9i32 => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_LOCAL_DIR_OTHER_FILE)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::CONFLICT_KIND_UNSPECIFIED => "CONFLICT_KIND_UNSPECIFIED",
+            Self::CONFLICT_KIND_MARKERS => "CONFLICT_KIND_MARKERS",
+            Self::CONFLICT_KIND_BINARY => "CONFLICT_KIND_BINARY",
+            Self::CONFLICT_KIND_TOO_LARGE => "CONFLICT_KIND_TOO_LARGE",
+            Self::CONFLICT_KIND_KIND => "CONFLICT_KIND_KIND",
+            Self::CONFLICT_KIND_LINK => "CONFLICT_KIND_LINK",
+            Self::CONFLICT_KIND_REMOVED_LOCALLY => "CONFLICT_KIND_REMOVED_LOCALLY",
+            Self::CONFLICT_KIND_REMOVED_IN_OTHER => "CONFLICT_KIND_REMOVED_IN_OTHER",
+            Self::CONFLICT_KIND_LOCAL_FILE_OTHER_DIR => {
+                "CONFLICT_KIND_LOCAL_FILE_OTHER_DIR"
+            }
+            Self::CONFLICT_KIND_LOCAL_DIR_OTHER_FILE => {
+                "CONFLICT_KIND_LOCAL_DIR_OTHER_FILE"
+            }
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "CONFLICT_KIND_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_UNSPECIFIED)
+            }
+            "CONFLICT_KIND_MARKERS" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_MARKERS)
+            }
+            "CONFLICT_KIND_BINARY" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_BINARY)
+            }
+            "CONFLICT_KIND_TOO_LARGE" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_TOO_LARGE)
+            }
+            "CONFLICT_KIND_KIND" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_KIND)
+            }
+            "CONFLICT_KIND_LINK" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_LINK)
+            }
+            "CONFLICT_KIND_REMOVED_LOCALLY" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_REMOVED_LOCALLY)
+            }
+            "CONFLICT_KIND_REMOVED_IN_OTHER" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_REMOVED_IN_OTHER)
+            }
+            "CONFLICT_KIND_LOCAL_FILE_OTHER_DIR" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_LOCAL_FILE_OTHER_DIR)
+            }
+            "CONFLICT_KIND_LOCAL_DIR_OTHER_FILE" => {
+                ::core::option::Option::Some(Self::CONFLICT_KIND_LOCAL_DIR_OTHER_FILE)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::CONFLICT_KIND_UNSPECIFIED,
+            Self::CONFLICT_KIND_MARKERS,
+            Self::CONFLICT_KIND_BINARY,
+            Self::CONFLICT_KIND_TOO_LARGE,
+            Self::CONFLICT_KIND_KIND,
+            Self::CONFLICT_KIND_LINK,
+            Self::CONFLICT_KIND_REMOVED_LOCALLY,
+            Self::CONFLICT_KIND_REMOVED_IN_OTHER,
+            Self::CONFLICT_KIND_LOCAL_FILE_OTHER_DIR,
+            Self::CONFLICT_KIND_LOCAL_DIR_OTHER_FILE,
+        ]
+    }
+}
 /// A working copy of the daemon.
 #[derive(Clone, PartialEq, Default)]
 #[derive(::serde::Serialize, ::serde::Deserialize)]
@@ -245,6 +656,16 @@ pub struct Workspace {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub hidden: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    /// The version of what it follows at its changeset, as the server gave it: for a ref,
+    /// how many times its changeset moved.
+    ///
+    /// Field 10: `version`
+    #[serde(
+        rename = "version",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub version: u64,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -261,6 +682,7 @@ impl ::core::fmt::Debug for Workspace {
             .field("mounted", &self.mounted)
             .field("error", &self.error)
             .field("hidden", &self.hidden)
+            .field("version", &self.version)
             .finish()
     }
 }
@@ -318,6 +740,9 @@ impl ::buffa::Message for Workspace {
         for v in &self.hidden {
             size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
         }
+        if self.version != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.version) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -354,6 +779,9 @@ impl ::buffa::Message for Workspace {
         }
         for v in &self.hidden {
             ::buffa::types::put_string_field(9u32, v, buf);
+        }
+        if self.version != 0u64 {
+            ::buffa::types::put_uint64_field(10u32, self.version, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -435,6 +863,13 @@ impl ::buffa::Message for Workspace {
                 )?;
                 self.hidden.push(__elem);
             }
+            10u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.version = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -452,6 +887,7 @@ impl ::buffa::Message for Workspace {
         self.mounted = false;
         self.error.clear();
         self.hidden.clear();
+        self.version = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -561,6 +997,15 @@ pub struct MountRequest {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub regions: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    /// The version of what it follows at the changeset, as the server gave it: 0 for a ref.
+    ///
+    /// Field 9: `version`
+    #[serde(
+        rename = "version",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub version: u64,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -576,6 +1021,7 @@ impl ::core::fmt::Debug for MountRequest {
             .field("follows", &self.follows)
             .field("hidden", &self.hidden)
             .field("regions", &self.regions)
+            .field("version", &self.version)
             .finish()
     }
 }
@@ -630,6 +1076,9 @@ impl ::buffa::Message for MountRequest {
         for v in &self.regions {
             size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
         }
+        if self.version != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.version) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -663,6 +1112,9 @@ impl ::buffa::Message for MountRequest {
         }
         for v in &self.regions {
             ::buffa::types::put_string_field(8u32, v, buf);
+        }
+        if self.version != 0u64 {
+            ::buffa::types::put_uint64_field(9u32, self.version, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -741,6 +1193,13 @@ impl ::buffa::Message for MountRequest {
                 )?;
                 self.regions.push(__elem);
             }
+            9u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.version = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -757,6 +1216,7 @@ impl ::buffa::Message for MountRequest {
         self.follows.clear();
         self.hidden.clear();
         self.regions.clear();
+        self.version = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -2237,6 +2697,1604 @@ pub const __LIST_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buf
     from_json: ::buffa::type_registry::any_from_json::<ListResponse>,
     is_wkt: false,
 };
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct CommitRequest {
+    /// The working copy's id.
+    ///
+    /// Field 1: `workspace`
+    #[serde(
+        rename = "workspace",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub workspace: ::buffa::alloc::string::String,
+    /// The changeset's message.
+    ///
+    /// Field 2: `message`
+    #[serde(
+        rename = "message",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub message: ::buffa::alloc::string::String,
+    /// Its author.
+    ///
+    /// Field 3: `author_name`
+    #[serde(
+        rename = "authorName",
+        alias = "author_name",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub author_name: ::buffa::alloc::string::String,
+    /// Field 4: `author_email`
+    #[serde(
+        rename = "authorEmail",
+        alias = "author_email",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub author_email: ::buffa::alloc::string::String,
+    /// When it was written: milliseconds since the Unix epoch, UTC.
+    ///
+    /// Field 5: `millis`
+    #[serde(
+        rename = "millis",
+        with = "::buffa::json_helpers::int64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_i64"
+    )]
+    pub millis: i64,
+    /// The offset of the time zone it was written in from UTC, in minutes.
+    ///
+    /// Field 6: `offset_minutes`
+    #[serde(
+        rename = "offsetMinutes",
+        alias = "offset_minutes",
+        with = "::buffa::json_helpers::int32",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_i32"
+    )]
+    pub offset_minutes: i32,
+    /// The logical change it is a version of: 16 bytes.
+    ///
+    /// Field 7: `change_id`
+    #[serde(
+        rename = "changeId",
+        alias = "change_id",
+        with = "::buffa::json_helpers::bytes",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
+    )]
+    pub change_id: ::buffa::alloc::vec::Vec<u8>,
+    /// The paths whose changes it records, a file's or a folder's, from the top: every
+    /// change if none.
+    ///
+    /// Field 8: `paths`
+    #[serde(
+        rename = "paths",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub paths: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for CommitRequest {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("CommitRequest")
+            .field("workspace", &self.workspace)
+            .field("message", &self.message)
+            .field("author_name", &self.author_name)
+            .field("author_email", &self.author_email)
+            .field("millis", &self.millis)
+            .field("offset_minutes", &self.offset_minutes)
+            .field("change_id", &self.change_id)
+            .field("paths", &self.paths)
+            .finish()
+    }
+}
+impl CommitRequest {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.CommitRequest";
+}
+::buffa::impl_default_instance!(CommitRequest);
+impl ::buffa::MessageName for CommitRequest {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "CommitRequest";
+    const FULL_NAME: &'static str = "urd.node.v1.CommitRequest";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.CommitRequest";
+}
+impl ::buffa::Message for CommitRequest {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.workspace.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+        }
+        if !self.message.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.message) as u64;
+        }
+        if !self.author_name.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.author_name) as u64;
+        }
+        if !self.author_email.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.author_email) as u64;
+        }
+        if self.millis != 0i64 {
+            size += 1u64 + ::buffa::types::int64_encoded_len(self.millis) as u64;
+        }
+        if self.offset_minutes != 0i32 {
+            size
+                += 1u64 + ::buffa::types::sint32_encoded_len(self.offset_minutes) as u64;
+        }
+        if !self.change_id.is_empty() {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.change_id) as u64;
+        }
+        for v in &self.paths {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.workspace.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+        }
+        if !self.message.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.message, buf);
+        }
+        if !self.author_name.is_empty() {
+            ::buffa::types::put_string_field(3u32, &self.author_name, buf);
+        }
+        if !self.author_email.is_empty() {
+            ::buffa::types::put_string_field(4u32, &self.author_email, buf);
+        }
+        if self.millis != 0i64 {
+            ::buffa::types::put_int64_field(5u32, self.millis, buf);
+        }
+        if self.offset_minutes != 0i32 {
+            ::buffa::types::put_sint32_field(6u32, self.offset_minutes, buf);
+        }
+        if !self.change_id.is_empty() {
+            ::buffa::types::put_shared_bytes_field(7u32, &self.change_id, buf);
+        }
+        for v in &self.paths {
+            ::buffa::types::put_string_field(8u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.workspace, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.message, buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.author_name, buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.author_email, buf)?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.millis = ::buffa::types::decode_int64(buf)?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.offset_minutes = ::buffa::types::decode_sint32(buf)?;
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(&mut self.change_id, buf)?;
+            }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.paths.push(__elem);
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.workspace.clear();
+        self.message.clear();
+        self.author_name.clear();
+        self.author_email.clear();
+        self.millis = 0i64;
+        self.offset_minutes = 0i32;
+        self.change_id.clear();
+        self.paths.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for CommitRequest {
+    const PROTO_FQN: &'static str = "urd.node.v1.CommitRequest";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for CommitRequest {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __COMMIT_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.CommitRequest",
+    to_json: ::buffa::type_registry::any_to_json::<CommitRequest>,
+    from_json: ::buffa::type_registry::any_from_json::<CommitRequest>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct Refused {
+    /// Field 1: `refusal`
+    #[serde(
+        rename = "refusal",
+        with = "::buffa::json_helpers::proto_enum",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_default_enum_value"
+    )]
+    pub refusal: ::buffa::EnumValue<Refusal>,
+    /// What refused, for a person.
+    ///
+    /// Field 2: `message`
+    #[serde(
+        rename = "message",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub message: ::buffa::alloc::string::String,
+    /// The path it is about, if any.
+    ///
+    /// Field 3: `path`
+    #[serde(
+        rename = "path",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub path: ::buffa::alloc::string::String,
+    /// The region it is about, if any.
+    ///
+    /// Field 4: `region`
+    #[serde(
+        rename = "region",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub region: ::buffa::alloc::string::String,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for Refused {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("Refused")
+            .field("refusal", &self.refusal)
+            .field("message", &self.message)
+            .field("path", &self.path)
+            .field("region", &self.region)
+            .finish()
+    }
+}
+impl Refused {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.Refused";
+}
+::buffa::impl_default_instance!(Refused);
+impl ::buffa::MessageName for Refused {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "Refused";
+    const FULL_NAME: &'static str = "urd.node.v1.Refused";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.Refused";
+}
+impl ::buffa::Message for Refused {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        {
+            let val = self.refusal.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if !self.message.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.message) as u64;
+        }
+        if !self.path.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+        }
+        if !self.region.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.region) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        {
+            let val = self.refusal.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(1u32, val, buf);
+            }
+        }
+        if !self.message.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.message, buf);
+        }
+        if !self.path.is_empty() {
+            ::buffa::types::put_string_field(3u32, &self.path, buf);
+        }
+        if !self.region.is_empty() {
+            ::buffa::types::put_string_field(4u32, &self.region, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.refusal = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.message, buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.path, buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.region, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.refusal = ::buffa::EnumValue::from(0);
+        self.message.clear();
+        self.path.clear();
+        self.region.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for Refused {
+    const PROTO_FQN: &'static str = "urd.node.v1.Refused";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for Refused {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __REFUSED_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.Refused",
+    to_json: ::buffa::type_registry::any_to_json::<Refused>,
+    from_json: ::buffa::type_registry::any_from_json::<Refused>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct CommitResponse {
+    /// The changeset made, 32 bytes; empty if the commit was refused.
+    ///
+    /// Field 1: `changeset`
+    #[serde(
+        rename = "changeset",
+        with = "::buffa::json_helpers::bytes",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
+    )]
+    pub changeset: ::buffa::alloc::vec::Vec<u8>,
+    /// Its parents.
+    ///
+    /// Field 2: `parents`
+    #[serde(
+        rename = "parents",
+        with = "::buffa::json_helpers::proto_seq",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec"
+    )]
+    pub parents: ::buffa::alloc::vec::Vec<::buffa::alloc::vec::Vec<u8>>,
+    /// The files it added, modified and removed.
+    ///
+    /// Field 3: `added`
+    #[serde(
+        rename = "added",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub added: u64,
+    /// Field 4: `modified`
+    #[serde(
+        rename = "modified",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub modified: u64,
+    /// Field 5: `removed`
+    #[serde(
+        rename = "removed",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub removed: u64,
+    /// Why the daemon refused it, if it did: nothing was sent.
+    ///
+    /// Field 6: `refused`
+    #[serde(
+        rename = "refused",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub refused: ::buffa::MessageField<Refused, ::buffa::Inline<Refused>>,
+    /// What went wrong after the changeset was made, for a person: as a ref that could
+    /// not be moved forward to it.
+    ///
+    /// Field 7: `warnings`
+    #[serde(
+        rename = "warnings",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub warnings: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    /// The working copy, once on it.
+    ///
+    /// Field 8: `workspace`
+    #[serde(
+        rename = "workspace",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub workspace: ::buffa::MessageField<Workspace, ::buffa::Inline<Workspace>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for CommitResponse {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("CommitResponse")
+            .field("changeset", &self.changeset)
+            .field("parents", &self.parents)
+            .field("added", &self.added)
+            .field("modified", &self.modified)
+            .field("removed", &self.removed)
+            .field("refused", &self.refused)
+            .field("warnings", &self.warnings)
+            .field("workspace", &self.workspace)
+            .finish()
+    }
+}
+impl CommitResponse {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.CommitResponse";
+}
+::buffa::impl_default_instance!(CommitResponse);
+impl ::buffa::MessageName for CommitResponse {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "CommitResponse";
+    const FULL_NAME: &'static str = "urd.node.v1.CommitResponse";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.CommitResponse";
+}
+impl ::buffa::Message for CommitResponse {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.changeset.is_empty() {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.changeset) as u64;
+        }
+        for v in &self.parents {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
+        }
+        if self.added != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.added) as u64;
+        }
+        if self.modified != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.modified) as u64;
+        }
+        if self.removed != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.removed) as u64;
+        }
+        if self.refused.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.refused.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        for v in &self.warnings {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        if self.workspace.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.workspace.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.changeset.is_empty() {
+            ::buffa::types::put_shared_bytes_field(1u32, &self.changeset, buf);
+        }
+        for v in &self.parents {
+            ::buffa::types::put_shared_bytes_field(2u32, v, buf);
+        }
+        if self.added != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.added, buf);
+        }
+        if self.modified != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.modified, buf);
+        }
+        if self.removed != 0u64 {
+            ::buffa::types::put_uint64_field(5u32, self.removed, buf);
+        }
+        if self.refused.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                6u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.refused.write_to(__cache, buf);
+        }
+        for v in &self.warnings {
+            ::buffa::types::put_string_field(7u32, v, buf);
+        }
+        if self.workspace.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                8u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.workspace.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(&mut self.changeset, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_bytes(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.parents.push(__elem);
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.added = ::buffa::types::decode_uint64(buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.modified = ::buffa::types::decode_uint64(buf)?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.removed = ::buffa::types::decode_uint64(buf)?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.refused.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.warnings.push(__elem);
+            }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.workspace.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.changeset.clear();
+        self.parents.clear();
+        self.added = 0u64;
+        self.modified = 0u64;
+        self.removed = 0u64;
+        self.refused = ::buffa::MessageField::none();
+        self.warnings.clear();
+        self.workspace = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for CommitResponse {
+    const PROTO_FQN: &'static str = "urd.node.v1.CommitResponse";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for CommitResponse {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __COMMIT_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.CommitResponse",
+    to_json: ::buffa::type_registry::any_to_json::<CommitResponse>,
+    from_json: ::buffa::type_registry::any_from_json::<CommitResponse>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct MoveRequest {
+    /// The working copy's id.
+    ///
+    /// Field 1: `workspace`
+    #[serde(
+        rename = "workspace",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub workspace: ::buffa::alloc::string::String,
+    /// The changeset it is expected on: the move is refused if it is on another.
+    ///
+    /// Field 2: `from`
+    #[serde(
+        rename = "from",
+        with = "::buffa::json_helpers::bytes",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
+    )]
+    pub from: ::buffa::alloc::vec::Vec<u8>,
+    /// The changeset to move to: 32 bytes.
+    ///
+    /// Field 3: `changeset`
+    #[serde(
+        rename = "changeset",
+        with = "::buffa::json_helpers::bytes",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
+    )]
+    pub changeset: ::buffa::alloc::vec::Vec<u8>,
+    /// Its root tree: 32 bytes.
+    ///
+    /// Field 4: `root_tree`
+    #[serde(
+        rename = "rootTree",
+        alias = "root_tree",
+        with = "::buffa::json_helpers::bytes",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_bytes"
+    )]
+    pub root_tree: ::buffa::alloc::vec::Vec<u8>,
+    /// The version of what it follows there.
+    ///
+    /// Field 5: `version`
+    #[serde(
+        rename = "version",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub version: u64,
+    /// What it follows there; empty for what it follows now.
+    ///
+    /// Field 6: `follows`
+    #[serde(
+        rename = "follows",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub follows: ::buffa::alloc::string::String,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for MoveRequest {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("MoveRequest")
+            .field("workspace", &self.workspace)
+            .field("from", &self.from)
+            .field("changeset", &self.changeset)
+            .field("root_tree", &self.root_tree)
+            .field("version", &self.version)
+            .field("follows", &self.follows)
+            .finish()
+    }
+}
+impl MoveRequest {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.MoveRequest";
+}
+::buffa::impl_default_instance!(MoveRequest);
+impl ::buffa::MessageName for MoveRequest {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "MoveRequest";
+    const FULL_NAME: &'static str = "urd.node.v1.MoveRequest";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.MoveRequest";
+}
+impl ::buffa::Message for MoveRequest {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.workspace.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+        }
+        if !self.from.is_empty() {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.from) as u64;
+        }
+        if !self.changeset.is_empty() {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.changeset) as u64;
+        }
+        if !self.root_tree.is_empty() {
+            size += 1u64 + ::buffa::types::bytes_encoded_len(&self.root_tree) as u64;
+        }
+        if self.version != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.version) as u64;
+        }
+        if !self.follows.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.follows) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.workspace.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+        }
+        if !self.from.is_empty() {
+            ::buffa::types::put_shared_bytes_field(2u32, &self.from, buf);
+        }
+        if !self.changeset.is_empty() {
+            ::buffa::types::put_shared_bytes_field(3u32, &self.changeset, buf);
+        }
+        if !self.root_tree.is_empty() {
+            ::buffa::types::put_shared_bytes_field(4u32, &self.root_tree, buf);
+        }
+        if self.version != 0u64 {
+            ::buffa::types::put_uint64_field(5u32, self.version, buf);
+        }
+        if !self.follows.is_empty() {
+            ::buffa::types::put_string_field(6u32, &self.follows, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.workspace, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(&mut self.from, buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(&mut self.changeset, buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(&mut self.root_tree, buf)?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.version = ::buffa::types::decode_uint64(buf)?;
+            }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.follows, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.workspace.clear();
+        self.from.clear();
+        self.changeset.clear();
+        self.root_tree.clear();
+        self.version = 0u64;
+        self.follows.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for MoveRequest {
+    const PROTO_FQN: &'static str = "urd.node.v1.MoveRequest";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for MoveRequest {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __MOVE_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.MoveRequest",
+    to_json: ::buffa::type_registry::any_to_json::<MoveRequest>,
+    from_json: ::buffa::type_registry::any_from_json::<MoveRequest>,
+    is_wkt: false,
+};
+/// A path a move could not merge, with its three sides: a side without a file there has
+/// none.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct Conflict {
+    /// Field 1: `path`
+    #[serde(
+        rename = "path",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub path: ::buffa::alloc::string::String,
+    /// Field 2: `kind`
+    #[serde(
+        rename = "kind",
+        with = "::buffa::json_helpers::proto_enum",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_default_enum_value"
+    )]
+    pub kind: ::buffa::EnumValue<ConflictKind>,
+    /// The file of the changeset it moved from.
+    ///
+    /// Field 3: `base`
+    #[serde(
+        rename = "base",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub base: ::buffa::MessageField<FileState, ::buffa::Inline<FileState>>,
+    /// The working copy's.
+    ///
+    /// Field 4: `local`
+    #[serde(
+        rename = "local",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub local: ::buffa::MessageField<FileState, ::buffa::Inline<FileState>>,
+    /// The file of the changeset it moved to.
+    ///
+    /// Field 5: `other`
+    #[serde(
+        rename = "other",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub other: ::buffa::MessageField<FileState, ::buffa::Inline<FileState>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for Conflict {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("Conflict")
+            .field("path", &self.path)
+            .field("kind", &self.kind)
+            .field("base", &self.base)
+            .field("local", &self.local)
+            .field("other", &self.other)
+            .finish()
+    }
+}
+impl Conflict {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.Conflict";
+}
+::buffa::impl_default_instance!(Conflict);
+impl ::buffa::MessageName for Conflict {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "Conflict";
+    const FULL_NAME: &'static str = "urd.node.v1.Conflict";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.Conflict";
+}
+impl ::buffa::Message for Conflict {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.path.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+        }
+        {
+            let val = self.kind.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if self.base.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.base.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.local.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.local.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.other.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.other.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.path.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.path, buf);
+        }
+        {
+            let val = self.kind.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(2u32, val, buf);
+            }
+        }
+        if self.base.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.base.write_to(__cache, buf);
+        }
+        if self.local.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                4u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.local.write_to(__cache, buf);
+        }
+        if self.other.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                5u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.other.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.path, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.kind = ::buffa::EnumValue::from(::buffa::types::decode_int32(buf)?);
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.base.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.local.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.other.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.path.clear();
+        self.kind = ::buffa::EnumValue::from(0);
+        self.base = ::buffa::MessageField::none();
+        self.local = ::buffa::MessageField::none();
+        self.other = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for Conflict {
+    const PROTO_FQN: &'static str = "urd.node.v1.Conflict";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for Conflict {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __CONFLICT_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.Conflict",
+    to_json: ::buffa::type_registry::any_to_json::<Conflict>,
+    from_json: ::buffa::type_registry::any_from_json::<Conflict>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct MoveResponse {
+    /// The working copy, once moved.
+    ///
+    /// Field 1: `workspace`
+    #[serde(
+        rename = "workspace",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub workspace: ::buffa::MessageField<Workspace, ::buffa::Inline<Workspace>>,
+    /// The files whose changes were merged with the other side's cleanly.
+    ///
+    /// Field 2: `merged`
+    #[serde(
+        rename = "merged",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub merged: ::buffa::alloc::vec::Vec<::buffa::alloc::string::String>,
+    /// The paths that could not be merged.
+    ///
+    /// Field 3: `conflicts`
+    #[serde(
+        rename = "conflicts",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub conflicts: ::buffa::alloc::vec::Vec<Conflict>,
+    /// Why the daemon refused the move, if it did: nothing moved.
+    ///
+    /// Field 4: `refused`
+    #[serde(
+        rename = "refused",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub refused: ::buffa::MessageField<Refused, ::buffa::Inline<Refused>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for MoveResponse {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("MoveResponse")
+            .field("workspace", &self.workspace)
+            .field("merged", &self.merged)
+            .field("conflicts", &self.conflicts)
+            .field("refused", &self.refused)
+            .finish()
+    }
+}
+impl MoveResponse {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.MoveResponse";
+}
+::buffa::impl_default_instance!(MoveResponse);
+impl ::buffa::MessageName for MoveResponse {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "MoveResponse";
+    const FULL_NAME: &'static str = "urd.node.v1.MoveResponse";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.MoveResponse";
+}
+impl ::buffa::Message for MoveResponse {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.workspace.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.workspace.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        for v in &self.merged {
+            size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+        }
+        for v in &self.conflicts {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.refused.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.refused.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.workspace.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                1u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.workspace.write_to(__cache, buf);
+        }
+        for v in &self.merged {
+            ::buffa::types::put_string_field(2u32, v, buf);
+        }
+        for v in &self.conflicts {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        if self.refused.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                4u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.refused.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.workspace.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __elem = ::buffa::types::decode_string(buf)?;
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&__elem),
+                )?;
+                self.merged.push(__elem);
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.conflicts.push(elem);
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.refused.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.workspace = ::buffa::MessageField::none();
+        self.merged.clear();
+        self.conflicts.clear();
+        self.refused = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for MoveResponse {
+    const PROTO_FQN: &'static str = "urd.node.v1.MoveResponse";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for MoveResponse {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __MOVE_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.MoveResponse",
+    to_json: ::buffa::type_registry::any_to_json::<MoveResponse>,
+    from_json: ::buffa::type_registry::any_from_json::<MoveResponse>,
+    is_wkt: false,
+};
 #[allow(
     non_camel_case_types,
     dead_code,
@@ -2293,6 +4351,11 @@ pub mod __buffa {
             ///
             /// Field 9: `hidden`
             pub hidden: ::buffa::RepeatedView<'a, &'a str>,
+            /// The version of what it follows at its changeset, as the server gave it: for a ref,
+            /// how many times its changeset moved.
+            ///
+            /// Field 10: `version`
+            pub version: u64,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for WorkspaceView<'a> {
@@ -2387,6 +4450,13 @@ pub mod __buffa {
                         )?;
                         view.error = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    10u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.version = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
                     9u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -2430,6 +4500,7 @@ pub mod __buffa {
                     mounted: self.mounted,
                     error: self.error.to_string(),
                     hidden: self.hidden.iter().map(|s| s.to_string()).collect(),
+                    version: self.version,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -2478,6 +4549,11 @@ pub mod __buffa {
                 for v in &self.hidden {
                     size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
                 }
+                if self.version != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.version) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -2515,6 +4591,9 @@ pub mod __buffa {
                 }
                 for v in &self.hidden {
                     ::buffa::types::put_string_field(9u32, v, buf);
+                }
+                if self.version != 0u64 {
+                    ::buffa::types::put_uint64_field(10u32, self.version, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -2571,6 +4650,13 @@ pub mod __buffa {
                 }
                 if !self.hidden.is_empty() {
                     __map.serialize_entry("hidden", &*self.hidden)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.version) {
+                    __map
+                        .serialize_entry(
+                            "version",
+                            &::buffa::json_helpers::ProtoJson(&self.version),
+                        )?;
                 }
                 __map.end()
             }
@@ -2728,6 +4814,14 @@ pub mod __buffa {
             pub fn hidden(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
                 &self.0.reborrow().hidden
             }
+            /// The version of what it follows at its changeset, as the server gave it: for a ref,
+            /// how many times its changeset moved.
+            ///
+            /// Field 10: `version`
+            #[must_use]
+            pub fn version(&self) -> u64 {
+                self.0.reborrow().version
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<WorkspaceView<'static>>>
         for WorkspaceOwnedView {
@@ -2793,6 +4887,10 @@ pub mod __buffa {
             ///
             /// Field 8: `regions`
             pub regions: ::buffa::RepeatedView<'a, &'a str>,
+            /// The version of what it follows at the changeset, as the server gave it: 0 for a ref.
+            ///
+            /// Field 9: `version`
+            pub version: u64,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for MountRequestView<'a> {
@@ -2873,6 +4971,13 @@ pub mod __buffa {
                         )?;
                         view.follows = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    9u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.version = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
                     7u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -2932,6 +5037,7 @@ pub mod __buffa {
                     follows: self.follows.to_string(),
                     hidden: self.hidden.iter().map(|s| s.to_string()).collect(),
                     regions: self.regions.iter().map(|s| s.to_string()).collect(),
+                    version: self.version,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -2977,6 +5083,11 @@ pub mod __buffa {
                 for v in &self.regions {
                     size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
                 }
+                if self.version != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.version) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -3011,6 +5122,9 @@ pub mod __buffa {
                 }
                 for v in &self.regions {
                     ::buffa::types::put_string_field(8u32, v, buf);
+                }
+                if self.version != 0u64 {
+                    ::buffa::types::put_uint64_field(9u32, self.version, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -3064,6 +5178,13 @@ pub mod __buffa {
                 }
                 if !self.regions.is_empty() {
                     __map.serialize_entry("regions", &*self.regions)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.version) {
+                    __map
+                        .serialize_entry(
+                            "version",
+                            &::buffa::json_helpers::ProtoJson(&self.version),
+                        )?;
                 }
                 __map.end()
             }
@@ -3213,6 +5334,13 @@ pub mod __buffa {
             #[must_use]
             pub fn regions(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
                 &self.0.reborrow().regions
+            }
+            /// The version of what it follows at the changeset, as the server gave it: 0 for a ref.
+            ///
+            /// Field 9: `version`
+            #[must_use]
+            pub fn version(&self) -> u64 {
+                self.0.reborrow().version
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<MountRequestView<'static>>>
@@ -6166,6 +8294,2856 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
+        #[derive(Clone, Debug, Default)]
+        pub struct CommitRequestView<'a> {
+            /// The working copy's id.
+            ///
+            /// Field 1: `workspace`
+            pub workspace: &'a str,
+            /// The changeset's message.
+            ///
+            /// Field 2: `message`
+            pub message: &'a str,
+            /// Its author.
+            ///
+            /// Field 3: `author_name`
+            pub author_name: &'a str,
+            /// Field 4: `author_email`
+            pub author_email: &'a str,
+            /// When it was written: milliseconds since the Unix epoch, UTC.
+            ///
+            /// Field 5: `millis`
+            pub millis: i64,
+            /// The offset of the time zone it was written in from UTC, in minutes.
+            ///
+            /// Field 6: `offset_minutes`
+            pub offset_minutes: i32,
+            /// The logical change it is a version of: 16 bytes.
+            ///
+            /// Field 7: `change_id`
+            pub change_id: &'a [u8],
+            /// The paths whose changes it records, a file's or a folder's, from the top: every
+            /// change if none.
+            ///
+            /// Field 8: `paths`
+            pub paths: ::buffa::RepeatedView<'a, &'a str>,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for CommitRequestView<'a> {
+            type Owned = super::super::CommitRequest;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.workspace = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.message = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.author_name = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.author_email = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.millis = ::buffa::types::decode_int64(&mut cur)?;
+                    }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.offset_minutes = ::buffa::types::decode_sint32(&mut cur)?;
+                    }
+                    7u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.change_id = ::buffa::types::borrow_bytes(&mut cur)?;
+                    }
+                    8u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.paths.push(__elem);
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::CommitRequest,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::CommitRequest,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::CommitRequest {
+                    workspace: self.workspace.to_string(),
+                    message: self.message.to_string(),
+                    author_name: self.author_name.to_string(),
+                    author_email: self.author_email.to_string(),
+                    millis: self.millis,
+                    offset_minutes: self.offset_minutes,
+                    change_id: (self.change_id).to_vec(),
+                    paths: self.paths.iter().map(|s| s.to_string()).collect(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for CommitRequestView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.workspace.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+                }
+                if !self.message.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.message) as u64;
+                }
+                if !self.author_name.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.author_name)
+                                as u64;
+                }
+                if !self.author_email.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.author_email)
+                                as u64;
+                }
+                if self.millis != 0i64 {
+                    size += 1u64 + ::buffa::types::int64_encoded_len(self.millis) as u64;
+                }
+                if self.offset_minutes != 0i32 {
+                    size
+                        += 1u64
+                            + ::buffa::types::sint32_encoded_len(self.offset_minutes)
+                                as u64;
+                }
+                if !self.change_id.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::bytes_encoded_len(&self.change_id) as u64;
+                }
+                for v in &self.paths {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.workspace.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+                }
+                if !self.message.is_empty() {
+                    ::buffa::types::put_string_field(2u32, &self.message, buf);
+                }
+                if !self.author_name.is_empty() {
+                    ::buffa::types::put_string_field(3u32, &self.author_name, buf);
+                }
+                if !self.author_email.is_empty() {
+                    ::buffa::types::put_string_field(4u32, &self.author_email, buf);
+                }
+                if self.millis != 0i64 {
+                    ::buffa::types::put_int64_field(5u32, self.millis, buf);
+                }
+                if self.offset_minutes != 0i32 {
+                    ::buffa::types::put_sint32_field(6u32, self.offset_minutes, buf);
+                }
+                if !self.change_id.is_empty() {
+                    ::buffa::types::put_shared_bytes_field(7u32, &self.change_id, buf);
+                }
+                for v in &self.paths {
+                    ::buffa::types::put_string_field(8u32, v, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for CommitRequestView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.workspace) {
+                    __map.serialize_entry("workspace", self.workspace)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.message) {
+                    __map.serialize_entry("message", self.message)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.author_name) {
+                    __map.serialize_entry("authorName", self.author_name)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.author_email) {
+                    __map.serialize_entry("authorEmail", self.author_email)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_i64(&self.millis) {
+                    __map
+                        .serialize_entry(
+                            "millis",
+                            &::buffa::json_helpers::ProtoJson(&self.millis),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_i32(&self.offset_minutes) {
+                    __map
+                        .serialize_entry(
+                            "offsetMinutes",
+                            &::buffa::json_helpers::ProtoJson(&self.offset_minutes),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_bytes(self.change_id) {
+                    __map
+                        .serialize_entry(
+                            "changeId",
+                            &::buffa::json_helpers::BytesJson(self.change_id),
+                        )?;
+                }
+                if !self.paths.is_empty() {
+                    __map.serialize_entry("paths", &*self.paths)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for CommitRequestView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "CommitRequest";
+            const FULL_NAME: &'static str = "urd.node.v1.CommitRequest";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.CommitRequest";
+        }
+        ::buffa::impl_default_view_instance!(CommitRequestView);
+        ::buffa::impl_view_reborrow!(CommitRequestView);
+        /** Self-contained, `'static` owned view of a `CommitRequest` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`CommitRequestView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`CommitRequestView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct CommitRequestOwnedView(
+            ::buffa::OwnedView<CommitRequestView<'static>>,
+        );
+        impl CommitRequestOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    CommitRequestOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    CommitRequestOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::CommitRequest,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    CommitRequestOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`CommitRequestView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &CommitRequestView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::CommitRequest {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The working copy's id.
+            ///
+            /// Field 1: `workspace`
+            #[must_use]
+            pub fn workspace(&self) -> &'_ str {
+                self.0.reborrow().workspace
+            }
+            /// The changeset's message.
+            ///
+            /// Field 2: `message`
+            #[must_use]
+            pub fn message(&self) -> &'_ str {
+                self.0.reborrow().message
+            }
+            /// Its author.
+            ///
+            /// Field 3: `author_name`
+            #[must_use]
+            pub fn author_name(&self) -> &'_ str {
+                self.0.reborrow().author_name
+            }
+            /// Field 4: `author_email`
+            #[must_use]
+            pub fn author_email(&self) -> &'_ str {
+                self.0.reborrow().author_email
+            }
+            /// When it was written: milliseconds since the Unix epoch, UTC.
+            ///
+            /// Field 5: `millis`
+            #[must_use]
+            pub fn millis(&self) -> i64 {
+                self.0.reborrow().millis
+            }
+            /// The offset of the time zone it was written in from UTC, in minutes.
+            ///
+            /// Field 6: `offset_minutes`
+            #[must_use]
+            pub fn offset_minutes(&self) -> i32 {
+                self.0.reborrow().offset_minutes
+            }
+            /// The logical change it is a version of: 16 bytes.
+            ///
+            /// Field 7: `change_id`
+            #[must_use]
+            pub fn change_id(&self) -> &'_ [u8] {
+                self.0.reborrow().change_id
+            }
+            /// The paths whose changes it records, a file's or a folder's, from the top: every
+            /// change if none.
+            ///
+            /// Field 8: `paths`
+            #[must_use]
+            pub fn paths(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+                &self.0.reborrow().paths
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<CommitRequestView<'static>>>
+        for CommitRequestOwnedView {
+            fn from(inner: ::buffa::OwnedView<CommitRequestView<'static>>) -> Self {
+                CommitRequestOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<CommitRequestOwnedView>
+        for ::buffa::OwnedView<CommitRequestView<'static>> {
+            fn from(wrapper: CommitRequestOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<CommitRequestView<'static>>>
+        for CommitRequestOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<CommitRequestView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::CommitRequest {
+            type View<'a> = CommitRequestView<'a>;
+            type ViewHandle = CommitRequestOwnedView;
+        }
+        impl ::serde::Serialize for CommitRequestOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        #[derive(Clone, Debug, Default)]
+        pub struct RefusedView<'a> {
+            /// Field 1: `refusal`
+            pub refusal: ::buffa::EnumValue<super::super::Refusal>,
+            /// What refused, for a person.
+            ///
+            /// Field 2: `message`
+            pub message: &'a str,
+            /// The path it is about, if any.
+            ///
+            /// Field 3: `path`
+            pub path: &'a str,
+            /// The region it is about, if any.
+            ///
+            /// Field 4: `region`
+            pub region: &'a str,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for RefusedView<'a> {
+            type Owned = super::super::Refused;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.refusal = ::buffa::EnumValue::from(
+                            ::buffa::types::decode_int32(&mut cur)?,
+                        );
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.message = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.path = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.region = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<super::super::Refused, ::buffa::DecodeError> {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<super::super::Refused, ::buffa::DecodeError> {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::Refused {
+                    refusal: self.refusal,
+                    message: self.message.to_string(),
+                    path: self.path.to_string(),
+                    region: self.region.to_string(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for RefusedView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                {
+                    let val = self.refusal.to_i32();
+                    if val != 0 {
+                        size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+                    }
+                }
+                if !self.message.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.message) as u64;
+                }
+                if !self.path.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+                }
+                if !self.region.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.region) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                {
+                    let val = self.refusal.to_i32();
+                    if val != 0 {
+                        ::buffa::types::put_int32_field(1u32, val, buf);
+                    }
+                }
+                if !self.message.is_empty() {
+                    ::buffa::types::put_string_field(2u32, &self.message, buf);
+                }
+                if !self.path.is_empty() {
+                    ::buffa::types::put_string_field(3u32, &self.path, buf);
+                }
+                if !self.region.is_empty() {
+                    ::buffa::types::put_string_field(4u32, &self.region, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for RefusedView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_default_enum_value(
+                    &self.refusal,
+                ) {
+                    __map.serialize_entry("refusal", &self.refusal)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.message) {
+                    __map.serialize_entry("message", self.message)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.path) {
+                    __map.serialize_entry("path", self.path)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.region) {
+                    __map.serialize_entry("region", self.region)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for RefusedView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "Refused";
+            const FULL_NAME: &'static str = "urd.node.v1.Refused";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.Refused";
+        }
+        ::buffa::impl_default_view_instance!(RefusedView);
+        ::buffa::impl_view_reborrow!(RefusedView);
+        /** Self-contained, `'static` owned view of a `Refused` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`RefusedView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`RefusedView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct RefusedOwnedView(::buffa::OwnedView<RefusedView<'static>>);
+        impl RefusedOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RefusedOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RefusedOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::Refused,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RefusedOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`RefusedView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &RefusedView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::Refused {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// Field 1: `refusal`
+            #[must_use]
+            pub fn refusal(&self) -> ::buffa::EnumValue<super::super::Refusal> {
+                self.0.reborrow().refusal
+            }
+            /// What refused, for a person.
+            ///
+            /// Field 2: `message`
+            #[must_use]
+            pub fn message(&self) -> &'_ str {
+                self.0.reborrow().message
+            }
+            /// The path it is about, if any.
+            ///
+            /// Field 3: `path`
+            #[must_use]
+            pub fn path(&self) -> &'_ str {
+                self.0.reborrow().path
+            }
+            /// The region it is about, if any.
+            ///
+            /// Field 4: `region`
+            #[must_use]
+            pub fn region(&self) -> &'_ str {
+                self.0.reborrow().region
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<RefusedView<'static>>>
+        for RefusedOwnedView {
+            fn from(inner: ::buffa::OwnedView<RefusedView<'static>>) -> Self {
+                RefusedOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<RefusedOwnedView>
+        for ::buffa::OwnedView<RefusedView<'static>> {
+            fn from(wrapper: RefusedOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<RefusedView<'static>>>
+        for RefusedOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<RefusedView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::Refused {
+            type View<'a> = RefusedView<'a>;
+            type ViewHandle = RefusedOwnedView;
+        }
+        impl ::serde::Serialize for RefusedOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        #[derive(Clone, Debug, Default)]
+        pub struct CommitResponseView<'a> {
+            /// The changeset made, 32 bytes; empty if the commit was refused.
+            ///
+            /// Field 1: `changeset`
+            pub changeset: &'a [u8],
+            /// Its parents.
+            ///
+            /// Field 2: `parents`
+            pub parents: ::buffa::RepeatedView<'a, &'a [u8]>,
+            /// The files it added, modified and removed.
+            ///
+            /// Field 3: `added`
+            pub added: u64,
+            /// Field 4: `modified`
+            pub modified: u64,
+            /// Field 5: `removed`
+            pub removed: u64,
+            /// Why the daemon refused it, if it did: nothing was sent.
+            ///
+            /// Field 6: `refused`
+            pub refused: ::buffa::MessageFieldView<
+                super::super::__buffa::view::RefusedView<'a>,
+            >,
+            /// What went wrong after the changeset was made, for a person: as a ref that could
+            /// not be moved forward to it.
+            ///
+            /// Field 7: `warnings`
+            pub warnings: ::buffa::RepeatedView<'a, &'a str>,
+            /// The working copy, once on it.
+            ///
+            /// Field 8: `workspace`
+            pub workspace: ::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'a>,
+            >,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for CommitResponseView<'a> {
+            type Owned = super::super::CommitResponse;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.changeset = ::buffa::types::borrow_bytes(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.added = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.modified = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.removed = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.refused.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.refused = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::RefusedView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    8u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.workspace.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.workspace = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::WorkspaceView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_bytes(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.parents.push(__elem);
+                    }
+                    7u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.warnings.push(__elem);
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::CommitResponse,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::CommitResponse,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::CommitResponse {
+                    changeset: (self.changeset).to_vec(),
+                    parents: self.parents.iter().map(|b| (b).to_vec()).collect(),
+                    added: self.added,
+                    modified: self.modified,
+                    removed: self.removed,
+                    refused: match self.refused.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Refused,
+                                ::buffa::Inline<super::super::Refused>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    warnings: self.warnings.iter().map(|s| s.to_string()).collect(),
+                    workspace: match self.workspace.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Workspace,
+                                ::buffa::Inline<super::super::Workspace>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for CommitResponseView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.changeset.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::bytes_encoded_len(&self.changeset) as u64;
+                }
+                for v in &self.parents {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(v) as u64;
+                }
+                if self.added != 0u64 {
+                    size += 1u64 + ::buffa::types::uint64_encoded_len(self.added) as u64;
+                }
+                if self.modified != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.modified) as u64;
+                }
+                if self.removed != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.removed) as u64;
+                }
+                if self.refused.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.refused.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                for v in &self.warnings {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                if self.workspace.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.workspace.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                __cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.changeset.is_empty() {
+                    ::buffa::types::put_shared_bytes_field(1u32, &self.changeset, buf);
+                }
+                for v in &self.parents {
+                    ::buffa::types::put_shared_bytes_field(2u32, v, buf);
+                }
+                if self.added != 0u64 {
+                    ::buffa::types::put_uint64_field(3u32, self.added, buf);
+                }
+                if self.modified != 0u64 {
+                    ::buffa::types::put_uint64_field(4u32, self.modified, buf);
+                }
+                if self.removed != 0u64 {
+                    ::buffa::types::put_uint64_field(5u32, self.removed, buf);
+                }
+                if self.refused.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        6u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.refused.write_to(__cache, buf);
+                }
+                for v in &self.warnings {
+                    ::buffa::types::put_string_field(7u32, v, buf);
+                }
+                if self.workspace.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        8u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.workspace.write_to(__cache, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for CommitResponseView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_bytes(self.changeset) {
+                    __map
+                        .serialize_entry(
+                            "changeset",
+                            &::buffa::json_helpers::BytesJson(self.changeset),
+                        )?;
+                }
+                if !self.parents.is_empty() {
+                    __map
+                        .serialize_entry(
+                            "parents",
+                            &::buffa::json_helpers::BytesSeqJson(&self.parents),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.added) {
+                    __map
+                        .serialize_entry(
+                            "added",
+                            &::buffa::json_helpers::ProtoJson(&self.added),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.modified) {
+                    __map
+                        .serialize_entry(
+                            "modified",
+                            &::buffa::json_helpers::ProtoJson(&self.modified),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.removed) {
+                    __map
+                        .serialize_entry(
+                            "removed",
+                            &::buffa::json_helpers::ProtoJson(&self.removed),
+                        )?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.refused.as_option() {
+                        __map.serialize_entry("refused", __v)?;
+                    }
+                }
+                if !self.warnings.is_empty() {
+                    __map.serialize_entry("warnings", &*self.warnings)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.workspace.as_option()
+                    {
+                        __map.serialize_entry("workspace", __v)?;
+                    }
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for CommitResponseView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "CommitResponse";
+            const FULL_NAME: &'static str = "urd.node.v1.CommitResponse";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.CommitResponse";
+        }
+        ::buffa::impl_default_view_instance!(CommitResponseView);
+        ::buffa::impl_view_reborrow!(CommitResponseView);
+        /** Self-contained, `'static` owned view of a `CommitResponse` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`CommitResponseView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`CommitResponseView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct CommitResponseOwnedView(
+            ::buffa::OwnedView<CommitResponseView<'static>>,
+        );
+        impl CommitResponseOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    CommitResponseOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    CommitResponseOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::CommitResponse,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    CommitResponseOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`CommitResponseView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &CommitResponseView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::CommitResponse {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The changeset made, 32 bytes; empty if the commit was refused.
+            ///
+            /// Field 1: `changeset`
+            #[must_use]
+            pub fn changeset(&self) -> &'_ [u8] {
+                self.0.reborrow().changeset
+            }
+            /// Its parents.
+            ///
+            /// Field 2: `parents`
+            #[must_use]
+            pub fn parents(&self) -> &::buffa::RepeatedView<'_, &'_ [u8]> {
+                &self.0.reborrow().parents
+            }
+            /// The files it added, modified and removed.
+            ///
+            /// Field 3: `added`
+            #[must_use]
+            pub fn added(&self) -> u64 {
+                self.0.reborrow().added
+            }
+            /// Field 4: `modified`
+            #[must_use]
+            pub fn modified(&self) -> u64 {
+                self.0.reborrow().modified
+            }
+            /// Field 5: `removed`
+            #[must_use]
+            pub fn removed(&self) -> u64 {
+                self.0.reborrow().removed
+            }
+            /// Why the daemon refused it, if it did: nothing was sent.
+            ///
+            /// Field 6: `refused`
+            #[must_use]
+            pub fn refused(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::RefusedView<'_>,
+            > {
+                &self.0.reborrow().refused
+            }
+            /// What went wrong after the changeset was made, for a person: as a ref that could
+            /// not be moved forward to it.
+            ///
+            /// Field 7: `warnings`
+            #[must_use]
+            pub fn warnings(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+                &self.0.reborrow().warnings
+            }
+            /// The working copy, once on it.
+            ///
+            /// Field 8: `workspace`
+            #[must_use]
+            pub fn workspace(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'_>,
+            > {
+                &self.0.reborrow().workspace
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<CommitResponseView<'static>>>
+        for CommitResponseOwnedView {
+            fn from(inner: ::buffa::OwnedView<CommitResponseView<'static>>) -> Self {
+                CommitResponseOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<CommitResponseOwnedView>
+        for ::buffa::OwnedView<CommitResponseView<'static>> {
+            fn from(wrapper: CommitResponseOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<CommitResponseView<'static>>>
+        for CommitResponseOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<CommitResponseView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::CommitResponse {
+            type View<'a> = CommitResponseView<'a>;
+            type ViewHandle = CommitResponseOwnedView;
+        }
+        impl ::serde::Serialize for CommitResponseOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        #[derive(Clone, Debug, Default)]
+        pub struct MoveRequestView<'a> {
+            /// The working copy's id.
+            ///
+            /// Field 1: `workspace`
+            pub workspace: &'a str,
+            /// The changeset it is expected on: the move is refused if it is on another.
+            ///
+            /// Field 2: `from`
+            pub from: &'a [u8],
+            /// The changeset to move to: 32 bytes.
+            ///
+            /// Field 3: `changeset`
+            pub changeset: &'a [u8],
+            /// Its root tree: 32 bytes.
+            ///
+            /// Field 4: `root_tree`
+            pub root_tree: &'a [u8],
+            /// The version of what it follows there.
+            ///
+            /// Field 5: `version`
+            pub version: u64,
+            /// What it follows there; empty for what it follows now.
+            ///
+            /// Field 6: `follows`
+            pub follows: &'a str,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for MoveRequestView<'a> {
+            type Owned = super::super::MoveRequest;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.workspace = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.from = ::buffa::types::borrow_bytes(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.changeset = ::buffa::types::borrow_bytes(&mut cur)?;
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.root_tree = ::buffa::types::borrow_bytes(&mut cur)?;
+                    }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.version = ::buffa::types::decode_uint64(&mut cur)?;
+                    }
+                    6u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.follows = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::MoveRequest,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::MoveRequest,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::MoveRequest {
+                    workspace: self.workspace.to_string(),
+                    from: (self.from).to_vec(),
+                    changeset: (self.changeset).to_vec(),
+                    root_tree: (self.root_tree).to_vec(),
+                    version: self.version,
+                    follows: self.follows.to_string(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for MoveRequestView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.workspace.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+                }
+                if !self.from.is_empty() {
+                    size += 1u64 + ::buffa::types::bytes_encoded_len(&self.from) as u64;
+                }
+                if !self.changeset.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::bytes_encoded_len(&self.changeset) as u64;
+                }
+                if !self.root_tree.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::bytes_encoded_len(&self.root_tree) as u64;
+                }
+                if self.version != 0u64 {
+                    size
+                        += 1u64
+                            + ::buffa::types::uint64_encoded_len(self.version) as u64;
+                }
+                if !self.follows.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.follows) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.workspace.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+                }
+                if !self.from.is_empty() {
+                    ::buffa::types::put_shared_bytes_field(2u32, &self.from, buf);
+                }
+                if !self.changeset.is_empty() {
+                    ::buffa::types::put_shared_bytes_field(3u32, &self.changeset, buf);
+                }
+                if !self.root_tree.is_empty() {
+                    ::buffa::types::put_shared_bytes_field(4u32, &self.root_tree, buf);
+                }
+                if self.version != 0u64 {
+                    ::buffa::types::put_uint64_field(5u32, self.version, buf);
+                }
+                if !self.follows.is_empty() {
+                    ::buffa::types::put_string_field(6u32, &self.follows, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for MoveRequestView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.workspace) {
+                    __map.serialize_entry("workspace", self.workspace)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_bytes(self.from) {
+                    __map
+                        .serialize_entry(
+                            "from",
+                            &::buffa::json_helpers::BytesJson(self.from),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_bytes(self.changeset) {
+                    __map
+                        .serialize_entry(
+                            "changeset",
+                            &::buffa::json_helpers::BytesJson(self.changeset),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_bytes(self.root_tree) {
+                    __map
+                        .serialize_entry(
+                            "rootTree",
+                            &::buffa::json_helpers::BytesJson(self.root_tree),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_zero_u64(&self.version) {
+                    __map
+                        .serialize_entry(
+                            "version",
+                            &::buffa::json_helpers::ProtoJson(&self.version),
+                        )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.follows) {
+                    __map.serialize_entry("follows", self.follows)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for MoveRequestView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "MoveRequest";
+            const FULL_NAME: &'static str = "urd.node.v1.MoveRequest";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.MoveRequest";
+        }
+        ::buffa::impl_default_view_instance!(MoveRequestView);
+        ::buffa::impl_view_reborrow!(MoveRequestView);
+        /** Self-contained, `'static` owned view of a `MoveRequest` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`MoveRequestView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`MoveRequestView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct MoveRequestOwnedView(::buffa::OwnedView<MoveRequestView<'static>>);
+        impl MoveRequestOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    MoveRequestOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    MoveRequestOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::MoveRequest,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    MoveRequestOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`MoveRequestView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &MoveRequestView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::MoveRequest {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The working copy's id.
+            ///
+            /// Field 1: `workspace`
+            #[must_use]
+            pub fn workspace(&self) -> &'_ str {
+                self.0.reborrow().workspace
+            }
+            /// The changeset it is expected on: the move is refused if it is on another.
+            ///
+            /// Field 2: `from`
+            #[must_use]
+            pub fn from(&self) -> &'_ [u8] {
+                self.0.reborrow().from
+            }
+            /// The changeset to move to: 32 bytes.
+            ///
+            /// Field 3: `changeset`
+            #[must_use]
+            pub fn changeset(&self) -> &'_ [u8] {
+                self.0.reborrow().changeset
+            }
+            /// Its root tree: 32 bytes.
+            ///
+            /// Field 4: `root_tree`
+            #[must_use]
+            pub fn root_tree(&self) -> &'_ [u8] {
+                self.0.reborrow().root_tree
+            }
+            /// The version of what it follows there.
+            ///
+            /// Field 5: `version`
+            #[must_use]
+            pub fn version(&self) -> u64 {
+                self.0.reborrow().version
+            }
+            /// What it follows there; empty for what it follows now.
+            ///
+            /// Field 6: `follows`
+            #[must_use]
+            pub fn follows(&self) -> &'_ str {
+                self.0.reborrow().follows
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<MoveRequestView<'static>>>
+        for MoveRequestOwnedView {
+            fn from(inner: ::buffa::OwnedView<MoveRequestView<'static>>) -> Self {
+                MoveRequestOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<MoveRequestOwnedView>
+        for ::buffa::OwnedView<MoveRequestView<'static>> {
+            fn from(wrapper: MoveRequestOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<MoveRequestView<'static>>>
+        for MoveRequestOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<MoveRequestView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::MoveRequest {
+            type View<'a> = MoveRequestView<'a>;
+            type ViewHandle = MoveRequestOwnedView;
+        }
+        impl ::serde::Serialize for MoveRequestOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        /// A path a move could not merge, with its three sides: a side without a file there has
+        /// none.
+        #[derive(Clone, Debug, Default)]
+        pub struct ConflictView<'a> {
+            /// Field 1: `path`
+            pub path: &'a str,
+            /// Field 2: `kind`
+            pub kind: ::buffa::EnumValue<super::super::ConflictKind>,
+            /// The file of the changeset it moved from.
+            ///
+            /// Field 3: `base`
+            pub base: ::buffa::MessageFieldView<
+                super::super::__buffa::view::FileStateView<'a>,
+            >,
+            /// The working copy's.
+            ///
+            /// Field 4: `local`
+            pub local: ::buffa::MessageFieldView<
+                super::super::__buffa::view::FileStateView<'a>,
+            >,
+            /// The file of the changeset it moved to.
+            ///
+            /// Field 5: `other`
+            pub other: ::buffa::MessageFieldView<
+                super::super::__buffa::view::FileStateView<'a>,
+            >,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for ConflictView<'a> {
+            type Owned = super::super::Conflict;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.path = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.kind = ::buffa::EnumValue::from(
+                            ::buffa::types::decode_int32(&mut cur)?,
+                        );
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.base.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.base = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::FileStateView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.local.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.local = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::FileStateView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.other.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.other = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::FileStateView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<super::super::Conflict, ::buffa::DecodeError> {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<super::super::Conflict, ::buffa::DecodeError> {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::Conflict {
+                    path: self.path.to_string(),
+                    kind: self.kind,
+                    base: match self.base.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::FileState,
+                                ::buffa::Inline<super::super::FileState>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    local: match self.local.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::FileState,
+                                ::buffa::Inline<super::super::FileState>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    other: match self.other.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::FileState,
+                                ::buffa::Inline<super::super::FileState>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for ConflictView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.path.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+                }
+                {
+                    let val = self.kind.to_i32();
+                    if val != 0 {
+                        size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+                    }
+                }
+                if self.base.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.base.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.local.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.local.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.other.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.other.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                __cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.path.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.path, buf);
+                }
+                {
+                    let val = self.kind.to_i32();
+                    if val != 0 {
+                        ::buffa::types::put_int32_field(2u32, val, buf);
+                    }
+                }
+                if self.base.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.base.write_to(__cache, buf);
+                }
+                if self.local.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        4u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.local.write_to(__cache, buf);
+                }
+                if self.other.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        5u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.other.write_to(__cache, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for ConflictView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.path) {
+                    __map.serialize_entry("path", self.path)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_default_enum_value(&self.kind) {
+                    __map.serialize_entry("kind", &self.kind)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.base.as_option() {
+                        __map.serialize_entry("base", __v)?;
+                    }
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.local.as_option() {
+                        __map.serialize_entry("local", __v)?;
+                    }
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.other.as_option() {
+                        __map.serialize_entry("other", __v)?;
+                    }
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for ConflictView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "Conflict";
+            const FULL_NAME: &'static str = "urd.node.v1.Conflict";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.Conflict";
+        }
+        ::buffa::impl_default_view_instance!(ConflictView);
+        ::buffa::impl_view_reborrow!(ConflictView);
+        /** Self-contained, `'static` owned view of a `Conflict` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`ConflictView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`ConflictView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct ConflictOwnedView(::buffa::OwnedView<ConflictView<'static>>);
+        impl ConflictOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    ConflictOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    ConflictOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::Conflict,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    ConflictOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`ConflictView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &ConflictView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::Conflict {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// Field 1: `path`
+            #[must_use]
+            pub fn path(&self) -> &'_ str {
+                self.0.reborrow().path
+            }
+            /// Field 2: `kind`
+            #[must_use]
+            pub fn kind(&self) -> ::buffa::EnumValue<super::super::ConflictKind> {
+                self.0.reborrow().kind
+            }
+            /// The file of the changeset it moved from.
+            ///
+            /// Field 3: `base`
+            #[must_use]
+            pub fn base(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::FileStateView<'_>,
+            > {
+                &self.0.reborrow().base
+            }
+            /// The working copy's.
+            ///
+            /// Field 4: `local`
+            #[must_use]
+            pub fn local(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::FileStateView<'_>,
+            > {
+                &self.0.reborrow().local
+            }
+            /// The file of the changeset it moved to.
+            ///
+            /// Field 5: `other`
+            #[must_use]
+            pub fn other(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::FileStateView<'_>,
+            > {
+                &self.0.reborrow().other
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<ConflictView<'static>>>
+        for ConflictOwnedView {
+            fn from(inner: ::buffa::OwnedView<ConflictView<'static>>) -> Self {
+                ConflictOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<ConflictOwnedView>
+        for ::buffa::OwnedView<ConflictView<'static>> {
+            fn from(wrapper: ConflictOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<ConflictView<'static>>>
+        for ConflictOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<ConflictView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::Conflict {
+            type View<'a> = ConflictView<'a>;
+            type ViewHandle = ConflictOwnedView;
+        }
+        impl ::serde::Serialize for ConflictOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        #[derive(Clone, Debug, Default)]
+        pub struct MoveResponseView<'a> {
+            /// The working copy, once moved.
+            ///
+            /// Field 1: `workspace`
+            pub workspace: ::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'a>,
+            >,
+            /// The files whose changes were merged with the other side's cleanly.
+            ///
+            /// Field 2: `merged`
+            pub merged: ::buffa::RepeatedView<'a, &'a str>,
+            /// The paths that could not be merged.
+            ///
+            /// Field 3: `conflicts`
+            pub conflicts: ::buffa::RepeatedView<
+                'a,
+                super::super::__buffa::view::ConflictView<'a>,
+            >,
+            /// Why the daemon refused the move, if it did: nothing moved.
+            ///
+            /// Field 4: `refused`
+            pub refused: ::buffa::MessageFieldView<
+                super::super::__buffa::view::RefusedView<'a>,
+            >,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for MoveResponseView<'a> {
+            type Owned = super::super::MoveResponse;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.workspace.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.workspace = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::WorkspaceView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.refused.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.refused = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::RefusedView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __elem = ::buffa::types::borrow_str(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::buffa::__private::element_footprint(&__elem),
+                        )?;
+                        view.merged.push(__elem);
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::core::mem::size_of::<
+                                super::super::__buffa::view::ConflictView,
+                            >(),
+                        )?;
+                        view.conflicts
+                            .push(
+                                <super::super::__buffa::view::ConflictView as ::buffa::MessageView>::decode_view_ctx(
+                                    sub,
+                                    __sub_ctx,
+                                )?,
+                            );
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::MoveResponse,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::MoveResponse,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::MoveResponse {
+                    workspace: match self.workspace.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Workspace,
+                                ::buffa::Inline<super::super::Workspace>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    merged: self.merged.iter().map(|s| s.to_string()).collect(),
+                    conflicts: self
+                        .conflicts
+                        .iter()
+                        .map(|v| v.to_owned_from_source(__buffa_src))
+                        .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    refused: match self.refused.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Refused,
+                                ::buffa::Inline<super::super::Refused>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for MoveResponseView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if self.workspace.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.workspace.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                for v in &self.merged {
+                    size += 1u64 + ::buffa::types::string_encoded_len(v) as u64;
+                }
+                for v in &self.conflicts {
+                    let __slot = __cache.reserve();
+                    let inner_size = v.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.refused.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.refused.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                __cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if self.workspace.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.workspace.write_to(__cache, buf);
+                }
+                for v in &self.merged {
+                    ::buffa::types::put_string_field(2u32, v, buf);
+                }
+                for v in &self.conflicts {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    v.write_to(__cache, buf);
+                }
+                if self.refused.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        4u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.refused.write_to(__cache, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for MoveResponseView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                {
+                    if let ::core::option::Option::Some(__v) = self.workspace.as_option()
+                    {
+                        __map.serialize_entry("workspace", __v)?;
+                    }
+                }
+                if !self.merged.is_empty() {
+                    __map.serialize_entry("merged", &*self.merged)?;
+                }
+                if !self.conflicts.is_empty() {
+                    __map.serialize_entry("conflicts", &*self.conflicts)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.refused.as_option() {
+                        __map.serialize_entry("refused", __v)?;
+                    }
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for MoveResponseView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "MoveResponse";
+            const FULL_NAME: &'static str = "urd.node.v1.MoveResponse";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.MoveResponse";
+        }
+        ::buffa::impl_default_view_instance!(MoveResponseView);
+        ::buffa::impl_view_reborrow!(MoveResponseView);
+        /** Self-contained, `'static` owned view of a `MoveResponse` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`MoveResponseView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`MoveResponseView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct MoveResponseOwnedView(::buffa::OwnedView<MoveResponseView<'static>>);
+        impl MoveResponseOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    MoveResponseOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    MoveResponseOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::MoveResponse,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    MoveResponseOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`MoveResponseView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &MoveResponseView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::MoveResponse {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The working copy, once moved.
+            ///
+            /// Field 1: `workspace`
+            #[must_use]
+            pub fn workspace(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'_>,
+            > {
+                &self.0.reborrow().workspace
+            }
+            /// The files whose changes were merged with the other side's cleanly.
+            ///
+            /// Field 2: `merged`
+            #[must_use]
+            pub fn merged(&self) -> &::buffa::RepeatedView<'_, &'_ str> {
+                &self.0.reborrow().merged
+            }
+            /// The paths that could not be merged.
+            ///
+            /// Field 3: `conflicts`
+            #[must_use]
+            pub fn conflicts(
+                &self,
+            ) -> &::buffa::RepeatedView<
+                '_,
+                super::super::__buffa::view::ConflictView<'_>,
+            > {
+                &self.0.reborrow().conflicts
+            }
+            /// Why the daemon refused the move, if it did: nothing moved.
+            ///
+            /// Field 4: `refused`
+            #[must_use]
+            pub fn refused(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::RefusedView<'_>,
+            > {
+                &self.0.reborrow().refused
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<MoveResponseView<'static>>>
+        for MoveResponseOwnedView {
+            fn from(inner: ::buffa::OwnedView<MoveResponseView<'static>>) -> Self {
+                MoveResponseOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<MoveResponseOwnedView>
+        for ::buffa::OwnedView<MoveResponseView<'static>> {
+            fn from(wrapper: MoveResponseOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<MoveResponseView<'static>>>
+        for MoveResponseOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<MoveResponseView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::MoveResponse {
+            type View<'a> = MoveResponseView<'a>;
+            type ViewHandle = MoveResponseOwnedView;
+        }
+        impl ::serde::Serialize for MoveResponseOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
     }
 }
 #[doc(inline)]
@@ -6212,6 +11190,30 @@ pub use self::__buffa::view::ListRequestOwnedView;
 pub use self::__buffa::view::ListResponseView;
 #[doc(inline)]
 pub use self::__buffa::view::ListResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::CommitRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::CommitRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::RefusedView;
+#[doc(inline)]
+pub use self::__buffa::view::RefusedOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::CommitResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::CommitResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::ConflictView;
+#[doc(inline)]
+pub use self::__buffa::view::ConflictOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::MoveResponseOwnedView;
 
 ///Shorthand for `OwnedView<MountRequestView<'static>>`.
 pub type OwnedMountRequestView = ::buffa::view::OwnedView<
@@ -6244,6 +11246,22 @@ pub type OwnedListRequestView = ::buffa::view::OwnedView<
 ///Shorthand for `OwnedView<ListResponseView<'static>>`.
 pub type OwnedListResponseView = ::buffa::view::OwnedView<
     __buffa::view::ListResponseView<'static>,
+>;
+///Shorthand for `OwnedView<CommitRequestView<'static>>`.
+pub type OwnedCommitRequestView = ::buffa::view::OwnedView<
+    __buffa::view::CommitRequestView<'static>,
+>;
+///Shorthand for `OwnedView<CommitResponseView<'static>>`.
+pub type OwnedCommitResponseView = ::buffa::view::OwnedView<
+    __buffa::view::CommitResponseView<'static>,
+>;
+///Shorthand for `OwnedView<MoveRequestView<'static>>`.
+pub type OwnedMoveRequestView = ::buffa::view::OwnedView<
+    __buffa::view::MoveRequestView<'static>,
+>;
+///Shorthand for `OwnedView<MoveResponseView<'static>>`.
+pub type OwnedMoveResponseView = ::buffa::view::OwnedView<
+    __buffa::view::MoveResponseView<'static>,
 >;
 impl ::connectrpc::Encodable<MountResponse> for __buffa::view::MountResponseView<'_> {
     fn encode(
@@ -6370,6 +11388,68 @@ for ::buffa::view::OwnedView<__buffa::view::ListResponseView<'static>> {
         )
     }
 }
+impl ::connectrpc::Encodable<CommitResponse> for __buffa::view::CommitResponseView<'_> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self, codec)
+    }
+}
+impl ::connectrpc::Encodable<CommitResponse>
+for ::buffa::view::OwnedView<__buffa::view::CommitResponseView<'static>> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self.reborrow(), codec)
+    }
+    /// An `OwnedView` still holds the buffer it was decoded from, so
+    /// its large fields can be handed to the response body by
+    /// reference count instead of copied. The bare view impl above
+    /// cannot do this: it has borrows but no buffer to name.
+    fn encode_segments(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::connectrpc::EncodedBody, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body_segments(
+            self.reborrow(),
+            self.bytes(),
+            codec,
+        )
+    }
+}
+impl ::connectrpc::Encodable<MoveResponse> for __buffa::view::MoveResponseView<'_> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self, codec)
+    }
+}
+impl ::connectrpc::Encodable<MoveResponse>
+for ::buffa::view::OwnedView<__buffa::view::MoveResponseView<'static>> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self.reborrow(), codec)
+    }
+    /// An `OwnedView` still holds the buffer it was decoded from, so
+    /// its large fields can be handed to the response body by
+    /// reference count instead of copied. The bare view impl above
+    /// cannot do this: it has borrows but no buffer to name.
+    fn encode_segments(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::connectrpc::EncodedBody, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body_segments(
+            self.reborrow(),
+            self.bytes(),
+            codec,
+        )
+    }
+}
 /// Full service name for this service.
 pub const WORKSPACES_SERVICE_NAME: &str = "urd.node.v1.Workspaces";
 /// Static [`Spec`](::connectrpc::Spec) for the `Mount` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
@@ -6393,6 +11473,18 @@ pub const WORKSPACES_STATUS_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::serve
 /// Static [`Spec`](::connectrpc::Spec) for the `List` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
 pub const WORKSPACES_LIST_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
         "/urd.node.v1.Workspaces/List",
+        ::connectrpc::StreamType::Unary,
+    )
+    .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
+/// Static [`Spec`](::connectrpc::Spec) for the `Commit` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
+pub const WORKSPACES_COMMIT_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
+        "/urd.node.v1.Workspaces/Commit",
+        ::connectrpc::StreamType::Unary,
+    )
+    .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
+/// Static [`Spec`](::connectrpc::Spec) for the `Move` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
+pub const WORKSPACES_MOVE_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
+        "/urd.node.v1.Workspaces/Move",
         ::connectrpc::StreamType::Unary,
     )
     .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
@@ -6530,6 +11622,49 @@ pub trait Workspaces: ::std::marker::Send + ::std::marker::Sync + 'static {
             > + ::std::marker::Send + use<'a, Self>,
         >,
     > + ::std::marker::Send;
+    /// Records the changes of a working copy, or those of some paths, as a changeset on the
+    /// server, made as a materialized working copy makes it, then moves the working copy
+    /// onto it: the changes committed are changes no more.
+    ///
+    /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
+    ///
+    /// `request` is borrowed from the request body and is valid for the
+    /// duration of the call; message fields are read directly on it
+    /// (zero-copy). The response cannot borrow from `request` — use
+    /// `.to_owned_message()` (or copy the specific fields) for anything
+    /// returned, stored, or moved into `tokio::spawn`.
+    fn commit<'a>(
+        &'a self,
+        ctx: ::connectrpc::RequestContext,
+        request: ::connectrpc::ServiceRequest<'_, CommitRequest>,
+    ) -> impl ::std::future::Future<
+        Output = ::connectrpc::ServiceResult<
+            impl ::connectrpc::Encodable<
+                CommitResponse,
+            > + ::std::marker::Send + use<'a, Self>,
+        >,
+    > + ::std::marker::Send;
+    /// Moves a working copy to another changeset, merging its changes into it: what it
+    /// follows may change too.
+    ///
+    /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
+    ///
+    /// `request` is borrowed from the request body and is valid for the
+    /// duration of the call; message fields are read directly on it
+    /// (zero-copy). The response cannot borrow from `request` — use
+    /// `.to_owned_message()` (or copy the specific fields) for anything
+    /// returned, stored, or moved into `tokio::spawn`.
+    fn r#move<'a>(
+        &'a self,
+        ctx: ::connectrpc::RequestContext,
+        request: ::connectrpc::ServiceRequest<'_, MoveRequest>,
+    ) -> impl ::std::future::Future<
+        Output = ::connectrpc::ServiceResult<
+            impl ::connectrpc::Encodable<
+                MoveResponse,
+            > + ::std::marker::Send + use<'a, Self>,
+        >,
+    > + ::std::marker::Send;
 }
 /// Extension trait for registering a service implementation with a Router.
 ///
@@ -6656,6 +11791,52 @@ impl<S: Workspaces> WorkspacesExt for S {
                 },
             )
             .with_spec(WORKSPACES_LIST_SPEC)
+            .route_view(
+                WORKSPACES_SERVICE_NAME,
+                "Commit",
+                {
+                    let svc = ::std::sync::Arc::clone(&self);
+                    ::connectrpc::view_handler_fn(move |
+                        ctx,
+                        req: ::buffa::view::OwnedView<
+                            __buffa::view::CommitRequestView<'static>,
+                        >,
+                        format|
+                    {
+                        let svc = ::std::sync::Arc::clone(&svc);
+                        async move {
+                            let sreq = ::connectrpc::ServiceRequest::<
+                                CommitRequest,
+                            >::from_parts(req.reborrow(), req.bytes());
+                            svc.commit(ctx, sreq).await?.encode::<CommitResponse>(format)
+                        }
+                    })
+                },
+            )
+            .with_spec(WORKSPACES_COMMIT_SPEC)
+            .route_view(
+                WORKSPACES_SERVICE_NAME,
+                "Move",
+                {
+                    let svc = ::std::sync::Arc::clone(&self);
+                    ::connectrpc::view_handler_fn(move |
+                        ctx,
+                        req: ::buffa::view::OwnedView<
+                            __buffa::view::MoveRequestView<'static>,
+                        >,
+                        format|
+                    {
+                        let svc = ::std::sync::Arc::clone(&svc);
+                        async move {
+                            let sreq = ::connectrpc::ServiceRequest::<
+                                MoveRequest,
+                            >::from_parts(req.reborrow(), req.bytes());
+                            svc.r#move(ctx, sreq).await?.encode::<MoveResponse>(format)
+                        }
+                    })
+                },
+            )
+            .with_spec(WORKSPACES_MOVE_SPEC)
     }
 }
 /// Type-inference marker used by [`Router::add_service`](::connectrpc::Router::add_service).
@@ -6732,6 +11913,18 @@ impl<T: Workspaces> ::connectrpc::Dispatcher for WorkspacesServer<T> {
                 ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(WORKSPACES_LIST_SPEC),
+                )
+            }
+            "Commit" => {
+                ::std::option::Option::Some(
+                    ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
+                        .with_spec(WORKSPACES_COMMIT_SPEC),
+                )
+            }
+            "Move" => {
+                ::std::option::Option::Some(
+                    ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
+                        .with_spec(WORKSPACES_MOVE_SPEC),
                 )
             }
             _ => ::std::option::Option::None,
@@ -6812,6 +12005,38 @@ impl<T: Workspaces> ::connectrpc::Dispatcher for WorkspacesServer<T> {
                         ListRequest,
                     >::from_parts(&req, &body);
                     svc.list(ctx, req).await?.encode::<ListResponse>(format)
+                })
+            }
+            "Commit" => {
+                let svc = ::std::sync::Arc::clone(&self.inner);
+                ::std::boxed::Box::pin(async move {
+                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
+                        CommitRequest,
+                    >(request.encoded()?, format)?;
+                    let req: __buffa::view::CommitRequestView<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
+                        &body,
+                        ctx.decode_options(),
+                    )?;
+                    let req = ::connectrpc::ServiceRequest::<
+                        CommitRequest,
+                    >::from_parts(&req, &body);
+                    svc.commit(ctx, req).await?.encode::<CommitResponse>(format)
+                })
+            }
+            "Move" => {
+                let svc = ::std::sync::Arc::clone(&self.inner);
+                ::std::boxed::Box::pin(async move {
+                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
+                        MoveRequest,
+                    >(request.encoded()?, format)?;
+                    let req: __buffa::view::MoveRequestView<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
+                        &body,
+                        ctx.decode_options(),
+                    )?;
+                    let req = ::connectrpc::ServiceRequest::<
+                        MoveRequest,
+                    >::from_parts(&req, &body);
+                    svc.r#move(ctx, req).await?.encode::<MoveResponse>(format)
                 })
             }
             _ => ::connectrpc::dispatcher::codegen::unimplemented_unary(path),
@@ -7082,6 +12307,72 @@ where
                 &self.transport,
                 &self.config,
                 WORKSPACES_LIST_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
+                request,
+                options,
+            )
+            .await
+    }
+    /// Call the Commit RPC. Sends a request to /urd.node.v1.Workspaces/Commit.
+    pub async fn commit(
+        &self,
+        request: CommitRequest,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::CommitResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        self.commit_with_options(request, ::connectrpc::client::CallOptions::default())
+            .await
+    }
+    /// Call the Commit RPC with explicit per-call options. Options override [`ClientConfig`](::connectrpc::client::ClientConfig) defaults.
+    pub async fn commit_with_options(
+        &self,
+        request: CommitRequest,
+        options: ::connectrpc::client::CallOptions,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::CommitResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        ::connectrpc::client::call_unary(
+                &self.transport,
+                &self.config,
+                WORKSPACES_COMMIT_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
+                request,
+                options,
+            )
+            .await
+    }
+    /// Call the Move RPC. Sends a request to /urd.node.v1.Workspaces/Move.
+    pub async fn r#move(
+        &self,
+        request: MoveRequest,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::MoveResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        self.move_with_options(request, ::connectrpc::client::CallOptions::default())
+            .await
+    }
+    /// Call the Move RPC with explicit per-call options. Options override [`ClientConfig`](::connectrpc::client::ClientConfig) defaults.
+    pub async fn move_with_options(
+        &self,
+        request: MoveRequest,
+        options: ::connectrpc::client::CallOptions,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::MoveResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        ::connectrpc::client::call_unary(
+                &self.transport,
+                &self.config,
+                WORKSPACES_MOVE_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
                 request,
                 options,
             )
