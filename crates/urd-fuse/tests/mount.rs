@@ -38,7 +38,7 @@ use std::time::Duration;
 use urd_fuse::abi::{ROOT_ID, init_flags};
 use urd_fuse::init::{Config, Negotiated};
 use urd_fuse::reply::{
-    Attr, Entry, FileType, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    Attr, Delivery, Entry, FileType, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
     ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Statfs,
 };
 use urd_fuse::request::{
@@ -98,9 +98,20 @@ struct State {
     backing: Option<PathBuf>,
     /// How each open asked to be passed through went.
     passthrough: Vec<Result<(), ErrorKind>>,
+    /// The lookup references the kernel took and hasn't given back, by node.
+    lookups: BTreeMap<u64, u64>,
+    /// Forgets of references the kernel never took, which must not happen.
+    bad_forgets: Vec<String>,
 }
 
 impl State {
+    /// Counts the lookup reference an answer handed over, if the kernel took it.
+    fn count(&mut self, ino: u64, delivery: Delivery) {
+        if delivery == Delivery::Delivered {
+            *self.lookups.entry(ino).or_default() += 1;
+        }
+    }
+
     fn node(&self, ino: u64) -> Result<&Node, Errno> {
         self.nodes.get(&ino).ok_or(Errno::ENOENT)
     }
@@ -199,9 +210,12 @@ impl MemFs {
     }
 
     fn reply_new(&self, made: Result<u64, Errno>, reply: ReplyEntry) {
-        let state = self.state();
+        let mut state = self.state();
         match made.and_then(|ino| Ok(state.node(ino)?.attr)) {
-            Ok(attr) => reply.entry(&self.entry(attr)),
+            Ok(attr) => {
+                let delivery = reply.entry(&self.entry(attr));
+                state.count(attr.ino, delivery);
+            }
             Err(e) => reply.error(e),
         }
     }
@@ -235,7 +249,7 @@ impl Filesystem for MemFs {
     }
 
     fn lookup(&self, _: &Context<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        let state = self.state();
+        let mut state = self.state();
         let found = state
             .child(parent, name)
             .and_then(|ino| Ok(state.node(ino)?.attr));
@@ -244,9 +258,23 @@ impl Filesystem for MemFs {
                 let entry = self.entry(attr);
                 state.held.as_ref().unwrap().send((reply, entry)).unwrap();
             }
-            Ok(attr) => reply.entry(&self.entry(attr)),
+            Ok(attr) => {
+                let delivery = reply.entry(&self.entry(attr));
+                state.count(attr.ino, delivery);
+            }
             Err(e) => reply.error(e),
         }
+    }
+
+    fn forget(&self, _: &Context<'_>, ino: u64, nlookup: u64) {
+        let mut state = self.state();
+        let taken = state.lookups.get(&ino).copied().unwrap_or_default();
+        if nlookup > taken {
+            state
+                .bad_forgets
+                .push(format!("{nlookup} of node {ino}, which holds {taken}"));
+        }
+        state.lookups.insert(ino, taken.saturating_sub(nlookup));
     }
 
     fn getattr(&self, _: &Context<'_>, ino: u64, _: Option<u64>, reply: ReplyAttr) {
@@ -548,9 +576,12 @@ impl Filesystem for MemFs {
             self.owner,
         );
         let fh = self.new_fh();
-        let state = self.state();
+        let mut state = self.state();
         match made.and_then(|ino| Ok(state.node(ino)?.attr)) {
-            Ok(attr) => reply.created(&self.entry(attr), fh, 0),
+            Ok(attr) => {
+                let delivery = reply.created(&self.entry(attr), fh, 0);
+                state.count(attr.ino, delivery);
+            }
             Err(e) => reply.error(e),
         }
     }
@@ -610,6 +641,8 @@ fn empty_state(owner: (u32, u32)) -> State {
         held: None,
         backing: None,
         passthrough: Vec::new(),
+        lookups: BTreeMap::new(),
+        bad_forgets: Vec::new(),
     }
 }
 
@@ -662,6 +695,12 @@ impl TestMount {
     fn unmount(mut self) {
         self.mounted.take().unwrap().unmount().unwrap();
         assert!(!mounted_at(&self.dir.join("mnt")), "still mounted");
+        let bad = self.state().bad_forgets.clone();
+        assert_eq!(
+            bad,
+            Vec::<String>::new(),
+            "the kernel forgot references it never took"
+        );
     }
 }
 
@@ -809,11 +848,58 @@ fn a_reply_held_by_the_filesystem_is_answered_from_another_thread() {
     // The other operations go on while the lookup waits.
     fs::write(m.path("other"), b"o").unwrap();
     assert_eq!(fs::read(m.path("other")).unwrap(), b"o");
-    std::thread::spawn(move || reply.entry(&entry))
-        .join()
-        .unwrap();
+    let state = m.state.clone();
+    std::thread::spawn(move || {
+        let mut state = state.lock().unwrap();
+        let delivery = reply.entry(&entry);
+        assert_eq!(delivery, Delivery::Delivered);
+        state.count(entry.ino, delivery);
+    })
+    .join()
+    .unwrap();
     assert_eq!(reader.join().unwrap().unwrap(), b"slow contents");
     m.state().held = None;
+    m.unmount();
+}
+
+#[test]
+fn an_answer_the_kernel_no_longer_waits_for_is_lost() {
+    let Some(m) = TestMount::new("lost", Duration::ZERO, &ttl0()) else {
+        return;
+    };
+    fs::write(m.path("slow"), b"slow contents").unwrap();
+    let (tx, held) = channel();
+    m.state().held = Some(tx);
+    let path = m.path("slow");
+    let reader = std::thread::spawn(move || fs::read(path));
+    let (reply, entry) = held.recv().unwrap();
+    // The lookups from now on are answered at once.
+    m.state().held = None;
+    match m.connection().resend() {
+        Ok(()) => {
+            // The kernel queued the lookup again under a new unique, answered at once, and
+            // no longer waits for the first: an answer to it is refused (ENOENT), and hands
+            // over no reference.
+            assert_eq!(reader.join().unwrap().unwrap(), b"slow contents");
+            let mut state = m.state();
+            let delivery = reply.entry(&entry);
+            assert_eq!(delivery, Delivery::Lost);
+            state.count(entry.ino, delivery);
+        }
+        Err(e) => {
+            assert!(
+                !m.connection().negotiated().offers(init_flags::HAS_RESEND),
+                "{e}"
+            );
+            eprintln!("partly skipped: the kernel can't resend its requests ({e})");
+            let mut state = m.state();
+            let delivery = reply.entry(&entry);
+            assert_eq!(delivery, Delivery::Delivered);
+            state.count(entry.ino, delivery);
+            drop(state);
+            assert_eq!(reader.join().unwrap().unwrap(), b"slow contents");
+        }
+    }
     m.unmount();
 }
 

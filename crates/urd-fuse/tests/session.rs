@@ -27,7 +27,7 @@ use kernel::{
 use urd_fuse::abi::{fopen, init_flags as f, opcode};
 use urd_fuse::init::{Config, Negotiated};
 use urd_fuse::reply::{
-    Attr, Entry, FileType, ReplyAttr, ReplyCopy, ReplyCreate, ReplyData, ReplyDirectory,
+    Attr, Delivery, Entry, FileType, ReplyAttr, ReplyCopy, ReplyCreate, ReplyData, ReplyDirectory,
     ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite,
     ReplyXattr, Statfs,
 };
@@ -355,11 +355,21 @@ enum Event {
     Context(u32, u32, u32, u64),
 }
 
+/// A reply the filesystem was asked to hold, for the test to answer.
+enum Held {
+    /// A lookup of `held`.
+    Entry(ReplyEntry),
+    /// A creation of `held`.
+    Create(ReplyCreate),
+    /// A listing with attributes from offset 77, holding two entries.
+    Plus(ReplyDirectoryPlus),
+}
+
 /// A filesystem with canned answers, which records its calls and hands over the replies
 /// it is asked to hold.
 struct Canned {
     events: Arc<Mutex<Vec<Event>>>,
-    held: Mutex<Sender<ReplyEntry>>,
+    held: Mutex<Sender<Held>>,
     connection: Arc<Mutex<Option<Connection>>>,
 }
 
@@ -382,10 +392,10 @@ impl Filesystem for Canned {
     fn lookup(&self, ctx: &Context<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         assert_eq!(parent, 1);
         match name.to_str().unwrap() {
-            "file" => reply.entry(&entry()),
+            "file" => assert_eq!(reply.entry(&entry()), Delivery::Delivered),
             "missing" => reply.negative(Duration::from_secs(5)),
             "denied" => reply.error(Errno::EACCES),
-            "held" => self.held.lock().unwrap().send(reply).unwrap(),
+            "held" => self.held.lock().unwrap().send(Held::Entry(reply)).unwrap(),
             "dropped" => drop(reply),
             "context" => {
                 self.event(Event::Context(ctx.uid, ctx.gid, ctx.pid, ctx.unique));
@@ -457,8 +467,15 @@ impl Filesystem for Canned {
         });
     }
 
-    fn create(&self, _: &Context<'_>, _: u64, _: &Create<'_>, reply: ReplyCreate) {
-        reply.created(&entry(), 80, fopen::DIRECT_IO);
+    fn create(&self, _: &Context<'_>, _: u64, args: &Create<'_>, reply: ReplyCreate) {
+        if args.name == "held" {
+            self.held.lock().unwrap().send(Held::Create(reply)).unwrap();
+        } else {
+            assert_eq!(
+                reply.created(&entry(), 80, fopen::DIRECT_IO),
+                Delivery::Delivered
+            );
+        }
     }
 
     fn readdir(&self, _: &Context<'_>, _: u64, args: &Read, mut reply: ReplyDirectory) {
@@ -480,9 +497,15 @@ impl Filesystem for Canned {
         reply.ok();
     }
 
-    fn readdirplus(&self, _: &Context<'_>, _: u64, _: &Read, mut reply: ReplyDirectoryPlus) {
+    fn readdirplus(&self, _: &Context<'_>, _: u64, args: &Read, mut reply: ReplyDirectoryPlus) {
+        if args.offset == 77 {
+            assert!(reply.push(&entry(), 78, OsStr::new("file")));
+            assert!(reply.push(&entry(), 79, OsStr::new("again")));
+            self.held.lock().unwrap().send(Held::Plus(reply)).unwrap();
+            return;
+        }
         assert!(reply.push(&entry(), 1, OsStr::new("file")));
-        reply.ok();
+        assert_eq!(reply.ok(), Delivery::Delivered);
     }
 
     fn getxattr(&self, _: &Context<'_>, _: u64, _: &OsStr, _: u32, reply: ReplyXattr) {
@@ -514,7 +537,7 @@ impl Filesystem for Canned {
 struct Served {
     kernel: FakeKernel,
     events: Arc<Mutex<Vec<Event>>>,
-    held: Receiver<ReplyEntry>,
+    held: Receiver<Held>,
     connection: Connection,
     running: urd_fuse::Running,
 }
@@ -928,17 +951,69 @@ fn a_held_reply_is_answered_from_another_thread() {
     let s = serve(46, &one_thread());
     s.kernel
         .send(&request(opcode::LOOKUP, 1, Args::new().name("held")));
-    let reply = s.held.recv().unwrap();
+    let Held::Entry(reply) = s.held.recv().unwrap() else {
+        panic!("not the lookup");
+    };
     assert_eq!(reply.unique(), REQUEST_UNIQUE);
     // The session serves other requests meanwhile.
     assert_eq!(
         s.call(opcode::UNLINK, 1, Args::new().name("x")),
         (0, vec![])
     );
-    std::thread::spawn(move || reply.entry(&entry()))
+    let delivery = std::thread::spawn(move || reply.entry(&entry()))
         .join()
         .unwrap();
+    assert_eq!(delivery, Delivery::Delivered);
     assert_eq!(s.kernel.reply(REQUEST_UNIQUE), (0, entry_bytes()));
+    s.end();
+}
+
+/// Sends a request the filesystem holds, and returns its reply.
+fn hold(s: &Served, opcode: u32, args: &Args) -> Held {
+    s.kernel.send(&request(opcode, 1, args));
+    s.held.recv().unwrap()
+}
+
+/// The answers of a lookup, a creation and a listing with attributes, each held.
+fn hold_three(s: &Served) -> (ReplyEntry, ReplyCreate, ReplyDirectoryPlus) {
+    let Held::Entry(lookup) = hold(s, opcode::LOOKUP, Args::new().name("held")) else {
+        panic!("not the lookup");
+    };
+    let mut create = Args::new();
+    create.u32(0).u32(0o100_644).u32(0).u32(0).name("held");
+    let Held::Create(create) = hold(s, opcode::CREATE, &create) else {
+        panic!("not the creation");
+    };
+    let Held::Plus(plus) = hold(s, opcode::READDIRPLUS, &read_args(77, 4096)) else {
+        panic!("not the listing");
+    };
+    (lookup, create, plus)
+}
+
+#[test]
+fn answers_that_hand_the_kernel_references_say_whether_it_took_them() {
+    let s = serve(46, &one_thread());
+    let (lookup, create, plus) = hold_three(&s);
+    assert_eq!(lookup.entry(&entry()), Delivery::Delivered);
+    assert_eq!(s.kernel.reply(REQUEST_UNIQUE).0, 0);
+    assert_eq!(
+        create.created(&entry(), 80, fopen::DIRECT_IO),
+        Delivery::Delivered
+    );
+    assert_eq!(s.kernel.reply(REQUEST_UNIQUE).0, 0);
+    assert_eq!(plus.ok(), Delivery::Delivered);
+    let (error, body) = s.kernel.reply(REQUEST_UNIQUE);
+    assert_eq!((error, body.len()), (0, 2 * 160));
+
+    // The kernel no longer waits for these: it took none, nor the references they hand over.
+    let (lookup, create, plus) = hold_three(&s);
+    s.kernel.stop_taking_replies();
+    assert_eq!(lookup.entry(&entry()), Delivery::Lost);
+    assert_eq!(
+        create.created(&entry(), 80, fopen::DIRECT_IO),
+        Delivery::Lost
+    );
+    assert_eq!(plus.ok(), Delivery::Lost);
     s.end();
 }
 
