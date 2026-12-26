@@ -412,7 +412,7 @@ fn the_status_of_the_daemon_shows_what_its_caches_take_and_their_bound() {
             out,
             format!(
                 "{{\"schema\":\"urd.node.status.v1\",\"dir\":\"{dir}\",\"port\":null,\"bytes\":0,\
-                 \"caches\":0,\"limit\":3145728}}\n"
+                 \"caches\":0,\"limit\":3145728,\"mounts\":[]}}\n"
             )
         );
 
