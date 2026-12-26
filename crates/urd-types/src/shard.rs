@@ -573,9 +573,18 @@ impl MapKind {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The boundary hashes this thread has computed: what the tests count the hash tests of
+    /// the cut rule by.
+    pub(crate) static BOUNDARY_HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The boundary hash `H(level, key)`: the first 8 bytes, read as a little-endian `u64`, of
 /// `blake3::derive_key("urd v1 shard boundary", level ‖ key)`.
 pub fn boundary_hash(level: u8, key: &[u8]) -> u64 {
+    #[cfg(test)]
+    BOUNDARY_HASHES.with(|count| count.set(count.get() + 1));
     // The key derived from the context is the same for every hash: it is derived once, and
     // each hash starts from it, which spares a compression of the context each time, and the
     // copy of a whole hasher. The hash is the one `blake3::derive_key` gives.
@@ -819,6 +828,63 @@ pub struct NewObject {
 ///     }
 /// }
 /// ```
+///
+/// # Nodes checked once
+///
+/// What a node obeys alone (see "What one object proves" in the
+/// [module documentation](self)) depends on its bytes alone, and its id is the hash of its
+/// bytes. So a store that reads the same nodes again and again may remember the nodes a
+/// reader checked in full: [`note_checked`](Self::note_checked) tells it, and
+/// [`checked`](Self::checked) asks. A node it remembers is checked again only against its
+/// id, the bytes hashed and compared as always, and against the pointer to it and its place
+/// in the layout, as always; not alone again, neither its encoding nor the cut rule over its
+/// items. [`CheckedNodes`] is a bounded memory to keep them in.
+///
+/// Why it is safe: a reader skips those checks only for bytes that hash to an id it was told
+/// it checked in full, so for the bytes it checked (BLAKE3 being collision resistant), which
+/// the same checks would find right again. A store that gives other bytes for that id fails
+/// the comparison with the id first, before anything is skipped, as it would without the
+/// memory. A node it does not remember is checked in full. A store that does not override
+/// these methods remembers nothing, and every node it gives is checked in full at every read.
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use std::convert::Infallible;
+/// use std::future::{self, Future};
+///
+/// use urd_types::Hash;
+/// use urd_types::shard::{Checked, CheckedNodes, Fetch};
+///
+/// /// Objects in memory, by hash, and the nodes checked, at most 4,096.
+/// struct Memory {
+///     objects: BTreeMap<Hash, Vec<u8>>,
+///     checked: CheckedNodes,
+/// }
+///
+/// impl Fetch for Memory {
+///     type Error = Infallible;
+///
+///     fn fetch(
+///         &mut self,
+///         hash: Hash,
+///     ) -> impl Future<Output = Result<Option<Vec<u8>>, Infallible>> + Send {
+///         future::ready(Ok(self.objects.get(&hash).cloned()))
+///     }
+///
+///     fn checked(&mut self, hash: Hash) -> Option<Checked> {
+///         self.checked.get(hash)
+///     }
+///
+///     fn note_checked(&mut self, hash: Hash, checked: Checked) {
+///         self.checked.insert(hash, checked);
+///     }
+/// }
+///
+/// let memory = Memory {
+///     objects: BTreeMap::new(),
+///     checked: CheckedNodes::new(4_096),
+/// };
+/// ```
 pub trait Fetch {
     /// Why the store failed. Readers pass it through untouched, apart from what they find
     /// wrong with the objects themselves ([`FetchError`]).
@@ -829,6 +895,27 @@ pub trait Fetch {
         &mut self,
         hash: Hash,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + Send;
+
+    /// What a reader found checking the node `hash` in full, if the store remembers that it
+    /// did: what [`note_checked`](Self::note_checked) was given for `hash`, and nothing
+    /// else. A reader then checks the node's bytes against `hash`, and the node against the
+    /// pointer to it and its place, but not alone again (see
+    /// [Nodes checked once](#nodes-checked-once)).
+    ///
+    /// By default `None`: every node is checked in full at every read.
+    fn checked(&mut self, hash: Hash) -> Option<Checked> {
+        let _ = hash;
+        None
+    }
+
+    /// Tells the store that a reader checked the node `hash` in full and found it right,
+    /// and what it found, for [`checked`](Self::checked) to give back. The store may keep it
+    /// or not, and forget it at any time.
+    ///
+    /// By default nothing is kept.
+    fn note_checked(&mut self, hash: Hash, checked: Checked) {
+        let _ = (hash, checked);
+    }
 }
 
 impl<F: Fetch + ?Sized> Fetch for &mut F {
@@ -839,6 +926,79 @@ impl<F: Fetch + ?Sized> Fetch for &mut F {
         hash: Hash,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, Self::Error>> + Send {
         (**self).fetch(hash)
+    }
+
+    fn checked(&mut self, hash: Hash) -> Option<Checked> {
+        (**self).checked(hash)
+    }
+
+    fn note_checked(&mut self, hash: Hash, checked: Checked) {
+        (**self).note_checked(hash, checked);
+    }
+}
+
+/// What a reader found checking a node in full, besides that it is right: what it needs of
+/// the node when it reads it again without checking it alone (see
+/// [Nodes checked once](Fetch#nodes-checked-once)). Only the readers of this crate make one;
+/// a [`Fetch`] keeps it as it was given, with the node's id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checked {
+    /// Whether the cut rule ends the node at its last item, as it ends every node but the
+    /// last of its level.
+    closed: bool,
+}
+
+/// A bounded memory of the nodes a reader checked in full: what a [`Fetch`] that remembers
+/// them keeps (see [Nodes checked once](Fetch#nodes-checked-once)).
+///
+/// It holds at most its capacity of nodes, in a table made once: each id has one slot,
+/// chosen by its first bytes, and a node noted takes its slot from the node there before.
+/// It takes 33 bytes a slot, so 33 × its capacity in all: 528 KiB for 16,384 nodes. A node
+/// forgotten is checked in full again the next time it is read, and noted again; an id is
+/// found only if it was noted, compared whole, so a full table never answers for a node it
+/// does not hold.
+#[derive(Clone)]
+pub struct CheckedNodes {
+    /// One slot per id, chosen by its first bytes; as many as a power of two.
+    slots: Box<[Option<(Hash, Checked)>]>,
+}
+
+impl CheckedNodes {
+    /// The largest capacity: 16,777,216 nodes, 528 MiB.
+    pub const MAX_CAPACITY: usize = 1 << 24;
+
+    /// An empty memory of `capacity` nodes, rounded up to a power of two, from 1 to
+    /// [`MAX_CAPACITY`](Self::MAX_CAPACITY).
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.clamp(1, Self::MAX_CAPACITY).next_power_of_two();
+        Self {
+            slots: vec![None; capacity].into_boxed_slice(),
+        }
+    }
+
+    /// The most nodes it holds.
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// What was noted of the node `hash`, if it holds it.
+    pub fn get(&self, hash: Hash) -> Option<Checked> {
+        let _ = hash;
+        None
+    }
+
+    /// Notes what a reader found checking the node `hash` in full, in place of the node that
+    /// held its slot.
+    pub fn insert(&mut self, hash: Hash, checked: Checked) {
+        let _ = (hash, checked);
+    }
+}
+
+impl fmt::Debug for CheckedNodes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckedNodes")
+            .field("capacity", &self.capacity())
+            .finish_non_exhaustive()
     }
 }
 

@@ -24,6 +24,7 @@ use crate::object::{self, ObjectType};
 use crate::path::{MAX_NAME_LEN, Name, RepoPath};
 use crate::tree::{self, Entry, Rollup, Tree, TreeBuilder, TreeMap};
 
+mod checked;
 mod decode;
 mod encode;
 mod flat;
