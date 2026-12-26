@@ -30,7 +30,7 @@
 //! move of a working copy at a time; after each, the kernel is told what it made stale, and
 //! its epoch raised.
 //!
-//! Each names where it goes in the record first, durably ([`Pending`]): a daemon that
+//! Each names where it goes in the record first, durably: a daemon that
 //! stops before the end finishes it when it starts again, before it mounts the working
 //! copy, or before the next commit or move. A commit whose answer was lost goes on once the
 //! server's head says it took the changeset, and is forgotten if it did not: the working
