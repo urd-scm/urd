@@ -225,6 +225,19 @@ impl Drop for Mount {
     }
 }
 
+/// Unmounts the filesystem of this user mounted at `path`, which no [`Mount`] of this
+/// process holds: one a process that died left, whose folder answers `ENOTCONN`. Lazily if
+/// `lazy`: the folder is detached at once, and the mount ends once the last process that
+/// uses it lets go.
+///
+/// # Errors
+///
+/// What `fusermount3` printed if it can't, as when nothing is mounted there, or a process
+/// uses the mount and `lazy` is false ([`io::ErrorKind::ResourceBusy`]).
+pub fn unmount(path: &Path, lazy: bool) -> io::Result<()> {
+    fusermount_unmount(path, lazy)
+}
+
 /// Runs `fusermount3 -u`, lazily (`-z`) if asked.
 fn fusermount_unmount(path: &Path, lazy: bool) -> io::Result<()> {
     #[allow(
