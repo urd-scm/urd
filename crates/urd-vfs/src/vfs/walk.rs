@@ -21,7 +21,7 @@ use urd_types::tree::{self, Entry as BaseEntry};
 use crate::error::{Errno, VfsError};
 use crate::overlay::Overlay;
 use crate::request::ROOT;
-use crate::source::{Nodes, Source};
+use crate::source::Source;
 use crate::status::{Change, FileInfo, Status};
 use crate::vfs::Vfs;
 use crate::vfs::state::{Body, Content, Listing, Pending, State, listed_in};
@@ -348,7 +348,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         after: Option<TreeId>,
         changes: &mut BTreeMap<RepoPath, Change>,
     ) -> Result<(), VfsError> {
-        let mut diff = tree::diff_files_async(before, after, Nodes(&self.source));
+        let mut diff = tree::diff_files_async(before, after, self.nodes());
         while let Some(item) = diff.next().await {
             let (rel, change) = item.map_err(|error| VfsError::Source(error.to_string()))?;
             let full = match &path {
