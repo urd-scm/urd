@@ -2,18 +2,19 @@
 //! read, the handles, the journal; and the changes to it, which become groups of the
 //! overlay's [`StateOp`]s.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use urd_types::changeset::FileKind;
 use urd_types::id::{ContentId, TreeId};
 use urd_types::path::{Name, RepoPath};
+use urd_types::shard::Change;
 use urd_types::tree::Entry as BaseEntry;
 
 use crate::error::Errno;
 use crate::journal::{Journal, JournalKind};
-use crate::overlay::{NodeRecord, NodeWhat, Overlay, StateOp};
+use crate::overlay::{NodeRecord, NodeWhat, Overlay, PinRecord, StateOp};
 use crate::request::{Attr, Kind, ROOT};
 use crate::vfs::Invalidation;
 
@@ -21,8 +22,47 @@ use crate::vfs::Invalidation;
 /// starts at `first` is the inode `first + k`.
 pub(crate) type Listing = [(Name, BaseEntry)];
 
+/// What differs between two trees, by name, sorted by name.
+pub(crate) type Changes = Vec<(Name, Change<BaseEntry>)>;
+
+/// The listing `listing` changed by `changes`, sorted by name as both are.
+pub(crate) fn patched(listing: &Listing, changes: &Changes) -> Arc<Listing> {
+    let after = |change: &Change<BaseEntry>| match *change {
+        Change::Added(after) | Change::Changed { after, .. } => Some(after),
+        Change::Removed(_) => None,
+    };
+    let mut out = Vec::with_capacity(listing.len() + changes.len());
+    let mut changes = changes.iter().peekable();
+    for (name, entry) in listing {
+        while let Some((upcoming, change)) = changes.peek() {
+            if upcoming >= name {
+                break;
+            }
+            if let Some(entry) = after(change) {
+                out.push((upcoming.clone(), entry));
+            }
+            changes.next();
+        }
+        match changes.peek() {
+            Some((upcoming, change)) if upcoming == name => {
+                if let Some(entry) = after(change) {
+                    out.push((name.clone(), entry));
+                }
+                changes.next();
+            }
+            _ => out.push((name.clone(), *entry)),
+        }
+    }
+    for (name, change) in changes {
+        if let Some(entry) = after(change) {
+            out.push((name.clone(), entry));
+        }
+    }
+    out.into()
+}
+
 /// Why a step stopped: it failed, or it needs something fetched first, and then runs again.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Stop {
     Fail(Errno),
     Tree(TreeId),
@@ -85,8 +125,9 @@ pub(crate) enum Content<F> {
         size: u64,
         file: Option<Arc<F>>,
     },
-    /// The overlay's file of the inode.
-    Overlay { file: Arc<F>, size: u64 },
+    /// A file of the overlay, numbered `key`: the inode's own number, or one given to the
+    /// file of a merge.
+    Overlay { file: Arc<F>, size: u64, key: u64 },
 }
 
 impl<F> Content<F> {
@@ -113,6 +154,49 @@ pub(crate) struct DirBody {
     pub(crate) deltas: Option<BTreeMap<Name, Option<u64>>>,
     /// For a lookup that ignores case: the names by their folded form, made when needed.
     pub(crate) fold: Option<BTreeMap<String, Name>>,
+    /// The time a move of the base changed what is below it without going down into it:
+    /// the entries of its tree show that time at least.
+    pub(crate) stamp: Option<SystemTime>,
+    /// The entries of the tree its block numbers, once read, where a move of the base made
+    /// it another than `original`.
+    pub(crate) numbered: Option<Arc<Listing>>,
+    /// Where `listing` is not made yet after a move of the base: the old tree's entries and
+    /// what differs in the new one, which make it when it is needed.
+    pub(crate) pending: Option<Pending>,
+}
+
+/// The listing still to make of a directory after a move of the base: the old tree's
+/// entries, and what differs in the new one.
+pub(crate) type Pending = (Arc<Listing>, Arc<Changes>);
+
+/// A tree's entries are not in memory.
+pub(crate) struct Unread;
+
+/// The entry `name` of a tree whose entries are `listing`, or are to be made from
+/// `pending`.
+pub(crate) fn listed_in(
+    listing: Option<&Listing>,
+    pending: Option<&Pending>,
+    name: &str,
+) -> Result<Option<BaseEntry>, Unread> {
+    if let Some(listing) = listing {
+        return Ok(find_entry(listing, name));
+    }
+    let (old, changes) = pending.ok_or(Unread)?;
+    match changes.binary_search_by(|(entry, _)| entry.as_str().cmp(name)) {
+        Ok(index) => Ok(match changes[index].1 {
+            Change::Added(after) | Change::Changed { after, .. } => Some(after),
+            Change::Removed(_) => None,
+        }),
+        Err(_) => Ok(find_entry(old, name)),
+    }
+}
+
+impl DirBody {
+    /// The entry `name` of its tree.
+    pub(crate) fn listed(&self, name: &str) -> Result<Option<BaseEntry>, Unread> {
+        listed_in(self.listing.as_deref(), self.pending.as_ref(), name)
+    }
 }
 
 /// An open handle.
@@ -132,6 +216,17 @@ pub(crate) struct State<F> {
     pub(crate) dir_first: BTreeMap<u64, u64>,
     /// The directory of each block, by its first number.
     pub(crate) blocks: BTreeMap<u64, u64>,
+    /// The tree each block numbers, where a move of the base made it another than its
+    /// directory's.
+    pub(crate) numbering: BTreeMap<u64, TreeId>,
+    /// The pins of the directories whose tree a move of the base changed.
+    pub(crate) pins: BTreeMap<u64, BTreeMap<Name, PinRecord>>,
+    /// The directory and name of each number a pin gives.
+    pub(crate) pinned: BTreeMap<u64, (u64, Name)>,
+    /// The inode numbers whose files of the overlay a move of the base let go: their
+    /// removal may wait for a sync, so a copy of the file of such an inode takes another
+    /// number.
+    pub(crate) retired: BTreeSet<u64>,
     /// The trees read, by id.
     pub(crate) trees: BTreeMap<TreeId, Arc<Listing>>,
     pub(crate) next_ino: u64,
@@ -140,6 +235,8 @@ pub(crate) struct State<F> {
     pub(crate) next_fh: u64,
     pub(crate) journal: Journal,
     pub(crate) invalidations: Vec<Invalidation>,
+    /// The base.
+    pub(crate) base: TreeId,
     /// The time shown for the base's entries.
     pub(crate) created: SystemTime,
     /// The number of unchanged inodes in memory.
@@ -159,6 +256,14 @@ pub(crate) const EXEC_PERM: u16 = 0o755;
 pub(crate) const DIR_PERM: u16 = 0o755;
 pub(crate) const LINK_PERM: u16 = 0o777;
 
+/// The entry `name` of `listing`.
+pub(crate) fn find_entry(listing: &Listing, name: &str) -> Option<BaseEntry> {
+    listing
+        .binary_search_by(|(entry, _)| entry.as_str().cmp(name))
+        .ok()
+        .map(|index| listing[index].1)
+}
+
 /// The name `name` folded, for a lookup that ignores case.
 pub(crate) fn fold(name: &str) -> String {
     name.to_lowercase()
@@ -177,8 +282,15 @@ pub(crate) fn base_kind(entry: &BaseEntry) -> Kind {
 }
 
 impl<F: urd_env::File> Node<F> {
-    /// An inode of the base's entry `entry`, named `name` in `parent`.
-    pub(crate) fn of_base(parent: u64, name: Name, entry: &BaseEntry, time: SystemTime) -> Self {
+    /// An inode of the base's entry `entry`, named `name` in `parent`, showing the time
+    /// `time`; a directory's entries show `stamp` at least.
+    pub(crate) fn of_base(
+        parent: u64,
+        name: Name,
+        entry: &BaseEntry,
+        time: SystemTime,
+        stamp: Option<SystemTime>,
+    ) -> Self {
         let (perm, body) = match *entry {
             BaseEntry::File {
                 content,
@@ -221,6 +333,9 @@ impl<F: urd_env::File> Node<F> {
                     listing: None,
                     deltas: None,
                     fold: None,
+                    stamp,
+                    numbered: None,
+                    pending: None,
                 }),
             ),
         };
@@ -246,17 +361,19 @@ impl<F: urd_env::File> Node<F> {
         }
     }
 
-    /// The record the overlay keeps of it.
-    pub(crate) fn record(&self) -> NodeRecord {
+    /// The record the overlay keeps of it, the inode `ino`.
+    pub(crate) fn record(&self, ino: u64) -> NodeRecord {
         let what = match &self.body {
             Body::File(file) => match &file.content {
                 Content::Base { id, size, .. } => NodeWhat::BaseFile {
                     content: *id,
                     size: *size,
                 },
-                Content::Overlay { .. } => match file.copied {
+                Content::Overlay { key, .. } => match file.copied {
                     Some((content, size)) => NodeWhat::BaseFile { content, size },
-                    None => NodeWhat::File,
+                    None => NodeWhat::File {
+                        file: (*key != ino).then_some(*key),
+                    },
                 },
             },
             Body::Link(link) => match (&link.base, &link.target) {
@@ -270,6 +387,7 @@ impl<F: urd_env::File> Node<F> {
             },
             Body::Dir(dir) => NodeWhat::Dir {
                 original: dir.original,
+                stamp: dir.stamp,
             },
         };
         NodeRecord {
@@ -300,7 +418,7 @@ impl<F: urd_env::File> State<F> {
         }
     }
 
-    fn dir_mut(&mut self, ino: u64) -> Result<&mut DirBody, Stop> {
+    pub(crate) fn dir_mut(&mut self, ino: u64) -> Result<&mut DirBody, Stop> {
         match &mut self.node_mut(ino)?.body {
             Body::Dir(dir) => Ok(dir),
             _ => Err(Errno::NotDir.into()),
@@ -318,9 +436,30 @@ impl<F: urd_env::File> State<F> {
         first
     }
 
+    /// The time the base's entry `name` of `dir` shows, and, for a directory, the time the
+    /// entries below it show at least: those a move of the base set, or the time of the
+    /// workspace.
+    pub(crate) fn base_times(&self, dir: u64, name: &str) -> (SystemTime, Option<SystemTime>) {
+        let stamp = match self.nodes.get(&dir).map(|node| &node.body) {
+            Some(Body::Dir(body)) => body.stamp,
+            _ => None,
+        };
+        let pin = self.pins.get(&dir).and_then(|pins| pins.get(name));
+        let time = [stamp, pin.map(|pin| pin.time)]
+            .into_iter()
+            .flatten()
+            .fold(self.created, SystemTime::max);
+        let below = [stamp, pin.and_then(|pin| pin.below)]
+            .into_iter()
+            .flatten()
+            .max();
+        (time, below)
+    }
+
     /// Puts in memory the inode `ino` of the base's entry `entry` of `dir`.
     fn insert_base(&mut self, ino: u64, dir: u64, name: Name, entry: &BaseEntry) {
-        let node = Node::of_base(dir, name, entry, self.created);
+        let (time, stamp) = self.base_times(dir, name.as_str());
+        let node = Node::of_base(dir, name, entry, time, stamp);
         self.nodes.insert(ino, node);
         self.clean += 1;
         if let Some(parent) = self.nodes.get_mut(&dir) {
@@ -328,51 +467,107 @@ impl<F: urd_env::File> State<F> {
         }
     }
 
+    /// The entries of the tree the block of the loaded directory `dir` numbers.
+    pub(crate) fn numbered(&self, dir: u64) -> Option<&Arc<Listing>> {
+        let body = self.dir(dir).ok()?;
+        if self.numbering.contains_key(&dir) {
+            body.numbered.as_ref()
+        } else {
+            body.listing.as_ref()
+        }
+    }
+
+    /// The number of the entry `name` of the tree of the loaded directory `dir`, which no
+    /// delta hides: its pin's, or the one its place in the block's tree gives.
+    pub(crate) fn listed_number(&self, dir: u64, name: &str) -> Result<u64, Stop> {
+        if let Some(pin) = self.pins.get(&dir).and_then(|pins| pins.get(name)) {
+            return pin.ino.ok_or(Stop::Fail(Errno::Stale));
+        }
+        let numbered = self.numbered(dir).ok_or(Errno::Stale)?;
+        let index = numbered
+            .binary_search_by(|(entry, _)| entry.as_str().cmp(name))
+            .map_err(|_| Errno::Stale)?;
+        Ok(self.dir_first.get(&dir).ok_or(Errno::Stale)? + index as u64)
+    }
+
     /// Makes sure the inode `ino` is in memory: an unchanged inode dropped is made again
-    /// from its number, through the block of its directory.
+    /// from its number, through its pin or the block of its directory.
     pub(crate) fn ensure(&mut self, ino: u64) -> Result<(), Stop> {
         if self.nodes.contains_key(&ino) {
             return Ok(());
         }
-        let Some((&first, &dir)) = self.blocks.range(..=ino).next_back() else {
-            return Err(Errno::Stale.into());
+        let (dir, name) = if let Some((dir, name)) = self.pinned.get(&ino).cloned() {
+            self.ensure(dir)?;
+            self.load_dir(dir)?;
+            (dir, name)
+        } else {
+            let Some((&first, &dir)) = self.blocks.range(..=ino).next_back() else {
+                return Err(Errno::Stale.into());
+            };
+            if dir == ino {
+                return Err(Errno::Stale.into());
+            }
+            self.ensure(dir)?;
+            self.load_dir(dir)?;
+            let numbered = self.numbered(dir).ok_or(Errno::Stale)?;
+            let index = usize::try_from(ino - first).map_err(|_| Errno::Stale)?;
+            let (name, _) = numbered.get(index).ok_or(Errno::Stale)?;
+            if self
+                .pins
+                .get(&dir)
+                .is_some_and(|pins| pins.contains_key(name))
+            {
+                // A move gave the name another number, or took it.
+                return Err(Errno::Stale.into());
+            }
+            (dir, name.clone())
         };
-        if dir == ino {
-            return Err(Errno::Stale.into());
-        }
-        self.ensure(dir)?;
-        self.load_dir(dir)?;
         let body = self.dir(dir)?;
-        let listing = body.listing.clone().ok_or(Errno::Stale)?;
-        let index = usize::try_from(ino - first).map_err(|_| Errno::Stale)?;
-        let (name, entry) = listing.get(index).ok_or(Errno::Stale)?;
         if body
             .deltas
             .as_ref()
-            .is_some_and(|deltas| deltas.contains_key(name))
+            .is_some_and(|deltas| deltas.contains_key(&name))
         {
             return Err(Errno::Stale.into());
         }
-        self.insert_base(ino, dir, name.clone(), entry);
+        let listing = body.listing.clone().ok_or(Errno::Stale)?;
+        let entry = find_entry(&listing, name.as_str()).ok_or(Errno::Stale)?;
+        self.insert_base(ino, dir, name, &entry);
         Ok(())
     }
 
-    /// Reads the tree of the directory `ino` if it isn't yet, and numbers its entries if
-    /// they aren't yet.
+    /// Reads the tree of the directory `ino` if it isn't yet, and the tree its block
+    /// numbers, and numbers its entries if they aren't yet.
     pub(crate) fn load_dir(&mut self, ino: u64) -> Result<(), Stop> {
         let body = self.dir(ino)?;
-        let listing = match (&body.listing, body.original) {
-            (Some(listing), _) => Arc::clone(listing),
-            (None, None) => Arc::from(Vec::new()),
-            (None, Some(tree)) => self.trees.get(&tree).cloned().ok_or(Stop::Tree(tree))?,
+        let listing = match (&body.listing, &body.pending, body.original) {
+            (Some(listing), _, _) => Arc::clone(listing),
+            (None, Some((old, changes)), _) => patched(old, changes),
+            (None, None, None) => Arc::from(Vec::new()),
+            (None, None, Some(tree)) => self.trees.get(&tree).cloned().ok_or(Stop::Tree(tree))?,
+        };
+        let numbered = match self.numbering.get(&ino) {
+            Some(tree) if body.numbered.is_none() => {
+                Some(self.trees.get(tree).cloned().ok_or(Stop::Tree(*tree))?)
+            }
+            _ => None,
         };
         let len = listing.len() as u64;
-        self.dir_mut(ino)?.listing = Some(listing);
+        let body = self.dir_mut(ino)?;
+        body.listing = Some(listing);
+        body.pending = None;
+        if numbered.is_some() {
+            body.numbered = numbered;
+        }
         if len > 0 && !self.dir_first.contains_key(&ino) {
             let first = self.alloc(len);
             self.dir_first.insert(ino, first);
             self.blocks.insert(first, ino);
-            self.ops.push(StateOp::Block { dir: ino, first });
+            self.ops.push(StateOp::Block {
+                dir: ino,
+                first,
+                tree: None,
+            });
         }
         Ok(())
     }
@@ -384,11 +579,8 @@ impl<F: urd_env::File> State<F> {
         if let Some(slot) = body.deltas.as_ref().and_then(|deltas| deltas.get(name)) {
             return *slot;
         }
-        let listing = body.listing.as_ref()?;
-        let index = listing
-            .binary_search_by(|(entry, _)| entry.as_str().cmp(name))
-            .ok()?;
-        Some(self.dir_first.get(&dir)? + index as u64)
+        body.listed(name).ok()??;
+        self.listed_number(dir, name).ok()
     }
 
     /// The inode of the entry `name` of `dir`, by its exact name, put in memory.
@@ -402,7 +594,7 @@ impl<F: urd_env::File> State<F> {
         let Ok(index) = listing.binary_search_by(|(entry, _)| entry.as_str().cmp(name)) else {
             return Ok(None);
         };
-        let ino = self.dir_first.get(&dir).ok_or(Errno::Stale)? + index as u64;
+        let ino = self.listed_number(dir, name)?;
         if !self.nodes.contains_key(&ino) {
             let (name, entry) = &listing[index];
             self.insert_base(ino, dir, name.clone(), entry);
@@ -451,13 +643,13 @@ impl<F: urd_env::File> State<F> {
         self.load_dir(dir)?;
         let body = self.dir(dir)?;
         let listing = body.listing.clone().ok_or(Errno::Stale)?;
-        let first = self.dir_first.get(&dir).copied().unwrap_or(0);
         let mut entries: Vec<(Name, u64, Kind)> = Vec::with_capacity(listing.len());
         let empty = BTreeMap::new();
         let deltas = body.deltas.as_ref().unwrap_or(&empty);
-        for (index, (name, entry)) in listing.iter().enumerate() {
+        for (name, entry) in listing.iter() {
             if !deltas.contains_key(name) {
-                entries.push((name.clone(), first + index as u64, base_kind(entry)));
+                let number = self.listed_number(dir, name.as_str())?;
+                entries.push((name.clone(), number, base_kind(entry)));
             }
         }
         for (name, slot) in deltas {
@@ -548,7 +740,7 @@ impl<F: urd_env::File> State<F> {
         if let Body::File(file) = &mut node.body {
             file.dirty = false;
         }
-        let record = node.record();
+        let record = node.record(ino);
         self.ops.push(StateOp::Node(ino, record));
         Ok(())
     }
@@ -618,11 +810,7 @@ impl<F: urd_env::File> State<F> {
     /// Takes the entry `name` of the owned directory `dir`, the inode `ino`, out of it.
     pub(crate) fn detach(&mut self, dir: u64, name: &Name, ino: u64) -> Result<(), Stop> {
         let body = self.dir_mut(dir)?;
-        let listed = body.listing.as_ref().is_some_and(|listing| {
-            listing
-                .binary_search_by(|(entry, _)| entry.as_str().cmp(name.as_str()))
-                .is_ok()
-        });
+        let listed = matches!(body.listed(name.as_str()), Ok(Some(_)));
         body.fold = None;
         let deltas = body.deltas.get_or_insert_default();
         if listed {
@@ -690,19 +878,33 @@ impl<F: urd_env::File> State<F> {
             body.listing = Some(Arc::from(Vec::new()));
             body.original = None;
             body.fold = None;
+            body.numbered = None;
+            body.pending = None;
         }
         if was_changed {
             self.clean += 1;
             ops.push(StateOp::RemoveNode(ino));
         }
-        if let Some(first) = self.dir_first.remove(&ino) {
-            self.blocks.remove(&first);
-            ops.push(StateOp::RemoveBlock(ino));
-        }
+        self.forget_block(ino, &mut ops);
         self.ops.extend(ops);
         self.log(JournalKind::Removed, path);
         self.maybe_drop(ino, overlay);
         Ok(())
+    }
+
+    /// Forgets the block of the directory `ino`, gone, and its pins.
+    pub(crate) fn forget_block(&mut self, ino: u64, ops: &mut Vec<StateOp>) {
+        if let Some(first) = self.dir_first.remove(&ino) {
+            self.blocks.remove(&first);
+            ops.push(StateOp::RemoveBlock(ino));
+        }
+        self.numbering.remove(&ino);
+        for (name, pin) in self.pins.remove(&ino).unwrap_or_default() {
+            if let Some(number) = pin.ino {
+                self.pinned.remove(&number);
+            }
+            ops.push(StateOp::RemovePin { dir: ino, name });
+        }
     }
 
     /// Adds a change at `path` to the journal, and to the group.
@@ -743,12 +945,12 @@ impl<F: urd_env::File> State<F> {
         }
         if node.parent == 0 {
             if let Body::File(FileBody {
-                content: Content::Overlay { .. },
+                content: Content::Overlay { key, .. },
                 ..
             }) = node.body
             {
                 // Its record is gone already: the file goes once that is durable.
-                let _ = overlay.remove_file(ino);
+                let _ = overlay.remove_file(key);
             }
             return;
         }

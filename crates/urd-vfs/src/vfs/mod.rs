@@ -1,6 +1,7 @@
 //! The core: [`Vfs`], a workspace over a base, an overlay and a content cache.
 
 mod load;
+mod moves;
 mod ops;
 mod state;
 mod walk;
@@ -35,6 +36,11 @@ pub struct Options {
     pub journal_limit: usize,
     /// The most trees kept in memory that no directory in memory holds. 4,096 by default.
     pub max_trees: usize,
+    /// The largest file, in bytes, that a move of the base merges line by line: a file
+    /// changed on both sides with a side larger than this is a conflict, and the workspace
+    /// keeps its own. The line diff costs about `n × √n` on a file built against it. 8 MiB
+    /// by default.
+    pub max_merge_bytes: u64,
 }
 
 impl Default for Options {
@@ -44,6 +50,7 @@ impl Default for Options {
             max_clean_nodes: 1 << 20,
             journal_limit: 1 << 16,
             max_trees: 4096,
+            max_merge_bytes: 8 << 20,
         }
     }
 }
@@ -120,6 +127,11 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             state: Mutex::new(state),
             status: tokio::sync::Mutex::new(None),
         })
+    }
+
+    /// The base the workspace shows, changed by its overlay.
+    pub fn base(&self) -> TreeId {
+        self.lock().base
     }
 
     /// The overlay.
@@ -379,7 +391,10 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                 state.invalidations.push(Invalidation::Inode { ino });
                 let node = state.node_mut(ino)?;
                 if let Body::File(file) = &mut node.body {
-                    if let Content::Overlay { file: handle, size } = &mut file.content {
+                    if let Content::Overlay {
+                        file: handle, size, ..
+                    } = &mut file.content
+                    {
                         *size = urd_env::File::len(handle.as_ref())
                             .map_err(|error| Errno::of_io(&error))?;
                     }

@@ -8,7 +8,13 @@
 //! its bound, and reopenings of the workspace from its overlay.
 //!
 //! The base is generated too: files, executables, links and directories over a few names,
-//! so that operations meet the base's entries as often as their own.
+//! so that operations meet the base's entries as often as their own; and so are a few other
+//! bases made from it by small edits (an entry put, removed, a line of a file changed), to
+//! which the workspace moves now and then. The model merges as the core must: the same rules
+//! on its own trees, the same line merge. The test also plays the kernel's caches: what it
+//! looked up, the attributes and contents it got and the listings it read since the last
+//! change it made; after a move, every one of them that changed must be named to
+//! invalidate, and none that didn't.
 //!
 //! A fixed run of cases is part of the normal tests; `URD_VFS_MODEL_CASES` runs more (and
 //! `URD_VFS_MODEL_OPS` makes each longer).
@@ -31,11 +37,12 @@ use proptest::prelude::*;
 use proptest::sample::select;
 use support::{BaseItem, MemVfs, Place, build_base, runtime};
 use urd_types::changeset::FileKind;
-use urd_types::id::ContentId;
+use urd_types::id::{ContentId, TreeId};
 use urd_types::path::RepoPath;
 use urd_vfs::{
-    Attr, Change, DirEntry, Errno, FileInfo, JournalKind, JournalToken, Kind, MemSource, OpenFlags,
-    Options, ROOT, RenameFlags, RequestFs, SetAttr, TimeSet,
+    Attr, Change, Conflict, ConflictKind, DirEntry, Errno, FileInfo, Invalidation, JournalKind,
+    JournalToken, Kind, MemSource, MoveLabels, OpenFlags, Options, ROOT, RenameFlags, RequestFs,
+    SetAttr, TimeSet,
 };
 
 // ----- the model -----
@@ -330,6 +337,8 @@ enum Op {
     Since(usize),
     Status,
     Reopen,
+    /// A move of the base to one of the other bases (0 is the first).
+    Move(usize),
 }
 
 fn name(ci: bool) -> impl Strategy<Value = String> {
@@ -354,11 +363,30 @@ fn offset() -> impl Strategy<Value = u64> {
     prop_oneof![8 => 0..48_u64, 1 => 65_500..65_600_u64]
 }
 
+/// A line of text.
+fn line() -> impl Strategy<Value = Vec<u8>> {
+    select(vec!["one\n", "two\n", "three\n", "x\n", "y\n", "z"])
+        .prop_map(|line| line.as_bytes().to_vec())
+}
+
+/// Lines of text.
+fn text(lines: std::ops::Range<usize>) -> impl Strategy<Value = Vec<u8>> {
+    vec(line(), lines).prop_map(|lines| lines.concat())
+}
+
+/// What a write writes: bytes, or lines.
+fn written() -> impl Strategy<Value = Vec<u8>> {
+    prop_oneof![3 => vec(any::<u8>(), 1..24), 2 => text(1..3)]
+}
+
 fn op(ci: bool) -> impl Strategy<Value = Op> {
+    // A move may bring a name that differs from one of the workspace's only by case: the
+    // core doesn't look for those, so the variant ignoring case doesn't move.
     prop_oneof![
+        2 => (0..4_usize).prop_map(move |k| if ci { Op::Status } else { Op::Move(k) }),
         4 => (path(ci), perm(), any::<bool>(), any::<bool>()).prop_map(|(path, perm, exclusive, truncate)| Op::Create { path, perm, exclusive, truncate }),
         4 => (path(ci), any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()).prop_map(|(path, read, write, truncate, append)| Op::Open { path, read: read || !write, write, truncate, append }),
-        6 => (0..8_usize, offset(), vec(any::<u8>(), 1..24)).prop_map(|(h, offset, data)| Op::Write { h, offset, data }),
+        6 => (0..8_usize, offset(), written()).prop_map(|(h, offset, data)| Op::Write { h, offset, data }),
         3 => (0..8_usize, offset(), 0..64_u32).prop_map(|(h, offset, size)| Op::Read { h, offset, size }),
         2 => (path(ci), 0..40_u64).prop_map(|(path, size)| Op::Truncate { path, size }),
         1 => (path(ci), perm()).prop_map(|(path, perm)| Op::Chmod { path, perm }),
@@ -383,8 +411,9 @@ fn op(ci: bool) -> impl Strategy<Value = Op> {
 }
 
 fn base_item() -> impl Strategy<Value = BaseItem> {
+    let data = prop_oneof![vec(any::<u8>(), 0..40), text(0..6)];
     prop_oneof![
-        4 => (any::<bool>(), vec(any::<u8>(), 0..40)).prop_map(|(exec, data)| BaseItem::File { exec, data }),
+        4 => (any::<bool>(), data).prop_map(|(exec, data)| BaseItem::File { exec, data }),
         1 => path(false).prop_map(|target| BaseItem::Link(target.into_bytes())),
         2 => Just(BaseItem::Dir),
     ]
@@ -394,13 +423,118 @@ fn base_items() -> impl Strategy<Value = Vec<(String, BaseItem)>> {
     vec((path(false), base_item()), 0..12)
 }
 
+/// A small edit that makes another base from one.
+#[derive(Clone, Debug)]
+enum Edit {
+    Put(String, BaseItem),
+    Remove(String),
+    /// Puts `line` in place of the line `index` (of the lines it has) of the file `file`
+    /// (of the files the base has).
+    Line {
+        file: usize,
+        index: usize,
+        line: Vec<u8>,
+    },
+}
+
+fn edit() -> impl Strategy<Value = Edit> {
+    prop_oneof![
+        2 => (path(false), base_item()).prop_map(|(path, item)| Edit::Put(path, item)),
+        1 => path(false).prop_map(Edit::Remove),
+        4 => (0..12_usize, 0..8_usize, line()).prop_map(|(file, index, line)| Edit::Line { file, index, line }),
+    ]
+}
+
+/// The edits of the other bases.
+fn targets() -> impl Strategy<Value = Vec<Vec<Edit>>> {
+    vec(vec(edit(), 1..6), 1..=3)
+}
+
+/// The items of `base` changed by `edits`.
+fn edited(base: &BTreeMap<String, BaseItem>, edits: &[Edit]) -> Vec<(String, BaseItem)> {
+    let mut items = base.clone();
+    for edit in edits {
+        match edit {
+            Edit::Put(path, item) => {
+                items.insert(path.clone(), item.clone());
+            }
+            Edit::Remove(path) => {
+                let below = format!("{path}/");
+                items.retain(|at, _| at != path && !at.starts_with(&below));
+            }
+            Edit::Line { file, index, line } => {
+                let files: Vec<String> = items
+                    .iter()
+                    .filter(|(_, item)| matches!(item, BaseItem::File { .. }))
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                if files.is_empty() {
+                    continue;
+                }
+                let path = &files[file % files.len()];
+                let Some(BaseItem::File { data, .. }) = items.get_mut(path) else {
+                    continue;
+                };
+                let mut lines: Vec<Vec<u8>> = data
+                    .split_inclusive(|&byte| byte == b'\n')
+                    .map(<[u8]>::to_vec)
+                    .collect();
+                if lines.is_empty() {
+                    lines.push(line.clone());
+                } else {
+                    let at = index % lines.len();
+                    lines[at].clone_from(line);
+                }
+                *data = lines.concat();
+            }
+        }
+    }
+    items.into_iter().collect()
+}
+
 // ----- the harness: the kernel -----
+
+/// What the kernel holds in its caches: the answers it got since the last change it made.
+#[derive(Default)]
+struct KernelCache {
+    /// Lookups: the number found, or none.
+    entries: BTreeMap<(u64, String), Option<u64>>,
+    attrs: BTreeMap<u64, Attr>,
+    /// Contents read: the pages of a file the kernel holds, and its size, modelled as the
+    /// whole of it.
+    reads: BTreeMap<u64, Vec<u8>>,
+    links: BTreeMap<u64, Vec<u8>>,
+    listings: BTreeMap<u64, BTreeMap<String, (u64, Kind)>>,
+}
+
+impl KernelCache {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// What a move changed, for the journal's answers after it.
+#[derive(Clone, Debug)]
+struct MoveMark {
+    /// The paths where the two bases differ.
+    region: BTreeSet<String>,
+    /// The paths whose file, or whose change against the base, the move changed.
+    changed: BTreeSet<String>,
+}
 
 struct Harness {
     place: Place,
     vfs: Option<MemVfs>,
     model: Model,
     base_files: BTreeMap<String, FileInfo>,
+    /// The items of the base the workspace is on.
+    base: BTreeMap<String, BaseItem>,
+    /// The bases it may move to: the first, then the others.
+    targets: Vec<(TreeId, BTreeMap<String, BaseItem>)>,
+    max_merge: u64,
+    kernel: KernelCache,
+    /// The moves made, which the model's journal names by their index.
+    moves: Vec<MoveMark>,
     /// The handles: the core's (inode, handle), the model's.
     handles: Vec<(u64, u64, MHandle)>,
     /// The lookups the core gave, by inode.
@@ -440,6 +574,10 @@ impl Harness {
             match (found, expected) {
                 (Ok(entry), Ok((real, id))) => {
                     *self.lookups.entry(entry.attr.ino).or_default() += 1;
+                    self.kernel
+                        .entries
+                        .insert((ino, name.to_owned()), Some(entry.attr.ino));
+                    self.kernel.attrs.insert(entry.attr.ino, entry.attr);
                     at = join(&at, &real);
                     self.check_number(&at, entry.attr.ino);
                     self.check_attr(&entry.attr, id);
@@ -448,6 +586,9 @@ impl Harness {
                 }
                 (Err(e), Err(m)) => {
                     same(&format!("lookup {path}"), &e, &m, &self.log);
+                    if e == Errno::NoEnt {
+                        self.kernel.entries.insert((ino, name.to_owned()), None);
+                    }
                     return Err(e);
                 }
                 (found, expected) => panic!(
@@ -523,6 +664,33 @@ impl Harness {
 
     async fn run(&mut self, op: &Op) {
         self.log.push(format!("{op:?}"));
+        self.run_op(op).await;
+        let changes = match op {
+            Op::Open {
+                write, truncate, ..
+            } => *write || *truncate,
+            Op::Create { .. }
+            | Op::Write { .. }
+            | Op::Truncate { .. }
+            | Op::Chmod { .. }
+            | Op::Touch { .. }
+            | Op::Rename { .. }
+            | Op::Unlink(_)
+            | Op::Mkdir(..)
+            | Op::Rmdir(_)
+            | Op::Symlink(..)
+            | Op::Forget
+            | Op::Reopen => true,
+            _ => false,
+        };
+        if changes {
+            // The kernel made the change, and keeps its caches right by itself: the model
+            // of them starts again.
+            self.kernel.clear();
+        }
+    }
+
+    async fn run_op(&mut self, op: &Op) {
         match op {
             Op::Create {
                 path,
@@ -639,6 +807,9 @@ impl Harness {
                     let MNode::File { data, .. } = &self.model.nodes[&handle.node] else {
                         panic!("a handle on a file")
                     };
+                    if core.is_ok() {
+                        self.kernel.reads.insert(ino, data.clone());
+                    }
                     let start = usize::try_from(*offset).unwrap().min(data.len());
                     let end = (start + *size as usize).min(data.len());
                     Ok(data[start..end].to_vec())
@@ -762,6 +933,9 @@ impl Harness {
                     return;
                 };
                 let core = self.vfs().readlink(ino).await;
+                if let Ok(target) = &core {
+                    self.kernel.links.insert(ino, target.clone());
+                }
                 let model = match &self.model.nodes[&node] {
                     MNode::Link { target, .. } => Ok(target.clone()),
                     _ => Err(Errno::Inval),
@@ -779,6 +953,7 @@ impl Harness {
                     return;
                 };
                 let attr = self.vfs().getattr(ino).await.unwrap();
+                self.kernel.attrs.insert(ino, attr);
                 self.check_attr(&attr, node);
             }
             Op::Release(h) => {
@@ -812,9 +987,16 @@ impl Harness {
                 let (token, mark) = self.tokens[t % self.tokens.len()];
                 let since = self.vfs().since(token);
                 assert!(since.complete, "since {token}: not complete");
+                let notified: BTreeSet<String> = since
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind == JournalKind::Notified)
+                    .map(|entry| entry.path.as_str().to_owned())
+                    .collect();
                 let core: BTreeSet<(String, String)> = since
                     .entries
                     .iter()
+                    .filter(|entry| entry.kind != JournalKind::Notified)
                     .flat_map(|entry| {
                         let kind = match &entry.kind {
                             JournalKind::Created => "created",
@@ -830,10 +1012,40 @@ impl Harness {
                         named
                     })
                     .collect();
-                let model: BTreeSet<(String, String)> =
-                    self.model.journal[mark..].iter().cloned().collect();
+                let model: BTreeSet<(String, String)> = self.model.journal[mark..]
+                    .iter()
+                    .filter(|(kind, _)| kind != "moved")
+                    .cloned()
+                    .collect();
                 same(&format!("since {token}"), &core, &model, &self.log);
-                let touched: Vec<String> = model.iter().map(|(_, path)| path.clone()).collect();
+                // A move's entries: each in what the two bases changed, and every path
+                // whose file or change the move changed at or below one.
+                let marks: Vec<&MoveMark> = self.model.journal[mark..]
+                    .iter()
+                    .filter(|(kind, _)| kind == "moved")
+                    .map(|(_, index)| &self.moves[index.parse::<usize>().unwrap()])
+                    .collect();
+                for path in &notified {
+                    assert!(
+                        marks.iter().any(|mark| mark.region.contains(path)),
+                        "since {token}: {path} is named, and no move changed it, after:\n{}",
+                        self.log.join("\n")
+                    );
+                }
+                for mark in &marks {
+                    for path in &mark.changed {
+                        assert!(
+                            notified.iter().any(|named| covers(named, path)),
+                            "since {token}: a move changed {path}, and the journal doesn't say, after:\n{}",
+                            self.log.join("\n")
+                        );
+                    }
+                }
+                let touched: Vec<String> = model
+                    .iter()
+                    .map(|(_, path)| path.clone())
+                    .chain(notified.iter().cloned())
+                    .collect();
                 let status = self.vfs().status_since(token).await.unwrap();
                 assert!(status.complete);
                 let expected: Vec<Change> = diff(&self.base_files, &self.model.files())
@@ -856,6 +1068,10 @@ impl Harness {
                 self.handles.clear();
                 self.lookups.clear();
                 // The model's handles are gone with the core's: their files too, if unlinked.
+            }
+            Op::Move(target) => {
+                let target = target % self.targets.len();
+                self.move_to(target).await;
             }
         }
     }
@@ -1161,6 +1377,13 @@ impl Harness {
             .map(|(name, kind, _, _)| (name.clone(), *kind))
             .collect();
         same(&format!("readdir {path}"), &names, &expected, &self.log);
+        self.kernel.listings.insert(
+            ino,
+            listed
+                .iter()
+                .map(|(name, kind, number, _)| (name.clone(), (*number, *kind)))
+                .collect(),
+        );
         assert_eq!(
             listed.len(),
             names.len(),
@@ -1172,6 +1395,10 @@ impl Harness {
             if plus {
                 let attr = attr.expect("a listing with attributes");
                 *self.lookups.entry(entry_ino).or_default() += 1;
+                self.kernel.attrs.insert(entry_ino, attr);
+                self.kernel
+                    .entries
+                    .insert((ino, name.clone()), Some(entry_ino));
                 let (_, id) = self.model.lookup(node, &name).unwrap();
                 self.check_attr(&attr, id);
             } else {
@@ -1254,6 +1481,695 @@ impl Harness {
     }
 }
 
+// ----- moves of the base -----
+
+/// A side's file at a path: its kind, and its bytes (a link's target).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MFile {
+    kind: FileKind,
+    data: Vec<u8>,
+}
+
+impl MFile {
+    fn info(&self) -> FileInfo {
+        info(self.kind, &self.data)
+    }
+
+    fn is_link(&self) -> bool {
+        self.kind == FileKind::Symlink
+    }
+}
+
+/// What a base holds at `path`: its file, and whether it is a directory.
+fn base_side(items: &BTreeMap<String, BaseItem>, path: &str) -> (Option<MFile>, bool) {
+    match items.get(path) {
+        Some(BaseItem::File { exec, data }) => (
+            Some(MFile {
+                kind: if *exec {
+                    FileKind::Executable
+                } else {
+                    FileKind::Regular
+                },
+                data: data.clone(),
+            }),
+            false,
+        ),
+        Some(BaseItem::Link(target)) => (
+            Some(MFile {
+                kind: FileKind::Symlink,
+                data: target.clone(),
+            }),
+            false,
+        ),
+        Some(BaseItem::Dir) => (None, true),
+        None => (None, false),
+    }
+}
+
+/// The names right below the directory `dir` of a base.
+fn children(items: &BTreeMap<String, BaseItem>, dir: &str) -> BTreeSet<String> {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    items
+        .range(prefix.clone()..)
+        .take_while(|(path, _)| path.starts_with(&prefix))
+        .filter_map(|(path, _)| {
+            let rest = &path[prefix.len()..];
+            (!rest.is_empty() && !rest.contains('/')).then(|| rest.to_owned())
+        })
+        .collect()
+}
+
+/// The items of a base at `path` and below.
+fn subtree(items: &BTreeMap<String, BaseItem>, path: &str) -> Vec<(String, BaseItem)> {
+    let below = format!("{path}/");
+    items
+        .iter()
+        .filter(|(at, _)| *at == path || at.starts_with(&below))
+        .map(|(at, item)| (at.clone(), item.clone()))
+        .collect()
+}
+
+/// Whether `named`, a path the journal names, stands for `path`: it, or a directory above.
+fn covers(named: &str, path: &str) -> bool {
+    named == path || path.starts_with(&format!("{named}/"))
+}
+
+/// What a merge gives for the file part of a name.
+enum FileOut {
+    /// The workspace's, whatever it is (maybe none).
+    Local,
+    /// None.
+    Absent,
+    /// This file.
+    New(MFile),
+}
+
+/// What the model's merge reports.
+#[derive(Default)]
+struct MergeOut {
+    conflicts: Vec<Conflict>,
+    merged: Vec<String>,
+}
+
+fn conflict(
+    path: &str,
+    kind: ConflictKind,
+    base: Option<&MFile>,
+    local: Option<&MFile>,
+    other: Option<&MFile>,
+) -> Conflict {
+    Conflict {
+        path: RepoPath::new(path.to_owned()).unwrap(),
+        kind,
+        base: base.map(MFile::info),
+        local: local.map(MFile::info),
+        other: other.map(MFile::info),
+    }
+}
+
+impl Model {
+    /// The file the node `id` is, if it is a file or a link.
+    fn file_of(&self, id: u64) -> Option<MFile> {
+        match &self.nodes[&id] {
+            MNode::File { data, perm, .. } => Some(MFile {
+                kind: if perm & 0o100 == 0 {
+                    FileKind::Regular
+                } else {
+                    FileKind::Executable
+                },
+                data: data.clone(),
+            }),
+            MNode::Link { target, .. } => Some(MFile {
+                kind: FileKind::Symlink,
+                data: target.clone(),
+            }),
+            MNode::Dir { .. } => None,
+        }
+    }
+
+    /// The node of every path of the tree.
+    fn paths(&self) -> BTreeMap<String, u64> {
+        let mut paths = BTreeMap::new();
+        let mut stack = vec![(MROOT, String::new())];
+        while let Some((dir, path)) = stack.pop() {
+            for (name, id) in self.entries(dir).unwrap().values() {
+                let child = join(&path, name);
+                paths.insert(child.clone(), *id);
+                if matches!(self.nodes[id], MNode::Dir { .. }) {
+                    stack.push((*id, child));
+                }
+            }
+        }
+        paths
+    }
+
+    fn new_file(&mut self, dir: u64, name: &str, file: &MFile) {
+        let node = match file.kind {
+            FileKind::Symlink => MNode::Link {
+                target: file.data.clone(),
+                mtime: None,
+            },
+            kind => MNode::File {
+                data: file.data.clone(),
+                perm: if kind == FileKind::Executable {
+                    0o755
+                } else {
+                    0o644
+                },
+                mtime: None,
+            },
+        };
+        self.insert(dir, name, node);
+    }
+
+    /// Puts the base's directory at `path` as `name` of `dir`, with everything below it.
+    fn new_dir(&mut self, dir: u64, name: &str, items: &BTreeMap<String, BaseItem>, path: &str) {
+        let node = MNode::Dir {
+            entries: BTreeMap::new(),
+            perm: 0o755,
+            mtime: None,
+        };
+        let id = self.insert(dir, name, node);
+        for child in children(items, path) {
+            let at = join(path, &child);
+            match base_side(items, &at) {
+                (Some(file), _) => self.new_file(id, &child, &file),
+                (None, true) => self.new_dir(id, &child, items, &at),
+                (None, false) => {}
+            }
+        }
+    }
+}
+
+impl Harness {
+    /// The model's merge of the directory `dir` at `path`: base `a`, the workspace, other
+    /// `b`, each side's directory there or none.
+    #[allow(clippy::too_many_arguments, reason = "the three sides of a merge")]
+    fn merge_dir(
+        &mut self,
+        dir: u64,
+        path: &str,
+        a_dir: bool,
+        b_dir: bool,
+        a: &BTreeMap<String, BaseItem>,
+        b: &BTreeMap<String, BaseItem>,
+        out: &mut MergeOut,
+    ) {
+        let mut names = BTreeSet::new();
+        if a_dir {
+            names.extend(children(a, path));
+        }
+        if b_dir {
+            names.extend(children(b, path));
+        }
+        for name in names {
+            let at = join(path, &name);
+            let (af, ad) = if a_dir {
+                base_side(a, &at)
+            } else {
+                (None, false)
+            };
+            let (bf, bd) = if b_dir {
+                base_side(b, &at)
+            } else {
+                (None, false)
+            };
+            let a_below = if a_dir { subtree(a, &at) } else { Vec::new() };
+            let b_below = if b_dir { subtree(b, &at) } else { Vec::new() };
+            if a_below == b_below {
+                continue;
+            }
+            self.merge_name(dir, &name, &at, (af, ad), (bf, bd), a, b, out);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "the three sides of a merge")]
+    fn merge_name(
+        &mut self,
+        dir: u64,
+        name: &str,
+        at: &str,
+        (af, ad): (Option<MFile>, bool),
+        (bf, bd): (Option<MFile>, bool),
+        a: &BTreeMap<String, BaseItem>,
+        b: &BTreeMap<String, BaseItem>,
+        out: &mut MergeOut,
+    ) {
+        let local = self.model.lookup(dir, name).ok().map(|(_, id)| id);
+        let (wf, wd) = match local {
+            Some(id) if matches!(self.model.nodes[&id], MNode::Dir { .. }) => (None, Some(id)),
+            Some(id) => (self.model.file_of(id), None),
+            None => (None, None),
+        };
+        let (mut file_out, mut clash) =
+            self.file_part(at, af.as_ref(), wf.as_ref(), bf.as_ref(), out);
+        // The directory part.
+        let mut dir_kept = false;
+        let mut dir_new = false;
+        if let Some(id) = wd {
+            self.merge_dir(id, at, ad, bd, a, b, out);
+            let empty =
+                matches!(&self.model.nodes[&id], MNode::Dir { entries, .. } if entries.is_empty());
+            if ad && !bd && empty {
+                self.model.remove_entry(dir, name);
+            } else {
+                dir_kept = true;
+            }
+        } else if bd && !ad {
+            dir_new = true;
+        } else if ad && bd {
+            // Removed here, changed there: each file the other side changed or made.
+            let before: BTreeMap<String, BaseItem> = subtree(a, at).into_iter().collect();
+            for (path, item) in subtree(b, at) {
+                if matches!(item, BaseItem::Dir) || before.get(&path) == Some(&item) {
+                    continue;
+                }
+                let (base, _) = base_side(a, &path);
+                let (other, _) = base_side(b, &path);
+                out.conflicts.push(conflict(
+                    &path,
+                    ConflictKind::RemovedLocally,
+                    base.as_ref(),
+                    None,
+                    other.as_ref(),
+                ));
+            }
+        }
+        let file_there = match &file_out {
+            FileOut::Local => wf.is_some(),
+            FileOut::Absent => false,
+            FileOut::New(_) => true,
+        };
+        if file_there && (dir_kept || dir_new) {
+            if wf.is_some() {
+                dir_new = false;
+                clash = Some(conflict(
+                    at,
+                    ConflictKind::LocalFileOtherDir,
+                    af.as_ref(),
+                    wf.as_ref(),
+                    None,
+                ));
+            } else {
+                file_out = FileOut::Local;
+                clash = Some(conflict(
+                    at,
+                    ConflictKind::LocalDirOtherFile,
+                    af.as_ref(),
+                    None,
+                    bf.as_ref(),
+                ));
+            }
+        }
+        out.conflicts.extend(clash);
+        let target = match file_out {
+            FileOut::Local => wf.clone(),
+            FileOut::Absent => None,
+            FileOut::New(file) => Some(file),
+        };
+        if target != wf {
+            match (&wf, target) {
+                (Some(_), None) => self.model.remove_entry(dir, name),
+                (Some(old), Some(new)) if old.is_link() == new.is_link() => {
+                    let id = local.unwrap();
+                    match self.model.nodes.get_mut(&id).unwrap() {
+                        MNode::File { data, perm, mtime } => {
+                            if *data != new.data {
+                                *mtime = None;
+                            }
+                            data.clone_from(&new.data);
+                            if old.kind != new.kind {
+                                if new.kind == FileKind::Executable {
+                                    *perm |= 0o111;
+                                } else {
+                                    *perm &= !0o111;
+                                }
+                            }
+                        }
+                        MNode::Link { target, mtime } => {
+                            *mtime = None;
+                            target.clone_from(&new.data);
+                        }
+                        MNode::Dir { .. } => unreachable!(),
+                    }
+                }
+                (old, Some(new)) => {
+                    if old.is_some() {
+                        self.model.remove_entry(dir, name);
+                    }
+                    self.model.new_file(dir, name, &new);
+                }
+                (None, None) => {}
+            }
+        }
+        if dir_new {
+            self.model.new_dir(dir, name, b, at);
+        }
+    }
+
+    /// The model's merge of the file part of a name: what it gives, and its conflict.
+    fn file_part(
+        &self,
+        at: &str,
+        af: Option<&MFile>,
+        wf: Option<&MFile>,
+        bf: Option<&MFile>,
+        out: &mut MergeOut,
+    ) -> (FileOut, Option<Conflict>) {
+        if wf == af {
+            return match bf {
+                Some(file) => (FileOut::New(file.clone()), None),
+                None => (FileOut::Absent, None),
+            };
+        }
+        if bf == af || wf == bf {
+            return (FileOut::Local, None);
+        }
+        let clash = |kind| Some(conflict(at, kind, af, wf, bf));
+        let (Some(w), Some(o)) = (wf, bf) else {
+            let kind = if wf.is_none() {
+                ConflictKind::RemovedLocally
+            } else {
+                ConflictKind::RemovedInOther
+            };
+            return (FileOut::Local, clash(kind));
+        };
+        if w.is_link() || o.is_link() || af.is_some_and(MFile::is_link) {
+            return (FileOut::Local, clash(ConflictKind::Link));
+        }
+        let ka = af.map(|file| file.kind);
+        let kind = if Some(w.kind) == ka {
+            o.kind
+        } else if Some(o.kind) == ka || w.kind == o.kind {
+            w.kind
+        } else {
+            return (FileOut::Local, clash(ConflictKind::Kind));
+        };
+        let ca = af.map(|file| &file.data);
+        let (data, conflicted) = if Some(&w.data) == ca {
+            (o.data.clone(), None)
+        } else if Some(&o.data) == ca || w.data == o.data {
+            (w.data.clone(), None)
+        } else {
+            let base: &[u8] = ca.map_or(&[], Vec::as_slice);
+            if [base.len(), w.data.len(), o.data.len()]
+                .iter()
+                .any(|len| *len as u64 > self.max_merge)
+            {
+                return (FileOut::Local, clash(ConflictKind::TooLarge));
+            }
+            match urd_text::merge(base, &w.data, &o.data) {
+                Err(urd_text::TextError::NotText) => {
+                    return (FileOut::Local, clash(ConflictKind::Binary));
+                }
+                Err(_) => return (FileOut::Local, clash(ConflictKind::TooLarge)),
+                Ok(merge) => {
+                    if let Some(content) = merge.content() {
+                        out.merged.push(at.to_owned());
+                        (content, None)
+                    } else {
+                        let labels = MoveLabels::default();
+                        let rendered = merge
+                            .render(&urd_text::Labels {
+                                left: &labels.local,
+                                base: &labels.base,
+                                right: &labels.other,
+                            })
+                            .unwrap();
+                        (rendered, clash(ConflictKind::Markers))
+                    }
+                }
+            }
+        };
+        (FileOut::New(MFile { kind, data }), conflicted)
+    }
+
+    /// Moves the base to the target `target`, in the core and in the model, and checks what
+    /// each says.
+    async fn move_to(&mut self, target: usize) {
+        let (tree, items) = self.targets[target].clone();
+        let before_files = self.model.files();
+        let before_status = diff(&self.base_files, &before_files);
+        let before_paths = self.model.paths();
+        let a = self.base.clone();
+        let mut out = MergeOut::default();
+        self.merge_dir(MROOT, "", true, true, &a, &items, &mut out);
+
+        let report = self
+            .vfs()
+            .move_base(tree, &MoveLabels::default())
+            .await
+            .unwrap();
+        out.conflicts.sort_by(|x, y| {
+            (x.path.as_str(), format!("{:?}", x.kind))
+                .cmp(&(y.path.as_str(), format!("{:?}", y.kind)))
+        });
+        out.merged.sort();
+        same(
+            "the conflicts of the move",
+            &report.conflicts,
+            &out.conflicts,
+            &self.log,
+        );
+        let merged: Vec<String> = report
+            .merged
+            .iter()
+            .map(|path| path.as_str().to_owned())
+            .collect();
+        same("the files merged", &merged, &out.merged, &self.log);
+        same("the base moved to", &self.vfs().base(), &tree, &self.log);
+
+        self.base = items.clone();
+        self.base_files = Model::new(&items, false).files();
+        self.place.base = tree;
+        // A path keeps its number while its node lives.
+        let after_paths = self.model.paths();
+        let gone: Vec<String> = self
+            .known
+            .keys()
+            .filter(|path| before_paths.get(*path) != after_paths.get(*path))
+            .cloned()
+            .collect();
+        for path in gone {
+            self.known.remove(&path);
+        }
+        // What the journal must say.
+        let after_files = self.model.files();
+        // The move shows its time on what it changed, and on the directories above: the
+        // model no longer knows those times.
+        let mut timed = BTreeSet::new();
+        for path in before_paths.keys().chain(after_paths.keys()) {
+            if before_paths.get(path) != after_paths.get(path)
+                || before_files.get(path) != after_files.get(path)
+            {
+                let mut at = path.as_str();
+                timed.insert(at.to_owned());
+                while let Some((up, _)) = at.rsplit_once('/') {
+                    timed.insert(up.to_owned());
+                    at = up;
+                }
+                timed.insert(String::new());
+            }
+        }
+        for path in timed {
+            let id = if path.is_empty() {
+                Some(MROOT)
+            } else {
+                after_paths.get(&path).copied()
+            };
+            if let Some(node) = id.and_then(|id| self.model.nodes.get_mut(&id)) {
+                match node {
+                    MNode::File { mtime, .. }
+                    | MNode::Dir { mtime, .. }
+                    | MNode::Link { mtime, .. } => {
+                        *mtime = None;
+                    }
+                }
+            }
+        }
+        let after_status = diff(&self.base_files, &after_files);
+        let mut changed: BTreeSet<String> = before_files
+            .keys()
+            .chain(after_files.keys())
+            .filter(|path| before_files.get(*path) != after_files.get(*path))
+            .cloned()
+            .collect();
+        let status_of = |status: &[Change]| -> BTreeMap<String, Change> {
+            status
+                .iter()
+                .map(|change| (change.path.as_str().to_owned(), change.clone()))
+                .collect()
+        };
+        let (was, now) = (status_of(&before_status), status_of(&after_status));
+        changed.extend(
+            was.keys()
+                .chain(now.keys())
+                .filter(|path| was.get(*path) != now.get(*path))
+                .cloned(),
+        );
+        let region: BTreeSet<String> = a
+            .keys()
+            .chain(items.keys())
+            .filter(|path| subtree(&a, path) != subtree(&items, path))
+            .cloned()
+            .collect();
+        self.model
+            .journal
+            .push(("moved".to_owned(), self.moves.len().to_string()));
+        self.moves.push(MoveMark { region, changed });
+        self.check_kernel().await;
+    }
+
+    /// Checks what the move named to invalidate against what the kernel held: every item
+    /// that changed is named (an entry, or the entry of a directory above it), and no item
+    /// that didn't change is.
+    async fn check_kernel(&mut self) {
+        let invalidations = self.vfs().take_invalidations();
+        let mut entries = BTreeSet::new();
+        let mut inodes = BTreeSet::new();
+        for invalidation in invalidations {
+            match invalidation {
+                Invalidation::Entry { parent, name } => {
+                    entries.insert((parent, name.as_str().to_owned()));
+                }
+                Invalidation::Inode { ino } => {
+                    inodes.insert(ino);
+                }
+            }
+        }
+        let cache = std::mem::take(&mut self.kernel);
+        // The entry each directory was found by.
+        let found_by: BTreeMap<u64, (u64, String)> = cache
+            .entries
+            .iter()
+            .filter_map(|(key, ino)| ino.map(|ino| (ino, key.clone())))
+            .collect();
+        let covered = |parent: u64, name: &str| {
+            let mut at = (parent, name.to_owned());
+            for _ in 0..8 {
+                if entries.contains(&at) {
+                    return true;
+                }
+                match found_by.get(&at.0) {
+                    Some(up) => at = up.clone(),
+                    None => return false,
+                }
+            }
+            false
+        };
+        let mut changed_inodes = BTreeSet::new();
+        let mut unchanged_inodes = BTreeSet::new();
+        // The inodes whose entries went: a directory among them shows no entries any more,
+        // which the kernel may have cached, so the core may name it.
+        let mut gone = BTreeSet::new();
+        for ((parent, name), was) in &cache.entries {
+            let now = match self.vfs().lookup(*parent, name.as_bytes()).await {
+                Ok(entry) => {
+                    *self.lookups.entry(entry.attr.ino).or_default() += 1;
+                    Some(entry.attr.ino)
+                }
+                Err(_) => None,
+            };
+            if let Some(was) = was
+                && now != Some(*was)
+            {
+                gone.insert(*was);
+            }
+            if now == *was {
+                assert!(
+                    !entries.contains(&(*parent, name.clone())),
+                    "the entry {name} of {parent} didn't change and is named, after:\n{}",
+                    self.log.join("\n")
+                );
+            } else {
+                assert!(
+                    covered(*parent, name),
+                    "the entry {name} of {parent} changed ({was:?} to {now:?}) and is not named, after:\n{}",
+                    self.log.join("\n")
+                );
+            }
+        }
+        for (ino, was) in &cache.attrs {
+            let Ok(now) = self.vfs().getattr(*ino).await else {
+                continue;
+            };
+            if now == *was {
+                unchanged_inodes.insert(*ino);
+            } else {
+                changed_inodes.insert(*ino);
+            }
+        }
+        for (ino, was) in &cache.reads {
+            let Ok(attr) = self.vfs().getattr(*ino).await else {
+                continue;
+            };
+            let Ok(opened) = self.vfs().open(*ino, OpenFlags::read_only()).await else {
+                continue;
+            };
+            let size = u32::try_from(attr.size).unwrap();
+            let now = self.vfs().read(*ino, opened.fh, 0, size).await;
+            self.vfs().release(*ino, opened.fh).await.unwrap();
+            if now.as_ref() == Ok(was) {
+                unchanged_inodes.insert(*ino);
+            } else {
+                changed_inodes.insert(*ino);
+            }
+        }
+        for (ino, was) in &cache.links {
+            match self.vfs().readlink(*ino).await {
+                Ok(now) if now == *was => {
+                    unchanged_inodes.insert(*ino);
+                }
+                Ok(_) => {
+                    changed_inodes.insert(*ino);
+                }
+                Err(_) => {}
+            }
+        }
+        for (ino, was) in &cache.listings {
+            let Ok(fh) = self.vfs().opendir(*ino).await else {
+                continue;
+            };
+            let mut now = BTreeMap::new();
+            let mut add = |entry: DirEntry<'_>| {
+                now.insert(entry.name.to_owned(), (entry.ino, entry.kind));
+                true
+            };
+            self.vfs()
+                .readdir(*ino, fh, 0, false, &mut add)
+                .await
+                .unwrap();
+            self.vfs().releasedir(*ino, fh).await.unwrap();
+            if now == *was {
+                unchanged_inodes.insert(*ino);
+            } else {
+                changed_inodes.insert(*ino);
+            }
+        }
+        for ino in &changed_inodes {
+            assert!(
+                inodes.contains(ino),
+                "the inode {ino} changed and is not named, after:\n{}",
+                self.log.join("\n")
+            );
+        }
+        for ino in unchanged_inodes
+            .difference(&changed_inodes)
+            .filter(|ino| !gone.contains(ino))
+        {
+            assert!(
+                !inodes.contains(ino),
+                "the inode {ino} didn't change and is named, after:\n{}",
+                self.log.join("\n")
+            );
+        }
+    }
+}
+
 fn expected_listing(model: &Model, node: u64) -> BTreeMap<String, Kind> {
     model
         .entries(node)
@@ -1270,13 +2186,26 @@ fn expected_listing(model: &Model, node: u64) -> BTreeMap<String, Kind> {
         .collect()
 }
 
-/// Runs `ops` on a workspace over the base of `items`, and checks everything.
-fn check(items: &[(String, BaseItem)], ops: &[Op], ci: bool, max_clean_nodes: usize) {
+/// Runs `ops` on a workspace over the base of `items`, with the other bases that `edits`
+/// make from it, and checks everything.
+fn check(
+    items: &[(String, BaseItem)],
+    edits: &[Vec<Edit>],
+    ops: &[Op],
+    ci: bool,
+    max_clean_nodes: usize,
+    max_merge: u64,
+) {
     let source = MemSource::new();
     let (tree, base) = build_base(&source, items);
+    let mut targets = vec![(tree, base.clone())];
+    for edits in edits {
+        targets.push(build_base(&source, &edited(&base, edits)));
+    }
     let options = Options {
         case_insensitive: ci,
         max_clean_nodes,
+        max_merge_bytes: max_merge,
         ..Options::default()
     };
     let place = Place::new("model", source, tree, options);
@@ -1288,12 +2217,26 @@ fn check(items: &[(String, BaseItem)], ops: &[Op], ci: bool, max_clean_nodes: us
             place: place.clone(),
             model,
             base_files,
+            base: base.clone(),
+            targets: targets.clone(),
+            max_merge,
+            kernel: KernelCache::default(),
+            moves: Vec::new(),
             handles: Vec::new(),
             lookups: BTreeMap::new(),
             known: BTreeMap::new(),
             owners: BTreeMap::new(),
             tokens: Vec::new(),
-            log: vec![format!("base: {base:?}")],
+            log: vec![
+                format!("base: {base:?}"),
+                format!(
+                    "other bases: {:?}",
+                    targets[1..]
+                        .iter()
+                        .map(|(_, items)| items)
+                        .collect::<Vec<_>>()
+                ),
+            ],
         };
         for op in ops {
             harness.run(op).await;
@@ -1322,22 +2265,30 @@ fn ops_len() -> usize {
         .unwrap_or(80)
 }
 
+/// The bound of the line merge in most runs: larger than any file the test makes.
+const MERGE: u64 = 1 << 20;
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: cases(), ..ProptestConfig::default() })]
 
     #[test]
-    fn the_core_answers_as_the_model(items in base_items(), ops in vec(op(false), 1..ops_len())) {
-        check(&items, &ops, false, 1 << 20);
+    fn the_core_answers_as_the_model(items in base_items(), edits in targets(), ops in vec(op(false), 1..ops_len())) {
+        check(&items, &edits, &ops, false, 1 << 20, MERGE);
     }
 
     #[test]
-    fn the_core_answers_as_the_model_with_few_inodes_kept(items in base_items(), ops in vec(op(false), 1..ops_len())) {
-        check(&items, &ops, false, 2);
+    fn the_core_answers_as_the_model_with_few_inodes_kept(items in base_items(), edits in targets(), ops in vec(op(false), 1..ops_len())) {
+        check(&items, &edits, &ops, false, 2, MERGE);
     }
 
     #[test]
-    fn the_core_answers_as_the_model_ignoring_case(items in base_items(), ops in vec(op(true), 1..ops_len())) {
-        check(&items, &ops, true, 1 << 20);
+    fn the_core_answers_as_the_model_ignoring_case(items in base_items(), edits in targets(), ops in vec(op(true), 1..ops_len())) {
+        check(&items, &edits, &ops, true, 1 << 20, MERGE);
+    }
+
+    #[test]
+    fn the_core_merges_as_the_model_with_a_small_bound(items in base_items(), edits in targets(), ops in vec(op(false), 1..ops_len())) {
+        check(&items, &edits, &ops, false, 1 << 20, 12);
     }
 }
 
@@ -1349,9 +2300,10 @@ fn a_long_fixed_run_answers_as_the_model() {
     let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &[7; 32]);
     let mut runner = TestRunner::new_with_rng(Config::default(), rng);
     let items = base_items().new_tree(&mut runner).unwrap().current();
+    let edits = targets().new_tree(&mut runner).unwrap().current();
     let ops = vec(op(false), 2000)
         .new_tree(&mut runner)
         .unwrap()
         .current();
-    check(&items, &ops, false, 16);
+    check(&items, &edits, &ops, false, 16, MERGE);
 }

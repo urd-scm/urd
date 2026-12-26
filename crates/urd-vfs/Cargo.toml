@@ -11,11 +11,15 @@ publish.workspace = true
 [dependencies]
 # The hash of a changed file, read in pieces: a content id is its plain BLAKE3 hash.
 blake3.workspace = true
+# The fetches and writes of a move, run side by side.
+futures-util.workspace = true
 # The lock that lets one status run at a time, so that a second waits for the first's answer.
 tokio = { workspace = true, features = ["sync"] }
 urd-env.workspace = true
 # The store of the overlay's state.
 urd-meta.workspace = true
+# The line merge of a file changed on both sides when the base moves.
+urd-text = { path = "../urd-text" }
 urd-types.workspace = true
 
 [dev-dependencies]

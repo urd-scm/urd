@@ -5,6 +5,11 @@
 //! directory with `fsyncdir`), counting those acknowledged. The power is cut at many points
 //! of it, with each directory synced on its own as the system promises, and the workspace
 //! opened again: what was acknowledged must be there, and a rename never half done.
+//!
+//! Another script moves the base of a changed workspace, and the power is cut before,
+//! during and after the move: the workspace is on the old base with its changes, or on the
+//! new one with its changes merged, never between; a move cut short and made again gives
+//! what the whole move gives.
 
 #![allow(
     clippy::unwrap_used,
@@ -27,8 +32,8 @@ use urd_env::sim::{CrashMode, DirSync, DiskFaults, SimBuilder, SimEnv};
 use urd_meta::LocalMeta;
 use urd_types::id::TreeId;
 use urd_vfs::{
-    Errno, FileCache, JournalToken, MemSource, OpenFlags, Options, ROOT, RenameFlags, RequestFs,
-    StoreOverlay, Vfs,
+    Errno, FileCache, JournalToken, MemSource, MoveLabels, OpenFlags, Options, ROOT, RenameFlags,
+    RequestFs, StoreOverlay, Vfs, VfsError,
 };
 
 const HOST: &str = "h";
@@ -435,4 +440,323 @@ fn every_change_an_fsync_acknowledged_survives_a_power_cut_and_the_workspace_ope
     }
     assert_eq!(cuts, 48);
     assert!(lost_tokens > 0, "no token was past what a cut kept");
+}
+
+// ----- a move of the base cut by a power cut -----
+
+/// The paths the move's script looks at.
+const MOVED: [&str; 8] = [
+    "keep.txt",
+    "merge.txt",
+    "gone.txt",
+    "clash.txt",
+    "dir/a",
+    "dir/b",
+    "local.txt",
+    "big",
+];
+
+fn text(lines: &[&str]) -> Vec<u8> {
+    lines.concat().into_bytes()
+}
+
+/// The old base and the new one.
+fn move_bases() -> (MemSource, TreeId, TreeId) {
+    let source = MemSource::new();
+    let file = |data: Vec<u8>| BaseItem::File { exec: false, data };
+    let old = vec![
+        ("keep.txt".to_owned(), file(b"keep\n".to_vec())),
+        (
+            "merge.txt".to_owned(),
+            file(text(&["1\n", "2\n", "3\n", "4\n", "5\n"])),
+        ),
+        ("gone.txt".to_owned(), file(b"gone\n".to_vec())),
+        ("clash.txt".to_owned(), file(b"x\n".to_vec())),
+        ("dir/a".to_owned(), file(b"a\n".to_vec())),
+        ("big".to_owned(), file(big())),
+    ];
+    let mut new: Vec<(String, BaseItem)> = old
+        .iter()
+        .filter(|(path, _)| path != "gone.txt")
+        .cloned()
+        .collect();
+    for (path, item) in &mut new {
+        match path.as_str() {
+            "keep.txt" => *item = file(b"kept\n".to_vec()),
+            "merge.txt" => *item = file(text(&["1\n", "2\n", "3\n", "4\n", "five\n"])),
+            "clash.txt" => *item = file(b"z\n".to_vec()),
+            "dir/a" => *item = file(b"A\n".to_vec()),
+            _ => {}
+        }
+    }
+    new.push(("dir/b".to_owned(), file(b"b\n".to_vec())));
+    let (old, _) = build_base(&source, &old);
+    let (new, _) = build_base(&source, &new);
+    (source, old, new)
+}
+
+/// What the workspace holds on the old base, with its changes.
+fn on_old() -> Found {
+    let mut found = Found::new();
+    found.insert("keep.txt", Some(b"keep\n".to_vec()));
+    found.insert(
+        "merge.txt",
+        Some(text(&["one\n", "2\n", "3\n", "4\n", "5\n"])),
+    );
+    found.insert("gone.txt", Some(b"gone\n".to_vec()));
+    found.insert("clash.txt", Some(b"y\n".to_vec()));
+    found.insert("dir/a", Some(b"a\n".to_vec()));
+    found.insert("dir/b", None);
+    found.insert("local.txt", Some(b"local\n".to_vec()));
+    found.insert("big", Some(big()));
+    found
+}
+
+/// What it holds on the new base, its changes merged.
+fn on_new() -> Found {
+    let labels = MoveLabels::default();
+    let clash = urd_text::merge(b"x\n", b"y\n", b"z\n")
+        .unwrap()
+        .render(&urd_text::Labels {
+            left: &labels.local,
+            base: &labels.base,
+            right: &labels.other,
+        })
+        .unwrap();
+    let mut found = Found::new();
+    found.insert("keep.txt", Some(b"kept\n".to_vec()));
+    found.insert(
+        "merge.txt",
+        Some(text(&["one\n", "2\n", "3\n", "4\n", "five\n"])),
+    );
+    found.insert("gone.txt", None);
+    found.insert("clash.txt", Some(clash));
+    found.insert("dir/a", Some(b"A\n".to_vec()));
+    found.insert("dir/b", Some(b"b\n".to_vec()));
+    found.insert("local.txt", Some(b"local\n".to_vec()));
+    found.insert("big", Some(big()));
+    found
+}
+
+/// Opens the workspace on whichever of `bases` its overlay holds.
+async fn open_on(
+    env: &SimEnv,
+    source: &MemSource,
+    bases: [TreeId; 2],
+) -> io::Result<(SimVfs, TreeId)> {
+    for base in bases {
+        let overlay = StoreOverlay::open_local(env.clone(), Path::new("/ws"))
+            .await
+            .map_err(io::Error::other)?;
+        let cache = FileCache::open(env.clone(), Path::new("/cache")).await?;
+        let opened = Vfs::open(
+            env.clone(),
+            source.clone(),
+            overlay,
+            cache,
+            base,
+            Options::default(),
+        )
+        .await;
+        match opened {
+            Ok(vfs) => return Ok((vfs, base)),
+            Err(VfsError::OtherBase) => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    Err(io::Error::other("the workspace is on neither base"))
+}
+
+/// Writes all of `data` to the file at `path`, emptied first, and syncs it.
+async fn rewrite(vfs: &SimVfs, path: &str, data: &[u8]) -> Result<(), Errno> {
+    let ino = walk(vfs, path).await?;
+    let flags = OpenFlags {
+        truncate: true,
+        ..OpenFlags::read_write()
+    };
+    let opened = vfs.open(ino, flags).await?;
+    write_synced(vfs, ino, opened.fh, 0, data).await?;
+    vfs.release(ino, opened.fh).await
+}
+
+/// The script of the move: changes, all synced (1); the move (2); a removal after it,
+/// synced (3).
+async fn move_script(vfs: &SimVfs, new: TreeId, done: &Cell<u64>) -> Result<(), Errno> {
+    rewrite(
+        vfs,
+        "merge.txt",
+        &text(&["one\n", "2\n", "3\n", "4\n", "5\n"]),
+    )
+    .await?;
+    rewrite(vfs, "clash.txt", b"y\n").await?;
+    // Read once, so that the move meets loaded entries.
+    let _ = walk(vfs, "dir/a").await?;
+    let _ = walk(vfs, "big").await?;
+    let (entry, opened) = vfs
+        .create(ROOT, b"local.txt", 0o644, OpenFlags::read_write())
+        .await?;
+    write_synced(vfs, entry.attr.ino, opened.fh, 0, b"local\n").await?;
+    vfs.release(entry.attr.ino, opened.fh).await?;
+    sync_dir(vfs, ROOT).await?;
+    done.set(1);
+    let report = vfs
+        .move_base(new, &MoveLabels::default())
+        .await
+        .map_err(|_| Errno::Io)?;
+    assert_eq!(report.merged.len(), 1, "{report:?}");
+    assert_eq!(report.conflicts.len(), 1, "{report:?}");
+    done.set(2);
+    vfs.unlink(ROOT, b"keep.txt").await?;
+    sync_dir(vfs, ROOT).await?;
+    done.set(3);
+    Ok(())
+}
+
+/// What a boot after the cut found: the base, the files, and the files once moved to the
+/// new base if it was on the old one.
+type MoveBoot = Result<(TreeId, Found, Option<Found>), String>;
+
+/// Runs the move's script until it has acknowledged `steps` steps and `extra` steps of the
+/// simulation more, cuts the power, boots again, and gives what was acknowledged and what
+/// the boot found.
+fn cut_move(seed: u64, steps: u64, extra: u64, mode: CrashMode) -> (u64, MoveBoot) {
+    let (source, old, new) = move_bases();
+    let mut sim = SimBuilder::new(seed)
+        .dir_sync(DirSync::Own)
+        .duration(Duration::from_secs(600))
+        .build();
+    let boots: Rc<RefCell<Vec<MoveBoot>>> = Rc::default();
+    let done = Rc::new(Cell::new(0_u64));
+    let (booted, reached) = (boots.clone(), done.clone());
+    sim.host(HOST, move |env| {
+        let (booted, reached, source) = (booted.clone(), reached.clone(), source.clone());
+        async move {
+            let first = booted.borrow().is_empty();
+            let (vfs, base) = match open_on(&env, &source, [old, new]).await {
+                Ok(opened) => opened,
+                Err(error) => {
+                    booted.borrow_mut().push(Err(error.to_string()));
+                    return Err(error);
+                }
+            };
+            if first {
+                booted.borrow_mut().push(Ok((base, Found::new(), None)));
+                move_script(&vfs, new, &reached).await.map_err(fail)?;
+                return std::future::pending().await;
+            }
+            let found = match read_moved(&vfs).await {
+                Ok(found) => found,
+                Err(error) => {
+                    booted.borrow_mut().push(Err(error.to_string()));
+                    return Err(error);
+                }
+            };
+            let moved = if base == old {
+                if let Err(error) = vfs.move_base(new, &MoveLabels::default()).await {
+                    booted.borrow_mut().push(Err(error.to_string()));
+                    return Err(io::Error::other(error));
+                }
+                Some(read_moved(&vfs).await?)
+            } else {
+                None
+            };
+            booted.borrow_mut().push(Ok((base, found, moved)));
+            std::future::pending().await
+        }
+    })
+    .unwrap();
+    let deadline = Duration::from_secs(300);
+    while boots.borrow().is_empty() || done.get() < steps {
+        assert!(sim.elapsed() < deadline, "step {steps} never reached");
+        sim.step().unwrap();
+    }
+    for _ in 0..extra {
+        sim.step().unwrap();
+    }
+    let acknowledged = done.get();
+    sim.set_disk_faults(
+        HOST,
+        DiskFaults {
+            crash_mode: mode,
+            ..DiskFaults::default()
+        },
+    )
+    .unwrap();
+    sim.crash(HOST).unwrap();
+    sim.restart(HOST).unwrap();
+    while boots.borrow().len() < 2 {
+        assert!(sim.elapsed() < deadline, "the workspace never opened again");
+        sim.step().unwrap();
+    }
+    let found = boots.borrow()[1].clone();
+    (acknowledged, found)
+}
+
+/// Checks that `found` is `expected`, naming the paths that differ.
+fn same(found: &Found, expected: &Found, what: &str) {
+    let short = |data: &Option<Vec<u8>>| {
+        data.as_ref()
+            .map(|data| String::from_utf8_lossy(&data[..data.len().min(40)]).into_owned())
+    };
+    let differ: Vec<String> = expected
+        .iter()
+        .filter(|(path, data)| found.get(*path) != Some(*data))
+        .map(|(path, data)| {
+            let got = found.get(path).and_then(short);
+            format!("{path}: {got:?}, not {:?}", short(data))
+        })
+        .collect();
+    assert!(differ.is_empty(), "{what}: {differ:?}");
+}
+
+/// The files of the move's script.
+async fn read_moved(vfs: &SimVfs) -> io::Result<Found> {
+    let mut found = Found::new();
+    for path in MOVED {
+        found.insert(path, read_path(vfs, path).await?);
+    }
+    Ok(found)
+}
+
+#[test]
+fn a_move_cut_by_a_power_cut_is_on_one_base_or_the_other_and_finishes_when_made_again() {
+    let (_, old, new) = move_bases();
+    let (mut on_old_seen, mut on_new_seen) = (0, 0);
+    for seed in 0..48_u64 {
+        // Most cuts fall in the move, one step of the simulation after another.
+        let (steps, extra) = match seed {
+            0..40 => (1, seed),
+            _ => (seed % 4, seed % 8),
+        };
+        let mode = if seed % 2 == 0 {
+            CrashMode::Prefix
+        } else {
+            CrashMode::AnySubset
+        };
+        let (acknowledged, boot) = cut_move(seed, steps, extra, mode);
+        let what = format!("seed {seed}, cut after step {acknowledged} ({mode:?})");
+        let (base, found, moved) = boot.unwrap_or_else(|error| panic!("{what}: {error}"));
+        if acknowledged < 1 {
+            continue;
+        }
+        if base == old {
+            assert!(acknowledged < 2, "{what}: an acknowledged move was lost");
+            same(&found, &on_old(), &format!("{what}: on the old base"));
+            same(&moved.unwrap(), &on_new(), &format!("{what}: moved again"));
+            on_old_seen += 1;
+        } else {
+            assert_eq!(base, new, "{what}");
+            let mut expected = on_new();
+            // The removal after the move is there once acknowledged, and may be before.
+            if acknowledged >= 3 || (acknowledged == 2 && found["keep.txt"].is_none()) {
+                expected.insert("keep.txt", None);
+            }
+            same(&found, &expected, &format!("{what}: on the new base"));
+            on_new_seen += 1;
+        }
+    }
+    assert!(
+        on_old_seen > 0 && on_new_seen > 0,
+        "{on_old_seen} {on_new_seen}"
+    );
 }

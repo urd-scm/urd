@@ -96,8 +96,9 @@ pub enum VfsError {
     Source(String),
     /// The overlay's state is not one this code can read.
     Corrupt(String),
-    /// The workspace's state names another base than the one asked for: moving a base is
-    /// not done here.
+    /// The workspace's state names another base than the one asked for: the overlay's
+    /// [`Snapshot::workspace`](crate::Snapshot::workspace) says which, and
+    /// [`Vfs::move_base`](crate::Vfs::move_base) moves it.
     OtherBase,
 }
 
