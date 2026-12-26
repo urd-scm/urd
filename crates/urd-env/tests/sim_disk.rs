@@ -85,6 +85,29 @@ fn synced_data_and_entries_survive_a_crash() {
 }
 
 #[test]
+fn a_copy_is_durable_as_a_file_written_is() {
+    // Its bytes once synced, its name once its directory is; before, a crash may lose them.
+    let mut lost = 0;
+    for seed in 0..40 {
+        let sim = crash_after(seed, DiskFaults::default(), |env| async move {
+            let fs = env.fs();
+            let log = durable_empty_log(&env)?;
+            log.write_all_at(b"original", 0)?;
+            log.sync_data()?;
+            fs.copy_file(Path::new("/d/log"), Path::new("/d/synced"))?;
+            fs.open(Path::new("/d/synced"), &OpenOptions::read_write())?
+                .sync_data()?;
+            fs.sync_dir(Path::new("/d"))?;
+            fs.copy_file(Path::new("/d/log"), Path::new("/d/unsynced"))?;
+            Ok(())
+        });
+        assert_eq!(read(&sim, "/d/synced").unwrap(), b"original");
+        lost += usize::from(read(&sim, "/d/unsynced").as_deref() != Some(b"original"));
+    }
+    assert!(lost > 0, "a crash never lost a copy left unsynced");
+}
+
+#[test]
 fn a_sync_in_blocking_work_is_durable_only_once_it_has_returned() {
     // A sync takes its time, and a crash meanwhile may lose what it syncs; once it has
     // returned, never. A sync outside blocking work counts at once (see above).

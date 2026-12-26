@@ -42,9 +42,58 @@ pub(crate) async fn file_system<E: Env>(env: &E, dir: &Path) {
         private_directories(&fs, &dir);
         symbolic_links(&fs, &dir);
         listings_with_metadata(&fs, &dir);
+        copies(&fs, &dir);
     })
     .await;
     modification_times(env, &dir).await;
+}
+
+fn copies<F: Fs>(fs: &F, dir: &Path) {
+    let from = dir.join("copy-from");
+    let to = dir.join("copy-to");
+    let data: Vec<u8> = (0..300_000_u32).map(|i| (i % 251) as u8).collect();
+    let file = fs.open(&from, &OpenOptions::create()).unwrap();
+    file.write_all_at(&data, 0).unwrap();
+    drop(file);
+
+    // A longer file at `to` is replaced.
+    let old = fs.open(&to, &OpenOptions::create()).unwrap();
+    old.write_all_at(&vec![9; 400_000], 0).unwrap();
+    drop(old);
+    assert_eq!(fs.copy_file(&from, &to).unwrap(), data.len() as u64);
+    let copy = fs.open(&to, &OpenOptions::read_write()).unwrap();
+    assert_eq!(copy.len().unwrap(), data.len() as u64);
+    let mut back = vec![0; data.len()];
+    copy.read_exact_at(&mut back, 0).unwrap();
+    assert_eq!(back, data);
+
+    // The copy is a file of its own: writing it leaves the original as it was, whether
+    // their blocks were shared or not.
+    copy.write_all_at(b"changed", 0).unwrap();
+    copy.set_len(10).unwrap();
+    let original = fs.open(&from, &OpenOptions::read_only()).unwrap();
+    assert_eq!(original.len().unwrap(), data.len() as u64);
+    let mut head = [0; 7];
+    original.read_exact_at(&mut head, 0).unwrap();
+    assert_eq!(head, data[..7]);
+
+    // An empty file copies to an empty file.
+    let empty = dir.join("copy-empty");
+    drop(fs.open(&empty, &OpenOptions::create()).unwrap());
+    let empty_copy = dir.join("copy-empty-copy");
+    assert_eq!(fs.copy_file(&empty, &empty_copy).unwrap(), 0);
+    assert_eq!(fs.metadata(&empty_copy).unwrap().len, 0);
+
+    // Nothing at `from`: nothing is made at `to`.
+    let nowhere = dir.join("copy-of-nothing");
+    let err = fs
+        .copy_file(&dir.join("copy-missing"), &nowhere)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert_eq!(
+        fs.metadata(&nowhere).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
 }
 
 fn files_round_trip<F: Fs>(fs: &F, dir: &Path) {
