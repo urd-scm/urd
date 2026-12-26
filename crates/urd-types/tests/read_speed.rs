@@ -9,7 +9,8 @@
 //! - **A lookup over 1, 2 and 3 levels of nodes**: in a flat directory of 25 files, in a
 //!   directory of 1,000 files (a root and shards, each about 1.2 KB), and in one of 20,000
 //!   files (three levels). Each lookup reads the nodes on its path from a map, as a store in
-//!   memory gives them (copied), and checks them against their ids.
+//!   memory gives them (copied), and checks them against their ids. Beside it, the hashing
+//!   of the nodes each lookup reads.
 //! - **Decoding one node**: a flat tree of about 64 KiB, whose names pass no hash test, so
 //!   that the cut rule is checked at every entry past the minimum; and a shard of about
 //!   2 KiB. Beside each, its bytes hashed, the cut rule alone over its keys and sizes, and the
@@ -17,8 +18,10 @@
 //! - **A comparison of two directories of 1,000 files that differ in one**: what a move of
 //!   a workspace runs for each directory it goes into.
 //!
-//! Each line gives the median of the runs, with the load of the machine beside each run.
-//! `URD_READ_RUNS` sets the runs (9 by default).
+//! Each line gives the median of the runs, with the load of the machine beside each run. A
+//! run is timed by the time its thread spent on a processor, where the system tells it
+//! (Linux), so that a loaded machine measures the work and not the waiting; elsewhere by the
+//! clock. `URD_READ_RUNS` sets the runs (9 by default).
 
 #![allow(
     clippy::unwrap_used,
@@ -35,6 +38,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::hint::black_box;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use urd_types::Hash;
@@ -66,6 +70,16 @@ fn load() -> String {
     )
 }
 
+/// The time this thread has spent on a processor, where the system tells it (Linux); else
+/// the time since the first call.
+fn now() -> Duration {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse().ok())
+        .map_or_else(|| START.elapsed(), Duration::from_nanos)
+}
+
 /// Times `work(i)`, `per_run` times a run, `i` counting up: the median time of one.
 fn time(what: &str, per_run: usize, mut work: impl FnMut(usize)) -> Duration {
     // One untimed, so that the first run is not the one that warms up.
@@ -73,12 +87,12 @@ fn time(what: &str, per_run: usize, mut work: impl FnMut(usize)) -> Duration {
     let mut each = Vec::new();
     let mut next = 1;
     for run in 0..runs() {
-        let start = Instant::now();
+        let start = now();
         for _ in 0..per_run {
             work(next);
             next += 1;
         }
-        let one = start.elapsed() / u32::try_from(per_run).unwrap();
+        let one = now().saturating_sub(start) / u32::try_from(per_run).unwrap();
         println!(
             "{what}, run {run}: {:.2} µs; load {}",
             one.as_secs_f64() * 1e6,
@@ -194,21 +208,48 @@ fn time_hashing(
     )
 }
 
-/// Times lookups in the directory `tree`, `levels` deep, at each of `names` in turn, against
-/// the hashing of the nodes a lookup reads.
+/// Times lookups in the directory `tree`, `levels` deep, of a thousand of its names in turn,
+/// against the hashing of the nodes each of those lookups reads: a lookup of a random name
+/// reads a large shard more often than a small one, since a large shard holds more names.
 fn lookups(what: &str, tree: &Tree, levels: usize) {
     let mut store = Store::default();
     let root = store.put(tree);
-    let names: Vec<&Name> = tree.entries.keys().collect();
-    // A name in the middle: the nodes on its path.
-    let middle = names[names.len() / 2];
-    let path = nodes_read(&store, |read| {
-        assert!(tree::lookup(root, middle.as_str(), read).unwrap().is_some());
-    });
-    assert_eq!(path.len(), levels, "{what}: the levels read");
-    let hashing = time_hashing(what, &store, &path, &[root.hash()], 2_000);
+    let all: Vec<&Name> = tree.entries.keys().collect();
+    let names: Vec<&Name> = (0..1_000).map(|i| all[i * 7_919 % all.len()]).collect();
+    let paths: Vec<Vec<(ObjectType, &[u8])>> = names
+        .iter()
+        .map(|name| {
+            let path = nodes_read(&store, |read| {
+                assert!(tree::lookup(root, name.as_str(), read).unwrap().is_some());
+            });
+            assert_eq!(path.len(), levels, "{what}: the levels read");
+            path.iter()
+                .map(|hash| {
+                    let ty = if *hash == root.hash() {
+                        ObjectType::Tree
+                    } else {
+                        ObjectType::TreeShard
+                    };
+                    (ty, store.0[hash].as_slice())
+                })
+                .collect()
+        })
+        .collect();
+    let bytes: usize = paths.iter().flatten().map(|(_, bytes)| bytes.len()).sum();
+    let hashing = time(
+        &format!(
+            "{what}: hashing the {levels} nodes of a lookup, {} bytes on average",
+            bytes / paths.len()
+        ),
+        2_000,
+        |i| {
+            for (ty, bytes) in &paths[i % paths.len()] {
+                black_box(ty.hash(black_box(bytes)));
+            }
+        },
+    );
     let looked_up = time(&format!("{what}: a lookup"), 2_000, |i| {
-        let name = names[i.wrapping_mul(7_919) % names.len()];
+        let name = names[i % names.len()];
         let found = tree::lookup(root, black_box(name.as_str()), |hash| store.read(hash));
         assert!(found.unwrap().is_some());
     });
