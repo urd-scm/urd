@@ -429,6 +429,19 @@ fn a_diff_error_says_what_failed() {
 }
 
 #[test]
+fn the_contents_a_tree_names_are_read_whole_and_missing_ones_are_damage() {
+    run(async {
+        let repo = Repo::new().await;
+        let bytes = b"some\ntext\n".to_vec();
+        repo.engine.put_contents(vec![bytes.clone()]).await.unwrap();
+        let read = diff::content(&*repo.engine, ContentId::of(&bytes)).await;
+        assert_eq!(read.unwrap(), bytes);
+        let lost = diff::content(&*repo.engine, ContentId::of(b"never put\n")).await;
+        assert!(matches!(lost, Err(diff::ContentError::Missing)), "{lost:?}");
+    });
+}
+
+#[test]
 fn a_page_reads_a_file_and_a_page_up_to_their_limits_and_not_past_them() {
     run(async {
         let repo = Repo::new().await;
