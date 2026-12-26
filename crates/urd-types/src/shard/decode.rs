@@ -387,7 +387,9 @@ fn read<M: Map>(
         totals,
         tested: Vec::new(),
     };
-    // Checked in full before, these bytes obey the rule: no cut before their last item.
+    // Checked in full before, these bytes keep every rule of one node: no cut before their
+    // last item, nothing their entries break besides. Whether they end at a cut was found
+    // then.
     if let Some(known) = known
         && !record
     {
