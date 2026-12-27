@@ -143,6 +143,7 @@ A repository is two stores and one library in front of them:
 | `urd-engine` | the interface to a repository, and the engine behind it | in progress |
 | `urd-git` | git's objects read and written byte for byte, for import and export | in progress |
 | `urd-fuse` | the FUSE protocol over `/dev/fuse` on Linux: the kernel's structures, mounting without privileges, a session of worker threads, replies and notifications | built |
+| `urd-nfs` | NFS version 3 and MOUNT over ONC RPC on the loopback: a server of a workspace's core for the system's NFS client, file handles that outlive the server, mounting and unmounting | built |
 
 "In progress" means not on the main branch yet.
 
