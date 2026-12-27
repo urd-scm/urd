@@ -360,9 +360,31 @@ pub fn pack_dir(repo: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The most deltas a chain of the export holds, as `git gc` makes them by default.
+pub const MAX_DEPTH: u32 = 50;
+
+/// An entry of a pack, as `git verify-pack -v` lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackEntry {
+    pub id: Oid,
+    pub kind: Kind,
+    pub offset: u64,
+    /// For a delta, its depth and its base.
+    pub delta: Option<(u32, Oid)>,
+}
+
 /// The objects of the pack `pack` of `repo`, as `git verify-pack -v` lists them: id and
-/// kind, in the order of their offsets. None is a delta.
+/// kind, in the order of their offsets.
 pub fn pack_objects(scratch: &Scratch, repo: &Path, pack: &Path) -> Vec<(Oid, Kind)> {
+    pack_entries(scratch, repo, pack)
+        .into_iter()
+        .map(|entry| (entry.id, entry.kind))
+        .collect()
+}
+
+/// The entries of the pack `pack` of `repo`, as `git verify-pack -v` lists them, in the
+/// order of their offsets.
+pub fn pack_entries(scratch: &Scratch, repo: &Path, pack: &Path) -> Vec<PackEntry> {
     let out = scratch.ok_in(
         repo,
         &[
@@ -372,23 +394,31 @@ pub fn pack_objects(scratch: &Scratch, repo: &Path, pack: &Path) -> Vec<(Oid, Ki
         ],
         b"",
     );
-    let mut listed: Vec<(u64, Oid, Kind)> = String::from_utf8(out)
+    let mut listed: Vec<PackEntry> = String::from_utf8(out)
         .unwrap()
         .lines()
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
             let kind = Kind::from_name(fields.get(1)?.as_bytes())?;
             // An entry that is a delta has two fields more: its depth and its base.
-            assert_eq!(fields.len(), 5, "an entry that is a delta: {line}");
-            Some((
-                fields[4].parse().unwrap(),
-                Oid::from_hex(fields[0].as_bytes()).unwrap(),
+            let delta = match fields.len() {
+                5 => None,
+                7 => Some((
+                    fields[5].parse().unwrap(),
+                    Oid::from_hex(fields[6].as_bytes()).unwrap(),
+                )),
+                _ => panic!("an entry of verify-pack: {line}"),
+            };
+            Some(PackEntry {
+                id: Oid::from_hex(fields[0].as_bytes()).unwrap(),
                 kind,
-            ))
+                offset: fields[4].parse().unwrap(),
+                delta,
+            })
         })
         .collect();
-    listed.sort();
-    listed.into_iter().map(|(_, id, kind)| (id, kind)).collect()
+    listed.sort_by_key(|entry| entry.offset);
+    listed
 }
 
 /// The objects the object `id`, of kind `kind`, of `repo` names: a tree's entries but its
@@ -428,9 +458,10 @@ pub fn named_by(scratch: &Scratch, repo: &Path, id: Oid, kind: Kind) -> Vec<Oid>
     }
 }
 
-/// Checks the packs of `repo`: no entry is a delta, no object is written twice, in one pack
-/// or in two, but those of `again`, and each comes after every object it names that its
-/// pack holds. Gives the objects of each pack.
+/// Checks the packs of `repo`: no object is written twice, in one pack or in two, but those
+/// of `again`; each comes after every object it names that its pack holds; a delta is of an
+/// object of its kind before it in its pack, at most [`MAX_DEPTH`] deep. Gives the objects
+/// of each pack.
 pub fn check_packs(scratch: &Scratch, repo: &Path, again: &[Oid]) -> Vec<Vec<(Oid, Kind)>> {
     let mut all = BTreeSet::new();
     let mut packs = Vec::new();
@@ -438,7 +469,25 @@ pub fn check_packs(scratch: &Scratch, repo: &Path, again: &[Oid]) -> Vec<Vec<(Oi
         if pack.extension() != Some(OsStr::new("pack")) {
             continue;
         }
-        let objects = pack_objects(scratch, repo, &pack);
+        let entries = pack_entries(scratch, repo, &pack);
+        let kinds: BTreeMap<Oid, (u64, Kind)> = entries
+            .iter()
+            .map(|entry| (entry.id, (entry.offset, entry.kind)))
+            .collect();
+        for entry in &entries {
+            if let Some((depth, base)) = entry.delta {
+                assert!(depth <= MAX_DEPTH, "{entry:?}: too deep");
+                assert_eq!(
+                    kinds
+                        .get(&base)
+                        .map(|&(offset, kind)| (offset < entry.offset, kind)),
+                    Some((true, entry.kind)),
+                    "{entry:?}: its base is of its kind, before it in its pack"
+                );
+            }
+        }
+        let objects: Vec<(Oid, Kind)> =
+            entries.iter().map(|entry| (entry.id, entry.kind)).collect();
         let at: BTreeMap<Oid, usize> = objects
             .iter()
             .enumerate()
