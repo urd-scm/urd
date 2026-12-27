@@ -56,7 +56,8 @@
 //!
 //! - *Links and dots in paths.* A path is absolute, with no empty, `.` or `..` component
 //!   ([`protocol::CheckedPath`]). It is walked from a descriptor of `/`, one component at a
-//!   time, each opened beneath the one before with `openat2`, `O_PATH | O_DIRECTORY`,
+//!   time, each opened beneath the one before with `openat2`, `O_PATH` (without
+//!   `O_DIRECTORY`, which would trigger an automount, nor `O_NOFOLLOW`),
 //!   `RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_BENEATH`: a link anywhere on
 //!   the way, the last component included, is refused. Every check is then made on the
 //!   last descriptor (owner and type with `statx`, filesystem from its mount, emptiness by
@@ -108,8 +109,9 @@
 //!   descriptor of another namespace.
 //!
 //! **What remains:** writes through a passed-through file run with root's credentials, so
-//! disk quotas and the blocks reserved for root don't hold for them, and mandatory access
-//! control sees the helper's label. An NFS mount is seen by every user, with the owners
+//! the blocks a filesystem reserves for root don't hold for them, nor disk quotas if the
+//! helper keeps `CAP_SYS_RESOURCE` (the units drop it), and mandatory access control sees
+//! the helper's label. An NFS mount is seen by every user, with the owners
 //! and modes its server (run by `U`) claims, inside a folder of `U` (`nosuid` and `nodev`
 //! keep any privilege out of it). A FUSE mount without `allow_other` hides `U`'s folder
 //! from root and other users, as any FUSE mount of `U`'s does. The listeners on an NFS
