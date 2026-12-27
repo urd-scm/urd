@@ -4,11 +4,11 @@
 //! sync brings what another working copy committed, merging the local changes, with the
 //! clashes in its answer and markers in the files, and the kernel shows the new files at
 //! once, to a file held open too; a sync settles what conflicts it can by the repository's
-//! attributes file, the commands the user allows and what it learned from a person's
-//! commit; a switch moves to another workspace or a ref, keeping the changes; a diff is a
-//! materialized clone's, against the head, another changeset, or between two; and a crash
-//! of the daemon during a commit leaves the working copy on the base the server's head
-//! says.
+//! attributes file, the commands the user allows, the syntax trees of a file in a language
+//! it knows, and what it learned from a person's commit in the same file; a switch moves to
+//! another workspace or a ref, keeping the changes; a diff is a materialized clone's,
+//! against the head, another changeset, or between two; and a crash of the daemon during a
+//! commit leaves the working copy on the base the server's head says.
 //!
 //! They mount through the kernel, as the tests of `mounts` do, and are skipped or fail as
 //! those are without `/dev/fuse` and `fusermount3`.
@@ -640,14 +640,20 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
         put(&v.join("f.h"), b"{\n        x;\n        y2;\n}\n").await;
         put(&v.join("stolen.txt"), b"mine\n").await;
         ok(&env, &v, &vars, &["commit", "-m", "settled"]).await;
-        // The same conflict, in another file, is settled as the person did; a command not
+        // The same conflict, in the same file, is settled as the person did; in another
+        // file, it is left to the person, who may settle it otherwise there. A command not
         // allowed is named to the person.
         ok(&env, &m, &vars, &["sync"]).await;
+        write_all(&m, &[("plain.txt", "p\nq\nr\n")]);
+        ok(&env, &m, &vars, &["commit", "-m", "back"]).await;
+        ok(&env, &v, &vars, &["sync"]).await;
+        put(&v.join("plain.txt"), b"p\nQ1\nr\n").await;
         put(&v.join("other.txt"), b"p\nQ1\nr\n").await;
         put(&v.join("stolen.txt"), b"mine again\n").await;
         write_all(
             &m,
             &[
+                ("plain.txt", "p\nQ2\nr\n"),
                 ("other.txt", "p\nQ2\nr\n"),
                 ("stolen.txt", "theirs again\n"),
             ],
@@ -655,9 +661,10 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
         ok(&env, &m, &vars, &["commit", "-m", "the same again"]).await;
         let text = ok(&env, &v, &vars, &["sync"]).await;
         assert!(
-            text.contains("other.txt: 1 conflict settled (known)"),
+            text.contains("plain.txt: 1 conflict settled (known)"),
             "{text}"
         );
+        assert!(!text.contains("other.txt: 1 conflict settled"), "{text}");
         assert!(
             text.contains(
                 "stolen.txt: `cp secret.txt stolen.txt` not run, \
@@ -665,8 +672,72 @@ fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_
             ),
             "{text}"
         );
-        assert!(text.contains("1 conflict: settle each"), "{text}");
-        assert_eq!(read(&v.join("other.txt")).await, b"p\nQ1\nQ2\nr\n");
+        assert!(text.contains("2 conflicts: settle each"), "{text}");
+        assert_eq!(read(&v.join("plain.txt")).await, b"p\nQ1\nQ2\nr\n");
+        assert!(read(&v.join("other.txt")).await.starts_with(b"p\n<<<<<<<"));
+
+        ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
+        daemon.stop().await;
+    });
+}
+
+#[test]
+fn a_sync_settles_by_syntax_trees_a_rust_file_where_both_sides_add_a_function_at_one_place() {
+    on_mounts("syntax", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 1).await;
+        let node = root.join("node");
+        let daemon = mounting(&env, &node, &vars).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        let url = server.url();
+        let cloned = doc(&ok(&env, &root, &vars, &["clone", &url, "v", "--json"]).await);
+        let workspace = cloned["workspace"].as_str().unwrap().to_owned();
+        let line = [
+            "clone",
+            &url,
+            "m",
+            "--workspace",
+            &workspace,
+            "--materialized",
+        ];
+        ok(&env, &root, &vars, &line).await;
+        let (v, m) = (root.join("v"), root.join("m"));
+        let one = "fn one() -> u32 {\n    1\n}\n";
+        let (two, three) = (
+            "fn two() -> u32 {\n    2\n}\n",
+            "fn three() -> u32 {\n    3\n}\n",
+        );
+        write_all(&m, &[("lib.rs", one), ("notes.txt", one)]);
+        ok(&env, &m, &vars, &["commit", "-m", "one"]).await;
+        ok(&env, &v, &vars, &["sync"]).await;
+
+        // Both add a function after the first: the line merge conflicts. In a file of no
+        // language, the conflict is left.
+        let ours = format!("{one}\n{two}");
+        put(&v.join("lib.rs"), ours.as_bytes()).await;
+        put(&v.join("notes.txt"), ours.as_bytes()).await;
+        let theirs = format!("{one}\n{three}");
+        write_all(&m, &[("lib.rs", &theirs), ("notes.txt", &theirs)]);
+        ok(&env, &m, &vars, &["commit", "-m", "three"]).await;
+        let synced = doc(&ok(&env, &v, &vars, &["sync", "--json"]).await);
+        let resolved = serde_json::json!([
+            {"path": "lib.rs", "step": "syntax", "hunks": 1},
+        ]);
+        assert_eq!(synced["resolved"], resolved, "{synced}");
+        let conflicts: Vec<_> = synced["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|conflict| (conflict["path"].clone(), conflict["kind"].clone()))
+            .collect();
+        assert_eq!(
+            conflicts,
+            [(Value::from("notes.txt"), Value::from("markers"))],
+            "{synced}"
+        );
+        let both = format!("{one}\n{two}\n{three}");
+        assert_eq!(read(&v.join("lib.rs")).await, both.as_bytes());
+        assert!(read(&v.join("notes.txt")).await.contains(&b'<'));
 
         ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
         daemon.stop().await;
