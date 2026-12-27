@@ -235,6 +235,9 @@ pub(crate) struct State<F> {
     pub(crate) next_fh: u64,
     pub(crate) journal: Journal,
     pub(crate) invalidations: Vec<Invalidation>,
+    /// The files whose record lags behind them, as far as they know: a copy of a file of the
+    /// base not yet synced, times that writes changed. A sync of the state settles them.
+    pub(crate) lagging: BTreeSet<u64>,
     /// The base.
     pub(crate) base: TreeId,
     /// The time shown for the base's entries.
