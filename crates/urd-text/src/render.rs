@@ -17,6 +17,18 @@ pub struct Labels<'a> {
     pub right: &'a str,
 }
 
+impl Labels<'_> {
+    /// Refuses labels that hold a line break.
+    pub(crate) fn check(&self) -> Result<(), TextError> {
+        for label in [self.left, self.base, self.right] {
+            if label.bytes().any(|b| b == b'\n' || b == b'\r') {
+                return Err(TextError::LineBreakInLabel);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The length of the markers when no line of the files could be taken for one.
 const MARKER_LEN: usize = 7;
 
@@ -35,11 +47,7 @@ impl Merge<'_> {
     ///
     /// [`TextError::LineBreakInLabel`] if a label holds `\n` or `\r`, conflicts or not.
     pub fn render(&self, labels: &Labels<'_>) -> Result<Vec<u8>, TextError> {
-        for label in [labels.left, labels.base, labels.right] {
-            if label.bytes().any(|b| b == b'\n' || b == b'\r') {
-                return Err(TextError::LineBreakInLabel);
-            }
-        }
+        labels.check()?;
         if let Some(content) = self.content() {
             return Ok(content);
         }
@@ -69,19 +77,19 @@ impl Merge<'_> {
 
 /// A slice of a file. The chunks of a merge are its own, so their ranges are within its
 /// files: the empty slice is never used.
-fn slice<'a>(file: &'a [u8], range: &Range<usize>) -> &'a [u8] {
+pub(crate) fn slice<'a>(file: &'a [u8], range: &Range<usize>) -> &'a [u8] {
     file.get(range.clone()).unwrap_or_default()
 }
 
 /// How markers are written in one rendering.
-struct Markers {
-    len: usize,
-    eol: &'static [u8],
+pub(crate) struct Markers {
+    pub(crate) len: usize,
+    pub(crate) eol: &'static [u8],
 }
 
 impl Markers {
     /// A marker line: the marker, a space and the label if there is one, the line ending.
-    fn line(&self, out: &mut Vec<u8>, c: u8, label: &str) {
+    pub(crate) fn line(&self, out: &mut Vec<u8>, c: u8, label: &str) {
         out.extend(iter::repeat_n(c, self.len));
         if !label.is_empty() {
             out.push(b' ');
@@ -92,7 +100,7 @@ impl Markers {
 
     /// A side of a conflict, with the line ending added if its last line has none, so that
     /// the next marker starts its own line.
-    fn side(&self, out: &mut Vec<u8>, side: &[u8]) {
+    pub(crate) fn side(&self, out: &mut Vec<u8>, side: &[u8]) {
         out.extend_from_slice(side);
         if side.last().is_some_and(|&b| b != b'\n') {
             out.extend_from_slice(self.eol);
@@ -104,9 +112,12 @@ impl Markers {
 /// that starts a line of one of the files, when that run is 7 or longer. A line of the
 /// files then can't be taken for a marker.
 fn marker_len(files: [&[u8]; 3]) -> usize {
-    let longest = files
-        .iter()
-        .flat_map(|file| file.split(|&b| b == b'\n'))
+    marker_len_of(files.iter().map(|file| marker_run(file)).max().unwrap_or(0))
+}
+
+/// The longest run of one marker character that starts a line of `file`.
+pub(crate) fn marker_run(file: &[u8]) -> usize {
+    file.split(|&b| b == b'\n')
         .filter_map(|line| {
             let first = *line.first()?;
             MARKER_CHARS
@@ -114,7 +125,12 @@ fn marker_len(files: [&[u8]; 3]) -> usize {
                 .then(|| line.iter().take_while(|&&b| b == first).count())
         })
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+/// The length of the markers when the longest run of one marker character that starts a
+/// line is `longest`.
+pub(crate) fn marker_len_of(longest: usize) -> usize {
     if longest >= MARKER_LEN {
         longest.saturating_add(1)
     } else {
@@ -124,7 +140,7 @@ fn marker_len(files: [&[u8]; 3]) -> usize {
 
 /// The line ending of the markers: `\r\n` if the first terminated line of the first file
 /// that has one ends with `\r\n`, else `\n`.
-fn line_ending(files: [&[u8]; 3]) -> &'static [u8] {
+pub(crate) fn line_ending(files: [&[u8]; 3]) -> &'static [u8] {
     for file in files {
         if let Some(at) = file.iter().position(|&b| b == b'\n') {
             let crlf = at.checked_sub(1).and_then(|before| file.get(before)) == Some(&b'\r');
