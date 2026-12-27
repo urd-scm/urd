@@ -227,16 +227,22 @@
 //! [`Unified::write_to`] writes hunk by hunk, a line at a time, so a diff larger than
 //! memory can go to a pipe.
 
+mod attributes;
 mod diff;
 mod error;
 mod lines;
 mod merge;
 mod render;
+mod resolve;
 mod unified;
 
+pub use attributes::{Attributes, Command, MergeRule, PathRules};
 pub use diff::{Hunk, diff};
 pub use error::TextError;
 pub use lines::{Lines, MAX_LINES, TEXT_PROBE_LEN, is_text};
 pub use merge::{Chunk, Kind, Merge, merge};
 pub use render::Labels;
+pub use resolve::{
+    Commands, Known, Ladder, Learned, Resolution, Settled, Sides, Step, SyntaxMerge,
+};
 pub use unified::{CONTEXT, Unified, UnifiedHunk, unified};
