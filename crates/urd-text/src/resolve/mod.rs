@@ -308,6 +308,17 @@ impl Resolution {
         Ok(out)
     }
 
+    /// The resolution of the line merge `merged` before any step: its conflicts, with the
+    /// lines it takes around them.
+    pub fn of_merge(merged: &Merge<'_>) -> Self {
+        let files = Sides {
+            base: merged.base(),
+            ours: merged.left(),
+            theirs: merged.right(),
+        };
+        Self::new(files, pieces_of(merged))
+    }
+
     /// What a person or an agent settled, given the file they committed after this
     /// resolution: for each conflict left whose place in `committed` is certain, its sides
     /// and the lines that took its place. See [`Learned`].
