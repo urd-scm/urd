@@ -466,7 +466,32 @@ impl Ladder<'_> {
         let (Some(command), Some(commands)) = (rules.format, self.commands) else {
             return;
         };
-        let _ = (path, files, command, commands, resolution);
+        if !commands.allows(command) {
+            return;
+        }
+        let format = |file: &[u8]| commands.format(path, command, file);
+        let Some(base) = format(files.base) else {
+            return;
+        };
+        let Some(ours) = format(files.ours) else {
+            return;
+        };
+        let Some(theirs) = format(files.theirs) else {
+            return;
+        };
+        let formatted = Sides {
+            base: &base,
+            ours: &ours,
+            theirs: &theirs,
+        };
+        let Ok(merged) = merge(&base, &ours, &theirs) else {
+            return;
+        };
+        let mut again = Resolution::new(formatted, pieces_of(&merged));
+        realign::run(&mut again);
+        if let Some(content) = again.content() {
+            resolution.settle_all(Step::Format, content);
+        }
     }
 
     /// Step 5: each conflict left that a known resolution settles.
