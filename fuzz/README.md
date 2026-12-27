@@ -60,8 +60,9 @@ holds; the expected bytes in the tests of the crate it fuzzes are the best sourc
 `path_parse` reads UTF-8 text: one path, or two separated by a NUL byte. `text_merge` reads
 three files, base, left and right, each separated from the next by two NUL bytes.
 `syntax_merge` reads one byte that chooses the language (its value modulo the number of
-languages the fuzz crate builds, in the order of `Language::ALL`: see `fuzz/Cargo.toml`),
-then three files, base, ours and theirs, each separated from the next by two NUL bytes.
+languages the fuzz crate builds, in the order of `Language::ALL`: the features in
+`fuzz/Cargo.toml` build 17, TypeScript bringing TSX and OCaml its interfaces), then three
+files, base, ours and theirs, each separated from the next by two NUL bytes.
 `text_unified` reads one byte for the context (`0xff` for the largest, any other byte its
 value modulo 8), then two files, old and new, separated by two NUL bytes. It checks the
 diffs with the reader in `crates/urd-text/tests/unified_reader/`, which the property tests
