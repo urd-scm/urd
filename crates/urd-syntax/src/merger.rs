@@ -525,6 +525,18 @@ impl<'n> Merger<'_, '_> {
         if a.kind_id() != b.kind_id() || a.descendant_count() != b.descendant_count() {
             return Ok(false);
         }
+        // Tokens and text of their own the same in both: the same bytes but for spaces. A
+        // look at the bytes first, which turns most nodes away without a walk.
+        self.charge(a.end_byte() - a.start_byte() + b.end_byte() - b.start_byte())?;
+        let (text_a, text_b) = (self.node_text(side_a, a), self.node_text(side_b, b));
+        let not_space = |byte: &&u8| !byte.is_ascii_whitespace();
+        if !text_a
+            .iter()
+            .filter(not_space)
+            .eq(text_b.iter().filter(not_space))
+        {
+            return Ok(false);
+        }
         self.charge(a.descendant_count())?;
         let (mut cursor_a, mut cursor_b) = (a.walk(), b.walk());
         loop {
@@ -562,21 +574,22 @@ impl<'n> Merger<'_, '_> {
 
     /// Whether a node has text of its own, not spaces, outside its children.
     fn has_own_text(&self, side: Side, node: Node<'_>) -> bool {
-        let mut at = node.start_byte();
-        let mut cursor = node.walk();
-        let mut gaps = Vec::new();
-        for child in node.children(&mut cursor) {
-            gaps.push((at, child.start_byte()));
-            at = child.end_byte();
-        }
-        gaps.push((at, node.end_byte()));
-        gaps.into_iter().any(|(from, to)| {
+        let written = |from: usize, to: usize| {
             from < to
                 && self
                     .text(side, from, to)
                     .iter()
                     .any(|byte| !byte.is_ascii_whitespace())
-        })
+        };
+        let mut at = node.start_byte();
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if written(at, child.start_byte()) {
+                return true;
+            }
+            at = child.end_byte();
+        }
+        written(at, node.end_byte())
     }
 
     /// Merges a node both sides changed, covering these ranges of the three texts.
