@@ -200,7 +200,7 @@
 //!    three sides, in the resolutions the caller keeps ([`Known`]); one found settles it.
 //!    The caller learns them from the files people commit after a merge with conflicts:
 //!    [`Resolution::learn`] reads back what took each conflict's place, where that place
-//!    is certain. Ours and theirs may be met in either order ([`Sides::unordered`]).
+//!    is certain. A conflict may be met from the other side ([`Sides::swapped`]).
 //!
 //! A binary file, or a path the rule `binary` names, both sides having changed it, is
 //! refused with [`TextError::NotText`] unless `ours` or `theirs` settles it or
