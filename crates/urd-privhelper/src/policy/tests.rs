@@ -624,7 +624,7 @@ fn allow_root_is_refused_unless_the_administrator_allows_it() {
         Refusal::AllowRoot
     );
     assert_eq!(fake.calls(), Vec::<String>::new());
-    assert!(h.records().is_empty());
+    assert_eq!(h.records().len(), 0);
 
     let fake = Fake::new();
     let h =

@@ -59,6 +59,13 @@ pub struct Redirected {
     pub folder: PathBuf,
     /// Whether the folder was removed, with what it held.
     pub discarded: bool,
+    /// How the mount shows it: `bind` for an ordinary folder on which Urd's privileged
+    /// helper binds the folder; left out for a link.
+    #[serde(skip_serializing_if = "is_link")]
+    pub kind: String,
+    /// What the daemon did otherwise than asked: a bind made a link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// The path, for a person in the working directory.
     #[serde(skip)]
     pub shown: PathBuf,
@@ -74,13 +81,21 @@ impl Document for Redirected {
 impl Answer for Redirected {
     fn write_text(&self, out: &mut dyn io::Write) -> io::Result<()> {
         let (shown, folder) = (self.shown.display(), self.folder.display());
+        if let Some(warning) = &self.warning {
+            writeln!(out, "warning: {warning}")?;
+        }
+        let what = if self.kind == "bind" {
+            "a bind of"
+        } else {
+            "a link to"
+        };
         match self.action {
             "added" if !self.mounted => writeln!(
                 out,
-                "redirected {shown}: a link to {folder}, once the working copy is mounted"
+                "redirected {shown}: {what} {folder}, once the working copy is mounted"
             ),
-            "added" => writeln!(out, "redirected {shown}: a link to {folder}"),
-            "kept" => writeln!(out, "{shown} is redirected already: a link to {folder}"),
+            "added" => writeln!(out, "redirected {shown}: {what} {folder}"),
+            "kept" => writeln!(out, "{shown} is redirected already: {what} {folder}"),
             _ => {
                 let fate = if self.discarded { "removed" } else { "kept" };
                 writeln!(
@@ -113,6 +128,12 @@ pub struct RedirectionEntry {
     /// Its folder, on the local disk: an absolute path.
     #[serde(serialize_with = "crate::failure::path_text")]
     pub folder: PathBuf,
+    /// `bind` for a folder Urd's privileged helper binds; left out for a link.
+    #[serde(skip_serializing_if = "is_link")]
+    pub kind: String,
+    /// Whether the working copy holds files at the path, which the redirection hides.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shadows: bool,
 }
 
 impl Document for Redirections {
@@ -129,7 +150,19 @@ impl Answer for Redirections {
                 Ok(path) => for_person(&self.cwd, &system_path(&self.top, &path)),
                 Err(_) => PathBuf::from(&entry.path),
             };
-            writeln!(out, "{} -> {}", shown.display(), entry.folder.display())?;
+            let bound = if entry.kind == "bind" { " (bound)" } else { "" };
+            writeln!(
+                out,
+                "{} -> {}{bound}",
+                shown.display(),
+                entry.folder.display()
+            )?;
+            if entry.shadows {
+                writeln!(
+                    out,
+                    "  the working copy holds files there, hidden while it is redirected"
+                )?;
+            }
         }
         Ok(())
     }
@@ -143,7 +176,11 @@ impl Answer for Redirections {
 /// daemon does not run; `usage` for a path outside the working copy, or its top;
 /// `redirect-refused` for a path that may not be redirected; `no-daemon` if no daemon runs;
 /// the daemon's failures.
-pub async fn add<E: Env>(path: &Path, context: &mut Context<E>) -> Result<Redirected, Failure> {
+pub async fn add<E: Env>(
+    path: &Path,
+    kind: Option<&str>,
+    context: &mut Context<E>,
+) -> Result<Redirected, Failure> {
     let mounted = virtual_one(context).await?;
     let location = Location::of_top(mounted.top.clone());
     let named = named(&location, context.cwd(), path)?;
@@ -164,6 +201,7 @@ pub async fn add<E: Env>(path: &Path, context: &mut Context<E>) -> Result<Redire
     let request = pn::RedirectRequest {
         workspace: mounted.workspace.clone(),
         path: named.as_str().to_owned(),
+        kind: kind.unwrap_or_default().to_owned(),
         ..Default::default()
     };
     let answer = control
@@ -188,6 +226,8 @@ pub async fn add<E: Env>(path: &Path, context: &mut Context<E>) -> Result<Redire
         path: named.as_str().to_owned(),
         folder: PathBuf::from(&redirection.folder),
         discarded: false,
+        kind: kind_of(&redirection.kind),
+        warning: (!answer.warning.is_empty()).then(|| answer.warning.clone()),
         shown,
         mounted: answer
             .workspace
@@ -242,6 +282,8 @@ pub async fn remove<E: Env>(
         path: named.as_str().to_owned(),
         folder: PathBuf::from(&redirection.folder),
         discarded: answer.discarded,
+        kind: kind_of(&redirection.kind),
+        warning: None,
         shown,
         mounted: answer
             .workspace
@@ -276,6 +318,8 @@ pub async fn list<E: Env>(context: &mut Context<E>) -> Result<Redirections, Fail
             .redirections
             .into_iter()
             .map(|redirection| RedirectionEntry {
+                kind: kind_of(&redirection.kind),
+                shadows: redirection.shadows,
                 path: redirection.path,
                 folder: PathBuf::from(redirection.folder),
             })
@@ -428,4 +472,18 @@ fn refusal_failure(
         _ => return bad_answer(location, &refusal.message),
     };
     refused(path, shown, reason, other, message)
+}
+
+/// The kind of a redirection as the daemon names it: `link` for none (an older daemon's).
+fn kind_of(kind: &str) -> String {
+    if kind.is_empty() { "link" } else { kind }.to_owned()
+}
+
+/// Whether `kind` is a link's, which the answers leave out.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if takes a reference"
+)]
+fn is_link(kind: &String) -> bool {
+    kind == "link"
 }

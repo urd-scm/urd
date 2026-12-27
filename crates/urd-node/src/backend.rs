@@ -33,6 +33,22 @@ where
         }
     }
 
+    /// Who made its mount: `None` for an NFS mount a daemon before made.
+    pub(crate) fn mounted_by(&self) -> Option<mount::MountedBy> {
+        match self {
+            Self::Fuse(served) => Some(served.mounted_by()),
+            Self::Nfs(served) => served.mounted_by(),
+        }
+    }
+
+    /// Whether its large files' reads are passed through to the files of the caches.
+    pub(crate) fn passthrough(&self) -> bool {
+        match self {
+            Self::Fuse(served) => served.passthrough(),
+            Self::Nfs(served) => served.passthrough(),
+        }
+    }
+
     /// What tells the kernel what is stale, for a call that changes the workspace while
     /// it is served.
     pub(crate) fn notifier(&self) -> Notifier<E, S, O> {
@@ -90,6 +106,31 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Notifier<E, S, O> {
         match self {
             Self::Fuse(notifier) => notifier.tell(true).await,
             Self::Nfs(toucher) => toucher.touch(changed).await,
+        }
+    }
+
+    /// Binds the folder of the redirection `path`, asked as a bind, into the mount: whether
+    /// it is bound (a link, where it can't be).
+    ///
+    /// # Errors
+    ///
+    /// The failure of the FUSE device.
+    pub(crate) async fn bind_redirection(&self, path: &RepoPath) -> io::Result<bool> {
+        match self {
+            Self::Fuse(notifier) => notifier.bind_redirection(path).await,
+            Self::Nfs(_) => Ok(false),
+        }
+    }
+
+    /// Undoes the bind of the redirection `path`, if it is bound.
+    ///
+    /// # Errors
+    ///
+    /// The helper's failure: the bind stays.
+    pub(crate) async fn unbind_redirection(&self, path: &RepoPath) -> io::Result<()> {
+        match self {
+            Self::Fuse(notifier) => notifier.unbind_redirection(path).await,
+            Self::Nfs(_) => Ok(()),
         }
     }
 

@@ -7,7 +7,9 @@
 
 #![allow(
     clippy::disallowed_methods,
-    reason = "a fake helper for tests: one thread on a socket pair, outside any simulation"
+    clippy::expect_used,
+    reason = "a fake helper for tests: one thread on a socket pair, outside any simulation, \
+              which panics if it can't be made"
 )]
 
 use std::io::{self, IoSlice, IoSliceMut};

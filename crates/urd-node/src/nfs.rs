@@ -14,8 +14,13 @@
 //! - **Nothing tells the client what is stale.** After a move of the base, the daemon opens
 //!   and closes each path the move changed, and each folder above it, through the mount
 //!   ([`Toucher`]): the client asks the server again at each open.
-//! - **Mounting takes root.** Until a privileged helper does it, the daemon runs `mount`
-//!   and `umount` as root itself, or through `sudo -n` (see [`urd_nfs::mount`]).
+//! - **Mounting takes root.** Urd's privileged helper mounts and unmounts where one answers
+//!   ([`crate::helper`]); else the daemon runs `mount` and `umount` as root itself, or
+//!   through `sudo -n` (see [`urd_nfs::mount`]).
+//! - **The port is the mount's for its whole life.** The client connects again to whatever
+//!   listens on it, so the server keeps listening until the mount is gone: a mount a
+//!   program still uses when it is unmounted is detached, and served until the daemon
+//!   ends.
 //! - Redirected paths are not shown yet, nor is a file of the base held open counted as
 //!   read by the passes of the caches.
 //!
@@ -32,7 +37,8 @@ use urd_nfs::{Hidden, Server, Serving};
 use urd_types::path::RepoPath;
 use urd_vfs::{Overlay, Owner, ROOT, RequestFs, Source, Vfs};
 
-use crate::mount::ServeOptions;
+use crate::helper::HelperLink;
+use crate::mount::{HelperUse, MountedBy, ServeOptions};
 
 /// What the record of a working copy served over NFS keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,10 +97,11 @@ pub async fn release<E: Env>(env: &E, top: &Path) {
         return;
     }
     let at = top.to_path_buf();
-    match env
-        .blocking(move || urd_nfs::mount::unmount(&at, true))
-        .await
-    {
+    let unmounted = move || match HelperLink::connect().map(|link| link.unmount(&at)) {
+        Some(Ok(())) => Ok(()),
+        _ => urd_nfs::mount::unmount(&at, true),
+    };
+    match env.blocking(unmounted).await {
         Ok(()) => {
             tracing::info!(top = %top.display(), "what was left mounted over NFS is unmounted");
         }
@@ -120,6 +127,10 @@ pub struct Served<E: Env, S: Source, O: Overlay<File = FileOf<E>>> {
     server: Arc<Server<E, S, O>>,
     serving: Option<Serving>,
     top: PathBuf,
+    /// Whether it is mounted through the helper.
+    helper: HelperUse,
+    /// Who made the mount, once made.
+    mounted_by: Option<MountedBy>,
 }
 
 impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O>
@@ -143,6 +154,7 @@ where
         options: ServeOptions,
     ) -> io::Result<Self> {
         let hidden = hidden(&vfs, &options.hidden).await;
+        let helper = options.helper.clone();
         let user = Owner {
             uid: rustix::process::getuid().as_raw(),
             gid: rustix::process::getgid().as_raw(),
@@ -177,7 +189,20 @@ where
             server,
             serving: Some(serving),
             top: PathBuf::new(),
+            helper,
+            mounted_by: None,
         })
+    }
+
+    /// Who made the mount: [`MountedBy::Helper`], [`MountedBy::Root`] or
+    /// [`MountedBy::Sudo`]; `None` for one a daemon before made, taken as it is.
+    pub fn mounted_by(&self) -> Option<MountedBy> {
+        self.mounted_by
+    }
+
+    /// Whether reads are passed through to the files of the caches: never over NFS.
+    pub fn passthrough(&self) -> bool {
+        false
     }
 
     /// The port it listens on.
@@ -199,12 +224,37 @@ where
             return Ok(self);
         }
         let (at, port) = (top.to_path_buf(), self.port());
+        let link = match &self.helper {
+            HelperUse::Off => None,
+            HelperUse::Auto => HelperLink::connect(),
+            HelperUse::Link(link) => Some(Arc::clone(link)),
+        };
         let mounted = self
             .env
-            .blocking(move || urd_nfs::mount::mount(&at, port))
+            .blocking(move || {
+                // The helper first; then root itself, or sudo.
+                if let Some(link) = link {
+                    match link.mount_nfs(port, &at) {
+                        Ok(()) => return Ok(MountedBy::Helper),
+                        Err(error) => {
+                            tracing::info!(top = %at.display(), %error, "the privileged helper didn't mount NFS");
+                        }
+                    }
+                }
+                urd_nfs::mount::mount(&at, port).map(|()| {
+                    if rustix::process::geteuid().is_root() {
+                        MountedBy::Root
+                    } else {
+                        MountedBy::Sudo
+                    }
+                })
+            })
             .await;
         match mounted {
-            Ok(()) => Ok(self),
+            Ok(by) => {
+                self.mounted_by = Some(by);
+                Ok(self)
+            }
             Err(error) => {
                 self.stop().await;
                 Err(if error.kind() == io::ErrorKind::PermissionDenied {
@@ -261,9 +311,43 @@ where
     pub async fn unmount(mut self) -> io::Result<()> {
         let synced = self.vfs().sync().await;
         let at = self.top.clone();
+        let port = self.port();
+        let helper = !matches!(self.mounted_by, Some(MountedBy::Root | MountedBy::Sudo))
+            && !matches!(self.helper, HelperUse::Off);
+        let link = match &self.helper {
+            HelperUse::Link(link) if link.is_open() => Some(Arc::clone(link)),
+            _ => None,
+        };
         let unmounted = self
             .env
-            .blocking(move || urd_nfs::mount::unmount(&at, false))
+            .blocking(move || {
+                // The helper's (or one a daemon before made) through the helper, which
+                // unmounts lazily only: whether the client still holds the server says if
+                // a program uses it.
+                if helper
+                    && let Some(link) = link.or_else(HelperLink::connect)
+                    && link.unmount(&at).is_ok()
+                {
+                    return if urd_nfs::mount::client_of(port) == Some(true) {
+                        Err(io::Error::new(
+                            io::ErrorKind::ResourceBusy,
+                            format!(
+                                "{} is in use: it is unmounted once the last program lets go",
+                                at.display()
+                            ),
+                        ))
+                    } else {
+                        Ok(())
+                    };
+                }
+                match urd_nfs::mount::unmount(&at, false) {
+                    Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+                        urd_nfs::mount::unmount(&at, true)?;
+                        Err(error)
+                    }
+                    other => other,
+                }
+            })
             .await;
         match unmounted {
             Ok(()) => {
@@ -271,10 +355,7 @@ where
                 synced.map_err(|error| io::Error::other(error.to_string()))
             }
             Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
-                let at = self.top.clone();
-                self.env
-                    .blocking(move || urd_nfs::mount::unmount(&at, true))
-                    .await?;
+                // Detached, still used: its port stays the server's.
                 if let Some(serving) = self.serving.take() {
                     let server = Arc::clone(&self.server);
                     tokio::spawn(async move {

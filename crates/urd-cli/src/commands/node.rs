@@ -97,6 +97,15 @@ pub struct MountEntry {
     /// How long until that try, when the daemon was asked, in whole seconds rounded up.
     #[serde(skip)]
     pub next_try_in: Option<u64>,
+    /// Who made its mount: `helper` (Urd's privileged helper), `fusermount3`, `root` or
+    /// `sudo`; left out while it is not mounted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mounted_by: Option<String>,
+    /// Whether the reads of its large files are passed through to the files of the caches.
+    pub passthrough: bool,
+    /// Whether root may enter its mount.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_root: bool,
 }
 
 impl Document for Status {
@@ -127,11 +136,23 @@ impl Answer for Status {
         }
         for mount in &self.mounts {
             match &mount.error {
-                None => writeln!(
-                    out,
-                    "{} mounts {} ({})",
-                    mount.top, mount.url, mount.follows
-                )?,
+                None => {
+                    let how = match (&mount.mounted_by, mount.passthrough) {
+                        (Some(by), true) => format!(", by {by}, reads passed through"),
+                        (Some(by), false) => format!(", by {by}"),
+                        (None, _) => String::new(),
+                    };
+                    let root = if mount.allow_root {
+                        ", root may enter"
+                    } else {
+                        ""
+                    };
+                    writeln!(
+                        out,
+                        "{} mounts {} ({}{how}{root})",
+                        mount.top, mount.url, mount.follows
+                    )?;
+                }
                 Some(error) => {
                     let again = match mount.next_try_in {
                         Some(secs) => format!(" (next try in {secs} s)"),
@@ -277,6 +298,9 @@ async fn listed<E: Env>(env: &E, found: &urd_node::Found) -> Result<Vec<MountEnt
                 error: (!workspace.error.is_empty()).then_some(workspace.error),
                 next_try,
                 next_try_in: next_try.map(|at| at.saturating_sub(now).div_ceil(1_000)),
+                mounted_by: (!workspace.mounted_by.is_empty()).then_some(workspace.mounted_by),
+                passthrough: workspace.passthrough,
+                allow_root: workspace.allow_root,
             }
         })
         .collect();
@@ -308,6 +332,34 @@ pub async fn run<E: Env>(
     }
     if let Some(token) = tokens::from_var(context.vars())? {
         options = options.with_token(token);
+    }
+    if context
+        .vars()
+        .get(node::HELPER_VAR)
+        .is_some_and(|value| value == "off")
+    {
+        options = options.with_helper(false);
+    }
+    if let Some(value) = context.vars().get(node::PASSTHROUGH_MIN_VAR) {
+        let text = value.to_string_lossy();
+        let min = if text == "off" {
+            Some(u64::MAX)
+        } else {
+            node::parse_size(&text)
+        };
+        let min = min.ok_or_else(|| {
+            Failure::new(
+                format!("{} is no size: {text:?}", node::PASSTHROUGH_MIN_VAR),
+                Some("give bytes, a number and a unit (64KiB), or off".to_owned()),
+                Details::Usage {
+                    problem: "invalid-value",
+                    argument: Some(node::PASSTHROUGH_MIN_VAR.to_owned()),
+                    value: Some(text.into_owned()),
+                    suggestions: Vec::new(),
+                },
+            )
+        })?;
+        options = options.with_passthrough_min(min);
     }
     let daemon = Node::open(env.clone(), &dir, options)
         .await

@@ -109,18 +109,32 @@ jobs:
     name: privileged helper (linux, root)
     runs-on: ubuntu-latest
     # A hard NFS mount whose server stopped answering would wait for ever.
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build the helper and its tests
+      - name: Install FUSE, NFS and bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fuse3 nfs-common bubblewrap
+          # Ubuntu keeps unprivileged user namespaces from programs without an AppArmor
+          # profile: the sandbox test runs bwrap and unshare -r as the user.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Build the helper and its tests, and the daemon's mount tests
         run: |
           cargo build -p urd-privhelper --bin urd-privhelper
           cargo test -p urd-privhelper --test root --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.name == "root" and .executable != null) | .executable' \
             > root-tests
           test -s root-tests
+          cargo test -p urd-node --all-features --test mount --test nfs --no-run --message-format=json \
+            > node-tests.json
+          jq -r 'select(.reason == "compiler-artifact" and .target.name == "mount" and .executable != null) | .executable' \
+            node-tests.json > mount-tests
+          jq -r 'select(.reason == "compiler-artifact" and .target.name == "nfs" and .executable != null) | .executable' \
+            node-tests.json > nfs-tests
+          test -s mount-tests && test -s nfs-tests
       - name: Install the helper, its units and its group
         run: |
           uname -r
@@ -148,6 +162,51 @@ jobs:
               URD_PRIVHELPER_OTHER_USER=urdother \
               URD_PRIVHELPER_RESTART="sudo -n systemctl restart urd-privhelper.service" \
             /tmp/urd-privhelper-tests/root --test-threads=1 --nocapture
+      # The daemon's mount tests, through the helper: every mount of the model test passes
+      # large files through, the reads passed through and their backing files, binds of
+      # redirections, a build in a user-namespace sandbox, what passthrough costs, and an
+      # NFS mount's port held for its life.
+      - name: Test the daemon's mounts through the helper
+        run: |
+          mkdir -p -m 0755 /tmp/urd-privhelper-tests/mounts
+          install -m 0755 "$(cat mount-tests)" /tmp/urd-privhelper-tests/mount
+          install -m 0755 "$(cat nfs-tests)" /tmp/urd-privhelper-tests/nfs
+          sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env PATH="$PATH" HOME="$HOME" \
+              URD_PRIVHELPER_TESTS=required \
+              URD_FUSE_MOUNT_TESTS=required \
+              URD_SANDBOX_TESTS=required \
+              URD_PASSTHROUGH_SPEED=1 \
+              URD_MOUNT_TEST_DIR=/tmp/urd-privhelper-tests/mounts \
+              URD_PRIVHELPER_OTHER_USER=urdother \
+            /tmp/urd-privhelper-tests/mount --test-threads=1 --nocapture
+          sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env PATH="$PATH" HOME="$HOME" \
+              URD_PRIVHELPER_TESTS=required \
+              URD_NFS_MOUNT_TESTS=required \
+              URD_MOUNT_TEST_DIR=/tmp/urd-privhelper-tests/mounts \
+            /tmp/urd-privhelper-tests/nfs listener --test-threads=1 --nocapture
+      # Then with root let in, as the administrator allows in /etc/urd/privhelper.toml.
+      - name: Test root let into a mount
+        run: |
+          sudo install -d -m 0755 /etc/urd
+          printf 'allow_root = true\n' | sudo tee /etc/urd/privhelper.toml
+          sudo systemctl restart urd-privhelper.service
+          sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env PATH="$PATH" HOME="$HOME" \
+              URD_PRIVHELPER_TESTS=required \
+              URD_PRIVHELPER_ALLOW_ROOT=1 \
+              URD_PRIVHELPER_TEST_DIR=/tmp/urd-privhelper-tests/work \
+              URD_PRIVHELPER_OTHER_USER=urdother \
+            /tmp/urd-privhelper-tests/root allow_root --test-threads=1 --nocapture
+          sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env PATH="$PATH" HOME="$HOME" \
+              URD_PRIVHELPER_TESTS=required \
+              URD_FUSE_MOUNT_TESTS=required \
+              URD_PRIVHELPER_ALLOW_ROOT=1 \
+              URD_MOUNT_TEST_DIR=/tmp/urd-privhelper-tests/mounts \
+              URD_PRIVHELPER_OTHER_USER=urdother \
+            /tmp/urd-privhelper-tests/mount root_enters --test-threads=1 --nocapture
       - name: The helper's log
         if: always()
         run: |

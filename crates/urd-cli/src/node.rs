@@ -36,6 +36,14 @@ pub const NODE_DIR_VAR: &str = "URD_NODE_DIR";
 /// over the configuration's `node.cache-limit`.
 pub const CACHE_LIMIT_VAR: &str = "URD_NODE_CACHE_LIMIT";
 
+/// The variable that names the size from which the daemon passes reads of a file through
+/// to the file of its cache, on the mounts Urd's privileged helper made: `off` for none
+/// (64 KiB by default).
+pub const PASSTHROUGH_MIN_VAR: &str = "URD_NODE_PASSTHROUGH_MIN";
+
+/// The variable that, `off`, keeps the daemon from mounting through Urd's privileged helper.
+pub const HELPER_VAR: &str = "URD_NODE_HELPER";
+
 /// The bytes `text` says: a number of bytes, or a number then a unit, `B`, `KiB`, `MiB`,
 /// `GiB` or `TiB` in any case, a space between or not; `None` if it says none, or more than
 /// fits in 64 bits.

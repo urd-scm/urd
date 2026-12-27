@@ -336,6 +336,7 @@ async fn mount<E: Env>(args: &CloneArgs, context: &mut Context<E>) -> Result<Clo
         regions: access.reads.iter().map(ToString::to_string).collect(),
         version,
         backend: args.backend.clone().unwrap_or_default(),
+        allow_root: args.allow_root,
         ..Default::default()
     };
     control.mount(request).await.map_err(|e| failed(&e))?;

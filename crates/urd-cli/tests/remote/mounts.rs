@@ -667,6 +667,9 @@ fn a_crash_of_the_daemon_leaves_a_dead_mount_that_its_next_start_mounts_again_wi
         let mounts = listing["mounts"].as_array().unwrap();
         assert_eq!(mounts.len(), 1, "{listing}");
         assert_eq!(mounts[0]["mounted"], true, "{listing}");
+        // No privileged helper here: fusermount3 mounts, and the daemon serves the reads.
+        assert_eq!(mounts[0]["mounted_by"], "fusermount3", "{listing}");
+        assert_eq!(mounts[0]["passthrough"], false, "{listing}");
         let after = doc(&ok(&env, &top, &vars, &["status", "--json"]).await);
         assert_eq!(changes(&after), changes(&before), "{after}");
         let at = top.clone();

@@ -247,6 +247,15 @@ const fn takes_no_reply(op: u32) -> bool {
     )
 }
 
+/// Whether the operation `op` is served whoever asks: it gives back what the kernel holds.
+const fn always_served(op: u32) -> bool {
+    takes_no_reply(op)
+        || matches!(
+            op,
+            opcode::RELEASE | opcode::RELEASEDIR | opcode::DESTROY | opcode::INIT
+        )
+}
+
 /// Parses one request and hands it to `fs` with its reply.
 fn dispatch<F: Filesystem>(fd: &Arc<OwnedFd>, fs: &F, negotiated: &Negotiated, bytes: &[u8]) {
     let request = match request::parse(bytes, negotiated) {
@@ -268,6 +277,9 @@ fn dispatch<F: Filesystem>(fd: &Arc<OwnedFd>, fs: &F, negotiated: &Negotiated, b
     };
     let ino = h.nodeid;
     let passthrough = negotiated.passthrough();
+    if !always_served(h.opcode) && !fs.admits(&ctx) {
+        return r.answer(Errno::EACCES);
+    }
     match request.op {
         Operation::Init(_) => r.answer(Errno::EPROTO),
         Operation::Destroy => {

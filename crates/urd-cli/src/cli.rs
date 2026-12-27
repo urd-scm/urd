@@ -386,6 +386,10 @@ pub struct CloneArgs {
     /// (NFS version 3 on the loopback, which mounting takes root for)
     #[arg(long, value_name = "BACKEND", value_parser = ["fuse", "nfs"], conflicts_with = "materialized")]
     pub backend: Option<String>,
+    /// Let root enter the mount, as a container runtime run as root needs: Urd's privileged
+    /// helper makes it, if its administrator allows it; every other user is refused
+    #[arg(long, conflicts_with_all = ["materialized", "backend"])]
+    pub allow_root: bool,
 }
 
 /// The arguments of `urd status`.
@@ -424,6 +428,10 @@ pub enum RedirectCommand {
         /// The path, from the working directory: one the working copy holds nothing at
         #[arg(value_name = "PATH")]
         path: PathBuf,
+        /// How the mount shows it: `link`, the default, or `bind`, an ordinary folder on
+        /// which Urd's privileged helper binds the folder (a link where there is none)
+        #[arg(long, value_name = "KIND", value_parser = ["link", "bind"])]
+        kind: Option<String>,
     },
     /// Show a path as the working copy holds it again
     Remove {

@@ -125,6 +125,31 @@ pub fn unmount(top: &Path, lazily: bool) -> io::Result<()> {
     }
 }
 
+/// Whether the kernel's NFS client still holds a connection to the server on `port` of
+/// 127.0.0.1, as `/proc/fs/nfsfs/servers` lists it: as it does while a mount of it stands,
+/// detached or not. `None` if the list can't be read.
+pub fn client_of(port: u16) -> Option<bool> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a file of the kernel's, read once, outside any simulation"
+    )]
+    let list = std::fs::read_to_string("/proc/fs/nfsfs/servers").ok()?;
+    Some(client_in(&list, port))
+}
+
+/// Whether the list of `/proc/fs/nfsfs/servers` `list` holds the server on `port` of
+/// 127.0.0.1.
+pub fn client_in(list: &str, port: u16) -> bool {
+    list.lines().skip(1).any(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        fields.next() == Some("7f000001")
+            && fields
+                .next()
+                .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+                == Some(port)
+    })
+}
+
 /// The port of the server the NFS mount at `top` names, if an NFS mount of the loopback is
 /// there: read from the system's table of mounts, never through the mount, which may wait
 /// for a server that is gone. Linux's table only: elsewhere, none is found.
