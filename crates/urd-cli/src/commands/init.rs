@@ -119,7 +119,9 @@ pub async fn run<E: Env>(dir: Option<PathBuf>, context: &mut Context<E>) -> Resu
     let top = top_of(dir, context);
     let location = Location::of_top(top.clone());
     let env = context.env().clone();
-    refuse_unmounted(&env, crate::node::folder(context.vars()).as_deref(), &top).await?;
+    let node = crate::node::folder(context.vars());
+    // Boxed: the command's future stays small.
+    Box::pin(refuse_unmounted(&env, node.as_deref(), &top)).await?;
     let (fs, at) = (env.fs().clone(), location.clone());
     env.blocking(move || make_dirs(&fs, &at)).await?;
     let store = store_dir(&location);

@@ -92,7 +92,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O> {
         .with_redirections(Arc::clone(&redirections));
         let stats = adapter.stats();
         // The kernel keeps the targets of links: those of the redirected paths too, which
-        // never change (see `Adapter::link_entry`).
+        // never change, but none of their entries (see the adapter's documentation).
         let config = Config {
             threads: options.threads,
             ..Config::default()
