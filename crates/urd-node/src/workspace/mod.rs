@@ -324,6 +324,11 @@ pub(crate) struct Workspaces<E: Env> {
     started: AtomicBool,
     /// Wakes the calls that wait for it.
     start: tokio::sync::Notify,
+    /// Whether those kept are mounted at the daemon's start only once a call waits for them:
+    /// for a check.
+    after_a_call: bool,
+    /// Told by each call that waits for them.
+    waited: tokio::sync::Notify,
     /// The tokens of the daemon's user, which the working copies fetch with.
     tokens: Arc<UserTokens<E>>,
 }
@@ -341,13 +346,25 @@ impl<E: Env> Workspaces<E> {
             kept: tokio::sync::Mutex::new(BTreeMap::new()),
             started: AtomicBool::new(false),
             start: tokio::sync::Notify::new(),
+            after_a_call: false,
+            waited: tokio::sync::Notify::new(),
             tokens: Arc::new(tokens),
         }
+    }
+
+    /// The same, mounting those kept at the daemon's start only once a call waits for them
+    /// if `after` (see [`crate::NodeOptions::with_mounts_after_a_call`]).
+    pub(crate) fn mounting_after_a_call(mut self, after: bool) -> Self {
+        self.after_a_call = after;
+        self
     }
 
     /// Waits until the working copies kept at the daemon's start were mounted, or failed
     /// to.
     pub(crate) async fn ready(&self) {
+        if self.after_a_call {
+            self.waited.notify_one();
+        }
         loop {
             let woken = self.start.notified();
             if self.started.load(Ordering::Acquire) {
@@ -364,6 +381,9 @@ impl<E: Env> Workspaces<E> {
     /// Mounts every working copy kept: one that fails to mount is kept, with why, and when
     /// it is tried again. The calls wait until it ends.
     pub(crate) async fn start(&self) {
+        if self.after_a_call {
+            self.waited.notified().await;
+        }
         self.mount_kept().await;
         self.clean_redirections().await;
         self.started.store(true, Ordering::Release);
