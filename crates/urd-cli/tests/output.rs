@@ -368,6 +368,35 @@ fn a_backend_is_fuse_or_nfs_and_for_a_virtual_working_copy_alone() {
 }
 
 #[test]
+fn root_may_enter_a_fuse_mount_alone() {
+    let err = "urd: the argument '--allow-root' cannot be used with '--materialized'\nhint: `urd help clone` tells what it accepts\n";
+    assert_eq!(
+        run(&["clone", "https://host/mono", "--allow-root", "--materialized"]),
+        failed(err)
+    );
+    let err = "urd: the argument '--allow-root' cannot be used with '--backend <BACKEND>'\nhint: `urd help clone` tells what it accepts\n";
+    assert_eq!(
+        run(&[
+            "clone",
+            "https://host/mono",
+            "--allow-root",
+            "--backend",
+            "nfs"
+        ]),
+        failed(err)
+    );
+}
+
+#[test]
+fn a_redirection_is_a_link_or_a_bind() {
+    let err = "urd: invalid value 'mount' for '--kind <KIND>'\n  [possible values: link, bind]\nhint: `urd help redirect add` tells what it accepts\n";
+    assert_eq!(
+        run(&["redirect", "add", "target", "--kind", "mount"]),
+        failed(err)
+    );
+}
+
+#[test]
 fn a_missing_value() {
     let err = "urd: a value is required for '--repository <DIR>' but none was supplied\nhint: `urd help` tells what it accepts\n";
     assert_eq!(run(&["-R"]), failed(err));
