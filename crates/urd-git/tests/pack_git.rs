@@ -1,7 +1,8 @@
 //! Packs shown to git: `git index-pack` takes what [`urd_git::pack`] writes, `git
 //! verify-pack` lists each object written, in the order written, with its kind and size, and
-//! `git cat-file` gives back its bytes. A pack whose trailer is not over its bytes, or whose
-//! header says another number of objects, is refused.
+//! `git cat-file` gives back its bytes, those written as deltas of others included. A pack
+//! whose trailer is not over its bytes, or whose header says another number of objects, is
+//! refused.
 //!
 //! Each test runs git in a new temporary directory of its own, on a bare repository made
 //! there, with no configuration of the system or the user and no variable of its own from
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use urd_git::delta::delta;
 use urd_git::oid::{Kind, Oid, oid};
 use urd_git::pack::{HEADER_LEN, Level, TRAILER_LEN, Writer, header};
 use urd_git::tree::{EntryKind, build};
@@ -262,6 +264,90 @@ fn git_indexes_a_pack_and_lists_what_was_written() {
         // Nothing is wrong with what is in the repository.
         git.ok(&["fsck", "--strict", "--no-dangling"], b"");
     }
+}
+
+#[test]
+fn git_makes_each_delta_of_its_base_again() {
+    let Some(git) = Git::new() else {
+        return;
+    };
+    // A file in three versions, each a delta of the one before; a tree in two, the second
+    // a delta of the first; and a delta whose base comes after it in the pack.
+    let first: Vec<u8> = (0..2000)
+        .flat_map(|n| format!("line {n}\n").into_bytes())
+        .collect();
+    let mut second = first.clone();
+    second.splice(5000..5010, b"changed".iter().copied());
+    let mut third = second.clone();
+    third.extend_from_slice(b"a line at the end\n");
+    let blob = |bytes: &[u8]| oid(Kind::Blob, bytes).unwrap();
+    let tree_of = |f: &[u8]| {
+        let mut entries: Vec<(EntryKind, Vec<u8>, Oid)> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| (EntryKind::File, name.as_bytes().to_vec(), blob(&first)))
+            .collect();
+        entries.push((EntryKind::File, b"f".to_vec(), blob(f)));
+        build(entries).unwrap()
+    };
+    let (tree_one, tree_two) = (tree_of(&first), tree_of(&second));
+    let later = b"written whole after a delta of it\n".repeat(50);
+    let mut before = later.clone();
+    before.truncate(1000);
+    let whole: Vec<(Kind, Vec<u8>)> =
+        vec![(Kind::Blob, first.clone()), (Kind::Tree, tree_one.clone())];
+    let deltas: Vec<(Kind, &[u8], &[u8])> = vec![
+        (Kind::Blob, &first, &second),
+        (Kind::Blob, &second, &third),
+        (Kind::Tree, &tree_one, &tree_two),
+        (Kind::Blob, &later, &before),
+    ];
+    let count = u32::try_from(whole.len() + deltas.len() + 1).unwrap();
+    let mut writer = Writer::new(Vec::new(), count, Level::FAST).unwrap();
+    for (kind, bytes) in &whole {
+        writer.object(*kind, bytes).unwrap();
+    }
+    for (kind, base, target) in &deltas {
+        let made = delta(base, target, target.len()).unwrap();
+        writer.ref_delta(oid(*kind, base).unwrap(), &made).unwrap();
+    }
+    writer.object(Kind::Blob, &later).unwrap();
+    let (pack, _) = writer.finish().unwrap();
+    git.ok(&["index-pack", "--stdin", "--fix-thin"], &pack);
+    let packs = git.packs();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(
+        fs::read(&packs[0]).unwrap(),
+        pack,
+        "git kept the pack as it is"
+    );
+    for (kind, _, target) in &deltas {
+        let id = oid(*kind, target).unwrap();
+        let back = git.ok(&["cat-file", kind.name(), &id.to_string()], b"");
+        assert_eq!(back, *target, "the bytes of {id}");
+    }
+    // `verify-pack` says which objects are deltas, and of what.
+    let out = git.ok(
+        &[
+            OsStr::new("verify-pack"),
+            OsStr::new("-v"),
+            packs[0].as_os_str(),
+        ],
+        b"",
+    );
+    let out = String::from_utf8(out).unwrap();
+    let third_id = oid(Kind::Blob, &third).unwrap().to_string();
+    let line = out
+        .lines()
+        .find(|line| line.starts_with(&third_id))
+        .unwrap();
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    // A blob, of a size in the pack that is the delta's, far under its own; its depth, 2,
+    // and its base.
+    assert_eq!(fields[1], "blob");
+    assert!(fields[2].parse::<usize>().unwrap() < third.len() / 100);
+    assert_eq!(fields[5], "2");
+    assert_eq!(fields[6], oid(Kind::Blob, &second).unwrap().to_string());
+    git.ok(&["fsck", "--strict", "--no-dangling"], b"");
 }
 
 #[test]

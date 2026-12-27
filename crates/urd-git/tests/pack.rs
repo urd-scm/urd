@@ -1,6 +1,7 @@
 //! Specification of `urd_git::pack`: the header of a pack, the header of an entry for each
 //! kind and for sizes at the edges of each byte of its length, an entry's bytes compressed
-//! with zlib, the trailer over every byte before it, and an output that fails.
+//! with zlib, an entry that is a delta of an object named by its id, the trailer over every
+//! byte before it, and an output that fails.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,10 +12,11 @@
 use proptest::collection::vec;
 use proptest::prelude::*;
 use sha1_checked::{Digest as _, Sha1};
-use urd_git::oid::Kind;
+use urd_git::delta::{apply, delta};
+use urd_git::oid::{Kind, Oid, oid};
 use urd_git::pack::{
-    Checksum, Deflater, EntryHeader, HEADER_LEN, Level, PackError, TRAILER_LEN, Writer, header,
-    type_code,
+    Checksum, Deflater, EntryHeader, HEADER_LEN, Level, PackError, REF_DELTA, TRAILER_LEN, Writer,
+    header, type_code,
 };
 
 /// The type and the size of an entry's header, read as git reads it: the type in bits 4 to 6
@@ -201,6 +203,40 @@ fn a_pack_is_its_header_its_entries_and_its_trailer() {
         deflater.entry(kind, bytes, &mut entries).unwrap();
     }
     assert_eq!(&body[HEADER_LEN..], entries.as_slice());
+}
+
+#[test]
+fn a_delta_entry_is_its_header_the_base_s_id_and_the_delta_compressed() {
+    // Git's OBJ_REF_DELTA.
+    assert_eq!(REF_DELTA, 7);
+    let base = b"the same line again\n".repeat(100);
+    let mut target = base.clone();
+    target.extend_from_slice(b"and one more\n");
+    let made = delta(&base, &target, usize::MAX).unwrap();
+    let base_id = oid(Kind::Blob, &base).unwrap();
+    let mut deflater = Deflater::new(Level::DEFAULT);
+    let mut entry = Vec::new();
+    let written = deflater.ref_delta(base_id, &made, &mut entry).unwrap();
+    assert_eq!(written, entry.len() as u64);
+    // The size in the header is the delta's, not the object's.
+    let (kind, size, at) = read_header(&entry);
+    assert_eq!((kind, size), (REF_DELTA, made.len() as u64));
+    assert_eq!(EntryHeader::ref_delta(size).as_bytes(), &entry[..at]);
+    assert_eq!(
+        Oid::from_sha1(entry[at..at + 20].try_into().unwrap()),
+        base_id
+    );
+    let back = inflate(&entry[at + 20..]);
+    assert_eq!(apply(&base, &back).unwrap(), target);
+    // A pack written whole holds it the same.
+    let mut writer = Writer::new(Vec::new(), 2, Level::DEFAULT).unwrap();
+    writer.object(Kind::Blob, &base).unwrap();
+    writer.ref_delta(base_id, &made).unwrap();
+    let (pack, _) = writer.finish().unwrap();
+    assert!(
+        pack.windows(entry.len())
+            .any(|window| window == entry.as_slice())
+    );
 }
 
 #[test]
