@@ -14,11 +14,13 @@
 //! bits a byte, the least significant first; the high bit of a byte says that another
 //! follows ([`EntryHeader`]).
 //!
-//! An entry written here is always **whole**: never a delta against another object, which
-//! git makes when it repacks (`git gc`). Git checks a pack as it indexes it: each entry
-//! inflates to the size its header says, the trailer is the SHA-1 of the bytes, there are
-//! as many entries as the header says. It hashes each object to find its id, which a pack
-//! does not hold.
+//! An entry is **whole**, the object's type and bytes, or a **delta**: type 7, git's
+//! `OBJ_REF_DELTA`, the size of the delta in the header, then the id of its base, which the
+//! same pack holds, anywhere in it, and the delta compressed (see [`crate::delta`]). Git
+//! checks a pack as it indexes it: each entry inflates to the size its header says, each
+//! delta applies to its base, the trailer is the SHA-1 of the bytes, there are as many
+//! entries as the header says. It hashes each object to find its id, which a pack does not
+//! hold.
 //!
 //! # Writing
 //!
@@ -40,7 +42,7 @@ use miniz_oxide::deflate::core::{
 };
 use sha1_checked::{CollisionResult, Digest as _, Sha1};
 
-use crate::oid::{CollisionAttack, Kind};
+use crate::oid::{CollisionAttack, Kind, Oid};
 
 /// The bytes of a pack's header: `PACK`, the version, the number of objects.
 pub const HEADER_LEN: usize = 12;
@@ -60,6 +62,10 @@ pub fn header(count: u32) -> [u8; HEADER_LEN] {
     header[8..].copy_from_slice(&count.to_be_bytes());
     header
 }
+
+/// The type of an entry that is a delta of an object it names by its id: git's
+/// `OBJ_REF_DELTA`.
+pub const REF_DELTA: u8 = 7;
 
 /// The type of an object of kind `kind` in a pack, as git numbers them.
 pub const fn type_code(kind: Kind) -> u8 {
@@ -81,9 +87,19 @@ pub struct EntryHeader {
 impl EntryHeader {
     /// The header of an entry of an object of kind `kind` and `size` bytes.
     pub fn new(kind: Kind, size: u64) -> Self {
+        Self::of_type(type_code(kind), size)
+    }
+
+    /// The header of an entry that is a delta of `size` bytes of an object it names.
+    pub fn ref_delta(size: u64) -> Self {
+        Self::of_type(REF_DELTA, size)
+    }
+
+    /// The header of an entry of type `code` and `size` bytes.
+    fn of_type(code: u8, size: u64) -> Self {
         let mut bytes = [0; ENTRY_HEADER_MAX];
         // The low 4 bits of the size: the cast keeps them.
-        let mut byte = (type_code(kind) << 4) | (size & 0x0f) as u8;
+        let mut byte = (code << 4) | (size & 0x0f) as u8;
         let mut rest = size >> 4;
         // At most 10 bytes: 64 bits are 4, then 7 in each of 9 more.
         let mut len: u8 = 0;
@@ -157,7 +173,28 @@ impl Deflater {
     pub fn entry(&mut self, kind: Kind, bytes: &[u8], out: &mut impl Write) -> io::Result<u64> {
         let header = EntryHeader::new(kind, bytes.len() as u64);
         out.write_all(header.as_bytes())?;
-        let mut written = header.as_bytes().len() as u64;
+        let written = header.as_bytes().len() as u64;
+        Ok(written + self.compress(bytes, out)?)
+    }
+
+    /// Writes the entry of the delta `delta` of the object `base`, which the same pack holds,
+    /// to `out`: its header, the base's id, then the delta compressed with zlib. Gives how
+    /// many bytes it wrote.
+    ///
+    /// # Errors
+    ///
+    /// Those of `out`.
+    pub fn ref_delta(&mut self, base: Oid, delta: &[u8], out: &mut impl Write) -> io::Result<u64> {
+        let header = EntryHeader::ref_delta(delta.len() as u64);
+        out.write_all(header.as_bytes())?;
+        out.write_all(base.as_bytes())?;
+        let written = (header.as_bytes().len() + base.as_bytes().len()) as u64;
+        Ok(written + self.compress(delta, out)?)
+    }
+
+    /// Writes `bytes` compressed with zlib to `out`; gives how many bytes it wrote.
+    fn compress(&mut self, bytes: &[u8], out: &mut impl Write) -> io::Result<u64> {
+        let mut written = 0;
         self.compressor.reset();
         let mut failed: Option<io::Error> = None;
         let (status, _) = compress_to_output(
@@ -301,6 +338,26 @@ impl<W: Write> Writer<W> {
         }
         self.deflater
             .entry(kind, bytes, &mut self.out)
+            .map_err(PackError::Io)?;
+        self.written += 1;
+        Ok(())
+    }
+
+    /// Writes the delta `delta` of the object `base`, which the pack holds, as the next
+    /// entry.
+    ///
+    /// # Errors
+    ///
+    /// As [`Writer::object`].
+    pub fn ref_delta(&mut self, base: Oid, delta: &[u8]) -> Result<(), PackError> {
+        if self.written == self.expected {
+            return Err(PackError::Count {
+                expected: self.expected,
+                written: self.written.saturating_add(1),
+            });
+        }
+        self.deflater
+            .ref_delta(base, delta, &mut self.out)
             .map_err(PackError::Io)?;
         self.written += 1;
         Ok(())
