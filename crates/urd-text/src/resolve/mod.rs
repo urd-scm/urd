@@ -255,9 +255,10 @@ impl Resolution {
         self.settled.iter().map(|settled| settled.hunks).sum()
     }
 
-    /// The command that makes the file again, if the rule `regenerate` applies and
-    /// conflicts were left for it: the caller runs it once the merge is written, where
-    /// commands may run, and the file is then what it wrote (see [`Step::Regenerate`]).
+    /// The command that makes the file again, if the rule `regenerate` applies, its
+    /// command allowed by the ladder's [`Commands`], and conflicts were left for it: the
+    /// caller runs it once the merge is written, and the file is then what it wrote (see
+    /// [`Step::Regenerate`]). A command not allowed leaves the file as if it had no rule.
     pub fn regenerate(&self) -> Option<&Command> {
         self.regenerate.as_ref()
     }
@@ -429,9 +430,17 @@ impl Ladder<'_> {
         theirs: &[u8],
     ) -> Result<Resolution, TextError> {
         let files = Sides { base, ours, theirs };
-        let rules = self
+        let mut rules = self
             .attributes
             .map_or_else(PathRules::default, |attributes| attributes.rules(path));
+        // A command the client may not run leaves the file as if it had no rule.
+        if let Some(MergeRule::Regenerate(command)) = rules.merge
+            && !self
+                .commands
+                .is_some_and(|commands| commands.allows(command))
+        {
+            rules.merge = None;
+        }
         let whole_case = ours == theirs || base == ours || base == theirs;
         let binary = !whole_case
             && (matches!(rules.merge, Some(MergeRule::Binary))
