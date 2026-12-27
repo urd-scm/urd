@@ -54,15 +54,17 @@
 //! (an element edited by the other side follows the move). Both sides moving elements in
 //! different ways is a [`ConflictKind::BothMoved`] conflict, unless the list's order does
 //! not matter. An element added by a side goes after the element it follows on that side.
-//! When both sides add elements at the same place:
+//! When both sides add elements at the same place, an element both added identically goes
+//! in once, and of the others:
 //!
 //! - in a list whose order does not matter (the [`Table`]'s `unordered` kinds, such as the
 //!   items of a Rust module or the members of a class), or when every added element is of
 //!   a kind that may stand in any order (the `free` kinds, such as function definitions
 //!   and imports), both go in: ours first, then theirs;
-//! - otherwise they conflict ([`ConflictKind::BothAdded`]), unless they are the same.
+//! - otherwise they conflict ([`ConflictKind::BothAdded`]).
 //!
-//! An element with a key added by both sides identically goes in once. Both sides adding
+//! An element with a key added by both sides identically, even at different places, goes
+//! in once. Both sides adding
 //! (or renaming to) two different elements with one key is a [`ConflictKind::SameKey`]
 //! conflict: two functions with one name would not build.
 //!
@@ -75,17 +77,20 @@
 //! elements that stand next to each other in no input (two elements added by different
 //! sides at one place) are separated by the text that precedes the second one on its
 //! side, or by another separator of the same list, or by the [`Table`]'s separator for
-//! the list's kind.
+//! the list's kind; when the second one starts a line on its side, it starts one here
+//! too, at the same indent.
 //!
 //! # Safety
 //!
 //! - An input that the grammar can't parse without errors is [`NotHandled`], and so is a
 //!   result that doesn't parse without errors.
-//! - A clean result never drops a side's change. Counting the tokens of each version
-//!   (comments and strings count as one token each), the result's count of each token
-//!   differs from the base's by the sum of the two sides' differences, or, where both
-//!   sides added (or both removed) that token, by at least the larger and at most the sum
-//!   of the two. A merge that breaks this rule is [`NotHandled`].
+//! - A clean result never drops a side's change: the algorithm takes every element a side
+//!   added and every change a side made, and leaves a conflict where it can't. The result
+//!   is checked once more, token by token (a token is a word, a run of letters, digits and
+//!   `_`, or a sign): each token must appear a number of times that some way of keeping
+//!   base occurrences and adding new ones on each side gives. So every token a side added that
+//!   the base lacked is there, what neither side touched is there, and nothing is
+//!   repeated. A result that fails this check is [`NotHandled::ChangeLost`].
 //! - Each input is at most [`Limits::max_bytes`] long, and the merge stops past
 //!   [`Limits::max_work`] steps.
 //!
@@ -99,6 +104,7 @@
 mod diff;
 mod language;
 mod merge;
+mod merger;
 mod table;
 mod tables;
 

@@ -142,15 +142,23 @@ pub enum NotHandled {
     ChangeLost,
     /// Two elements added next to each other need a separator that no input has.
     NoSeparator,
+    /// This tree-sitter can't use the grammar (its ABI version is too old or too new).
+    GrammarRefused,
 }
 
 pub(crate) fn merge(
-    _grammar: &tree_sitter::Language,
-    _table: &Table<'_>,
+    grammar: &tree_sitter::Language,
+    table: &Table<'_>,
     base: &[u8],
     ours: &[u8],
     theirs: &[u8],
-    _limits: &Limits,
+    limits: &Limits,
 ) -> Merged {
-    crate::trivial(base, ours, theirs).unwrap_or(Merged::NotHandled(NotHandled::TooMuchWork))
+    if let Some(merged) = crate::trivial(base, ours, theirs) {
+        return merged;
+    }
+    match crate::merger::merge(grammar, table, [base, ours, theirs], limits) {
+        Ok(merged) => merged,
+        Err(why) => Merged::NotHandled(why),
+    }
 }

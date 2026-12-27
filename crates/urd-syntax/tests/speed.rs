@@ -6,8 +6,10 @@
 //! cargo test --release -p urd-syntax --test speed -- --ignored --nocapture
 //! ```
 //!
-//! It prints the median of 20 merges against the budget, 50 ms. It measures, and fails
-//! only if the merge is not clean: timings on a shared machine vary too much for a verdict.
+//! It prints the median of 20 merges against the budget, 50 ms, in time on the clock and,
+//! on Linux, in time on the processor (which a busy machine doesn't inflate), with what
+//! one parse of the base costs for comparison. It measures, and fails only if the merge is
+//! not clean: timings on a shared machine vary too much for a verdict.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,7 +19,7 @@
 )]
 #![allow(
     clippy::disallowed_methods,
-    reason = "a measure by hand, on the real clock"
+    reason = "a measure by hand, on the real clock and the thread's processor time"
 )]
 
 use std::fmt::Write as _;
@@ -30,23 +32,6 @@ use urd_syntax::{Language, Merged, merge};
 fn file(functions: usize, changed: &[usize], ours: bool, theirs: bool) -> Vec<u8> {
     let mut text = String::new();
     for index in 0..functions {
-        writeln!(text, "/// Step {index} of the pipeline.").unwrap();
-        writeln!(
-            text,
-            "pub fn step_{index}(input: &[u32], limit: usize) -> Vec<u32> {{"
-        )
-        .unwrap();
-        writeln!(text, "    let mut out = Vec::with_capacity(input.len());").unwrap();
-        writeln!(
-            text,
-            "    for (position, value) in input.iter().enumerate() {{"
-        )
-        .unwrap();
-        writeln!(text, "        if position >= limit {{").unwrap();
-        writeln!(text, "            break;").unwrap();
-        writeln!(text, "        }}").unwrap();
-        writeln!(text, "        out.push(value.wrapping_mul({index}));").unwrap();
-        writeln!(text, "    }}").unwrap();
         let first = if ours && changed.contains(&index) {
             "out.len() + 1"
         } else {
@@ -57,19 +42,64 @@ fn file(functions: usize, changed: &[usize], ours: bool, theirs: bool) -> Vec<u8
         } else {
             "\"step\""
         };
-        writeln!(text, "    record({first}, {index}, {third});").unwrap();
-        writeln!(text, "    let total: u32 = out.iter().sum();").unwrap();
-        writeln!(text, "    if total > {index} {{").unwrap();
-        writeln!(text, "        out.push(total);").unwrap();
-        writeln!(text, "    }}").unwrap();
-        writeln!(text, "    out.sort_unstable();").unwrap();
-        writeln!(text, "    out.dedup();").unwrap();
-        writeln!(text, "    out.truncate(limit);").unwrap();
-        writeln!(text, "    out").unwrap();
-        writeln!(text, "}}").unwrap();
-        writeln!(text).unwrap();
+        write!(
+            text,
+            "/// Step {index} of the pipeline.
+pub fn step_{index}(input: &[u32], limit: usize) -> Vec<u32> {{
+    let mut out = Vec::with_capacity(input.len());
+    for (position, value) in input.iter().enumerate() {{
+        if position >= limit {{
+            break;
+        }}
+        out.push(value.wrapping_mul({index}));
+    }}
+    record({first}, {index}, {third});
+    let total: u32 = out.iter().sum();
+    if total > {index} {{
+        out.push(total);
+    }}
+    out.sort_unstable();
+    out.dedup();
+    out.truncate(limit);
+    out
+}}
+
+"
+        )
+        .unwrap();
     }
     text.into_bytes()
+}
+
+/// The time this thread has spent on a processor, where the system says (Linux).
+fn processor_time() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos: u64 = stat.split_whitespace().next()?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
+
+/// Runs `f` 20 times: the medians of the time on the clock and on the processor.
+fn measure(mut f: impl FnMut()) -> (Duration, Option<Duration>) {
+    let mut clock = Vec::new();
+    let mut processor = Vec::new();
+    for _ in 0..20 {
+        let (start, start_processor) = (Instant::now(), processor_time());
+        f();
+        clock.push(start.elapsed());
+        if let (Some(before), Some(after)) = (start_processor, processor_time()) {
+            processor.push(after.saturating_sub(before));
+        }
+    }
+    clock.sort();
+    processor.sort();
+    (
+        clock[clock.len() / 2],
+        processor.get(processor.len() / 2).copied(),
+    )
+}
+
+fn millis(duration: Duration) -> String {
+    format!("{:.2} ms", duration.as_secs_f64() * 1e3)
 }
 
 #[test]
@@ -80,24 +110,36 @@ fn two_thousand_lines_twenty_hunks() {
     let ours = file(100, &changed, true, false);
     let theirs = file(100, &changed, false, true);
     let expected = file(100, &changed, true, true);
-    assert_eq!(base.iter().filter(|&&byte| byte == b'\n').count(), 2000);
-    let mut times = Vec::new();
-    for _ in 0..20 {
-        let start = Instant::now();
-        let merged = merge(Language::Rust, &base, &ours, &theirs);
-        times.push(start.elapsed());
-        assert!(
-            merged == Merged::Clean(expected.clone()),
-            "not the merge expected"
-        );
-    }
-    times.sort();
-    let median = times[times.len() / 2];
+    assert_eq!(base.split(|&byte| byte == b'\n').count(), 2001);
+    assert_eq!(
+        merge(Language::Rust, &base, &ours, &theirs),
+        Merged::Clean(expected.clone()),
+        "not the merge expected"
+    );
+    let (clock, processor) = measure(|| {
+        merge(Language::Rust, &base, &ours, &theirs);
+    });
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&Language::Rust.grammar().unwrap())
+        .unwrap();
+    let (parse_clock, parse_processor) = measure(|| {
+        parser.parse(&base, None).unwrap();
+    });
     let budget = Duration::from_millis(50);
+    let verdict = processor.unwrap_or(clock) <= budget;
     println!(
-        "2,000 lines, 20 hunks: median {:.2} ms (min {:.2} ms), {} the budget of 50 ms",
-        median.as_secs_f64() * 1e3,
-        times[0].as_secs_f64() * 1e3,
-        if median <= budget { "within" } else { "OVER" }
+        "2,000 lines, 20 hunks: merge {} on the clock{}, {} the budget of 50 ms; one parse of the base {} on the clock{}",
+        millis(clock),
+        processor.map_or(String::new(), |time| format!(
+            ", {} on the processor",
+            millis(time)
+        )),
+        if verdict { "within" } else { "OVER" },
+        millis(parse_clock),
+        parse_processor.map_or(String::new(), |time| format!(
+            ", {} on the processor",
+            millis(time)
+        )),
     );
 }

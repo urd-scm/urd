@@ -348,13 +348,10 @@ fn conflicts_hold_the_texts_of_each_side() {
                 }
             }
             assert!(
-                !matches!(
-                    conflicted.chunks().windows(2).find(|pair| matches!(
-                        pair,
-                        [urd_syntax::Chunk::Text(_), urd_syntax::Chunk::Text(_)]
-                    )),
-                    Some(_)
-                ),
+                !conflicted.chunks().windows(2).any(|pair| matches!(
+                    pair,
+                    [urd_syntax::Chunk::Text(_), urd_syntax::Chunk::Text(_)]
+                )),
                 "{}/{}: two text chunks in a row",
                 language.name(),
                 case.name
