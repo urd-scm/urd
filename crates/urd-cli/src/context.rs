@@ -289,8 +289,12 @@ impl<E: Env> Context<E> {
         Ok(mounted)
     }
 
-    /// Where the repository is, virtual or not.
-    async fn located(&mut self) -> Result<Location, Failure> {
+    /// Where the repository is, virtual or not, mounted or not.
+    ///
+    /// # Errors
+    ///
+    /// `not-a-repository` if there is none there; `io` if the disk fails.
+    pub(crate) async fn located(&mut self) -> Result<Location, Failure> {
         if let Some(location) = &self.location {
             return Ok(location.clone());
         }

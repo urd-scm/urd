@@ -262,6 +262,34 @@ async fn mounted_again<E: Env>(
     Err(not_mounted(&location.top, &marker.node, why))
 }
 
+/// The virtual working copy whose repository was found at `location`, not mounted, that
+/// its daemon keeps and could not mount, as the marker under its mount names it and its
+/// daemon says: for a call that its daemon answers from its record alone, as a redirection.
+/// `None` if it is none such.
+///
+/// # Errors
+///
+/// `io` if the disk fails, or the marker is not one a daemon writes.
+pub async fn kept_unmounted<E: Env>(
+    env: &E,
+    location: &Location,
+) -> Result<Option<Mounted>, Failure> {
+    let Some(marker) = marker(env, location).await? else {
+        return Ok(None);
+    };
+    Ok(match kept(env, &marker.node, &location.top).await {
+        Some(Some(workspace)) if !workspace.mounted && workspace.id == marker.workspace => {
+            Some(Mounted {
+                top: location.top.clone(),
+                workspace: workspace.id,
+                url: workspace.url,
+                node: marker.node,
+            })
+        }
+        _ => None,
+    })
+}
+
 /// What the daemon whose folder is `node` says of the working copy it keeps at `top`, once
 /// it mounted again those it keeps: `None` if no daemon answers there, `Some(None)` if it
 /// keeps none there.

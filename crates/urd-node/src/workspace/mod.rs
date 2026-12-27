@@ -44,6 +44,11 @@
 //! `.urd`, and a path inside or above another. Their folders go with the working copy when
 //! it is unmounted, and those of a working copy the daemon no longer keeps at its start.
 //!
+//! One the daemon keeps and could not mount is redirected in its record alone: its link
+//! shows, and its folder is made, when it mounts. What it holds can't be looked at
+//! meanwhile, so a path is refused only as `.urd`, or inside or above another: the link
+//! shows whatever it holds there, as after a move of its base.
+//!
 //! # The token it fetches with
 //!
 //! A working copy fetches, commits and moves with its user's own token for its server: the
@@ -272,6 +277,32 @@ struct Held<E: Env> {
     busy: Arc<tokio::sync::Mutex<()>>,
     legacy: Arc<Legacy>,
     redirections: Arc<Redirections>,
+}
+
+/// What a redirection of a working copy holds of it, under its lock: the working copy, if
+/// it is mounted; else its id and the paths its record redirects.
+enum Holding<E: Env> {
+    Mounted(Held<E>),
+    Unmounted {
+        id: String,
+        redirections: Arc<Redirections>,
+    },
+}
+
+impl<E: Env> Holding<E> {
+    fn id(&self) -> &str {
+        match self {
+            Self::Mounted(held) => &held.id,
+            Self::Unmounted { id, .. } => id,
+        }
+    }
+
+    fn redirections(&self) -> &Redirections {
+        match self {
+            Self::Mounted(held) => &held.redirections,
+            Self::Unmounted { redirections, .. } => redirections,
+        }
+    }
 }
 
 /// Where a move takes a working copy.
@@ -755,19 +786,22 @@ impl<E: Env> Workspaces<E> {
         Ok(lazily)
     }
 
-    /// Redirects the path `request` names in its working copy, mounted: its mount shows a
-    /// link there to a folder of the daemon's, made now. Refused if the working copy holds
-    /// anything there, tracked or not, for `.urd` and what is in it, and for a path inside or
-    /// above another redirection; a path redirected already is kept as it is.
+    /// Redirects the path `request` names in its working copy: its mount shows a link there
+    /// to a folder of the daemon's, made now. Refused if the working copy holds anything
+    /// there, tracked or not, for `.urd` and what is in it, and for a path inside or above
+    /// another redirection; a path redirected already is kept as it is.
     ///
     /// The mount shows the link before the working copy is looked at, so that nothing is
-    /// made there meanwhile; a refusal takes it away.
+    /// made there meanwhile; a refusal takes it away. A working copy that is not mounted is
+    /// redirected in its record alone, unlooked at: the link shows, and its folder is made,
+    /// when it mounts.
     pub(crate) async fn redirect(
         &self,
         request: &pn::RedirectRequest,
     ) -> Result<pn::RedirectResponse, ConnectError> {
-        let held = self.hold(&request.workspace).await?;
-        let _busy = held.busy.lock().await;
+        let (id, busy) = self.lock_of(&request.workspace).await?;
+        let _busy = busy.lock().await;
+        let holding = self.holding(&id).await?;
         let path = repo_path(&request.path)?;
         let refused = |refused: pn::Refused| pn::RedirectResponse {
             refused: buffa::MessageField::some(refused),
@@ -780,31 +814,47 @@ impl<E: Env> Workspaces<E> {
                 &path,
             )));
         }
-        if let Some(folder) = held.redirections.folder(&path) {
+        let redirections = holding.redirections();
+        if let Some(folder) = redirections.folder(&path) {
             return Ok(pn::RedirectResponse {
                 redirection: buffa::MessageField::some(redirection(&path, &folder)),
                 kept: true,
-                workspace: buffa::MessageField::some(self.message(&held.id).await?),
+                workspace: buffa::MessageField::some(self.message(&id).await?),
                 ..Default::default()
             });
         }
-        if let Some(other) = held.redirections.overlapping(&path) {
+        if let Some(other) = redirections.overlapping(&path) {
             return Ok(refused(refusal(
                 pn::Refusal::REFUSAL_OVERLAPS,
                 format!("{path} is inside or above {other}, which is redirected"),
                 &other,
             )));
         }
-        let folder = self.redirected_folder(&held.id).join(path.as_str());
-        held.redirections.add(path.clone(), folder.clone());
+        let folder = self.redirected_folder(&id).join(path.as_str());
+        redirections.add(path.clone(), folder.clone());
+        let Holding::Mounted(held) = &holding else {
+            if let Err(error) = self.keep_redirections(&id, redirections).await {
+                redirections.remove(&path);
+                return Err(error);
+            }
+            tracing::info!(%id, %path, "a path of a working copy that is not mounted is redirected");
+            return Ok(pn::RedirectResponse {
+                redirection: buffa::MessageField::some(redirection(&path, &folder)),
+                workspace: buffa::MessageField::some(self.message(&id).await?),
+                ..Default::default()
+            });
+        };
         let taken = match occupied(&held.vfs, &path).await {
-            Ok(None) => self.keep_redirections(&held).await.map_err(Err),
+            Ok(None) => self
+                .keep_redirections(&id, &held.redirections)
+                .await
+                .map_err(Err),
             Ok(Some(why)) => Err(Ok(why)),
             Err(error) => Err(Err(error)),
         };
         if let Err(why) = taken {
             held.redirections.remove(&path);
-            forget(&held, &path).await;
+            forget(held, &path).await;
             return match why {
                 Ok(refusal) => Ok(refused(refusal)),
                 Err(error) => Err(error),
@@ -820,7 +870,7 @@ impl<E: Env> Workspaces<E> {
             // Made when the link is read.
             tracing::warn!(id = %held.id, folder = %folder.display(), %error, "the folder of a redirected path was not made");
         }
-        forget(&held, &path).await;
+        forget(held, &path).await;
         tracing::info!(id = %held.id, %path, "a path is redirected");
         Ok(pn::RedirectResponse {
             redirection: buffa::MessageField::some(redirection(&path, &folder)),
@@ -829,17 +879,19 @@ impl<E: Env> Workspaces<E> {
         })
     }
 
-    /// Stops redirecting the path `request` names in its working copy, mounted: the mount
-    /// shows what the working copy holds there again. Its folder is removed if asked, else
-    /// kept, and serves the path again if it is redirected again.
+    /// Stops redirecting the path `request` names in its working copy: the mount shows what
+    /// the working copy holds there again, or will once it mounts. Its folder is removed if
+    /// asked, else kept, and serves the path again if it is redirected again.
     pub(crate) async fn unredirect(
         &self,
         request: &pn::UnredirectRequest,
     ) -> Result<pn::UnredirectResponse, ConnectError> {
-        let held = self.hold(&request.workspace).await?;
-        let _busy = held.busy.lock().await;
+        let (id, busy) = self.lock_of(&request.workspace).await?;
+        let _busy = busy.lock().await;
+        let holding = self.holding(&id).await?;
         let path = repo_path(&request.path)?;
-        let Some(folder) = held.redirections.remove(&path) else {
+        let redirections = holding.redirections();
+        let Some(folder) = redirections.remove(&path) else {
             return Ok(pn::UnredirectResponse {
                 refused: buffa::MessageField::some(refusal(
                     pn::Refusal::REFUSAL_NOT_REDIRECTED,
@@ -849,28 +901,34 @@ impl<E: Env> Workspaces<E> {
                 ..Default::default()
             });
         };
-        if let Err(error) = self.keep_redirections(&held).await {
-            held.redirections.add(path, folder);
+        if let Err(error) = self.keep_redirections(&id, redirections).await {
+            redirections.add(path, folder);
             return Err(error);
         }
-        forget(&held, &path).await;
+        if let Holding::Mounted(held) = &holding {
+            forget(held, &path).await;
+        }
         if request.discard {
             self.throw_away(folder.clone()).await;
         }
-        tracing::info!(id = %held.id, %path, discarded = request.discard, "a path is no longer redirected");
+        tracing::info!(id = %holding.id(), %path, discarded = request.discard, "a path is no longer redirected");
         Ok(pn::UnredirectResponse {
             redirection: buffa::MessageField::some(redirection(&path, &folder)),
             discarded: request.discard,
-            workspace: buffa::MessageField::some(self.message(&held.id).await?),
+            workspace: buffa::MessageField::some(self.message(&id).await?),
             ..Default::default()
         })
     }
 
-    /// Writes in the record of the working copy `held` the paths its mount redirects now.
-    async fn keep_redirections(&self, held: &Held<E>) -> Result<(), ConnectError> {
-        let mut record = self.record(&held.id).await?;
-        record.redirections = held
-            .redirections
+    /// Writes in the record of the working copy `id` the paths it redirects now,
+    /// `redirections`.
+    async fn keep_redirections(
+        &self,
+        id: &str,
+        redirections: &Redirections,
+    ) -> Result<(), ConnectError> {
+        let mut record = self.record(id).await?;
+        record.redirections = redirections
             .list()
             .into_iter()
             .map(|(path, _)| path.as_str().to_owned())
@@ -1234,6 +1292,41 @@ impl<E: Env> Workspaces<E> {
             busy: Arc::clone(&kept.busy),
             legacy: Arc::clone(&kept.legacy),
             redirections: Arc::clone(&kept.redirections),
+        })
+    }
+
+    /// The id of the working copy named by `id`, and the lock its commits, moves,
+    /// redirections, unmount and tries to mount hold: one at a time.
+    async fn lock_of(
+        &self,
+        id: &str,
+    ) -> Result<(String, Arc<tokio::sync::Mutex<()>>), ConnectError> {
+        let kept = self.kept.lock().await;
+        let id = Self::named(&kept, id, "")?;
+        let busy = Arc::clone(&kept[&id].busy);
+        Ok((id, busy))
+    }
+
+    /// What a redirection of the working copy `id` holds of it, under its lock: as it is
+    /// now, mounted or not.
+    async fn holding(&self, id: &str) -> Result<Holding<E>, ConnectError> {
+        let kept = self.kept.lock().await;
+        let kept = kept
+            .get(id)
+            .ok_or_else(|| ConnectError::not_found(format!("no working copy {id}")))?;
+        Ok(match &kept.served {
+            Some(served) => Holding::Mounted(Held {
+                id: id.to_owned(),
+                vfs: Arc::clone(served.vfs()),
+                notifier: served.notifier(),
+                busy: Arc::clone(&kept.busy),
+                legacy: Arc::clone(&kept.legacy),
+                redirections: Arc::clone(&kept.redirections),
+            }),
+            None => Holding::Unmounted {
+                id: id.to_owned(),
+                redirections: Arc::clone(&kept.redirections),
+            },
         })
     }
 

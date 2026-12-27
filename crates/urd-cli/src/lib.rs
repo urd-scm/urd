@@ -270,7 +270,8 @@
 //! `--materialized`. Under the mount, the folder holds `.urd/unmounted`, which names the
 //! working copy: a command run there while it is not mounted finds it, and refuses with
 //! `not-mounted`, rather than look for a working copy in the folders above; `urd init` too,
-//! rather than make a repository under the mount.
+//! rather than make a repository under the mount. `urd redirect` works in one its daemon
+//! keeps and could not mount, on the daemon's record of it.
 //!
 //! # Revisions
 //!
