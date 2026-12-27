@@ -1508,8 +1508,8 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                     } = walk;
                     notified.sort_by(|a, b| a.as_str().cmp(b.as_str()));
                     notified.dedup();
-                    for path in notified {
-                        state.log(JournalKind::Notified, Some(path));
+                    for path in &notified {
+                        state.log(JournalKind::Notified, Some(path.clone()));
                     }
                     merged.sort_by(|a, b| a.as_str().cmp(b.as_str()));
                     conflicts.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
@@ -1521,7 +1521,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                         merged,
                         conflicts,
                         token,
-                        changed: Vec::new(),
+                        changed: notified,
                     };
                     return Ok((report, retired, used));
                 }
