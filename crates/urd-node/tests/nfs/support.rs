@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::Duration;
 
 use urd_env::{Env, RealEnv};
 use urd_meta::MemMeta;
@@ -67,10 +68,40 @@ pub(crate) fn can_mount() -> bool {
     true
 }
 
-/// Held by each test that mounts: one at a time.
-pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
+/// How long a test that mounts may take before its process is ended.
+const LIMIT: Duration = Duration::from_mins(15);
+
+/// Held by each test that mounts: one at a time, and a watch that ends the process, after
+/// printing the NFS mounts, if the test takes longer than [`LIMIT`]: a call on a hard mount
+/// whose server is gone waits for good.
+pub(crate) struct OneAtATime {
+    _guard: MutexGuard<'static, ()>,
+    _done: mpsc::Sender<()>,
+}
+
+pub(crate) fn one_at_a_time() -> OneAtATime {
     static MOUNTS: Mutex<()> = Mutex::new(());
-    MOUNTS.lock().unwrap_or_else(PoisonError::into_inner)
+    let guard = MOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (done, watched) = mpsc::channel::<()>();
+    let test = std::thread::current().name().unwrap_or("a test").to_owned();
+    std::thread::spawn(move || {
+        if watched.recv_timeout(LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            let nfs: Vec<&str> = table
+                .lines()
+                .filter(|line| line.contains(" - nfs"))
+                .collect();
+            eprintln!(
+                "{test} took longer than {LIMIT:?}: ended. The NFS mounts:\n{}",
+                nfs.join("\n")
+            );
+            std::process::abort();
+        }
+    });
+    OneAtATime {
+        _guard: guard,
+        _done: done,
+    }
 }
 
 /// The mounts below `dir`, NFS or not, as `/proc/self/mountinfo` lists them.
