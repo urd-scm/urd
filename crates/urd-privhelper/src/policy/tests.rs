@@ -372,14 +372,6 @@ impl System for Fake {
         })
     }
 
-    fn is_empty(&self, fd: &FakeFd) -> Result<bool, Errno> {
-        let s = self.s();
-        let FakeFd::Path(p) = fd else {
-            return Err(Errno::BADF);
-        };
-        Ok(!s.nodes.keys().any(|k| k.len() > p.len() && is_under(k, p)))
-    }
-
     fn mounts(&self) -> Result<Vec<MountEntry>, Errno> {
         Ok(self.s().mounts.clone())
     }
@@ -388,14 +380,21 @@ impl System for Fake {
         Ok(self.s().listeners.get(&port).cloned().unwrap_or_default())
     }
 
-    fn mount_fuse(&self, at: &FakeFd, uid: u32, gid: u32) -> Result<(FakeFd, FakeFd), Errno> {
+    fn mount_fuse(
+        &self,
+        at: &FakeFd,
+        uid: u32,
+        gid: u32,
+        allow_other: bool,
+    ) -> Result<(FakeFd, FakeFd), Errno> {
         let mut s = self.s();
         let FakeFd::Path(p) = at else {
             return Err(Errno::BADF);
         };
         let id = s.new_mount(None, p, FUSE_TYPE)?;
+        let other = if allow_other { " allow_other" } else { "" };
         s.calls.push(format!(
-            "mount-fuse {} uid={uid} gid={gid} id={id}",
+            "mount-fuse {} uid={uid} gid={gid}{other} id={id}",
             String::from_utf8_lossy(p)
         ));
         Ok((FakeFd::Device(id), FakeFd::Root(id)))
@@ -502,7 +501,7 @@ fn refused<T: fmt::Debug>(result: Result<T, Answer>) -> Refusal {
 
 /// Mounts FUSE at `at` for the connection's caller: the handle and the mount's id.
 fn mount(h: &Helper<Fake>, conn: &mut Connection<FakeFd>, at: &str) -> (u32, u64) {
-    let (handle, device) = h.mount_fuse(conn, &path(at)).unwrap();
+    let (handle, device) = h.mount_fuse(conn, &path(at), false).unwrap();
     let FakeFd::Device(id) = device else {
         panic!("{device:?}")
     };
@@ -558,11 +557,11 @@ fn a_mount_point_through_a_link_is_refused() {
     let (fake, h) = helper();
     let mut conn = h.connect(ME).unwrap();
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/home/me/link"))),
+        refused(h.mount_fuse(&mut conn, &path("/home/me/link"), false)),
         Refusal::Link
     );
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/home/me/link/x"))),
+        refused(h.mount_fuse(&mut conn, &path("/home/me/link/x"), false)),
         Refusal::Link
     );
     assert_eq!(fake.calls(), Vec::<String>::new());
@@ -573,15 +572,15 @@ fn a_mount_point_that_is_not_a_folder_is_refused() {
     let (fake, h) = helper();
     let mut conn = h.connect(ME).unwrap();
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/home/me/file"))),
+        refused(h.mount_fuse(&mut conn, &path("/home/me/file"), false)),
         Refusal::NotDirectory
     );
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/home/me/file/x"))),
+        refused(h.mount_fuse(&mut conn, &path("/home/me/file/x"), false)),
         Refusal::NotDirectory
     );
     assert!(matches!(
-        h.mount_fuse(&mut conn, &path("/home/me/missing")),
+        h.mount_fuse(&mut conn, &path("/home/me/missing"), false),
         Err(Answer::Failed(Errno::NOENT, _))
     ));
     assert_eq!(fake.calls(), Vec::<String>::new());
@@ -593,7 +592,7 @@ fn a_mount_point_of_another_user_is_refused() {
     let mut conn = h.connect(ME).unwrap();
     for other in ["/home/you/wc", "/tmp", "/home"] {
         assert_eq!(
-            refused(h.mount_fuse(&mut conn, &path(other))),
+            refused(h.mount_fuse(&mut conn, &path(other), false)),
             Refusal::NotOwner,
             "{other}"
         );
@@ -602,14 +601,50 @@ fn a_mount_point_of_another_user_is_refused() {
 }
 
 #[test]
-fn a_mount_point_that_is_not_empty_is_refused() {
+fn a_mount_point_that_holds_files_is_taken() {
+    // As `fusermount3` takes one: the files are the caller's own, hidden from itself (a
+    // daemon keeps a marker there, which says the working copy is not mounted).
+    let (fake, h) = helper();
+    let mut conn = h.connect(ME).unwrap();
+    let (_, id) = mount(&h, &mut conn, "/home/me/full");
+    assert_eq!(
+        fake.calls(),
+        vec![format!("mount-fuse /home/me/full uid=1000 gid=1000 id={id}")]
+    );
+}
+
+#[test]
+fn allow_root_is_refused_unless_the_administrator_allows_it() {
     let (fake, h) = helper();
     let mut conn = h.connect(ME).unwrap();
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/home/me/full"))),
-        Refusal::NotEmpty
+        refused(h.mount_fuse(&mut conn, &path("/home/me/wc"), true)),
+        Refusal::AllowRoot
     );
     assert_eq!(fake.calls(), Vec::<String>::new());
+    assert!(h.records().is_empty());
+
+    let fake = Fake::new();
+    let h = Helper::new(fake.clone(), Limits::default()).with_settings(Settings {
+        allow_root: true,
+    });
+    let mut conn = h.connect(ME).unwrap();
+    let (_, device) = h
+        .mount_fuse(&mut conn, &path("/home/me/wc"), true)
+        .unwrap();
+    let FakeFd::Device(id) = device else {
+        panic!("{device:?}")
+    };
+    let id = *id;
+    // Without the flag, as before.
+    let (_, id2) = mount(&h, &mut conn, "/home/me/wc2");
+    assert_eq!(
+        fake.calls(),
+        vec![
+            format!("mount-fuse /home/me/wc uid=1000 gid=1000 allow_other id={id}"),
+            format!("mount-fuse /home/me/wc2 uid=1000 gid=1000 id={id2}"),
+        ]
+    );
 }
 
 #[test]
@@ -628,7 +663,7 @@ fn the_system_s_places_are_refused_before_anything_is_opened() {
         "/nix/x",
     ] {
         assert_eq!(
-            refused(h.mount_fuse(&mut conn, &path(place))),
+            refused(h.mount_fuse(&mut conn, &path(place), false)),
             Refusal::Forbidden,
             "{place}"
         );
@@ -662,7 +697,7 @@ fn a_mount_point_on_a_filesystem_the_helper_does_not_act_on_is_refused() {
     let mut conn = h.connect(ME).unwrap();
     // On NFS (whose server might never answer).
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/net/x"))),
+        refused(h.mount_fuse(&mut conn, &path("/net/x"), false)),
         Refusal::FileSystem
     );
     assert_eq!(fake.calls(), Vec::<String>::new());
@@ -674,12 +709,12 @@ fn a_mount_point_with_a_mount_on_it_is_refused() {
     let mut conn = h.connect(ME).unwrap();
     // Another filesystem mounted there, owned by the caller.
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/home/me/other"))),
+        refused(h.mount_fuse(&mut conn, &path("/home/me/other"), false)),
         Refusal::MountRoot
     );
     // The helper's own mount, made again at the same place.
     mount(&h, &mut conn, "/home/me/wc");
-    let again = h.mount_fuse(&mut conn, &path("/home/me/wc"));
+    let again = h.mount_fuse(&mut conn, &path("/home/me/wc"), false);
     assert!(matches!(
         refused(again),
         Refusal::MountRoot | Refusal::FileSystem
@@ -694,7 +729,7 @@ fn a_mount_that_lands_elsewhere_is_undone() {
     // The folder was renamed between the check and the mount.
     fake.s().moved = Some(b"/home/me/elsewhere".to_vec());
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/home/me/wc"))),
+        refused(h.mount_fuse(&mut conn, &path("/home/me/wc"), false)),
         Refusal::Moved
     );
     let calls = fake.calls();
@@ -723,7 +758,7 @@ fn a_mount_the_system_refuses_is_a_failure_and_frees_its_place() {
     let mut conn = h2.connect(ME).unwrap();
     fake.s().mount_error = Some(Errno::PERM);
     assert!(matches!(
-        h2.mount_fuse(&mut conn, &path("/home/me/wc")),
+        h2.mount_fuse(&mut conn, &path("/home/me/wc"), false),
         Err(Answer::Failed(Errno::PERM, _))
     ));
     fake.s().mount_error = None;
@@ -751,7 +786,7 @@ fn mounts_per_user_are_limited() {
         mount(&h, &mut conn, &format!("/home/me/mount{i}"));
     }
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/home/me/mount3"))),
+        refused(h.mount_fuse(&mut conn, &path("/home/me/mount3"), false)),
         Refusal::Limit
     );
     fake.listen(20490, true, 1000);
@@ -781,7 +816,7 @@ fn handles_per_connection_are_limited() {
     let mut conn = h.connect(ME).unwrap();
     mount(&h, &mut conn, "/home/me/wc");
     assert_eq!(
-        refused(h.mount_fuse(&mut conn, &path("/home/me/wc2"))),
+        refused(h.mount_fuse(&mut conn, &path("/home/me/wc2"), false)),
         Refusal::Limit
     );
     // Another connection has its own.
@@ -1188,10 +1223,6 @@ fn nfs_ports_are_checked() {
     assert_eq!(
         refused(h.mount_nfs(&conn, 20494, &path("/home/you/wc"))),
         Refusal::NotOwner
-    );
-    assert_eq!(
-        refused(h.mount_nfs(&conn, 20494, &path("/home/me/full"))),
-        Refusal::NotEmpty
     );
     assert_eq!(
         refused(h.mount_nfs(&conn, 20494, &path("/home/me/other"))),

@@ -85,8 +85,16 @@ fn the_bytes_of_each_request() {
         (
             Request::MountFuse {
                 mountpoint: path("/a/b"),
+                allow_root: false,
             },
-            vec![VERSION, 1, 4, 0, b'/', b'a', b'/', b'b'],
+            vec![VERSION, 1, 4, 0, b'/', b'a', b'/', b'b', 0],
+        ),
+        (
+            Request::MountFuse {
+                mountpoint: path("/a"),
+                allow_root: true,
+            },
+            vec![VERSION, 1, 2, 0, b'/', b'a', 1],
         ),
         (
             Request::BackingOpen {
@@ -129,7 +137,8 @@ fn verbs_and_their_descriptors() {
     assert_eq!(Request::BackingClose { handle: 0, id: 0 }.fds(), 0);
     assert_eq!(
         Request::MountFuse {
-            mountpoint: path("/m")
+            mountpoint: path("/m"),
+            allow_root: true,
         }
         .fds(),
         0
@@ -199,9 +208,11 @@ fn refusal_codes_are_stable_and_distinct() {
         assert_ne!(r.name(), "");
     }
     assert_eq!(Refusal::from_code(0), None);
-    assert_eq!(Refusal::from_code(20), None);
+    assert_eq!(Refusal::from_code(21), None);
     assert_eq!(Refusal::RootCaller.code(), 1);
     assert_eq!(Refusal::Moved.code(), 19);
+    // Added after the first version: the codes before it keep theirs.
+    assert_eq!(Refusal::AllowRoot.code(), 20);
 }
 
 #[test]
@@ -228,7 +239,10 @@ fn bodies_that_are_not_one_request() {
         (vec![VERSION, 6, 0], DecodeError::Trailing),
         (vec![VERSION, 2, 1, 0, 0], DecodeError::Short),
         (vec![VERSION, 1, 3, 0, b'/', b'a'], DecodeError::Short),
-        (vec![VERSION, 1, 2, 0, b'/', b'a', 0], DecodeError::Trailing),
+        // `mount-fuse` ends with its flag, 0 or 1.
+        (vec![VERSION, 1, 2, 0, b'/', b'a'], DecodeError::Short),
+        (vec![VERSION, 1, 2, 0, b'/', b'a', 2], DecodeError::Flag(2)),
+        (vec![VERSION, 1, 2, 0, b'/', b'a', 0, 0], DecodeError::Trailing),
         (
             vec![VERSION, 1, 2, 0, b'a', b'/'],
             DecodeError::Path(PathError::Relative),
@@ -303,7 +317,11 @@ fn any_path() -> impl Strategy<Value = CheckedPath> {
 
 fn any_request() -> impl Strategy<Value = Request> {
     prop_oneof![
-        any_path().prop_map(|mountpoint| Request::MountFuse { mountpoint }),
+        (any_path(), any::<bool>())
+            .prop_map(|(mountpoint, allow_root)| Request::MountFuse {
+                mountpoint,
+                allow_root
+            }),
         any::<u32>().prop_map(|handle| Request::BackingOpen { handle }),
         (any::<u32>(), any::<u32>()).prop_map(|(handle, id)| Request::BackingClose { handle, id }),
         any_path().prop_map(|source| Request::Bind { source }),

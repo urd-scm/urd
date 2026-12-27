@@ -121,7 +121,14 @@ fn mount_points_are_checked_on_the_real_system() {
     let c = &mut s.client;
     assert_eq!(refusal(c.mount_fuse(&dir.join("link"))), Refusal::Link);
     assert_eq!(refusal(c.mount_fuse(&dir.join("via/inner"))), Refusal::Link);
-    assert_eq!(refusal(c.mount_fuse(&full)), Refusal::NotEmpty);
+    // A folder that holds files passes every check, as an empty one does: the mount itself
+    // needs root.
+    assert_eq!(errno(c.mount_fuse(&full)), EPERM);
+    // allow-root is the administrator's to allow, and isn't here.
+    assert_eq!(
+        refusal(c.mount_fuse_allow_root(&empty)),
+        Refusal::AllowRoot
+    );
     assert_eq!(refusal(c.mount_fuse(&file)), Refusal::NotDirectory);
     assert_eq!(
         refusal(c.mount_fuse(&file.join("x"))),
@@ -300,6 +307,7 @@ fn what_is_not_a_request_ends_the_connection() {
     let mount = frame(
         &Request::MountFuse {
             mountpoint: CheckedPath::new(b"/x").unwrap(),
+            allow_root: false,
         }
         .encode(),
     );
