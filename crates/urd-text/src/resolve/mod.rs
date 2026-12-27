@@ -137,8 +137,9 @@ pub trait SyntaxMerge: Send + Sync {
     fn merge(&self, path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>>;
 }
 
-/// Resolutions kept from conflicts settled before, step 5, by the three sides of each
-/// conflict.
+/// Resolutions kept from conflicts settled before, step 5, by the path of each conflict's
+/// file and its three sides: the same sides in another file may have been settled
+/// otherwise there.
 pub trait Known: Send + Sync {
     /// The lines that settled the conflict `sides` of the file at `path` before, if a
     /// resolution of it is kept.
