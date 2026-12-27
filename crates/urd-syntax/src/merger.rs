@@ -491,7 +491,7 @@ impl List<'_> {
             .elements
             .get(at)
             .map_or(self.end, |element| element.start);
-        (from, to)
+        (from.min(to), to)
     }
 }
 
@@ -747,15 +747,17 @@ impl<'n> Merger<'_, '_> {
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
-                if child.is_named() && !child.is_missing() {
-                    // The spaces that end a node (a line comment may hold its line
-                    // break) go to the text after it, where every side has them.
-                    let start = child.start_byte();
-                    let text = self.texts[index(side)];
-                    let mut end = child.end_byte().max(start);
-                    while end > start && text[end - 1].is_ascii_whitespace() {
-                        end -= 1;
-                    }
+                // The spaces that end a node (a line comment may hold its line break) go
+                // to the text after it, where every side has them. A node of spaces only,
+                // or of no text (a token the parser supposed), is no element: its spaces
+                // are text between elements.
+                let start = child.start_byte();
+                let text = self.texts[index(side)];
+                let mut end = child.end_byte().max(start);
+                while end > start && text[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                if child.is_named() && end > start {
                     let kind = child.kind_id();
                     let element_text = self.text(side, start, end);
                     // The shortest match of a pattern that makes it free is its key.
