@@ -1,0 +1,35 @@
+[package]
+name = "urd-nfs"
+description = "NFS version 3 on the loopback: ONC RPC, XDR, MOUNT and NFS over TCP, a workspace's core served to the system's NFS client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The streams of the connections, the tasks of the calls that wait, the channel of their
+# replies and the wake-up of a stop.
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync"] }
+# A connection that ends badly, an answer not made durable, in the program's log.
+tracing.workspace = true
+urd-env.workspace = true
+# The paths a move changed, touched through the mount.
+urd-types.workspace = true
+# The core it serves.
+urd-vfs = { path = "../urd-vfs" }
+
+# The mount by the system's NFS client, and the paths touched through it, links not
+# followed: Linux and macOS.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+urd-env = { workspace = true, features = ["sim"] }
+# The store of a workspace's state, in memory and on the disk.
+urd-meta.workspace = true
+
+[lints]
+workspace = true

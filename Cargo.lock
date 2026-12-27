@@ -2620,6 +2620,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-nfs"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "tokio",
+ "tracing",
+ "urd-env",
+ "urd-meta",
+ "urd-types",
+ "urd-vfs",
+]
+
+[[package]]
 name = "urd-node"
 version = "0.0.0"
 dependencies = [
