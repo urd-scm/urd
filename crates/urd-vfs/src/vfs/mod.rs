@@ -1,5 +1,6 @@
 //! The core: [`Vfs`], a workspace over a base, an overlay and a content cache.
 
+mod listing;
 mod load;
 mod moves;
 mod ops;
@@ -21,6 +22,7 @@ use crate::overlay::{Durability, Overlay};
 use crate::source::{CHECKED_NODES, Nodes, Source};
 use crate::status::{Status, StatusSince};
 
+pub use listing::{COOKIE_DOT, COOKIE_DOTDOT, cookie_of};
 use state::{Body, Content, Listing, State, Stop};
 
 /// The options of a workspace.

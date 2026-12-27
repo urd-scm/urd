@@ -1,7 +1,8 @@
 //! What the core costs: a lookup and a getattr answered from memory, the status of a
 //! workspace over a base of 100,000 files with 100 changed, a move of that base to one
 //! that differs in 100 files, and 2,600 changes of names and modes each made durable before
-//! the next. Run by hand, built for release:
+//! the next, and a listing by cookie of a directory of 5,000 and of 100,000 entries. Run by
+//! hand, built for release:
 //!
 //! ```text
 //! cargo test --release -p urd-vfs --test speed -- --ignored --nocapture --test-threads 1
@@ -36,8 +37,8 @@ use urd_env::RealEnv;
 use urd_meta::LocalMeta;
 use urd_types::id::TreeId;
 use urd_vfs::{
-    Durability, FileCache, MemSource, MoveLabels, OpenFlags, Options, ROOT, RenameFlags, RequestFs,
-    SetAttr, StoreOverlay, Vfs,
+    Durability, FileCache, Lookups, MemSource, MoveLabels, OpenFlags, Options, ROOT, RenameFlags,
+    RequestFs, SetAttr, StoreOverlay, Vfs,
 };
 
 fn verdict(within: bool) -> &'static str {
@@ -489,5 +490,88 @@ fn name_and_mode_changes_each_made_durable_before_the_next_within_budget() {
             micros(at) / 2600.0,
             verdict(at <= Duration::from_millis(400)),
         );
+    }
+}
+
+/// Lists the directory `dir` whole by cookie, with attributes, in pages of `page` entries:
+/// the time of each page.
+async fn list_in_pages(vfs: &MemVfs, dir: u64, page: usize) -> Vec<Duration> {
+    let mut times = Vec::new();
+    let mut after = 0;
+    loop {
+        let start = Instant::now();
+        let mut count = 0;
+        let mut last = after;
+        let eof = vfs
+            .list(dir, after, true, &mut |group| {
+                if count > 0 && count + group.len() > page {
+                    return false;
+                }
+                count += group.len();
+                last = group[0].next;
+                true
+            })
+            .await
+            .unwrap();
+        times.push(start.elapsed());
+        after = last;
+        if eof {
+            return times;
+        }
+    }
+}
+
+#[test]
+#[ignore = "a measure, run by hand in release"]
+fn a_listing_by_cookie_in_pages_of_a_hundred_entries() {
+    const PAGE: usize = 100;
+    for files in [5_000, 100_000] {
+        let (source, base) = wide_base(1, files);
+        let options = Options {
+            lookups: Lookups::Uncounted,
+            ..Options::default()
+        };
+        let place = Place::new("speed-list", source, base, options);
+        runtime().block_on(async {
+            let vfs = place.open().await;
+            let dir = vfs.lookup(ROOT, b"d000").await.unwrap().attr.ino;
+            let mut wholes = Vec::new();
+            let mut pages = Vec::new();
+            for _ in 0..3 {
+                let times = list_in_pages(&vfs, dir, PAGE).await;
+                wholes.push(times.iter().sum());
+                pages.extend(times);
+            }
+            // The same directory through a handle, as FUSE lists it.
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                let start = Instant::now();
+                let fh = vfs.opendir(dir).await.unwrap();
+                let mut offset = 0;
+                loop {
+                    let mut count = 0;
+                    vfs.readdir(dir, fh, offset, true, &mut |entry| {
+                        offset = entry.next;
+                        count += 1;
+                        count < PAGE
+                    })
+                    .await
+                    .unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                }
+                vfs.releasedir(dir, fh).await.unwrap();
+                handles.push(start.elapsed());
+            }
+            println!(
+                "a listing by cookie of {files} entries, with attributes, in pages of {PAGE}: \
+                 {:.1} ms whole, {:.0} µs a page, medians of 3; through a handle: {:.1} ms",
+                millis(median(wholes)),
+                micros(median(pages)),
+                millis(median(handles)),
+            );
+        });
+        place.remove();
     }
 }
