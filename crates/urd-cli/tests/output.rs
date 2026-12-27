@@ -36,34 +36,35 @@ Version control for people and for programs
 Usage: urd [OPTIONS] [COMMAND]
 
 Commands:
-  init     Make a repository, its working copy the current directory or DIR
-  status   Show which files differ from the head, and what can't be tracked
-  commit   Record the changes of the working copy, or of some paths, as a changeset, the new head
-  log      Show the history: changesets and their ancestors, each before its parents
-  show     Show a changeset, and what it changed against its first parent
-  diff     Show what differs between two changesets, or between one and the files on disk
-  cat      Print the bytes of a file of a changeset
-  ls       List a directory of a changeset
-  refs     List the refs, each with its changeset
-  tags     List the tags, each with its changeset, and who made an annotated one, when and why
-  import   Import a history from another system, or check an import again
-  export   Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects
-  remote   Name the servers the repository is on: add, remove or list its remotes
-  login    Keep a token for a server, read on standard input, never on the command line
-  logout   Forget the token kept for a server
-  publish  Send the repository to a server, check it there, then work through the server
-  clone    Make a working copy of a repository on a server, in a workspace of its own
-  sync     Move the working copy to the head of the workspace or the ref it follows on the server
-  unmount  End a virtual working copy: unmount it, and forget it with what it holds
-  ws       Make, list, show or delete workspaces, and read their logs
-  switch   Follow another workspace, or a ref, with the files of its head
-  undo     Put the workspace back where it was before its last move, the files with it
-  restore  Put the workspace back to a version of its log, the files with it
-  promote  Move a ref forward to a changeset that descends from its head
-  region   Set, list, show or remove regions, folders only their people read and write, and read their log
-  node     Run the daemon of this machine: one cache of objects for all its working copies
-  version  Print the version of urd
-  help     Print the help of urd or of a command; with --json, the commands as data
+  init      Make a repository, its working copy the current directory or DIR
+  status    Show which files differ from the head, and what can't be tracked
+  commit    Record the changes of the working copy, or of some paths, as a changeset, the new head
+  log       Show the history: changesets and their ancestors, each before its parents
+  show      Show a changeset, and what it changed against its first parent
+  diff      Show what differs between two changesets, or between one and the files on disk
+  cat       Print the bytes of a file of a changeset
+  ls        List a directory of a changeset
+  refs      List the refs, each with its changeset
+  tags      List the tags, each with its changeset, and who made an annotated one, when and why
+  import    Import a history from another system, or check an import again
+  export    Write refs and tags, and their history, as a stream that `git fast-import` reads, or to a repository of git as its own objects
+  remote    Name the servers the repository is on: add, remove or list its remotes
+  login     Keep a token for a server, read on standard input, never on the command line
+  logout    Forget the token kept for a server
+  publish   Send the repository to a server, check it there, then work through the server
+  clone     Make a working copy of a repository on a server, in a workspace of its own
+  sync      Move the working copy to the head of the workspace or the ref it follows on the server
+  unmount   End a virtual working copy: unmount it, and forget it with what it holds
+  redirect  Serve paths of a virtual working copy, as a build's output, from folders on the local disk
+  ws        Make, list, show or delete workspaces, and read their logs
+  switch    Follow another workspace, or a ref, with the files of its head
+  undo      Put the workspace back where it was before its last move, the files with it
+  restore   Put the workspace back to a version of its log, the files with it
+  promote   Move a ref forward to a changeset that descends from its head
+  region    Set, list, show or remove regions, folders only their people read and write, and read their log
+  node      Run the daemon of this machine: one cache of objects for all its working copies
+  version   Print the version of urd
+  help      Print the help of urd or of a command; with --json, the commands as data
 
 Options:
       --json              Answer with one JSON document, for a program, instead of text
@@ -238,6 +239,8 @@ const SYNC_NODE: &str = r#"{"name":"sync","about":"Move the working copy to the 
 
 const UNMOUNT_NODE: &str = r#"{"name":"unmount","about":"End a virtual working copy: unmount it, and forget it with what it holds","options":[{"long":"discard","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Forget its changes too: else a working copy with changes is not unmounted"}],"arguments":[{"name":"DIR","required":false,"repeats":false,"help":"The top of the virtual working copy: the one the working directory is in if none is given"}],"commands":[]}"#;
 
+const REDIRECT_NODE: &str = r#"{"name":"redirect","about":"Serve paths of a virtual working copy, as a build's output, from folders on the local disk","options":[],"arguments":[],"commands":[{"name":"add","about":"Show a path as a link to a folder on the local disk: nothing under it is a change","options":[],"arguments":[{"name":"PATH","required":true,"repeats":false,"help":"The path, from the working directory: one the working copy holds nothing at"}],"commands":[]},{"name":"remove","about":"Show a path as the working copy holds it again","options":[{"long":"discard","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Remove its folder too, with what it holds: else it is kept"}],"arguments":[{"name":"PATH","required":true,"repeats":false,"help":"The path, from the working directory"}],"commands":[]},{"name":"list","about":"List the redirected paths, each with its folder","options":[],"arguments":[],"commands":[]}]}"#;
+
 const WS_NODE: &str = r#"{"name":"ws","about":"Make, list, show or delete workspaces, and read their logs","options":[],"arguments":[],"commands":[{"name":"new","about":"Make a workspace, the user's own, at a changeset: @ if none is given","options":[{"long":"from","short":null,"value":"REVISION","required":false,"repeats":false,"global":false,"help":"The changeset it starts at"}],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The workspace's name: lowercase letters, digits, `.`, `_` and `-`"}],"commands":[]},{"name":"list","about":"List the workspaces, each with its owner and its head","options":[{"long":"mine","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"List the user's own only"},{"long":"after","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"List the workspaces after this name only"},{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"List at most N workspaces"}],"arguments":[],"commands":[]},{"name":"show","about":"Show a workspace: the one the working copy follows if none is named","options":[],"arguments":[{"name":"NAME","required":false,"repeats":false,"help":"The workspace"}],"commands":[]},{"name":"log","about":"Show the log of a workspace, its newest version first: every move of its head","options":[{"long":"before","short":null,"value":"VERSION","required":false,"repeats":false,"global":false,"help":"Show the versions before this one only"},{"long":"limit","short":null,"value":"N","required":false,"repeats":false,"global":false,"help":"Show at most N versions"}],"arguments":[{"name":"NAME","required":false,"repeats":false,"help":"The workspace: the one the working copy follows if none is named"}],"commands":[]},{"name":"delete","about":"Delete a workspace; its changesets and its log stay","options":[],"arguments":[{"name":"NAME","required":true,"repeats":false,"help":"The workspace"}],"commands":[]}]}"#;
 
 const SWITCH_NODE: &str = r#"{"name":"switch","about":"Follow another workspace, or a ref, with the files of its head","options":[{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this ref instead of a workspace"}],"arguments":[{"name":"WORKSPACE","required":false,"repeats":false,"help":"The workspace to follow"}],"commands":[]}"#;
@@ -262,7 +265,7 @@ const HELP_NODE: &str = concat!(
 #[test]
 fn help_as_json() {
     let tree = format!(
-        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
+        "{{\"schema\":\"urd.help.v1\",\"command\":{{\"name\":\"urd\",\"about\":\"Version control for people and for programs\",\"options\":[{GLOBAL_OPTIONS}],\"arguments\":[],\"commands\":[{INIT_NODE},{STATUS_NODE},{COMMIT_NODE},{LOG_NODE},{SHOW_NODE_START}{PATCH_OPTIONS}{SHOW_NODE_END},{DIFF_NODE_START}{PATCH_OPTIONS}{DIFF_NODE_END},{CAT_NODE},{LS_NODE},{REFS_NODE},{TAGS_NODE},{IMPORT_NODE},{EXPORT_NODE},{REMOTE_NODE},{LOGIN_NODE},{LOGOUT_NODE},{PUBLISH_NODE},{CLONE_NODE},{SYNC_NODE},{UNMOUNT_NODE},{REDIRECT_NODE},{WS_NODE},{SWITCH_NODE},{UNDO_NODE},{RESTORE_NODE},{PROMOTE_NODE},{REGION_NODE},{NODE_NODE},{VERSION_NODE},{HELP_NODE}]}}}}\n"
     );
     assert_eq!(run(&["help", "--json"]), answer(&tree));
     assert_eq!(run(&["--json", "--help"]), answer(&tree));

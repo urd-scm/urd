@@ -121,6 +121,8 @@ pub enum Command {
     Sync,
     /// End a virtual working copy: unmount it, and forget it with what it holds
     Unmount(UnmountArgs),
+    /// Serve paths of a virtual working copy, as a build's output, from folders on the local disk
+    Redirect(RedirectArgs),
     /// Make, list, show or delete workspaces, and read their logs
     Ws(WsArgs),
     /// Follow another workspace, or a ref, with the files of its head
@@ -400,6 +402,36 @@ pub struct UnmountArgs {
     /// Forget its changes too: else a working copy with changes is not unmounted
     #[arg(long)]
     pub discard: bool,
+}
+
+/// The arguments of `urd redirect`.
+#[derive(Debug, Args)]
+pub struct RedirectArgs {
+    /// What to do with the redirections
+    #[command(subcommand)]
+    pub command: RedirectCommand,
+}
+
+/// The commands of `urd redirect`.
+#[derive(Debug, Subcommand)]
+pub enum RedirectCommand {
+    /// Show a path as a link to a folder on the local disk: nothing under it is a change
+    Add {
+        /// The path, from the working directory: one the working copy holds nothing at
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+    },
+    /// Show a path as the working copy holds it again
+    Remove {
+        /// The path, from the working directory
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Remove its folder too, with what it holds: else it is kept
+        #[arg(long)]
+        discard: bool,
+    },
+    /// List the redirected paths, each with its folder
+    List,
 }
 
 /// The arguments of `urd ws`.

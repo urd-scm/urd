@@ -13,7 +13,8 @@
 //! was started with `URD_TOKEN`, they send that one to every server, as a command does.
 //!
 //! `urd node status` says why one is not mounted, and when the daemon tries again to mount
-//! it, if a try may.
+//! it, if a try may; and what the folders of the paths they redirect take, which never
+//! count toward the bound of the caches.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -66,6 +67,9 @@ pub struct Status {
     /// The most they take: the running daemon's bound, or else the one a daemon started now
     /// would have.
     pub limit: u64,
+    /// The bytes the folders of the paths its virtual working copies redirect take on the
+    /// disk, measured now: apart from the caches, and never evicted.
+    pub redirected: u64,
     /// The virtual working copies the running daemon keeps, in the order of their folders.
     pub mounts: Vec<MountEntry>,
 }
@@ -118,6 +122,9 @@ impl Answer for Status {
             self.caches,
             if self.caches == 1 { "" } else { "s" }
         )?;
+        if self.redirected > 0 {
+            writeln!(out, "its redirected folders take {}", size(self.redirected))?;
+        }
         for mount in &self.mounts {
             match &mount.error {
                 None => writeln!(
@@ -204,6 +211,15 @@ pub async fn status<E: Env>(context: &mut Context<E>) -> Result<Status, Failure>
         .await
         .map_err(|error| Failure::io("can't look for the daemon", Some(&dir), &error))?;
     let usage = measured(&env, &dir).await?;
+    let redirected = urd_node::redirected_bytes(&env, &dir)
+        .await
+        .map_err(|error| {
+            Failure::io(
+                "can't measure the redirected folders of the daemon",
+                Some(&dir),
+                &error,
+            )
+        })?;
     let limit = match found.as_ref().and_then(|found| found.limit) {
         Some(limit) => limit,
         None => cache_limit(context).await?,
@@ -224,6 +240,7 @@ pub async fn status<E: Env>(context: &mut Context<E>) -> Result<Status, Failure>
         caches: usage.caches,
         files: usage.files,
         limit,
+        redirected,
         mounts,
     })
 }
