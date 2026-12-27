@@ -9,6 +9,7 @@
 //! | [`WORKSPACES_DIR`]`/<id>/`[`RECORD_FILE`] | what the working copy is: its folder, its repository, its changeset |
 //! | [`WORKSPACES_DIR`]`/<id>/`[`OVERLAY_DIR`] | its changes: the files it changed, and the state of its inodes |
 //! | [`FILES_DIR`]`/<key>/` | the contents read, shared by the working copies of one repository read with the same regions: they count toward the bound of the caches, past which those not open are evicted, the one used least lately first (see [`crate::NodeOptions::with_cache_limit`]) |
+//! | [`REDIRECTIONS_DIR`]`/<id>/<path>` | the folder of each path the working copy redirects: never evicted, removed with the working copy |
 //!
 //! The folder of a working copy is the user's; nothing of its state is in it, but a marker
 //! under the mount: `.urd/`[`UNMOUNTED_FILE`], a document [`UNMOUNTED_SCHEMA`] that names
@@ -31,6 +32,17 @@
 //! next try comes. One whose record names no repository, no tree, or a folder that is none,
 //! or whose changes don't read, is never tried again, as no try would mount it: an unmount
 //! that discards its changes ends it. A record that does not read at all is not kept.
+//!
+//! # Redirections
+//!
+//! A path of a working copy may be redirected ([`Control::redirect`](crate::Control::redirect)):
+//! its mount shows a symbolic link there, to a folder of the daemon's on the local disk, so
+//! that what a program writes under it, as the output of a build, never goes through the
+//! mount (see [`crate::mount::Redirections`]). Nothing of it is in the working copy, nor in
+//! its status. Its record keeps the paths, and the daemon makes their folders when it mounts
+//! it. A path where the working copy holds anything, tracked or not, is refused, as are
+//! `.urd`, and a path inside or above another. Their folders go with the working copy when
+//! it is unmounted, and those of a working copy the daemon no longer keeps at its start.
 //!
 //! # The token it fetches with
 //!
@@ -85,8 +97,8 @@ use urd_types::Hash;
 use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::RepoPath;
 use urd_vfs::{
-    FileCache, JournalToken, MoveLabels, MoveReport, Options, Overlay as _, Status, StoreOverlay,
-    Vfs, VfsError,
+    FileCache, JournalToken, MoveLabels, MoveReport, Options, Overlay as _, ROOT, RequestFs as _,
+    Status, StoreOverlay, Vfs, VfsError,
 };
 
 pub(crate) use service::WorkspaceService;
@@ -94,11 +106,12 @@ pub use source::SourceStats;
 pub use tokens::TOKENS_READ_EVERY;
 pub(crate) use tokens::UserTokens;
 
-pub use crate::place::FILES_DIR;
+pub use crate::place::{FILES_DIR, REDIRECTIONS_DIR};
 
 use crate::Shared;
 use crate::gate::split_url;
-use crate::mount::{Notifier, ServeOptions, Served, URD_DIR_NAME};
+use crate::mount::{Notifier, Redirections, ServeOptions, Served, URD_DIR_NAME};
+use crate::place::{REDIRECTIONS_TRASH, remove_tree};
 use commit::{Followed, Prepared};
 use source::CacheSource;
 use tokens::Legacy;
@@ -160,6 +173,10 @@ struct Record {
     /// Where it is going, written before it goes: see [`Pending`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<Pending>,
+    /// The paths its mount shows as links to folders of the daemon's, in the order of the
+    /// paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    redirections: Vec<String>,
 }
 
 /// Where a working copy is going, written in its record before it goes, durably: a commit
@@ -197,6 +214,8 @@ struct Kept<E: Env> {
     busy: Arc<tokio::sync::Mutex<()>>,
     /// The token its record kept, if an older daemon wrote it.
     legacy: Arc<Legacy>,
+    /// The paths of its record its mount shows as links, with their folders.
+    redirections: Arc<Redirections>,
 }
 
 /// Why a working copy did not mount.
@@ -252,6 +271,7 @@ struct Held<E: Env> {
     notifier: Notifier<E, CacheSource<E>, Overlay<E>>,
     busy: Arc<tokio::sync::Mutex<()>>,
     legacy: Arc<Legacy>,
+    redirections: Arc<Redirections>,
 }
 
 /// Where a move takes a working copy.
@@ -314,6 +334,7 @@ impl<E: Env> Workspaces<E> {
     /// it is tried again. The calls wait until it ends.
     pub(crate) async fn start(&self) {
         self.mount_kept().await;
+        self.clean_redirections().await;
         self.started.store(true, Ordering::Release);
         self.start.notify_waiters();
     }
@@ -377,7 +398,8 @@ impl<E: Env> Workspaces<E> {
     async fn open(&self, mut record: Record) -> Kept<E> {
         let busy = Arc::default();
         let legacy = Arc::new(Legacy::new(record.token.as_deref()));
-        match self.serve(&mut record, &legacy).await {
+        let redirections = self.redirections_of(&record);
+        match self.serve(&mut record, &legacy, &redirections).await {
             Ok((served, stats)) => Kept {
                 record,
                 served: Some(served),
@@ -386,6 +408,7 @@ impl<E: Env> Workspaces<E> {
                 stats: Some(stats),
                 busy,
                 legacy,
+                redirections,
             },
             Err(failed) => Kept {
                 record,
@@ -395,8 +418,60 @@ impl<E: Env> Workspaces<E> {
                 stats: None,
                 busy,
                 legacy,
+                redirections,
             },
         }
+    }
+
+    /// The folder of the redirected paths of the working copy `id`.
+    fn redirected_folder(&self, id: &str) -> PathBuf {
+        self.dir.join(REDIRECTIONS_DIR).join(id)
+    }
+
+    /// Where the folders of redirected paths go before they are removed.
+    fn redirections_trash(&self) -> PathBuf {
+        self.dir.join(REDIRECTIONS_DIR).join(REDIRECTIONS_TRASH)
+    }
+
+    /// Makes the folders of `redirections`, of the working copy `id`: one not made is made
+    /// when its link is read. A failure is logged.
+    async fn make_folders(&self, id: &str, redirections: &Redirections) {
+        let env = &self.shared.env;
+        let fs = env.fs().clone();
+        let folders: Vec<PathBuf> = redirections
+            .list()
+            .into_iter()
+            .map(|(_, folder)| folder)
+            .collect();
+        if let Err(error) = env
+            .blocking(move || {
+                folders
+                    .iter()
+                    .try_for_each(|folder| fs.create_dir_all(folder))
+            })
+            .await
+        {
+            tracing::warn!(%id, %error, "the folders of redirected paths were not made");
+        }
+    }
+
+    /// The redirections of `record`, as its mount shows them: a path that is none is left
+    /// out.
+    fn redirections_of(&self, record: &Record) -> Arc<Redirections> {
+        let redirections = Redirections::new(&self.redirections_trash(), self.shared.env.now());
+        let folder = self.redirected_folder(&record.id);
+        for path in &record.redirections {
+            match RepoPath::new(path.as_str()) {
+                Ok(path) => {
+                    let at = folder.join(path.as_str());
+                    redirections.add(path, at);
+                }
+                Err(error) => {
+                    tracing::warn!(id = %record.id, %path, %error, "a redirected path is none");
+                }
+            }
+        }
+        Arc::new(redirections)
     }
 
     /// The client of the repository of `record` on its server, with its user's token (or
@@ -424,6 +499,7 @@ impl<E: Env> Workspaces<E> {
         &self,
         record: &mut Record,
         legacy: &Arc<Legacy>,
+        redirections: &Arc<Redirections>,
     ) -> Result<(Served<E, CacheSource<E>, Overlay<E>>, Arc<SourceStats>), Failed> {
         let env = &self.shared.env;
         // What the record says wrong, no try mends.
@@ -503,19 +579,8 @@ impl<E: Env> Workspaces<E> {
             // Nothing of the working copy is in the kernel yet.
             drop(vfs.take_invalidations());
         }
-        let urd = serde_json::json!({
-            "schema": MOUNT_SCHEMA,
-            "workspace": record.id,
-            "url": record.url,
-            "node": self.dir,
-        });
-        let options = ServeOptions {
-            urd: Some(format!("{urd}\n").into_bytes()),
-            hidden,
-            fsname: "urd".to_owned(),
-            threads: None,
-            held: Some(Arc::clone(&self.shared.origins.room.held)),
-        };
+        let options = self.serve_options(record, hidden, redirections);
+        self.make_folders(&record.id, redirections).await;
         let (fs, top, marker) = (
             env.fs().clone(),
             record.top.clone(),
@@ -528,6 +593,30 @@ impl<E: Env> Workspaces<E> {
             .await
             .map_err(|error| format!("mounting {}: {error}", record.top.display()))?;
         Ok((served, stats))
+    }
+
+    /// How the working copy of `record` is mounted: it leaves out the folders `hidden`, and
+    /// shows the links of `redirections`.
+    fn serve_options(
+        &self,
+        record: &Record,
+        hidden: Vec<RepoPath>,
+        redirections: &Arc<Redirections>,
+    ) -> ServeOptions {
+        let urd = serde_json::json!({
+            "schema": MOUNT_SCHEMA,
+            "workspace": record.id,
+            "url": record.url,
+            "node": self.dir,
+        });
+        ServeOptions {
+            urd: Some(format!("{urd}\n").into_bytes()),
+            hidden,
+            fsname: "urd".to_owned(),
+            threads: None,
+            held: Some(Arc::clone(&self.shared.origins.room.held)),
+            redirections: Some(Arc::clone(redirections)),
+        }
     }
 
     /// Mounts a new working copy as `request` says.
@@ -577,6 +666,7 @@ impl<E: Env> Workspaces<E> {
             regions: request.regions.clone(),
             version: request.version,
             pending: None,
+            redirections: Vec::new(),
         };
         let (fs, folder, written) = (env.fs().clone(), self.folder(&id), record.clone());
         env.blocking(move || write_record(&fs, &folder, &written))
@@ -659,8 +749,223 @@ impl<E: Env> Workspaces<E> {
         env.blocking(move || remove_all(&fs, &folder))
             .await
             .map_err(unavailable("removing the working copy's state"))?;
+        // The folders of its redirected paths go with it: their links went with the mount.
+        self.throw_away(self.redirected_folder(&id)).await;
         tracing::info!(%id, top = %gone.record.top.display(), lazily, "a working copy is unmounted");
         Ok(lazily)
+    }
+
+    /// Redirects the path `request` names in its working copy, mounted: its mount shows a
+    /// link there to a folder of the daemon's, made now. Refused if the working copy holds
+    /// anything there, tracked or not, for `.urd` and what is in it, and for a path inside or
+    /// above another redirection; a path redirected already is kept as it is.
+    ///
+    /// The mount shows the link before the working copy is looked at, so that nothing is
+    /// made there meanwhile; a refusal takes it away.
+    pub(crate) async fn redirect(
+        &self,
+        request: &pn::RedirectRequest,
+    ) -> Result<pn::RedirectResponse, ConnectError> {
+        let held = self.hold(&request.workspace).await?;
+        let _busy = held.busy.lock().await;
+        let path = repo_path(&request.path)?;
+        let refused = |refused: pn::Refused| pn::RedirectResponse {
+            refused: buffa::MessageField::some(refused),
+            ..Default::default()
+        };
+        if path.components().next() == Some(URD_DIR_NAME) {
+            return Ok(refused(refusal(
+                pn::Refusal::REFUSAL_RESERVED,
+                format!("{path} is the mount's own: it may not be redirected"),
+                &path,
+            )));
+        }
+        if let Some(folder) = held.redirections.folder(&path) {
+            return Ok(pn::RedirectResponse {
+                redirection: buffa::MessageField::some(redirection(&path, &folder)),
+                kept: true,
+                workspace: buffa::MessageField::some(self.message(&held.id).await?),
+                ..Default::default()
+            });
+        }
+        if let Some(other) = held.redirections.overlapping(&path) {
+            return Ok(refused(refusal(
+                pn::Refusal::REFUSAL_OVERLAPS,
+                format!("{path} is inside or above {other}, which is redirected"),
+                &other,
+            )));
+        }
+        let folder = self.redirected_folder(&held.id).join(path.as_str());
+        held.redirections.add(path.clone(), folder.clone());
+        let taken = match occupied(&held.vfs, &path).await {
+            Ok(None) => self.keep_redirections(&held).await.map_err(Err),
+            Ok(Some(why)) => Err(Ok(why)),
+            Err(error) => Err(Err(error)),
+        };
+        if let Err(why) = taken {
+            held.redirections.remove(&path);
+            forget(&held, &path).await;
+            return match why {
+                Ok(refusal) => Ok(refused(refusal)),
+                Err(error) => Err(error),
+            };
+        }
+        let (fs, made) = (self.shared.env.fs().clone(), folder.clone());
+        if let Err(error) = self
+            .shared
+            .env
+            .blocking(move || fs.create_dir_all(&made))
+            .await
+        {
+            // Made when the link is read.
+            tracing::warn!(id = %held.id, folder = %folder.display(), %error, "the folder of a redirected path was not made");
+        }
+        forget(&held, &path).await;
+        tracing::info!(id = %held.id, %path, "a path is redirected");
+        Ok(pn::RedirectResponse {
+            redirection: buffa::MessageField::some(redirection(&path, &folder)),
+            workspace: buffa::MessageField::some(self.message(&held.id).await?),
+            ..Default::default()
+        })
+    }
+
+    /// Stops redirecting the path `request` names in its working copy, mounted: the mount
+    /// shows what the working copy holds there again. Its folder is removed if asked, else
+    /// kept, and serves the path again if it is redirected again.
+    pub(crate) async fn unredirect(
+        &self,
+        request: &pn::UnredirectRequest,
+    ) -> Result<pn::UnredirectResponse, ConnectError> {
+        let held = self.hold(&request.workspace).await?;
+        let _busy = held.busy.lock().await;
+        let path = repo_path(&request.path)?;
+        let Some(folder) = held.redirections.remove(&path) else {
+            return Ok(pn::UnredirectResponse {
+                refused: buffa::MessageField::some(refusal(
+                    pn::Refusal::REFUSAL_NOT_REDIRECTED,
+                    format!("{path} is not redirected"),
+                    &path,
+                )),
+                ..Default::default()
+            });
+        };
+        if let Err(error) = self.keep_redirections(&held).await {
+            held.redirections.add(path, folder);
+            return Err(error);
+        }
+        forget(&held, &path).await;
+        if request.discard {
+            self.throw_away(folder.clone()).await;
+        }
+        tracing::info!(id = %held.id, %path, discarded = request.discard, "a path is no longer redirected");
+        Ok(pn::UnredirectResponse {
+            redirection: buffa::MessageField::some(redirection(&path, &folder)),
+            discarded: request.discard,
+            workspace: buffa::MessageField::some(self.message(&held.id).await?),
+            ..Default::default()
+        })
+    }
+
+    /// Writes in the record of the working copy `held` the paths its mount redirects now.
+    async fn keep_redirections(&self, held: &Held<E>) -> Result<(), ConnectError> {
+        let mut record = self.record(&held.id).await?;
+        record.redirections = held
+            .redirections
+            .list()
+            .into_iter()
+            .map(|(path, _)| path.as_str().to_owned())
+            .collect();
+        self.save(&record).await.map_err(ConnectError::unavailable)
+    }
+
+    /// Removes `folder`, a folder of a redirected path, with what it holds: moved into the
+    /// trash, from where a task removes it, so that the call need not wait. A failure is
+    /// logged.
+    async fn throw_away(&self, folder: PathBuf) {
+        let env = &self.shared.env;
+        let name = match env.random_u64() {
+            Ok(random) => format!("{random:016x}"),
+            Err(error) => {
+                tracing::warn!(folder = %folder.display(), %error, "no name in the trash for a folder of redirected paths");
+                return;
+            }
+        };
+        let (fs, trash, at) = (env.fs().clone(), self.redirections_trash(), folder.clone());
+        let thrown = env
+            .blocking(move || -> io::Result<Option<PathBuf>> {
+                match fs.metadata(&at) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error),
+                    Ok(_) => {}
+                }
+                fs.create_dir_all(&trash)?;
+                let to = trash.join(name);
+                if fs.rename(&at, &to).is_ok() {
+                    return Ok(Some(to));
+                }
+                remove_tree(&fs, &at)?;
+                Ok(None)
+            })
+            .await;
+        match thrown {
+            Ok(Some(thrown)) => self.remove_later(vec![thrown]),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(folder = %folder.display(), %error, "a folder of redirected paths was not removed");
+            }
+        }
+    }
+
+    /// Removes `folders`, with what they hold, in a task of their own. A failure is logged.
+    fn remove_later(&self, folders: Vec<PathBuf>) {
+        if folders.is_empty() {
+            return;
+        }
+        let env = self.shared.env.clone();
+        tokio::spawn(async move {
+            let fs = env.fs().clone();
+            env.blocking(move || {
+                for folder in &folders {
+                    if let Err(error) = remove_tree(&fs, folder) {
+                        tracing::warn!(folder = %folder.display(), %error, "a folder of redirected paths was not removed");
+                    }
+                }
+            })
+            .await;
+        });
+    }
+
+    /// Removes, at the daemon's start, the folders of redirected paths of the working copies
+    /// it no longer keeps, as an unmount it did not finish left them, and the trash.
+    async fn clean_redirections(&self) {
+        let ids: Vec<String> = self.kept.lock().await.keys().cloned().collect();
+        let env = &self.shared.env;
+        let (fs, root) = (env.fs().clone(), self.dir.join(REDIRECTIONS_DIR));
+        let left = env
+            .blocking(move || -> io::Result<Vec<PathBuf>> {
+                let entries = match fs.read_dir(&root) {
+                    Ok(entries) => entries,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Ok(Vec::new());
+                    }
+                    Err(error) => return Err(error),
+                };
+                Ok(entries
+                    .into_iter()
+                    .filter(|entry| {
+                        let name = entry.name.to_string_lossy();
+                        name == REDIRECTIONS_TRASH || !ids.iter().any(|id| *id == name)
+                    })
+                    .map(|entry| root.join(&entry.name))
+                    .collect())
+            })
+            .await;
+        match left {
+            Ok(left) => self.remove_later(left),
+            Err(error) => {
+                tracing::warn!(%error, "the folders of redirected paths could not be listed");
+            }
+        }
     }
 
     /// The id of the working copy named by `id`, or else by its folder `top`.
@@ -928,6 +1233,7 @@ impl<E: Env> Workspaces<E> {
             notifier: served.notifier(),
             busy: Arc::clone(&kept.busy),
             legacy: Arc::clone(&kept.legacy),
+            redirections: Arc::clone(&kept.redirections),
         })
     }
 
@@ -1114,12 +1420,16 @@ impl<E: Env> Workspaces<E> {
     /// mounted, its error gone; or it waits for the next try, its error the new one.
     async fn retry(&self, id: &str) {
         let env = &self.shared.env;
-        let (busy, legacy) = {
+        let (busy, legacy, redirections) = {
             let kept = self.kept.lock().await;
             let Some(kept) = kept.get(id) else {
                 return;
             };
-            (Arc::clone(&kept.busy), Arc::clone(&kept.legacy))
+            (
+                Arc::clone(&kept.busy),
+                Arc::clone(&kept.legacy),
+                Arc::clone(&kept.redirections),
+            )
         };
         // An unmount of it ends first, or waits for the try.
         let _busy = busy.lock().await;
@@ -1132,7 +1442,7 @@ impl<E: Env> Workspaces<E> {
         };
         let mut record = record;
         clean(env, &record.top).await;
-        let served = self.serve(&mut record, &legacy).await;
+        let served = self.serve(&mut record, &legacy, &redirections).await;
         let mut kept = self.kept.lock().await;
         let Some(kept) = kept.get_mut(id) else {
             return;
@@ -1263,8 +1573,129 @@ fn workspace<E: Env>(kept: &Kept<E>) -> pn::Workspace {
             .retry
             .filter(|_| kept.served.is_none())
             .map_or(0, |retry| crate::room::millis(retry.at)),
+        redirections: kept
+            .redirections
+            .list()
+            .iter()
+            .map(|(path, folder)| redirection(path, folder))
+            .collect(),
         ..Default::default()
     }
+}
+
+/// The message of the redirection of `path` to `folder`.
+fn redirection(path: &RepoPath, folder: &Path) -> pn::Redirection {
+    pn::Redirection {
+        path: path.as_str().to_owned(),
+        folder: folder.to_string_lossy().into_owned(),
+        ..Default::default()
+    }
+}
+
+/// The path of a working copy written `text`.
+fn repo_path(text: &str) -> Result<RepoPath, ConnectError> {
+    RepoPath::new(text).map_err(|error| {
+        ConnectError::invalid_argument(format!("{text:?}: no path of a working copy: {error}"))
+    })
+}
+
+/// A refusal `refusal` of a redirection of `path`, said `message`.
+fn refusal(refusal: pn::Refusal, message: String, path: &RepoPath) -> pn::Refused {
+    pn::Refused {
+        refusal: refusal.into(),
+        message,
+        path: path.as_str().to_owned(),
+        ..Default::default()
+    }
+}
+
+/// Tells the kernel of the working copy `held` to look up `path` again, as it is
+/// redirected now, or no longer is. A failure is logged.
+async fn forget<E: Env>(held: &Held<E>, path: &RepoPath) {
+    if let Err(error) = held.notifier.forget_redirection(path).await {
+        tracing::warn!(id = %held.id, %path, %error, "the kernel was not told of a redirection");
+    }
+}
+
+/// Why `path` may not be redirected in `vfs`, if it may not: the working copy holds what
+/// its base does at it or under it, or what it made there; or a file of its base above it.
+async fn occupied<E: Env>(
+    vfs: &WorkspaceVfs<E>,
+    path: &RepoPath,
+) -> Result<Option<pn::Refused>, ConnectError> {
+    let mut dir = ROOT;
+    let mut looked = Vec::new();
+    let mut at = String::new();
+    // The entry found at `path`, or the file found above it, and its path.
+    let mut found = None;
+    let mut failed = None;
+    let names: Vec<&str> = path.components().collect();
+    for (index, name) in names.iter().enumerate() {
+        if !at.is_empty() {
+            at.push('/');
+        }
+        at.push_str(name);
+        match vfs.lookup(dir, name.as_bytes()).await {
+            Ok(entry) => {
+                looked.push(entry.attr.ino);
+                if index + 1 == names.len() || entry.attr.kind != urd_vfs::Kind::Dir {
+                    found = Some(vfs.is_changed(entry.attr.ino));
+                    break;
+                }
+                dir = entry.attr.ino;
+            }
+            Err(urd_vfs::Errno::NoEnt) => break,
+            Err(error) => {
+                failed = Some(error);
+                break;
+            }
+        }
+    }
+    for ino in looked {
+        vfs.forget(ino, 1);
+    }
+    if let Some(error) = failed {
+        return Err(ConnectError::unavailable(format!(
+            "looking up {at}: {}",
+            error.name()
+        )));
+    }
+    let tracked = || {
+        refusal(
+            pn::Refusal::REFUSAL_TRACKED,
+            format!("{path} is tracked: what the working copy holds there would be out of reach"),
+            path,
+        )
+    };
+    if found == Some(false) {
+        return Ok(Some(tracked()));
+    }
+    // What the base holds at or under where the walk stopped, changed or removed since, is
+    // in the status, as what the working copy made there.
+    let status = vfs
+        .status()
+        .await
+        .map_err(|error| ConnectError::unavailable(format!("its status: {error}")))?;
+    let stop =
+        RepoPath::new(at.as_str()).map_err(|error| ConnectError::internal(error.to_string()))?;
+    let within =
+        |change: &&urd_vfs::Change| change.path == stop || stop.is_ancestor_of(&change.path);
+    if status
+        .changes
+        .iter()
+        .filter(within)
+        .any(|change| change.before.is_some())
+    {
+        return Ok(Some(tracked()));
+    }
+    if found.is_some() {
+        return Ok(Some(refusal(
+            pn::Refusal::REFUSAL_UNTRACKED,
+            format!("{path} holds what the working copy made: remove it first"),
+            path,
+        )));
+    }
+    Ok(None)
 }
 
 /// The bytes of the id written `text`, empty if it is none.

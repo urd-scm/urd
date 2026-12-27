@@ -154,6 +154,47 @@ impl Control {
         Ok(answer.into_owned())
     }
 
+    /// Redirects a path of a working copy as `request` says: its mount shows a symbolic link
+    /// there, to a folder of the daemon's on the local disk.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the call. A refusal of the daemon's own is in the answer.
+    pub async fn redirect(
+        &self,
+        request: pn::RedirectRequest,
+    ) -> Result<pn::RedirectResponse, Error> {
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .redirect_with_options(request, options)
+                    .await
+            })
+            .await?;
+        Ok(answer.into_owned())
+    }
+
+    /// Stops redirecting a path of a working copy as `request` says.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the call. A refusal of the daemon's own is in the answer.
+    pub async fn unredirect(
+        &self,
+        request: pn::UnredirectRequest,
+    ) -> Result<pn::UnredirectResponse, Error> {
+        let answer = self
+            .client
+            .call_with(|connection, config, options| async move {
+                pn::WorkspacesClient::new(connection, config)
+                    .unredirect_with_options(request, options)
+                    .await
+            })
+            .await?;
+        Ok(answer.into_owned())
+    }
+
     /// Every working copy of the daemon.
     ///
     /// # Errors

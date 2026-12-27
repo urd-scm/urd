@@ -87,6 +87,32 @@ impl<E: Env> pn::Workspaces for WorkspaceService<E> {
         let moved = Box::pin(self.workspaces.move_to(request.to_owned_message())).await?;
         Response::ok(moved)
     }
+
+    async fn redirect(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pn::RedirectRequest>,
+    ) -> ServiceResult<pn::RedirectResponse> {
+        self.workspaces.ready().await;
+        Response::ok(
+            self.workspaces
+                .redirect(&request.to_owned_message())
+                .await?,
+        )
+    }
+
+    async fn unredirect(
+        &self,
+        _ctx: RequestContext,
+        request: ServiceRequest<'_, pn::UnredirectRequest>,
+    ) -> ServiceResult<pn::UnredirectResponse> {
+        self.workspaces.ready().await;
+        Response::ok(
+            self.workspaces
+                .unredirect(&request.to_owned_message())
+                .await?,
+        )
+    }
 }
 
 /// The message of the conflict `conflict`.

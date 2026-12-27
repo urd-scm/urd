@@ -61,7 +61,7 @@ use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
 
 use crate::Shared;
 use crate::origin::{Origins, Taken};
-use crate::place::{CACHE_DIR, FILES_DIR, remove_tree};
+use crate::place::{CACHE_DIR, FILES_DIR, REDIRECTIONS_DIR, remove_tree};
 
 /// How long after a write to a cache the next pass measures them: the writes of a fetch
 /// come many at a time, and are measured together.
@@ -107,6 +107,18 @@ pub async fn usage<E: Env>(env: &E, dir: &Path) -> io::Result<Usage> {
         caches: caches.len(),
         files: files.kept.len(),
     })
+}
+
+/// What the folders of the paths virtual working copies redirect take on the disk, in the
+/// daemon's folder `dir` ([`REDIRECTIONS_DIR`]), measured now: those being removed too. They
+/// never count toward the bound of the caches.
+///
+/// # Errors
+///
+/// If the disk fails. A daemon without redirections takes nothing.
+pub async fn redirected_bytes<E: Env>(env: &E, dir: &Path) -> io::Result<u64> {
+    let (fs, folder) = (env.fs().clone(), dir.join(REDIRECTIONS_DIR));
+    env.blocking(move || bytes_of(&fs, &folder)).await
 }
 
 /// The files virtual working copies read that are open now, and when each was last opened

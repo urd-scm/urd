@@ -6,6 +6,7 @@
 //! workspace's state stays where its overlay keeps it, never in the mount.
 
 mod adapter;
+mod redirect;
 
 use std::io;
 use std::num::NonZeroUsize;
@@ -16,8 +17,8 @@ use urd_env::{Env, FileOf};
 use urd_fuse::abi::init_flags;
 use urd_fuse::init::Config;
 use urd_fuse::{MountOptions, Mounted};
-use urd_types::path::RepoPath;
-use urd_vfs::{Overlay, ROOT, RequestFs, Source, Vfs};
+use urd_types::path::{Name, RepoPath};
+use urd_vfs::{Invalidation, Overlay, ROOT, RequestFs, Source, Vfs};
 
 pub use crate::room::Held;
 
@@ -25,6 +26,7 @@ pub use adapter::{
     Adapter, Hidden, Invalidator, LONG_TTL, SHORT_TTL, Stats, URD_DIR_INO, URD_DIR_NAME,
     URD_FILE_INO, URD_FILE_NAME, errno,
 };
+pub use redirect::{LOWEST_LINK_INO, Redirections};
 
 /// What the mount of a workspace shows, past its core.
 #[derive(Clone, Debug, Default)]
@@ -43,6 +45,11 @@ pub struct ServeOptions {
     /// Told of each file of the base opened, and closed, as its content's path in the
     /// workspace's cache: what the daemon's passes keep, and evict, by.
     pub held: Option<Arc<Held>>,
+    /// The paths shown as links to folders on the local disk, which may change while the
+    /// mount serves (see [`Served::forget_redirection`]): none if `None`. Given, the kernel
+    /// keeps no target of a link: it asks for it at each follow, when a missing folder is
+    /// made again.
+    pub redirections: Option<Arc<Redirections>>,
 }
 
 /// A workspace mounted at a folder, and served there until it is unmounted.
@@ -53,6 +60,7 @@ pub struct Served<E: Env, S: Source, O: Overlay<File = FileOf<E>>> {
     mounted: Option<Mounted>,
     invalidator: Arc<Invalidator>,
     stats: Arc<Stats>,
+    redirections: Arc<Redirections>,
 }
 
 impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O> {
@@ -70,22 +78,33 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O> {
         options: ServeOptions,
     ) -> io::Result<Self> {
         let hidden = hidden(&vfs, &options.hidden).await;
+        let redirecting = options.redirections.is_some();
+        let redirections = options
+            .redirections
+            .unwrap_or_else(|| Arc::new(Redirections::new(Path::new(""), env.now())));
         let adapter = Adapter::new(
+            env,
             Arc::clone(&vfs),
             tokio::runtime::Handle::current(),
             options.urd,
             hidden,
-            env.now(),
         )
-        .with_held(options.held);
+        .with_held(options.held)
+        .with_redirections(Arc::clone(&redirections));
         let stats = adapter.stats();
-        let config = Config {
+        let mut config = Config {
             threads: options.threads,
             ..Config::default()
         }
         .with(init_flags::DO_READDIRPLUS)
         .with(init_flags::READDIRPLUS_AUTO)
         .with(init_flags::AUTO_INVAL_DATA);
+        if redirecting {
+            // The kernel reads a link each time it follows it, so that the folder of a
+            // redirected path removed through its link, as `rm -rf target/` removes it, is
+            // made again at the next follow.
+            config = config.without(init_flags::CACHE_SYMLINKS);
+        }
         let mount_options = MountOptions::new()
             .fsname(if options.fsname.is_empty() {
                 "urd"
@@ -109,7 +128,23 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O> {
             mounted: Some(mounted),
             invalidator,
             stats,
+            redirections,
         })
+    }
+
+    /// The paths it shows as links to folders on the local disk.
+    pub fn redirections(&self) -> &Arc<Redirections> {
+        &self.redirections
+    }
+
+    /// Tells the kernel to drop what it holds of the entry at `path`, once `path` is
+    /// redirected or no longer is: see [`Notifier::forget_redirection`].
+    ///
+    /// # Errors
+    ///
+    /// The failure of the device.
+    pub async fn forget_redirection(&self, path: &RepoPath) -> io::Result<()> {
+        self.notifier().forget_redirection(path).await
     }
 
     /// The workspace's core.
@@ -211,6 +246,35 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Notifier<E, S, O> {
             })
             .await?;
         Ok(count)
+    }
+
+    /// Tells the kernel to drop what it holds of the entry at `path`, once `path` is
+    /// redirected or no longer is ([`Redirections::add`], [`Redirections::remove`]): it
+    /// looks it up again. Nothing if the folder above is not one now.
+    ///
+    /// # Errors
+    ///
+    /// The failure of the device.
+    pub async fn forget_redirection(&self, path: &RepoPath) -> io::Result<()> {
+        let Some(parent) = redirect::folder_at(&self.vfs, path.parent().as_ref()).await else {
+            return Ok(());
+        };
+        let name = Name::new(path.name()).map_err(|error| io::Error::other(error.to_string()))?;
+        let invalidator = Arc::clone(&self.invalidator);
+        // The entry, and the listing of its folder; what the kernel holds not is no failure.
+        let sent = self
+            .env
+            .blocking(move || {
+                invalidator.send(&[
+                    Invalidation::Entry { parent, name },
+                    Invalidation::Inode { ino: parent },
+                ])
+            })
+            .await;
+        match sent {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            sent => sent,
+        }
     }
 }
 
