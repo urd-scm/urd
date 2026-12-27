@@ -1,0 +1,28 @@
+@@@ base
+module App
+
+open System
+
+let run () = ()
+@@@ ours
+module App
+
+open System
+open System.IO
+
+let run () = ()
+@@@ theirs
+module App
+
+open System
+open System.Text
+
+let run () = ()
+@@@ merged
+module App
+
+open System
+open System.IO
+open System.Text
+
+let run () = ()

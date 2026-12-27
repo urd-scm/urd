@@ -1,0 +1,24 @@
+@@@ base
+`include "defs.vh"
+
+module top;
+endmodule
+@@@ ours
+`include "defs.vh"
+`include "bus.vh"
+
+module top;
+endmodule
+@@@ theirs
+`include "defs.vh"
+`include "clock.vh"
+
+module top;
+endmodule
+@@@ merged
+`include "defs.vh"
+`include "bus.vh"
+`include "clock.vh"
+
+module top;
+endmodule

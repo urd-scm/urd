@@ -1,0 +1,24 @@
+@@@ base
+-module(app).
+-include("app.hrl").
+
+run() -> ok.
+@@@ ours
+-module(app).
+-include("app.hrl").
+-include("log.hrl").
+
+run() -> ok.
+@@@ theirs
+-module(app).
+-include("app.hrl").
+-include_lib("kernel/include/file.hrl").
+
+run() -> ok.
+@@@ merged
+-module(app).
+-include("app.hrl").
+-include("log.hrl").
+-include_lib("kernel/include/file.hrl").
+
+run() -> ok.

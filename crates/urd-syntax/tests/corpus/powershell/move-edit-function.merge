@@ -1,0 +1,40 @@
+@@@ base
+function Read-Number {
+    param($Text)
+    [int]$Text
+}
+
+function Show-Number {
+    param($Value)
+    Write-Output $Value
+}
+@@@ ours
+function Show-Number {
+    param($Value)
+    Write-Output $Value
+}
+
+function Read-Number {
+    param($Text)
+    [int]$Text
+}
+@@@ theirs
+function Read-Number {
+    param($Text)
+    [int]$Text.Trim()
+}
+
+function Show-Number {
+    param($Value)
+    Write-Output $Value
+}
+@@@ merged
+function Show-Number {
+    param($Value)
+    Write-Output $Value
+}
+
+function Read-Number {
+    param($Text)
+    [int]$Text.Trim()
+}

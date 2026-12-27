@@ -1,0 +1,24 @@
+@@@ base
+[core]
+editor = vim
+@@@ ours
+[core]
+editor = vim
+
+[user]
+name = someone
+@@@ theirs
+[core]
+editor = vim
+
+[alias]
+st = status
+@@@ merged
+[core]
+editor = vim
+
+[user]
+name = someone
+
+[alias]
+st = status

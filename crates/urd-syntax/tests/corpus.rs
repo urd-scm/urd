@@ -246,7 +246,10 @@ const REQUIRED: [&str; 4] = ["both-add", "move-edit", "imports", "conflict"];
 
 /// Languages that have no imports: data, documents and markup. They need no `imports`
 /// case.
-const NO_IMPORTS: &[&str] = &["html", "json", "markdown", "sql", "toml", "yaml"];
+const NO_IMPORTS: &[&str] = &[
+    "graphql", "hcl", "html", "ini", "json", "markdown", "matlab", "nix", "sql", "toml", "xml",
+    "yaml",
+];
 
 #[test]
 fn every_built_language_merges_its_corpus() {

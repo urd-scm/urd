@@ -1,0 +1,32 @@
+@@@ base
+#lang racket
+
+(define (parse text)
+  (string->number text))
+
+(define (render value)
+  (number->string value))
+@@@ ours
+#lang racket
+
+(define (render value)
+  (number->string value))
+
+(define (parse text)
+  (string->number text))
+@@@ theirs
+#lang racket
+
+(define (parse text)
+  (string->number (string-trim text)))
+
+(define (render value)
+  (number->string value))
+@@@ merged
+#lang racket
+
+(define (render value)
+  (number->string value))
+
+(define (parse text)
+  (string->number (string-trim text)))

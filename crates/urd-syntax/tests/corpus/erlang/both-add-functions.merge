@@ -1,0 +1,24 @@
+@@@ base
+-module(store).
+
+get(Key) -> maps:get(Key, data()).
+@@@ ours
+-module(store).
+
+get(Key) -> maps:get(Key, data()).
+
+put(Key, Value) -> maps:put(Key, Value, data()).
+@@@ theirs
+-module(store).
+
+get(Key) -> maps:get(Key, data()).
+
+remove(Key) -> maps:remove(Key, data()).
+@@@ merged
+-module(store).
+
+get(Key) -> maps:get(Key, data()).
+
+put(Key, Value) -> maps:put(Key, Value, data()).
+
+remove(Key) -> maps:remove(Key, data()).

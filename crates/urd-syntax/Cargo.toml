@@ -14,58 +14,131 @@ publish.workspace = true
 default = [
     "bash",
     "c",
+    "cmake",
+    "commonlisp",
     "cpp",
     "csharp",
     "css",
+    "cuda",
+    "d",
+    "dart",
     "elixir",
+    "elm",
+    "erlang",
+    "fish",
+    "fortran",
+    "fsharp",
+    "gleam",
+    "glsl",
     "go",
+    "graphql",
+    "groovy",
     "haskell",
+    "hcl",
+    "hlsl",
     "html",
+    "ini",
     "java",
     "javascript",
     "json",
+    "julia",
     "kotlin",
     "lua",
+    "make",
     "markdown",
+    "matlab",
+    "nix",
+    "objc",
     "ocaml",
+    "odin",
+    "pascal",
     "php",
+    "powershell",
+    "proto",
     "python",
+    "r",
+    "racket",
     "ruby",
     "rust",
     "scala",
+    "scheme",
+    "scss",
+    "solidity",
     "sql",
+    "starlark",
     "swift",
     "toml",
     "typescript",
+    "typst",
+    "verilog",
+    "vhdl",
+    "xml",
     "yaml",
     "zig",
 ]
 bash = ["dep:tree-sitter-bash"]
 c = ["dep:tree-sitter-c"]
+cmake = ["dep:tree-sitter-cmake"]
+commonlisp = ["dep:tree-sitter-commonlisp"]
 cpp = ["dep:tree-sitter-cpp"]
 csharp = ["dep:tree-sitter-c-sharp"]
 css = ["dep:tree-sitter-css"]
+cuda = ["dep:tree-sitter-cuda"]
+d = ["dep:tree-sitter-d"]
+dart = ["dep:tree-sitter-dart"]
 elixir = ["dep:tree-sitter-elixir"]
+elm = ["dep:tree-sitter-elm"]
+erlang = ["dep:tree-sitter-erlang"]
+fish = ["dep:tree-sitter-fish"]
+fortran = ["dep:tree-sitter-fortran"]
+fsharp = ["dep:tree-sitter-fsharp"]
+gleam = ["dep:tree-sitter-gleam"]
+glsl = ["dep:tree-sitter-glsl"]
 go = ["dep:tree-sitter-go"]
+graphql = ["dep:tree-sitter-graphql"]
+groovy = ["dep:tree-sitter-groovy"]
 haskell = ["dep:tree-sitter-haskell"]
+hcl = ["dep:tree-sitter-hcl"]
+hlsl = ["dep:tree-sitter-hlsl"]
 html = ["dep:tree-sitter-html"]
+ini = ["dep:tree-sitter-ini"]
 java = ["dep:tree-sitter-java"]
 javascript = ["dep:tree-sitter-javascript"]
 json = ["dep:tree-sitter-json"]
+julia = ["dep:tree-sitter-julia"]
 kotlin = ["dep:tree-sitter-kotlin-ng"]
 lua = ["dep:tree-sitter-lua"]
+make = ["dep:tree-sitter-make"]
 markdown = ["dep:tree-sitter-md"]
+matlab = ["dep:tree-sitter-matlab"]
+nix = ["dep:tree-sitter-nix"]
+objc = ["dep:tree-sitter-objc"]
 ocaml = ["dep:tree-sitter-ocaml"]
+odin = ["dep:tree-sitter-odin"]
+pascal = ["dep:tree-sitter-pascal"]
 php = ["dep:tree-sitter-php"]
+powershell = ["dep:tree-sitter-powershell"]
+proto = ["dep:tree-sitter-proto"]
 python = ["dep:tree-sitter-python"]
+r = ["dep:tree-sitter-r"]
+racket = ["dep:tree-sitter-racket"]
 ruby = ["dep:tree-sitter-ruby"]
 rust = ["dep:tree-sitter-rust"]
 scala = ["dep:tree-sitter-scala"]
+scheme = ["dep:tree-sitter-scheme"]
+scss = ["dep:tree-sitter-scss"]
+solidity = ["dep:tree-sitter-solidity"]
 sql = ["dep:tree-sitter-sequel"]
+starlark = ["dep:tree-sitter-starlark"]
 swift = ["dep:tree-sitter-swift"]
 toml = ["dep:tree-sitter-toml-ng"]
-# TypeScript and TSX come from one grammar crate, OCaml and its interfaces from another.
+# TypeScript and TSX come from one grammar crate, OCaml and its interfaces from another,
+# F# and its signatures from a third.
 typescript = ["dep:tree-sitter-typescript"]
+typst = ["dep:tree-sitter-typst"]
+verilog = ["dep:tree-sitter-verilog"]
+vhdl = ["dep:tree-sitter-vhdl"]
+xml = ["dep:tree-sitter-xml"]
 yaml = ["dep:tree-sitter-yaml"]
 zig = ["dep:tree-sitter-zig"]
 
@@ -74,28 +147,64 @@ tree-sitter.workspace = true
 tree-sitter-bash = { workspace = true, optional = true }
 tree-sitter-c = { workspace = true, optional = true }
 tree-sitter-c-sharp = { workspace = true, optional = true }
+tree-sitter-cmake = { workspace = true, optional = true }
+tree-sitter-commonlisp = { workspace = true, optional = true }
 tree-sitter-cpp = { workspace = true, optional = true }
 tree-sitter-css = { workspace = true, optional = true }
+tree-sitter-cuda = { workspace = true, optional = true }
+tree-sitter-d = { workspace = true, optional = true }
+tree-sitter-dart = { workspace = true, optional = true }
 tree-sitter-elixir = { workspace = true, optional = true }
+tree-sitter-elm = { workspace = true, optional = true }
+tree-sitter-erlang = { workspace = true, optional = true }
+tree-sitter-fish = { workspace = true, optional = true }
+tree-sitter-fortran = { workspace = true, optional = true }
+tree-sitter-fsharp = { workspace = true, optional = true }
+tree-sitter-gleam = { workspace = true, optional = true }
+tree-sitter-glsl = { workspace = true, optional = true }
 tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-graphql = { workspace = true, optional = true }
+tree-sitter-groovy = { workspace = true, optional = true }
 tree-sitter-haskell = { workspace = true, optional = true }
+tree-sitter-hcl = { workspace = true, optional = true }
+tree-sitter-hlsl = { workspace = true, optional = true }
 tree-sitter-html = { workspace = true, optional = true }
+tree-sitter-ini = { workspace = true, optional = true }
 tree-sitter-java = { workspace = true, optional = true }
 tree-sitter-javascript = { workspace = true, optional = true }
 tree-sitter-json = { workspace = true, optional = true }
+tree-sitter-julia = { workspace = true, optional = true }
 tree-sitter-kotlin-ng = { workspace = true, optional = true }
 tree-sitter-lua = { workspace = true, optional = true }
+tree-sitter-make = { workspace = true, optional = true }
+tree-sitter-matlab = { workspace = true, optional = true }
 tree-sitter-md = { workspace = true, optional = true }
+tree-sitter-nix = { workspace = true, optional = true }
+tree-sitter-objc = { workspace = true, optional = true }
 tree-sitter-ocaml = { workspace = true, optional = true }
+tree-sitter-odin = { workspace = true, optional = true }
+tree-sitter-pascal = { workspace = true, optional = true }
 tree-sitter-php = { workspace = true, optional = true }
+tree-sitter-powershell = { workspace = true, optional = true }
+tree-sitter-proto = { workspace = true, optional = true }
 tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-r = { workspace = true, optional = true }
+tree-sitter-racket = { workspace = true, optional = true }
 tree-sitter-ruby = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-scala = { workspace = true, optional = true }
+tree-sitter-scheme = { workspace = true, optional = true }
+tree-sitter-scss = { workspace = true, optional = true }
 tree-sitter-sequel = { workspace = true, optional = true }
+tree-sitter-solidity = { workspace = true, optional = true }
+tree-sitter-starlark = { workspace = true, optional = true }
 tree-sitter-swift = { workspace = true, optional = true }
 tree-sitter-toml-ng = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
+tree-sitter-typst = { workspace = true, optional = true }
+tree-sitter-verilog = { workspace = true, optional = true }
+tree-sitter-vhdl = { workspace = true, optional = true }
+tree-sitter-xml = { workspace = true, optional = true }
 tree-sitter-yaml = { workspace = true, optional = true }
 tree-sitter-zig = { workspace = true, optional = true }
 

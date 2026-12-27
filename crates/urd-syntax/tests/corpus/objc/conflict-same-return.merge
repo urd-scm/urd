@@ -1,0 +1,8 @@
+@@@ base
+int limit(void) { return 10; }
+@@@ ours
+int limit(void) { return 20; }
+@@@ theirs
+int limit(void) { return 30; }
+@@@ conflicts
+BothChanged | return_statement > number_literal

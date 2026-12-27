@@ -1,0 +1,32 @@
+@@@ base
+type User {
+  id: ID!
+}
+@@@ ours
+type User {
+  id: ID!
+}
+
+type Post {
+  id: ID!
+}
+@@@ theirs
+type User {
+  id: ID!
+}
+
+type Tag {
+  id: ID!
+}
+@@@ merged
+type User {
+  id: ID!
+}
+
+type Post {
+  id: ID!
+}
+
+type Tag {
+  id: ID!
+}

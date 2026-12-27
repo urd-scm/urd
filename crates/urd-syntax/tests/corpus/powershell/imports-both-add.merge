@@ -1,0 +1,20 @@
+@@@ base
+Import-Module Pester
+
+Invoke-Pester
+@@@ ours
+Import-Module Pester
+Import-Module PSScriptAnalyzer
+
+Invoke-Pester
+@@@ theirs
+Import-Module Pester
+Import-Module posh-git
+
+Invoke-Pester
+@@@ merged
+Import-Module Pester
+Import-Module PSScriptAnalyzer
+Import-Module posh-git
+
+Invoke-Pester

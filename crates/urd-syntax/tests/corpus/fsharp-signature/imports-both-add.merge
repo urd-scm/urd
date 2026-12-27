@@ -1,0 +1,32 @@
+@@@ base
+namespace App
+
+open System
+
+module Run =
+    val run : unit -> unit
+@@@ ours
+namespace App
+
+open System
+open System.IO
+
+module Run =
+    val run : unit -> unit
+@@@ theirs
+namespace App
+
+open System
+open System.Text
+
+module Run =
+    val run : unit -> unit
+@@@ merged
+namespace App
+
+open System
+open System.IO
+open System.Text
+
+module Run =
+    val run : unit -> unit

@@ -1,0 +1,20 @@
+@@@ base
+library(stats)
+
+x <- 1
+@@@ ours
+library(stats)
+library(utils)
+
+x <- 1
+@@@ theirs
+library(stats)
+library(methods)
+
+x <- 1
+@@@ merged
+library(stats)
+library(utils)
+library(methods)
+
+x <- 1

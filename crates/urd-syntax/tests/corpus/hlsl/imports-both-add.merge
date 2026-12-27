@@ -1,0 +1,20 @@
+@@@ base
+#include "common.hlsli"
+
+float4 main() : SV_Target { return 0; }
+@@@ ours
+#include "common.hlsli"
+#include "light.hlsli"
+
+float4 main() : SV_Target { return 0; }
+@@@ theirs
+#include "common.hlsli"
+#include "fog.hlsli"
+
+float4 main() : SV_Target { return 0; }
+@@@ merged
+#include "common.hlsli"
+#include "light.hlsli"
+#include "fog.hlsli"
+
+float4 main() : SV_Target { return 0; }

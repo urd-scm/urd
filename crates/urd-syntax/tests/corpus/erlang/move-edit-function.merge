@@ -1,0 +1,24 @@
+@@@ base
+-module(main).
+
+parse(Text) -> list_to_integer(Text).
+
+render(Value) -> integer_to_list(Value).
+@@@ ours
+-module(main).
+
+render(Value) -> integer_to_list(Value).
+
+parse(Text) -> list_to_integer(Text).
+@@@ theirs
+-module(main).
+
+parse(Text) -> list_to_integer(string:trim(Text)).
+
+render(Value) -> integer_to_list(Value).
+@@@ merged
+-module(main).
+
+render(Value) -> integer_to_list(Value).
+
+parse(Text) -> list_to_integer(string:trim(Text)).

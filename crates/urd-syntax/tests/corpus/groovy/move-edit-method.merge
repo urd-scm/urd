@@ -1,0 +1,40 @@
+@@@ base
+class Shapes {
+    int area(int w, int h) {
+        return w * h
+    }
+
+    int perimeter(int w, int h) {
+        return 2 * (w + h)
+    }
+}
+@@@ ours
+class Shapes {
+    int perimeter(int w, int h) {
+        return 2 * (w + h)
+    }
+
+    int area(int w, int h) {
+        return w * h
+    }
+}
+@@@ theirs
+class Shapes {
+    int area(int w, int h) {
+        return Math.multiplyExact(w, h)
+    }
+
+    int perimeter(int w, int h) {
+        return 2 * (w + h)
+    }
+}
+@@@ merged
+class Shapes {
+    int perimeter(int w, int h) {
+        return 2 * (w + h)
+    }
+
+    int area(int w, int h) {
+        return Math.multiplyExact(w, h)
+    }
+}

@@ -1,0 +1,32 @@
+@@@ base
+int parse(String text) {
+  return int.parse(text);
+}
+
+String render(int value) {
+  return value.toString();
+}
+@@@ ours
+String render(int value) {
+  return value.toString();
+}
+
+int parse(String text) {
+  return int.parse(text);
+}
+@@@ theirs
+int parse(String text) {
+  return int.parse(text.trim());
+}
+
+String render(int value) {
+  return value.toString();
+}
+@@@ merged
+String render(int value) {
+  return value.toString();
+}
+
+int parse(String text) {
+  return int.parse(text.trim());
+}

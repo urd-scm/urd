@@ -1,0 +1,24 @@
+@@@ base
+module top;
+endmodule
+@@@ ours
+module top;
+endmodule
+
+module left;
+endmodule
+@@@ theirs
+module top;
+endmodule
+
+module right;
+endmodule
+@@@ merged
+module top;
+endmodule
+
+module left;
+endmodule
+
+module right;
+endmodule

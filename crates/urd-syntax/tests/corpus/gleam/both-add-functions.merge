@@ -1,0 +1,32 @@
+@@@ base
+pub fn get(key) {
+  dict.get(table(), key)
+}
+@@@ ours
+pub fn get(key) {
+  dict.get(table(), key)
+}
+
+pub fn put(key, value) {
+  dict.insert(table(), key, value)
+}
+@@@ theirs
+pub fn get(key) {
+  dict.get(table(), key)
+}
+
+pub fn remove(key) {
+  dict.delete(table(), key)
+}
+@@@ merged
+pub fn get(key) {
+  dict.get(table(), key)
+}
+
+pub fn put(key, value) {
+  dict.insert(table(), key, value)
+}
+
+pub fn remove(key) {
+  dict.delete(table(), key)
+}

@@ -1,0 +1,40 @@
+@@@ base
+module store
+contains
+  subroutine put(key)
+    integer, intent(in) :: key
+  end subroutine put
+end module store
+@@@ ours
+module store
+contains
+  subroutine put(key)
+    integer, intent(in) :: key
+  end subroutine put
+
+  subroutine clear()
+  end subroutine clear
+end module store
+@@@ theirs
+module store
+contains
+  subroutine put(key)
+    integer, intent(in) :: key
+  end subroutine put
+
+  subroutine dump()
+  end subroutine dump
+end module store
+@@@ merged
+module store
+contains
+  subroutine put(key)
+    integer, intent(in) :: key
+  end subroutine put
+
+  subroutine clear()
+  end subroutine clear
+
+  subroutine dump()
+  end subroutine dump
+end module store

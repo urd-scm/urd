@@ -1,0 +1,32 @@
+@@@ base
+function parse(text)
+    parse(Int, text)
+end
+
+function render(value)
+    string(value)
+end
+@@@ ours
+function render(value)
+    string(value)
+end
+
+function parse(text)
+    parse(Int, text)
+end
+@@@ theirs
+function parse(text)
+    parse(Int, strip(text))
+end
+
+function render(value)
+    string(value)
+end
+@@@ merged
+function render(value)
+    string(value)
+end
+
+function parse(text)
+    parse(Int, strip(text))
+end

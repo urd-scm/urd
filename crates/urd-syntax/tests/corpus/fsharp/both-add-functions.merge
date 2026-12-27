@@ -1,0 +1,24 @@
+@@@ base
+module Store
+
+let get key = Map.find key data
+@@@ ours
+module Store
+
+let get key = Map.find key data
+
+let put key value = Map.add key value data
+@@@ theirs
+module Store
+
+let get key = Map.find key data
+
+let remove key = Map.remove key data
+@@@ merged
+module Store
+
+let get key = Map.find key data
+
+let put key value = Map.add key value data
+
+let remove key = Map.remove key data

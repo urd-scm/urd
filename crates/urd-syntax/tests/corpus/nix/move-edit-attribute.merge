@@ -1,0 +1,24 @@
+@@@ base
+{
+  name = "app";
+  version = "1.0.0";
+  doCheck = true;
+}
+@@@ ours
+{
+  doCheck = true;
+  name = "app";
+  version = "1.0.0";
+}
+@@@ theirs
+{
+  name = "app";
+  version = "1.1.0";
+  doCheck = true;
+}
+@@@ merged
+{
+  doCheck = true;
+  name = "app";
+  version = "1.1.0";
+}

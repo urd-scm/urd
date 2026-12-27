@@ -1,0 +1,28 @@
+@@@ base
+program app;
+
+uses SysUtils;
+
+begin
+end.
+@@@ ours
+program app;
+
+uses SysUtils, Classes;
+
+begin
+end.
+@@@ theirs
+program app;
+
+uses SysUtils, Math;
+
+begin
+end.
+@@@ merged
+program app;
+
+uses SysUtils, Classes, Math;
+
+begin
+end.

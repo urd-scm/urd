@@ -1,0 +1,14 @@
+@@@ base
+function limit()
+    10
+end
+@@@ ours
+function limit()
+    20
+end
+@@@ theirs
+function limit()
+    30
+end
+@@@ conflicts
+BothChanged | function_definition > integer_literal

@@ -1,0 +1,20 @@
+@@@ base
+#include "common.glsl"
+
+void main() {}
+@@@ ours
+#include "common.glsl"
+#include "light.glsl"
+
+void main() {}
+@@@ theirs
+#include "common.glsl"
+#include "fog.glsl"
+
+void main() {}
+@@@ merged
+#include "common.glsl"
+#include "light.glsl"
+#include "fog.glsl"
+
+void main() {}

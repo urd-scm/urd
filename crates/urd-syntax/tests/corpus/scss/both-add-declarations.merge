@@ -1,0 +1,20 @@
+@@@ base
+.button {
+  color: white;
+}
+@@@ ours
+.button {
+  color: white;
+  padding: 4px;
+}
+@@@ theirs
+.button {
+  color: white;
+  border: none;
+}
+@@@ merged
+.button {
+  color: white;
+  padding: 4px;
+  border: none;
+}

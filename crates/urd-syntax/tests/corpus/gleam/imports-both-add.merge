@@ -1,0 +1,28 @@
+@@@ base
+import gleam/io
+
+pub fn main() {
+  io.println("hello")
+}
+@@@ ours
+import gleam/io
+import gleam/list
+
+pub fn main() {
+  io.println("hello")
+}
+@@@ theirs
+import gleam/io
+import gleam/string
+
+pub fn main() {
+  io.println("hello")
+}
+@@@ merged
+import gleam/io
+import gleam/list
+import gleam/string
+
+pub fn main() {
+  io.println("hello")
+}

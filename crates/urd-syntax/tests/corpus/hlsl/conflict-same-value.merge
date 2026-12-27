@@ -1,0 +1,14 @@
+@@@ base
+float gain() {
+    return 1.0;
+}
+@@@ ours
+float gain() {
+    return 2.0;
+}
+@@@ theirs
+float gain() {
+    return 3.0;
+}
+@@@ conflicts
+BothChanged | return_statement > number_literal

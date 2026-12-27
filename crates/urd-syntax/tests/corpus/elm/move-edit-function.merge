@@ -1,0 +1,48 @@
+@@@ base
+module Main exposing (..)
+
+
+parse : String -> Maybe Int
+parse text =
+    String.toInt text
+
+
+render : Int -> String
+render value =
+    String.fromInt value
+@@@ ours
+module Main exposing (..)
+
+
+render : Int -> String
+render value =
+    String.fromInt value
+
+
+parse : String -> Maybe Int
+parse text =
+    String.toInt text
+@@@ theirs
+module Main exposing (..)
+
+
+parse : String -> Maybe Int
+parse text =
+    String.toInt (String.trim text)
+
+
+render : Int -> String
+render value =
+    String.fromInt value
+@@@ merged
+module Main exposing (..)
+
+
+render : Int -> String
+render value =
+    String.fromInt value
+
+
+parse : String -> Maybe Int
+parse text =
+    String.toInt (String.trim text)

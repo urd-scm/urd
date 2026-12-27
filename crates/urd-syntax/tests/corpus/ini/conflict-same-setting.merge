@@ -1,0 +1,11 @@
+@@@ base
+[core]
+editor = vim
+@@@ ours
+[core]
+editor = nano
+@@@ theirs
+[core]
+editor = emacs
+@@@ conflicts
+BothChanged | setting editor > setting_value

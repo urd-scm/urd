@@ -1,0 +1,12 @@
+@@@ base
+#let first = 1
+#let second = 2
+@@@ ours
+#let second = 2
+#let first = 1
+@@@ theirs
+#let first = 10
+#let second = 2
+@@@ merged
+#let second = 2
+#let first = 10

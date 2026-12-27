@@ -1,0 +1,17 @@
+@@@ base
+namespace Limits
+
+module Max =
+    val limit : int
+@@@ ours
+namespace Limits
+
+module Max =
+    val limit : int64
+@@@ theirs
+namespace Limits
+
+module Max =
+    val limit : float
+@@@ conflicts
+BothChanged | long_identifier > identifier

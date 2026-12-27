@@ -1,0 +1,20 @@
+@@@ base
+import std.stdio;
+
+void main() {}
+@@@ ours
+import std.stdio;
+import std.conv;
+
+void main() {}
+@@@ theirs
+import std.stdio;
+import std.string;
+
+void main() {}
+@@@ merged
+import std.stdio;
+import std.conv;
+import std.string;
+
+void main() {}

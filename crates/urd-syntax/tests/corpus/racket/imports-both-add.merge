@@ -1,0 +1,28 @@
+@@@ base
+#lang racket
+
+(require racket/list)
+
+(first '(1 2))
+@@@ ours
+#lang racket
+
+(require racket/list)
+(require racket/string)
+
+(first '(1 2))
+@@@ theirs
+#lang racket
+
+(require racket/list)
+(require json)
+
+(first '(1 2))
+@@@ merged
+#lang racket
+
+(require racket/list)
+(require racket/string)
+(require json)
+
+(first '(1 2))

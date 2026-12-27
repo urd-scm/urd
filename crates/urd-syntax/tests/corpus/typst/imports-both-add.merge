@@ -1,0 +1,20 @@
+@@@ base
+#import "a.typ": x
+
+Text.
+@@@ ours
+#import "a.typ": x
+#import "b.typ": y
+
+Text.
+@@@ theirs
+#import "a.typ": x
+#import "c.typ": z
+
+Text.
+@@@ merged
+#import "a.typ": x
+#import "b.typ": y
+#import "c.typ": z
+
+Text.

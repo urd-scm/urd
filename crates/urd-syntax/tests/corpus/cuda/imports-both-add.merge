@@ -1,0 +1,20 @@
+@@@ base
+#include <cuda_runtime.h>
+
+int main() { return 0; }
+@@@ ours
+#include <cuda_runtime.h>
+#include <cstdio>
+
+int main() { return 0; }
+@@@ theirs
+#include <cuda_runtime.h>
+#include <vector>
+
+int main() { return 0; }
+@@@ merged
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <vector>
+
+int main() { return 0; }

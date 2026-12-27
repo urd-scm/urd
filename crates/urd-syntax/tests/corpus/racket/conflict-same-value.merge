@@ -1,0 +1,14 @@
+@@@ base
+#lang racket
+
+(define limit 10)
+@@@ ours
+#lang racket
+
+(define limit 20)
+@@@ theirs
+#lang racket
+
+(define limit 30)
+@@@ conflicts
+BothChanged | list > number

@@ -1,0 +1,48 @@
+@@@ base
+module Store exposing (..)
+
+
+get : String -> Maybe String
+get key =
+    Dict.get key table
+@@@ ours
+module Store exposing (..)
+
+
+get : String -> Maybe String
+get key =
+    Dict.get key table
+
+
+size : Int
+size =
+    Dict.size table
+@@@ theirs
+module Store exposing (..)
+
+
+get : String -> Maybe String
+get key =
+    Dict.get key table
+
+
+keys : List String
+keys =
+    Dict.keys table
+@@@ merged
+module Store exposing (..)
+
+
+get : String -> Maybe String
+get key =
+    Dict.get key table
+
+
+size : Int
+size =
+    Dict.size table
+
+
+keys : List String
+keys =
+    Dict.keys table

@@ -1,0 +1,40 @@
+@@@ base
+cc_library(
+    name = "store",
+    srcs = ["store.c"],
+)
+@@@ ours
+cc_library(
+    name = "store",
+    srcs = ["store.c"],
+)
+
+cc_test(
+    name = "store_test",
+    srcs = ["store_test.c"],
+)
+@@@ theirs
+cc_library(
+    name = "store",
+    srcs = ["store.c"],
+)
+
+cc_binary(
+    name = "tool",
+    srcs = ["tool.c"],
+)
+@@@ merged
+cc_library(
+    name = "store",
+    srcs = ["store.c"],
+)
+
+cc_test(
+    name = "store_test",
+    srcs = ["store_test.c"],
+)
+
+cc_binary(
+    name = "tool",
+    srcs = ["tool.c"],
+)

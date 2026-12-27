@@ -1,0 +1,32 @@
+@@@ base
+function(add_tool name)
+  add_executable(${name} ${name}.c)
+endfunction()
+@@@ ours
+function(add_tool name)
+  add_executable(${name} ${name}.c)
+endfunction()
+
+function(add_lib name)
+  add_library(${name} ${name}.c)
+endfunction()
+@@@ theirs
+function(add_tool name)
+  add_executable(${name} ${name}.c)
+endfunction()
+
+function(add_check name)
+  add_test(NAME ${name} COMMAND ${name})
+endfunction()
+@@@ merged
+function(add_tool name)
+  add_executable(${name} ${name}.c)
+endfunction()
+
+function(add_lib name)
+  add_library(${name} ${name}.c)
+endfunction()
+
+function(add_check name)
+  add_test(NAME ${name} COMMAND ${name})
+endfunction()

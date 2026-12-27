@@ -1,0 +1,40 @@
+@@@ base
+function Get-Item {
+    param($Key)
+    $data[$Key]
+}
+@@@ ours
+function Get-Item {
+    param($Key)
+    $data[$Key]
+}
+
+function Set-Item {
+    param($Key, $Value)
+    $data[$Key] = $Value
+}
+@@@ theirs
+function Get-Item {
+    param($Key)
+    $data[$Key]
+}
+
+function Remove-Item {
+    param($Key)
+    $data.Remove($Key)
+}
+@@@ merged
+function Get-Item {
+    param($Key)
+    $data[$Key]
+}
+
+function Set-Item {
+    param($Key, $Value)
+    $data[$Key] = $Value
+}
+
+function Remove-Item {
+    param($Key)
+    $data.Remove($Key)
+}

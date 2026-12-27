@@ -1,0 +1,14 @@
+@@@ base
+cc_library(
+    name = "a",
+)
+@@@ ours
+cc_library(
+    name = "b",
+)
+@@@ theirs
+cc_library(
+    name = "c",
+)
+@@@ conflicts
+BothChanged | keyword_argument name > string

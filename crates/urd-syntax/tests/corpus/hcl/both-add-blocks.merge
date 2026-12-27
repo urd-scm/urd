@@ -1,0 +1,32 @@
+@@@ base
+resource "aws_instance" "web" {
+  ami = "ami-1"
+}
+@@@ ours
+resource "aws_instance" "web" {
+  ami = "ami-1"
+}
+
+resource "aws_eip" "web" {
+  instance = aws_instance.web.id
+}
+@@@ theirs
+resource "aws_instance" "web" {
+  ami = "ami-1"
+}
+
+output "ip" {
+  value = aws_instance.web.public_ip
+}
+@@@ merged
+resource "aws_instance" "web" {
+  ami = "ami-1"
+}
+
+resource "aws_eip" "web" {
+  instance = aws_instance.web.id
+}
+
+output "ip" {
+  value = aws_instance.web.public_ip
+}

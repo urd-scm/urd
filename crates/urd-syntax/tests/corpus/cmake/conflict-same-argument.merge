@@ -1,0 +1,8 @@
+@@@ base
+project(app VERSION 1.0)
+@@@ ours
+project(app VERSION 1.1)
+@@@ theirs
+project(app VERSION 2.0)
+@@@ conflicts
+BothChanged | argument > unquoted_argument

@@ -1,0 +1,32 @@
+@@@ base
+float lum(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+@@@ ours
+float lum(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 tint(float3 c) {
+    return c * float3(1.0, 0.9, 0.8);
+}
+@@@ theirs
+float lum(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 invert(float3 c) {
+    return 1.0 - c;
+}
+@@@ merged
+float lum(float3 c) {
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 tint(float3 c) {
+    return c * float3(1.0, 0.9, 0.8);
+}
+
+float3 invert(float3 c) {
+    return 1.0 - c;
+}

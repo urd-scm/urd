@@ -1,0 +1,14 @@
+@@@ base
+type User {
+  age: Int
+}
+@@@ ours
+type User {
+  age: Float
+}
+@@@ theirs
+type User {
+  age: String
+}
+@@@ conflicts
+BothChanged | named_type > name

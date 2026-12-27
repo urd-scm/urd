@@ -1,0 +1,40 @@
+@@@ base
+cc_library(
+    name = "a",
+    srcs = ["a.c"],
+)
+
+cc_library(
+    name = "b",
+    srcs = ["b.c"],
+)
+@@@ ours
+cc_library(
+    name = "b",
+    srcs = ["b.c"],
+)
+
+cc_library(
+    name = "a",
+    srcs = ["a.c"],
+)
+@@@ theirs
+cc_library(
+    name = "a",
+    srcs = ["a.c", "a2.c"],
+)
+
+cc_library(
+    name = "b",
+    srcs = ["b.c"],
+)
+@@@ merged
+cc_library(
+    name = "b",
+    srcs = ["b.c"],
+)
+
+cc_library(
+    name = "a",
+    srcs = ["a.c", "a2.c"],
+)

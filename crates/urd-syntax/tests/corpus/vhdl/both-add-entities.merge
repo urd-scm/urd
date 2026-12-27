@@ -1,0 +1,24 @@
+@@@ base
+entity top is
+end entity top;
+@@@ ours
+entity top is
+end entity top;
+
+entity left is
+end entity left;
+@@@ theirs
+entity top is
+end entity top;
+
+entity right is
+end entity right;
+@@@ merged
+entity top is
+end entity top;
+
+entity left is
+end entity left;
+
+entity right is
+end entity right;

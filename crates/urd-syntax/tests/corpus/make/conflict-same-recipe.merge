@@ -1,0 +1,11 @@
+@@@ base
+build:
+	cargo build
+@@@ ours
+build:
+	cargo build --release
+@@@ theirs
+build:
+	cargo build --locked
+@@@ conflicts
+BothChanged | recipe_line > shell_text

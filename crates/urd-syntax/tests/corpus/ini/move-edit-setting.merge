@@ -1,0 +1,20 @@
+@@@ base
+[core]
+editor = vim
+pager = less
+autocrlf = false
+@@@ ours
+[core]
+autocrlf = false
+editor = vim
+pager = less
+@@@ theirs
+[core]
+editor = nano
+pager = less
+autocrlf = false
+@@@ merged
+[core]
+autocrlf = false
+editor = nano
+pager = less

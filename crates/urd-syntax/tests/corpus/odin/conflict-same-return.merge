@@ -1,0 +1,20 @@
+@@@ base
+package limits
+
+max :: proc() -> int {
+	return 10
+}
+@@@ ours
+package limits
+
+max :: proc() -> int {
+	return 20
+}
+@@@ theirs
+package limits
+
+max :: proc() -> int {
+	return 30
+}
+@@@ conflicts
+BothChanged | return_statement > number

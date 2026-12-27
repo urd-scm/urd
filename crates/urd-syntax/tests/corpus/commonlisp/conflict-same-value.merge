@@ -1,0 +1,11 @@
+@@@ base
+(defun limit ()
+  10)
+@@@ ours
+(defun limit ()
+  20)
+@@@ theirs
+(defun limit ()
+  30)
+@@@ conflicts
+BothChanged | defun > num_lit

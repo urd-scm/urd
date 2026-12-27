@@ -1,0 +1,14 @@
+@@@ base
+module top(input a, output b);
+  assign b = a;
+endmodule
+@@@ ours
+module top(input a, output b);
+  assign b = ~a;
+endmodule
+@@@ theirs
+module top(input a, output b);
+  assign b = !a;
+endmodule
+@@@ conflicts
+BothAdded | net_assignment > expression

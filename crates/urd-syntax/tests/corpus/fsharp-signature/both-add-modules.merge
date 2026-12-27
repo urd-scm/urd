@@ -1,0 +1,32 @@
+@@@ base
+namespace Store
+
+module Get =
+    val get : string -> string
+@@@ ours
+namespace Store
+
+module Get =
+    val get : string -> string
+
+module Put =
+    val put : string -> unit
+@@@ theirs
+namespace Store
+
+module Get =
+    val get : string -> string
+
+module Remove =
+    val remove : string -> unit
+@@@ merged
+namespace Store
+
+module Get =
+    val get : string -> string
+
+module Put =
+    val put : string -> unit
+
+module Remove =
+    val remove : string -> unit

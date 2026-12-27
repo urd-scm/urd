@@ -1,0 +1,44 @@
+@@@ base
+class Counter {
+  int count = 0;
+
+  void increment() {
+    count++;
+  }
+}
+@@@ ours
+class Counter {
+  int count = 0;
+
+  void increment() {
+    count++;
+  }
+
+  void reset() {
+    count = 0;
+  }
+}
+@@@ theirs
+class Counter {
+  int count = 0;
+
+  void increment() {
+    count++;
+  }
+
+  int get value => count;
+}
+@@@ merged
+class Counter {
+  int count = 0;
+
+  void increment() {
+    count++;
+  }
+
+  void reset() {
+    count = 0;
+  }
+
+  int get value => count;
+}

@@ -1,0 +1,48 @@
+@@@ base
+@implementation Counter
+
+- (void)increment {
+    self.count += 1;
+}
+
+@end
+@@@ ours
+@implementation Counter
+
+- (void)increment {
+    self.count += 1;
+}
+
+- (void)reset {
+    self.count = 0;
+}
+
+@end
+@@@ theirs
+@implementation Counter
+
+- (void)increment {
+    self.count += 1;
+}
+
+- (NSInteger)value {
+    return self.count;
+}
+
+@end
+@@@ merged
+@implementation Counter
+
+- (void)increment {
+    self.count += 1;
+}
+
+- (void)reset {
+    self.count = 0;
+}
+
+- (NSInteger)value {
+    return self.count;
+}
+
+@end

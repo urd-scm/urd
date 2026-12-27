@@ -1,0 +1,20 @@
+@@@ base
+module Limits exposing (limit)
+
+
+limit =
+    10
+@@@ ours
+module Limits exposing (limit)
+
+
+limit =
+    20
+@@@ theirs
+module Limits exposing (limit)
+
+
+limit =
+    30
+@@@ conflicts
+BothChanged | number_constant_expr > number_literal

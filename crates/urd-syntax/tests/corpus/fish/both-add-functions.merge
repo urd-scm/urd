@@ -1,0 +1,32 @@
+@@@ base
+function build
+    make all
+end
+@@@ ours
+function build
+    make all
+end
+
+function clean
+    make clean
+end
+@@@ theirs
+function build
+    make all
+end
+
+function check
+    make test
+end
+@@@ merged
+function build
+    make all
+end
+
+function clean
+    make clean
+end
+
+function check
+    make test
+end

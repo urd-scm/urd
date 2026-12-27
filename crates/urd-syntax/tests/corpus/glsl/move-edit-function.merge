@@ -1,0 +1,32 @@
+@@@ base
+float first(float x) {
+    return x * 2.0;
+}
+
+float second(float x) {
+    return x + 1.0;
+}
+@@@ ours
+float second(float x) {
+    return x + 1.0;
+}
+
+float first(float x) {
+    return x * 2.0;
+}
+@@@ theirs
+float first(float x) {
+    return x * 3.0;
+}
+
+float second(float x) {
+    return x + 1.0;
+}
+@@@ merged
+float second(float x) {
+    return x + 1.0;
+}
+
+float first(float x) {
+    return x * 3.0;
+}
