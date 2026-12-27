@@ -524,3 +524,96 @@ fn a_token_taken_before_a_move_stays_complete_and_names_what_the_move_changed() 
     });
     place.remove();
 }
+
+/// A move from a base to another that differs in a directory the workspace loaded, in one
+/// it didn't, and in files at the top, one of which the workspace changed too: what the
+/// report names as changed, and the journal's entries since before it, which tell whether
+/// they hold everything.
+fn changed_by_a_move(journal_limit: usize) -> (Vec<String>, Vec<String>, bool) {
+    let source = MemSource::new();
+    let mut a = vec![
+        ("far/deep/c".to_owned(), file(b"c")),
+        ("gone.txt".to_owned(), file(b"g")),
+        ("kept".to_owned(), file(b"k")),
+        ("merge.txt".to_owned(), file(b"1\n2\n3\n")),
+    ];
+    let mut b = vec![
+        ("far/deep/c".to_owned(), file(b"C")),
+        ("new.txt".to_owned(), file(b"n")),
+        ("kept".to_owned(), file(b"k")),
+        ("merge.txt".to_owned(), file(b"1\n2\nthree\n")),
+    ];
+    for n in 0..20 {
+        a.push((format!("loaded/f{n:02}"), file(b"x")));
+        let data: &[u8] = if n < 10 { b"y" } else { b"x" };
+        b.push((format!("loaded/f{n:02}"), file(data)));
+    }
+    let (a, _) = build_base(&source, &a);
+    let (b, _) = build_base(&source, &b);
+    let options = Options {
+        journal_limit,
+        ..Options::default()
+    };
+    let place = Place::new("move-changed", source, a, options);
+    let found = runtime().block_on(async {
+        let vfs = place.open().await;
+        let loaded = walk(&vfs, "loaded").await.unwrap();
+        list(&vfs, loaded).await;
+        rewrite(&vfs, "merge.txt", b"one\n2\n3\n").await;
+        let token = vfs.token();
+        let report = vfs.move_base(b, &MoveLabels::default()).await.unwrap();
+        assert_eq!(report.merged.len(), 1);
+        let since = vfs.since(token);
+        let notified = since
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == JournalKind::Notified)
+            .map(|entry| entry.path.as_str().to_owned())
+            .collect();
+        let changed = report
+            .changed
+            .iter()
+            .map(|path| path.as_str().to_owned())
+            .collect();
+        (changed, notified, since.complete)
+    });
+    place.remove();
+    found
+}
+
+#[test]
+fn a_move_names_every_path_it_changed_though_the_journal_lost_them() {
+    let (changed, notified, complete) = changed_by_a_move(1 << 16);
+    assert!(complete);
+    // The paths the journal names, in the order of their paths, each once.
+    assert_eq!(changed, notified);
+    let mut sorted = changed.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted, changed);
+    // A file of a directory the move went into, by its path; a directory it didn't go
+    // into, for everything below it.
+    for path in [
+        "far",
+        "gone.txt",
+        "loaded/f00",
+        "loaded/f09",
+        "merge.txt",
+        "new.txt",
+    ] {
+        assert!(
+            changed.iter().any(|named| named == path),
+            "{path}: {changed:?}"
+        );
+    }
+    for path in ["kept", "loaded/f10", "loaded", "far/deep/c"] {
+        assert!(
+            !changed.iter().any(|named| named == path),
+            "{path}: {changed:?}"
+        );
+    }
+    // A journal too short for them loses them; the report names them all the same.
+    let (short, _, complete) = changed_by_a_move(4);
+    assert!(!complete);
+    assert_eq!(short, changed);
+}
