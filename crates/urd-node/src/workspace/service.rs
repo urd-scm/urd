@@ -115,6 +115,33 @@ impl<E: Env> pn::Workspaces for WorkspaceService<E> {
     }
 }
 
+/// A file whose conflicts the merge settled, as the protocol says it.
+pub(super) fn resolved(resolved: &urd_vfs::Resolved) -> pn::Resolved {
+    pn::Resolved {
+        path: resolved.path.as_str().to_owned(),
+        settled: resolved
+            .settled
+            .iter()
+            .map(|settled| pn::Settled {
+                step: settled.step.word().to_owned(),
+                hunks: settled.hunks as u64,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// A file to make again by a command, as the protocol says it.
+pub(super) fn regenerate(regenerate: &urd_vfs::Regenerate) -> pn::Regenerate {
+    pn::Regenerate {
+        path: regenerate.path.as_str().to_owned(),
+        program: regenerate.command.program.clone(),
+        args: regenerate.command.args.clone(),
+        ..Default::default()
+    }
+}
+
 /// The message of the conflict `conflict`.
 pub(super) fn conflict(conflict: &Conflict) -> pn::Conflict {
     use pn::ConflictKind as K;

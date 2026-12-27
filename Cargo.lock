@@ -2659,6 +2659,7 @@ dependencies = [
  "urd-proto",
  "urd-rpc",
  "urd-store",
+ "urd-text",
  "urd-types",
  "urd-vfs",
  "urd-wc",

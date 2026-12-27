@@ -57,6 +57,7 @@
 //! | [`CACHE_DIR`] | a folder per server ([`cache_dir`]), and in it a cache per repository ([`repo_cache_dir`]) |
 //! | [`FILES_DIR`] | the files virtual working copies read, on Linux: a folder per repository read with the same regions |
 //! | [`REDIRECTIONS_DIR`] | the folders of the paths virtual working copies redirect, on Linux: a folder per working copy, by its id, never evicted ([`redirected_bytes`]) |
+//! | `resolutions` | the resolutions of conflicts learned from the commits of virtual working copies, on Linux: a folder per repository read with the same regions, each bounded |
 //!
 //! The folder, the folder of caches, and the folder of each server and of each cache in it
 //! are its owner's alone (mode `0700`) on the systems that have owners of files: the daemon
@@ -75,6 +76,7 @@
 
 #[cfg(target_os = "linux")]
 mod backend;
+pub mod commands;
 mod control;
 mod flight;
 mod gate;

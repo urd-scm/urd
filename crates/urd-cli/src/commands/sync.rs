@@ -31,7 +31,13 @@
 //! working copy was and is at, what was done (`up-to-date`, `forward` when the files moved,
 //! `ahead` or `made`), the files written and removed, and, in a virtual working copy, the
 //! files whose changes were merged and the conflicts (each with its path, its kind, and the
-//! file at the base, in the working copy and in the changeset moved to).
+//! file at the base, in the working copy and in the changeset moved to), what each step of
+//! the merge settled without a person (`resolved`: each file, the step and how many
+//! conflicts), and the files a command made again (`regenerated`: each file, its command,
+//! whether it ran and why not). The merge settles what conflicts it can by the rules of the
+//! repository's attributes file, `.urdattributes`, the formatters and commands the user's
+//! file allows (`merge.commands`, see [`crate::config`]), and the resolutions the daemon
+//! learned from the conflicts committed after earlier moves.
 
 use std::io;
 
@@ -48,13 +54,14 @@ use crate::failure::{Details, Failure};
 use crate::follow;
 use crate::git::IgnoreRules;
 use crate::materialize::{Moved, materialize, record_links_as_files};
-use crate::mounted::{self, ConflictEntry, Mounted};
+use crate::mounted::{self, ConflictEntry, Mounted, RegeneratedEntry, ResolvedEntry};
 use crate::output::{Answer, Document};
 use crate::progress::{self, Line};
 use crate::remote::{Remote, objects_failure};
 use crate::repo::{self, Access, engine_failure};
 use crate::repository::Location;
 use crate::url::RepoUrl;
+use urd_node::commands::Allowed;
 
 /// The answer of `urd sync`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -82,6 +89,10 @@ pub struct Sync {
     pub merged: Vec<String>,
     /// The conflicts of that merge.
     pub conflicts: Vec<ConflictEntry>,
+    /// What each step of that merge settled, file by file.
+    pub resolved: Vec<ResolvedEntry>,
+    /// The files a command made again after that merge.
+    pub regenerated: Vec<RegeneratedEntry>,
     /// Whether the working copy is virtual, whose files no sync writes.
     #[serde(skip)]
     pub mounted: bool,
@@ -110,8 +121,25 @@ impl Answer for Sync {
             "made" => writeln!(out, "{name}: made on the server at {at}")?,
             _ => writeln!(out, "{name}: up to date at {at}")?,
         }
+        write_settled(&self.resolved, &self.regenerated, out)?;
         write_conflicts(&self.conflicts, out)
     }
+}
+
+/// The lines of what the merge settled without a person, and the files commands made
+/// again.
+pub(crate) fn write_settled(
+    resolved: &[ResolvedEntry],
+    regenerated: &[RegeneratedEntry],
+    out: &mut dyn io::Write,
+) -> io::Result<()> {
+    for entry in resolved {
+        writeln!(out, "{}", entry.text())?;
+    }
+    for entry in regenerated {
+        writeln!(out, "{}", entry.text())?;
+    }
+    Ok(())
 }
 
 /// The lines of `conflicts` for a person, and what to do with them.
@@ -149,7 +177,8 @@ pub async fn run<E: Env>(
     err: &mut dyn io::Write,
 ) -> Result<Sync, Failure> {
     if let Some(mounted) = context.mounted().await? {
-        return Box::pin(of_mounted(context, &mounted)).await;
+        let allowed = mounted::allowed_by(context).await?;
+        return Box::pin(of_mounted(context, &mounted, &allowed)).await;
     }
     let location = context.repository().await?;
     let rules = context.ignore_rules().await?;
@@ -269,6 +298,8 @@ pub async fn sync<E: Env>(
         removed: moved.removed + more.removed,
         merged: Vec::new(),
         conflicts: Vec::new(),
+        resolved: Vec::new(),
+        regenerated: Vec::new(),
         mounted: false,
     })
 }
@@ -280,7 +311,11 @@ pub async fn sync<E: Env>(
 ///
 /// As [`run`], but for `uncommitted-changes`; `changed-during-call` if another command
 /// moved the working copy meanwhile.
-async fn of_mounted<E: Env>(context: &Context<E>, mounted: &Mounted) -> Result<Sync, Failure> {
+async fn of_mounted<E: Env>(
+    context: &Context<E>,
+    mounted: &Mounted,
+    allowed: &Allowed,
+) -> Result<Sync, Failure> {
     let location = Location::of_top(mounted.top.clone());
     let control = mounted::control(context.env(), &mounted.node).await?;
     let kept = mounted::held(&control, mounted).await?;
@@ -353,7 +388,15 @@ async fn of_mounted<E: Env>(context: &Context<E>, mounted: &Mounted) -> Result<S
     let mut to = base;
     if let Some((head, version)) = target {
         let tree = client.root_tree(head).await.map_err(|e| failed(&e))?;
-        moved = mounted::move_to(&control, mounted, base, (head, tree, version), None).await?;
+        moved = mounted::move_to(
+            context.env(),
+            &control,
+            mounted,
+            base,
+            (head, tree, version),
+            (None, allowed),
+        )
+        .await?;
         to = head;
     }
     Ok(Sync {
@@ -366,6 +409,8 @@ async fn of_mounted<E: Env>(context: &Context<E>, mounted: &Mounted) -> Result<S
         removed: 0,
         merged: moved.merged,
         conflicts: moved.conflicts,
+        resolved: moved.resolved,
+        regenerated: moved.regenerated,
         mounted: true,
     })
 }
