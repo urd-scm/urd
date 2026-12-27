@@ -17,8 +17,11 @@
 //! - **tags** from the bytes an import keeps of them, the inner tags of a tag of a tag
 //!   included; a tag made in Urd as the stream writes it.
 //!
-//! Each object is written once, after the objects it names, as a whole entry of a pack
-//! compressed with zlib (see `urd_git::pack`): never a delta, which `git gc` makes. An entry
+//! Each object is written once, after the objects it names, as an entry of a pack
+//! compressed with zlib (see `urd_git::pack`). A tree or a content is written as a delta of
+//! the last one written at the same path in the same pack, when that is under half its
+//! size, in chains of at most 50, as `git gc` makes them; anything else whole. So a file
+//! changed a little at each commit costs its change, and git has the less to read. An entry
 //! kept outside Urd's tree whose object Urd never had (a whole directory of a name Urd can't
 //! hold) is not written; the export says so ([`GitReport::missing`]), and its tree still
 //! names it.
@@ -56,12 +59,16 @@
 //!   on disk, in the target's packs.
 //! - Git's ids of up to 65,536 directories and as many contents, for the trees of later
 //!   changesets.
-//! - One content at a time, read whole as the repository gives it, compressed, written,
-//!   dropped; and a megabyte of compressed entries before they go to the file.
+//! - The last tree and the last content written at each path, as the bases of deltas: at
+//!   most 16 MiB of trees and 64 MiB of contents, those written longest ago let go of
+//!   first.
+//! - The objects of up to 16 jobs of about a megabyte each, being made into entries on
+//!   blocking threads, and a megabyte of entries before they go to the file.
 //!
 //! With several packs, a tree found wrong after the first was given leaves the objects
 //! given in the target, which no reference names.
 
+mod bases;
 mod pack;
 mod target;
 mod trees;
@@ -80,7 +87,8 @@ use urd_store::RegionId;
 use urd_types::changeset::Changeset;
 use urd_types::id::{ChangesetId, ContentId, TreeId};
 
-use self::pack::PackFile;
+use self::bases::Bases;
+use self::pack::{Object, PackFile};
 use self::target::{Present, Target, by_name};
 use self::trees::{Candidate, Tracked, Trees, git_blobs_in, read_in};
 use super::form::{CommitForm, tag_layers};
@@ -103,6 +111,12 @@ pub const MAX_MISSING: usize = 1000;
 
 /// The directories, and the contents, whose git ids are kept.
 const TREES: usize = 1 << 16;
+
+/// The most bytes of trees kept as the bases of deltas.
+const TREE_BASES: usize = 16 << 20;
+
+/// The most bytes of contents kept as the bases of deltas.
+const BLOB_BASES: usize = 64 << 20;
 
 /// Where an exact export goes, and how.
 #[derive(Clone, Debug)]
@@ -244,6 +258,8 @@ pub struct GitHeld {
     pub objects: usize,
     /// The directories whose git ids are kept.
     pub trees: usize,
+    /// The bytes of the trees and contents kept as the bases of deltas.
+    pub bases: usize,
 }
 
 /// What an exact export did.
@@ -334,6 +350,8 @@ pub async fn to_git<E: Env, A: RepoApi>(
         present: None,
         empty_written: false,
         pack: None,
+        tree_bases: Bases::new(TREE_BASES),
+        blob_bases: Bases::new(BLOB_BASES),
         report: GitReport {
             created,
             ..GitReport::default()
@@ -343,10 +361,7 @@ pub async fn to_git<E: Env, A: RepoApi>(
     let mut trees = Trees::new(TREES).with_regions(target.regions.clone());
     let written = match write(api, &scope, &mut out, &mut trees, &mut each).await {
         Ok(written) => written,
-        Err(error) => {
-            out.abandon().await;
-            return Err(error);
-        }
+        Err(error) => return Err(out.abandon(error).await),
     };
     out.give().await?;
     let mut report = out.report;
@@ -663,7 +678,9 @@ async fn one<E: Env, A: RepoApi>(
     };
     let expected = git_tree.map_err(|why| ExportError::NoGitTree { changeset: id, why })?;
     let mut candidates = Vec::new();
-    let tree = trees.tree(api, id, root, &tracked, &mut candidates).await?;
+    let tree = trees
+        .tree(api, id, root, &tracked, &out.known, &mut candidates)
+        .await?;
     if tree != expected {
         return Err(ExportError::TreeDiffers {
             changeset: id,
@@ -968,7 +985,11 @@ struct Out<'e, E: Env> {
     /// Whether the empty tree was written, in any pack.
     empty_written: bool,
     /// The pack being written.
-    pack: Option<PackFile<E>>,
+    pack: Option<PackFile<'e, E>>,
+    /// The last tree, and the last content, written at each path in the pack being
+    /// written: the bases of deltas.
+    tree_bases: Bases,
+    blob_bases: Bases,
     report: GitReport,
 }
 
@@ -1020,19 +1041,37 @@ impl<E: Env> Out<'_, E> {
         for candidate in new {
             let id = candidate.id();
             match candidate {
-                Candidate::Blob { content, size, .. } => {
-                    self.blob(api, changeset, id, content, size).await?;
+                Candidate::Blob {
+                    content,
+                    size,
+                    path,
+                    ..
+                } => {
+                    self.blob(api, changeset, id, content, size, Some(&path))
+                        .await?;
                 }
-                Candidate::Tree { bytes, .. } => self.add(Kind::Tree, &bytes).await?,
-                Candidate::Commit { bytes, .. } => self.add(Kind::Commit, &bytes).await?,
-                Candidate::Tag { bytes, .. } => self.add(Kind::Tag, &bytes).await?,
+                Candidate::Tree { bytes, path, .. } => {
+                    let bytes = Arc::new(bytes);
+                    let base = self.tree_bases.next(&path, id, &bytes);
+                    self.object(
+                        Kind::Tree,
+                        Object::Made {
+                            kind: Kind::Tree,
+                            bytes,
+                            base,
+                        },
+                    )
+                    .await?;
+                }
+                Candidate::Commit { bytes, .. } => self.add(Kind::Commit, bytes).await?,
+                Candidate::Tag { bytes, .. } => self.add(Kind::Tag, bytes).await?,
                 Candidate::Outside {
                     path, mode, kind, ..
                 } => {
                     if kind == urd_git::tree::EntryKind::Directory && id == empty {
-                        self.add(Kind::Tree, b"").await?;
+                        self.add(Kind::Tree, Vec::new()).await?;
                     } else if let Some(Some(content)) = contents.get(&id) {
-                        self.blob(api, changeset, id, *content, None).await?;
+                        self.blob(api, changeset, id, *content, None, None).await?;
                     } else {
                         self.lacking.insert(id);
                         self.report.missing_count += 1;
@@ -1052,6 +1091,8 @@ impl<E: Env> Out<'_, E> {
             self.known.insert(id);
         }
         self.report.held.objects = self.report.held.objects.max(self.known.len());
+        let bases = self.tree_bases.held() + self.blob_bases.held();
+        self.report.held.bases = self.report.held.bases.max(bases);
         if self.known.len() >= self.limit {
             self.give().await?;
         }
@@ -1089,7 +1130,12 @@ impl<E: Env> Out<'_, E> {
     }
 
     /// Writes the contents `content`, whose git blob id is `id` and size `size` if known,
-    /// after checking both.
+    /// after checking its size here, and its id as its entry is made; as a delta of the last
+    /// content written at its path `path`, if one is given and that is worth it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the contents, with what is known of them and where they are"
+    )]
     async fn blob<A: RepoApi>(
         &mut self,
         api: &A,
@@ -1097,6 +1143,7 @@ impl<E: Env> Out<'_, E> {
         id: Oid,
         content: ContentId,
         size: Option<u64>,
+        path: Option<&[u8]>,
     ) -> Result<(), ExportError> {
         let Some(bytes) = read_in(api, &self.regions, content).await? else {
             return Err(ExportError::Damaged {
@@ -1110,22 +1157,43 @@ impl<E: Env> Out<'_, E> {
                 what: format!("the content {content} is not of its size"),
             });
         }
-        if oid(Kind::Blob, &bytes).ok() != Some(id) {
-            return Err(ExportError::Damaged {
+        let bytes = Arc::new(bytes);
+        let base = path.and_then(|path| self.blob_bases.next(path, id, &bytes));
+        self.object(
+            Kind::Blob,
+            Object::Blob {
+                bytes,
+                base,
+                id,
+                content,
                 changeset,
-                what: format!("the content {content} does not hash to its git blob id {id}"),
-            });
-        }
-        self.add(Kind::Blob, &bytes).await
+            },
+        )
+        .await
     }
 
-    /// Adds the object of kind `kind` and bytes `bytes` to the pack.
-    async fn add(&mut self, kind: Kind, bytes: &[u8]) -> Result<(), ExportError> {
+    /// Adds the object of kind `kind` and bytes `bytes`, made by the export, to the pack,
+    /// whole.
+    async fn add(&mut self, kind: Kind, bytes: Vec<u8>) -> Result<(), ExportError> {
+        let bytes = Arc::new(bytes);
+        self.object(
+            kind,
+            Object::Made {
+                kind,
+                bytes,
+                base: None,
+            },
+        )
+        .await
+    }
+
+    /// Adds `object`, of kind `kind`, to the pack.
+    async fn object(&mut self, kind: Kind, object: Object) -> Result<(), ExportError> {
         if self.pack.is_none() {
             self.pack = Some(PackFile::create(self.env, self.target.git_dir(), self.level).await?);
         }
         if let Some(pack) = &mut self.pack {
-            pack.add(self.env, kind, bytes).await?;
+            pack.add(object).await?;
         }
         self.report.written.count(kind);
         Ok(())
@@ -1157,7 +1225,7 @@ impl<E: Env> Out<'_, E> {
         };
         let objects = pack.count();
         let start = tokio::time::Instant::now();
-        let (bytes, checksum) = pack.give(self.env, &self.target).await?;
+        let (bytes, checksum) = pack.give(&self.target).await?;
         self.report.index_pack += start.elapsed();
         self.report.packs.push(PackWritten {
             objects,
@@ -1165,17 +1233,24 @@ impl<E: Env> Out<'_, E> {
             checksum: Oid::from_sha1(checksum),
         });
         self.known.clear();
+        // The bases of deltas are in the pack given.
+        self.tree_bases.clear();
+        self.blob_bases.clear();
         // A process started before the pack may not see it.
         self.present = None;
         self.ask = true;
         Ok(())
     }
 
-    /// Removes the pack being written, after an error: git never sees it.
-    async fn abandon(&mut self) {
-        if let Some(pack) = self.pack.take() {
-            pack.remove(self.env).await;
-        }
+    /// Removes the pack being written, after `error`: git never sees it. Gives the error of
+    /// an entry still being made that failed, if one did, as it came first; else `error`.
+    async fn abandon(&mut self, error: ExportError) -> ExportError {
+        let Some(mut pack) = self.pack.take() else {
+            return error;
+        };
+        let first = pack.failed().await;
+        pack.remove().await;
+        first.unwrap_or(error)
     }
 }
 
