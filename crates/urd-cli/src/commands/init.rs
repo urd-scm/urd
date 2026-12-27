@@ -11,7 +11,10 @@
 //!
 //! A repository can be made anywhere, inside the working copy of another too: the outer
 //! one's status then reports it as a problem until an ignore line leaves it out (see
-//! `urd-wc`). Commands find the nearest repository above them.
+//! `urd-wc`). Commands find the nearest repository above them. But not in a virtual working
+//! copy that is not mounted, at its top or below (see [`mounted`]): what it made there
+//! would be under the mount, out of sight once mounted again. `init` refuses there with
+//! `not-mounted`, as the other commands do, and makes nothing.
 //!
 //! **In a git checkout**, where `DIR` holds an entry `.git` (a directory, or a file as in
 //! git's worktrees and submodules), the repository follows git's ignore rules: `init` sets
@@ -33,9 +36,10 @@ use crate::config::{self, IGNORE_GIT, Recorded};
 use crate::context::{Context, REPOSITORY_VAR};
 use crate::failure::{Details, Failure};
 use crate::git::{self, GIT_DIR};
+use crate::mounted;
 use crate::output::{Answer, Document};
 use crate::repo::{self, engine_open_failure, open_failure, store_dir, store_options, wc_dir};
-use crate::repository::Location;
+use crate::repository::{self, Location};
 
 /// The answer of `urd init`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -107,13 +111,15 @@ impl Answer for Init {
 ///
 /// # Errors
 ///
-/// `already-a-repository` if a whole one is there; the failures of opening a store
-/// (`in-use`, `unknown-format`, `damaged-repository`); in a git checkout, `invalid-config`
-/// if `.urd/config.toml` is there and not valid; `io` if the disk fails.
+/// `already-a-repository` if a whole one is there; `not-mounted` in a virtual working copy
+/// that is not mounted; the failures of opening a store (`in-use`, `unknown-format`,
+/// `damaged-repository`); in a git checkout, `invalid-config` if `.urd/config.toml` is
+/// there and not valid; `io` if the disk fails.
 pub async fn run<E: Env>(dir: Option<PathBuf>, context: &mut Context<E>) -> Result<Init, Failure> {
     let top = top_of(dir, context);
     let location = Location::of_top(top.clone());
     let env = context.env().clone();
+    refuse_unmounted(&env, crate::node::folder(context.vars()).as_deref(), &top).await?;
     let (fs, at) = (env.fs().clone(), location.clone());
     env.blocking(move || make_dirs(&fs, &at)).await?;
     let store = store_dir(&location);
@@ -148,6 +154,25 @@ fn top_of<E: Env>(dir: Option<PathBuf>, context: &Context<E>) -> PathBuf {
         None => context.cwd().to_path_buf(),
     };
     top.components().collect()
+}
+
+/// Refuses where `top` is in a virtual working copy that is not mounted: the nearest `.urd`
+/// at or above it is a marker under its mount. Nothing is asked of a daemon elsewhere, nor
+/// in a working copy that is mounted, whose mount hides the marker.
+///
+/// # Errors
+///
+/// `not-mounted`, which says why, as its daemon `node` says if it runs (see
+/// [`mounted::of`]); `io` if the marker is not one a daemon writes.
+async fn refuse_unmounted<E: Env>(env: &E, node: Option<&Path>, top: &Path) -> Result<(), Failure> {
+    // Where nothing is found, or the search fails, `init` goes on and meets what it meets.
+    let Ok(found) = repository::find(env, top).await else {
+        return Ok(());
+    };
+    if mounted::marker(env, &found).await?.is_none() {
+        return Ok(());
+    }
+    mounted::of(env, node, &found).await.map(drop)
 }
 
 /// Makes the top of the working copy at `location` if missing, with its parents, then
