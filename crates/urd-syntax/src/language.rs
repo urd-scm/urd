@@ -909,7 +909,9 @@ impl Language {
             Language::Scala => Some(tree_sitter_scala::LANGUAGE.into()),
             #[cfg(feature = "scheme")]
             Language::Scheme => Some(tree_sitter_scheme::LANGUAGE.into()),
-            #[cfg(feature = "scss")]
+            // Its grammar's build script hands the C compiler a flag that Microsoft's
+            // refuses.
+            #[cfg(all(feature = "scss", not(target_env = "msvc")))]
             Language::Scss => Some(tree_sitter_scss::language()),
             #[cfg(feature = "solidity")]
             Language::Solidity => Some(tree_sitter_solidity::LANGUAGE.into()),
