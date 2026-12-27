@@ -328,16 +328,29 @@ impl Resolution {
 
     /// A resolution of the whole files that is `pieces`.
     fn new(files: Sides<'_>, pieces: Vec<Piece>) -> Self {
+        let pieces = joined(pieces);
+        // The markers matter only where conflicts are: a clean merge reads no file again.
+        let conflicted = pieces
+            .iter()
+            .any(|piece| matches!(piece, Piece::Conflict(_)));
+        let (marker_run, eol) = if conflicted {
+            (
+                [files.base, files.ours, files.theirs]
+                    .iter()
+                    .map(|file| marker_run(file))
+                    .max()
+                    .unwrap_or(0),
+                line_ending([files.ours, files.theirs, files.base]),
+            )
+        } else {
+            (0, &b"\n"[..])
+        };
         Self {
-            pieces: joined(pieces),
+            pieces,
             settled: Vec::new(),
             regenerate: None,
-            marker_run: [files.base, files.ours, files.theirs]
-                .iter()
-                .map(|file| marker_run(file))
-                .max()
-                .unwrap_or(0),
-            eol: line_ending([files.ours, files.theirs, files.base]),
+            marker_run,
+            eol,
         }
     }
 
@@ -430,10 +443,10 @@ impl Ladder<'_> {
             return binary_rule(files, &rules);
         }
         let merged = merge(base, ours, theirs)?;
-        let mut resolution = Resolution::new(files, pieces_of(&merged));
-        if resolution.is_clean() {
-            return Ok(resolution);
+        if let Some(content) = merged.content() {
+            return Ok(Resolution::new(files, vec![Piece::Clean(content)]));
         }
+        let mut resolution = Resolution::new(files, pieces_of(&merged));
         realign::run(&mut resolution);
         if !resolution.is_clean() {
             self.format(path, files, &rules, &mut resolution);
