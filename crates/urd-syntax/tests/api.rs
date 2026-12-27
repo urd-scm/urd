@@ -80,7 +80,9 @@ fn languages_by_name() {
 #[test]
 fn every_language_is_built_with_default_features() {
     for &language in Language::ALL {
-        assert!(language.is_built(), "{language:?} is not built");
+        // SCSS isn't built with Microsoft's C compiler, which refuses a flag of its build.
+        let msvc = cfg!(target_env = "msvc") && language == Language::Scss;
+        assert_eq!(language.is_built(), !msvc, "{language:?}");
     }
     let mut names: Vec<&str> = Language::ALL
         .iter()

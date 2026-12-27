@@ -194,7 +194,6 @@ tree-sitter-ruby = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-scala = { workspace = true, optional = true }
 tree-sitter-scheme = { workspace = true, optional = true }
-tree-sitter-scss = { workspace = true, optional = true }
 tree-sitter-sequel = { workspace = true, optional = true }
 tree-sitter-solidity = { workspace = true, optional = true }
 tree-sitter-starlark = { workspace = true, optional = true }
@@ -207,6 +206,10 @@ tree-sitter-vhdl = { workspace = true, optional = true }
 tree-sitter-xml = { workspace = true, optional = true }
 tree-sitter-yaml = { workspace = true, optional = true }
 tree-sitter-zig = { workspace = true, optional = true }
+
+# Its build script hands the C compiler a flag that Microsoft's refuses: not built with it.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tree-sitter-scss = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
