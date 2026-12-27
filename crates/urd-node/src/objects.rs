@@ -3,10 +3,12 @@
 //!
 //! - **`Get`**: each id the cache lacks joins the flight it is in, or a new flight of the
 //!   call's own ([`crate::flight`]); the answer gives every id in the order asked.
-//! - **`Expand`**: an expansion the cache holds whole — one it relayed before, to its end —
-//!   is read from the cache. Any other is relayed from the server, its frames kept as they
-//!   pass, and marked whole at its end; calls of the same expansion meanwhile wait for its
-//!   end, then read it from the cache.
+//! - **`Expand`**: an expansion the cache holds whole — one it relayed before, to its end,
+//!   with nothing named missing and every frame kept — is read from the cache. Any other is
+//!   relayed from the server, its frames kept as they pass, and marked whole at its end if
+//!   it was whole: one the server named parts of missing is relayed again the next time, as
+//!   the server may have gained them since. Calls of the same expansion meanwhile wait for
+//!   its end, then read it from the cache.
 //! - **`Has`** and **`Put`** go to the server.
 //!
 //! Each repository has a cache of its own ([`crate::origin`]), which keeps objects in the
@@ -596,7 +598,8 @@ fn received(
 
 /// Relays the expansion `key` of the repository `repo` of the server of `origin`, whose
 /// cache is `cache`, with `token`, to `sender` as it comes, keeping each object; marks it
-/// whole at its end, unless it lists regions, and ends it for the calls that waited.
+/// whole at its end if it was ([`relayed_expansion`]), and ends it for the calls that
+/// waited.
 async fn relay<E: Env>(
     shared: Arc<Shared<E>>,
     origin: Arc<Origin<E>>,
@@ -625,7 +628,9 @@ async fn relay<E: Env>(
     }
 }
 
-/// The relay of [`relay`], to its end.
+/// The relay of [`relay`], to its end. It is marked whole in the cache only if it lists no
+/// regions, the server named nothing missing, and the cache kept every object: only then
+/// does the cache answer it as the server did. Else the next call relays it again.
 async fn relayed_expansion<E: Env>(
     shared: &Shared<E>,
     (origin, cache): (&Origin<E>, &RepoCache<E>),
@@ -664,6 +669,7 @@ async fn relayed_expansion<E: Env>(
     };
     let mut accepted = false;
     let mut listening = true;
+    let mut kept_whole = true;
     loop {
         let part = match answer.next().await {
             Ok(Some(part)) => part,
@@ -687,6 +693,7 @@ async fn relayed_expansion<E: Env>(
                 note(shared, repo, ns, tokens, None);
             }
         }
+        kept_whole &= part.missing.is_empty();
         let message = po::Frames {
             frames: part
                 .objects
@@ -714,14 +721,15 @@ async fn relayed_expansion<E: Env>(
                 listening = false;
             }
         };
-        futures_util::future::join(keep, send).await;
+        let (kept, ()) = futures_util::future::join(keep, send).await;
+        kept_whole &= kept.into_iter().all(|kept| kept);
     }
     if !accepted {
         for ns in &namespaces {
             note(shared, repo, ns, tokens, None);
         }
     }
-    if !regions.is_empty() {
+    if !regions.is_empty() || !kept_whole {
         return Ok(());
     }
     let marked = cache
