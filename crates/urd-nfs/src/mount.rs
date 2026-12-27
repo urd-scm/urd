@@ -254,6 +254,19 @@ mod tests {
     }
 
     #[test]
+    fn a_client_of_a_server_of_the_loopback_is_read_from_the_kernel_s_list() {
+        let list = "\
+NV SERVER   PORT USE HOSTNAME
+v3 7f000001 5012   1 127.0.0.1
+v3 0a000001 0801   2 10.0.0.1
+";
+        assert!(client_in(list, 0x5012));
+        assert!(!client_in(list, 0x0801), "another machine's");
+        assert!(!client_in(list, 2049));
+        assert!(!client_in("NV SERVER   PORT USE HOSTNAME\n", 0x5012));
+    }
+
+    #[test]
     fn a_touch_opens_each_folder_above_a_path_once() {
         let paths: Vec<RepoPath> = ["a/b/c", "a/b/d", "e"]
             .into_iter()
