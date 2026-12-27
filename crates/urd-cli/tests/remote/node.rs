@@ -412,7 +412,7 @@ fn the_status_of_the_daemon_shows_what_its_caches_take_and_their_bound() {
             out,
             format!(
                 "{{\"schema\":\"urd.node.status.v1\",\"dir\":\"{dir}\",\"port\":null,\"bytes\":0,\
-                 \"caches\":0,\"files\":0,\"limit\":3145728,\"mounts\":[]}}\n"
+                 \"caches\":0,\"files\":0,\"limit\":3145728,\"redirected\":0,\"mounts\":[]}}\n"
             )
         );
 
@@ -430,7 +430,7 @@ fn the_status_of_the_daemon_shows_what_its_caches_take_and_their_bound() {
         assert!(out.contains(r#""schema":"urd.node.status.v1""#), "{out}");
         assert!(!out.contains(r#""port":null"#), "{out}");
         assert!(
-            out.contains(r#""caches":1,"files":0,"limit":10737418240"#),
+            out.contains(r#""caches":1,"files":0,"limit":10737418240,"redirected":0,"#),
             "{out}"
         );
         assert!(!out.contains(r#""bytes":0,"#), "{out}");
