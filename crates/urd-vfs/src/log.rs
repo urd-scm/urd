@@ -114,14 +114,20 @@ pub(crate) fn records(bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
         let mut seq_bytes = [0; 8];
         seq_bytes.copy_from_slice(&header[4..12]);
         let seq = u64::from_be_bytes(seq_bytes);
-        let Some(payload) = bytes.get(at + HEADER..at + HEADER + len as usize) else {
+        let Some(end) = usize::try_from(len)
+            .ok()
+            .and_then(|len| (at + HEADER).checked_add(len))
+        else {
+            break;
+        };
+        let Some(payload) = bytes.get(at + HEADER..end) else {
             break;
         };
         if len == 0 || header[12..HEADER] != check(len, seq, payload) {
             break;
         }
         out.push((seq, payload.to_vec()));
-        at += HEADER + len as usize;
+        at = end;
     }
     out
 }
