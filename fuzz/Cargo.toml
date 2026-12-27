@@ -1,8 +1,8 @@
 # Coverage-guided fuzz targets for the decoders, the tree update and the tree comparison of
 # `urd-types`, the tree that `urd-derive` makes of changes, the merge of `urd-text`, the
-# readers of git's objects in `urd-git`, the import of a stream by `urd-import`, the parser
-# of FUSE requests in `urd-fuse`, and the parser of calls of NFS in `urd-nfs`, run with
-# `cargo fuzz` (libFuzzer). See README.md.
+# merge by syntax trees of `urd-syntax`, the readers of git's objects in `urd-git`, the
+# import of a stream by `urd-import`, the parser of FUSE requests in `urd-fuse`, and the
+# parser of calls of NFS in `urd-nfs`, run with `cargo fuzz` (libFuzzer). See README.md.
 #
 # This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
 # `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
@@ -27,6 +27,8 @@ crc32c = "0.6.9"
 libfuzzer-sys = "0.4.13"
 # A runtime of one thread for the import of a stream, which spawns its stages.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "time"] }
+# The parser, to check that a clean merge parses: the version `urd-syntax` uses.
+tree-sitter = { version = "0.27.3", default-features = false, features = ["std"] }
 urd-derive = { path = "../crates/urd-derive" }
 urd-engine = { path = "../crates/urd-engine" }
 urd-env = { path = "../crates/urd-env" }
@@ -36,6 +38,25 @@ urd-import = { path = "../crates/urd-import" }
 urd-meta = { path = "../crates/urd-meta" }
 urd-nfs = { path = "../crates/urd-nfs" }
 urd-store = { path = "../crates/urd-store" }
+# A few languages of each family: the grammars are C, which the fuzzer doesn't instrument,
+# so more of them would add build time and little coverage of the merge.
+urd-syntax = { path = "../crates/urd-syntax", default-features = false, features = [
+    "bash",
+    "c",
+    "commonlisp",
+    "elixir",
+    "go",
+    "json",
+    "markdown",
+    "ocaml",
+    "proto",
+    "python",
+    "ruby",
+    "rust",
+    "toml",
+    "typescript",
+    "yaml",
+] }
 urd-text = { path = "../crates/urd-text" }
 # With the decompression of frames, which the frame target reaches.
 urd-types = { path = "../crates/urd-types", features = ["zstd"] }
@@ -94,6 +115,13 @@ bench = false
 [[bin]]
 name = "text_merge"
 path = "fuzz_targets/text_merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syntax_merge"
+path = "fuzz_targets/syntax_merge.rs"
 test = false
 doc = false
 bench = false
