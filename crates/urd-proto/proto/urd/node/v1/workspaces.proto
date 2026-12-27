@@ -271,6 +271,37 @@ message MoveRequest {
   uint64 version = 5;
   // What it follows there; empty for what it follows now.
   string follows = 6;
+  // The programs the user allows the merges of the move to run on this machine: a
+  // formatter the repository's attributes declare runs only if its program is here.
+  repeated AllowedCommand commands = 7;
+}
+
+// A program the user allows the merges to run: its name, as the repository's attributes
+// write it, and the file the daemon runs for it, found by the command on its path.
+message AllowedCommand {
+  string program = 1;
+  string path = 2;
+}
+
+// How many conflicts of a file a step of the merge settled.
+message Settled {
+  // The step: re-align, format, union, ours, theirs, regenerate, syntax or known.
+  string step = 1;
+  uint64 hunks = 2;
+}
+
+// A file whose conflicts the merge settled, in part or all.
+message Resolved {
+  string path = 1;
+  repeated Settled settled = 2;
+}
+
+// A file to make again by a command, once the move is done: the program and its
+// arguments, as the repository's attributes declare them.
+message Regenerate {
+  string path = 1;
+  string program = 2;
+  repeated string args = 3;
 }
 
 // Why a path could not be merged.
@@ -294,6 +325,9 @@ enum ConflictKind {
   CONFLICT_KIND_LOCAL_FILE_OTHER_DIR = 8;
   // A folder with changes in the working copy where the other has a file.
   CONFLICT_KIND_LOCAL_DIR_OTHER_FILE = 9;
+  // Lines changed both ways in a file the repository's attributes make again by a command:
+  // the file holds the other's, for the command to run (see MoveResponse.regenerate).
+  CONFLICT_KIND_REGENERATE = 10;
 }
 
 // A path a move could not merge, with its three sides: a side without a file there has
@@ -318,6 +352,11 @@ message MoveResponse {
   repeated Conflict conflicts = 3;
   // Why the daemon refused the move, if it did: nothing moved.
   Refused refused = 4;
+  // The files whose conflicts the merge settled, in part or all.
+  repeated Resolved resolved = 5;
+  // The files to make again by a command, each a conflict of the kind
+  // CONFLICT_KIND_REGENERATE.
+  repeated Regenerate regenerate = 6;
 }
 
 message RedirectRequest {

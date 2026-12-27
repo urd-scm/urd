@@ -130,6 +130,7 @@ pub(super) fn conflict(conflict: &Conflict) -> pn::Conflict {
             ConflictKind::RemovedInOther => K::CONFLICT_KIND_REMOVED_IN_OTHER,
             ConflictKind::LocalFileOtherDir => K::CONFLICT_KIND_LOCAL_FILE_OTHER_DIR,
             ConflictKind::LocalDirOtherFile => K::CONFLICT_KIND_LOCAL_DIR_OTHER_FILE,
+            ConflictKind::Regenerate => K::CONFLICT_KIND_REGENERATE,
         }
         .into(),
         base: conflict.base.as_ref().map(state).into(),

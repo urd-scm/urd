@@ -549,6 +549,7 @@ fn conflict_word(kind: buffa::EnumValue<pn::ConflictKind>) -> Option<&'static st
         K::CONFLICT_KIND_REMOVED_IN_OTHER => "removed-in-other",
         K::CONFLICT_KIND_LOCAL_FILE_OTHER_DIR => "local-file-other-dir",
         K::CONFLICT_KIND_LOCAL_DIR_OTHER_FILE => "local-dir-other-file",
+        K::CONFLICT_KIND_REGENERATE => "regenerate",
         K::CONFLICT_KIND_UNSPECIFIED => return None,
     })
 }

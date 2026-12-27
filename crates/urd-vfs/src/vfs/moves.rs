@@ -37,6 +37,7 @@ use crate::cache::FileCache;
 use crate::conflict::{Conflict, ConflictKind, MoveLabels, MoveReport};
 use crate::error::{Errno, VfsError};
 use crate::journal::JournalKind;
+use crate::merging::Merging;
 use crate::overlay::{Overlay, PinRecord, StateOp, WorkspaceRecord};
 use crate::request::ROOT;
 use crate::source::Source;
@@ -1411,6 +1412,22 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
     /// overlay fails to take the move or to make it durable, the workspace is on one base
     /// or the other when it is opened again.
     pub async fn move_base(&self, to: TreeId, labels: &MoveLabels) -> Result<MoveReport, VfsError> {
+        self.move_base_with(to, labels, &Merging::default()).await
+    }
+
+    /// [`Vfs::move_base`], its merges settling what conflicts they can by the ladder of
+    /// `urd-text`, with what `merging` gives: see the [crate documentation](crate#moving-the-base).
+    ///
+    /// # Errors
+    ///
+    /// As [`Vfs::move_base`].
+    pub async fn move_base_with(
+        &self,
+        to: TreeId,
+        labels: &MoveLabels,
+        merging: &Merging,
+    ) -> Result<MoveReport, VfsError> {
+        let _ = merging;
         for label in [&labels.local, &labels.base, &labels.other] {
             if label.contains(['\n', '\r']) {
                 return Err(VfsError::Io(io::Error::new(
@@ -1522,6 +1539,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                         conflicts,
                         token,
                         changed: notified,
+                        resolved: Vec::new(),
+                        regenerate: Vec::new(),
+                        learned: 0,
                     };
                     return Ok((report, retired, used));
                 }
