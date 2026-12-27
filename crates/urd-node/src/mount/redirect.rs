@@ -7,8 +7,8 @@
 //! listed in its folder's listing in place of any entry of that name, which nothing can be
 //! made at, moved to or moved away from. A removal of the link, as `cargo clean` or `rm -rf`
 //! makes, empties its folder instead: the folder is moved into the trash, and the link,
-//! given a new node id, points at a new empty one. Its folder is made again when the link
-//! is read and it is missing.
+//! given a new node id, points at a new empty one. Its folder is made again when it is
+//! missing and the link is looked up, as each walk through it does, or read.
 //!
 //! The paths are those of the repository: a link below the top is found by its folder's
 //! path, looked up from the top when a name of a link below is asked for, so that it follows

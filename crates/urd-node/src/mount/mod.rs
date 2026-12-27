@@ -46,9 +46,9 @@ pub struct ServeOptions {
     /// workspace's cache: what the daemon's passes keep, and evict, by.
     pub held: Option<Arc<Held>>,
     /// The paths shown as links to folders on the local disk, which may change while the
-    /// mount serves (see [`Served::forget_redirection`]): none if `None`. Given, the kernel
-    /// keeps no target of a link: it asks for it at each follow, when a missing folder is
-    /// made again.
+    /// mount serves (see [`Served::forget_redirection`]): none if `None`. The kernel keeps no
+    /// entry of their links: it asks for one at each walk through it, when a missing folder
+    /// is made again.
     pub redirections: Option<Arc<Redirections>>,
 }
 
@@ -78,7 +78,6 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O> {
         options: ServeOptions,
     ) -> io::Result<Self> {
         let hidden = hidden(&vfs, &options.hidden).await;
-        let redirecting = options.redirections.is_some();
         let redirections = options
             .redirections
             .unwrap_or_else(|| Arc::new(Redirections::new(Path::new(""), env.now())));
@@ -92,19 +91,15 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Served<E, S, O> {
         .with_held(options.held)
         .with_redirections(Arc::clone(&redirections));
         let stats = adapter.stats();
-        let mut config = Config {
+        // The kernel keeps the targets of links: those of the redirected paths too, which
+        // never change (see `Adapter::link_entry`).
+        let config = Config {
             threads: options.threads,
             ..Config::default()
         }
         .with(init_flags::DO_READDIRPLUS)
         .with(init_flags::READDIRPLUS_AUTO)
         .with(init_flags::AUTO_INVAL_DATA);
-        if redirecting {
-            // The kernel reads a link each time it follows it, so that the folder of a
-            // redirected path removed through its link, as `rm -rf target/` removes it, is
-            // made again at the next follow.
-            config = config.without(init_flags::CACHE_SYMLINKS);
-        }
         let mount_options = MountOptions::new()
             .fsname(if options.fsname.is_empty() {
                 "urd"

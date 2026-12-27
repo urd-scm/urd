@@ -21,7 +21,14 @@
 //! An entry or attributes of an inode that holds no change are the base's, which never
 //! change under a mount: the kernel keeps them [`LONG_TTL`]. Those of a changed inode it
 //! keeps [`SHORT_TTL`]. What a change the kernel didn't make leaves stale, the core names
-//! ([`Vfs::take_invalidations`]): [`Invalidator::send`] tells the kernel to drop each.
+//! ([`Vfs::take_invalidations`]): [`Invalidator::send`] tells the kernel to drop each. The
+//! targets of links it keeps until their inodes are dropped.
+//!
+//! The entry of the link of a redirected path it keeps not at all: each walk through the
+//! link asks for it, and its folder, if it was removed behind the mount, is made again then,
+//! before the kernel follows the link to it. The kernel keeps its target, which never
+//! changes, as any link's: telling it to drop that after each read of the link instead
+//! would race with the next follow.
 //!
 //! # What the mount adds
 //!
@@ -414,16 +421,17 @@ impl Tools {
         }
     }
 
-    /// The entry of the link of a redirected path: kept long at the top, where it goes only
-    /// when the daemon says; below, briefly, as a move of a folder above takes it away.
+    /// The entry of the link of a redirected path: never kept, so that each walk through
+    /// the link looks it up, which makes its folder again if it went (see [`made_again`]).
+    /// Its attributes are kept long at the top, where it goes only when the daemon says;
+    /// below, briefly, as a move of a folder above takes it away.
     fn link_entry(&self, link: &Link) -> FuseEntry {
-        let ttl = if link.at_top() { LONG_TTL } else { SHORT_TTL };
         FuseEntry {
             ino: link.ino,
             generation: 0,
             attr: self.link_attr(link),
-            entry_ttl: ttl,
-            attr_ttl: ttl,
+            entry_ttl: Duration::ZERO,
+            attr_ttl: if link.at_top() { LONG_TTL } else { SHORT_TTL },
         }
     }
 
@@ -570,6 +578,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         }
         let below = match self.redirected(parent, name) {
             Ok(link) => {
+                made_again(self.env.fs(), &link);
                 let _ = reply.entry(&self.tools().link_entry(&link));
                 return;
             }
@@ -578,6 +587,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         let vfs = Arc::clone(&self.vfs);
         let tools = self.tools();
         let name = name.to_vec();
+        let fs = self.env.fs().clone();
         self.drive(
             async move {
                 if !below.is_empty()
@@ -590,6 +600,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             },
             move |(vfs, found)| match found {
                 Err(link) => {
+                    made_again(&fs, &link);
                     // The link counts no lookup: the kernel's FORGET of it is not passed on.
                     let _ = reply.entry(&tools.link_entry(&link));
                 }
@@ -685,10 +696,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             let Some(link) = self.redirections.by_ino(ino) else {
                 return reply.error(FuseErrno::ENOENT);
             };
-            // Its folder is made again if it went, as a link to nothing breaks a build.
-            if let Err(error) = made(self.env.fs(), &link.folder) {
-                tracing::warn!(folder = %link.folder.display(), %error, "the folder of a redirected path was not made again");
-            }
+            made_again(self.env.fs(), &link);
             return reply.data(link.target());
         }
         if Self::is_synthetic(ino) {
@@ -1356,6 +1364,14 @@ fn made<F: urd_env::Fs>(fs: &F, folder: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => fs.create_dir_all(folder),
         Err(error) => Err(error),
         Ok(_) => Ok(()),
+    }
+}
+
+/// Makes the folder of the link `link` again if it went, as a link to nothing breaks a
+/// build: at each walk through the link, and each read of it. A failure is logged.
+fn made_again<F: urd_env::Fs>(fs: &F, link: &Link) {
+    if let Err(error) = made(fs, &link.folder) {
+        tracing::warn!(folder = %link.folder.display(), %error, "the folder of a redirected path was not made again");
     }
 }
 
