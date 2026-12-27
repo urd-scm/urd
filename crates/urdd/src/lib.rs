@@ -34,6 +34,7 @@ pub mod admin;
 pub mod config;
 pub mod folder;
 mod limits;
+mod linger;
 mod log;
 mod names;
 mod repos;

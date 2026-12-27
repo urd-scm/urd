@@ -5,7 +5,9 @@
 //! public half of its key and its list of revoked tokens.
 //! [`Server::run`] serves the two listeners it is given, which come from the environment's
 //! network, so the same server runs on the real network and in the simulation. Each
-//! connection runs on a task of its own, its calls in parallel as the engine allows.
+//! connection runs on a task of its own, its calls in parallel as the engine allows; one
+//! the server closes while its client still sends lingers a moment, so that its answer is
+//! not lost to a reset (see [`linger`](crate::linger)).
 //!
 //! How the server stops is described on [`Server`].
 
@@ -34,6 +36,7 @@ use crate::admin;
 use crate::config::Config;
 use crate::folder::{self, FolderError};
 use crate::limits::{Admission, ConnectionSlots, Metered};
+use crate::linger;
 use crate::log::Logged;
 use crate::repos::{Opened, Opener, Opening, Repos, Resolver};
 use crate::tls;
@@ -462,8 +465,15 @@ fn acting<E: Env, M: MetaBackend>(
     engine.clone().checked_for(user)
 }
 
+/// Resolves once `winding` is closed, at the stop.
+async fn wound(winding: Arc<Semaphore>) {
+    // Never a permit: this returns once the semaphore is closed.
+    drop(winding.acquire().await);
+}
+
 /// Serves one connection with `service`, after the handshake of TLS if `tls` is given, until
-/// it closes, or ends its calls once `winding` is closed.
+/// it closes, or ends its calls once `winding` is closed; then lingers on it if its client
+/// had not ended its side.
 async fn connection<S>(
     stream: S,
     peer: SocketAddr,
@@ -480,20 +490,22 @@ async fn connection<S>(
         .insert(ConnectionSlots(Arc::new(Semaphore::new(
             per_connection as usize,
         ))));
-    let wound = async move {
-        // Never a permit: this returns once the semaphore is closed.
-        drop(winding.acquire().await);
-    };
+    // Kept below TLS: what comes after the close is thrown away undecrypted.
+    let (stream, returned) = linger::kept(stream);
+    let wound_down = wound(Arc::clone(&winding));
     match tls {
         Some(acceptor) => {
             let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(stream)).await
             else {
                 return;
             };
-            serve_connection(stream, info, service, config, wound).await;
+            serve_connection(stream, info, service, config, wound_down).await;
         }
         None => {
-            serve_connection(stream, info, service, config, wound).await;
+            serve_connection(stream, info, service, config, wound_down).await;
         }
+    }
+    if let Some(left) = returned.take() {
+        linger::linger(left, wound(winding)).await;
     }
 }
