@@ -11,8 +11,9 @@
 //! record its changes, as a materialized working copy records them, and move it onto the
 //! changeset; `urd sync` and `urd switch` read on the server where it goes, and have the
 //! daemon move it there, merging its changes ([`move_to`]); `urd diff` reads its status
-//! from the daemon and its files through the mount. The other commands that need a
-//! repository refuse with `virtual-working-copy`, as they don't run there yet.
+//! from the daemon and its files through the mount, and the trees it compares with on the
+//! server. The other commands that need a repository refuse with `virtual-working-copy`,
+//! as they don't run there yet.
 //!
 //! # Not mounted
 //!

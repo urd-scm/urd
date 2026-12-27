@@ -58,6 +58,15 @@ impl<'a, A: RepoApi> Resolver<'a, A> {
         }
     }
 
+    /// A resolver of the revisions of the repository at `location`, through `api`, whose
+    /// `@` is `head`: of a virtual working copy, whose head its daemon keeps.
+    pub fn with_head(api: &'a A, location: &'a Location, head: Option<ChangesetId>) -> Self {
+        Self {
+            inner: shared::Resolver::with_head(api, head),
+            location,
+        }
+    }
+
     /// The head of the workspace `default`: `None` in a repository without history.
     ///
     /// # Errors

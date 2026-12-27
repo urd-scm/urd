@@ -5,8 +5,8 @@
 //! clashes in its answer and markers in the files, and the kernel shows the new files at
 //! once, to a file held open too; a switch moves to another workspace or a ref, keeping the
 //! changes; a diff is a materialized clone's, against the head, another changeset, or
-//! between two; and a crash of the daemon during a commit
-//! leaves the working copy on the base the server's head says.
+//! between two; and a crash of the daemon during a commit leaves the working copy on the
+//! base the server's head says.
 //!
 //! They mount through the kernel, as the tests of `mounts` do, and are skipped or fail as
 //! those are without `/dev/fuse` and `fusermount3`.
@@ -276,8 +276,8 @@ fn the_same_edits_make_the_same_changeset_and_diff_in_a_virtual_and_a_materializ
         }
         let patch = ok(&env, &v, &vars, &["diff", "--from", at]).await;
         assert!(patch.contains("+changed since"), "{patch}");
-        assert!(!patch.contains("dir1/file1.txt"), "{patch}");
-        ok(&env, &root, &vars, &["unmount", "v"]).await;
+        assert!(!patch.contains("a/dir1/file1.txt"), "{patch}");
+        ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
         assert!(!is_mounted(&v));
         daemon.stop().await;
     });

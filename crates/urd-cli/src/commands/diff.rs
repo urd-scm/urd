@@ -33,10 +33,16 @@
 //! region the user doesn't read is shown restricted: its sizes and ids, never its bytes
 //! (`restricted` in a document, a line `Restricted files … differ` in the patch).
 //!
-//! **In a virtual working copy**, the diff is of the head and the files: the status is the
-//! daemon's, the new side of a file read through the mount, the old side from the server.
-//! `--from` and `--to` are refused with `virtual-working-copy`.
+//! **In a virtual working copy**, the files are the mount's, and `@` is the changeset its
+//! daemon keeps it on. Against the head, the status is the daemon's, the new side of a file
+//! read through the mount, the old side from the server. Against another changeset, the
+//! files that differ are those between its tree and the head's, read on the server, with
+//! the daemon's status over them: a file the working copy changed is read through the
+//! mount, one it did not from the server, and one it holds as that changeset does differs
+//! in nothing. Two changesets are compared on the server, as in a materialized working
+//! copy.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -123,16 +129,7 @@ pub struct Asked<'a> {
 /// engine; against the disk, `io` if the working copy can't be read.
 pub async fn document<E: Env>(args: &DiffArgs, context: &mut Context<E>) -> Result<Diff, Failure> {
     if let Some(mounted) = context.mounted().await? {
-        let (head, changes) = Box::pin(mounted_status(args, context, &mounted)).await?;
-        let limit = document_limit(args.limit);
-        let (changes, more) = cut(&changes, args.after.as_ref(), Some(limit));
-        return Ok(Diff {
-            from: head.map(|id| id.to_string()),
-            to: None,
-            changes: changes.iter().map(change_entry).collect(),
-            more,
-            problems: Vec::new(),
-        });
+        return Box::pin(mounted_document(args, context, &mounted)).await;
     }
     let location = context.repository().await?;
     let rules = rules(args, context).await?;
@@ -215,28 +212,180 @@ pub async fn text<E: Env>(
     written
 }
 
-/// The head of the virtual working copy `mounted` and its changes, as its daemon gives
-/// them, for a diff of `args`.
+/// The page of the diff of the virtual working copy `mounted` that `args` asks for.
 ///
 /// # Errors
 ///
-/// `virtual-working-copy` with `--from` or `--to`; `no-daemon` if the daemon of the working
-/// copy does not run; the daemon's failures.
-async fn mounted_status<E: Env>(
+/// As [`document`]; `no-daemon` if the daemon of the working copy does not run; the
+/// daemon's failures.
+async fn mounted_document<E: Env>(
     args: &DiffArgs,
     context: &Context<E>,
     mounted: &Mounted,
-) -> Result<(Option<ChangesetId>, Vec<WcChange>), Failure> {
-    if args.from.is_some() || args.to.is_some() {
-        let mut failure = mounted::refused(&mounted.top);
-        failure.message = format!(
-            "{} is a virtual working copy, where `urd diff` compares the head with the files: \
-             --from and --to are not taken there yet",
-            mounted.top.display()
-        );
-        failure.hint = Some("clone with --materialized to compare changesets".to_owned());
-        return Err(failure);
+) -> Result<Diff, Failure> {
+    let (head, changes) = mounted_status(context, mounted).await?;
+    let limit = document_limit(args.limit);
+    let (from, changes) = if args.from.is_none() && args.to.is_none() {
+        (head, Against::files(changes))
+    } else {
+        let location = Location::of_top(mounted.top.clone());
+        let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
+        match mounted_sides(&client, &location, args, head).await? {
+            Sides::Trees { from, to } => {
+                let page = tree_page(&client, &location, from, to, args.after.as_ref(), limit);
+                let (changes, more) = page.await?;
+                return Ok(Diff {
+                    from: from.map(|id| id.to_string()),
+                    to: Some(to.to_string()),
+                    changes,
+                    more,
+                    problems: Vec::new(),
+                });
+            }
+            Sides::Disk { from } => (
+                from,
+                against(&client, &location, from, head, changes).await?,
+            ),
+        }
+    };
+    let (changes, more) = cut(&changes.changes, args.after.as_ref(), Some(limit));
+    Ok(Diff {
+        from: from.map(|id| id.to_string()),
+        to: None,
+        changes: changes.iter().map(change_entry).collect(),
+        more,
+        problems: Vec::new(),
+    })
+}
+
+/// The sides that `args` names for the virtual working copy at `location`, on the changeset
+/// `head`, read on its server through `api`: `@` is `head`.
+///
+/// # Errors
+///
+/// As [`sides`].
+async fn mounted_sides<A: RepoApi>(
+    api: &A,
+    location: &Location,
+    args: &DiffArgs,
+    head: Option<ChangesetId>,
+) -> Result<Sides, Failure> {
+    sides_of(&mut Resolver::with_head(api, location, head), args).await
+}
+
+/// The changes between a side and the files of a virtual working copy, and those of them
+/// whose new side is read on the server rather than through the mount.
+#[derive(Debug, Default)]
+struct Against {
+    /// The changes, in the order of paths.
+    changes: Vec<WcChange>,
+    /// The files of `changes` the working copy holds as its head does: read on the server.
+    served: BTreeSet<RepoPath>,
+}
+
+impl Against {
+    /// `changes`, each read through the mount.
+    fn files(changes: Vec<WcChange>) -> Self {
+        Self {
+            changes,
+            served: BTreeSet::new(),
+        }
     }
+}
+
+/// The changes between the tree of `from` (the tree of no file if `None`) and the files of
+/// the virtual working copy at `location`, on the changeset `head`, whose changes its daemon
+/// gives as `changes`: those between the trees of `from` and `head`, read on the server
+/// through `api`, with the working copy's over them. A file it holds as `from` does differs
+/// in nothing; one of a region the user doesn't read is left out, as the working copy
+/// leaves it out.
+///
+/// # Errors
+///
+/// The failures of the engine; `io` if the daemon gave no head.
+async fn against<A: RepoApi>(
+    api: &A,
+    location: &Location,
+    from: Option<ChangesetId>,
+    head: Option<ChangesetId>,
+    changes: Vec<WcChange>,
+) -> Result<Against, Failure> {
+    if from == head {
+        return Ok(Against::files(changes));
+    }
+    let head = head.ok_or_else(|| bad_answer(location, &"no changeset of the working copy"))?;
+    let access = regions(api, location).await?;
+    let state = |file: &File| FileState {
+        content: file.content,
+        size: file.size,
+        kind: file.kind,
+    };
+    // Each file's side at `from` and now, and whether now is the head's.
+    let mut sides: BTreeMap<RepoPath, (Option<FileState>, Option<FileState>, bool)> =
+        BTreeMap::new();
+    let mut after: Option<RepoPath> = None;
+    loop {
+        let page = changed(api, from, head, after.as_ref(), person_page(None))
+            .await
+            .map_err(|error| engine_failure(&error, location))?;
+        for (path, change) in &page.files {
+            if access.unread(path).is_none() {
+                let (was, now) = (change.before().map(state), change.after().map(state));
+                sides.insert(path.clone(), (was, now, true));
+            }
+        }
+        match page.files.last() {
+            Some((last, _)) if page.more => after = Some(last.clone()),
+            _ => break,
+        }
+    }
+    for change in changes {
+        let path = change.path().clone();
+        let was = match sides.get(&path) {
+            Some((was, _, _)) => *was,
+            None => change.was().copied(),
+        };
+        sides.insert(path, (was, change.now().copied(), false));
+    }
+    let mut against = Against::default();
+    for (path, (was, now, served)) in sides {
+        let change = match (was, now) {
+            (Some(was), Some(now)) if was.content == now.content && was.kind == now.kind => {
+                continue;
+            }
+            (Some(was), Some(now)) => WcChange::Modified {
+                path: path.clone(),
+                was,
+                now,
+            },
+            (None, Some(now)) => WcChange::Added {
+                path: path.clone(),
+                now,
+            },
+            (Some(was), None) => WcChange::Removed {
+                path: path.clone(),
+                was,
+            },
+            (None, None) => continue,
+        };
+        if served {
+            against.served.insert(path);
+        }
+        against.changes.push(change);
+    }
+    Ok(against)
+}
+
+/// The head of the virtual working copy `mounted` and its changes, as its daemon gives
+/// them.
+///
+/// # Errors
+///
+/// `no-daemon` if the daemon of the working copy does not run; the daemon's failures.
+async fn mounted_status<E: Env>(
+    context: &Context<E>,
+    mounted: &Mounted,
+) -> Result<(Option<ChangesetId>, Vec<WcChange>), Failure> {
     let location = Location::of_top(mounted.top.clone());
     let control = mounted::control(context.env(), &mounted.node).await?;
     let answer = control
@@ -257,7 +406,8 @@ async fn mounted_status<E: Env>(
 }
 
 /// Writes the patch of the virtual working copy `mounted` as `args` says, to `parts`: the
-/// old side of each file read from the server, the new side through the mount.
+/// old side of each file read from the server, the new side through the mount, but where
+/// the working copy holds what its head does, read from the server too.
 ///
 /// # Errors
 ///
@@ -268,7 +418,7 @@ async fn mounted_text<E: Env>(
     mounted: &Mounted,
     parts: &mut Parts<'_>,
 ) -> Result<(), Stop> {
-    let (_, changes) = mounted_status(args, context, mounted).await?;
+    let (head, changes) = mounted_status(context, mounted).await?;
     let location = Location::of_top(mounted.top.clone());
     let client = repo::client(context, &RepoUrl::parse(&mounted.url)?).await?;
     let env = context.env().clone();
@@ -279,18 +429,33 @@ async fn mounted_text<E: Env>(
         context: args.context.unwrap_or(urd_text::CONTEXT),
     };
     let mut warnings = Vec::new();
-    // A mount holds links as links.
-    let disk = (location.top.as_path(), cwd.as_path(), true);
-    let written = write_disk(
-        &env,
-        &client,
-        &location,
-        disk,
-        &changes,
-        &asked,
-        parts,
-        &mut warnings,
-    )
+    let written = async {
+        let changes = if args.from.is_none() && args.to.is_none() {
+            Against::files(changes)
+        } else {
+            match mounted_sides(&client, &location, args, head).await? {
+                Sides::Trees { from, to } => {
+                    let asked = &asked;
+                    return write_trees(&client, &location, from, to, asked, parts, &mut warnings)
+                        .await;
+                }
+                Sides::Disk { from } => against(&client, &location, from, head, changes).await?,
+            }
+        };
+        // A mount holds links as links.
+        let disk = (location.top.as_path(), cwd.as_path(), true);
+        write_disk(
+            &env,
+            &client,
+            &location,
+            disk,
+            (&changes.changes, &changes.served),
+            &asked,
+            parts,
+            &mut warnings,
+        )
+        .await
+    }
     .await;
     for warning in warnings {
         context.warn(warning);
@@ -322,12 +487,23 @@ pub async fn sides<A: RepoApi>(
     location: &Location,
     args: &DiffArgs,
 ) -> Result<Sides, Failure> {
+    sides_of(&mut Resolver::new(api, location), args).await
+}
+
+/// The sides that `args` names, read by `resolver`.
+///
+/// # Errors
+///
+/// As [`sides`].
+async fn sides_of<A: RepoApi>(
+    resolver: &mut Resolver<'_, A>,
+    args: &DiffArgs,
+) -> Result<Sides, Failure> {
     // Both texts are parsed before either is looked for.
     let from_text = args.from.as_deref();
     let to_text = args.to.as_deref();
     let from_revision = from_text.map(revision::revision).transpose()?;
     let to_revision = to_text.map(revision::revision).transpose()?;
-    let mut resolver = Resolver::new(api, location);
     let from = match (from_text, from_revision) {
         (Some(text), Some(revision)) => Some(resolver.resolve(text, &revision).await?),
         _ => resolver.head().await?,
@@ -424,7 +600,7 @@ pub async fn write<E: Env, A: RepoApi>(
                 api,
                 location,
                 disk,
-                &status.changes,
+                (&status.changes, &BTreeSet::new()),
                 asked,
                 parts,
                 warnings,
@@ -436,7 +612,8 @@ pub async fn write<E: Env, A: RepoApi>(
 
 /// Writes the patch of `changes`, the status of the files on disk, as `asked` says, to
 /// `parts`: the old side of each file read through `api`, the new side from the disk at
-/// `top`, links as links if the system makes them (`links`); for a call in `cwd`.
+/// `top`, links as links if the system makes them (`links`), but for the files of `served`,
+/// read through `api` too; for a call in `cwd`.
 ///
 /// # Errors
 ///
@@ -450,7 +627,7 @@ async fn write_disk<E: Env, A: RepoApi>(
     api: &A,
     location: &Location,
     (top, cwd, links): (&Path, &Path, bool),
-    changes: &[WcChange],
+    (changes, served): (&[WcChange], &BTreeSet<RepoPath>),
     asked: &Asked<'_>,
     parts: &mut Parts<'_>,
     warnings: &mut Vec<String>,
@@ -463,8 +640,14 @@ async fn write_disk<E: Env, A: RepoApi>(
             Some(was) => Some(content_at(api, location, &access, path, was.content).await?),
             None => None,
         };
+        let now_served = match change.now() {
+            Some(now) if served.contains(path) => {
+                Some(content_at(api, location, &access, path, now.content).await?)
+            }
+            _ => None,
+        };
         // A file the base holds in a region the user doesn't read.
-        if matches!(was, Some(None)) {
+        if matches!(was, Some(None)) || matches!(now_served, Some(None)) {
             let sealed = |state: &FileState| Sealed {
                 kind: state.kind,
                 size: state.size,
@@ -475,13 +658,14 @@ async fn write_disk<E: Env, A: RepoApi>(
             continue;
         }
         let was = was.flatten();
-        let now = match change.now() {
-            Some(now) => Some(
+        let now = match (change.now(), now_served) {
+            (_, Some(bytes)) => bytes,
+            (Some(now), None) => Some(
                 read_verified(env, top, path, now, links)
                     .await
                     .map_err(|error| read_failure(error, path, location, cwd, "diff"))?,
             ),
-            None => None,
+            (None, None) => None,
         };
         let was = change.was().zip(was.as_deref()).map(|(state, bytes)| Side {
             kind: state.kind,
