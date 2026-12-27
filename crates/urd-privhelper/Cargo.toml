@@ -1,0 +1,36 @@
+[package]
+name = "urd-privhelper"
+description = "The privileged helper: a small root service that mounts, binds and registers FUSE backing files for the calling user, with fixed verbs and checks; and its client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "urd-privhelper"
+path = "src/main.rs"
+
+# The helper runs on Linux only: elsewhere the library holds the protocol (and, on other
+# Unix systems, the client, which finds no helper), and the program says it can't run.
+# `rustix` makes the system calls: the new mount API, `openat2`, `statx`, descriptors
+# passed over the socket, the peer's credentials. Its only unsafe use here is the two
+# ioctls of `/dev/fuse` and the listening socket systemd hands over.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs", "mount", "net", "process"] }
+
+[dev-dependencies]
+# Property tests of the framing and of the paths the helper takes.
+proptest.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+# The tests against a real helper serve the FUSE mounts it makes, with passthrough.
+urd-fuse = { path = "../urd-fuse" }
+
+[lints]
+workspace = true

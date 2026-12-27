@@ -1,8 +1,9 @@
 # Coverage-guided fuzz targets for the decoders, the tree update and the tree comparison of
 # `urd-types`, the tree that `urd-derive` makes of changes, the merge of `urd-text`, the
 # merge by syntax trees of `urd-syntax`, the readers of git's objects in `urd-git`, the
-# import of a stream by `urd-import`, the parser of FUSE requests in `urd-fuse`, and the
-# parser of calls of NFS in `urd-nfs`, run with `cargo fuzz` (libFuzzer). See README.md.
+# import of a stream by `urd-import`, the parser of FUSE requests in `urd-fuse`, the parser
+# of calls of NFS in `urd-nfs`, and the parser of the privileged helper's requests in
+# `urd-privhelper`, run with `cargo fuzz` (libFuzzer). See README.md.
 #
 # This crate builds only with a nightly toolchain, so it is a workspace of its own (the empty
 # `[workspace]` table below): it never joins the stable build, the lints or `cargo deny` of
@@ -37,6 +38,7 @@ urd-git = { path = "../crates/urd-git" }
 urd-import = { path = "../crates/urd-import" }
 urd-meta = { path = "../crates/urd-meta" }
 urd-nfs = { path = "../crates/urd-nfs" }
+urd-privhelper = { path = "../crates/urd-privhelper" }
 urd-store = { path = "../crates/urd-store" }
 # A few languages of each family: the grammars are C, which the fuzzer doesn't instrument,
 # so more of them would add build time and little coverage of the merge.
@@ -227,6 +229,13 @@ bench = false
 [[bin]]
 name = "nfs_request"
 path = "fuzz_targets/nfs_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "privhelper_request"
+path = "fuzz_targets/privhelper_request.rs"
 test = false
 doc = false
 bench = false

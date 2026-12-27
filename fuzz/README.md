@@ -22,6 +22,11 @@ that a client sends over TCP, in `urd-nfs`: a call it takes hands over only what
 its record, within the bounds of the protocol, and one it refuses answers a reply with its
 xid.
 
+`privhelper_request` fuzzes the parser of the requests the privileged helper takes from
+its callers, as root, in `urd-privhelper` (and of its responses): a body it takes is
+exactly one message, encodes back to its bytes, and carries only paths the helper takes.
+Its seeds are message bodies, without the 4 bytes of a frame's length.
+
 This directory is a cargo workspace of its own, because it builds only with a nightly
 toolchain. The CI job in `.github/workflows/fuzz.yml` pins the nightly it uses.
 

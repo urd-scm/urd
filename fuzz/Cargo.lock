@@ -818,6 +818,7 @@ dependencies = [
  "urd-import",
  "urd-meta",
  "urd-nfs",
+ "urd-privhelper",
  "urd-store",
  "urd-syntax",
  "urd-text",
@@ -871,6 +872,13 @@ dependencies = [
  "urd-env",
  "urd-types",
  "urd-vfs",
+]
+
+[[package]]
+name = "urd-privhelper"
+version = "0.0.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]
