@@ -129,4 +129,7 @@ pub use request::{
 pub use source::{MemSource, Source};
 pub use status::{Change, FileInfo, Status, StatusSince};
 pub use store::{FILES_DIR, STATE_DIR, StateStore, StoreOverlay};
-pub use vfs::{COOKIE_DOT, COOKIE_DOTDOT, Invalidation, Lookups, Options, Vfs, cookie_of};
+pub use vfs::{
+    Access, COOKIE_DOT, COOKIE_DOTDOT, Caller, Invalidation, Lookups, Options, Owner, Vfs, access,
+    cookie_of,
+};
