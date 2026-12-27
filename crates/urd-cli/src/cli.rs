@@ -382,6 +382,10 @@ pub struct CloneArgs {
     /// at the head of `main`
     #[arg(long, value_name = "NAME", value_parser = workspace_name)]
     pub workspace: Option<WorkspaceName>,
+    /// How the daemon serves the virtual working copy: `fuse`, the default, or `nfs`
+    /// (NFS version 3 on the loopback, which mounting takes root for)
+    #[arg(long, value_name = "BACKEND", value_parser = ["fuse", "nfs"], conflicts_with = "materialized")]
+    pub backend: Option<String>,
 }
 
 /// The arguments of `urd status`.

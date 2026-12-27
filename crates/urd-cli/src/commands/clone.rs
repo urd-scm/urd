@@ -27,7 +27,8 @@
 //! the working copy again when it starts. Without a daemon it is `no-daemon`; elsewhere than
 //! Linux, a clone without `--materialized` is refused. A repository with no changeset yet
 //! is refused too (`virtual-working-copy`): nothing would be in it, and a commit can't be
-//! made in one yet.
+//! made in one yet. `--backend nfs` has the daemon serve it over NFS version 3 on the
+//! loopback rather than FUSE, which mounting takes root for.
 //!
 //! The answer is the document `urd.clone.v1`: the URL, the top of the working copy, the
 //! ref or the workspace it follows, the changeset it is at, the files written, and
@@ -334,6 +335,7 @@ async fn mount<E: Env>(args: &CloneArgs, context: &mut Context<E>) -> Result<Clo
             .collect(),
         regions: access.reads.iter().map(ToString::to_string).collect(),
         version,
+        backend: args.backend.clone().unwrap_or_default(),
         ..Default::default()
     };
     control.mount(request).await.map_err(|e| failed(&e))?;
