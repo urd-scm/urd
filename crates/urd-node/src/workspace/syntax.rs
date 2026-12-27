@@ -1,5 +1,27 @@
 //! The syntax-tree merge of the moves of the virtual working copies: step 4 of the ladder
-//! of `urd-text`, by `urd-syntax`.
+//! of `urd-text`, by `urd-syntax`, with every language it builds.
+
+use urd_syntax::Merged;
+
+/// Step 4 of the ladder: a file merged node by node, by the grammar of the language its
+/// path names, taken only if it leaves no conflict.
+///
+/// A file in a language `urd-syntax` does not know, one a grammar can't parse, one past its
+/// limits (larger than 4 MiB, or a merge that needs too much work: see
+/// [`urd_syntax::Limits`]), and one its merge leaves with conflicts, settle nothing here:
+/// the ladder goes on with the conflicts by lines. The move runs it outside its lock, as
+/// it does a formatter (see `urd_vfs::Merging`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SyntaxTrees;
+
+impl urd_text::SyntaxMerge for SyntaxTrees {
+    fn merge(&self, path: &str, base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+        match urd_syntax::merge_path(path, base, ours, theirs) {
+            Merged::Clean(merged) => Some(merged),
+            Merged::Conflicts(_) | Merged::NotHandled(_) => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

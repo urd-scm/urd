@@ -68,9 +68,12 @@
 //! changeset. Once the server took it, the working copy's base moves to its tree
 //! ([`Vfs::move_base`]), where the changes it recorded are changes no more. A move
 //! ([`Control::move_to`](crate::Control::move_to)), of a sync or a switch, moves the base to
-//! a changeset the command read on the server, merging the changes into it. One commit or
-//! move of a working copy at a time; after each, the kernel is told what it made stale, and
-//! its epoch raised.
+//! a changeset the command read on the server, merging the changes into it: its merges
+//! settle what conflicts they can by the ladder of `urd-text`, with the formatters the
+//! command allows, the merge by syntax trees of `urd-syntax` in every language it builds,
+//! and the resolutions learned from the commits of the repository's working copies. One
+//! commit or move of a working copy at a time; after each, the kernel is told what it made
+//! stale, and its epoch raised.
 //!
 //! Each names where it goes in the record first, durably: a daemon that
 //! stops before the end finishes it when it starts again, before it mounts the working
@@ -1403,19 +1406,20 @@ impl<E: Env> Workspaces<E> {
     }
 
     /// What the merges of a move of the working copy of `record` use: the commands
-    /// `allowed`, run in its folder, and the resolutions of its repository, if they open.
-    /// Without commands, as for a move no command line asked for, none runs, and none is
-    /// said to be refused; with commands, even none, a command not allowed is reported.
+    /// `allowed`, run in its folder, the merge by syntax trees, and the resolutions of its
+    /// repository, if they open. Without commands, as for a move no command line asked
+    /// for, none runs, and none is said to be refused; with commands, even none, a command
+    /// not allowed is reported.
     async fn merging(&self, record: &Record, allowed: Option<Allowed>) -> Merging {
         let commands = allowed
             .map(|allowed| Arc::new(allowed.in_dir(&record.top)) as Arc<dyn urd_text::Commands>);
         Merging {
             commands,
+            syntax: Some(Arc::new(syntax::SyntaxTrees)),
             resolutions: self
                 .resolutions_of(record)
                 .await
                 .map(|store| store as Arc<dyn urd_vfs::Resolutions>),
-            ..Merging::default()
         }
     }
 
@@ -1635,7 +1639,8 @@ impl<E: Env> Workspaces<E> {
     }
 
     /// Moves `vfs` to `target`, then its record, durably. Its merges run the commands
-    /// `allowed`, if given, and take and learn the resolutions of its repository.
+    /// `allowed`, if given, merge by syntax trees, and take and learn the resolutions of its
+    /// repository.
     async fn go(
         &self,
         record: &mut Record,
