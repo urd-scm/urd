@@ -510,5 +510,12 @@ fn binary_rule(files: Sides<'_>, rules: &PathRules<'_>) -> Result<Resolution, Te
 
 /// Step 3: the rule the repository declares for the path.
 fn file_rule(files: Sides<'_>, rules: &PathRules<'_>, resolution: &mut Resolution) {
-    let _ = (files, rules, resolution);
+    match rules.merge {
+        Some(MergeRule::Union) => union::run(resolution),
+        Some(MergeRule::Ours) => resolution.settle_all(Step::Ours, files.ours.to_vec()),
+        Some(MergeRule::Theirs) => resolution.settle_all(Step::Theirs, files.theirs.to_vec()),
+        Some(MergeRule::Regenerate(command)) => resolution.regenerate = Some(command.clone()),
+        // A binary path never reaches the line merge.
+        Some(MergeRule::Binary) | None => {}
+    }
 }
