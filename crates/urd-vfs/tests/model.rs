@@ -14,7 +14,9 @@
 //! on its own trees, the same line merge. The test also plays the kernel's caches: what it
 //! looked up, the attributes and contents it got and the listings it read since the last
 //! change it made; after a move, every one of them that changed must be named to
-//! invalidate, and none that didn't.
+//! invalidate, and none that didn't. A change the kernel made names nothing, but the inode
+//! of a file copied into the overlay while a handle was given the cache's file to pass reads
+//! through.
 //!
 //! A fixed run of cases is part of the normal tests; `URD_VFS_MODEL_CASES` runs more (and
 //! `URD_VFS_MODEL_OPS` makes each longer).
@@ -545,6 +547,8 @@ struct Harness {
     owners: BTreeMap<u64, u64>,
     /// The tokens taken: the core's, and the length of the model's journal then.
     tokens: Vec<(JournalToken, usize)>,
+    /// The inodes a handle was given the cache's file of, to pass reads through.
+    backed: BTreeSet<u64>,
     log: Vec<String>,
 }
 
@@ -665,6 +669,9 @@ impl Harness {
     async fn run(&mut self, op: &Op) {
         self.log.push(format!("{op:?}"));
         self.run_op(op).await;
+        if !matches!(op, Op::Move(_)) {
+            self.check_copies(op);
+        }
         let changes = match op {
             Op::Open {
                 write, truncate, ..
@@ -725,6 +732,7 @@ impl Harness {
                             write: true,
                             append: false,
                         };
+                        self.note_backing(entry.attr.ino, &opened);
                         self.handles.push((entry.attr.ino, opened.fh, handle));
                     }
                     (core, model) => same(
@@ -767,6 +775,7 @@ impl Harness {
                         write: *write,
                         append: *append,
                     };
+                    self.note_backing(ino, &opened);
                     self.handles.push((ino, opened.fh, handle));
                 }
             }
@@ -1067,12 +1076,38 @@ impl Harness {
                 self.vfs = Some(self.place.open().await);
                 self.handles.clear();
                 self.lookups.clear();
+                self.backed.clear();
                 // The model's handles are gone with the core's: their files too, if unlinked.
             }
             Op::Move(target) => {
                 let target = target % self.targets.len();
                 self.move_to(target).await;
             }
+        }
+    }
+
+    /// Notes the inode `ino` if `opened` gave the cache's file to pass reads through.
+    fn note_backing(&mut self, ino: u64, opened: &urd_vfs::Opened) {
+        if opened.keep_cache && opened.backing.is_some() {
+            self.backed.insert(ino);
+        }
+    }
+
+    /// Checks what the core named after `op`, a change the kernel made or none: at most
+    /// the inode of a file the op copied into the overlay, while a handle could pass reads
+    /// through the cache's file.
+    fn check_copies(&self, op: &Op) {
+        let copies = matches!(
+            op,
+            Op::Create { .. } | Op::Open { .. } | Op::Write { .. } | Op::Truncate { .. }
+        );
+        for invalidation in self.vfs().take_invalidations() {
+            assert!(
+                copies
+                    && matches!(invalidation, Invalidation::Inode { ino } if self.backed.contains(&ino)),
+                "{invalidation:?} is named, and no move or copy made it stale, after:\n{}",
+                self.log.join("\n")
+            );
         }
     }
 
@@ -2227,6 +2262,7 @@ fn check(
             known: BTreeMap::new(),
             owners: BTreeMap::new(),
             tokens: Vec::new(),
+            backed: BTreeSet::new(),
             log: vec![
                 format!("base: {base:?}"),
                 format!(

@@ -60,7 +60,8 @@ impl Default for Options {
 /// backend sends the notification of its protocol for each.
 ///
 /// A change made through [`RequestFs`](crate::RequestFs) gives none: the kernel made it, and
-/// knows. A change it didn't make does (word that a path changed behind the core, and later
+/// knows; but for the copy into the overlay of a file a handle was given the content cache's
+/// file of, to pass reads through, which names its inode. A change it didn't make does (word that a path changed behind the core, and later
 /// a move of the base): an entry for each name that appeared, went or now names another
 /// inode, and an inode for each inode in memory whose attributes or content changed. An
 /// increment of the kernel's epoch alone is not enough: it leaves the pages of an inode
