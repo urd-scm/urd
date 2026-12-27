@@ -281,7 +281,7 @@ fn responses(stream: &UnixStream) -> Vec<Response> {
         out.push(Response::decode(&rest[4..4 + n]).unwrap());
         rest = &rest[4 + n..];
     }
-    assert!(rest.is_empty());
+    assert_eq!(rest, [0u8; 0]);
     out
 }
 
@@ -388,18 +388,18 @@ fn connections_per_user_are_limited() {
     assert_eq!(refusal(second.unmount(Path::new("/proc"))), Refusal::Limit);
     drop(first);
     // Once it ends, another is served (the count drops when its thread ends).
-    let mut served = false;
+    let mut answered = false;
     for _ in 0..100 {
         let (third, third_theirs) = UnixStream::pair().unwrap();
         server.spawn(third_theirs);
         let mut third = Client::from_stream(third);
         if refusal(third.unmount(Path::new("/proc"))) == Refusal::NotHelperMount {
-            served = true;
+            answered = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(served);
+    assert!(answered);
 }
 
 #[test]

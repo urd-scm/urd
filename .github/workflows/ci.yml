@@ -101,6 +101,60 @@ jobs:
         env:
           URD_NFS_MOUNT_TESTS: required
 
+  # The privileged helper as it runs: installed with its systemd units, run as root by
+  # systemd, asked by its tests as a member of the group `urd`. The tests mount FUSE and NFS
+  # through it, bind into its mounts, register a backing file, restart it, and check what
+  # another member and root are refused.
+  privhelper:
+    name: privileged helper (linux, root)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # unfs3: an NFS server a user can run, for the test that mounts NFS through the helper.
+      - name: Install unfs3
+        run: sudo apt-get update && sudo apt-get install -y unfs3
+      - name: Build the helper and its tests
+        run: |
+          cargo build -p urd-privhelper --bin urd-privhelper
+          cargo test -p urd-privhelper --test root --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "root" and .executable != null) | .executable' \
+            > root-tests
+          test -s root-tests
+      - name: Install the helper, its units and its group
+        run: |
+          uname -r
+          sudo groupadd --system urd
+          sudo usermod -aG urd "$USER"
+          sudo useradd --system --gid urd --no-create-home --shell /usr/sbin/nologin urdother
+          sudo install -m 0755 target/debug/urd-privhelper /usr/local/bin/urd-privhelper
+          sudo install -m 0644 contrib/privhelper/systemd/urd-privhelper.socket \
+            contrib/privhelper/systemd/urd-privhelper.service /etc/systemd/system/
+          sudo systemctl daemon-reload
+          sudo systemctl start urd-privhelper.socket
+          ls -l /run/urd-privhelper.sock
+      # The tests run from a place every user can reach, as this user with the group `urd`
+      # added (setpriv reads the groups again); they run themselves as `urdother` and as
+      # root through `sudo -n`.
+      - name: Test the helper as root
+        run: |
+          mkdir -p -m 0755 /tmp/urd-privhelper-tests/work
+          install -m 0755 "$(cat root-tests)" /tmp/urd-privhelper-tests/root
+          sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env PATH="$PATH" HOME="$HOME" \
+              URD_PRIVHELPER_TESTS=required \
+              URD_PRIVHELPER_TEST_DIR=/tmp/urd-privhelper-tests/work \
+              URD_PRIVHELPER_OTHER_USER=urdother \
+              URD_PRIVHELPER_RESTART="sudo -n systemctl restart urd-privhelper.service" \
+              URD_PRIVHELPER_UNFSD="$(command -v unfsd || echo /usr/sbin/unfsd)" \
+            /tmp/urd-privhelper-tests/root --test-threads=1 --nocapture
+      - name: The helper's log
+        if: always()
+        run: |
+          sudo journalctl -u urd-privhelper.socket -u urd-privhelper.service --no-pager || true
+          sudo cat /run/urd-privhelper/mounts || true
+
   msrv:
     name: msrv (1.99)
     runs-on: ubuntu-latest

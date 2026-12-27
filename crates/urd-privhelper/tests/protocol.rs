@@ -1,6 +1,11 @@
 //! The protocol: the bytes of each message, round trips of every message (properties),
 //! and the refusal of every body that is not exactly one message.
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "tests and their helpers, which may panic on a failure"
+)]
+
 use proptest::prelude::*;
 use urd_privhelper::protocol::{
     CheckedPath, DecodeError, MAX_FRAME, MAX_PATH, MAX_TEXT, PathError, Refusal, Request, Response,
@@ -191,7 +196,7 @@ fn refusal_codes_are_stable_and_distinct() {
     for (i, r) in Refusal::ALL.iter().enumerate() {
         assert_eq!(usize::from(r.code()), i + 1);
         assert_eq!(Refusal::from_code(r.code()), Some(*r));
-        assert!(!r.name().is_empty());
+        assert_ne!(r.name(), "");
     }
     assert_eq!(Refusal::from_code(0), None);
     assert_eq!(Refusal::from_code(20), None);

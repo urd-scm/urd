@@ -84,8 +84,27 @@ impl CheckedPath {
     ///
     /// Why it isn't one.
     pub fn new(bytes: &[u8]) -> Result<CheckedPath, PathError> {
-        let _ = bytes;
-        todo!()
+        let Some(rest) = bytes.strip_prefix(b"/") else {
+            return Err(PathError::Relative);
+        };
+        if rest.is_empty() {
+            return Err(PathError::Root);
+        }
+        if bytes.len() > MAX_PATH {
+            return Err(PathError::TooLong);
+        }
+        if bytes.contains(&0) {
+            return Err(PathError::Nul);
+        }
+        for component in rest.split(|&b| b == b'/') {
+            if component.is_empty() {
+                return Err(PathError::Empty);
+            }
+            if component == b"." || component == b".." {
+                return Err(PathError::Dot);
+            }
+        }
+        Ok(CheckedPath(bytes.to_vec()))
     }
 
     /// The path's bytes.
@@ -95,19 +114,21 @@ impl CheckedPath {
 
     /// The path without its leading `/`, as `openat2` takes it beneath `/`.
     pub fn relative(&self) -> &[u8] {
-        todo!()
+        self.0.get(1..).unwrap_or_default()
     }
 
     /// The path's components.
     pub fn components(&self) -> impl Iterator<Item = &[u8]> {
-        self.0[1..].split(|&b| b == b'/')
+        self.relative().split(|&b| b == b'/')
     }
 
     /// Whether `prefix` (absolute, without trailing `/`) is this path or one of its
     /// folders, component by component: `/etc` is a prefix of `/etc/x`, not of `/etcx`.
     pub fn is_under(&self, prefix: &[u8]) -> bool {
-        let _ = prefix;
-        todo!()
+        match self.0.strip_prefix(prefix) {
+            Some(rest) => rest.is_empty() || rest.first() == Some(&b'/'),
+            None => false,
+        }
     }
 
     /// The path, as the system takes it.
@@ -242,7 +263,22 @@ impl Request {
 
     /// The request's body.
     pub fn encode(&self) -> Vec<u8> {
-        todo!()
+        let mut w = Writer::new(self.verb().tag());
+        match self {
+            Request::MountFuse { mountpoint } => w.path(mountpoint),
+            Request::BackingOpen { handle } => w.u32(*handle),
+            Request::BackingClose { handle, id } => {
+                w.u32(*handle);
+                w.u32(*id);
+            }
+            Request::Bind { source } => w.path(source),
+            Request::MountNfs { port, mountpoint } => {
+                w.u16(*port);
+                w.path(mountpoint);
+            }
+            Request::Unmount => {}
+        }
+        w.0
     }
 
     /// Reads a request from a whole body.
@@ -251,8 +287,26 @@ impl Request {
     ///
     /// Why the body is not exactly one request of this version.
     pub fn decode(body: &[u8]) -> Result<Request, DecodeError> {
-        let _ = body;
-        todo!()
+        let (tag, mut r) = Reader::new(body)?;
+        let request = match tag {
+            1 => Request::MountFuse {
+                mountpoint: r.path()?,
+            },
+            2 => Request::BackingOpen { handle: r.u32()? },
+            3 => Request::BackingClose {
+                handle: r.u32()?,
+                id: r.u32()?,
+            },
+            4 => Request::Bind { source: r.path()? },
+            5 => Request::MountNfs {
+                port: r.u16()?,
+                mountpoint: r.path()?,
+            },
+            6 => Request::Unmount,
+            other => return Err(DecodeError::Tag(other)),
+        };
+        r.end()?;
+        Ok(request)
     }
 }
 
@@ -326,14 +380,14 @@ impl Refusal {
 
     /// The refusal's code in a body, from 1.
     pub fn code(self) -> u16 {
-        let _ = self;
-        todo!()
+        let index = Refusal::ALL.iter().position(|r| *r == self).unwrap_or(0);
+        u16::try_from(index + 1).unwrap_or(u16::MAX)
     }
 
     /// The refusal with code `code`.
     pub fn from_code(code: u16) -> Option<Refusal> {
-        let _ = code;
-        todo!()
+        let index = usize::from(code).checked_sub(1)?;
+        Refusal::ALL.get(index).copied()
     }
 
     /// The refusal's name, as the log writes it.
@@ -415,7 +469,31 @@ impl Response {
 
     /// The response's body. A text longer than [`MAX_TEXT`] is cut.
     pub fn encode(&self) -> Vec<u8> {
-        todo!()
+        let tag = match self {
+            Response::Mounted { .. } => 0,
+            Response::BackingOpened { .. } => 1,
+            Response::Done => 2,
+            Response::Refused { .. } => 3,
+            Response::Unsupported { .. } => 4,
+            Response::Failed { .. } => 5,
+            Response::Malformed { .. } => 6,
+        };
+        let mut w = Writer::new(tag);
+        match self {
+            Response::Mounted { handle } => w.u32(*handle),
+            Response::BackingOpened { id } => w.u32(*id),
+            Response::Done => {}
+            Response::Refused { reason, detail } => {
+                w.u16(reason.code());
+                w.text(detail);
+            }
+            Response::Unsupported { detail } | Response::Malformed { detail } => w.text(detail),
+            Response::Failed { errno, detail } => {
+                w.0.extend_from_slice(&errno.to_le_bytes());
+                w.text(detail);
+            }
+        }
+        w.0
     }
 
     /// Reads a response from a whole body.
@@ -424,8 +502,29 @@ impl Response {
     ///
     /// Why the body is not exactly one response of this version.
     pub fn decode(body: &[u8]) -> Result<Response, DecodeError> {
-        let _ = body;
-        todo!()
+        let (tag, mut r) = Reader::new(body)?;
+        let response = match tag {
+            0 => Response::Mounted { handle: r.u32()? },
+            1 => Response::BackingOpened { id: r.u32()? },
+            2 => Response::Done,
+            3 => {
+                let code = r.u16()?;
+                let reason = Refusal::from_code(code).ok_or(DecodeError::Refusal(code))?;
+                Response::Refused {
+                    reason,
+                    detail: r.text()?,
+                }
+            }
+            4 => Response::Unsupported { detail: r.text()? },
+            5 => Response::Failed {
+                errno: i32::from_le_bytes(r.array()?),
+                detail: r.text()?,
+            },
+            6 => Response::Malformed { detail: r.text()? },
+            other => return Err(DecodeError::Tag(other)),
+        };
+        r.end()?;
+        Ok(response)
     }
 }
 
@@ -469,14 +568,14 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// The frame of `body`: its length, then itself.
-///
-/// # Panics
-///
-/// Never for a body this module encoded, which is at most [`MAX_FRAME`] bytes.
+/// The frame of `body`: its length, then itself. (A body this module encodes is at most
+/// [`MAX_FRAME`] bytes.)
 pub fn frame(body: &[u8]) -> Vec<u8> {
-    let _ = body;
-    todo!()
+    let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(body);
+    out
 }
 
 /// The length of the body that follows the frame's first 4 bytes `header`.
@@ -485,6 +584,108 @@ pub fn frame(body: &[u8]) -> Vec<u8> {
 ///
 /// [`DecodeError::Length`] if it is under 2 or over [`MAX_FRAME`].
 pub fn body_len(header: [u8; 4]) -> Result<usize, DecodeError> {
-    let _ = header;
-    todo!()
+    let n = u32::from_le_bytes(header);
+    match usize::try_from(n) {
+        Ok(len) if (2..=MAX_FRAME).contains(&len) => Ok(len),
+        _ => Err(DecodeError::Length(n)),
+    }
+}
+
+/// A body being written: its version and tag, then its fields.
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn new(tag: u8) -> Writer {
+        Writer(vec![VERSION, tag])
+    }
+
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// A path, at most [`MAX_PATH`] bytes by construction.
+    fn path(&mut self, path: &CheckedPath) {
+        self.bytes(path.as_bytes());
+    }
+
+    /// A text, cut to [`MAX_TEXT`] bytes at a character boundary.
+    fn text(&mut self, text: &str) {
+        let mut end = text.len().min(MAX_TEXT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.bytes(text.get(..end).unwrap_or_default().as_bytes());
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+        self.u16(len);
+        self.0
+            .extend_from_slice(bytes.get(..usize::from(len)).unwrap_or(bytes));
+    }
+}
+
+/// A body being read: its fields, after its version and tag.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    /// The tag of `body`, and a reader of its fields; refuses another version.
+    fn new(body: &'a [u8]) -> Result<(u8, Reader<'a>), DecodeError> {
+        match body {
+            [VERSION, tag, rest @ ..] => Ok((*tag, Reader(rest))),
+            [version, _, ..] => Err(DecodeError::Version(*version)),
+            _ => Err(DecodeError::Short),
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        if self.0.len() < n {
+            return Err(DecodeError::Short);
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        self.take(N)?.try_into().map_err(|_| DecodeError::Short)
+    }
+
+    fn u16(&mut self) -> Result<u16, DecodeError> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], DecodeError> {
+        let len = self.u16()?;
+        self.take(usize::from(len))
+    }
+
+    fn path(&mut self) -> Result<CheckedPath, DecodeError> {
+        CheckedPath::new(self.bytes()?).map_err(DecodeError::Path)
+    }
+
+    fn text(&mut self) -> Result<String, DecodeError> {
+        let bytes = self.bytes()?;
+        if bytes.len() > MAX_TEXT {
+            return Err(DecodeError::Text);
+        }
+        String::from_utf8(bytes.to_vec()).map_err(|_| DecodeError::Text)
+    }
+
+    /// Checks nothing is left.
+    fn end(&self) -> Result<(), DecodeError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(DecodeError::Trailing)
+        }
+    }
 }

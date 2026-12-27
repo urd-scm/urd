@@ -428,7 +428,7 @@ fn child() {
     let action = action.into_string().unwrap();
     let mut c = Client::connect_to(&socket()).unwrap();
     let outcome = if let Some(path) = action.strip_prefix("unmount:") {
-        c.unmount(Path::new(path)).map(|()| ())
+        c.unmount(Path::new(path))
     } else if let Some(path) = action.strip_prefix("mount:") {
         c.mount_fuse(Path::new(path)).map(|_| ())
     } else {
@@ -451,24 +451,21 @@ fn links_root_and_other_users_are_refused() {
     assert_eq!(refusal(c.mount_fuse(&dir.join("link"))), Refusal::Link);
     let served = &mut mount_and_serve(&mut c, &dir.join("mnt"));
     let mnt = served.mnt.display().to_string();
-    match std::env::var("URD_PRIVHELPER_OTHER_USER") {
-        Ok(other) => {
-            assert_eq!(
-                as_user(Some(&other), &format!("unmount:{mnt}")),
-                "not-your-mount"
-            );
-            assert!(mount_at(&served.mnt).is_some());
-            let theirs = dir.join("theirs");
-            fs::create_dir(&theirs).unwrap();
-            assert_eq!(
-                as_user(None, &format!("mount:{}", theirs.display())),
-                "root-caller"
-            );
-        }
-        Err(_) => {
-            assert!(!required(), "URD_PRIVHELPER_OTHER_USER is required");
-            eprintln!("other users skipped: URD_PRIVHELPER_OTHER_USER is not set");
-        }
+    if let Ok(other) = std::env::var("URD_PRIVHELPER_OTHER_USER") {
+        assert_eq!(
+            as_user(Some(&other), &format!("unmount:{mnt}")),
+            "not-your-mount"
+        );
+        assert!(mount_at(&served.mnt).is_some());
+        let theirs = dir.join("theirs");
+        fs::create_dir(&theirs).unwrap();
+        assert_eq!(
+            as_user(None, &format!("mount:{}", theirs.display())),
+            "root-caller"
+        );
+    } else {
+        assert!(!required(), "URD_PRIVHELPER_OTHER_USER is required");
+        eprintln!("other users skipped: URD_PRIVHELPER_OTHER_USER is not set");
     }
     unmount(&mut c, served);
 }
@@ -510,7 +507,7 @@ fn nfs_mounts_of_the_user_s_server() {
     let mnt = dir.join("mnt");
     fs::create_dir(&mnt).unwrap();
     // Privileged ports and ports nothing listens on are refused before anything.
-    assert_eq!(refusal(c.mount_nfs(2049, &mnt)), Refusal::Port);
+    assert_eq!(refusal(c.mount_nfs(111, &mnt)), Refusal::Port);
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = free.local_addr().unwrap().port();
     drop(free);

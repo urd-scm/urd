@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::mountinfo::MountEntry;
 use crate::protocol::{CheckedPath, Refusal};
-use crate::state::{Kind, Record};
+use crate::state::{self, Kind, Record};
 
 /// An error number of the system (`errno`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -117,13 +117,22 @@ pub trait System: Send + Sync {
     /// A descriptor: an open file of the helper on the real system.
     type Fd: Send;
 
-    /// Opens the folder at `path`, walked from `/` without following any symbolic link
-    /// (`ELOOP` if a component is one), as an `O_PATH` descriptor.
+    /// Opens `/`, as an `O_PATH` descriptor.
     ///
     /// # Errors
     ///
     /// The system's.
-    fn open_folder(&self, path: &CheckedPath) -> Result<Self::Fd, Errno>;
+    fn open_root(&self) -> Result<Self::Fd, Errno>;
+
+    /// Opens `name`, one component, in the folder `dir`, as an `O_PATH` descriptor,
+    /// without following it if it is a symbolic link (`ELOOP`); `ENOTDIR` if `dir` is not
+    /// a folder (and maybe if `name` isn't: the walk checks the last one's type). A mount
+    /// on it is crossed: the descriptor is its root. No automount is triggered.
+    ///
+    /// # Errors
+    ///
+    /// The system's.
+    fn open_child(&self, dir: &Self::Fd, name: &[u8]) -> Result<Self::Fd, Errno>;
 
     /// Where `fd` lies, without asking its filesystem anything.
     ///
@@ -271,8 +280,9 @@ pub const NFS_TYPE: &str = "nfs";
 
 /// Whether `path` lies under a [`FORBIDDEN`] place.
 pub fn is_forbidden(path: &CheckedPath) -> bool {
-    let _ = path;
-    todo!()
+    FORBIDDEN
+        .iter()
+        .any(|place| path.is_under(place.as_bytes()))
 }
 
 /// The limits of the helper.
@@ -324,7 +334,6 @@ impl Answer {
 /// registered through it.
 struct Handle<Fd> {
     device: Fd,
-    mnt_id: u64,
     ids: BTreeSet<u32>,
 }
 
@@ -358,12 +367,22 @@ impl<Fd> Connection<Fd> {
     }
 }
 
-/// The mounts the helper made, and those under way.
+/// The mounts the helper made, and the FUSE and NFS mounts under way.
 #[derive(Default)]
 struct Table {
     records: Vec<Record>,
-    /// Mounts (FUSE and NFS) being made, by user, counted against the limit.
+    /// FUSE and NFS mounts being made, by user, counted against the limit: their mount
+    /// call runs without the table's lock (an NFS mount waits on its server).
     pending: BTreeMap<u32, usize>,
+}
+
+/// Where a new mount must have landed.
+#[derive(Clone, Copy)]
+enum Landing<'a> {
+    /// At this mount point.
+    At(&'a CheckedPath),
+    /// Directly inside the mount with this id.
+    In(u64),
 }
 
 /// The helper: the checks, over a system.
@@ -371,6 +390,44 @@ pub struct Helper<S: System> {
     sys: S,
     limits: Limits,
     table: Mutex<Table>,
+    /// What the log should say that no request's answer does (a state file ignored or not
+    /// saved, a mount that couldn't be undone).
+    notes: Mutex<Vec<String>>,
+}
+
+fn refuse(reason: Refusal, detail: impl Into<String>) -> Answer {
+    Answer::Refused(reason, detail.into())
+}
+
+/// The answer to a system call that failed while doing `what`.
+fn failed(e: Errno, what: &str) -> Answer {
+    if e == Errno::NOSYS {
+        Answer::Unsupported(format!(
+            "{what}: the kernel lacks a call the helper needs (it needs Linux 5.8 or later)"
+        ))
+    } else {
+        Answer::Failed(e, what.to_owned())
+    }
+}
+
+/// The type of the filesystem `ident` lies on, by the table `mounts`; refuses one that is
+/// not local, or a mount the table doesn't show.
+fn check_local(
+    mounts: &[MountEntry],
+    ident: &Ident,
+    what: &dyn fmt::Display,
+) -> Result<(), Answer> {
+    match mounts.iter().find(|m| m.mnt_id == ident.mnt_id) {
+        Some(m) if LOCAL_FILESYSTEMS.contains(&m.fstype.as_str()) => Ok(()),
+        Some(m) => Err(refuse(
+            Refusal::FileSystem,
+            format!("{what} is on {}, not on a local filesystem", m.fstype),
+        )),
+        None => Err(refuse(
+            Refusal::FileSystem,
+            format!("{what} is on a mount the kernel's table doesn't show"),
+        )),
+    }
 }
 
 impl<S: System> Helper<S> {
@@ -378,8 +435,29 @@ impl<S: System> Helper<S> {
     /// (an unreadable or malformed one is ignored: the helper then refuses to unmount what
     /// it made before, rather than guess).
     pub fn new(sys: S, limits: Limits) -> Helper<S> {
-        let _ = (sys, limits);
-        todo!()
+        let mut notes = Vec::new();
+        let records = match sys.load_state() {
+            Ok(Some(bytes)) => state::decode(&bytes).unwrap_or_else(|e| {
+                notes.push(format!("the state file is ignored: {e}"));
+                Vec::new()
+            }),
+            Ok(None) => Vec::new(),
+            Err(e) => {
+                notes.push(format!(
+                    "the state file is ignored: it can't be read ({e:?})"
+                ));
+                Vec::new()
+            }
+        };
+        Helper {
+            sys,
+            limits,
+            table: Mutex::new(Table {
+                records,
+                pending: BTreeMap::new(),
+            }),
+            notes: Mutex::new(notes),
+        }
     }
 
     /// The system.
@@ -392,8 +470,44 @@ impl<S: System> Helper<S> {
         self.table().records.clone()
     }
 
+    /// Takes what the log should say that no answer does.
+    pub fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn note(&self, note: String) {
+        self.notes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(note);
+    }
+
     fn table(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The table, locked, with the records whose mount is gone forgotten; and the kernel's
+    /// table of mounts, read under the lock (so that no mount recorded meanwhile is
+    /// missing from it).
+    fn pruned(&self) -> Result<(MutexGuard<'_, Table>, Vec<MountEntry>), Answer> {
+        let mut table = self.table();
+        let mounts = self
+            .sys
+            .mounts()
+            .map_err(|e| failed(e, "reading the mount table"))?;
+        let before = table.records.len();
+        table.records.retain(|r| r.is_live(&mounts));
+        if table.records.len() != before {
+            self.save(&table);
+        }
+        Ok((table, mounts))
+    }
+
+    /// Writes the records to the state file.
+    fn save(&self, table: &Table) {
+        if let Err(e) = self.sys.save_state(&state::encode(&table.records)) {
+            self.note(format!("the state file can't be written ({e:?}): a restarted helper won't know the mounts made since"));
+        }
     }
 
     /// Starts a connection for `caller`.
@@ -402,8 +516,220 @@ impl<S: System> Helper<S> {
     ///
     /// [`Refusal::RootCaller`] for root.
     pub fn connect(&self, caller: Caller) -> Result<Connection<S::Fd>, Answer> {
-        let _ = caller;
-        todo!()
+        if caller.uid == 0 {
+            return Err(refuse(
+                Refusal::RootCaller,
+                "the caller is root, for whom the helper does nothing",
+            ));
+        }
+        Ok(Connection {
+            caller,
+            handles: BTreeMap::new(),
+            next_handle: 1,
+            backing: 0,
+        })
+    }
+
+    /// Walks `path` from `/`, one component at a time, never following a link, and never
+    /// looking a name up in a folder that is not on a local filesystem (so that no FUSE or
+    /// NFS server is ever asked anything); gives the last folder and where it lies. The
+    /// last folder's own filesystem is left to the caller to check.
+    fn walk(&self, path: &CheckedPath) -> Result<(S::Fd, Ident, Vec<MountEntry>), Answer> {
+        if is_forbidden(path) {
+            return Err(refuse(
+                Refusal::Forbidden,
+                format!("{path} lies under a place of the system's"),
+            ));
+        }
+        let mounts = self
+            .sys
+            .mounts()
+            .map_err(|e| failed(e, "reading the mount table"))?;
+        let mut dir = self.sys.open_root().map_err(|e| failed(e, "opening /"))?;
+        let mut ident = self
+            .sys
+            .identify(&dir)
+            .map_err(|e| failed(e, "identifying /"))?;
+        let mut walked = Vec::new();
+        for name in path.components() {
+            check_local(&mounts, &ident, &Shown(&walked, "/"))?;
+            walked.push(b'/');
+            walked.extend_from_slice(name);
+            dir = self.sys.open_child(&dir, name).map_err(|e| match e {
+                Errno::LOOP | Errno::XDEV => refuse(
+                    Refusal::Link,
+                    format!("{} is a symbolic link", Shown(&walked, "")),
+                ),
+                Errno::NOTDIR => refuse(
+                    Refusal::NotDirectory,
+                    format!("{} is not a folder", Shown(&walked, "")),
+                ),
+                e => failed(e, &format!("opening {}", Shown(&walked, ""))),
+            })?;
+            ident = self
+                .sys
+                .identify(&dir)
+                .map_err(|e| failed(e, &format!("identifying {}", Shown(&walked, ""))))?;
+        }
+        Ok((dir, ident, mounts))
+    }
+
+    /// Opens the folder `path` and checks the caller owns it, on a local filesystem; for a
+    /// mount point, also that nothing is mounted on it and it is empty.
+    fn open_owned_folder(
+        &self,
+        caller: Caller,
+        path: &CheckedPath,
+        mount_point: bool,
+    ) -> Result<S::Fd, Answer> {
+        let (fd, ident, mounts) = self.walk(path)?;
+        if mount_point && ident.mount_root {
+            return Err(refuse(
+                Refusal::MountRoot,
+                format!("something is mounted on {path} already"),
+            ));
+        }
+        check_local(&mounts, &ident, path)?;
+        let stat = self
+            .sys
+            .stat(&fd)
+            .map_err(|e| failed(e, &format!("reading what {path} is")))?;
+        if stat.kind != FileType::Dir {
+            return Err(refuse(
+                Refusal::NotDirectory,
+                format!("{path} is not a folder"),
+            ));
+        }
+        if stat.uid != caller.uid {
+            return Err(refuse(
+                Refusal::NotOwner,
+                format!(
+                    "{path} belongs to uid {}, not to uid {}",
+                    stat.uid, caller.uid
+                ),
+            ));
+        }
+        if mount_point
+            && !self
+                .sys
+                .is_empty(&fd)
+                .map_err(|e| failed(e, &format!("listing {path}")))?
+        {
+            return Err(refuse(Refusal::NotEmpty, format!("{path} is not empty")));
+        }
+        Ok(fd)
+    }
+
+    /// Counts a FUSE or NFS mount of `uid` as under way, if the user's limit allows.
+    fn reserve(&self, uid: u32) -> Result<(), Answer> {
+        let (mut table, _) = self.pruned()?;
+        let made = table
+            .records
+            .iter()
+            .filter(|r| r.uid == uid && r.kind != Kind::Bind)
+            .count();
+        let pending = table.pending.get(&uid).copied().unwrap_or(0);
+        if made + pending >= self.limits.mounts_per_user {
+            return Err(refuse(
+                Refusal::Limit,
+                format!(
+                    "uid {uid} has {} mounts of the helper's, the most it may",
+                    made + pending
+                ),
+            ));
+        }
+        *table.pending.entry(uid).or_default() += 1;
+        Ok(())
+    }
+
+    /// Ends a mount under way of `uid`, recording it if it was made.
+    fn settle(&self, uid: u32, record: Option<Record>) {
+        let mut table = self.table();
+        if let Some(n) = table.pending.get_mut(&uid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                table.pending.remove(&uid);
+            }
+        }
+        if let Some(record) = record {
+            table.records.push(record);
+            self.save(&table);
+        }
+    }
+
+    /// Checks the new mount whose root is `root` landed as `landing` says, and gives its
+    /// record; detaches it and refuses otherwise.
+    fn landed(
+        &self,
+        root: &S::Fd,
+        uid: u32,
+        kind: Kind,
+        landing: Landing<'_>,
+    ) -> Result<Record, Answer> {
+        let entry = self.sys.identify(root).ok().and_then(|ident| {
+            let mounts = self.sys.mounts().ok()?;
+            mounts
+                .into_iter()
+                .find(|m| m.mnt_id == ident.mnt_id && m.dev == ident.dev)
+        });
+        let entry = match (entry, landing) {
+            (Some(e), Landing::At(path)) if e.mount_point == path.as_bytes() => e,
+            (Some(e), Landing::In(parent)) if e.parent == parent => e,
+            (entry, _) => {
+                let place = entry.map_or_else(
+                    || "nowhere the kernel's table shows".to_owned(),
+                    |e| format!("at {}", Shown(&e.mount_point, "")),
+                );
+                if let Err(e) = self.sys.detach(root) {
+                    self.note(format!(
+                        "a {} mount of uid {uid} landed {place} and couldn't be undone ({e:?})",
+                        kind.name()
+                    ));
+                }
+                return Err(refuse(
+                    Refusal::Moved,
+                    format!("the mount landed {place}, not where it was asked: it was undone"),
+                ));
+            }
+        };
+        Ok(Record {
+            uid,
+            kind,
+            mnt_id: entry.mnt_id,
+            parent: entry.parent,
+            dev: entry.dev,
+            fstype: entry.fstype,
+            mount_point: entry.mount_point,
+        })
+    }
+
+    /// The record of the helper's mount `ident` lies in (its root, or a folder inside it),
+    /// which must be the caller's and of one of `kinds`.
+    fn caller_s_mount<'t>(
+        table: &'t Table,
+        caller: Caller,
+        ident: &Ident,
+        kinds: &[Kind],
+    ) -> Result<&'t Record, Answer> {
+        let record = table
+            .records
+            .iter()
+            .find(|r| r.mnt_id == ident.mnt_id && r.dev == ident.dev && kinds.contains(&r.kind));
+        match record {
+            Some(r) if r.uid == caller.uid => Ok(r),
+            Some(r) => Err(refuse(
+                Refusal::NotYourMount,
+                format!(
+                    "the mount at {} is one the helper made for uid {}",
+                    Shown(&r.mount_point, ""),
+                    r.uid
+                ),
+            )),
+            None => Err(refuse(
+                Refusal::NotHelperMount,
+                "the mount is not one the helper made (or it is gone)",
+            )),
+        }
     }
 
     /// `mount-fuse`: mounts FUSE at `mountpoint` for the caller; gives the handle and the
@@ -418,8 +744,41 @@ impl<S: System> Helper<S> {
         conn: &'c mut Connection<S::Fd>,
         mountpoint: &CheckedPath,
     ) -> Result<(u32, &'c S::Fd), Answer> {
-        let _ = (conn, mountpoint);
-        todo!()
+        let caller = conn.caller;
+        let at = self.open_owned_folder(caller, mountpoint, true)?;
+        if conn.handles.len() >= self.limits.handles_per_connection {
+            return Err(refuse(
+                Refusal::Limit,
+                format!(
+                    "this connection holds {} FUSE mounts, the most it may",
+                    conn.handles.len()
+                ),
+            ));
+        }
+        let handle = conn.next_handle;
+        let next = handle.checked_add(1).ok_or_else(|| {
+            refuse(
+                Refusal::Limit,
+                "this connection has made all the mounts it may",
+            )
+        })?;
+        self.reserve(caller.uid)?;
+        let (device, root) = match self.sys.mount_fuse(&at, caller.uid, caller.gid) {
+            Ok(made) => made,
+            Err(e) => {
+                self.settle(caller.uid, None);
+                return Err(failed(e, "mounting FUSE"));
+            }
+        };
+        let record = self.landed(&root, caller.uid, Kind::Fuse, Landing::At(mountpoint));
+        self.settle(caller.uid, record.as_ref().ok().cloned());
+        record?;
+        conn.next_handle = next;
+        let held = conn.handles.entry(handle).or_insert(Handle {
+            device,
+            ids: BTreeSet::new(),
+        });
+        Ok((handle, &held.device))
     }
 
     /// `backing-open`: registers `file` as a backing file of the mount `handle`.
@@ -434,8 +793,72 @@ impl<S: System> Helper<S> {
         handle: u32,
         file: &S::Fd,
     ) -> Result<u32, Answer> {
-        let _ = (conn, handle, file);
-        todo!()
+        let caller = conn.caller;
+        if !conn.handles.contains_key(&handle) {
+            return Err(unknown_handle(handle));
+        }
+        if conn.backing >= self.limits.backing_per_connection {
+            return Err(refuse(
+                Refusal::Limit,
+                format!(
+                    "this connection holds {} backing files, the most it may",
+                    conn.backing
+                ),
+            ));
+        }
+        let ident = self
+            .sys
+            .identify(file)
+            .map_err(|e| failed(e, "identifying the file"))?;
+        let mounts = self
+            .sys
+            .mounts()
+            .map_err(|e| failed(e, "reading the mount table"))?;
+        check_local(&mounts, &ident, &"the file")?;
+        let stat = self
+            .sys
+            .stat(file)
+            .map_err(|e| failed(e, "reading what the file is"))?;
+        if stat.kind != FileType::File {
+            return Err(refuse(
+                Refusal::NotRegularFile,
+                "the descriptor doesn't hold a regular file",
+            ));
+        }
+        if stat.uid != caller.uid {
+            return Err(refuse(
+                Refusal::NotOwner,
+                format!(
+                    "the file belongs to uid {}, not to uid {}",
+                    stat.uid, caller.uid
+                ),
+            ));
+        }
+        if stat.mode & 0o6000 != 0 {
+            return Err(refuse(
+                Refusal::SetId,
+                format!(
+                    "the file is set-user-id or set-group-id (mode {:o})",
+                    stat.mode
+                ),
+            ));
+        }
+        let Some(held) = conn.handles.get_mut(&handle) else {
+            return Err(unknown_handle(handle));
+        };
+        let id = self
+            .sys
+            .backing_open(&held.device, file)
+            .map_err(|e| match e {
+                Errno::NOTTY | Errno::OPNOTSUPP | Errno::NOSYS => {
+                    Answer::Unsupported("this kernel has no FUSE passthrough".to_owned())
+                }
+                e => failed(e, "registering the backing file"),
+            })?;
+        if held.ids.insert(id) {
+            conn.backing += 1;
+        }
+        Ok(id)
     }
 
     /// `backing-close`: unregisters the backing file `id` of the mount `handle`.
@@ -449,8 +872,23 @@ impl<S: System> Helper<S> {
         handle: u32,
         id: u32,
     ) -> Result<(), Answer> {
-        let _ = (conn, handle, id);
-        todo!()
+        let Some(held) = conn.handles.get_mut(&handle) else {
+            return Err(unknown_handle(handle));
+        };
+        if !held.ids.contains(&id) {
+            return Err(refuse(
+                Refusal::UnknownBacking,
+                format!(
+                    "no backing file {id} was registered on this connection for mount {handle}"
+                ),
+            ));
+        }
+        let closed = self.sys.backing_close(&held.device, id);
+        if matches!(closed, Ok(()) | Err(Errno::NOENT)) {
+            held.ids.remove(&id);
+            conn.backing = conn.backing.saturating_sub(1);
+        }
+        closed.map_err(|e| failed(e, "unregistering the backing file"))
     }
 
     /// `bind`: binds `source` onto `target`, inside a mount the helper made for the caller.
@@ -464,8 +902,45 @@ impl<S: System> Helper<S> {
         source: &CheckedPath,
         target: &S::Fd,
     ) -> Result<(), Answer> {
-        let _ = (conn, source, target);
-        todo!()
+        let caller = conn.caller;
+        let src = self.open_owned_folder(caller, source, false)?;
+        let tident = self
+            .sys
+            .identify(target)
+            .map_err(|e| failed(e, "identifying the target"))?;
+        if tident.mount_root {
+            return Err(refuse(
+                Refusal::MountRoot,
+                "the target is the root of a mount",
+            ));
+        }
+        // The bind is made under the table's lock, so that the mount it goes in can't be
+        // unmounted and its id given to another meanwhile.
+        let (mut table, _) = self.pruned()?;
+        let parent =
+            Self::caller_s_mount(&table, caller, &tident, &[Kind::Fuse, Kind::Nfs])?.mnt_id;
+        let binds = table
+            .records
+            .iter()
+            .filter(|r| r.uid == caller.uid && r.kind == Kind::Bind)
+            .count();
+        if binds >= self.limits.binds_per_user {
+            return Err(refuse(
+                Refusal::Limit,
+                format!(
+                    "uid {} has {binds} binds of the helper's, the most it may",
+                    caller.uid
+                ),
+            ));
+        }
+        let root = self
+            .sys
+            .bind(&src, target)
+            .map_err(|e| failed(e, "binding"))?;
+        let record = self.landed(&root, caller.uid, Kind::Bind, Landing::In(parent))?;
+        table.records.push(record);
+        self.save(&table);
+        Ok(())
     }
 
     /// `mount-nfs`: mounts the caller's NFS server on `port` of 127.0.0.1 at `mountpoint`.
@@ -479,8 +954,50 @@ impl<S: System> Helper<S> {
         port: u16,
         mountpoint: &CheckedPath,
     ) -> Result<(), Answer> {
-        let _ = (conn, port, mountpoint);
-        todo!()
+        let caller = conn.caller;
+        if is_forbidden(mountpoint) {
+            return Err(refuse(
+                Refusal::Forbidden,
+                format!("{mountpoint} lies under a place of the system's"),
+            ));
+        }
+        if port < 1024 {
+            return Err(refuse(
+                Refusal::Port,
+                format!("port {port} is privileged: a user's server listens on 1024 or above"),
+            ));
+        }
+        let listeners = self
+            .sys
+            .listeners(port)
+            .map_err(|e| failed(e, "reading the tables of sockets"))?;
+        if let Some(other) = listeners.iter().find(|l| l.uid != caller.uid) {
+            return Err(refuse(
+                Refusal::PortOwner,
+                format!("a socket of uid {} listens on port {port}", other.uid),
+            ));
+        }
+        if !listeners.iter().any(|l| l.loopback) {
+            return Err(refuse(
+                Refusal::Port,
+                format!(
+                    "nothing of uid {} listens on port {port} of 127.0.0.1",
+                    caller.uid
+                ),
+            ));
+        }
+        let at = self.open_owned_folder(caller, mountpoint, true)?;
+        self.reserve(caller.uid)?;
+        let root = match self.sys.mount_nfs(&at, port) {
+            Ok(root) => root,
+            Err(e) => {
+                self.settle(caller.uid, None);
+                return Err(failed(e, "mounting NFS"));
+            }
+        };
+        let record = self.landed(&root, caller.uid, Kind::Nfs, Landing::At(mountpoint));
+        self.settle(caller.uid, record.as_ref().ok().cloned());
+        record.map(|_| ())
     }
 
     /// `unmount`: detaches the mount whose root `root` is, which the helper made for the
@@ -490,15 +1007,58 @@ impl<S: System> Helper<S> {
     ///
     /// A refusal, or the system's error.
     pub fn unmount(&self, conn: &Connection<S::Fd>, root: &S::Fd) -> Result<(), Answer> {
-        let _ = (conn, root);
-        todo!()
+        let caller = conn.caller;
+        let ident = self
+            .sys
+            .identify(root)
+            .map_err(|e| failed(e, "identifying the mount"))?;
+        if !ident.mount_root {
+            return Err(refuse(
+                Refusal::NotMountRoot,
+                "the descriptor doesn't name the root of a mount",
+            ));
+        }
+        let (mut table, _) = self.pruned()?;
+        let mnt_id =
+            Self::caller_s_mount(&table, caller, &ident, &[Kind::Fuse, Kind::Nfs, Kind::Bind])?
+                .mnt_id;
+        self.sys.detach(root).map_err(|e| failed(e, "unmounting"))?;
+        table
+            .records
+            .retain(|r| r.mnt_id != mnt_id && r.parent != mnt_id);
+        self.save(&table);
+        Ok(())
     }
 
     /// Ends a connection: unregisters the backing files it registered, and lets go of its
     /// devices (the mounts stay, until unmounted).
     pub fn disconnect(&self, conn: Connection<S::Fd>) {
-        let _ = conn;
-        todo!()
+        for (_, held) in conn.handles {
+            for id in held.ids {
+                // A connection already gone has dropped its backing files itself.
+                let _ = self.sys.backing_close(&held.device, id);
+            }
+        }
+    }
+}
+
+fn unknown_handle(handle: u32) -> Answer {
+    refuse(
+        Refusal::UnknownHandle,
+        format!("no FUSE mount {handle} was made on this connection"),
+    )
+}
+
+/// A path's bytes, shown as text (or `empty` for none).
+struct Shown<'a>(&'a [u8], &'static str);
+
+impl fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.is_empty() {
+            write!(f, "{:?}", self.1)
+        } else {
+            write!(f, "{:?}", String::from_utf8_lossy(self.0))
+        }
     }
 }
 
