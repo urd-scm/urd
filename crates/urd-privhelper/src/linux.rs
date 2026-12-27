@@ -32,7 +32,9 @@ use rustix::mount::{
 
 use crate::mountinfo::{self, MountEntry};
 use crate::netstat;
-use crate::policy::{Errno, FileType, Ident, Listener, Stat, System};
+use crate::policy::{
+    Errno, FileType, Filesystem, Ident, LOCAL_FILESYSTEMS, Listener, Stat, System,
+};
 
 /// `PROC_SUPER_MAGIC`: the kernel's tables are read only from procfs.
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
@@ -284,6 +286,20 @@ impl System for LinuxSystem {
         mountinfo::parse(&text).map_err(|_| Errno::IO)
     }
 
+    fn filesystem(&self, fd: &OwnedFd) -> Result<Filesystem, Errno> {
+        let st = retry(|| fstatfs(fd))?;
+        #[allow(
+            clippy::cast_sign_loss,
+            clippy::cast_possible_truncation,
+            reason = "f_type is a 32-bit magic number, whatever the width of its field"
+        )]
+        let magic = st.f_type as u32;
+        Ok(match local_by_magic(magic) {
+            Some(name) => Filesystem::Local(name),
+            None => Filesystem::Other(format!("a filesystem of magic {magic:#x}")),
+        })
+    }
+
     fn listeners(&self, port: u16) -> Result<Vec<Listener>, Errno> {
         let mut sockets = Vec::new();
         for (table, v6) in [("proc/net/tcp", false), ("proc/net/tcp6", true)] {
@@ -516,6 +532,25 @@ unsafe impl Ioctl for BackingOpen {
     ) -> rustix::io::Result<u32> {
         u32::try_from(out).map_err(|_| Raw::INVAL)
     }
+}
+
+/// The name, among [`LOCAL_FILESYSTEMS`], of the filesystem of the magic number `magic`
+/// (`statfs`'s `f_type`): ext2, ext3 and ext4 share theirs, and are named `ext4`.
+pub fn local_by_magic(magic: u32) -> Option<&'static str> {
+    let name = match magic {
+        0xEF53 => "ext4",
+        0x9123_683E => "btrfs",
+        0x5846_5342 => "xfs",
+        0x0102_1994 => "tmpfs",
+        0xF2F5_2010 => "f2fs",
+        0x2FC1_2FC1 => "zfs",
+        0xCA45_1A4E => "bcachefs",
+        _ => return None,
+    };
+    LOCAL_FILESYSTEMS
+        .iter()
+        .copied()
+        .find(|local| *local == name)
 }
 
 #[cfg(test)]
