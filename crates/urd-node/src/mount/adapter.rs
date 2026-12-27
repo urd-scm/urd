@@ -31,12 +31,16 @@
 //!   name in the base, as a working copy's own folder does.
 //! - The folders of the regions the user doesn't read are left out: not listed, not found,
 //!   and no entry may be outcome in their place.
+//! - The redirected paths are links to folders on the local disk, whatever the core holds
+//!   there (see [`super::redirect`]): listed first after `.` and `..` (and `.urd`), in the
+//!   order of their names, in place of any entry of the core of the same name.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::future::Future;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context as TaskContext, Poll, Waker};
@@ -44,7 +48,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::OFlags;
 use tokio::runtime::Handle;
-use urd_env::{Env, FileOf};
+use urd_env::{Env, FileOf, Fs as _};
 use urd_fuse::reply::{
     Attr as FuseAttr, Delivery, Entry as FuseEntry, FileType, ReplyAttr, ReplyCreate, ReplyData,
     ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite,
@@ -59,6 +63,8 @@ use urd_vfs::{
     Attr, DirEntry, Entry, Errno, Invalidation, Kind, OpenFlags, Opened, Overlay, ROOT,
     RenameFlags, RequestFs, SetAttr, Source, TimeSet, Vfs,
 };
+
+use super::redirect::{self, Link, Redirections, is_link_ino};
 
 /// How long the kernel keeps the entry and the attributes of an inode that holds no
 /// change: the base's never change under a mount, and a move of the base names what it
@@ -104,6 +110,7 @@ pub type Hidden = BTreeMap<u64, BTreeSet<Vec<u8>>>;
 
 /// A workspace's core, served to the kernel.
 pub struct Adapter<E: Env, S: Source, O: Overlay<File = FileOf<E>>> {
+    env: E,
     vfs: Arc<Vfs<E, S, O>>,
     runtime: Handle,
     /// The bytes of `.urd/mount`, if the mount shows `.urd`.
@@ -117,6 +124,8 @@ pub struct Adapter<E: Env, S: Source, O: Overlay<File = FileOf<E>>> {
     outcome: SystemTime,
     /// The files of the base its handles hold open.
     holds: Arc<Holds>,
+    /// The paths shown as links to folders on the local disk.
+    redirections: Arc<Redirections>,
 }
 
 /// The files of the base that handles hold open, each as the path of its content in the
@@ -166,16 +175,19 @@ impl Drop for Holds {
 }
 
 impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
-    /// The adapter of `vfs`, whose calls that wait run on `runtime`; it shows `.urd` with
-    /// `urd` in its file `mount` if given, and leaves out the folders of `hidden`.
+    /// The adapter of `vfs`, in `env`, whose calls that wait run on `runtime`; it shows
+    /// `.urd` with `urd` in its file `mount` if given, and leaves out the folders of
+    /// `hidden`.
     pub fn new(
+        env: &E,
         vfs: Arc<Vfs<E, S, O>>,
         runtime: Handle,
         urd: Option<Vec<u8>>,
         hidden: Hidden,
-        outcome: SystemTime,
     ) -> Self {
+        let outcome = env.now();
         Self {
+            env: env.clone(),
             vfs,
             runtime,
             urd: urd.map(Into::into),
@@ -185,7 +197,15 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
             stats: Arc::new(Stats::default()),
             outcome,
             holds: Arc::default(),
+            redirections: Arc::new(Redirections::new(Path::new(""), outcome)),
         }
+    }
+
+    /// The adapter, showing the paths of `redirections` as links to their folders.
+    #[must_use]
+    pub fn with_redirections(mut self, redirections: Arc<Redirections>) -> Self {
+        self.redirections = redirections;
+        self
     }
 
     /// The adapter, telling `held` of each file of the base its handles open and close.
@@ -238,10 +258,10 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
             .is_some_and(|names| names.contains(name))
     }
 
-    /// The answer for a call that would make or remove an entry in `.urd`, or `.urd`
-    /// itself, or touch a node of it.
+    /// Whether `ino` is a node the mount adds: `.urd`, its file, or a link of a redirected
+    /// path.
     fn is_synthetic(ino: u64) -> bool {
-        ino == URD_DIR_INO || ino == URD_FILE_INO
+        ino == URD_DIR_INO || ino == URD_FILE_INO || is_link_ino(ino)
     }
 
     fn tools(&self) -> Tools {
@@ -249,6 +269,18 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
             uid: self.uid,
             gid: self.gid,
             stats: Arc::clone(&self.stats),
+            made: self.redirections.made(),
+        }
+    }
+
+    /// Whether `parent`'s entry `name` is a redirected path: `Ok` with its link if it is
+    /// one at the top; else the links below the top of that name, one of which it is if
+    /// its folder is at their folder's path (see [`redirect::the_one_in`]).
+    fn redirected(&self, parent: u64, name: &[u8]) -> Result<Link, Vec<Link>> {
+        if parent == ROOT {
+            self.redirections.at_top(name).ok_or_else(Vec::new)
+        } else {
+            Err(self.redirections.named_below(name))
         }
     }
 
@@ -287,8 +319,21 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
         }
     }
 
-    /// How many entries a listing of `ino` starts with that the core doesn't give: `.`,
-    /// `..`, and `.urd` at the top.
+    /// The links of the redirected paths in the folder `ino`, if they are known without
+    /// looking up the paths of their folders: those at the top, or none if no link is below
+    /// the top.
+    fn links_known(&self, ino: u64) -> Option<Vec<Link>> {
+        if ino == ROOT {
+            Some(self.redirections.top_links())
+        } else if self.redirections.any_below() {
+            None
+        } else {
+            Some(Vec::new())
+        }
+    }
+
+    /// How many entries a listing of `ino` starts with that the core doesn't give, before
+    /// the links of redirected paths: `.`, `..`, and `.urd` at the top.
     fn added(&self, ino: u64) -> u64 {
         if ino == ROOT && self.urd.is_some() {
             3
@@ -313,6 +358,8 @@ struct Tools {
     uid: u32,
     gid: u32,
     stats: Arc<Stats>,
+    /// The time the links of redirected paths show.
+    made: SystemTime,
 }
 
 impl Tools {
@@ -340,6 +387,41 @@ impl Tools {
             ino: entry.attr.ino,
             generation: entry.generation,
             attr: self.attr(&entry.attr),
+            entry_ttl: ttl,
+            attr_ttl: ttl,
+        }
+    }
+
+    /// The attributes of the link of a redirected path: the daemon's user's, as every
+    /// node's.
+    fn link_attr(&self, link: &Link) -> FuseAttr {
+        let size = link.target().len() as u64;
+        let time = timestamp(self.made);
+        FuseAttr {
+            ino: link.ino,
+            size,
+            blocks: size.div_ceil(512),
+            atime: time,
+            mtime: time,
+            ctime: time,
+            mode: libc_mode(Kind::Symlink) | 0o777,
+            nlink: 1,
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            blksize: BLOCK_SIZE,
+            flags: 0,
+        }
+    }
+
+    /// The entry of the link of a redirected path: kept long at the top, where it goes only
+    /// when the daemon says; below, briefly, as a move of a folder above takes it away.
+    fn link_entry(&self, link: &Link) -> FuseEntry {
+        let ttl = if link.at_top() { LONG_TTL } else { SHORT_TTL };
+        FuseEntry {
+            ino: link.ino,
+            generation: 0,
+            attr: self.link_attr(link),
             entry_ttl: ttl,
             attr_ttl: ttl,
         }
@@ -486,24 +568,40 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         if self.is_hidden(parent, name) {
             return reply.negative(SHORT_TTL);
         }
+        let below = match self.redirected(parent, name) {
+            Ok(link) => {
+                let _ = reply.entry(&self.tools().link_entry(&link));
+                return;
+            }
+            Err(below) => below,
+        };
         let vfs = Arc::clone(&self.vfs);
         let tools = self.tools();
         let name = name.to_vec();
         self.drive(
             async move {
+                if !below.is_empty()
+                    && let Some(link) = redirect::the_one_in(&vfs, parent, below).await
+                {
+                    return (vfs, Err(link));
+                }
                 let found = vfs.lookup(parent, &name).await;
-                (vfs, found)
+                (vfs, Ok(found))
             },
             move |(vfs, found)| match found {
-                Ok(entry) => {
+                Err(link) => {
+                    // The link counts no lookup: the kernel's FORGET of it is not passed on.
+                    let _ = reply.entry(&tools.link_entry(&link));
+                }
+                Ok(Ok(entry)) => {
                     let ino = entry.attr.ino;
                     let delivery = reply.entry(&tools.entry(&entry, vfs.is_changed(ino)));
                     if tools.lost(delivery) {
                         vfs.forget(ino, 1);
                     }
                 }
-                Err(Errno::NoEnt) => reply.negative(SHORT_TTL),
-                Err(error) => reply.error(errno(error)),
+                Ok(Err(Errno::NoEnt)) => reply.negative(SHORT_TTL),
+                Ok(Err(error)) => reply.error(errno(error)),
             },
         );
     }
@@ -523,6 +621,15 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
     }
 
     fn getattr(&self, _ctx: &Context<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        if is_link_ino(ino) {
+            return match self.redirections.by_ino(ino) {
+                Some(link) => {
+                    let entry = self.tools().link_entry(&link);
+                    reply.attr(&entry.attr, entry.attr_ttl);
+                }
+                None => reply.error(FuseErrno::ENOENT),
+            };
+        }
         if Self::is_synthetic(ino) {
             return reply.attr(&self.urd_attr(ino), LONG_TTL);
         }
@@ -574,6 +681,16 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
     }
 
     fn readlink(&self, _ctx: &Context<'_>, ino: u64, reply: ReplyData) {
+        if is_link_ino(ino) {
+            let Some(link) = self.redirections.by_ino(ino) else {
+                return reply.error(FuseErrno::ENOENT);
+            };
+            // Its folder is made again if it went, as a link to nothing breaks a build.
+            if let Err(error) = made(self.env.fs(), &link.folder) {
+                tracing::warn!(folder = %link.folder.display(), %error, "the folder of a redirected path was not made again");
+            }
+            return reply.data(link.target());
+        }
         if Self::is_synthetic(ino) {
             return reply.error(FuseErrno::EINVAL);
         }
@@ -599,11 +716,15 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         if let Some(refused) = self.refuse_new(parent, name) {
             return reply.error(refused);
         }
+        let below = self.below(parent, name);
         let vfs = Arc::clone(&self.vfs);
         let tools = self.tools();
         let (name, target) = (name.to_vec(), target.as_bytes().to_vec());
         self.drive(
             async move {
+                if redirect::the_one_in(&vfs, parent, below).await.is_some() {
+                    return (vfs, Err(Errno::Exist));
+                }
                 let outcome = vfs.symlink(parent, &name, &target).await;
                 (vfs, outcome)
             },
@@ -620,12 +741,16 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         if let Some(refused) = self.refuse_new(parent, name) {
             return reply.error(refused);
         }
+        let below = self.below(parent, name);
         let vfs = Arc::clone(&self.vfs);
         let tools = self.tools();
         let name = name.to_vec();
         let mode = args.mode;
         self.drive(
             async move {
+                if redirect::the_one_in(&vfs, parent, below).await.is_some() {
+                    return (vfs, Err(Errno::Exist));
+                }
                 let flags = OpenFlags {
                     exclusive: true,
                     ..OpenFlags::read_only()
@@ -647,12 +772,16 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         if let Some(refused) = self.refuse_new(parent, name) {
             return reply.error(refused);
         }
+        let below = self.below(parent, name);
         let vfs = Arc::clone(&self.vfs);
         let tools = self.tools();
         let name = name.to_vec();
         let mode = args.mode;
         self.drive(
             async move {
+                if redirect::the_one_in(&vfs, parent, below).await.is_some() {
+                    return (vfs, Err(Errno::Exist));
+                }
                 let outcome = vfs.mkdir(parent, &name, mode).await;
                 (vfs, outcome)
             },
@@ -665,10 +794,27 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         if let Some(refused) = self.refuse_gone(parent, name) {
             return reply.error(refused);
         }
+        let below = match self.redirected(parent, name) {
+            Ok(link) => vec![link],
+            Err(below) => below,
+        };
         let vfs = Arc::clone(&self.vfs);
+        let (env, redirections) = (self.env.clone(), Arc::clone(&self.redirections));
+        let runtime = self.runtime.clone();
         let name = name.to_vec();
         self.drive(
-            async move { vfs.unlink(parent, &name).await },
+            async move {
+                // A link removed, as a build's cleaning removes its folder of output, empties
+                // the folder instead, and stays.
+                let link = match below.as_slice() {
+                    [link] if link.at_top() => Some(link.clone()),
+                    _ => redirect::the_one_in(&vfs, parent, below).await,
+                };
+                if let Some(link) = link {
+                    return emptied(&env, &runtime, &redirections, &link).await;
+                }
+                vfs.unlink(parent, &name).await
+            },
             move |done| {
                 answer_empty(reply, done);
             },
@@ -680,18 +826,31 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         if let Some(refused) = self.refuse_gone(parent, name) {
             return reply.error(refused);
         }
+        let Err(below) = self.redirected(parent, name) else {
+            return reply.error(FuseErrno::ENOTDIR);
+        };
         let vfs = Arc::clone(&self.vfs);
         let name = name.to_vec();
-        self.drive(async move { vfs.rmdir(parent, &name).await }, move |done| {
-            answer_empty(reply, done);
-        });
+        self.drive(
+            async move {
+                if redirect::the_one_in(&vfs, parent, below).await.is_some() {
+                    return Err(Errno::NotDir);
+                }
+                vfs.rmdir(parent, &name).await
+            },
+            move |done| {
+                answer_empty(reply, done);
+            },
+        );
     }
 
     fn rename(&self, _ctx: &Context<'_>, parent: u64, args: &Rename<'_>, reply: ReplyEmpty) {
         let (name, new_name) = (args.name.as_bytes(), args.newname.as_bytes());
         let new_parent = args.newparent;
         if let Some(refused) = self
-            .refuse_gone(parent, name)
+            .refuse_moved(parent, name)
+            .or_else(|| self.refuse_moved(new_parent, new_name))
+            .or_else(|| self.refuse_gone(parent, name))
             .or_else(|| self.refuse_new(new_parent, new_name))
         {
             return reply.error(refused);
@@ -704,10 +863,21 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             no_replace: args.flags & NOREPLACE != 0,
             exchange: args.flags & EXCHANGE != 0,
         };
+        let (from_below, to_below) = (self.below(parent, name), self.below(new_parent, new_name));
         let vfs = Arc::clone(&self.vfs);
         let (name, new_name) = (name.to_vec(), new_name.to_vec());
         self.drive(
             async move {
+                // A link of a redirected path is neither moved nor replaced.
+                if redirect::the_one_in(&vfs, parent, from_below)
+                    .await
+                    .is_some()
+                    || redirect::the_one_in(&vfs, new_parent, to_below)
+                        .await
+                        .is_some()
+                {
+                    return Err(Errno::Perm);
+                }
                 vfs.rename(parent, &name, new_parent, &new_name, flags)
                     .await
             },
@@ -725,6 +895,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         }
         if ino == URD_DIR_INO {
             return reply.error(FuseErrno::EISDIR);
+        }
+        if is_link_ino(ino) {
+            return reply.error(FuseErrno::ELOOP);
         }
         let flags = open_flags(args.flags, false);
         let (vfs, holds) = (Arc::clone(&self.vfs), Arc::clone(&self.holds));
@@ -750,6 +923,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
                 .saturating_add(usize::try_from(args.size).unwrap_or(usize::MAX))
                 .min(bytes.len());
             return reply.data(&bytes[start..end]);
+        }
+        if is_link_ino(ino) {
+            return reply.error(FuseErrno::EBADF);
         }
         let vfs = Arc::clone(&self.vfs);
         let (fh, offset, size) = (args.fh, args.offset, args.size);
@@ -816,7 +992,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         if ino == URD_DIR_INO {
             return reply.opened(0, 0);
         }
-        if ino == URD_FILE_INO {
+        if ino == URD_FILE_INO || is_link_ino(ino) {
             return reply.error(FuseErrno::ENOTDIR);
         }
         let vfs = Arc::clone(&self.vfs);
@@ -843,26 +1019,38 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             }
             return reply.ok();
         }
-        let added = self.added(ino);
-        let mut start = args.offset;
-        // What the mount adds: `.`, `..`, and `.urd` at the top.
-        while start < added {
-            let (number, kind, name) = match start {
-                0 => (ino, FileType::Directory, "."),
-                1 => (ino, FileType::Directory, ".."),
-                _ => (URD_DIR_INO, FileType::Directory, URD_DIR_NAME),
-            };
-            if !reply.push(number, start + 1, kind, OsStr::new(name)) {
-                return reply.ok();
-            }
-            start += 1;
+        if is_link_ino(ino) {
+            return reply.error(FuseErrno::ENOTDIR);
         }
+        let fixed = self.added(ino);
+        let known = self.links_known(ino);
         let vfs = Arc::clone(&self.vfs);
         let hidden = Arc::clone(&self.hidden);
+        let redirections = Arc::clone(&self.redirections);
         let urd = self.urd.is_some();
-        let fh = args.fh;
+        let (fh, mut start) = (args.fh, args.offset);
         self.drive(
             async move {
+                let links = redirect::links_known_or_in(&vfs, &redirections, ino, known).await;
+                // What the mount adds: `.`, `..`, `.urd` at the top, and the links.
+                let added = fixed + links.len() as u64;
+                while start < added {
+                    let (number, kind, name) = match start {
+                        0 => (ino, FileType::Directory, &b"."[..]),
+                        1 => (ino, FileType::Directory, &b".."[..]),
+                        n if n < fixed => {
+                            (URD_DIR_INO, FileType::Directory, URD_DIR_NAME.as_bytes())
+                        }
+                        n => {
+                            let link = &links[usize::try_from(n - fixed).unwrap_or(usize::MAX)];
+                            (link.ino, FileType::Symlink, link.name())
+                        }
+                    };
+                    if !reply.push(number, start + 1, kind, OsStr::from_bytes(name)) {
+                        return (Ok(()), reply);
+                    }
+                    start += 1;
+                }
                 let mut last = 0;
                 let listed = vfs
                     .readdir(ino, fh, start - added, false, &mut |entry: DirEntry<'_>| {
@@ -871,7 +1059,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
                         if entry.next <= last {
                             return true;
                         }
-                        if left_out(&hidden, urd, ino, entry.name.as_bytes()) {
+                        if left_out(&hidden, urd, ino, entry.name.as_bytes(), &links) {
                             last = entry.next;
                             return true;
                         }
@@ -906,42 +1094,40 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         if ino == URD_DIR_INO {
             return self.list_urd_plus(args, reply);
         }
-        let added = self.added(ino);
-        let mut start = args.offset;
-        let dir_attr = FuseAttr {
-            ino,
-            mode: libc_mode(Kind::Dir),
-            ..FuseAttr::default()
-        };
-        let mut used = 0;
-        while start < added {
-            let (entry, name) = match start {
-                0 => (dot(dir_attr), "."),
-                1 => (dot(dir_attr), ".."),
-                _ => (self.urd_entry(URD_DIR_INO), URD_DIR_NAME),
-            };
-            if !reply.push(&entry, start + 1, OsStr::new(name)) {
-                let _ = reply.ok();
-                return;
-            }
-            used += urd_fuse::abi::direntplus_size(name.len());
-            start += 1;
+        if is_link_ino(ino) {
+            return reply.error(FuseErrno::ENOTDIR);
         }
-        // The core counts a lookup for each entry it gives, under its lock: the entries
-        // are taken while they fit, then given to the kernel once the lock is let go, with
-        // what the core says of each, changed or not.
-        let mut room = usize::try_from(args.size)
-            .unwrap_or(usize::MAX)
-            .saturating_sub(used);
+        let fixed = self.added(ino);
+        let known = self.links_known(ino);
+        let urd_entry = self.urd_entry(URD_DIR_INO);
+        let size = usize::try_from(args.size).unwrap_or(usize::MAX);
         let vfs = Arc::clone(&self.vfs);
         let hidden = Arc::clone(&self.hidden);
+        let redirections = Arc::clone(&self.redirections);
         let urd = self.urd.is_some();
         let tools = self.tools();
         let pusher = tools.clone();
-        let fh = args.fh;
+        let (fh, mut start) = (args.fh, args.offset);
         self.drive(
             async move {
                 let tools = pusher;
+                let links = redirect::links_known_or_in(&vfs, &redirections, ino, known).await;
+                // What the mount adds: `.`, `..`, `.urd` at the top, and the links, which
+                // count no lookup.
+                let added = fixed + links.len() as u64;
+                let mut used = 0;
+                while start < added {
+                    let (entry, name) = added_plus(ino, start, fixed, urd_entry, &links, &tools);
+                    if !reply.push(&entry, start + 1, OsStr::from_bytes(name)) {
+                        return (vfs, Ok(()), Vec::new(), reply);
+                    }
+                    used += urd_fuse::abi::direntplus_size(name.len());
+                    start += 1;
+                }
+                // The core counts a lookup for each entry it gives, under its lock: the
+                // entries are taken while they fit, then given to the kernel once the lock is
+                // let go, with what the core says of each, changed or not.
+                let mut room = size.saturating_sub(used);
                 let mut last = 0;
                 let mut taken: Vec<(String, Attr, u64)> = Vec::new();
                 // Lookups counted for entries not given: to give back.
@@ -951,7 +1137,8 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
                         let Some(attr) = entry.attr else {
                             return false;
                         };
-                        if entry.next <= last || left_out(&hidden, urd, ino, entry.name.as_bytes())
+                        if entry.next <= last
+                            || left_out(&hidden, urd, ino, entry.name.as_bytes(), &links)
                         {
                             // Given again by a step that stopped for a fetch, or left out:
                             // taken, and so counted, but not given.
@@ -1058,12 +1245,16 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         }
         let exclusive = OFlags::from_bits_retain(args.flags).contains(OFlags::EXCL);
         let flags = open_flags(args.flags, exclusive);
+        let below = self.below(parent, name);
         let vfs = Arc::clone(&self.vfs);
         let tools = self.tools();
         let name = name.to_vec();
         let mode = args.mode;
         self.drive(
             async move {
+                if redirect::the_one_in(&vfs, parent, below).await.is_some() {
+                    return (vfs, Err(Errno::Exist));
+                }
                 let outcome = vfs.create(parent, &name, mode, flags).await;
                 (vfs, outcome)
             },
@@ -1097,8 +1288,22 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
             Some(FuseErrno::EEXIST)
         } else if self.is_hidden(parent, name) {
             Some(FuseErrno::EACCES)
+        } else if parent == ROOT && self.redirections.at_top(name).is_some() {
+            // The link of a redirected path is there.
+            Some(FuseErrno::EEXIST)
         } else {
             None
+        }
+    }
+
+    /// The links below the top of `parent`'s entry `name`'s name, for a call that makes,
+    /// moves or removes an entry, which one of them is if its folder is at their folder's
+    /// path: the link at the top was answered by [`refuse_new`](Self::refuse_new).
+    fn below(&self, parent: u64, name: &[u8]) -> Vec<Link> {
+        if parent == ROOT {
+            Vec::new()
+        } else {
+            self.redirections.named_below(name)
         }
     }
 
@@ -1128,13 +1333,81 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
             None
         }
     }
+
+    /// Why `parent`'s entry `name` may be neither moved away nor replaced by a move, if it is
+    /// the link of a redirected path at the top.
+    fn refuse_moved(&self, parent: u64, name: &[u8]) -> Option<FuseErrno> {
+        (parent == ROOT && self.redirections.at_top(name).is_some()).then_some(FuseErrno::EPERM)
+    }
 }
 
-/// Whether the core's entry `name` of `dir` is left out of a listing: a folder hidden, or
-/// an entry of the base named as the mount's own folder.
-fn left_out(hidden: &Hidden, urd: bool, dir: u64, name: &[u8]) -> bool {
+/// Whether the core's entry `name` of `dir` is left out of a listing: a folder hidden, an
+/// entry of the base named as the mount's own folder, or one named as a link of `links`, the
+/// links of redirected paths in `dir`.
+fn left_out(hidden: &Hidden, urd: bool, dir: u64, name: &[u8], links: &[Link]) -> bool {
     (urd && dir == ROOT && name == URD_DIR_NAME.as_bytes())
         || hidden.get(&dir).is_some_and(|names| names.contains(name))
+        || links.iter().any(|link| link.name() == name)
+}
+
+/// Makes the folder `folder` if it is missing.
+fn made<F: urd_env::Fs>(fs: &F, folder: &Path) -> io::Result<()> {
+    match fs.metadata(folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs.create_dir_all(folder),
+        Err(error) => Err(error),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Empties the folder of the link `link`, of `redirections`, as its removal asks: the folder
+/// goes into the trash, from where a task of `runtime` removes it, and a new empty one takes
+/// its place; the link, given a new node id, points at it.
+async fn emptied<E: Env>(
+    env: &E,
+    runtime: &Handle,
+    redirections: &Redirections,
+    link: &Link,
+) -> Result<(), Errno> {
+    let name = format!("{:016x}", env.random_u64().map_err(|_| Errno::Io)?);
+    let (fs, folder, trash) = (
+        env.fs().clone(),
+        link.folder.clone(),
+        redirections.trash().to_path_buf(),
+    );
+    let thrown = env
+        .blocking(move || -> io::Result<Option<PathBuf>> {
+            if trash.as_os_str().is_empty() {
+                // No trash: emptied in place.
+                crate::place::remove_tree(&fs, &folder)?;
+                fs.create_dir_all(&folder)?;
+                return Ok(None);
+            }
+            fs.create_dir_all(&trash)?;
+            let to = trash.join(name);
+            let thrown = match fs.rename(&folder, &to) {
+                Ok(()) => Some(to),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            fs.create_dir_all(&folder)?;
+            Ok(thrown)
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(folder = %link.folder.display(), %error, "the folder of a redirected path was not emptied");
+            Errno::Io
+        })?;
+    redirections.renew(&link.path);
+    if let Some(thrown) = thrown {
+        let (fs, removal) = (env.fs().clone(), env.clone());
+        runtime.spawn(async move {
+            let at = thrown.clone();
+            if let Err(error) = removal.blocking(move || crate::place::remove_tree(&fs, &at)).await {
+                tracing::warn!(folder = %thrown.display(), %error, "an emptied folder of a redirected path was not removed");
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Where a listing of a fixed folder starts, for the kernel's offset.
@@ -1144,6 +1417,32 @@ fn offset(args: &Read) -> usize {
 
 /// The entry of `.` or `..` in a listing with attributes: no node, which the kernel takes
 /// as no lookup.
+/// The entry at `offset` of a listing of the folder `ino` with readdirplus, among those the
+/// mount adds: `.`, `..`, then `.urd` at the top (`fixed` of them), then the links `links`.
+fn added_plus<'a>(
+    ino: u64,
+    offset: u64,
+    fixed: u64,
+    urd: FuseEntry,
+    links: &'a [Link],
+    tools: &Tools,
+) -> (FuseEntry, &'a [u8]) {
+    let dir = FuseAttr {
+        ino,
+        mode: libc_mode(Kind::Dir),
+        ..FuseAttr::default()
+    };
+    match offset {
+        0 => (dot(dir), b"."),
+        1 => (dot(dir), b".."),
+        n if n < fixed => (urd, URD_DIR_NAME.as_bytes()),
+        n => {
+            let link = &links[usize::try_from(n - fixed).unwrap_or(usize::MAX)];
+            (tools.link_entry(link), link.name())
+        }
+    }
+}
+
 fn dot(attr: FuseAttr) -> FuseEntry {
     FuseEntry {
         ino: 0,
@@ -1201,7 +1500,7 @@ impl Invalidator {
     /// # Errors
     ///
     /// The first failure of the device; the notifications after it are still sent.
-    pub fn send(&self, invalidations: &[Invalidation]) -> std::io::Result<()> {
+    pub fn send(&self, invalidations: &[Invalidation]) -> io::Result<()> {
         let mut first = Ok(());
         for invalidation in invalidations {
             let sent = match invalidation {
@@ -1230,13 +1529,13 @@ impl Invalidator {
     /// # Errors
     ///
     /// The failure of the device.
-    pub fn inc_epoch(&self) -> std::io::Result<bool> {
+    pub fn inc_epoch(&self) -> io::Result<bool> {
         match self.connection.inc_epoch() {
             Ok(()) => {
                 self.stats.invalidations.fetch_add(1, Ordering::Relaxed);
                 Ok(true)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(false),
             Err(error) => Err(error),
         }
     }

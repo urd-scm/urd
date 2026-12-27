@@ -50,6 +50,17 @@ pub const CACHE_DIR: &str = "cache";
 /// content, named by its id.
 pub const FILES_DIR: &str = "files";
 
+/// The folder of the redirected paths of virtual working copies, in the daemon's folder: in
+/// it, a folder for each working copy, by its id, and in that the folder of each path it
+/// redirects, at that path; and the trash, [`REDIRECTIONS_TRASH`], whose folders are being
+/// removed. They count in what the daemon says it keeps, never toward the bound of its
+/// caches: they are evicted with their working copy only.
+pub const REDIRECTIONS_DIR: &str = "redirections";
+
+/// The folder of the folders of redirected paths being removed, in [`REDIRECTIONS_DIR`]: no
+/// id of a working copy, which is hexadecimal digits.
+pub const REDIRECTIONS_TRASH: &str = ".trash";
+
 /// The header in which a client presents the daemon's secret.
 pub const SECRET_HEADER: &str = "x-urd-node-secret";
 

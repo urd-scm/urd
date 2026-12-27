@@ -56,6 +56,7 @@
 //! | [`DAEMON_FILE`] | the port it listens on and its secret, readable by its owner alone |
 //! | [`CACHE_DIR`] | a folder per server ([`cache_dir`]), and in it a cache per repository ([`repo_cache_dir`]) |
 //! | [`FILES_DIR`] | the files virtual working copies read, on Linux: a folder per repository read with the same regions |
+//! | [`REDIRECTIONS_DIR`] | the folders of the paths virtual working copies redirect, on Linux: a folder per working copy, by its id, never evicted ([`redirected_bytes`]) |
 //!
 //! The folder, the folder of caches, and the folder of each server and of each cache in it
 //! are its owner's alone (mode `0700`) on the systems that have owners of files: the daemon
@@ -104,9 +105,10 @@ use urd_types::Hash;
 pub use control::{CONTROL_PATH, Control, control};
 pub use place::{
     CACHE_DIR, DAEMON_DRAFT, DAEMON_FILE, DAEMON_MARK, FILES_DIR, Found, LOCK_FILE, Place,
-    SECRET_HEADER, Secret, UPSTREAM_HEADER, cache_dir, default_folder, find, repo_cache_dir,
+    REDIRECTIONS_DIR, REDIRECTIONS_TRASH, SECRET_HEADER, Secret, UPSTREAM_HEADER, cache_dir,
+    default_folder, find, repo_cache_dir,
 };
-pub use room::{TRASH_PREFIX, USED_FILE, Usage, usage};
+pub use room::{TRASH_PREFIX, USED_FILE, Usage, redirected_bytes, usage};
 
 use crate::origin::Origins;
 
