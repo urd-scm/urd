@@ -58,6 +58,8 @@ struct FakeState {
     backing: BTreeMap<u64, BTreeSet<u32>>,
     next_backing: u32,
     no_passthrough: bool,
+    /// How many times the mount table was read.
+    mounts_read: usize,
     /// A mount made lands at this path instead (its folder was renamed meanwhile).
     moved: Option<Vec<u8>>,
     /// Mounting fails with this.
@@ -373,7 +375,21 @@ impl System for Fake {
     }
 
     fn mounts(&self) -> Result<Vec<MountEntry>, Errno> {
-        Ok(self.s().mounts.clone())
+        let mut s = self.s();
+        s.mounts_read += 1;
+        Ok(s.mounts.clone())
+    }
+
+    fn filesystem(&self, fd: &FakeFd) -> Result<Filesystem, Errno> {
+        let s = self.s();
+        let FakeFd::Path(p) = fd else {
+            return Err(Errno::BADF);
+        };
+        let fstype = s.mount_of(p).fstype.clone();
+        Ok(match LOCAL_FILESYSTEMS.iter().find(|local| **local == fstype) {
+            Some(local) => Filesystem::Local(local),
+            None => Filesystem::Other(fstype),
+        })
     }
 
     fn listeners(&self, port: u16) -> Result<Vec<Listener>, Errno> {
@@ -913,6 +929,21 @@ fn registers_backing_files_of_the_caller_on_its_own_mounts() {
         refused(h.backing_close(&mut conn, handle, b)),
         Refusal::UnknownBacking
     );
+}
+
+#[test]
+fn a_backing_file_is_checked_without_reading_the_mount_table() {
+    let (fake, h) = helper();
+    let mut conn = h.connect(ME).unwrap();
+    let (handle, _) = mount(&h, &mut conn, "/home/me/wc");
+    let read = fake.s().mounts_read;
+    h.backing_open(&mut conn, handle, &Fake::fd("/home/me/file"))
+        .unwrap();
+    assert_eq!(
+        refused(h.backing_open(&mut conn, handle, &Fake::fd("/net/x/f"))),
+        Refusal::FileSystem
+    );
+    assert_eq!(fake.s().mounts_read, read, "one statfs, not the whole table");
 }
 
 #[test]

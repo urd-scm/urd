@@ -517,3 +517,25 @@ unsafe impl Ioctl for BackingOpen {
         u32::try_from(out).map_err(|_| Raw::INVAL)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_filesystems_are_known_by_their_magic() {
+        assert_eq!(local_by_magic(0xEF53), Some("ext4"));
+        assert_eq!(local_by_magic(0x9123_683E), Some("btrfs"));
+        assert_eq!(local_by_magic(0x5846_5342), Some("xfs"));
+        assert_eq!(local_by_magic(0x0102_1994), Some("tmpfs"));
+        assert_eq!(local_by_magic(0xF2F5_2010), Some("f2fs"));
+        assert_eq!(local_by_magic(0x2FC1_2FC1), Some("zfs"));
+        assert_eq!(local_by_magic(0xCA45_1A4E), Some("bcachefs"));
+        assert_eq!(local_by_magic(0x6573_5546), None, "fuse");
+        assert_eq!(local_by_magic(0x6969), None, "nfs");
+        assert_eq!(local_by_magic(0x794C_7630), None, "overlayfs");
+        for magic in [0xEF53, 0x9123_683E, 0x5846_5342, 0x0102_1994] {
+            assert!(LOCAL_FILESYSTEMS.contains(&local_by_magic(magic).unwrap()));
+        }
+    }
+}
