@@ -828,3 +828,112 @@ fn speed_of_writes_under_a_redirected_path_beside_the_disk_and_the_mount() {
     .unwrap();
     rt.block_on(daemon.stop());
 }
+
+/// The record of the working copy `id` of the daemon of the folder `node`, as JSON.
+fn record_of(node: &Path, id: &str) -> (PathBuf, serde_json::Value) {
+    let path = node.join("workspaces").join(id).join("record.json");
+    let record = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    (path, record)
+}
+
+#[test]
+fn a_working_copy_that_is_not_mounted_is_redirected_in_its_record_and_shows_the_link_once_mounted()
+{
+    if !can_mount() {
+        return;
+    }
+    let _one = one_at_a_time();
+    let scratch = Scratch::new("redirect-unmounted");
+    let rt = runtime();
+    let up = rt.block_on(Upstream::start(&project()));
+    let node = scratch.path("node");
+    let daemon = rt.block_on(Daemon::start(&node));
+    let one = scratch.path("one");
+    let mounted = rt.block_on(daemon.control().mount(up.mount(&one))).unwrap();
+    let id = mounted.id.clone();
+
+    // The daemon keeps it, and can't mount it: its record names no tree.
+    rt.block_on(daemon.stop());
+    let (path, kept) = record_of(&node, &id);
+    let mut broken = kept.clone();
+    broken["root_tree"] = serde_json::Value::from("no id");
+    fs::write(&path, serde_json::to_vec_pretty(&broken).unwrap()).unwrap();
+    let daemon = rt.block_on(Daemon::start(&node));
+    let control = daemon.control();
+    assert!(!rt.block_on(control.list()).unwrap()[0].mounted);
+    assert!(!mounted_at(&one));
+
+    // Redirected all the same, in its record: its folder is made when it mounts.
+    let made = rt
+        .block_on(control.redirect(redirect(&id, "target")))
+        .unwrap();
+    assert!(made.refused.as_option().is_none(), "{made:?}");
+    let folder = node.join("redirections").join(&id).join("target");
+    assert_eq!(
+        made.redirection.as_option().unwrap().folder,
+        folder.display().to_string()
+    );
+    assert!(!made.workspace.as_option().unwrap().mounted);
+    assert!(!folder.exists());
+    let again = rt
+        .block_on(control.redirect(redirect(&id, "target")))
+        .unwrap();
+    assert!(again.kept, "{again:?}");
+    for (path, kind, named) in [
+        (".urd/x", pn::Refusal::REFUSAL_RESERVED, ".urd/x"),
+        ("target/debug", pn::Refusal::REFUSAL_OVERLAPS, "target"),
+    ] {
+        let refused = rt.block_on(control.redirect(redirect(&id, path))).unwrap();
+        assert_eq!(
+            refusal(refused.refused.as_option()),
+            (kind, named.to_owned()),
+            "{path}"
+        );
+    }
+    let made = rt.block_on(control.redirect(redirect(&id, "out"))).unwrap();
+    assert!(made.refused.as_option().is_none(), "{made:?}");
+    let gone = rt
+        .block_on(control.unredirect(unredirect(&id, "out", true)))
+        .unwrap();
+    assert!(gone.discarded, "{gone:?}");
+    let refused = rt
+        .block_on(control.unredirect(unredirect(&id, "out", false)))
+        .unwrap();
+    assert_eq!(
+        refusal(refused.refused.as_option()),
+        (pn::Refusal::REFUSAL_NOT_REDIRECTED, "out".to_owned())
+    );
+    assert_eq!(
+        redirections_of(&rt, &daemon, &id),
+        [("target".to_owned(), folder.display().to_string())]
+    );
+    let (_, held) = record_of(&node, &id);
+    assert_eq!(
+        held["redirections"],
+        serde_json::json!(["target"]),
+        "{held}"
+    );
+
+    // Its record mended, the daemon mounts it with the link, and makes the folder.
+    rt.block_on(daemon.stop());
+    let mut mended = held;
+    mended["root_tree"] = kept["root_tree"].clone();
+    fs::write(&path, serde_json::to_vec_pretty(&mended).unwrap()).unwrap();
+    let daemon = rt.block_on(Daemon::start(&node));
+    let control = daemon.control();
+    assert!(rt.block_on(control.list()).unwrap()[0].mounted);
+    assert!(folder.is_dir());
+    assert_eq!(fs::read_link(one.join("target")).unwrap(), folder);
+    fs::write(one.join("target").join("built"), b"built").unwrap();
+    assert_eq!(fs::read(folder.join("built")).unwrap(), b"built");
+    let status = rt.block_on(control.status(&id, None)).unwrap();
+    assert_eq!(status.changes, [], "{status:?}");
+    rt.block_on(control.unmount(pn::UnmountRequest {
+        workspace: id.clone(),
+        discard: true,
+        ..Default::default()
+    }))
+    .unwrap();
+    assert!(!mounted_at(&one));
+    rt.block_on(daemon.stop());
+}

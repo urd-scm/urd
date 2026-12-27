@@ -3,7 +3,8 @@
 //! redirected path is on the local disk, and nothing of it is in the status, the diff or a
 //! commit; the paths the working copy holds anything at are refused, as are `.urd` and a path
 //! inside or above a redirection; `urd node status` counts the folders, and `urd unmount`
-//! takes them.
+//! takes them. A working copy its daemon could not mount is redirected in its record, and
+//! shows the link once mounted.
 
 #![allow(
     clippy::disallowed_methods,
@@ -18,7 +19,9 @@ use serde_json::{Value, json};
 use urd_cli::Exit;
 
 use crate::common::{ok, person, urd};
-use crate::mounts::{blocking, doc, failed, is_mounted, mounting, on_mounts, workspace_of};
+use crate::mounts::{
+    blocking, doc, failed, is_mounted, kept_at, mounting, on_mounts, up, workspace_of,
+};
 use crate::node::{published, with};
 
 /// The details of the failure `redirect-refused` that `ran` gave.
@@ -223,6 +226,107 @@ fn a_redirected_path_keeps_a_build_s_output_on_the_local_disk_out_of_status_diff
         ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
         assert!(!is_mounted(&v));
         assert!(!folders.exists());
+        daemon.stop().await;
+    });
+}
+
+#[test]
+fn a_working_copy_its_daemon_could_not_mount_is_redirected_and_shows_the_link_once_mounted() {
+    on_mounts("redirect-unmounted", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 3).await;
+        let node = root.join("node");
+        let daemon = mounting(&env, &node, &vars).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        ok(&env, &root, &vars, &["clone", &server.url(), "v"]).await;
+        let v = root.join("v");
+        let id = workspace_of(&v).await;
+        let target = node.join("redirections").join(&id).join("target");
+
+        // Its daemon keeps it, and can't mount it: its record names no tree.
+        daemon.stop().await;
+        let record = node.join("workspaces").join(&id).join("record.json");
+        let kept: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        let mut broken = kept.clone();
+        broken["root_tree"] = Value::from("no id");
+        fs::write(&record, serde_json::to_vec_pretty(&broken).unwrap()).unwrap();
+        let daemon = mounting(&env, &node, &vars).await;
+        assert!(!kept_at(&env, &node, &v).await.mounted);
+        assert!(!is_mounted(&v));
+        let ran = urd(&env, &v, &vars, &["status", "--json"]).await;
+        failed(&ran, "not-mounted", Exit::Error);
+
+        // From its folder, its paths are redirected all the same: in the daemon's record.
+        let added = doc(&ok(&env, &v, &vars, &["redirect", "add", "target", "--json"]).await);
+        assert_eq!(
+            added,
+            json!({
+                "schema": "urd.redirect.v1",
+                "action": "added",
+                "path": "target",
+                "folder": target.display().to_string(),
+                "discarded": false,
+            })
+        );
+        assert!(!target.exists(), "made when it mounts");
+        let text = ok(&env, &v, &vars, &["redirect", "add", "out"]).await;
+        let out = node.join("redirections").join(&id).join("out");
+        assert_eq!(
+            text,
+            format!(
+                "redirected out: a link to {}, once the working copy is mounted\n",
+                out.display()
+            )
+        );
+        let kept_again = doc(&ok(&env, &v, &vars, &["redirect", "add", "target", "--json"]).await);
+        assert_eq!(kept_again["action"], "kept", "{kept_again}");
+        let ran = urd(
+            &env,
+            &v,
+            &vars,
+            &["redirect", "add", "target/debug", "--json"],
+        )
+        .await;
+        assert_eq!(
+            refused(&ran),
+            json!({"path": "target/debug", "reason": "overlaps", "other": "target"})
+        );
+        let ran = urd(&env, &v, &vars, &["redirect", "add", ".urd", "--json"]).await;
+        assert_eq!(
+            refused(&ran),
+            json!({"path": ".urd", "reason": "reserved", "other": null})
+        );
+        let gone = doc(&ok(&env, &v, &vars, &["redirect", "remove", "out", "--json"]).await);
+        assert_eq!(gone["action"], "removed", "{gone}");
+        let listed = doc(&ok(&env, &v, &vars, &["redirect", "list", "--json"]).await);
+        assert_eq!(
+            listed["redirections"],
+            json!([{"path": "target", "folder": target.display().to_string()}]),
+            "{listed}"
+        );
+        let held: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        assert_eq!(held["redirections"], json!(["target"]), "{held}");
+
+        // Once its record names its tree again, the daemon mounts it, with the link.
+        daemon.stop().await;
+        let mut mended = held;
+        mended["root_tree"] = kept["root_tree"].clone();
+        fs::write(&record, serde_json::to_vec_pretty(&mended).unwrap()).unwrap();
+        let daemon = mounting(&env, &node, &vars).await;
+        up(&env, &node, &v).await;
+        assert!(target.is_dir());
+        let at = v.clone();
+        let pointed = blocking(move || {
+            fs::write(at.join("target").join("built"), b"built\n").unwrap();
+            fs::read_link(at.join("target")).unwrap()
+        })
+        .await;
+        assert_eq!(pointed, target);
+        assert_eq!(fs::read(target.join("built")).unwrap(), b"built\n");
+        let status = doc(&ok(&env, &v, &vars, &["status", "--json"]).await);
+        assert_eq!(status["changes"], json!([]), "{status}");
+        ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
+        assert!(!is_mounted(&v));
         daemon.stop().await;
     });
 }
