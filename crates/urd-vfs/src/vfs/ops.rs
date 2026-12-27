@@ -9,7 +9,7 @@ use urd_types::path::Name;
 
 use crate::error::Errno;
 use crate::journal::JournalKind;
-use crate::overlay::Overlay;
+use crate::overlay::{Durability, Overlay};
 use crate::request::{
     Attr, DirEntry, Entry, Kind, OpenFlags, Opened, ROOT, RenameFlags, RequestFs, SetAttr, StatFs,
     TimeSet,
@@ -114,6 +114,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             state
                 .invalidations
                 .push(crate::vfs::Invalidation::Inode { ino });
+        }
+        if !empty {
+            state.lagging.insert(ino);
         }
         state.own(ino)?;
         state.record(ino)
@@ -788,9 +791,12 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
             *size = (*size).max(end);
             body.hash = None;
             body.generation += 1;
-            body.dirty = true;
+            let lagged = std::mem::replace(&mut body.dirty, true);
             node.mtime = now;
             node.ctime = now;
+            if !lagged {
+                state.lagging.insert(ino);
+            }
             state.log(JournalKind::Modified, path);
             Ok(written)
         })
@@ -855,7 +861,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
             .await?;
         }
         self.overlay
-            .sync()
+            .persist(Durability::Disk)
             .await
             .map_err(|error| Errno::of_io(&error))
     }
@@ -910,7 +916,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
         self.run(|state| Self::handle(state, ino, fh).map(|_| ()))
             .await?;
         self.overlay
-            .sync()
+            .persist(Durability::Disk)
             .await
             .map_err(|error| Errno::of_io(&error))
     }

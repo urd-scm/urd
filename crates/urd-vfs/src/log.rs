@@ -6,7 +6,9 @@
 //! the daemon loses the groups applied since the last, though a client of the mount may have
 //! been told of them (an inode number it keeps, a change it was answered). The log closes
 //! that gap. Each group is written to it as one record, in the order the groups are applied:
-//! the operating system keeps it once the daemon is gone.
+//! the operating system keeps it once the daemon is gone, and a sync of the log's data
+//! ([`Log::sync`]) keeps it through a power cut, one sync of a file where the store's own
+//! makes two of its pages and its header.
 //!
 //! # The records
 //!
@@ -18,7 +20,9 @@
 //! store ([`LOG_KEY`]): so the store says which record it holds last, whatever a crash took.
 //! The opening replays the records after that one, in order, as long as their numbers follow
 //! each other, and stops at the first that doesn't read (torn by a power cut, or never
-//! written): what it replays is a run of groups that follows what the store holds.
+//! written): what it replays is a run of groups that follows what the store holds. Records
+//! it finds past a gap belong to a run that a crash cut: the store then takes the highest
+//! number found as its last, so that no record written after has the number of one of them.
 //!
 //! # The files
 //!
@@ -54,8 +58,12 @@ const HEADER: usize = 4 + 8 + 16;
 
 /// The log of an overlay: its two files and where the next record goes.
 pub(crate) struct Log<E: Env> {
+    env: E,
     files: [Arc<FileOf<E>>; 2],
     writer: Mutex<Writer>,
+    /// The number of the last record a sync of the files' data covered; held by a sync, so
+    /// that the syncs asked together wait for one.
+    synced: tokio::sync::Mutex<u64>,
 }
 
 #[derive(Debug)]
@@ -69,6 +77,8 @@ struct Writer {
     /// Whether the other file holds only records the store holds, so that a switch may write
     /// over it.
     spare_free: bool,
+    /// Whether each file holds records written since its last sync.
+    unsynced: [bool; 2],
 }
 
 /// The check of a record of length `len` and number `seq`.
@@ -238,13 +248,16 @@ impl<E: Env> Log<E> {
             })
             .await?;
         Ok(Self {
+            env,
             files,
             writer: Mutex::new(Writer {
                 seq,
                 current: 0,
                 offset: 0,
                 spare_free: true,
+                unsynced: [false; 2],
             }),
+            synced: tokio::sync::Mutex::new(seq),
         })
     }
 
@@ -267,6 +280,7 @@ impl<E: Env> Log<E> {
         let current = writer.current;
         self.files[current].write_all_at(&bytes, writer.offset)?;
         writer.offset += bytes.len() as u64;
+        writer.unsynced[current] = true;
         writer.seq = seq;
         then(group)
     }
@@ -286,6 +300,38 @@ impl<E: Env> Log<E> {
     /// [`switch`](Self::switch): the file left then may be written over at the next.
     pub(crate) fn settled(&self) {
         self.writer().spare_free = true;
+    }
+
+    /// Makes every record written so far durable: one sync of the data of each file that
+    /// holds records not synced, shared by the calls that wait together.
+    pub(crate) async fn sync(&self) -> io::Result<()> {
+        let wanted = self.writer().seq;
+        let mut synced = self.synced.lock().await;
+        if *synced >= wanted {
+            return Ok(());
+        }
+        let (seq, files) = {
+            let mut writer = self.writer();
+            let files: Vec<(usize, Arc<FileOf<E>>)> = (0..2)
+                .filter(|&index| std::mem::take(&mut writer.unsynced[index]))
+                .map(|index| (index, Arc::clone(&self.files[index])))
+                .collect();
+            (writer.seq, files)
+        };
+        let to_sync: Vec<Arc<FileOf<E>>> = files.iter().map(|(_, file)| Arc::clone(file)).collect();
+        let done = self
+            .env
+            .blocking(move || to_sync.iter().try_for_each(|file| file.sync_data()))
+            .await;
+        if let Err(error) = done {
+            let mut writer = self.writer();
+            for (index, _) in files {
+                writer.unsynced[index] = true;
+            }
+            return Err(error);
+        }
+        *synced = seq;
+        Ok(())
     }
 }
 

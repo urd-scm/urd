@@ -20,7 +20,7 @@ use crate::error::VfsError;
 use crate::journal::{JournalEntry, JournalKind};
 use crate::log::{self, LOG_KEY, Log};
 use crate::overlay::{
-    NodeRecord, NodeWhat, Overlay, PinRecord, Snapshot, StateOp, WorkspaceRecord,
+    Durability, NodeRecord, NodeWhat, Overlay, PinRecord, Snapshot, StateOp, WorkspaceRecord,
 };
 
 /// A metadata store that can make every transaction answered so far durable.
@@ -187,6 +187,13 @@ impl<E: Env, M: StateStore> StoreOverlay<E, M> {
             self.submit(writes)?;
             seq = *number;
         }
+        // Records past a gap, of a run a crash cut: the next records must not take their
+        // numbers, which a later opening would replay after them.
+        let found = records.keys().next_back().copied().unwrap_or(0);
+        if found > seq {
+            seq = found;
+            self.submit(vec![log_seq_write(seq)])?;
+        }
         if seq != held {
             self.meta
                 .barrier()
@@ -346,6 +353,24 @@ impl<E: Env, M: StateStore> Overlay for StoreOverlay<E, M> {
                 |writes| self.submit(writes),
             ),
         }
+    }
+
+    async fn persist(&self, level: Durability) -> io::Result<()> {
+        let Some(log) = &self.log else {
+            return self.sync().await;
+        };
+        if level == Durability::Process {
+            // Each group was written to the operating system as it was handed on.
+            return Ok(());
+        }
+        if std::mem::take(&mut self.pending().made) {
+            let (fs, dir) = (self.env.fs().clone(), self.files.clone());
+            if let Err(error) = self.env.blocking(move || fs.sync_dir(&dir)).await {
+                self.pending().made = true;
+                return Err(error);
+            }
+        }
+        log.sync().await
     }
 
     async fn sync(&self) -> io::Result<()> {

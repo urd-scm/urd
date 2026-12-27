@@ -100,6 +100,7 @@ pub(crate) fn build<E: Env, O: Overlay<File = urd_env::FileOf<E>>>(
         next_fh: 1,
         journal,
         invalidations: Vec::new(),
+        lagging: BTreeSet::new(),
         base: workspace.base,
         created: workspace.created,
         clean: 0,

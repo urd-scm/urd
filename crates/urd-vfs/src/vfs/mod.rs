@@ -17,7 +17,7 @@ use urd_types::tree::Tree;
 use crate::cache::FileCache;
 use crate::error::{Errno, VfsError};
 use crate::journal::{JournalKind, JournalToken, Since};
-use crate::overlay::Overlay;
+use crate::overlay::{Durability, Overlay};
 use crate::source::{CHECKED_NODES, Nodes, Source};
 use crate::status::{Status, StatusSince};
 
@@ -241,74 +241,84 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
     /// overlay's state.
     ///
     /// A daemon calls it now and then, and before it stops: a change is durable only after
-    /// a sync or an `fsync`.
+    /// a sync, an `fsync`, or a [`persist`](Self::persist).
     ///
     /// # Errors
     ///
     /// If the overlay fails.
     pub async fn sync(&self) -> Result<(), VfsError> {
-        // The copies first: their records may name them once their bytes are durable.
-        let copies: Vec<(u64, Arc<FileOf<E>>)> = self
-            .lock()
-            .nodes
-            .iter()
-            .filter_map(|(ino, node)| match &node.body {
-                Body::File(file) if file.copied.is_some() => match &file.content {
-                    Content::Overlay { file, .. } => Some((*ino, Arc::clone(file))),
-                    Content::Base { .. } => None,
-                },
-                _ => None,
-            })
-            .collect();
-        if !copies.is_empty() {
-            let files: Vec<Arc<FileOf<E>>> =
-                copies.iter().map(|(_, file)| Arc::clone(file)).collect();
-            self.env
-                .blocking(move || {
-                    files
-                        .iter()
-                        .try_for_each(|file| urd_env::File::sync_data(file.as_ref()))
-                })
-                .await?;
-        }
-        {
-            let mut state = self.lock();
-            for (ino, file) in &copies {
-                state.settle_copy(*ino, file);
-            }
-            let dirty: Vec<u64> = state
-                .nodes
-                .iter()
-                .filter(|(_, node)| {
-                    node.changed && matches!(&node.body, Body::File(file) if file.dirty)
-                })
-                .map(|(ino, _)| *ino)
-                .collect();
-            for ino in dirty {
-                let _ = state.record(ino);
-            }
-            self.finish(&mut state).map_err(|errno| {
-                VfsError::Io(std::io::Error::other(format!(
-                    "the overlay failed: {errno}"
-                )))
-            })?;
-        }
+        self.settle_lagging().await?;
         self.overlay.sync().await?;
         Ok(())
     }
 
     /// Makes every change recorded so far durable to `level`: the records that lag behind
-    /// their inodes (the copies of files of the base, the times that writes changed), then
-    /// the overlay's state, through its log if it keeps one, where a [`sync`](Self::sync)
-    /// makes the whole store durable. For the replies of a mount that must outlive the
-    /// daemon, and a program's sync.
+    /// their files (the copies of files of the base, synced first at either level, so that
+    /// a record never names a copy a power cut may take; the times that writes changed),
+    /// then the overlay's state, through its log if it keeps one, where a
+    /// [`sync`](Self::sync) makes the whole store durable. For the replies of a mount that
+    /// must outlive the daemon, and a program's sync.
     ///
     /// # Errors
     ///
     /// If the disk or the overlay fails.
-    pub async fn persist(&self, level: crate::overlay::Durability) -> Result<(), VfsError> {
-        let _ = level;
-        self.sync().await
+    pub async fn persist(&self, level: Durability) -> Result<(), VfsError> {
+        self.settle_lagging().await?;
+        self.overlay.persist(level).await?;
+        Ok(())
+    }
+
+    /// Hands the overlay the records of the files that lag behind them: syncs the copies of
+    /// files of the base first, whose records may name them once their bytes are durable.
+    async fn settle_lagging(&self) -> Result<(), VfsError> {
+        let (lagging, copies) = {
+            let mut state = self.lock();
+            let lagging = std::mem::take(&mut state.lagging);
+            let copies: Vec<(u64, Arc<FileOf<E>>)> = lagging
+                .iter()
+                .filter_map(|ino| match &state.nodes.get(ino)?.body {
+                    Body::File(file) if file.copied.is_some() => match &file.content {
+                        Content::Overlay { file, .. } => Some((*ino, Arc::clone(file))),
+                        Content::Base { .. } => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            (lagging, copies)
+        };
+        if !copies.is_empty() {
+            let files: Vec<Arc<FileOf<E>>> =
+                copies.iter().map(|(_, file)| Arc::clone(file)).collect();
+            let synced = self
+                .env
+                .blocking(move || {
+                    files
+                        .iter()
+                        .try_for_each(|file| urd_env::File::sync_data(file.as_ref()))
+                })
+                .await;
+            if let Err(error) = synced {
+                self.lock().lagging.extend(lagging);
+                return Err(error.into());
+            }
+        }
+        let mut state = self.lock();
+        for (ino, file) in &copies {
+            state.settle_copy(*ino, file);
+        }
+        for ino in lagging {
+            let dirty = state.nodes.get(&ino).is_some_and(|node| {
+                node.changed && matches!(&node.body, Body::File(file) if file.dirty)
+            });
+            if dirty {
+                let _ = state.record(ino);
+            }
+        }
+        self.finish(&mut state).map_err(|errno| {
+            VfsError::Io(std::io::Error::other(format!(
+                "the overlay failed: {errno}"
+            )))
+        })
     }
 
     /// The token of now: what [`since`](Self::since) takes to give the changes after it.
@@ -432,6 +442,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                     file.dirty = true;
                     node.mtime = now;
                     node.ctime = now;
+                    state.lagging.insert(ino);
                 }
             }
             state.log(JournalKind::Notified, Some(path.clone()));
