@@ -64,10 +64,11 @@
 //!   a path whose change in the workspace is the new tree's is no longer a change.
 //! - A file both sides changed is merged by kind (regular or executable) and by content.
 //!   Contents are merged line by line if all three are text and none is larger than
-//!   [`Options::max_merge_bytes`]: a clean merge becomes the file
-//!   ([`MoveReport::merged`]); otherwise the file holds the merge with conflict markers, the
-//!   lines of each clash between them, named by [`MoveLabels`]. A file made on both sides is
-//!   merged so too, from an empty base.
+//!   [`Options::max_merge_bytes`], by the ladder of `urd-text`, which settles what conflicts
+//!   it can (see below): a clean merge becomes the file ([`MoveReport::merged`]); otherwise
+//!   the file holds the merge with conflict markers, the lines of each clash left between
+//!   them, named by [`MoveLabels`]. A file made on both sides is merged so too, from an
+//!   empty base.
 //! - Where the sides can't be combined, the workspace keeps what it has, and the move
 //!   reports a [`Conflict`] with the three sides: a content that is not text or too large, a
 //!   kind changed both ways, a link changed on one side, a file removed in the workspace and
@@ -76,6 +77,19 @@
 //!   new tree (it stays), a file in the workspace where the new tree has a directory, or a
 //!   directory where it has a file (the workspace's stays, and the new tree's is not there).
 //! - A directory the new tree removed goes, unless the workspace has changes in it.
+//!
+//! The ladder takes the rules of the attributes file (`.urdattributes`) at the root of the
+//! new tree, if it holds one, and what the caller gives in [`Merging`] to
+//! [`Vfs::move_base_with`] ([`Vfs::move_base`] gives nothing): the commands the client may
+//! run (a formatter runs during the move, outside its lock; the command of a file the
+//! rule `regenerate` names is only named, in [`MoveReport::regenerate`], the file holding
+//! the new tree's, for the caller to run after: [`ConflictKind::Regenerate`]), a
+//! syntax-tree merge, and the known resolutions ([`Resolutions`]). Each file whose
+//! conflicts the ladder settled, in part or all, is in [`MoveReport::resolved`], with
+//! what each step settled. Given known resolutions, the workspace keeps, in memory, the
+//! conflicts each move left in files ([`MAX_RECORDS`] files at most); a later move to a
+//! tree that holds such a file as the workspace does, as after its commit, learns what
+//! took each conflict's place, and keeps it ([`MoveReport::learned`]).
 //!
 //! Every entry the move changed shows the time of the move, and so does every directory
 //! with a change below it. The move gives the kernel an [`Invalidation`] for each entry
@@ -121,7 +135,8 @@ pub use error::{Errno, VfsError};
 pub use journal::{JournalEntry, JournalKind, JournalToken, ParseTokenError, Since};
 pub use log::LOG_FILES;
 pub use merging::{
-    MAX_RESOLUTION_BYTES, MAX_RESOLUTIONS, Merging, RESOLUTIONS_FILE, ResolutionStore, Resolutions,
+    MAX_RECORDS, MAX_RESOLUTION_BYTES, MAX_RESOLUTIONS, MAX_STORE_BYTES, Merging, RESOLUTIONS_FILE,
+    ResolutionStore, Resolutions,
 };
 pub use overlay::{
     Durability, NodeRecord, NodeWhat, Overlay, PinRecord, Snapshot, StateOp, WorkspaceRecord,

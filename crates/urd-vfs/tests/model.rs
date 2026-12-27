@@ -1918,7 +1918,9 @@ impl Harness {
             {
                 return (FileOut::Local, clash(ConflictKind::TooLarge));
             }
-            match urd_text::merge(base, &w.data, &o.data) {
+            // The names of the trees are never the attributes file's: the ladder takes
+            // its first step alone.
+            match urd_text::Ladder::default().resolve(at, base, &w.data, &o.data) {
                 Err(urd_text::TextError::NotText) => {
                     return (FileOut::Local, clash(ConflictKind::Binary));
                 }
