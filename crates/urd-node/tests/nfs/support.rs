@@ -297,6 +297,12 @@ impl Upstream {
     }
 }
 
+/// The tree of `items`, with the folders above each: a base builds only the folders it
+/// holds.
+pub(crate) fn with_folders(items: BTreeMap<String, BaseItem>) -> BTreeMap<String, BaseItem> {
+    kept(&items.into_iter().collect::<Vec<_>>())
+}
+
 /// A file of a base.
 pub(crate) fn file(data: &[u8]) -> BaseItem {
     BaseItem::File {

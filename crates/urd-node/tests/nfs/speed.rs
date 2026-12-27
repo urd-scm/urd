@@ -18,7 +18,9 @@ use urd_node::mount::ServeOptions;
 use urd_types::id::TreeId;
 use urd_vfs::MemSource;
 
-use crate::support::{BaseItem, Place, Scratch, build, can_mount, file, one_at_a_time, runtime};
+use crate::support::{
+    BaseItem, Place, Scratch, build, can_mount, file, one_at_a_time, runtime, with_folders,
+};
 
 const FOLDERS: usize = 200;
 const FILES_EACH: usize = 100;
@@ -108,6 +110,7 @@ fn speed_of_a_mount_over_nfs_beside_fuse() {
             data: large,
         },
     );
+    let kept = with_folders(kept);
     let base = build(&source, &kept);
     drop(kept);
     let rt = runtime();

@@ -13,7 +13,7 @@ use urd_vfs::MemSource;
 
 use crate::support::{
     BaseItem, Daemon, Place, Scratch, Upstream, build, can_mount, file, mounted_at, names_in,
-    nfs_port_at, one_at_a_time, runtime,
+    nfs_port_at, one_at_a_time, runtime, with_folders,
 };
 
 fn tree() -> BTreeMap<String, BaseItem> {
@@ -32,7 +32,7 @@ fn tree() -> BTreeMap<String, BaseItem> {
         },
     );
     kept.insert("link".to_owned(), BaseItem::Link(b"run.sh".to_vec()));
-    kept
+    with_folders(kept)
 }
 
 /// The paths of the changes of the status of the working copy `id`, sorted.
@@ -113,6 +113,10 @@ fn a_daemon_serves_a_working_copy_over_nfs_across_its_restart_and_shows_a_move_a
     assert!(top.join(".urd/unmounted").is_file());
     let daemon = rt.block_on(Daemon::start(&node));
     let control = daemon.control();
+    // Its calls wait until it mounted again what it keeps.
+    let listed = rt.block_on(control.list()).unwrap();
+    assert!(listed[0].mounted, "{listed:?}");
+    assert_eq!(listed[0].backend, "nfs");
     assert!(mounted_at(&top));
     assert_eq!(nfs_port_at(&top), Some(port), "the port is kept");
     assert_eq!(fs::read(top.join("notes.txt")).unwrap(), b"kept");
@@ -120,9 +124,6 @@ fn a_daemon_serves_a_working_copy_over_nfs_across_its_restart_and_shows_a_move_a
         fs::read(top.join("made/lib.rs")).unwrap(),
         b"pub fn one() {}\n"
     );
-    let listed = rt.block_on(control.list()).unwrap();
-    assert!(listed[0].mounted, "{listed:?}");
-    assert_eq!(listed[0].backend, "nfs");
 
     // What the client holds of the paths a move changes: their attributes, their names,
     // their bytes.
@@ -201,6 +202,7 @@ fn a_folder_of_five_thousand_names_is_listed_and_removed_over_nfs() {
     for n in 0..5000 {
         kept.insert(format!("big/file-{n:05}"), file(b"x"));
     }
+    let kept = with_folders(kept);
     let base = build(&source, &kept);
     let place = Place::new(&scratch.path("state"), source, base);
     let top = scratch.path("mount");
