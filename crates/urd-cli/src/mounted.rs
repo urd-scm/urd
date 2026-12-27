@@ -10,10 +10,10 @@
 //! `urd status` asks the daemon, and `urd unmount` ends it. `urd commit` has the daemon
 //! record its changes, as a materialized working copy records them, and move it onto the
 //! changeset; `urd sync` and `urd switch` read on the server where it goes, and have the
-//! daemon move it there, merging its changes ([`move_to`]); `urd diff` reads its status
-//! from the daemon and its files through the mount, and the trees it compares with on the
-//! server. The other commands that need a repository refuse with `virtual-working-copy`,
-//! as they don't run there yet.
+//! daemon move it there, merging its changes ([`move_to`]), with the commands the user
+//! allows ([`allowed`]); `urd diff` reads its status from the daemon and its files through
+//! the mount, and the trees it compares with on the server. The other commands that need a
+//! repository refuse with `virtual-working-copy`, as they don't run there yet.
 //!
 //! # Not mounted
 //!
@@ -27,6 +27,7 @@
 //! up costs nothing more, as it stops at the first `.urd` already; the marker is looked for
 //! once, in the `.urd` found, where it holds no [`MOUNT_FILE`].
 
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -34,12 +35,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use urd_env::{EntryKind, Env, File as _, Fs, OpenOptions};
 use urd_node::Control;
+use urd_node::commands::{Allowed, REGENERATE_LIMIT};
 use urd_proto::node::v1 as pn;
 use urd_types::Hash;
 use urd_types::id::{ChangesetId, TreeId};
 
 use crate::checkout::Follows;
 use crate::commands::status::{StateEntry, bad_answer, id_of, mounted_state};
+use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::repo::engine_failure;
 use crate::repository::{DIR_NAME, Location};
@@ -504,7 +507,8 @@ pub struct ConflictEntry {
     pub path: String,
     /// How the sides clash, as a word: `markers` (the file holds both, between conflict
     /// markers), `binary`, `too-large`, `kind`, `link`, `removed-locally`,
-    /// `removed-in-other`, `local-file-other-dir` or `local-dir-other-file`.
+    /// `removed-in-other`, `local-file-other-dir`, `local-dir-other-file` or `regenerate`
+    /// (a command makes the file again, and failed: it holds the changeset's).
     pub kind: &'static str,
     /// The file at the base.
     pub base: Option<StateEntry>,
@@ -527,6 +531,9 @@ impl ConflictEntry {
             "removed-in-other" => "changed here, removed there: it holds the working copy's",
             "local-file-other-dir" => "a file here, a folder there: it holds the working copy's",
             "local-dir-other-file" => "a folder here, a file there: it holds the working copy's",
+            "regenerate" => {
+                "both sides changed it, and its command failed: it holds the changeset's"
+            }
             _ => "the sides clash",
         };
         format!("C  {}: {what}", self.path)
@@ -554,6 +561,58 @@ fn conflict_word(kind: buffa::EnumValue<pn::ConflictKind>) -> Option<&'static st
     })
 }
 
+/// How many conflicts of a file a step of the merge settled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ResolvedEntry {
+    /// The file, as a repository path.
+    pub path: String,
+    /// The step, as a word: `re-align`, `format`, `union`, `ours`, `theirs`, `syntax` or
+    /// `known`.
+    pub step: String,
+    /// How many conflicts it settled.
+    pub hunks: u64,
+}
+
+impl ResolvedEntry {
+    /// What a person is told of it.
+    pub fn text(&self) -> String {
+        let conflicts = if self.hunks == 1 {
+            "conflict"
+        } else {
+            "conflicts"
+        };
+        format!(
+            "{}: {} {conflicts} settled ({})",
+            self.path, self.hunks, self.step
+        )
+    }
+}
+
+/// A file a command made again after the move, as the repository's attributes file says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RegeneratedEntry {
+    /// The file, as a repository path.
+    pub path: String,
+    /// The command: its program, then its arguments.
+    pub command: Vec<String>,
+    /// Whether it ran, in time, and ended with success.
+    pub ok: bool,
+    /// Why it failed, if it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl RegeneratedEntry {
+    /// What a person is told of it.
+    pub fn text(&self) -> String {
+        let command = self.command.join(" ");
+        match &self.error {
+            None => format!("{}: made again by `{command}`", self.path),
+            Some(error) => format!("{}: `{command}` failed: {error}", self.path),
+        }
+    }
+}
+
 /// What a move of a virtual working copy did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MovedTo {
@@ -562,23 +621,83 @@ pub struct MovedTo {
     pub merged: Vec<String>,
     /// The conflicts.
     pub conflicts: Vec<ConflictEntry>,
+    /// What each step of the merge settled, file by file.
+    pub resolved: Vec<ResolvedEntry>,
+    /// The files made again by a command.
+    pub regenerated: Vec<RegeneratedEntry>,
+}
+
+/// The programs the user's file allows the merges of a sync or a switch to run, found on
+/// the path of the call: see [`allowed`].
+///
+/// # Errors
+///
+/// The failures of reading the configuration.
+pub async fn allowed_by<E: Env>(context: &mut Context<E>) -> Result<Allowed, Failure> {
+    let names = context
+        .config()
+        .await?
+        .merge_commands
+        .as_ref()
+        .map_or_else(Vec::new, |setting| setting.value.clone());
+    if names.is_empty() {
+        return Ok(Allowed::default());
+    }
+    Ok(allowed(context.env(), &names, context.vars().get("PATH")))
+}
+
+/// The programs `names`, which the user's file allows the merges to run
+/// (`merge.commands`), each found in the folders of `search`, the variable `PATH`: the first
+/// file of its name, for a name that holds no separator of paths. One found nowhere is left
+/// out.
+pub fn allowed<E: Env>(env: &E, names: &[String], search: Option<&OsStr>) -> Allowed {
+    let Some(search) = search else {
+        return Allowed::default();
+    };
+    let dirs: Vec<PathBuf> = std::env::split_paths(search)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    let mut found = Vec::new();
+    for name in names {
+        if !urd_node::commands::is_name(name) {
+            continue;
+        }
+        let file = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.clone()
+        };
+        for dir in &dirs {
+            let path = dir.join(&file);
+            // Opened, a link is followed, and a folder refused.
+            if env.fs().open(&path, &OpenOptions::read_only()).is_ok() {
+                found.push((name.clone(), path));
+                break;
+            }
+        }
+    }
+    Allowed::new(found)
 }
 
 /// Has the daemon `control` move the virtual working copy `mounted`, on `from`, to `to`,
 /// whose root tree is `tree`, at the version `version` of what it follows, merging its
-/// changes; following `follows` from there if given.
+/// changes; following `follows` from there if given. The merges may run the formatters
+/// `allowed` allows; then the command of each file the repository's attributes file says
+/// is made again, if `allowed` allows it, runs in the working copy, on `env`, without a
+/// shell, within [`REGENERATE_LIMIT`]: a file it made is a conflict no more.
 ///
 /// # Errors
 ///
 /// `changed-during-call` if the working copy is no longer on `from`, as when another
 /// command moved it meanwhile; the daemon's failures; `io` for an answer that does not
 /// read.
-pub async fn move_to(
+pub async fn move_to<E: Env>(
+    env: &E,
     control: &Control,
     mounted: &Mounted,
     from: ChangesetId,
     (to, tree, version): (ChangesetId, TreeId, u64),
-    follows: Option<&Follows>,
+    (follows, allowed): (Option<&Follows>, &Allowed),
 ) -> Result<MovedTo, Failure> {
     let location = Location::of_top(mounted.top.clone());
     let bytes = |hash: Hash| hash.as_bytes().to_vec();
@@ -589,6 +708,14 @@ pub async fn move_to(
         root_tree: bytes(tree.hash()),
         version,
         follows: follows.map_or_else(String::new, ToString::to_string),
+        commands: allowed
+            .programs()
+            .map(|(program, path)| pn::AllowedCommand {
+                program: program.to_owned(),
+                path: path.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .collect(),
         ..Default::default()
     };
     let answer = control
@@ -623,10 +750,73 @@ pub async fn move_to(
             other,
         });
     }
+    let resolved = answer
+        .resolved
+        .iter()
+        .flat_map(|file| {
+            file.settled.iter().map(|settled| ResolvedEntry {
+                path: file.path.clone(),
+                step: settled.step.clone(),
+                hunks: settled.hunks,
+            })
+        })
+        .collect();
+    let regenerated = regenerate(env, mounted, allowed, &answer.regenerate).await;
+    // A file its command made again is a conflict no more.
+    conflicts.retain(|conflict| {
+        conflict.kind != "regenerate"
+            || !regenerated
+                .iter()
+                .any(|made: &RegeneratedEntry| made.ok && made.path == conflict.path)
+    });
     Ok(MovedTo {
         merged: answer.merged,
         conflicts,
+        resolved,
+        regenerated,
     })
+}
+
+/// Runs the command of each file of `files` in the folder of `mounted`, if `allowed`
+/// allows it, each command once, in the order of the files: what each did.
+async fn regenerate<E: Env>(
+    env: &E,
+    mounted: &Mounted,
+    allowed: &Allowed,
+    files: &[pn::Regenerate],
+) -> Vec<RegeneratedEntry> {
+    let mut ran: Vec<(urd_text::Command, Result<(), String>)> = Vec::new();
+    let mut made = Vec::with_capacity(files.len());
+    for file in files {
+        let command = urd_text::Command {
+            program: file.program.clone(),
+            args: file.args.clone(),
+        };
+        let result = if let Some((_, result)) = ran.iter().find(|(done, _)| *done == command) {
+            result.clone()
+        } else {
+            let (runner, line) = (allowed.clone().in_dir(&mounted.top), command.clone());
+            let result = match env
+                .blocking(move || runner.run(&line, REGENERATE_LIMIT))
+                .await
+            {
+                Ok(done) if done.ok => Ok(()),
+                Ok(done) => Err(done.why()),
+                Err(error) => Err(error.to_string()),
+            };
+            ran.push((command.clone(), result.clone()));
+            result
+        };
+        let mut line = vec![command.program];
+        line.extend(command.args);
+        made.push(RegeneratedEntry {
+            path: file.path.clone(),
+            command: line,
+            ok: result.is_ok(),
+            error: result.err(),
+        });
+    }
+    made
 }
 
 /// The failure of a command that does not run yet in the virtual working copy `top`.

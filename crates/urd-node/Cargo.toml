@@ -31,6 +31,8 @@ urd-proto = { workspace = true, features = ["client"] }
 # The client of the servers upstream, and the server of its own calls.
 urd-rpc = { path = "../urd-rpc" }
 urd-store.workspace = true
+# The commands the merges may run answer the resolver's questions.
+urd-text = { path = "../urd-text" }
 urd-types.workspace = true
 
 # The virtual working copies it mounts, on Linux: the FUSE protocol, the core of a workspace,

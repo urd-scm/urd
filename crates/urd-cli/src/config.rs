@@ -12,6 +12,7 @@
 //! | `remote.<name>.url` | string | the base URL of a repository on a server, under a name of the repository's (`urd remote add` writes it); read from the repository's file only |
 //! | `server.remote` | string | the remote that is the repository's server: every command then works through it, and `.urd/store` keeps a cache of what it read (`urd publish` and `urd clone` write it); read from the repository's file only |
 //! | `node.cache-limit` | integer or string | the most the caches of the daemon of the machine (`urd node`) take on the disk: bytes, or a number and a unit, `"10 GiB"` (see [`crate::node::parse_size`]); 10 GiB if absent. The variable `URD_NODE_CACHE_LIMIT` wins over it. Read from the user's file only |
+//! | `merge.commands` | array of strings | the programs, by name, that the merges of a sync or a switch may run where the repository's attributes file declares them: a formatter (`format`), a command that makes a file again (`regenerate`). Each is found on the user's path when the command runs; one the list doesn't name never runs, nor a name with a separator of paths. None if absent (see [`crate::mounted::allowed`]). Read from the user's file only |
 //!
 //! A key that this version does not know is a warning, not a failure, as a newer version may
 //! have written it. Nothing is ever guessed from the system: no login, no host name. A wrong
@@ -109,6 +110,8 @@ pub struct Settings {
     pub checkout_links: Option<bool>,
     /// `node.cache-limit`, in bytes.
     pub node_cache_limit: Option<u64>,
+    /// `merge.commands`.
+    pub merge_commands: Option<Vec<String>>,
 }
 
 /// Where the value of a setting came from.
@@ -218,6 +221,12 @@ pub async fn load<E: Env>(
                 file.display()
             ));
         }
+        if own && settings.merge_commands.is_some() {
+            warnings.push(format!(
+                "{}: `{MERGE_COMMANDS}` belongs in the user's file: ignored here",
+                file.display()
+            ));
+        }
         if !own && settings.checkout_links.is_some() {
             warnings.push(format!(
                 "{}: `{CHECKOUT_LINKS}` belongs in a repository's own file, `.urd/{FILE_NAME}`: \
@@ -243,6 +252,12 @@ pub async fn load<E: Env>(
         }
         if let Some(value) = settings.node_cache_limit.filter(|_| !own) {
             config.node_cache_limit = Some(Setting {
+                value,
+                source: Source::File(file.to_path_buf()),
+            });
+        }
+        if let Some(value) = settings.merge_commands.filter(|_| !own) {
+            config.merge_commands = Some(Setting {
                 value,
                 source: Source::File(file.to_path_buf()),
             });
@@ -448,6 +463,10 @@ pub fn parse(file: &Path, bytes: &[u8]) -> Result<(Settings, Vec<String>), Failu
             settings.node_cache_limit = parse_node(file, text, value, &mut unknown)?;
             continue;
         }
+        if name == "merge" {
+            settings.merge_commands = parse_merge(file, text, value, &mut unknown)?;
+            continue;
+        }
         if name != "user" {
             unknown.push((key.span().start, name.to_owned()));
             continue;
@@ -573,6 +592,65 @@ fn parse_node(
         limit = Some(bytes);
     }
     Ok(limit)
+}
+
+/// The table `merge` of the file `file`, whose text is `text`: its `commands`, if it sets
+/// them. Its other keys go to `unknown`, with where they are.
+///
+/// # Errors
+///
+/// `invalid-config` if it is not a table, its commands not an array of names of programs.
+fn parse_merge(
+    file: &Path,
+    text: &str,
+    value: &toml::Spanned<DeValue<'_>>,
+    unknown: &mut Vec<(usize, String)>,
+) -> Result<Option<Vec<String>>, Failure> {
+    let DeValue::Table(fields) = value.get_ref() else {
+        return Err(wrong_type(
+            file,
+            text,
+            "merge",
+            "a table",
+            value.span().start,
+        ));
+    };
+    let names = "an array of names of programs, each without a separator of paths";
+    let mut commands = None;
+    for (name, value) in fields {
+        if name.get_ref() != "commands" {
+            unknown.push((name.span().start, format!("merge.{}", name.get_ref())));
+            continue;
+        }
+        let DeValue::Array(items) = value.get_ref() else {
+            return Err(wrong_type(
+                file,
+                text,
+                MERGE_COMMANDS,
+                names,
+                value.span().start,
+            ));
+        };
+        let mut programs = Vec::with_capacity(items.len());
+        for item in items {
+            match item.get_ref() {
+                DeValue::String(program) if urd_node::commands::is_name(program) => {
+                    programs.push(program.to_string());
+                }
+                _ => {
+                    return Err(wrong_type(
+                        file,
+                        text,
+                        MERGE_COMMANDS,
+                        names,
+                        item.span().start,
+                    ));
+                }
+            }
+        }
+        commands = Some(programs);
+    }
+    Ok(commands)
 }
 
 /// Whether the TOML `text` sets the key `name` at its top: a table or a value.

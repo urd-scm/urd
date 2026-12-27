@@ -10,6 +10,7 @@
 //! | [`WORKSPACES_DIR`]`/<id>/`[`OVERLAY_DIR`] | its changes: the files it changed, and the state of its inodes |
 //! | [`FILES_DIR`]`/<key>/` | the contents read, shared by the working copies of one repository read with the same regions: they count toward the bound of the caches, past which those not open are evicted, the one used least lately first (see [`crate::NodeOptions::with_cache_limit`]) |
 //! | [`REDIRECTIONS_DIR`]`/<id>/<path>` | the folder of each path the working copy redirects: never evicted, removed with the working copy |
+//! | [`RESOLUTIONS_DIR`]`/<key>/` | the resolutions of conflicts learned from the commits of the working copies of one repository read with the same regions, as for [`FILES_DIR`]: bounded (see [`urd_vfs::ResolutionStore`]) |
 //!
 //! The folder of a working copy is the user's; nothing of its state is in it, but a marker
 //! under the mount: `.urd/`[`UNMOUNTED_FILE`], a document [`UNMOUNTED_SCHEMA`] that names
@@ -110,8 +111,8 @@ use urd_types::Hash;
 use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::RepoPath;
 use urd_vfs::{
-    FileCache, JournalToken, Lookups, MoveLabels, MoveReport, Options, Overlay as _, ROOT,
-    RequestFs as _, Status, StoreOverlay, Vfs, VfsError,
+    FileCache, JournalToken, Lookups, Merging, MoveLabels, MoveReport, Options, Overlay as _,
+    ROOT, RequestFs as _, ResolutionStore, Status, StoreOverlay, Vfs, VfsError,
 };
 
 pub(crate) use service::WorkspaceService;
@@ -123,6 +124,7 @@ pub use crate::place::{FILES_DIR, REDIRECTIONS_DIR};
 
 use crate::Shared;
 use crate::backend::{Notifier, Served};
+use crate::commands::Allowed;
 use crate::gate::split_url;
 use crate::mount::{Redirections, ServeOptions, URD_DIR_NAME};
 use crate::nfs::NfsRecord;
@@ -133,6 +135,9 @@ use tokens::Legacy;
 
 /// The folder of the working copies, in the daemon's folder.
 pub const WORKSPACES_DIR: &str = "workspaces";
+/// The folder of the resolutions of conflicts learned, in the daemon's folder: one per
+/// repository read with the same regions, as [`FILES_DIR`].
+pub const RESOLUTIONS_DIR: &str = "resolutions";
 
 /// The file that says what a working copy is, in its folder.
 pub const RECORD_FILE: &str = "record.json";
@@ -344,6 +349,8 @@ pub(crate) struct Workspaces<E: Env> {
     waited: tokio::sync::Notify,
     /// The tokens of the daemon's user, which the working copies fetch with.
     tokens: Arc<UserTokens<E>>,
+    /// The resolutions learned, by the key of their folder, opened once.
+    resolutions: std::sync::Mutex<BTreeMap<String, Arc<ResolutionStore<E>>>>,
 }
 
 /// What a failure of the disk is, as a call's error.
@@ -362,6 +369,7 @@ impl<E: Env> Workspaces<E> {
             after_a_call: false,
             waited: tokio::sync::Notify::new(),
             tokens: Arc::new(tokens),
+            resolutions: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1298,7 +1306,9 @@ impl<E: Env> Workspaces<E> {
         self.save(&record)
             .await
             .map_err(ConnectError::unavailable)?;
-        let report = self.go(&mut record, &held.vfs, &target).await;
+        let report = self
+            .go(&mut record, &held.vfs, &target, Allowed::default())
+            .await;
         tell(&held, &report.map_err(ConnectError::unavailable)?).await;
         Ok(pn::CommitResponse {
             changeset: made.id.hash().as_bytes().to_vec(),
@@ -1366,8 +1376,14 @@ impl<E: Env> Workspaces<E> {
         self.save(&record)
             .await
             .map_err(ConnectError::unavailable)?;
+        let allowed = Allowed::new(
+            request
+                .commands
+                .iter()
+                .map(|command| (command.program.clone(), PathBuf::from(&command.path))),
+        );
         let report = self
-            .go(&mut record, &held.vfs, &target)
+            .go(&mut record, &held.vfs, &target, allowed)
             .await
             .map_err(ConnectError::unavailable)?;
         tell(&held, &report).await;
@@ -1379,8 +1395,62 @@ impl<E: Env> Workspaces<E> {
                 .map(|path| path.as_str().to_owned())
                 .collect(),
             conflicts: report.conflicts.iter().map(service::conflict).collect(),
+            resolved: report.resolved.iter().map(service::resolved).collect(),
+            regenerate: report.regenerate.iter().map(service::regenerate).collect(),
             ..Default::default()
         })
+    }
+
+    /// What the merges of a move of the working copy of `record` use: the commands
+    /// `allowed`, run in its folder, and the resolutions of its repository, if they open.
+    async fn merging(&self, record: &Record, allowed: Allowed) -> Merging {
+        let commands = (!allowed.is_empty())
+            .then(|| Arc::new(allowed.in_dir(&record.top)) as Arc<dyn urd_text::Commands>);
+        Merging {
+            commands,
+            resolutions: self
+                .resolutions_of(record)
+                .await
+                .map(|store| store as Arc<dyn urd_vfs::Resolutions>),
+            ..Merging::default()
+        }
+    }
+
+    /// The resolutions learned in the working copies of the repository of `record`, read
+    /// with its regions; `None`, said in the log, if they can't be opened.
+    async fn resolutions_of(&self, record: &Record) -> Option<Arc<ResolutionStore<E>>> {
+        let (origin, repo) = split_url(&record.url)?;
+        let key = files_key(&origin, &repo, &record.regions);
+        if let Some(store) = self
+            .resolutions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
+            return Some(Arc::clone(store));
+        }
+        let (env, dir) = (
+            self.shared.env.clone(),
+            self.dir.join(RESOLUTIONS_DIR).join(&key),
+        );
+        let opened = self
+            .shared
+            .env
+            .blocking(move || ResolutionStore::open(env, &dir))
+            .await;
+        match opened {
+            Ok(store) => {
+                let mut stores = self
+                    .resolutions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                Some(Arc::clone(stores.entry(key).or_insert(Arc::new(store))))
+            }
+            Err(error) => {
+                tracing::warn!(id = %record.id, %error, "the resolutions learned don't open");
+                None
+            }
+        }
     }
 
     /// What a commit or a move of the working copy `id`, mounted, holds of it.
@@ -1558,18 +1628,27 @@ impl<E: Env> Workspaces<E> {
             }
         };
         tracing::info!(id = %record.id, changeset = %target.changeset, "a move under way is finished");
-        self.go(record, vfs, &target).await.map(Some)
+        self.go(record, vfs, &target, Allowed::default())
+            .await
+            .map(Some)
     }
 
-    /// Moves `vfs` to `target`, then its record, durably.
+    /// Moves `vfs` to `target`, then its record, durably. Its merges run the commands
+    /// `allowed`, and take and learn the resolutions of its repository.
     async fn go(
         &self,
         record: &mut Record,
         vfs: &WorkspaceVfs<E>,
         target: &Target,
+        allowed: Allowed,
     ) -> Result<MoveReport, String> {
+        let merging = self.merging(record, allowed).await;
         let report = vfs
-            .move_base(TreeId::from_hash(target.tree), &MoveLabels::default())
+            .move_base_with(
+                TreeId::from_hash(target.tree),
+                &MoveLabels::default(),
+                &merging,
+            )
             .await
             .map_err(|error| format!("moving its base: {error}"))?;
         record.changeset = target.changeset.to_string();

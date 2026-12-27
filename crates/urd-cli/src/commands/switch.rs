@@ -37,13 +37,13 @@ use urd_types::id::ChangesetId;
 use crate::api::Api;
 use crate::checkout::{self, Follows};
 use crate::cli::SwitchArgs;
-use crate::commands::sync::{clean, move_to, no_such_workspace, write_conflicts};
+use crate::commands::sync::{clean, move_to, no_such_workspace, write_conflicts, write_settled};
 use crate::context::Context;
 use crate::failure::{Details, Failure};
 use crate::follow;
 use crate::git::IgnoreRules;
 use crate::materialize::{Moved, StoreTrees, materialize, record_links_as_files};
-use crate::mounted::{self, ConflictEntry, Mounted};
+use crate::mounted::{self, ConflictEntry, Mounted, RegeneratedEntry, ResolvedEntry};
 use crate::output::{Answer, Document};
 use crate::progress::Line;
 use crate::repo::{self, Access, Opened, engine_failure};
@@ -72,6 +72,10 @@ pub struct Switched {
     pub merged: Vec<String>,
     /// The conflicts of that merge.
     pub conflicts: Vec<ConflictEntry>,
+    /// What each step of that merge settled, file by file.
+    pub resolved: Vec<ResolvedEntry>,
+    /// The files a command made again after that merge.
+    pub regenerated: Vec<RegeneratedEntry>,
     /// Whether the working copy is virtual, whose files no switch writes.
     #[serde(skip)]
     pub mounted: bool,
@@ -100,6 +104,7 @@ impl Answer for Switched {
                 self.removed
             )?;
         }
+        write_settled(&self.resolved, &self.regenerated, out)?;
         write_conflicts(&self.conflicts, out)
     }
 }
@@ -183,7 +188,8 @@ pub async fn run<E: Env>(
     err: &mut dyn io::Write,
 ) -> Result<Switched, Failure> {
     if let Some(mounted) = context.mounted().await? {
-        return Box::pin(of_mounted(args, context, &mounted)).await;
+        let allowed = mounted::allowed_by(context).await?;
+        return Box::pin(of_mounted(args, context, &mounted, &allowed)).await;
     }
     let location = context.repository().await?;
     let rules = context.ignore_rules().await?;
@@ -221,6 +227,7 @@ async fn of_mounted<E: Env>(
     args: &SwitchArgs,
     context: &Context<E>,
     mounted: &Mounted,
+    allowed: &urd_node::commands::Allowed,
 ) -> Result<Switched, Failure> {
     let location = Location::of_top(mounted.top.clone());
     let control = mounted::control(context.env(), &mounted.node).await?;
@@ -263,11 +270,12 @@ async fn of_mounted<E: Env>(
     };
     let tree = client.root_tree(head).await.map_err(failed)?;
     let moved = mounted::move_to(
+        context.env(),
         &control,
         mounted,
         kept.changeset,
         (head, tree, version),
-        Some(&follows),
+        (Some(&follows), allowed),
     )
     .await?;
     Ok(Switched {
@@ -279,6 +287,8 @@ async fn of_mounted<E: Env>(
         removed: 0,
         merged: moved.merged,
         conflicts: moved.conflicts,
+        resolved: moved.resolved,
+        regenerated: moved.regenerated,
         mounted: true,
     })
 }
@@ -386,6 +396,8 @@ async fn switch<E: Env, M: MetaBackend>(
         removed: moved.removed,
         merged: Vec::new(),
         conflicts: Vec::new(),
+        resolved: Vec::new(),
+        regenerated: Vec::new(),
         mounted: false,
     })
 }
