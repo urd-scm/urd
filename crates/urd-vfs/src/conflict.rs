@@ -1,6 +1,7 @@
 //! What a move of the base answers: the files merged, and the conflicts, each with the three
 //! sides a conflicted changeset can carry.
 
+use urd_text::{Command, Settled};
 use urd_types::id::TreeId;
 use urd_types::path::RepoPath;
 
@@ -39,6 +40,11 @@ pub enum ConflictKind {
     /// The workspace has a directory, with changes of its own, where the other side has a
     /// file: the workspace keeps its directory, and the other side's file is not there.
     LocalDirOtherFile,
+    /// Both sides changed the lines of a file that the repository's attributes say is made
+    /// again by a command (`regenerate`), and conflicts were left: the file holds the other
+    /// side's, for the command, which the client may run, to make again
+    /// ([`MoveReport::regenerate`]).
+    Regenerate,
 }
 
 /// A path a move of the base couldn't merge.
@@ -82,6 +88,26 @@ impl Default for MoveLabels {
     }
 }
 
+/// A file whose conflicts the ladder of the merge settled, in part or all: which step
+/// settled how many.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Resolved {
+    /// The file.
+    pub path: RepoPath,
+    /// What each step settled, in the order of the steps.
+    pub settled: Vec<Settled>,
+}
+
+/// A file to make again by a command, once the move is done: see
+/// [`ConflictKind::Regenerate`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Regenerate {
+    /// The file.
+    pub path: RepoPath,
+    /// The command, as the repository's attributes declare it.
+    pub command: Command,
+}
+
 /// What a move of the base did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MoveReport {
@@ -102,4 +128,14 @@ pub struct MoveReport {
     /// as long as it holds them. A daemon whose kernel keeps attributes it never hears are
     /// stale, as an NFS client, touches each, and every directory above it.
     pub changed: Vec<RepoPath>,
+    /// The files whose conflicts the ladder settled, in part or all, in the order of their
+    /// paths: a file all settled is among [`MoveReport::merged`] too.
+    pub resolved: Vec<Resolved>,
+    /// The files to make again by a command, in the order of their paths, each a conflict
+    /// of the kind [`ConflictKind::Regenerate`].
+    pub regenerate: Vec<Regenerate>,
+    /// How many resolutions the move learned: from files the workspace held, settled, that
+    /// the tree moved to holds alike, as after a commit, where an earlier move left
+    /// conflicts.
+    pub learned: usize,
 }

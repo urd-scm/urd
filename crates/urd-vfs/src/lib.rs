@@ -107,6 +107,7 @@ mod conflict;
 mod error;
 mod journal;
 mod log;
+mod merging;
 mod overlay;
 mod request;
 mod source;
@@ -115,10 +116,13 @@ mod store;
 mod vfs;
 
 pub use cache::FileCache;
-pub use conflict::{Conflict, ConflictKind, MoveLabels, MoveReport};
+pub use conflict::{Conflict, ConflictKind, MoveLabels, MoveReport, Regenerate, Resolved};
 pub use error::{Errno, VfsError};
 pub use journal::{JournalEntry, JournalKind, JournalToken, ParseTokenError, Since};
 pub use log::LOG_FILES;
+pub use merging::{
+    MAX_RESOLUTION_BYTES, MAX_RESOLUTIONS, Merging, RESOLUTIONS_FILE, ResolutionStore, Resolutions,
+};
 pub use overlay::{
     Durability, NodeRecord, NodeWhat, Overlay, PinRecord, Snapshot, StateOp, WorkspaceRecord,
 };
