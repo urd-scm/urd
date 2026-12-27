@@ -18,6 +18,8 @@
 //! - Below a commit the target has at another id: the commits and tags that name it differ,
 //!   each saying why, a commit kept whole written as git writes one.
 //! - Packs of a bounded number of objects.
+//! - Files and directories changed a little at each commit: written as deltas of the version
+//!   written before at the same path, in chains of a bounded depth.
 //! - A tree that is not the tree the repository gives stops the export before git is given
 //!   anything; a path that is no repository, or can't be looked at, and a program of git
 //!   that is not there, are refused.
@@ -61,8 +63,8 @@ use urd_types::path::RepoPath;
 
 use exports::made::made_in_urd;
 use exports::{
-    by_hand, check_exact, check_packs, everything_as_in, fsck_strict, imported, objects_of,
-    pack_dir, references_of, stream_of, to_git_of,
+    MAX_DEPTH, PackEntry, by_hand, check_exact, check_packs, everything_as_in, fsck_strict,
+    imported, objects_of, pack_dir, pack_entries, references_of, stream_of, to_git_of,
 };
 use support::Scratch;
 use support::maker::{Seen, make, references};
@@ -725,6 +727,109 @@ async fn packs_of_a_bounded_number_of_objects_hold_each_object_once() {
         assert!(report.packs.len() > 2, "{:?}", report.packs);
         check_exact(&scratch, &repo, &target, &report, &each);
     }
+}
+
+/// A history made by hand in a new repository `name`: `count` commits on `main`, each
+/// changing one line of the file `src/f` of 300 lines, beside files that never change. Gives
+/// the repository and each version of `src/f`.
+fn a_line_at_a_time(
+    scratch: &Scratch,
+    name: &str,
+    count: usize,
+) -> (std::path::PathBuf, Vec<Vec<u8>>) {
+    let repo = init(scratch, name);
+    let still = put(
+        scratch,
+        &repo,
+        &[(Kind::Blob, b"never changes\n".repeat(40))],
+    )[0];
+    let mut lines: Vec<String> = (0..300)
+        .map(|n| format!("line {n} of the file f\n"))
+        .collect();
+    let (mut versions, mut parent) = (Vec::new(), None);
+    for n in 0..count {
+        lines[n * 7 % 300] = format!("line {n}, changed at commit {n}\n");
+        let bytes = lines.concat().into_bytes();
+        let blob = put(scratch, &repo, &[(Kind::Blob, bytes.clone())])[0];
+        versions.push(bytes);
+        let names = ["a", "b", "c", "d", "e", "g", "h"];
+        let mut entries: Vec<(&str, &[u8], Oid)> = names
+            .iter()
+            .map(|name| ("100644", name.as_bytes(), still))
+            .collect();
+        entries.insert(5, ("100644", b"f", blob));
+        let src = put(scratch, &repo, &[(Kind::Tree, tree(&entries))])[0];
+        let root = put(
+            scratch,
+            &repo,
+            &[(
+                Kind::Tree,
+                tree(&[("100644", b"README", still), ("40000", b"src", src)]),
+            )],
+        )[0];
+        let mut commit = format!("tree {root}\n");
+        if let Some(parent) = parent {
+            writeln!(commit, "parent {parent}").unwrap();
+        }
+        write!(commit, "{PEOPLE}\ncommit {n}\n").unwrap();
+        parent = Some(put(scratch, &repo, &[(Kind::Commit, commit.into_bytes())])[0]);
+    }
+    set_references(scratch, &repo, &[("refs/heads/main", parent.unwrap())]);
+    (repo, versions)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_changes_a_little_is_written_as_deltas_of_bounded_depth() {
+    let Some(scratch) = Scratch::new() else {
+        return;
+    };
+    let count = 2 * MAX_DEPTH as usize + 20;
+    let (repo, versions) = a_line_at_a_time(&scratch, "lines.git", count);
+    let api = imported(&repo, Config::default()).await;
+    let export = everything_as_in(&api, &repo).await;
+    let target = scratch.path("target.git");
+    let (report, each) = to_git_of(&api, &export, &GitTarget::new(&target)).await;
+    // Every object at its id, each delta of an object of its kind before it, at most
+    // `MAX_DEPTH` deep.
+    check_exact(&scratch, &repo, &target, &report, &each);
+    let packs: Vec<_> = pack_dir(&target)
+        .into_iter()
+        .filter(|path| path.extension() == Some(OsStr::new("pack")))
+        .collect();
+    let entries = pack_entries(&scratch, &target, &packs[0]);
+    let versions_of_f: BTreeSet<Oid> = versions
+        .iter()
+        .map(|bytes| oid(Kind::Blob, bytes).unwrap())
+        .collect();
+    let (whole, deltas): (Vec<&PackEntry>, Vec<&PackEntry>) = entries
+        .iter()
+        .filter(|entry| versions_of_f.contains(&entry.id))
+        .partition(|entry| entry.delta.is_none());
+    // Each version of `f` a delta of the one before it, but one in every `MAX_DEPTH + 1`.
+    assert_eq!(
+        whole.len(),
+        count.div_ceil(MAX_DEPTH as usize + 1),
+        "{whole:?}"
+    );
+    assert_eq!(deltas.len(), count - whole.len());
+    assert!(
+        deltas
+            .iter()
+            .any(|entry| entry.delta.unwrap().0 == MAX_DEPTH)
+    );
+    // The trees too, `src` and the root.
+    let trees = entries
+        .iter()
+        .filter(|entry| entry.kind == Kind::Tree && entry.delta.is_some())
+        .count();
+    assert!(
+        trees >= 2 * (count - 2 * whole.len()),
+        "{trees} trees are deltas"
+    );
+    // So the pack is far smaller than the versions of `f` alone.
+    let all: usize = versions.iter().map(Vec::len).sum();
+    let pack = std::fs::metadata(&packs[0]).unwrap().len();
+    assert!(pack < (all / 10) as u64, "a pack of {pack} bytes");
 }
 
 /// The people of a commit kept whole, its committer before its author.
