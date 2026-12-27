@@ -21,6 +21,7 @@ pub mod ls;
 pub mod node;
 pub mod promote;
 pub mod publish;
+pub mod redirect;
 pub mod refs;
 pub mod region;
 pub mod remote;

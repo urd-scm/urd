@@ -167,11 +167,14 @@ pub enum Code {
     NoDaemon,
     /// A command in a virtual working copy that is not mounted.
     NotMounted,
+    /// A redirection of a path that may not be redirected, or a removal of one of a path
+    /// that is not.
+    RedirectRefused,
 }
 
 impl Code {
     /// Every code, in the order of the table in the crate documentation.
-    pub const ALL: [Self; 60] = [
+    pub const ALL: [Self; 61] = [
         Self::Usage,
         Self::NotARepository,
         Self::InvalidConfig,
@@ -232,6 +235,7 @@ impl Code {
         Self::VirtualWorkingCopy,
         Self::NoDaemon,
         Self::NotMounted,
+        Self::RedirectRefused,
     ];
 
     /// Its name: lowercase words joined by dashes.
@@ -297,6 +301,7 @@ impl Code {
             Self::VirtualWorkingCopy => "virtual-working-copy",
             Self::NoDaemon => "no-daemon",
             Self::NotMounted => "not-mounted",
+            Self::RedirectRefused => "redirect-refused",
         }
     }
 
@@ -343,6 +348,7 @@ impl Code {
             | Self::VirtualWorkingCopy
             | Self::NoDaemon
             | Self::NotMounted
+            | Self::RedirectRefused
             | Self::NotEmpty
             | Self::NoSuchWorkspace
             | Self::WorkspaceExists
@@ -422,7 +428,8 @@ pub enum Details {
         start: PathBuf,
         /// What named it: `working-directory` (searched up from there), `--repository` or
         /// `URD_REPOSITORY` (only there); `unmount` for the folder of `urd unmount`, where no
-        /// virtual working copy is.
+        /// virtual working copy is; `redirect` for the top of a materialized working copy,
+        /// where `urd redirect` serves nothing.
         from: &'static str,
     },
     /// Of `invalid-config`.
@@ -858,6 +865,18 @@ pub enum Details {
         /// not run.
         error: Option<String>,
     },
+    /// Of `redirect-refused`.
+    RedirectRefused {
+        /// The path, from the top of the working copy.
+        path: String,
+        /// Why: `tracked` (the working copy's changeset holds it, or files below it),
+        /// `untracked` (the working copy holds what its changeset doesn't there), `overlaps`
+        /// (inside or above another redirected path), `reserved` (`.urd`, or a path in it),
+        /// or `not-redirected` (a removal of a path that is not).
+        reason: &'static str,
+        /// The other redirected path, for `overlaps`.
+        other: Option<String>,
+    },
 }
 
 /// A commit that does not verify, as a document writes it.
@@ -966,6 +985,7 @@ impl Details {
             Self::VirtualWorkingCopy { .. } => Code::VirtualWorkingCopy,
             Self::NoDaemon { .. } => Code::NoDaemon,
             Self::NotMounted { .. } => Code::NotMounted,
+            Self::RedirectRefused { .. } => Code::RedirectRefused,
         }
     }
 }

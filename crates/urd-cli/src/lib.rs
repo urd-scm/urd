@@ -157,6 +157,7 @@
 //! | `virtual-working-copy` | 1 | a command that does not run yet in a virtual working copy, one the machine's daemon mounts: there, `urd status` and `urd unmount` do |
 //! | `no-daemon` | 1 | `urd clone` of a virtual working copy, or `urd unmount`, with no daemon of the machine running to mount it, or the daemon turned off |
 //! | `not-mounted` | 1 | a command in a virtual working copy that is not mounted: its daemon does not run, has not mounted it again, could not, or keeps it no more; `urd unmount` of one its daemon could not mount, without `--discard`, as its changes can't be read |
+//! | `redirect-refused` | 1 | `urd redirect add` of a path the working copy holds anything at, tracked or not, of `.urd`, or of a path inside or above a redirected one; `urd redirect remove` of a path that is not redirected |
 //!
 //! A panic is a bug, not a failure: nothing catches it.
 //!
@@ -262,8 +263,10 @@
 //! are read, into the one cache, and whose changes it keeps in its folder; it mounts them
 //! again when it starts. In one, `urd status` and `urd diff` ask the daemon, `urd commit`
 //! has it record the changes on the server, `urd sync` and `urd switch` have it move the
-//! working copy with its changes, `urd unmount` ends it, and the other commands that need a
-//! repository refuse with `virtual-working-copy` (see [`mounted`]). Elsewhere, a clone is
+//! working copy with its changes, `urd unmount` ends it, `urd redirect` serves paths of it,
+//! as the output of a build, from folders of the daemon's on the local disk, and the other
+//! commands that need a repository refuse with `virtual-working-copy` (see [`mounted`]).
+//! Elsewhere, a clone is
 //! `--materialized`. Under the mount, the folder holds `.urd/unmounted`, which names the
 //! working copy: a command run there while it is not mounted finds it, and refuses with
 //! `not-mounted`, rather than look for a working copy in the folders above.
@@ -343,8 +346,8 @@ pub use failure::{Code, Details, Exit, Failure};
 pub use output::{Answer, Document, Parts, Stop};
 
 use cli::{
-    Cli, Command, ExportArgs, ExportCommand, ImportCommand, NodeCommand, RegionCommand,
-    RemoteCommand, VerifyCommand, WsCommand,
+    Cli, Command, ExportArgs, ExportCommand, ImportCommand, NodeCommand, RedirectCommand,
+    RegionCommand, RemoteCommand, VerifyCommand, WsCommand,
 };
 use output::{Json, Reply};
 
@@ -446,7 +449,8 @@ pub fn wants_threads(args: &[OsString]) -> bool {
 }
 
 /// Runs one of the commands of remote repositories: `remote`, `login`, `logout`,
-/// `publish`, `clone`, `sync` and `unmount`; and `node`, the daemon that serves them.
+/// `publish`, `clone`, `sync`, `unmount` and `redirect`; and `node`, the daemon that serves
+/// them.
 async fn dispatch_remote<E: Env>(
     command: Command,
     context: &mut Context<E>,
@@ -466,6 +470,13 @@ async fn dispatch_remote<E: Env>(
         Command::Clone(args) => reply(commands::clone::run(&args, context, err).await),
         Command::Sync => reply(commands::sync::run(context, err).await),
         Command::Unmount(args) => reply(commands::unmount::run(&args, context).await),
+        Command::Redirect(args) => match args.command {
+            RedirectCommand::Add { path } => reply(commands::redirect::add(&path, context).await),
+            RedirectCommand::Remove { path, discard } => {
+                reply(commands::redirect::remove(&path, discard, context).await)
+            }
+            RedirectCommand::List => reply(commands::redirect::list(context).await),
+        },
         Command::Node(args) => match args.command {
             None => reply(commands::node::run(context, err).await),
             Some(NodeCommand::Status) => reply(commands::node::status(context).await),
@@ -715,6 +726,7 @@ async fn dispatch<E: Env>(
             | Command::Clone(_)
             | Command::Sync
             | Command::Unmount(_)
+            | Command::Redirect(_)
             | Command::Node(_)),
         ) => Box::pin(dispatch_remote(command, context, err)).await,
         Some(
