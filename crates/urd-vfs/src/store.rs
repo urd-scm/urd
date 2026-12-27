@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::{self, Future};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +18,7 @@ use urd_types::path::{Name, RepoPath};
 
 use crate::error::VfsError;
 use crate::journal::{JournalEntry, JournalKind};
+use crate::log::{self, LOG_KEY, Log};
 use crate::overlay::{
     NodeRecord, NodeWhat, Overlay, PinRecord, Snapshot, StateOp, WorkspaceRecord,
 };
@@ -58,12 +60,25 @@ pub const STATE_DIR: &str = "state";
 /// it syncs the folder of the files if a file was made since the last sync, so that a
 /// durable record never names a file whose name a crash can take; after it, it removes the
 /// files whose removal was asked before it began.
+///
+/// [`StoreOverlay::logged`] keeps besides a log of the state, in the two files
+/// [`LOG_FILES`](crate::LOG_FILES) of its folder: each group is written to the operating
+/// system before the call that made it answers, so that a crash of the daemon leaves it
+/// whole, and the store holds with each group the number of its record. Any opening replays
+/// into the store the records that follow the last group it holds, as long as they follow
+/// each other; a sync switches to the other file, whose records the store then holds.
 pub struct StoreOverlay<E: Env, M> {
     env: E,
+    /// The folder of the overlay.
+    dir: PathBuf,
     files: PathBuf,
     meta: M,
     limits: Limits,
     pending: Mutex<Pending>,
+    /// The log, once turned on.
+    log: Option<Log<E>>,
+    /// Whether the records of a log left in the folder were replayed into the store.
+    recovered: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -118,23 +133,67 @@ impl<E: Env, M: StateStore> StoreOverlay<E, M> {
         env.blocking(move || create_dir_durable(&fs, &at)).await?;
         Ok(Self {
             env,
+            dir: dir.to_path_buf(),
             files,
             meta,
             limits: Limits::default(),
             pending: Mutex::new(Pending::default()),
+            log: None,
+            recovered: AtomicBool::new(false),
         })
     }
 
     /// The overlay, keeping from now on a log of its state in its folder: each group of
     /// changes is written to the operating system before the call that made it answers, so
     /// that a crash of the daemon loses none, and the next opening replays it. For a mount
-    /// whose kernel outlives the daemon, as an NFSv3 client does.
+    /// whose kernel outlives the daemon, as an NFS client does.
     ///
     /// # Errors
     ///
     /// If the disk or the store fails.
-    pub async fn logged(self) -> Result<Self, VfsError> {
+    pub async fn logged(mut self) -> Result<Self, VfsError> {
+        if self.log.is_some() {
+            return Ok(self);
+        }
+        let seq = self.recover().await?;
+        self.recovered.store(true, Ordering::SeqCst);
+        self.log = Some(Log::open(self.env.clone(), &self.dir, seq).await?);
         Ok(self)
+    }
+
+    /// Replays into the store the records of a log left in the folder that follow the last
+    /// group it holds, and makes them durable: gives the number of the last record it then
+    /// holds.
+    async fn recover(&self) -> Result<u64, VfsError> {
+        let (fs, dir) = (self.env.fs().clone(), self.dir.clone());
+        let records = self.env.blocking(move || log::read_all(&fs, &dir)).await?;
+        let held = self
+            .meta
+            .get(LOG_KEY)
+            .await
+            .map_err(|error| VfsError::Io(meta_error(error)))?
+            .value
+            .map(|entry| decode_log_seq(&entry.value))
+            .transpose()
+            .map_err(VfsError::Corrupt)?
+            .unwrap_or(0);
+        let mut seq = held;
+        for (number, payload) in records.range(held.saturating_add(1)..) {
+            if *number != seq + 1 {
+                break;
+            }
+            // The group holds the number of its record, which the store keeps with it.
+            let writes = log::decode_writes(payload).map_err(VfsError::Corrupt)?;
+            self.submit(writes)?;
+            seq = *number;
+        }
+        if seq != held {
+            self.meta
+                .barrier()
+                .await
+                .map_err(|error| VfsError::Io(meta_error(error)))?;
+        }
+        Ok(seq)
     }
 
     /// The store of the state.
@@ -233,6 +292,12 @@ impl<E: Env, M: StateStore> Overlay for StoreOverlay<E, M> {
     type File = FileOf<E>;
 
     async fn load(&self) -> Result<Snapshot, VfsError> {
+        if !self.recovered.swap(true, Ordering::SeqCst)
+            && let Err(error) = self.recover().await
+        {
+            self.recovered.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
         let mut snapshot = Snapshot::default();
         let mut range = KeyRange::all();
         loop {
@@ -269,10 +334,27 @@ impl<E: Env, M: StateStore> Overlay for StoreOverlay<E, M> {
                 writes.push(write);
             }
         }
-        self.submit(writes)
+        match &self.log {
+            None => self.submit(writes),
+            // The group with the number of its record, which the store keeps with it.
+            Some(log) => log.append(
+                |seq| {
+                    let mut writes = writes;
+                    writes.push(log_seq_write(seq));
+                    writes
+                },
+                |writes| self.submit(writes),
+            ),
+        }
     }
 
     async fn sync(&self) -> io::Result<()> {
+        // The groups handed on from now go to the other file of the log, if it may be
+        // written over; once the barrier holds, the one left holds only groups the store
+        // holds.
+        if let Some(log) = &self.log {
+            log.switch();
+        }
         let (made, removals) = {
             let mut pending = self.pending();
             (
@@ -293,6 +375,9 @@ impl<E: Env, M: StateStore> Overlay for StoreOverlay<E, M> {
             pending.made |= made;
             pending.removals.extend(removals);
             return Err(error);
+        }
+        if let Some(log) = &self.log {
+            log.settled();
         }
         if !removals.is_empty() {
             let fs = self.env.fs().clone();
@@ -358,10 +443,26 @@ impl<E: Env, M: StateStore> Overlay for StoreOverlay<E, M> {
 // ----- the encoding of the records -----
 //
 // Keys: `w` the workspace, `h` the high mark, `n<ino>` a node, `d<dir><name>` a delta,
-// `b<dir>` a block, `p<dir><name>` a pin, `j<seq>` a journal entry, `r<run>` a run;
-// numbers as 8 big-endian bytes. Values start with the version of their format, 1.
+// `b<dir>` a block, `p<dir><name>` a pin, `j<seq>` a journal entry, `r<run>` a run, `l`
+// the number of the last record of the log whose group the store holds (only once a log
+// was kept); numbers as 8 big-endian bytes. Values start with the version of their format,
+// 1.
 
 const VERSION: u8 = 1;
+
+/// The write that keeps the number of the record of the log of a group, in the group.
+fn log_seq_write(seq: u64) -> Write {
+    let mut value = vec![VERSION];
+    value.extend_from_slice(&seq.to_be_bytes());
+    Write::Put(LOG_KEY.to_vec(), value)
+}
+
+fn decode_log_seq(value: &[u8]) -> Result<u64, String> {
+    let mut reader = Reader::new(value, "the number of the log")?;
+    let seq = reader.u64()?;
+    reader.end()?;
+    Ok(seq)
+}
 
 fn key(tag: u8, number: u64) -> Vec<u8> {
     let mut key = Vec::with_capacity(9);
@@ -629,6 +730,9 @@ fn decode_record(snapshot: &mut Snapshot, key: &[u8], value: &[u8]) -> Result<()
             let created = reader.time()?;
             reader.end()?;
             snapshot.workspace = Some(WorkspaceRecord { base, created });
+        }
+        Some(b'l') => {
+            decode_log_seq(value)?;
         }
         Some(b'h') => {
             let mut reader = Reader::new(value, "the high mark")?;

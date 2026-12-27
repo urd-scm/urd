@@ -63,10 +63,13 @@ fn copied() -> Vec<u8> {
     (0..100_000_u32).map(|i| (i % 241) as u8 + 1).collect()
 }
 
-async fn open(env: &SimEnv, source: &MemSource, base: TreeId) -> io::Result<SimVfs> {
-    let overlay = StoreOverlay::open_local(env.clone(), Path::new("/ws"))
+async fn open(env: &SimEnv, source: &MemSource, base: TreeId, logged: bool) -> io::Result<SimVfs> {
+    let mut overlay = StoreOverlay::open_local(env.clone(), Path::new("/ws"))
         .await
         .map_err(io::Error::other)?;
+    if logged {
+        overlay = overlay.logged().await.map_err(io::Error::other)?;
+    }
     let cache = FileCache::open(env.clone(), Path::new("/cache")).await?;
     Vfs::open(
         env.clone(),
@@ -265,12 +268,14 @@ fn base() -> (MemSource, TreeId) {
 
 /// Runs the script until it has acknowledged `steps` steps and a little more, cuts the power,
 /// boots again, and returns how many steps were acknowledged, what the boot found, and
-/// whether the journal could tell what changed since the token of each step.
+/// whether the journal could tell what changed since the token of each step. With `logged`,
+/// the overlay keeps its log.
 fn cut_after(
     seed: u64,
     steps: u64,
     extra: u64,
     mode: CrashMode,
+    logged: bool,
 ) -> (u64, Result<Found, String>, Vec<bool>) {
     let (source, base) = base();
     let mut sim = SimBuilder::new(seed)
@@ -290,7 +295,7 @@ fn cut_after(
         );
         async move {
             let first = booted.borrow().is_empty();
-            let vfs = match open(&env, &source, base).await {
+            let vfs = match open(&env, &source, base, logged).await {
                 Ok(vfs) => vfs,
                 Err(error) => {
                     booted.borrow_mut().push(Err(error.to_string()));
@@ -350,7 +355,10 @@ fn cut_after(
     (acknowledged, found, complete)
 }
 
-fn check(acknowledged: u64, found: &Found, what: &str) {
+/// Checks what a boot found after `acknowledged` steps were acknowledged. With `lenient`,
+/// a removal not acknowledged may be there too, as the overlay's log may keep it: then
+/// every step before it must be.
+fn check(acknowledged: u64, found: &Found, what: &str, lenient: bool) {
     let get = |path: &str| found[path].as_deref();
     if acknowledged >= 1 {
         // The rename is whole or not made: the file is at one name.
@@ -385,7 +393,7 @@ fn check(acknowledged: u64, found: &Found, what: &str) {
     }
     if acknowledged >= 5 {
         assert_eq!(get("dir/inner.txt"), None, "{what}: dir/inner.txt");
-    } else {
+    } else if !lenient {
         assert_eq!(get("dir/inner.txt"), Some(&b"inner"[..]), "{what}: inner");
     }
     if acknowledged >= 6 {
@@ -423,10 +431,10 @@ fn every_change_an_fsync_acknowledged_survives_a_power_cut_and_the_workspace_ope
         } else {
             CrashMode::AnySubset
         };
-        let (acknowledged, found, complete) = cut_after(seed, steps, extra, mode);
+        let (acknowledged, found, complete) = cut_after(seed, steps, extra, mode, false);
         let what = format!("seed {seed}, cut after step {acknowledged} ({mode:?})");
         let found = found.unwrap_or_else(|error| panic!("{what}: {error}"));
-        check(acknowledged, &found, &what);
+        check(acknowledged, &found, &what, false);
         // A token given once its step was durable still tells what changed since: the
         // journal kept every entry before it.
         let durable = usize::try_from(acknowledged.min(8)).unwrap();
@@ -440,6 +448,48 @@ fn every_change_an_fsync_acknowledged_survives_a_power_cut_and_the_workspace_ope
     }
     assert_eq!(cuts, 48);
     assert!(lost_tokens > 0, "no token was past what a cut kept");
+}
+
+#[test]
+fn with_the_log_every_change_an_fsync_acknowledged_survives_a_power_cut_and_the_workspace_opens() {
+    // The log's records not synced may be torn or lost by the cut: the opening replays those
+    // that follow the store, never one after a gap, and what the boot finds is a state the
+    // workspace was in.
+    for seed in 0..48_u64 {
+        let steps = seed % 10;
+        let extra = (seed * 5) % 40;
+        let mode = if seed % 2 == 0 {
+            CrashMode::AnySubset
+        } else {
+            CrashMode::Prefix
+        };
+        let (acknowledged, found, complete) = cut_after(seed, steps, extra, mode, true);
+        let what = format!("seed {seed}, cut after step {acknowledged} ({mode:?}), logged");
+        let found = found.unwrap_or_else(|error| panic!("{what}: {error}"));
+        // The last step whose names show, acknowledged or not: every step before it is
+        // there whole.
+        let mut seen = 0_u64;
+        if found["sub/new"].is_some() {
+            seen = 4;
+        }
+        if found["dir/inner.txt"].is_none() {
+            seen = 5;
+        }
+        if found["dir/big"].is_some() {
+            seen = 6;
+        }
+        check(
+            acknowledged.max(seen.saturating_sub(1)),
+            &found,
+            &what,
+            true,
+        );
+        let durable = usize::try_from(acknowledged.min(8)).unwrap();
+        assert!(
+            complete[..durable].iter().all(|complete| *complete),
+            "{what}: the journal lost a token it gave: {complete:?}"
+        );
+    }
 }
 
 // ----- a move of the base cut by a power cut -----
