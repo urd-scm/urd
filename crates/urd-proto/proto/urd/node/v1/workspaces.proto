@@ -33,6 +33,16 @@ service Workspaces {
   // Moves a working copy to another changeset, merging its changes into it: what it
   // follows may change too.
   rpc Move(MoveRequest) returns (MoveResponse);
+  // Serves a path of a working copy from a folder of the daemon's on the local disk: the
+  // mount shows a symbolic link there, to the folder, so that what a program writes under
+  // it, as the output of a build, never goes through the mount. The path is no part of
+  // the working copy: never in its status, nor committed. Refused for a path where the
+  // working copy holds anything, tracked or not, for `.urd` and what is in it, and for a
+  // path inside or above another redirection; a path redirected already is kept as it is.
+  rpc Redirect(RedirectRequest) returns (RedirectResponse);
+  // Stops serving a path of a working copy from a folder of the daemon's: the link goes,
+  // and the folder with what it holds if asked.
+  rpc Unredirect(UnredirectRequest) returns (UnredirectResponse);
 }
 
 // A working copy of the daemon.
@@ -62,6 +72,19 @@ message Workspace {
   // in milliseconds since the Unix epoch. 0 if it is mounted, or if no try would mount it,
   // as its record is wrong: an unmount that discards its changes ends it then.
   uint64 next_try = 11;
+  // The paths it serves from folders of the daemon's, in the order of the paths.
+  repeated Redirection redirections = 12;
+}
+
+// A path of a working copy that the mount shows as a symbolic link to a folder of the
+// daemon's on the local disk.
+message Redirection {
+  // The path, from the top of the working copy.
+  string path = 1;
+  // The folder, absolute: the target of the link. The daemon makes it when the path is
+  // redirected, when it mounts the working copy, and when the link is read and it is
+  // missing.
+  string folder = 2;
 }
 
 message MountRequest {
@@ -189,6 +212,18 @@ enum Refusal {
   REFUSAL_DENIED = 3;
   // The working copy moved since the call was asked: worth a second call.
   REFUSAL_MOVED = 4;
+  // A redirection of a path the changeset of the working copy holds, a file or a folder
+  // of files: they would be out of reach.
+  REFUSAL_TRACKED = 5;
+  // A redirection of a path where the working copy holds what its changeset doesn't:
+  // it would stay in its status, out of reach. Removed first, the path can be redirected.
+  REFUSAL_UNTRACKED = 6;
+  // A redirection of a path inside or above another: `path` names the other.
+  REFUSAL_OVERLAPS = 7;
+  // A redirection of `.urd`, or of a path in it: the mount's own.
+  REFUSAL_RESERVED = 8;
+  // A path that is not redirected, for a call that stops serving one.
+  REFUSAL_NOT_REDIRECTED = 9;
 }
 
 message Refused {
@@ -279,4 +314,43 @@ message MoveResponse {
   repeated Conflict conflicts = 3;
   // Why the daemon refused the move, if it did: nothing moved.
   Refused refused = 4;
+}
+
+message RedirectRequest {
+  // The working copy's id.
+  string workspace = 1;
+  // The path, from the top of the working copy.
+  string path = 2;
+}
+
+message RedirectResponse {
+  // The redirection, made or kept; none if it was refused.
+  Redirection redirection = 1;
+  // Whether the path was redirected already: nothing changed.
+  bool kept = 2;
+  // Why the daemon refused it, if it did: nothing changed.
+  Refused refused = 3;
+  // The working copy, with its redirections.
+  Workspace workspace = 4;
+}
+
+message UnredirectRequest {
+  // The working copy's id.
+  string workspace = 1;
+  // The path, from the top of the working copy.
+  string path = 2;
+  // Whether the folder goes too, with what it holds: else it is kept, and serves the path
+  // again if it is redirected again.
+  bool discard = 3;
+}
+
+message UnredirectResponse {
+  // The redirection that was; none if the call was refused.
+  Redirection redirection = 1;
+  // Whether its folder was removed.
+  bool discarded = 2;
+  // Why the daemon refused it, if it did: nothing changed.
+  Refused refused = 3;
+  // The working copy, with its redirections.
+  Workspace workspace = 4;
 }
