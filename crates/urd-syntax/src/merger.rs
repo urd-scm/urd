@@ -109,7 +109,7 @@ pub(crate) fn merge(
             return Err(NotHandled::ResultUnparsable);
         }
     }
-    merger.check_changes_kept(&trees, &tree, &result)?;
+    merger.check_changes_kept(&result)?;
     Ok(Merged::Clean(result))
 }
 
@@ -1695,67 +1695,14 @@ impl<'n> Merger<'_, '_> {
     }
 
     /// Checks that the merged file keeps each side's changes, token by token (see the
-    /// crate documentation).
-    ///
-    /// The children of the root found in all four versions (by their text) hold the same
-    /// tokens in each: they are left out, which can only make the check stricter.
-    fn check_changes_kept(
-        &mut self,
-        trees: &[Tree],
-        merged_tree: &Tree,
-        merged: &[u8],
-    ) -> Result<()> {
+    /// crate documentation), counting the tokens of each whole text: two nodes with no
+    /// space between them may make one token.
+    fn check_changes_kept(&mut self, merged: &[u8]) -> Result<()> {
         let texts = [self.texts[0], self.texts[1], self.texts[2], merged];
-        let roots = [
-            trees[0].root_node(),
-            trees[1].root_node(),
-            trees[2].root_node(),
-            merged_tree.root_node(),
-        ];
-        // The children of each root, by the hash of their text.
-        let mut children: [Vec<(u64, Node<'_>)>; 4] = Default::default();
-        for at in 0..4 {
-            let mut cursor = roots[at].walk();
-            if cursor.goto_first_child() {
-                loop {
-                    let child = cursor.node();
-                    let text = &texts[at][child.start_byte()..child.end_byte()];
-                    children[at].push((hash(4, text), child));
-                    if !cursor.goto_next_sibling() {
-                        break;
-                    }
-                }
-            }
-            children[at].sort_unstable_by_key(|(hash, _)| *hash);
-        }
-        // Each version's children beyond those all four share.
-        let mut cursors = [0usize; 4];
-        let mut left: [Vec<Node<'_>>; 4] = Default::default();
-        while let Some(next) = (0..4)
-            .filter_map(|at| children[at].get(cursors[at]).map(|(hash, _)| *hash))
-            .min()
-        {
-            let runs = [0, 1, 2, 3].map(|at| {
-                let from = cursors[at];
-                while children[at]
-                    .get(cursors[at])
-                    .is_some_and(|(hash, _)| *hash == next)
-                {
-                    cursors[at] += 1;
-                }
-                from..cursors[at]
-            });
-            let shared = runs.iter().map(ExactSizeIterator::len).min().unwrap_or(0);
-            for (at, run) in runs.into_iter().enumerate() {
-                left[at].extend(children[at][run].iter().skip(shared).map(|(_, node)| *node));
-            }
-        }
         let mut counts: Vec<Vec<u64>> = Vec::with_capacity(4);
-        for at in 0..4 {
+        for text in texts {
             let mut tokens = Vec::new();
-            for node in &left[at] {
-                tokens_of(&texts[at][node.start_byte()..node.end_byte()], &mut tokens);
-            }
+            tokens_of(text, &mut tokens);
             self.charge(tokens.len())?;
             counts.push(tokens);
         }
