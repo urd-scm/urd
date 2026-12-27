@@ -35,14 +35,16 @@ fn tree() -> BTreeMap<String, BaseItem> {
     kept
 }
 
-/// The paths of the changes of the status of the working copy `id`.
+/// The paths of the changes of the status of the working copy `id`, sorted.
 fn changes(rt: &tokio::runtime::Runtime, control: &urd_node::Control, id: &str) -> Vec<String> {
     let status = rt.block_on(control.status(id, None)).unwrap();
-    status
+    let mut paths: Vec<String> = status
         .changes
         .iter()
         .map(|change| change.path.clone())
-        .collect()
+        .collect();
+    paths.sort_unstable();
+    paths
 }
 
 #[test]
@@ -183,7 +185,7 @@ fn a_backend_the_daemon_has_not_is_refused() {
     request.backend = "zfs".to_owned();
     let error = rt.block_on(control.mount(request)).unwrap_err();
     assert!(error.to_string().contains("no backend"), "{error}");
-    assert!(rt.block_on(control.list()).unwrap().is_empty());
+    assert_eq!(rt.block_on(control.list()).unwrap().len(), 0);
     rt.block_on(daemon.stop());
 }
 

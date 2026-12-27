@@ -636,6 +636,11 @@ fn check(items: &[(String, BaseItem)], ops: &[Op]) -> Result<(), TestCaseError> 
     let got: Diff = status
         .changes
         .iter()
+        .filter(|change| {
+            // A file removed while open goes once closed, maybe not yet.
+            let name = change.path.as_str().rsplit('/').next().unwrap_or_default();
+            shown(name.as_bytes())
+        })
         .map(|change| (change.path.as_str().to_owned(), change.before, change.after))
         .collect();
     let base_files = files(&tree_of_base(&kept));
