@@ -6,8 +6,8 @@ Usage: slices.py BASE OUTPUT [--packages A,B] [--re REGEX]
 Lists the mutants of what changed in `crates/` between BASE and HEAD (`cargo mutants
 --in-diff`), of the packages named only if any are, and of those only the ones whose name
 matches REGEX if one is given (cargo-mutants' `--re`). Groups them by package and by the tests
-that cover their files (`mutants-tests.txt`), and cuts each group into slices of about
-`PER_SLICE` mutants, fewer for a package whose mutants are slow to test (`SLOW`). Writes
+that cover their files (`mutants-tests.txt`), and cuts each group into slices of at most
+`PER_SLICE` mutants, fewer where `TIMES` says that many would take more than `BUDGET`. Writes
 `mutants=<json>` and `fuzz=<json>` to OUTPUT, the file `$GITHUB_OUTPUT` names, and the diff to
 `gate.diff`, which each slice makes again from the same commits.
 """
@@ -22,9 +22,15 @@ import subprocess
 import sys
 
 PER_SLICE = 40
-# Packages whose mutants each take minutes (each builds and runs many slow test programs), and
-# how many of them a slice holds, so that a slice ends well within the job's time limit.
-SLOW = {"urd-cli": 12}
+# The seconds a slice plans for, of the job's 300 minutes: room for a slower runner, and for
+# mutants that run into the test timeout (600 s).
+BUDGET = 3 * 3600
+# Packages whose mutants take minutes, timed on a runner: the seconds a slice takes before its
+# first mutant (the dependencies, built when the cache holds none, then its tests), then for
+# each mutant, seconds for each test program it builds (the library's unit tests count as one)
+# and seconds besides. The command line, unoptimized, took 42 s a mutant for one program,
+# 65 s for two, 76 to 123 s for nine or ten, 171 s for fifteen, and 1.5 to 4 min to start.
+TIMES = {"urd-cli": (300, 30, 10)}
 # The optimization level a package's tests are built with for its mutants: 1 by default, as a
 # little optimization runs tests several times faster for a little more to build. The command
 # line's tests run in seconds, but optimized, its test programs take many minutes to build: as
@@ -48,6 +54,34 @@ def rules():
     return found
 
 
+def programs(args, targets):
+    """How many test programs `cargo test` builds with `args`, out of `targets`, all if none."""
+    named = [a for a in args.split() if a == "--lib" or a.startswith("--test=")]
+    return len(named) if named else targets
+
+
+def estimate(package, args, targets, count):
+    """The seconds a slice of `count` mutants of `package` testing with `args` takes, if known."""
+    if package not in TIMES:
+        return None
+    start, each, per_program = TIMES[package]
+    return start + count * (each + per_program * programs(args, targets))
+
+
+def per_slice(package, args, targets):
+    """How many mutants of `package` testing with `args` a slice holds."""
+    if package not in TIMES:
+        return PER_SLICE
+    one = estimate(package, args, targets, 1) - estimate(package, args, targets, 0)
+    return max(1, min(PER_SLICE, (BUDGET - TIMES[package][0]) // one))
+
+
+def label(package, files):
+    """A short name of a group's files, for the name of its slices."""
+    first = sorted(files)[0].removeprefix(f"crates/{package}/").removeprefix("src/")
+    return first if len(files) == 1 else f"{first} +{len(files) - 1}"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base")
@@ -56,15 +90,18 @@ def main():
     parser.add_argument("--re", default="", help="only the mutants whose name matches")
     options = parser.parse_args()
     packages = [p.strip() for p in options.packages.split(",") if p.strip()]
-    if packages:
-        metadata = subprocess.run(
-            ["cargo", "metadata", "--no-deps", "--format-version=1"],
-            capture_output=True, text=True, check=True,
-        ).stdout
-        known = {p["name"] for p in json.loads(metadata)["packages"]}
-        unknown = sorted(set(packages) - known)
-        if unknown:
-            sys.exit(f"no such package: {', '.join(unknown)}")
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version=1"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    # How many targets of each package `cargo test` builds and runs.
+    test_targets = {
+        p["name"]: sum(1 for t in p["targets"] if {"lib", "bin", "test"} & set(t["kind"]))
+        for p in json.loads(metadata)["packages"]
+    }
+    unknown = sorted(set(packages) - set(test_targets))
+    if unknown:
+        sys.exit(f"no such package: {', '.join(unknown)}")
 
     diff = subprocess.run(
         ["git", "diff", options.base, "HEAD", "--", "crates/"],
@@ -105,11 +142,14 @@ def main():
               "this file: each of its mutants builds and runs every test of its package")
 
     slices = []
+    estimates = []
     for (package, args), (files, count) in sorted(groups.items()):
-        n = max(1, math.ceil(count / SLOW.get(package, PER_SLICE)))
+        n = math.ceil(count / per_slice(package, args, test_targets[package]))
+        seconds = estimate(package, args, test_targets[package], math.ceil(count / n))
         for k in range(n):
+            estimates.append(f" ~{seconds // 60} min" if seconds else "")
             slices.append({
-                "name": f"{package} {k + 1}/{n} ({count})",
+                "name": f"{package} {label(package, files)} {k + 1}/{n} ({count})",
                 "package": package,
                 "files": " ".join(sorted(files)),
                 "args": args,
@@ -122,8 +162,8 @@ def main():
         out.write(f"mutants={json.dumps(slices)}\n")
         out.write(f"fuzz={json.dumps(targets)}\n")
     print(f"{len(mutants)} mutants in {len(slices)} slices; {len(targets)} fuzz targets")
-    for s in slices:
-        print(f"  {s['name']}: {s['args'] or 'all the tests of the package'}")
+    for s, estimated in zip(slices, estimates):
+        print(f"  {s['name']}{estimated}: {s['args'] or 'all the tests of the package'}")
 
 
 if __name__ == "__main__":
