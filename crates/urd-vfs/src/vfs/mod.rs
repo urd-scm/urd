@@ -19,6 +19,7 @@ use urd_types::tree::Tree;
 use crate::cache::FileCache;
 use crate::error::{Errno, VfsError};
 use crate::journal::{JournalKind, JournalToken, Since};
+use crate::merging::Records;
 use crate::overlay::{Durability, Overlay};
 use crate::source::{CHECKED_NODES, Nodes, Source};
 use crate::status::{Status, StatusSince};
@@ -124,6 +125,9 @@ pub struct Vfs<E: Env, S, O> {
     /// [`CHECKED_NODES`]: read again, they are checked against their ids and their places,
     /// not alone again. Held only to look one up or note one, never while a fetch waits.
     checked: Mutex<CheckedNodes>,
+    /// The conflicts the moves left in files, to learn from once committed; kept only for
+    /// a move given known resolutions.
+    records: Mutex<Records>,
 }
 
 impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
@@ -155,6 +159,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             state: Mutex::new(state),
             status: tokio::sync::Mutex::new(None),
             checked: Mutex::new(CheckedNodes::new(CHECKED_NODES)),
+            records: Mutex::new(Records::default()),
         })
     }
 

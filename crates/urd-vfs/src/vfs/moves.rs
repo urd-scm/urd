@@ -14,8 +14,8 @@
 //!
 //! It runs in rounds. A round walks the trees under the lock without changing anything but
 //! what memory holds, and notes what it lacks: comparisons of two trees, listings, contents,
-//! and line merges, made then and written to files of their own outside the lock, side by
-//! side. Each pair of trees is compared once, reading each of their nodes once; the rounds
+//! and line merges, whose sides it reads then, to be merged by the ladder and written to
+//! files of their own outside the lock, side by side. Each pair of trees is compared once, reading each of their nodes once; the rounds
 //! after it take the comparison as made. Once a round lacks nothing, a second walk in the
 //! same hold of the lock makes the changes, as one group for the overlay, which a sync makes
 //! durable before the move returns.
@@ -27,6 +27,7 @@ use std::time::SystemTime;
 
 use futures_util::future::{join_all, join5};
 use urd_env::{Env, File as _, FileOf};
+use urd_text::{ATTRIBUTES_FILE, Attributes, Command, Resolution, Settled};
 use urd_types::changeset::FileKind;
 use urd_types::id::{ContentId, TreeId};
 use urd_types::path::{Name, RepoPath};
@@ -34,10 +35,10 @@ use urd_types::shard::Change;
 use urd_types::tree::{self, Entry as BaseEntry};
 
 use crate::cache::FileCache;
-use crate::conflict::{Conflict, ConflictKind, MoveLabels, MoveReport};
+use crate::conflict::{Conflict, ConflictKind, MoveLabels, MoveReport, Regenerate, Resolved};
 use crate::error::{Errno, VfsError};
 use crate::journal::JournalKind;
-use crate::merging::Merging;
+use crate::merging::{MAX_ATTRIBUTES_BYTES, Merged, Merging, Records, Resolver};
 use crate::overlay::{Overlay, PinRecord, StateOp, WorkspaceRecord};
 use crate::request::ROOT;
 use crate::source::Source;
@@ -194,13 +195,20 @@ pub(crate) struct MergeKey {
 /// What a line merge gave.
 pub(crate) enum Outcome<F> {
     /// Bytes, in the synced file of the overlay numbered `key`: the merge, or, if not clean,
-    /// the merge with conflict markers.
+    /// the merge with conflict markers, or the other side's file for a command to make
+    /// again.
     File {
         key: u64,
         file: Arc<F>,
         size: u64,
         id: ContentId,
         clean: bool,
+        /// What each step of the ladder settled.
+        settled: Vec<Settled>,
+        /// The command that makes the file again.
+        regenerate: Option<Command>,
+        /// The conflicts left, to learn from once committed.
+        record: Option<Arc<Resolution>>,
     },
     /// A side is not text.
     Binary,
@@ -208,15 +216,13 @@ pub(crate) enum Outcome<F> {
     TooLarge,
 }
 
-/// A line merge made under the lock, to be written outside it.
-enum Made {
-    Bytes {
-        key: u64,
-        bytes: Vec<u8>,
-        clean: bool,
-    },
-    Binary,
-    TooLarge,
+/// The three sides of a line merge, read under the lock, to be merged and written outside
+/// it, to the file of the overlay numbered `key`.
+struct Made {
+    key: u64,
+    base: Vec<u8>,
+    local: Vec<u8>,
+    other: Vec<u8>,
 }
 
 /// What a round of the move lacks.
@@ -239,6 +245,32 @@ impl Wants {
     }
 }
 
+/// What a move is given, and what its rounds keep from one to the next.
+struct Moving<'a, E: Env> {
+    to: TreeId,
+    labels: &'a MoveLabels,
+    merging: &'a Merging,
+    /// The files whose conflicts an earlier move left, to learn from.
+    recorded: &'a BTreeSet<RepoPath>,
+    /// What the merges use, made at the first round that merges.
+    resolver: Option<Arc<Resolver>>,
+    /// The merges written, to be let go if the move doesn't take them.
+    outcomes: BTreeMap<MergeKey, Outcome<FileOf<E>>>,
+}
+
+/// What the rounds of a move did.
+struct Moved {
+    report: MoveReport,
+    /// The files of the overlay the move let go.
+    retired: Vec<u64>,
+    /// The merges taken.
+    used: BTreeSet<MergeKey>,
+    /// The conflicts each merged file holds, none if clean.
+    records: Vec<(RepoPath, Option<Arc<Resolution>>)>,
+    /// The files to learn from, and their bytes.
+    learn: Vec<(RepoPath, Vec<u8>)>,
+}
+
 /// A walk of the two trees: looking for what it lacks, or making the changes.
 struct Walk<'a, E: Env, O> {
     state: &'a mut State<FileOf<E>>,
@@ -246,7 +278,8 @@ struct Walk<'a, E: Env, O> {
     overlay: &'a O,
     compared: &'a Compared,
     outcomes: &'a BTreeMap<MergeKey, Outcome<FileOf<E>>>,
-    labels: &'a MoveLabels,
+    /// The files whose conflicts an earlier move left, to learn from.
+    recorded: &'a BTreeSet<RepoPath>,
     max_merge: u64,
     now: SystemTime,
     /// Whether the walk makes the changes; otherwise it only notes what it lacks, and
@@ -260,6 +293,15 @@ struct Walk<'a, E: Env, O> {
     retired: Vec<u64>,
     /// The merges the move took.
     used: BTreeSet<MergeKey>,
+    /// The files the ladder settled conflicts of.
+    resolved: Vec<Resolved>,
+    /// The files to make again by a command.
+    regenerate: Vec<Regenerate>,
+    /// The conflicts each merged file holds, to learn from once committed: none if clean.
+    records: Vec<(RepoPath, Option<Arc<Resolution>>)>,
+    /// The files whose conflicts an earlier move left, now the same in the workspace and
+    /// in the tree moved to: their bytes, to learn from.
+    learn: Vec<(RepoPath, Vec<u8>)>,
 }
 
 impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
@@ -1152,6 +1194,14 @@ impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
             return Ok((out, None));
         }
         if bf == af || wf == bf {
+            if let (Some(local), Some(bytes)) = (wf, bytes)
+                && wf == bf
+                && self.apply
+                && self.recorded.contains(at)
+                && local.size <= self.max_merge
+            {
+                self.read_back(at, bytes);
+            }
             return Ok((Out::Local, None));
         }
         let clash = |kind| Some(Self::conflict(at, kind, af, wf, bf));
@@ -1191,18 +1241,29 @@ impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
                 local: local.content,
                 other: other.content,
             };
-            match self.outcomes.get(&key) {
-                Some(Outcome::File { id, clean, .. }) => {
+            let outcomes = self.outcomes;
+            match outcomes.get(&key) {
+                Some(Outcome::File {
+                    id,
+                    clean,
+                    regenerate,
+                    ..
+                }) => {
                     let (id, clean) = (*id, *clean);
-                    self.used.insert(key.clone());
+                    self.took(at, &key);
                     if clean {
                         self.merged.push(at.clone());
+                    } else if regenerate.is_some() {
+                        conflict = clash(ConflictKind::Regenerate);
                     } else {
                         conflict = clash(ConflictKind::Markers);
                     }
                     if id == local.content {
                         Taken::Local
+                    } else if id == other.content {
+                        Taken::Other
                     } else {
+                        self.used.insert(key.clone());
                         Taken::Merged(key)
                     }
                 }
@@ -1247,29 +1308,59 @@ impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
         let (Some(base), Some(local), Some(other)) = (base, local, other) else {
             return Ok(());
         };
-        let made = match urd_text::merge(&base, &local, &other) {
-            Err(urd_text::TextError::NotText) => Made::Binary,
-            Err(_) => Made::TooLarge,
-            Ok(merge) => {
-                let (bytes, clean) = if let Some(bytes) = merge.content() {
-                    (bytes, true)
-                } else {
-                    let labels = urd_text::Labels {
-                        left: &self.labels.local,
-                        base: &self.labels.base,
-                        right: &self.labels.other,
-                    };
-                    (merge.render(&labels).map_err(|_| Errno::Inval)?, false)
-                };
-                Made::Bytes {
-                    key: self.state.alloc(1),
-                    bytes,
-                    clean,
-                }
-            }
+        let made = Made {
+            key: self.state.alloc(1),
+            base,
+            local,
+            other,
         };
         self.wants.merges.push((key, made));
         Ok(())
+    }
+
+    /// Notes, when the walk makes the changes, what the ladder did for the merge `key` of
+    /// the file at `at`, which the move takes.
+    fn took(&mut self, at: &RepoPath, key: &MergeKey) {
+        let Some(Outcome::File {
+            settled,
+            regenerate,
+            record,
+            ..
+        }) = self.outcomes.get(key)
+        else {
+            return;
+        };
+        if !self.apply {
+            return;
+        }
+        if !settled.is_empty() {
+            self.resolved.push(Resolved {
+                path: at.clone(),
+                settled: settled.clone(),
+            });
+        }
+        if let Some(command) = regenerate {
+            self.regenerate.push(Regenerate {
+                path: at.clone(),
+                command: command.clone(),
+            });
+        }
+        self.records.push((at.clone(), record.clone()));
+    }
+
+    /// Reads back the bytes `bytes` of the file at `at`, whose conflicts an earlier move
+    /// left, to learn from once the move is done. A content the cache lacks is let go.
+    fn read_back(&mut self, at: &RepoPath, bytes: Bytes<FileOf<E>>) {
+        let read = match bytes {
+            Bytes::Overlay(file) => State::read_all(file.as_ref()).ok(),
+            Bytes::Base(id) => match self.cache.open_content(id) {
+                Ok(Some(file)) => State::read_all(&file).ok(),
+                Ok(None) | Err(_) => None,
+            },
+        };
+        if let Some(read) = read {
+            self.learn.push((at.clone(), read));
+        }
     }
 
     /// Makes the file `ino`, changed, of the kind `kind` with the content `taken`.
@@ -1427,7 +1518,6 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         labels: &MoveLabels,
         merging: &Merging,
     ) -> Result<MoveReport, VfsError> {
-        let _ = merging;
         for label in [&labels.local, &labels.base, &labels.other] {
             if label.contains(['\n', '\r']) {
                 return Err(VfsError::Io(io::Error::new(
@@ -1436,35 +1526,76 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                 )));
             }
         }
-        let mut outcomes = BTreeMap::new();
-        let result = self.move_rounds(to, labels, &mut outcomes).await;
+        let recorded = match merging.resolutions {
+            Some(_) => self.records().paths(),
+            None => BTreeSet::new(),
+        };
+        let mut moving = Moving {
+            to,
+            labels,
+            merging,
+            recorded: &recorded,
+            resolver: None,
+            outcomes: BTreeMap::new(),
+        };
+        let result = self.move_rounds(&mut moving).await;
         let used = match &result {
-            Ok((_, _, used)) => used.clone(),
+            Ok(moved) => moved.used.clone(),
             Err(_) => BTreeSet::new(),
         };
-        for (key, outcome) in &outcomes {
+        for (key, outcome) in &moving.outcomes {
             if let Outcome::File { key: number, .. } = outcome
                 && !used.contains(key)
             {
                 let _ = self.overlay.remove_file(*number);
             }
         }
-        let (report, retired, _) = result?;
+        let Moved {
+            mut report,
+            retired,
+            records,
+            learn,
+            ..
+        } = result?;
         for key in retired {
             let _ = self.overlay.remove_file(key);
         }
         self.overlay.sync().await?;
+        if let Some(resolutions) = &merging.resolutions {
+            let mut taken = Vec::new();
+            {
+                let mut kept = self.records();
+                for (path, bytes) in learn {
+                    if let Some(record) = kept.take(&path) {
+                        taken.push((path, record, bytes));
+                    }
+                }
+                for (path, record) in records {
+                    kept.set(path, record);
+                }
+            }
+            for (path, record, bytes) in taken {
+                let learned = record.learn(&bytes);
+                if !learned.is_empty() {
+                    resolutions.keep(path.as_str(), &learned);
+                    report.learned += learned.len();
+                }
+            }
+        }
         Ok(report)
     }
 
-    /// The rounds of a move: the report, the files let go, and the merges taken.
-    async fn move_rounds(
-        &self,
-        to: TreeId,
-        labels: &MoveLabels,
-        outcomes: &mut BTreeMap<MergeKey, Outcome<FileOf<E>>>,
-    ) -> Result<(MoveReport, Vec<u64>, BTreeSet<MergeKey>), VfsError> {
+    /// The conflicts the moves left in files.
+    fn records(&self) -> std::sync::MutexGuard<'_, Records> {
+        self.records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The rounds of a move.
+    async fn move_rounds(&self, moving: &mut Moving<'_, E>) -> Result<Moved, VfsError> {
         let failed = |errno: Errno| VfsError::Io(io::Error::other(errno.to_string()));
+        let to = moving.to;
         let mut compared = Compared::default();
         let now = self.env.now();
         loop {
@@ -1480,8 +1611,8 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                     cache: &self.cache,
                     overlay: &self.overlay,
                     compared: &compared,
-                    outcomes,
-                    labels,
+                    outcomes: &moving.outcomes,
+                    recorded: moving.recorded,
                     max_merge: self.options.max_merge_bytes,
                     now,
                     apply: false,
@@ -1491,6 +1622,10 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                     notified: Vec::new(),
                     retired: Vec::new(),
                     used: BTreeSet::new(),
+                    resolved: Vec::new(),
+                    regenerate: Vec::new(),
+                    records: Vec::new(),
+                    learn: Vec::new(),
                 };
                 let looked = walk.run(from, to);
                 let wants = std::mem::take(&mut walk.wants);
@@ -1515,41 +1650,94 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                             Stop::Tree(_) | Stop::Content(_) => Errno::Io,
                         }));
                     }
-                    let Walk {
-                        mut merged,
-                        mut conflicts,
-                        mut notified,
-                        retired,
-                        used,
-                        ..
-                    } = walk;
-                    notified.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-                    notified.dedup();
-                    for path in &notified {
-                        state.log(JournalKind::Notified, Some(path.clone()));
-                    }
-                    merged.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-                    conflicts.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
-                    let token = state.journal.token();
+                    let moved = Self::moved(walk, from, to);
                     self.finish(state).map_err(failed)?;
-                    let report = MoveReport {
-                        from,
-                        to,
-                        merged,
-                        conflicts,
-                        token,
-                        changed: notified,
-                        resolved: Vec::new(),
-                        regenerate: Vec::new(),
-                        learned: 0,
-                    };
-                    return Ok((report, retired, used));
+                    return Ok(moved);
                 }
                 self.finish(state).map_err(failed)?;
                 wants
             };
-            self.gather(wants, &mut compared, outcomes).await?;
+            self.gather(wants, &mut compared, moving).await?;
         }
+    }
+
+    /// What the walk that made the changes of a move from `from` to `to` did: the
+    /// journal notes the paths it changed.
+    fn moved(walk: Walk<'_, E, O>, from: TreeId, to: TreeId) -> Moved {
+        let Walk {
+            state,
+            mut merged,
+            mut conflicts,
+            mut notified,
+            retired,
+            used,
+            mut resolved,
+            mut regenerate,
+            records,
+            learn,
+            ..
+        } = walk;
+        notified.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        notified.dedup();
+        for path in &notified {
+            state.log(JournalKind::Notified, Some(path.clone()));
+        }
+        merged.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        conflicts.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+        resolved.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+        regenerate.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+        let report = MoveReport {
+            from,
+            to,
+            merged,
+            conflicts,
+            token: state.journal.token(),
+            changed: notified,
+            resolved,
+            regenerate,
+            learned: 0,
+        };
+        Moved {
+            report,
+            retired,
+            used,
+            records,
+            learn,
+        }
+    }
+
+    /// The rules of the attributes file of the tree `to`, if it holds one that reads.
+    async fn attributes(&self, to: TreeId) -> Result<Option<Arc<Attributes>>, VfsError> {
+        let failed = |errno: Errno| VfsError::Io(io::Error::other(errno.to_string()));
+        let listing = self.tree_listing(to).await.map_err(failed)?;
+        let Some(BaseEntry::File {
+            content,
+            size,
+            kind: FileKind::Regular | FileKind::Executable,
+        }) = find_entry(&listing, ATTRIBUTES_FILE)
+        else {
+            return Ok(None);
+        };
+        if size == 0 || size > MAX_ATTRIBUTES_BYTES {
+            return Ok(None);
+        }
+        let file = if let Some(file) = self.cache.open_content(content)? {
+            file
+        } else {
+            self.fetch(Stop::Content(content)).await.map_err(failed)?;
+            self.cache
+                .open_content(content)?
+                .ok_or_else(|| failed(Errno::Io))?
+        };
+        let bytes = State::read_all(&file).map_err(|stop| {
+            failed(match stop {
+                Stop::Fail(errno) => errno,
+                Stop::Tree(_) | Stop::Content(_) => Errno::Io,
+            })
+        })?;
+        // A line that does not read is left out: the others still hold.
+        let (attributes, _errors) = Attributes::parse(&bytes);
+        Ok((!attributes.is_empty()).then(|| Arc::new(attributes)))
     }
 
     /// Fetches what a round of a move lacks, compares the trees it names, and writes the
@@ -1558,8 +1746,19 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         &self,
         wants: Wants,
         compared: &mut Compared,
-        outcomes: &mut BTreeMap<MergeKey, Outcome<FileOf<E>>>,
+        moving: &mut Moving<'_, E>,
     ) -> Result<(), VfsError> {
+        let resolver = match &moving.resolver {
+            _ if wants.merges.is_empty() => None,
+            Some(resolver) => Some(Arc::clone(resolver)),
+            None => {
+                let attributes = self.attributes(moving.to).await?;
+                let resolver = Arc::new(Resolver::new(attributes, moving.merging, moving.labels));
+                moving.resolver = Some(Arc::clone(&resolver));
+                Some(resolver)
+            }
+        };
+        let outcomes = &mut moving.outcomes;
         let failed = |errno: Errno| VfsError::Io(io::Error::other(errno.to_string()));
         let source = |error: &dyn std::fmt::Display| VfsError::Source(error.to_string());
         let names = join_all(wants.names.into_iter().map(|(a, b)| async move {
@@ -1585,12 +1784,14 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                 .into_iter()
                 .map(|id| self.fetch(Stop::Content(id))),
         );
-        let merges = join_all(
-            wants
-                .merges
-                .into_iter()
-                .map(|(key, made)| async move { (key, self.stage(made).await) }),
-        );
+        let resolver = &resolver;
+        let merges = join_all(wants.merges.into_iter().map(|(key, made)| async move {
+            let staged = match resolver {
+                Some(resolver) => self.stage(&key, made, resolver).await,
+                None => Err(failed(Errno::Io)),
+            };
+            (key, staged)
+        }));
         let (names, files, trees, contents, merges) =
             join5(names, files, trees, contents, merges).await;
         // The merges written are kept, to be let go if the move doesn't take them.
@@ -1625,23 +1826,55 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         Ok(())
     }
 
-    /// Writes a merge made to a file of the overlay of its own, and syncs it: a record may
-    /// name it as soon as the move is in the overlay.
-    async fn stage(&self, made: Made) -> Result<Outcome<FileOf<E>>, VfsError> {
-        match made {
-            Made::Binary => Ok(Outcome::Binary),
-            Made::TooLarge => Ok(Outcome::TooLarge),
-            Made::Bytes { key, bytes, clean } => {
-                let file = Arc::new(self.overlay.create_file(key)?);
+    /// Merges the three sides `made` by the ladder, and writes the merge to a file of the
+    /// overlay of its own, synced: a record may name it as soon as the move is in the
+    /// overlay.
+    async fn stage(
+        &self,
+        key: &MergeKey,
+        made: Made,
+        resolver: &Arc<Resolver>,
+    ) -> Result<Outcome<FileOf<E>>, VfsError> {
+        let Made {
+            key: number,
+            base,
+            local,
+            other,
+        } = made;
+        let merged = if resolver.slow() {
+            let resolver = Arc::clone(resolver);
+            let path = key.path.clone();
+            self.env
+                .blocking(move || resolver.merge(path.as_str(), &base, &local, &other))
+                .await
+        } else {
+            resolver.merge(key.path.as_str(), &base, &local, &other)
+        };
+        let merged =
+            merged.map_err(|_| VfsError::Io(io::Error::other(Errno::Inval.to_string())))?;
+        match merged {
+            Merged::Binary => Ok(Outcome::Binary),
+            Merged::TooLarge => Ok(Outcome::TooLarge),
+            Merged::Bytes {
+                bytes,
+                clean,
+                settled,
+                regenerate,
+                record,
+            } => {
+                let file = Arc::new(self.overlay.create_file(number)?);
                 file.write_all_at(&bytes, 0)?;
                 let synced = Arc::clone(&file);
                 self.env.blocking(move || synced.sync_data()).await?;
                 Ok(Outcome::File {
-                    key,
+                    key: number,
                     file,
                     size: bytes.len() as u64,
                     id: ContentId::of(&bytes),
                     clean,
+                    settled,
+                    regenerate,
+                    record,
                 })
             }
         }
