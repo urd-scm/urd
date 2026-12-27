@@ -69,11 +69,19 @@ pub(crate) fn can_mount() -> bool {
 }
 
 /// How long a test that mounts may take before its process is ended.
-const LIMIT: Duration = Duration::from_mins(15);
+const LIMIT: Duration = Duration::from_mins(8);
 
-/// Held by each test that mounts: one at a time, and a watch that ends the process, after
-/// printing the NFS mounts, if the test takes longer than [`LIMIT`]: a call on a hard mount
-/// whose server is gone waits for good.
+/// Where the test that mounts is, for the watch to print.
+static STEP: Mutex<String> = Mutex::new(String::new());
+
+/// Notes where the test is: the watch prints it if it ends the test.
+pub(crate) fn step(what: &str) {
+    what.clone_into(&mut STEP.lock().unwrap_or_else(PoisonError::into_inner));
+}
+
+/// Held by each test that mounts: one at a time, and a watch that ends the process if the
+/// test takes longer than [`LIMIT`] (see [`end`]): a call on a hard mount whose server is
+/// gone waits for good.
 pub(crate) struct OneAtATime {
     _guard: MutexGuard<'static, ()>,
     _done: mpsc::Sender<()>,
@@ -82,26 +90,59 @@ pub(crate) struct OneAtATime {
 pub(crate) fn one_at_a_time() -> OneAtATime {
     static MOUNTS: Mutex<()> = Mutex::new(());
     let guard = MOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    step("started");
     let (done, watched) = mpsc::channel::<()>();
     let test = std::thread::current().name().unwrap_or("a test").to_owned();
     std::thread::spawn(move || {
         if watched.recv_timeout(LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-            let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-            let nfs: Vec<&str> = table
-                .lines()
-                .filter(|line| line.contains(" - nfs"))
-                .collect();
-            eprintln!(
-                "{test} took longer than {LIMIT:?}: ended. The NFS mounts:\n{}",
-                nfs.join("\n")
-            );
-            std::process::abort();
+            end(&test);
         }
     });
     OneAtATime {
         _guard: guard,
         _done: done,
     }
+}
+
+/// Ends the process, the test `test` having taken too long: prints where it was, the NFS
+/// mounts, the processes and the kernel's stacks of this one's threads and its children's,
+/// then unmounts each NFS mount at once, which fails the calls that wait on it.
+fn end(test: &str) -> ! {
+    let step = STEP.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let nfs: Vec<&str> = table
+        .lines()
+        .filter(|line| line.contains(" - nfs"))
+        .collect();
+    eprintln!(
+        "{test} took longer than {LIMIT:?}, at: {step}\nThe NFS mounts:\n{}",
+        nfs.join("\n")
+    );
+    if let Ok(ps) = Command::new("ps")
+        .args(["-eo", "pid,ppid,stat,wchan:32,args"])
+        .output()
+    {
+        eprintln!("{}", String::from_utf8_lossy(&ps.stdout));
+    }
+    let me = std::process::id();
+    let stacks = format!(
+        "for t in /proc/{me}/task/* $(for c in $(cat /proc/{me}/task/*/children); do \
+         echo /proc/$c/task/*; done); do echo \"== $t $(cat $t/comm)\"; cat $t/stack; done"
+    );
+    if let Ok(out) = Command::new("sudo")
+        .args(["-n", "sh", "-c", &stacks])
+        .output()
+    {
+        eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+    for line in &nfs {
+        if let Some(point) = line.split(' ').nth(4) {
+            let _ = Command::new("sudo")
+                .args(["-n", "umount", "-f", "-l", "--", point])
+                .output();
+        }
+    }
+    std::process::exit(101);
 }
 
 /// The mounts below `dir`, NFS or not, as `/proc/self/mountinfo` lists them.
