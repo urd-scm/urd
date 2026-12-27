@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use urd_text::{Labels, Ladder, Resolution, Step, merge};
+use std::fmt::Write as _;
+
+use urd_text::{Labels, Ladder, Resolution, merge};
 
 /// What a line holds before its newline.
 const BODIES: [&[u8]; 7] = [b"a", b"b", b"c", b"d", b"", b"x\r", b"======="];
@@ -101,11 +103,11 @@ fn distinct_files() -> impl Strategy<Value = (Vec<u8>, Vec<u8>, Vec<u8>)> {
         let ours = edited_fresh(&shared, &left, &mut fresh);
         let theirs = edited_fresh(&shared, &right, &mut fresh);
         let text = |picks: &[usize]| {
-            picks
-                .iter()
-                .map(|n| format!("line {n}\n"))
-                .collect::<String>()
-                .into_bytes()
+            let mut text = String::new();
+            for n in picks {
+                let _ = writeln!(text, "line {n}");
+            }
+            text.into_bytes()
         };
         (text(&base), text(&ours), text(&theirs))
     })
