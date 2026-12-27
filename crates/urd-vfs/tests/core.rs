@@ -360,6 +360,32 @@ fn a_copy_while_a_handle_passes_reads_through_names_the_inode_to_invalidate() {
 }
 
 #[test]
+fn an_open_tells_the_content_s_length() {
+    let (source, base) = base(&[("f", file(b"base"))]);
+    let place = Place::new("open-length", source, base, Options::default());
+    runtime().block_on(async {
+        let vfs: MemVfs = place.open().await;
+        let ino = walk(&vfs, "f").await.unwrap();
+        // The base's content, as the backend decides on passing reads through by it.
+        let reading = vfs.open(ino, OpenFlags::read_only()).await.unwrap();
+        assert_eq!(reading.size, 4);
+        let writing = vfs.open(ino, OpenFlags::read_write()).await.unwrap();
+        assert_eq!(writing.size, 4);
+        vfs.write(ino, writing.fh, 4, b" and more").await.unwrap();
+        // The overlay's, as it is at the open.
+        let again = vfs.open(ino, OpenFlags::read_only()).await.unwrap();
+        assert_eq!(again.size, 13);
+        assert_eq!(again.size, vfs.getattr(ino).await.unwrap().size);
+        let truncating = OpenFlags {
+            truncate: true,
+            ..OpenFlags::read_write()
+        };
+        assert_eq!(vfs.open(ino, truncating).await.unwrap().size, 0);
+    });
+    place.remove();
+}
+
+#[test]
 fn a_content_is_let_go_at_the_last_release_and_fetched_again_once_evicted() {
     let (source, base) = base(&[("f", file(b"base"))]);
     let place = Place::new("let-go", source.clone(), base, Options::default());
