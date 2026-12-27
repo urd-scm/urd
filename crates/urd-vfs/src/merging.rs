@@ -106,11 +106,14 @@ pub(crate) enum Merged {
         settled: Vec<Settled>,
         /// The command that makes the file again.
         regenerate: Option<Command>,
+        /// The commands the ladder did not run, as the caller's commands do not allow them.
+        refused: Vec<Command>,
         /// The conflicts left, to learn from once committed, if resolutions are kept.
         record: Option<Arc<Resolution>>,
     },
-    /// A side is not text.
-    Binary,
+    /// A side is not text; with the command of the rule `regenerate` that would have
+    /// settled it, had the caller's commands allowed it.
+    Binary { refused: Option<Command> },
     /// A side has too many lines.
     TooLarge,
 }
@@ -161,16 +164,21 @@ impl Resolver {
         };
         let resolution = match ladder.resolve(path, base, local, other) {
             Ok(resolution) => resolution,
-            Err(TextError::NotText) => return Ok(Merged::Binary),
+            Err(TextError::NotText) => {
+                let refused = ladder.refused_regenerate(path).cloned();
+                return Ok(Merged::Binary { refused });
+            }
             Err(_) => return Ok(Merged::TooLarge),
         };
         let settled = resolution.settled().to_vec();
+        let refused = resolution.refused().to_vec();
         if let Some(command) = resolution.regenerate() {
             return Ok(Merged::Bytes {
                 bytes: other.to_vec(),
                 clean: false,
                 settled,
                 regenerate: Some(command.clone()),
+                refused,
                 record: None,
             });
         }
@@ -180,6 +188,7 @@ impl Resolver {
                 clean: true,
                 settled,
                 regenerate: None,
+                refused,
                 record: None,
             });
         }
@@ -198,6 +207,7 @@ impl Resolver {
             clean: false,
             settled,
             regenerate: None,
+            refused,
             record,
         })
     }

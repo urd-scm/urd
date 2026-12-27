@@ -396,7 +396,7 @@ fn regenerate_applies_only_where_the_commands_allow_its_command() {
         let denied = regenerate(rules, other, (b"a\nb\n", b"a\nb1\n", b"a\nb2\n")).unwrap();
         assert_eq!(denied.regenerate(), None, "{other}");
         assert_eq!(denied.conflicts(), 1);
-        assert_eq!(denied.refused(), [wanted.clone()], "{other}");
+        assert_eq!(denied.refused(), std::slice::from_ref(&wanted), "{other}");
     }
     // A clean merge refuses nothing.
     let clean = regenerate(rules, "other", (b"a\nb\n", b"a\nb1\n", b"a\nb\n")).unwrap();

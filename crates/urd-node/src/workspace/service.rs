@@ -142,6 +142,16 @@ pub(super) fn regenerate(regenerate: &urd_vfs::Regenerate) -> pn::Regenerate {
     }
 }
 
+/// The message of a command a move's merges did not run, as the user does not allow it.
+pub(super) fn refused(refused: &urd_vfs::Refused) -> pn::RefusedCommand {
+    pn::RefusedCommand {
+        path: refused.path.as_str().to_owned(),
+        program: refused.command.program.clone(),
+        args: refused.command.args.clone(),
+        ..Default::default()
+    }
+}
+
 /// The message of the conflict `conflict`.
 pub(super) fn conflict(conflict: &Conflict) -> pn::Conflict {
     use pn::ConflictKind as K;

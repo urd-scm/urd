@@ -35,7 +35,9 @@ use urd_types::shard::Change;
 use urd_types::tree::{self, Entry as BaseEntry};
 
 use crate::cache::FileCache;
-use crate::conflict::{Conflict, ConflictKind, MoveLabels, MoveReport, Regenerate, Resolved};
+use crate::conflict::{
+    Conflict, ConflictKind, MoveLabels, MoveReport, Refused, Regenerate, Resolved,
+};
 use crate::error::{Errno, VfsError};
 use crate::journal::JournalKind;
 use crate::merging::{MAX_ATTRIBUTES_BYTES, Merged, Merging, Records, Resolver};
@@ -207,11 +209,14 @@ pub(crate) enum Outcome<F> {
         settled: Vec<Settled>,
         /// The command that makes the file again.
         regenerate: Option<Command>,
+        /// The commands the ladder did not run, as the caller's commands do not allow them.
+        refused: Vec<Command>,
         /// The conflicts left, to learn from once committed.
         record: Option<Arc<Resolution>>,
     },
-    /// A side is not text.
-    Binary,
+    /// A side is not text; with the command of the rule `regenerate` that would have
+    /// settled it, had the caller's commands allowed it.
+    Binary(Option<Command>),
     /// A side has too many lines.
     TooLarge,
 }
@@ -297,6 +302,8 @@ struct Walk<'a, E: Env, O> {
     resolved: Vec<Resolved>,
     /// The files to make again by a command.
     regenerate: Vec<Regenerate>,
+    /// The commands the merges did not run, as the caller's commands do not allow them.
+    refused: Vec<Refused>,
     /// The conflicts each merged file holds, to learn from once committed: none if clean.
     records: Vec<(RepoPath, Option<Arc<Resolution>>)>,
     /// The files whose conflicts an earlier move left, now the same in the workspace and
@@ -1267,7 +1274,10 @@ impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
                         Taken::Merged(key)
                     }
                 }
-                Some(Outcome::Binary) => return Ok((Out::Local, clash(ConflictKind::Binary))),
+                Some(Outcome::Binary(refused)) => {
+                    self.refuse(at, refused.as_ref());
+                    return Ok((Out::Local, clash(ConflictKind::Binary)));
+                }
                 Some(Outcome::TooLarge) => {
                     return Ok((Out::Local, clash(ConflictKind::TooLarge)));
                 }
@@ -1318,12 +1328,26 @@ impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
         Ok(())
     }
 
+    /// Notes, when the walk makes the changes, the command `refused` of the file at `at`,
+    /// which the caller's commands do not allow.
+    fn refuse(&mut self, at: &RepoPath, refused: Option<&Command>) {
+        if self.apply
+            && let Some(command) = refused
+        {
+            self.refused.push(Refused {
+                path: at.clone(),
+                command: command.clone(),
+            });
+        }
+    }
+
     /// Notes, when the walk makes the changes, what the ladder did for the merge `key` of
     /// the file at `at`, which the move takes.
     fn took(&mut self, at: &RepoPath, key: &MergeKey) {
         let Some(Outcome::File {
             settled,
             regenerate,
+            refused,
             record,
             ..
         }) = self.outcomes.get(key)
@@ -1345,6 +1369,10 @@ impl<E: Env, O: Overlay<File = FileOf<E>>> Walk<'_, E, O> {
                 command: command.clone(),
             });
         }
+        self.refused.extend(refused.iter().map(|command| Refused {
+            path: at.clone(),
+            command: command.clone(),
+        }));
         self.records.push((at.clone(), record.clone()));
     }
 
@@ -1624,6 +1652,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                     used: BTreeSet::new(),
                     resolved: Vec::new(),
                     regenerate: Vec::new(),
+                    refused: Vec::new(),
                     records: Vec::new(),
                     learn: Vec::new(),
                 };
@@ -1673,6 +1702,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             used,
             mut resolved,
             mut regenerate,
+            mut refused,
             records,
             learn,
             ..
@@ -1686,6 +1716,8 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         conflicts.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
         resolved.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
         regenerate.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+        refused.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+        refused.dedup();
         let report = MoveReport {
             from,
             to,
@@ -1695,7 +1727,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             changed: notified,
             resolved,
             regenerate,
-            refused: Vec::new(),
+            refused,
             learned: 0,
         };
         Moved {
@@ -1854,13 +1886,14 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         let merged =
             merged.map_err(|_| VfsError::Io(io::Error::other(Errno::Inval.to_string())))?;
         match merged {
-            Merged::Binary => Ok(Outcome::Binary),
+            Merged::Binary { refused } => Ok(Outcome::Binary(refused)),
             Merged::TooLarge => Ok(Outcome::TooLarge),
             Merged::Bytes {
                 bytes,
                 clean,
                 settled,
                 regenerate,
+                refused,
                 record,
             } => {
                 let file = Arc::new(self.overlay.create_file(number)?);
@@ -1875,6 +1908,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
                     clean,
                     settled,
                     regenerate,
+                    refused,
                     record,
                 })
             }

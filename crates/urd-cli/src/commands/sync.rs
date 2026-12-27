@@ -33,11 +33,13 @@
 //! files whose changes were merged and the conflicts (each with its path, its kind, and the
 //! file at the base, in the working copy and in the changeset moved to), what each step of
 //! the merge settled without a person (`resolved`: each file, the step and how many
-//! conflicts), and the files a command made again (`regenerated`: each file, its command,
-//! whether it ran and why not). The merge settles what conflicts it can by the rules of the
-//! repository's attributes file, `.urdattributes`, the formatters and commands the user's
-//! file allows (`merge.commands`, see [`crate::config`]), and the resolutions the daemon
-//! learned from the conflicts committed after earlier moves.
+//! conflicts), the files a command made again (`regenerated`: each file, its command,
+//! whether it ran and why not), and the commands not run as the user's file does not allow
+//! them (`refused`: each file and its command). The merge settles what conflicts it can by
+//! the rules of the repository's attributes file, `.urdattributes`, the formatters and
+//! commands the user's file allows, each whole, its program and every argument
+//! (`merge.commands`, see [`crate::config`]), and the resolutions the daemon learned from
+//! the conflicts committed after earlier moves.
 
 use std::io;
 
@@ -54,7 +56,7 @@ use crate::failure::{Details, Failure};
 use crate::follow;
 use crate::git::IgnoreRules;
 use crate::materialize::{Moved, materialize, record_links_as_files};
-use crate::mounted::{self, ConflictEntry, Mounted, RegeneratedEntry, ResolvedEntry};
+use crate::mounted::{self, ConflictEntry, Mounted, RefusedEntry, RegeneratedEntry, ResolvedEntry};
 use crate::output::{Answer, Document};
 use crate::progress::{self, Line};
 use crate::remote::{Remote, objects_failure};
@@ -93,6 +95,8 @@ pub struct Sync {
     pub resolved: Vec<ResolvedEntry>,
     /// The files a command made again after that merge.
     pub regenerated: Vec<RegeneratedEntry>,
+    /// The commands that merge did not run, as the user's file does not allow them.
+    pub refused: Vec<RefusedEntry>,
     /// Whether the working copy is virtual, whose files no sync writes.
     #[serde(skip)]
     pub mounted: bool,
@@ -121,22 +125,26 @@ impl Answer for Sync {
             "made" => writeln!(out, "{name}: made on the server at {at}")?,
             _ => writeln!(out, "{name}: up to date at {at}")?,
         }
-        write_settled(&self.resolved, &self.regenerated, out)?;
+        write_settled(&self.resolved, &self.regenerated, &self.refused, out)?;
         write_conflicts(&self.conflicts, out)
     }
 }
 
-/// The lines of what the merge settled without a person, and the files commands made
-/// again.
+/// The lines of what the merge settled without a person, the files commands made again,
+/// and the commands not run as the user's file does not allow them.
 pub(crate) fn write_settled(
     resolved: &[ResolvedEntry],
     regenerated: &[RegeneratedEntry],
+    refused: &[RefusedEntry],
     out: &mut dyn io::Write,
 ) -> io::Result<()> {
     for entry in resolved {
         writeln!(out, "{}", entry.text())?;
     }
     for entry in regenerated {
+        writeln!(out, "{}", entry.text())?;
+    }
+    for entry in refused {
         writeln!(out, "{}", entry.text())?;
     }
     Ok(())
@@ -300,6 +308,7 @@ pub async fn sync<E: Env>(
         conflicts: Vec::new(),
         resolved: Vec::new(),
         regenerated: Vec::new(),
+        refused: Vec::new(),
         mounted: false,
     })
 }
@@ -411,6 +420,7 @@ async fn of_mounted<E: Env>(
         conflicts: moved.conflicts,
         resolved: moved.resolved,
         regenerated: moved.regenerated,
+        refused: moved.refused,
         mounted: true,
     })
 }

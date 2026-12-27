@@ -114,10 +114,11 @@ impl Sides<'_> {
 
 /// Runs the commands the repository declares, for step 2 (formatters) and the rule
 /// `regenerate`, on the client only: the server never runs a command. An implementation
-/// runs a command only if the user's own configuration allows it, never through a shell,
-/// and within a time limit.
+/// runs a command only if the user's own configuration allows it whole, its program and
+/// every argument, never through a shell, and within a time limit: the arguments of a
+/// common program can make it do anything.
 pub trait Commands: Send + Sync {
-    /// Whether the user allows `command` to run.
+    /// Whether the user allows `command` to run: the program and its arguments.
     fn allows(&self, command: &Command) -> bool;
 
     /// What the formatter `command` writes for `input`, the file at `path`, given on its
@@ -428,8 +429,11 @@ impl<'a> Ladder<'a> {
     /// binary file fails with [`TextError::NotText`], it names the command the user may
     /// allow to settle it.
     pub fn refused_regenerate(&self, path: &str) -> Option<&'a Command> {
-        let _ = path;
-        None
+        let commands = self.commands?;
+        match self.attributes?.rules(path).merge {
+            Some(MergeRule::Regenerate(command)) if !commands.allows(command) => Some(command),
+            _ => None,
+        }
     }
 
     /// Merges `ours` and `theirs`, two versions of `base`, the file at `path` (a path of
@@ -453,13 +457,16 @@ impl<'a> Ladder<'a> {
         let mut rules = self
             .attributes
             .map_or_else(PathRules::default, |attributes| attributes.rules(path));
-        // A command the client may not run leaves the file as if it had no rule.
+        // A command the client may not run leaves the file as if it had no rule; the
+        // client is told of it if conflicts reach the rule.
+        let mut refused = None;
         if let Some(MergeRule::Regenerate(command)) = rules.merge
             && !self
                 .commands
                 .is_some_and(|commands| commands.allows(command))
         {
             rules.merge = None;
+            refused = self.commands.map(|_| command);
         }
         let whole_case = ours == theirs || base == ours || base == theirs;
         let binary = !whole_case
@@ -478,6 +485,7 @@ impl<'a> Ladder<'a> {
             self.format(path, files, &rules, &mut resolution);
         }
         if !resolution.is_clean() {
+            resolution.refused.extend(refused.cloned());
             file_rule(files, &rules, &mut resolution);
         }
         if !resolution.is_clean()
@@ -506,6 +514,7 @@ impl<'a> Ladder<'a> {
             return;
         };
         if !commands.allows(command) {
+            resolution.refused.push(command.clone());
             return;
         }
         let format = |file: &[u8]| commands.format(path, command, file);

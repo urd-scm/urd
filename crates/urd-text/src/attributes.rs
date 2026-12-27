@@ -15,7 +15,9 @@
 //!
 //! A path has a merge rule (the first five) and a formatter: for each, the last line whose
 //! pattern matches the path wins. A command is a program and its arguments, run without a
-//! shell: an argument holds no space, and nothing in it is expanded.
+//! shell: an argument holds no space, and nothing in it is expanded. Only a client runs
+//! one, and only if its user allows that command whole, the program and every argument
+//! (see [`Commands`](crate::Commands)); a server never does.
 //!
 //! # Patterns
 //!
@@ -63,8 +65,12 @@ impl Command {
     /// The command the line `line` writes, as an attributes file writes one: the words
     /// between runs of spaces or tabs, the program first; `None` if it holds no word.
     pub fn parse(line: &str) -> Option<Self> {
-        let _ = line;
-        None
+        let mut words = words(line);
+        let program = words.next()?.to_owned();
+        Some(Self {
+            program,
+            args: words.map(str::to_owned).collect(),
+        })
     }
 }
 
@@ -168,12 +174,16 @@ impl Attributes {
     }
 }
 
+/// The words of `line`: what lies between runs of spaces, tabs or carriage returns.
+fn words(line: &str) -> impl Iterator<Item = &str> {
+    line.split([' ', '\t', '\r'])
+        .filter(|word| !word.is_empty())
+}
+
 /// The pattern and the rule of a line, `None` for a line that says nothing.
 fn parse_line(line: &[u8]) -> Result<Option<(Glob, Rule)>, String> {
     let line = std::str::from_utf8(line).map_err(|_| "the line is not UTF-8".to_owned())?;
-    let mut words = line
-        .split([' ', '\t', '\r'])
-        .filter(|word| !word.is_empty());
+    let mut words = words(line);
     let Some(pattern) = words.next() else {
         return Ok(None);
     };

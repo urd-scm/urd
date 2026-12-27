@@ -187,14 +187,15 @@
 //!    and the client's [`Commands`] allow it, the three versions are formatted and merged
 //!    again (with step 1); if that merge is clean, it is the file, in the formatter's
 //!    layout. This settles a side that only reformatted. A server has no commands, and
-//!    skips the step.
+//!    skips the step. A formatter the commands do not allow is noted
+//!    ([`Resolution::refused`]), for the user to allow it.
 //! 3. **File rules**, from the repository's attributes file ([`Attributes`], at
 //!    [`ATTRIBUTES_FILE`]): `union` settles each conflict with both sides' lines
 //!    ([`MergeRule::Union`]); `ours` and `theirs` take that side's whole file; `regenerate`
 //!    leaves the conflicts to a command the caller runs after the merge
 //!    ([`Resolution::regenerate`]), and the steps after it are skipped, if the client's
-//!    [`Commands`] allow the command (if not, the file merges as if it had no rule);
-//!    `binary` never merges the path by lines.
+//!    [`Commands`] allow the command (if not, the file merges as if it had no rule, and
+//!    the command is noted as refused); `binary` never merges the path by lines.
 //! 4. **Syntax-tree merge** ([`Step::Syntax`]): a [`SyntaxMerge`], if the caller gives one,
 //!    gets the whole files, and its answer is taken if it settles every conflict.
 //! 5. **Known resolutions** ([`Step::Known`]): each conflict left is looked up, by its

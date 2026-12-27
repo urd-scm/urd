@@ -11,7 +11,7 @@
 //! record its changes, as a materialized working copy records them, and move it onto the
 //! changeset; `urd sync` and `urd switch` read on the server where it goes, and have the
 //! daemon move it there, merging its changes ([`move_to`]), with the commands the user
-//! allows ([`allowed`]); `urd diff` reads its status from the daemon and its files through
+//! allows, each whole ([`allowed`]); `urd diff` reads its status from the daemon and its files through
 //! the mount, and the trees it compares with on the server. The other commands that need a
 //! repository refuse with `virtual-working-copy`, as they don't run there yet.
 //!
@@ -613,6 +613,27 @@ impl RegeneratedEntry {
     }
 }
 
+/// A command the repository's attributes file declares for a file whose conflicts reached
+/// its step, which the user's file does not allow (`merge.commands`): the step was skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RefusedEntry {
+    /// The file, as a repository path.
+    pub path: String,
+    /// The command: its program, then its arguments.
+    pub command: Vec<String>,
+}
+
+impl RefusedEntry {
+    /// What a person is told of it.
+    pub fn text(&self) -> String {
+        format!(
+            "{}: `{}` not run, as `merge.commands` does not allow it",
+            self.path,
+            self.command.join(" ")
+        )
+    }
+}
+
 /// What a move of a virtual working copy did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MovedTo {
@@ -625,32 +646,36 @@ pub struct MovedTo {
     pub resolved: Vec<ResolvedEntry>,
     /// The files made again by a command.
     pub regenerated: Vec<RegeneratedEntry>,
+    /// The commands the merges did not run, as the user's file does not allow them.
+    pub refused: Vec<RefusedEntry>,
 }
 
-/// The programs the user's file allows the merges of a sync or a switch to run, found on
-/// the path of the call: see [`allowed`].
+/// The commands the user's file allows the merges of a sync or a switch to run, each
+/// program found on the path of the call: see [`allowed`].
 ///
 /// # Errors
 ///
 /// The failures of reading the configuration.
 pub async fn allowed_by<E: Env>(context: &mut Context<E>) -> Result<Allowed, Failure> {
-    let names = context
+    let lines = context
         .config()
         .await?
         .merge_commands
         .as_ref()
         .map_or_else(Vec::new, |setting| setting.value.clone());
-    if names.is_empty() {
+    if lines.is_empty() {
         return Ok(Allowed::default());
     }
-    Ok(allowed(context.env(), &names, context.vars().get("PATH")))
+    Ok(allowed(context.env(), &lines, context.vars().get("PATH")))
 }
 
-/// The programs `names`, which the user's file allows the merges to run
-/// (`merge.commands`), each found in the folders of `search`, the variable `PATH`: the first
-/// file of its name, for a name that holds no separator of paths. One found nowhere is left
-/// out.
-pub fn allowed<E: Env>(env: &E, names: &[String], search: Option<&OsStr>) -> Allowed {
+/// The commands `lines`, which the user's file allows the merges to run
+/// (`merge.commands`), each read as the attributes file reads one, its words between
+/// spaces or tabs ([`urd_text::Command::parse`]), and its program found in the folders of
+/// `search`, the variable `PATH`: the first file of its name, for a name that holds no
+/// separator of paths. A command whose program is found nowhere is left out. Only a
+/// command equal to one of them, its program and every argument, runs.
+pub fn allowed<E: Env>(env: &E, lines: &[String], search: Option<&OsStr>) -> Allowed {
     let Some(search) = search else {
         return Allowed::default();
     };
@@ -664,24 +689,23 @@ pub fn allowed<E: Env>(env: &E, names: &[String], search: Option<&OsStr>) -> All
         .filter(|dir| dir.is_absolute())
         .collect();
     let mut found = Vec::new();
-    for name in names {
-        if !urd_node::commands::is_name(name) {
+    for line in lines {
+        let Some(command) = urd_text::Command::parse(line) else {
+            continue;
+        };
+        if !urd_node::commands::is_name(&command.program) {
             continue;
         }
         let file = if cfg!(windows) {
-            format!("{name}.exe")
+            format!("{}.exe", command.program)
         } else {
-            name.clone()
+            command.program.clone()
         };
         for dir in &dirs {
             let path = dir.join(&file);
             // Opened, a link is followed, and a folder refused.
             if env.fs().open(&path, &OpenOptions::read_only()).is_ok() {
-                let line = urd_text::Command {
-                    program: name.clone(),
-                    args: Vec::new(),
-                };
-                found.push((line, path));
+                found.push((command, path));
                 break;
             }
         }
@@ -694,7 +718,8 @@ pub fn allowed<E: Env>(env: &E, names: &[String], search: Option<&OsStr>) -> All
 /// changes; following `follows` from there if given. The merges may run the formatters
 /// `allowed` allows; then the command of each file the repository's attributes file says
 /// is made again, if `allowed` allows it, runs in the working copy, on `env`, without a
-/// shell, within [`REGENERATE_LIMIT`]: a file it made is a conflict no more.
+/// shell, within [`REGENERATE_LIMIT`]: a file it made is a conflict no more. A command
+/// `allowed` does not allow is not run, and named in the answer.
 ///
 /// # Errors
 ///
@@ -780,11 +805,22 @@ pub async fn move_to<E: Env>(
                 .iter()
                 .any(|made: &RegeneratedEntry| made.ok && made.path == conflict.path)
     });
+    let refused = answer
+        .refused_commands
+        .iter()
+        .map(|refused| RefusedEntry {
+            path: refused.path.clone(),
+            command: std::iter::once(refused.program.clone())
+                .chain(refused.args.iter().cloned())
+                .collect(),
+        })
+        .collect();
     Ok(MovedTo {
         merged: answer.merged,
         conflicts,
         resolved,
         regenerated,
+        refused,
     })
 }
 
