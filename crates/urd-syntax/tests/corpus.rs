@@ -285,8 +285,9 @@ fn every_built_language_merges_its_corpus() {
     );
 }
 
-/// The inputs of every case parse, unless the case expects one not to; so does every
-/// clean result expected: a case can't pass by a broken fixture.
+/// The inputs of every case parse, unless the case expects one not to or is named for the
+/// parse errors it holds (`parse-errors-*`); so does every clean result expected: a case
+/// can't pass by a broken fixture.
 #[test]
 fn every_case_holds_files_its_grammar_parses() {
     let mut failures = Vec::new();
@@ -298,6 +299,7 @@ fn every_case_holds_files_its_grammar_parses() {
         parser.set_language(&grammar).unwrap();
         for case in cases(language) {
             if matches!(&case.expected, Expected::NotHandled(reason) if reason.starts_with("Unparsable"))
+                || case.name.starts_with("parse-errors")
             {
                 continue;
             }

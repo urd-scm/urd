@@ -142,6 +142,11 @@ fn whole_file_cases_need_no_parse() {
 
 #[test]
 fn inputs_that_do_not_parse_are_not_handled() {
+    let grammar = Language::Rust.grammar().unwrap();
+    let strict = Limits {
+        max_unparsed: 0,
+        ..Limits::default()
+    };
     for (base, ours, theirs, side) in [
         (&b"fn a( {}\n"[..], OURS, THEIRS, urd_syntax::Side::Base),
         (
@@ -158,10 +163,93 @@ fn inputs_that_do_not_parse_are_not_handled() {
         ),
     ] {
         assert_eq!(
-            merge(Language::Rust, base, ours, theirs),
+            merge_with(
+                &grammar,
+                Language::Rust.table(),
+                base,
+                ours,
+                theirs,
+                &strict
+            ),
             Merged::NotHandled(NotHandled::Unparsable(side))
         );
     }
+    // An input mostly in errors is turned away whatever the limit.
+    assert_eq!(
+        merge(Language::Rust, b"fn a( {}\n", OURS, THEIRS),
+        Merged::NotHandled(NotHandled::Unparsable(urd_syntax::Side::Base))
+    );
+}
+
+const BROKEN_BASE: &[u8] = b"fn a() -> u32 {
+    1
+}
+
+fn broken() {
+    let x = 1 +;
+}
+
+fn d() -> u32 {
+    4
+}
+";
+
+/// A part of a file that the grammar can't parse stays as it is when neither side
+/// touches it, and the merge goes on around it; both sides changing it is a conflict.
+#[test]
+fn parse_errors_the_sides_leave_alone_stay() {
+    let ours = String::from_utf8(BROKEN_BASE.to_vec())
+        .unwrap()
+        .replace("    1\n", "    10\n");
+    let theirs = String::from_utf8(BROKEN_BASE.to_vec())
+        .unwrap()
+        .replace("    4\n", "    40\n");
+    let merged = String::from_utf8(BROKEN_BASE.to_vec())
+        .unwrap()
+        .replace("    1\n", "    10\n")
+        .replace("    4\n", "    40\n");
+    assert_eq!(
+        merge(
+            Language::Rust,
+            BROKEN_BASE,
+            ours.as_bytes(),
+            theirs.as_bytes()
+        ),
+        Merged::Clean(merged.into_bytes())
+    );
+    let strict = Limits {
+        max_unparsed: 0,
+        ..Limits::default()
+    };
+    assert_eq!(
+        merge_with(
+            &Language::Rust.grammar().unwrap(),
+            Language::Rust.table(),
+            BROKEN_BASE,
+            ours.as_bytes(),
+            theirs.as_bytes(),
+            &strict
+        ),
+        Merged::NotHandled(NotHandled::Unparsable(urd_syntax::Side::Base))
+    );
+
+    let ours = String::from_utf8(BROKEN_BASE.to_vec())
+        .unwrap()
+        .replace("1 +;", "2 +;");
+    let theirs = String::from_utf8(BROKEN_BASE.to_vec())
+        .unwrap()
+        .replace("1 +;", "3 +;");
+    let Merged::Conflicts(conflicted) = merge(
+        Language::Rust,
+        BROKEN_BASE,
+        ours.as_bytes(),
+        theirs.as_bytes(),
+    ) else {
+        panic!("expected a conflict");
+    };
+    let conflicts: Vec<_> = conflicted.conflicts().collect();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(conflicts[0].kind, ConflictKind::BothChanged);
 }
 
 #[test]

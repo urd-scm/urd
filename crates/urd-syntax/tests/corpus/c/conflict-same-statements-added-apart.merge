@@ -1,0 +1,27 @@
+@@@ base
+void init(struct config *cfg)
+{
+	cfg->verbose = 0;
+	cfg->quiet = 0;
+	cfg->color = 1;
+}
+@@@ ours
+void init(struct config *cfg)
+{
+	cfg->verbose = 0;
+	cfg->quiet = 0;
+	cfg->color = 1;
+	cfg->ignore_case = 0;
+	cfg->has_symlinks = 1;
+}
+@@@ theirs
+void init(struct config *cfg)
+{
+	cfg->verbose = 0;
+	cfg->ignore_case = 0;
+	cfg->has_symlinks = 1;
+	cfg->quiet = 0;
+	cfg->color = 1;
+}
+@@@ conflicts
+BothAdded | function_definition init > compound_statement

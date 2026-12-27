@@ -7,7 +7,8 @@
 //!   side's changes: counting the words and signs of each version, the result's count of
 //!   each is one that some way of keeping and adding occurrences gives (see `bounds`):
 //!   what a side adds is there, what neither side touched is there, nothing is repeated.
-//! - Any bytes: the merge never panics.
+//! - Any bytes: the merge never panics, and a clean merge of inputs that parse without
+//!   error parses without error.
 
 #![allow(
     clippy::unwrap_used,
@@ -415,7 +416,7 @@ proptest! {
         );
     }
 
-    /// Any bytes: no panic, and a clean result parses.
+    /// Any bytes: no panic, and a clean result of inputs that parse, parses.
     #[test]
     fn any_bytes(
         base in prop::collection::vec(prop::sample::select(PIECES.to_vec()), 0..24),
@@ -427,6 +428,9 @@ proptest! {
             && base != ours
             && base != theirs
             && ours != theirs
+            && parses(&base)
+            && parses(&ours)
+            && parses(&theirs)
         {
             prop_assert!(parses(&result));
         }
