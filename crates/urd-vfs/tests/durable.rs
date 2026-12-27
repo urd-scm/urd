@@ -1,6 +1,6 @@
 //! What outlives the daemon when the overlay keeps its log ([`StoreOverlay::logged`]), in the
 //! simulation: every inode number the core gave names the same entry after a crash of the
-//! daemon, and none is given again, as an NFSv3 client keeps its handles across a restart
+//! daemon, and none is given again, as an NFS client keeps its handles across a restart
 //! of its server and has no way to hear that one changed.
 
 #![allow(
@@ -208,7 +208,8 @@ fn crash_after_numbers(seed: u64, extra: u64) -> Result<usize, String> {
                 give(&vfs, &noted).await.map_err(fail)?;
                 *done.borrow_mut() = true;
             } else {
-                let checked = check(&vfs, &noted.borrow()).await;
+                let given = noted.borrow().clone();
+                let checked = check(&vfs, &given).await;
                 booted.borrow_mut().push(checked);
             }
             std::future::pending().await
