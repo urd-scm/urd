@@ -42,6 +42,23 @@ pub struct Options {
     /// keeps its own. The line diff costs about `n × √n` on a file built against it. 8 MiB
     /// by default.
     pub max_merge_bytes: u64,
+    /// Whether the backend's kernel counts its lookups and says when it forgets them, as
+    /// FUSE does. [`Lookups::Counted`] by default.
+    pub lookups: Lookups,
+}
+
+/// How a workspace keeps the inodes the kernel was told of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Lookups {
+    /// The kernel counts the lookups of each inode, and says when it forgets them, as FUSE
+    /// does: an inode taken out of the tree answers its last attributes until forgotten.
+    #[default]
+    Counted,
+    /// The kernel never says it forgot an inode, as an NFS client: lookups are not counted,
+    /// an inode stays in memory while it is in the tree or open, and one taken out of the
+    /// tree (removed, or by a move of the base) answers `ESTALE`, as does one below it; but
+    /// to the calls that end a handle.
+    Uncounted,
 }
 
 impl Default for Options {
@@ -52,6 +69,7 @@ impl Default for Options {
             journal_limit: 1 << 16,
             max_trees: 4096,
             max_merge_bytes: 8 << 20,
+            lookups: Lookups::Counted,
         }
     }
 }
