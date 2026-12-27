@@ -3313,6 +3313,7 @@ dependencies = [
  "urd-proto",
  "urd-rpc",
  "urd-store",
+ "urd-syntax",
  "urd-text",
  "urd-types",
  "urd-vfs",
