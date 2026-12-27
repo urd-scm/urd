@@ -164,6 +164,64 @@
 //!
 //! Rendering goes one way: nothing here reads markers back.
 //!
+//! # The resolver
+//!
+//! Most conflicts are mechanical. [`Ladder::resolve`]`(path, base, ours, theirs)` makes the
+//! merge, then settles what conflicts it can without a person, step by step: each step
+//! works on what the steps before left, and a conflict settled by one is not seen by the
+//! next. The result is a [`Resolution`]: the merged file, or the conflicts left with the
+//! lines settled around them, rendered with markers as a merge is; and, for each step,
+//! how many conflicts it settled ([`Resolution::settled`]), so that a person can always
+//! see what was decided for them.
+//!
+//! A clean merge is the merge: no step runs, nothing is said to be settled. The whole-file
+//! cases come first, as for [`merge`].
+//!
+//! 1. **Re-align** ([`Step::Realign`]). Each conflict's own lines (the base's whole, and
+//!    each side's once the lines both sides share at its edges left it) are merged again,
+//!    on their own: the diffs then see only them, so a line both sides added no longer
+//!    hides that one side left the base's lines as they were. A conflict that merge makes
+//!    clean is settled; one it cuts into smaller conflicts is cut, and each part merged
+//!    again, at most sixteen times.
+//! 2. **Formatting** ([`Step::Format`]). If the attributes name a formatter for the path
+//!    and the client's [`Commands`] allow it, the three versions are formatted and merged
+//!    again (with step 1); if that merge is clean, it is the file, in the formatter's
+//!    layout. This settles a side that only reformatted. A server has no commands, and
+//!    skips the step.
+//! 3. **File rules**, from the repository's attributes file ([`Attributes`], at
+//!    [`ATTRIBUTES_FILE`]): `union` settles each conflict with both sides' lines
+//!    ([`MergeRule::Union`]); `ours` and `theirs` take that side's whole file; `regenerate`
+//!    leaves the conflicts to a command the caller runs after the merge
+//!    ([`Resolution::regenerate`]), and the steps after it are skipped; `binary` never
+//!    merges the path by lines.
+//! 4. **Syntax-tree merge** ([`Step::Syntax`]): a [`SyntaxMerge`], if the caller gives one,
+//!    gets the whole files, and its answer is taken if it settles every conflict.
+//! 5. **Known resolutions** ([`Step::Known`]): each conflict left is looked up, by its
+//!    three sides, in the resolutions the caller keeps ([`Known`]); one found settles it.
+//!    The caller learns them from the files people commit after a merge with conflicts:
+//!    [`Resolution::learn`] reads back what took each conflict's place, where that place
+//!    is certain. Ours and theirs may be met in either order ([`Sides::unordered`]).
+//!
+//! A binary file, or a path the rule `binary` names, both sides having changed it, is
+//! refused with [`TextError::NotText`] unless `ours` or `theirs` settles it or
+//! `regenerate` takes it.
+//!
+//! For all files:
+//!
+//! - **Nothing is invented.** Every line of a resolution is a line of the base, ours or
+//!   theirs, but for what a declared formatter or command wrote, a syntax-tree merge gave
+//!   or a known resolution holds.
+//! - **Steps 1 to 3 are symmetric**: swapping the sides swaps what is settled from each.
+//! - **What step 1 settles keeps both sides**: where lines can be aligned one way only,
+//!   the file it gives, merged again with either side, is itself.
+//! - **Determinism**: the result is a function of the three files and of what the caller
+//!   gives (attributes, commands, syntax-tree merge, known resolutions).
+//!
+//! The ladder runs no command and reads no file: [`Commands`], [`SyntaxMerge`] and
+//! [`Known`] are the caller's, and a caller that runs commands does so only on the
+//! client, never through a shell, within a time limit, and only for programs the user
+//! allows.
+//!
 //! # Unified diffs
 //!
 //! [`unified`]`(before, after, context)` shows the changes of [`diff`] with the unchanged

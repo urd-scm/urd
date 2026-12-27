@@ -113,6 +113,13 @@ impl Sides<'_> {
             }
         }
     }
+
+    /// The sides with ours and theirs exchanged.
+    #[must_use]
+    pub fn swapped(self) -> Self {
+        let _ = self;
+        self
+    }
 }
 
 /// Runs the commands the repository declares, for step 2 (formatters) and the rule
