@@ -1,0 +1,32 @@
+@@@ base
+module Main where
+
+parse :: String -> Int
+parse text = read text
+
+render :: Int -> String
+render value = show value
+@@@ ours
+module Main where
+
+render :: Int -> String
+render value = show value
+
+parse :: String -> Int
+parse text = read text
+@@@ theirs
+module Main where
+
+parse :: String -> Int
+parse text = read (trim text)
+
+render :: Int -> String
+render value = show value
+@@@ merged
+module Main where
+
+render :: Int -> String
+render value = show value
+
+parse :: String -> Int
+parse text = read (trim text)

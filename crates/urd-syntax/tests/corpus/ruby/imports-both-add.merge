@@ -1,0 +1,20 @@
+@@@ base
+require "json"
+
+puts JSON.generate({})
+@@@ ours
+require "json"
+require "set"
+
+puts JSON.generate({})
+@@@ theirs
+require "json"
+require "time"
+
+puts JSON.generate({})
+@@@ merged
+require "json"
+require "set"
+require "time"
+
+puts JSON.generate({})

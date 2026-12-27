@@ -1,0 +1,32 @@
+@@@ base
+local function parse(text)
+  return tonumber(text)
+end
+
+local function render(value)
+  return tostring(value)
+end
+@@@ ours
+local function render(value)
+  return tostring(value)
+end
+
+local function parse(text)
+  return tonumber(text)
+end
+@@@ theirs
+local function parse(text)
+  return tonumber(text, 10)
+end
+
+local function render(value)
+  return tostring(value)
+end
+@@@ merged
+local function render(value)
+  return tostring(value)
+end
+
+local function parse(text)
+  return tonumber(text, 10)
+end

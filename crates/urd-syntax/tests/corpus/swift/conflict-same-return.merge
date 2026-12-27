@@ -1,0 +1,14 @@
+@@@ base
+func limit() -> Int {
+    return 10
+}
+@@@ ours
+func limit() -> Int {
+    return 20
+}
+@@@ theirs
+func limit() -> Int {
+    return 30
+}
+@@@ conflicts
+BothChanged | control_transfer_statement > integer_literal

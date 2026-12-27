@@ -1,0 +1,40 @@
+@@@ base
+package store
+
+func Get(key string) string {
+	return data[key]
+}
+@@@ ours
+package store
+
+func Get(key string) string {
+	return data[key]
+}
+
+func Put(key, value string) {
+	data[key] = value
+}
+@@@ theirs
+package store
+
+func Get(key string) string {
+	return data[key]
+}
+
+func Delete(key string) {
+	delete(data, key)
+}
+@@@ merged
+package store
+
+func Get(key string) string {
+	return data[key]
+}
+
+func Put(key, value string) {
+	data[key] = value
+}
+
+func Delete(key string) {
+	delete(data, key)
+}

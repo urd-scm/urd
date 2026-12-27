@@ -1,0 +1,14 @@
+@@@ base
+# Title
+
+Some text.
+@@@ ours
+# Title
+
+Some new text.
+@@@ theirs
+# Title
+
+Some other text.
+@@@ conflicts
+BothChanged | paragraph > inline

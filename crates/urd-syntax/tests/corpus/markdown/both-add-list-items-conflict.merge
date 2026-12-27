@@ -1,0 +1,13 @@
+@@@ base
+- one
+- two
+@@@ ours
+- one
+- two
+- three
+@@@ theirs
+- one
+- two
+- four
+@@@ conflicts
+BothAdded | section - one - two > list

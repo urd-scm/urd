@@ -1,0 +1,40 @@
+@@@ base
+defmodule Main do
+  def parse(text) do
+    String.to_integer(text)
+  end
+
+  def render(value) do
+    Integer.to_string(value)
+  end
+end
+@@@ ours
+defmodule Main do
+  def render(value) do
+    Integer.to_string(value)
+  end
+
+  def parse(text) do
+    String.to_integer(text)
+  end
+end
+@@@ theirs
+defmodule Main do
+  def parse(text) do
+    text |> String.trim() |> String.to_integer()
+  end
+
+  def render(value) do
+    Integer.to_string(value)
+  end
+end
+@@@ merged
+defmodule Main do
+  def render(value) do
+    Integer.to_string(value)
+  end
+
+  def parse(text) do
+    text |> String.trim() |> String.to_integer()
+  end
+end

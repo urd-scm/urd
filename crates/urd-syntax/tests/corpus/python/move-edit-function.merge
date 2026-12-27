@@ -1,0 +1,44 @@
+@@@ base
+def parse(text):
+    return int(text)
+
+
+def render(value):
+    return str(value)
+
+
+def main():
+    print(render(parse("1")))
+@@@ ours
+def main():
+    print(render(parse("1")))
+
+
+def parse(text):
+    return int(text)
+
+
+def render(value):
+    return str(value)
+@@@ theirs
+def parse(text):
+    return int(text.strip())
+
+
+def render(value):
+    return str(value)
+
+
+def main():
+    print(render(parse("1")))
+@@@ merged
+def main():
+    print(render(parse("1")))
+
+
+def parse(text):
+    return int(text.strip())
+
+
+def render(value):
+    return str(value)

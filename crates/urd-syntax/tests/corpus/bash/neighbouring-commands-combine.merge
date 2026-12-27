@@ -1,0 +1,16 @@
+@@@ base
+set -e
+cd "$1"
+make all
+@@@ ours
+set -eu
+cd "$1"
+make all
+@@@ theirs
+set -e
+cd "$1"
+make -j4 all
+@@@ merged
+set -eu
+cd "$1"
+make -j4 all

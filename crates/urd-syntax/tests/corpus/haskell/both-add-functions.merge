@@ -1,0 +1,32 @@
+@@@ base
+module Store where
+
+get :: String -> Maybe String
+get key = lookup key table
+@@@ ours
+module Store where
+
+get :: String -> Maybe String
+get key = lookup key table
+
+size :: Int
+size = length table
+@@@ theirs
+module Store where
+
+get :: String -> Maybe String
+get key = lookup key table
+
+keys :: [String]
+keys = map fst table
+@@@ merged
+module Store where
+
+get :: String -> Maybe String
+get key = lookup key table
+
+size :: Int
+size = length table
+
+keys :: [String]
+keys = map fst table

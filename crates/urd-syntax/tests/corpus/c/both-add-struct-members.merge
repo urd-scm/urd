@@ -1,0 +1,24 @@
+@@@ base
+struct config {
+	int port;
+	const char *host;
+};
+@@@ ours
+struct config {
+	int port;
+	const char *host;
+	int debug;
+};
+@@@ theirs
+struct config {
+	int port;
+	const char *host;
+	int timeout;
+};
+@@@ merged
+struct config {
+	int port;
+	const char *host;
+	int debug;
+	int timeout;
+};

@@ -1,0 +1,20 @@
+@@@ base
+import scala.util.Try
+
+object App
+@@@ ours
+import scala.util.Try
+import scala.io.Source
+
+object App
+@@@ theirs
+import scala.util.Try
+import java.io.File
+
+object App
+@@@ merged
+import scala.util.Try
+import scala.io.Source
+import java.io.File
+
+object App

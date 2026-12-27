@@ -1,0 +1,14 @@
+@@@ base
+fn limit() i32 {
+    return 10;
+}
+@@@ ours
+fn limit() i32 {
+    return 20;
+}
+@@@ theirs
+fn limit() i32 {
+    return 30;
+}
+@@@ conflicts
+BothChanged | return_expression > integer

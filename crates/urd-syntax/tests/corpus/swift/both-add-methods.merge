@@ -1,0 +1,48 @@
+@@@ base
+struct Stack {
+    var items: [Int] = []
+
+    mutating func push(_ item: Int) {
+        items.append(item)
+    }
+}
+@@@ ours
+struct Stack {
+    var items: [Int] = []
+
+    mutating func push(_ item: Int) {
+        items.append(item)
+    }
+
+    mutating func pop() -> Int? {
+        return items.popLast()
+    }
+}
+@@@ theirs
+struct Stack {
+    var items: [Int] = []
+
+    mutating func push(_ item: Int) {
+        items.append(item)
+    }
+
+    func peek() -> Int? {
+        return items.last
+    }
+}
+@@@ merged
+struct Stack {
+    var items: [Int] = []
+
+    mutating func push(_ item: Int) {
+        items.append(item)
+    }
+
+    mutating func pop() -> Int? {
+        return items.popLast()
+    }
+
+    func peek() -> Int? {
+        return items.last
+    }
+}

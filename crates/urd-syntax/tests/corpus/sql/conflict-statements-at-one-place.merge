@@ -1,0 +1,12 @@
+@@@ base
+CREATE TABLE users (id INTEGER);
+@@@ ours
+CREATE TABLE users (id INTEGER);
+
+CREATE TABLE posts (id INTEGER);
+@@@ theirs
+CREATE TABLE users (id INTEGER);
+
+CREATE TABLE tags (id INTEGER);
+@@@ conflicts
+BothAdded | program

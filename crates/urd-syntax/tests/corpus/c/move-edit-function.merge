@@ -1,0 +1,40 @@
+@@@ base
+static int parse(const char *text)
+{
+	return atoi(text);
+}
+
+static void render(int value)
+{
+	printf("%d\n", value);
+}
+@@@ ours
+static void render(int value)
+{
+	printf("%d\n", value);
+}
+
+static int parse(const char *text)
+{
+	return atoi(text);
+}
+@@@ theirs
+static int parse(const char *text)
+{
+	return (int)strtol(text, NULL, 10);
+}
+
+static void render(int value)
+{
+	printf("%d\n", value);
+}
+@@@ merged
+static void render(int value)
+{
+	printf("%d\n", value);
+}
+
+static int parse(const char *text)
+{
+	return (int)strtol(text, NULL, 10);
+}

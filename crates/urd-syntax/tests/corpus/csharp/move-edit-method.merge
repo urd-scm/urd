@@ -1,0 +1,52 @@
+@@@ base
+public class Shapes
+{
+    public int Area(int w, int h)
+    {
+        return w * h;
+    }
+
+    public int Perimeter(int w, int h)
+    {
+        return 2 * (w + h);
+    }
+}
+@@@ ours
+public class Shapes
+{
+    public int Perimeter(int w, int h)
+    {
+        return 2 * (w + h);
+    }
+
+    public int Area(int w, int h)
+    {
+        return w * h;
+    }
+}
+@@@ theirs
+public class Shapes
+{
+    public int Area(int w, int h)
+    {
+        return checked(w * h);
+    }
+
+    public int Perimeter(int w, int h)
+    {
+        return 2 * (w + h);
+    }
+}
+@@@ merged
+public class Shapes
+{
+    public int Perimeter(int w, int h)
+    {
+        return 2 * (w + h);
+    }
+
+    public int Area(int w, int h)
+    {
+        return checked(w * h);
+    }
+}

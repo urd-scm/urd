@@ -1,0 +1,48 @@
+@@@ base
+<?php
+
+function parse(string $text): int
+{
+    return intval($text);
+}
+
+function render(int $value): string
+{
+    return strval($value);
+}
+@@@ ours
+<?php
+
+function render(int $value): string
+{
+    return strval($value);
+}
+
+function parse(string $text): int
+{
+    return intval($text);
+}
+@@@ theirs
+<?php
+
+function parse(string $text): int
+{
+    return intval(trim($text));
+}
+
+function render(int $value): string
+{
+    return strval($value);
+}
+@@@ merged
+<?php
+
+function render(int $value): string
+{
+    return strval($value);
+}
+
+function parse(string $text): int
+{
+    return intval(trim($text));
+}

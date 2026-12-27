@@ -1,0 +1,16 @@
+@@@ base
+{
+  "name": "app"
+}
+@@@ ours
+{
+  "name": "app",
+  "license": "MIT"
+}
+@@@ theirs
+{
+  "name": "app",
+  "license": "Apache-2.0"
+}
+@@@ conflicts
+SameKey | document > object

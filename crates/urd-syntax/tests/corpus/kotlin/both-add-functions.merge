@@ -1,0 +1,32 @@
+@@@ base
+package store
+
+fun get(key: String): String? = data[key]
+@@@ ours
+package store
+
+fun get(key: String): String? = data[key]
+
+fun put(key: String, value: String) {
+    data[key] = value
+}
+@@@ theirs
+package store
+
+fun get(key: String): String? = data[key]
+
+fun remove(key: String) {
+    data.remove(key)
+}
+@@@ merged
+package store
+
+fun get(key: String): String? = data[key]
+
+fun put(key: String, value: String) {
+    data[key] = value
+}
+
+fun remove(key: String) {
+    data.remove(key)
+}

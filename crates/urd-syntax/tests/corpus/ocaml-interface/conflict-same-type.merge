@@ -1,0 +1,8 @@
+@@@ base
+val limit : int
+@@@ ours
+val limit : int64
+@@@ theirs
+val limit : float
+@@@ conflicts
+BothChanged | type_constructor_path > type_constructor

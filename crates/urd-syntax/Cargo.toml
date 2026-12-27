@@ -11,15 +11,93 @@ publish.workspace = true
 # One feature per grammar, all on by default. A language whose feature is off is still
 # known by name and by path; its merges answer `NotHandled::LanguageNotBuilt`.
 [features]
-default = ["rust", "typescript"]
+default = [
+    "bash",
+    "c",
+    "cpp",
+    "csharp",
+    "css",
+    "elixir",
+    "go",
+    "haskell",
+    "html",
+    "java",
+    "javascript",
+    "json",
+    "kotlin",
+    "lua",
+    "markdown",
+    "ocaml",
+    "php",
+    "python",
+    "ruby",
+    "rust",
+    "scala",
+    "sql",
+    "swift",
+    "toml",
+    "typescript",
+    "yaml",
+    "zig",
+]
+bash = ["dep:tree-sitter-bash"]
+c = ["dep:tree-sitter-c"]
+cpp = ["dep:tree-sitter-cpp"]
+csharp = ["dep:tree-sitter-c-sharp"]
+css = ["dep:tree-sitter-css"]
+elixir = ["dep:tree-sitter-elixir"]
+go = ["dep:tree-sitter-go"]
+haskell = ["dep:tree-sitter-haskell"]
+html = ["dep:tree-sitter-html"]
+java = ["dep:tree-sitter-java"]
+javascript = ["dep:tree-sitter-javascript"]
+json = ["dep:tree-sitter-json"]
+kotlin = ["dep:tree-sitter-kotlin-ng"]
+lua = ["dep:tree-sitter-lua"]
+markdown = ["dep:tree-sitter-md"]
+ocaml = ["dep:tree-sitter-ocaml"]
+php = ["dep:tree-sitter-php"]
+python = ["dep:tree-sitter-python"]
+ruby = ["dep:tree-sitter-ruby"]
 rust = ["dep:tree-sitter-rust"]
-# TypeScript and TSX come from one grammar crate.
+scala = ["dep:tree-sitter-scala"]
+sql = ["dep:tree-sitter-sequel"]
+swift = ["dep:tree-sitter-swift"]
+toml = ["dep:tree-sitter-toml-ng"]
+# TypeScript and TSX come from one grammar crate, OCaml and its interfaces from another.
 typescript = ["dep:tree-sitter-typescript"]
+yaml = ["dep:tree-sitter-yaml"]
+zig = ["dep:tree-sitter-zig"]
 
 [dependencies]
 tree-sitter.workspace = true
+tree-sitter-bash = { workspace = true, optional = true }
+tree-sitter-c = { workspace = true, optional = true }
+tree-sitter-c-sharp = { workspace = true, optional = true }
+tree-sitter-cpp = { workspace = true, optional = true }
+tree-sitter-css = { workspace = true, optional = true }
+tree-sitter-elixir = { workspace = true, optional = true }
+tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-haskell = { workspace = true, optional = true }
+tree-sitter-html = { workspace = true, optional = true }
+tree-sitter-java = { workspace = true, optional = true }
+tree-sitter-javascript = { workspace = true, optional = true }
+tree-sitter-json = { workspace = true, optional = true }
+tree-sitter-kotlin-ng = { workspace = true, optional = true }
+tree-sitter-lua = { workspace = true, optional = true }
+tree-sitter-md = { workspace = true, optional = true }
+tree-sitter-ocaml = { workspace = true, optional = true }
+tree-sitter-php = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-ruby = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-scala = { workspace = true, optional = true }
+tree-sitter-sequel = { workspace = true, optional = true }
+tree-sitter-swift = { workspace = true, optional = true }
+tree-sitter-toml-ng = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
+tree-sitter-yaml = { workspace = true, optional = true }
+tree-sitter-zig = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

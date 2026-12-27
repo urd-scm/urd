@@ -1,0 +1,32 @@
+@@@ base
+func parse(_ text: String) -> Int {
+    return Int(text) ?? 0
+}
+
+func render(_ value: Int) -> String {
+    return String(value)
+}
+@@@ ours
+func render(_ value: Int) -> String {
+    return String(value)
+}
+
+func parse(_ text: String) -> Int {
+    return Int(text) ?? 0
+}
+@@@ theirs
+func parse(_ text: String) -> Int {
+    return Int(text) ?? -1
+}
+
+func render(_ value: Int) -> String {
+    return String(value)
+}
+@@@ merged
+func render(_ value: Int) -> String {
+    return String(value)
+}
+
+func parse(_ text: String) -> Int {
+    return Int(text) ?? -1
+}

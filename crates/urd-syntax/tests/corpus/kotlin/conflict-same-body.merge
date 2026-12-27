@@ -1,0 +1,8 @@
+@@@ base
+fun limit(): Int = 10
+@@@ ours
+fun limit(): Int = 20
+@@@ theirs
+fun limit(): Int = 30
+@@@ conflicts
+BothChanged | function_body > number_literal

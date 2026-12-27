@@ -1,0 +1,28 @@
+@@@ base
+{
+  "dependencies": {
+    "left-pad": "1.0.0"
+  }
+}
+@@@ ours
+{
+  "dependencies": {
+    "left-pad": "1.0.0",
+    "lodash": "4.17.21"
+  }
+}
+@@@ theirs
+{
+  "dependencies": {
+    "chalk": "5.3.0",
+    "left-pad": "1.0.0"
+  }
+}
+@@@ merged
+{
+  "dependencies": {
+    "chalk": "5.3.0",
+    "left-pad": "1.0.0",
+    "lodash": "4.17.21"
+  }
+}

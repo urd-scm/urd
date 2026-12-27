@@ -1,0 +1,32 @@
+@@@ base
+package config
+
+type Config struct {
+	Port int
+	Host string
+}
+@@@ ours
+package config
+
+type Config struct {
+	Port  int
+	Host  string
+	Debug bool
+}
+@@@ theirs
+package config
+
+type Config struct {
+	Port    int
+	Host    string
+	Timeout int
+}
+@@@ merged
+package config
+
+type Config struct {
+	Port  int
+	Host  string
+	Debug bool
+	Timeout int
+}

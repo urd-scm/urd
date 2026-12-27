@@ -1,0 +1,14 @@
+@@@ base
+def limit
+  10
+end
+@@@ ours
+def limit
+  20
+end
+@@@ theirs
+def limit
+  30
+end
+@@@ conflicts
+BothChanged | body_statement > integer

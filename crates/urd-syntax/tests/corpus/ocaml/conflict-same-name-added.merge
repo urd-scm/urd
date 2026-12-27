@@ -1,0 +1,12 @@
+@@@ base
+let parse text = int_of_string text
+@@@ ours
+let parse text = int_of_string text
+
+let limit = 10
+@@@ theirs
+let parse text = int_of_string text
+
+let limit = 20
+@@@ conflicts
+SameKey | compilation_unit

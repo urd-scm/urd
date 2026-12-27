@@ -18,14 +18,26 @@ pub struct Table<'a> {
     pub unordered: &'a [&'a str],
     /// Kinds of elements that may stand in any order wherever they are, though their list
     /// is ordered: function and class definitions, imports. Elements added at one place
-    /// by both sides all go in when every one of them is free (comments are free).
+    /// by both sides all go in when every one of them is free (comments are free). An
+    /// entry `parent/kind` makes elements of `kind` free only in a list of `parent`: a
+    /// declaration at the top of a C file, not one among the statements of a function.
     pub free: &'a [&'a str],
     /// Kinds of nodes merged whole: two different changes inside one of them conflict.
     pub atomic: &'a [&'a str],
     /// Kinds of elements whose key is their whole text, spaces aside: imports, includes.
     pub keyed_by_text: &'a [&'a str],
-    /// Kinds of elements whose key is the text of these fields, joined (`"@first"` stands
-    /// for the first named child): an `impl` block is known by its trait and its type.
+    /// Kinds of elements that are free when their text starts with one of these patterns:
+    /// imports written as calls or commands, such as `require` in Ruby or `source` in a
+    /// shell script. In a pattern, `*` stands for the shortest text on one line that lets
+    /// the rest match, and at its end for the rest of the line. What the pattern matches,
+    /// spaces aside, is the element's key (the shortest match when several patterns do):
+    /// `require *` keys a `require` by its whole line, `def *(` an Elixir function by its
+    /// name, so that both sides adding clauses to one function conflict.
+    pub free_by_text: &'a [(&'a str, &'a [&'a str])],
+    /// Kinds of elements whose key is the text of these paths, joined: a path is steps
+    /// joined by `.`, each a field's name, `@first` (the first named child) or `:kind`
+    /// (the first named child of that kind). An `impl` block is known by its trait and
+    /// its type, a Kotlin function by its name and its parameters.
     pub keys: &'a [(&'a str, &'a [&'a str])],
     /// The text to put between two elements added to a list of this kind when no input
     /// has two elements of that list next to each other.

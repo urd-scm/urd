@@ -1,0 +1,20 @@
+@@@ base
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2021"
+@@@ ours
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2024"
+@@@ theirs
+[package]
+name = "app"
+version = "1.1.0"
+edition = "2021"
+@@@ merged
+[package]
+name = "app"
+version = "1.1.0"
+edition = "2024"

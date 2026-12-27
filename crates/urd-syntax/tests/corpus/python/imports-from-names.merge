@@ -1,0 +1,8 @@
+@@@ base
+from typing import Any
+@@@ ours
+from typing import Any, Optional
+@@@ theirs
+from typing import Any, Dict
+@@@ merged
+from typing import Any, Optional, Dict

@@ -1,0 +1,48 @@
+@@@ base
+function parse(text) {
+  return JSON.parse(text);
+}
+
+function render(value) {
+  return String(value);
+}
+
+function main() {
+  render(parse("1"));
+}
+@@@ ours
+function main() {
+  render(parse("1"));
+}
+
+function parse(text) {
+  return JSON.parse(text);
+}
+
+function render(value) {
+  return String(value);
+}
+@@@ theirs
+function parse(text) {
+  return JSON.parse(text.trim());
+}
+
+function render(value) {
+  return String(value);
+}
+
+function main() {
+  render(parse("1"));
+}
+@@@ merged
+function main() {
+  render(parse("1"));
+}
+
+function parse(text) {
+  return JSON.parse(text.trim());
+}
+
+function render(value) {
+  return String(value);
+}

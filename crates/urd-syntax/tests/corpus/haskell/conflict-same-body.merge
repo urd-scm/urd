@@ -1,0 +1,17 @@
+@@@ base
+module Limits where
+
+limit :: Int
+limit = 10
+@@@ ours
+module Limits where
+
+limit :: Int
+limit = 20
+@@@ theirs
+module Limits where
+
+limit :: Int
+limit = 30
+@@@ conflicts
+BothChanged | literal > integer

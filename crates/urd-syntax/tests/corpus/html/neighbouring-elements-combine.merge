@@ -1,0 +1,20 @@
+@@@ base
+<main>
+  <h1>Title</h1>
+  <p>Text</p>
+</main>
+@@@ ours
+<main>
+  <h1>New title</h1>
+  <p>Text</p>
+</main>
+@@@ theirs
+<main>
+  <h1>Title</h1>
+  <p>New text</p>
+</main>
+@@@ merged
+<main>
+  <h1>New title</h1>
+  <p>New text</p>
+</main>

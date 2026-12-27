@@ -1,0 +1,24 @@
+@@@ base
+object Main {
+  def parse(text: String): Int = text.toInt
+
+  def render(value: Int): String = value.toString
+}
+@@@ ours
+object Main {
+  def render(value: Int): String = value.toString
+
+  def parse(text: String): Int = text.toInt
+}
+@@@ theirs
+object Main {
+  def parse(text: String): Int = text.trim.toInt
+
+  def render(value: Int): String = value.toString
+}
+@@@ merged
+object Main {
+  def render(value: Int): String = value.toString
+
+  def parse(text: String): Int = text.trim.toInt
+}

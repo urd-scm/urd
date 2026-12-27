@@ -1,0 +1,24 @@
+@@@ base
+#include <string>
+#include <vector>
+
+int main() { return 0; }
+@@@ ours
+#include <string>
+#include <vector>
+#include <map>
+
+int main() { return 0; }
+@@@ theirs
+#include <string>
+#include <vector>
+#include <iostream>
+
+int main() { return 0; }
+@@@ merged
+#include <string>
+#include <vector>
+#include <map>
+#include <iostream>
+
+int main() { return 0; }

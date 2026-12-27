@@ -1,0 +1,8 @@
+@@@ base
+CREATE TABLE users (id INTEGER);
+@@@ ours
+CREATE TABLE users (id BIGINT);
+@@@ theirs
+CREATE TABLE users (id TEXT);
+@@@ conflicts
+BothAdded | column_definitions > column_definition id

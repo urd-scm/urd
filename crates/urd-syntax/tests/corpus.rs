@@ -22,7 +22,8 @@
 //! Every language whose grammar is built has a directory with at least the four kinds of
 //! case its name starts with: `both-add` (both sides add different members at one place),
 //! `move-edit` (one side moves a member, the other edits it), `imports` (both sides add
-//! imports), `conflict` (a true conflict stays one). Every case runs as it is and with the
+//! imports; not for languages that have none, such as JSON), `conflict` (a true conflict
+//! stays one). Every case runs as it is and with the
 //! sides swapped: a clean merge stays clean (its order may differ), a conflict stays a
 //! conflict of the mirrored kind.
 
@@ -243,6 +244,10 @@ fn run(language: Language, case: &Case, swapped: bool) -> Result<(), String> {
 /// The required kinds of case, by the start of their names.
 const REQUIRED: [&str; 4] = ["both-add", "move-edit", "imports", "conflict"];
 
+/// Languages that have no imports: data, documents and markup. They need no `imports`
+/// case.
+const NO_IMPORTS: &[&str] = &["html", "json", "markdown", "sql", "toml", "yaml"];
+
 #[test]
 fn every_built_language_merges_its_corpus() {
     let mut failures = Vec::new();
@@ -253,6 +258,9 @@ fn every_built_language_merges_its_corpus() {
         }
         let cases = cases(language);
         for required in REQUIRED {
+            if required == "imports" && NO_IMPORTS.contains(&language.name()) {
+                continue;
+            }
             if !cases.iter().any(|case| case.name.starts_with(required)) {
                 failures.push(format!("{}: no case {required}-*", language.name()));
             }

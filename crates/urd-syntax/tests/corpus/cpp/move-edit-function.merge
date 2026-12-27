@@ -1,0 +1,32 @@
+@@@ base
+namespace app {
+
+int parse(const std::string &text) { return std::stoi(text); }
+
+std::string render(int value) { return std::to_string(value); }
+
+}  // namespace app
+@@@ ours
+namespace app {
+
+std::string render(int value) { return std::to_string(value); }
+
+int parse(const std::string &text) { return std::stoi(text); }
+
+}  // namespace app
+@@@ theirs
+namespace app {
+
+int parse(const std::string &text) { return std::stoi(text, nullptr, 10); }
+
+std::string render(int value) { return std::to_string(value); }
+
+}  // namespace app
+@@@ merged
+namespace app {
+
+std::string render(int value) { return std::to_string(value); }
+
+int parse(const std::string &text) { return std::stoi(text, nullptr, 10); }
+
+}  // namespace app

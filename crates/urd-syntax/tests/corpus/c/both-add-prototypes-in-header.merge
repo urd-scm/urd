@@ -1,0 +1,32 @@
+@@@ base
+#ifndef STORE_H
+#define STORE_H
+
+int store_get(const char *key);
+
+#endif
+@@@ ours
+#ifndef STORE_H
+#define STORE_H
+
+int store_get(const char *key);
+int store_put(const char *key, int value);
+
+#endif
+@@@ theirs
+#ifndef STORE_H
+#define STORE_H
+
+int store_get(const char *key);
+void store_clear(void);
+
+#endif
+@@@ merged
+#ifndef STORE_H
+#define STORE_H
+
+int store_get(const char *key);
+int store_put(const char *key, int value);
+void store_clear(void);
+
+#endif

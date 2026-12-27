@@ -1,0 +1,40 @@
+@@@ base
+import Foundation
+
+func load(path: String) -> String {
+    return path
+}
+@@@ ours
+import Foundation
+
+func load(path: String) -> String {
+    return path
+}
+
+func save(path: String, text: String) {
+    print(path, text)
+}
+@@@ theirs
+import Foundation
+
+func load(path: String) -> String {
+    return path
+}
+
+func exists(path: String) -> Bool {
+    return !path.isEmpty
+}
+@@@ merged
+import Foundation
+
+func load(path: String) -> String {
+    return path
+}
+
+func save(path: String, text: String) {
+    print(path, text)
+}
+
+func exists(path: String) -> Bool {
+    return !path.isEmpty
+}

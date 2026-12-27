@@ -91,7 +91,7 @@ pub struct Segment {
     /// The kind of the node, as the grammar names it, such as `function_item`.
     pub kind: String,
     /// The node's key in the base, if it has one: the name of a function, the key of a
-    /// pair (see [`Table`]). Cut to 80 characters.
+    /// pair (see [`Table`]), on one line, cut to 80 characters.
     pub name: Option<String>,
 }
 

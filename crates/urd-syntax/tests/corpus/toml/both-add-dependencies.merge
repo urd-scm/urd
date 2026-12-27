@@ -1,0 +1,28 @@
+@@@ base
+[package]
+name = "app"
+
+[dependencies]
+serde = "1"
+@@@ ours
+[package]
+name = "app"
+
+[dependencies]
+serde = "1"
+regex = "1"
+@@@ theirs
+[package]
+name = "app"
+
+[dependencies]
+serde = "1"
+anyhow = "1"
+@@@ merged
+[package]
+name = "app"
+
+[dependencies]
+serde = "1"
+regex = "1"
+anyhow = "1"

@@ -1,0 +1,36 @@
+@@@ base
+class Counter {
+public:
+    void increment() { ++count_; }
+
+private:
+    int count_ = 0;
+};
+@@@ ours
+class Counter {
+public:
+    void increment() { ++count_; }
+    void reset() { count_ = 0; }
+
+private:
+    int count_ = 0;
+};
+@@@ theirs
+class Counter {
+public:
+    void increment() { ++count_; }
+    int get() const { return count_; }
+
+private:
+    int count_ = 0;
+};
+@@@ merged
+class Counter {
+public:
+    void increment() { ++count_; }
+    void reset() { count_ = 0; }
+    int get() const { return count_; }
+
+private:
+    int count_ = 0;
+};

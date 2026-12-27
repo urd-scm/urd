@@ -41,9 +41,20 @@ fn tables_name_kinds_and_fields_of_their_grammars() {
             ("atomic", table.atomic),
             ("keyed_by_text", table.keyed_by_text),
         ] {
-            for kind in names {
-                check_kind(&mut failures, list, kind);
+            for entry in names {
+                // `parent/kind` in `free`: both are kinds.
+                for kind in entry.split('/') {
+                    check_kind(&mut failures, list, kind);
+                }
             }
+        }
+        for (kind, patterns) in table.free_by_text {
+            check_kind(&mut failures, "free_by_text", kind);
+            assert!(
+                !patterns.is_empty(),
+                "{}: no pattern for {kind}",
+                language.name()
+            );
         }
         for (kind, _) in table.separators {
             check_kind(&mut failures, "separators", kind);
@@ -52,7 +63,9 @@ fn tables_name_kinds_and_fields_of_their_grammars() {
             check_kind(&mut failures, "keys", kind);
             for path in *paths {
                 for field in path.split('.') {
-                    if field != "@first" && grammar.field_id_for_name(field).is_none() {
+                    if let Some(kind) = field.strip_prefix(':') {
+                        check_kind(&mut failures, "keys", kind);
+                    } else if field != "@first" && grammar.field_id_for_name(field).is_none() {
                         failures.push(format!(
                             "{}: keys of {kind}: no field {field:?}",
                             language.name()

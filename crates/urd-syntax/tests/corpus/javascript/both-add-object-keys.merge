@@ -1,0 +1,24 @@
+@@@ base
+const config = {
+  port: 8080,
+  host: "localhost",
+};
+@@@ ours
+const config = {
+  port: 8080,
+  host: "localhost",
+  debug: false,
+};
+@@@ theirs
+const config = {
+  port: 8080,
+  host: "localhost",
+  timeout: 30,
+};
+@@@ merged
+const config = {
+  port: 8080,
+  host: "localhost",
+  debug: false,
+  timeout: 30,
+};

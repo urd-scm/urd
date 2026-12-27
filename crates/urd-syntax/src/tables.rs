@@ -37,6 +37,7 @@ pub(crate) const RUST: Table<'static> = Table {
         "macro_definition",
     ],
     atomic: &[],
+    free_by_text: &[],
     keyed_by_text: &[
         "use_declaration",
         "extern_crate_declaration",
@@ -91,6 +92,7 @@ pub(crate) const TYPESCRIPT: Table<'static> = Table {
         "ambient_declaration",
     ],
     atomic: &[],
+    free_by_text: &[],
     keyed_by_text: &["import_statement"],
     keys: &[
         ("lexical_declaration", &["@first.name"]),
@@ -107,4 +109,641 @@ pub(crate) const TYPESCRIPT: Table<'static> = Table {
         ("arguments", ", "),
         ("formal_parameters", ", "),
     ],
+};
+
+/// JavaScript (and JSX): as TypeScript, without its types.
+pub(crate) const JAVASCRIPT: Table<'static> = Table {
+    unordered: &[
+        "class_body",
+        "object",
+        "object_pattern",
+        "named_imports",
+        "export_clause",
+    ],
+    free: &[
+        "import_statement",
+        "export_statement",
+        "function_declaration",
+        "generator_function_declaration",
+        "class_declaration",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["import_statement"],
+    keys: &[
+        ("lexical_declaration", &["@first.name"]),
+        ("variable_declaration", &["@first.name"]),
+    ],
+    separators: &[
+        ("program", "\n\n"),
+        ("class_body", "\n\n"),
+        ("named_imports", ", "),
+        ("object", ", "),
+        ("arguments", ", "),
+        ("formal_parameters", ", "),
+    ],
+};
+
+/// Python: the keys of a dictionary and the names a `from` import takes may stand in any
+/// order; imports, functions and classes may stand in any order among statements.
+pub(crate) const PYTHON: Table<'static> = Table {
+    unordered: &["dictionary", "import_from_statement"],
+    free: &[
+        "import_statement",
+        "import_from_statement",
+        "future_import_statement",
+        "function_definition",
+        "class_definition",
+        "decorated_definition",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["import_statement", "import_from_statement"],
+    keys: &[("expression_statement", &["@first.left"])],
+    separators: &[
+        ("module", "\n\n"),
+        ("dictionary", ", "),
+        ("import_from_statement", ", "),
+        ("argument_list", ", "),
+        ("parameters", ", "),
+    ],
+};
+
+/// Go: the imports of a group and the methods of an interface may stand in any order;
+/// declarations at the top of a file and the fields of a struct may stand in any order.
+pub(crate) const GO: Table<'static> = Table {
+    unordered: &["import_spec_list", "interface_type"],
+    free: &[
+        "import_declaration",
+        "function_declaration",
+        "method_declaration",
+        "type_declaration",
+        "source_file/const_declaration",
+        "source_file/var_declaration",
+        "field_declaration",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["import_spec"],
+    keys: &[
+        ("method_declaration", &["receiver", "name"]),
+        ("type_declaration", &["@first.name"]),
+        ("const_declaration", &["@first.name"]),
+        ("var_declaration", &["@first.name"]),
+    ],
+    separators: &[
+        ("source_file", "\n\n"),
+        ("import_spec_list", "\n\t"),
+        ("field_declaration_list", "\n\t"),
+        ("argument_list", ", "),
+        ("parameter_list", ", "),
+        ("literal_value", ", "),
+    ],
+};
+
+/// Java: the members of a class, an interface and an annotation may stand in any order;
+/// imports, types and the constants of an enum may stand in any order. A method is known
+/// by its name and its parameters (overloads).
+pub(crate) const JAVA: Table<'static> = Table {
+    unordered: &["class_body", "interface_body", "annotation_type_body"],
+    free: &[
+        "import_declaration",
+        "class_declaration",
+        "interface_declaration",
+        "enum_declaration",
+        "record_declaration",
+        "annotation_type_declaration",
+        "enum_constant",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["import_declaration"],
+    keys: &[
+        ("method_declaration", &["name", "parameters"]),
+        ("constructor_declaration", &["name", "parameters"]),
+    ],
+    separators: &[
+        ("program", "\n\n"),
+        ("class_body", "\n\n"),
+        ("interface_body", "\n\n"),
+        ("enum_body", ",\n"),
+        ("argument_list", ", "),
+        ("formal_parameters", ", "),
+    ],
+};
+
+/// Kotlin: imports, classes, objects and functions may stand in any order (properties
+/// keep theirs: they initialise in order). A function is known by its name and its
+/// parameters (overloads).
+pub(crate) const KOTLIN: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "import",
+        "class_declaration",
+        "object_declaration",
+        "function_declaration",
+        "type_alias",
+        "companion_object",
+        "secondary_constructor",
+        "enum_entry",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["import"],
+    keys: &[(
+        "function_declaration",
+        &["name", ":function_value_parameters"],
+    )],
+    separators: &[
+        ("source_file", "\n\n"),
+        ("class_body", "\n\n"),
+        ("value_arguments", ", "),
+        ("function_value_parameters", ", "),
+    ],
+};
+
+/// Swift: imports, types, extensions, functions and initialisers may stand in any order
+/// (stored properties keep theirs). An extension is known by its type and what it
+/// conforms to.
+pub(crate) const SWIFT: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "import_declaration",
+        "class_declaration",
+        "protocol_declaration",
+        "function_declaration",
+        "typealias_declaration",
+        "init_declaration",
+        "protocol_function_declaration",
+        "enum_entry",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["import_declaration"],
+    keys: &[(
+        "class_declaration",
+        &["declaration_kind", "name", ":inheritance_specifier"],
+    )],
+    separators: &[
+        ("source_file", "\n\n"),
+        ("class_body", "\n\n"),
+        ("value_arguments", ", "),
+    ],
+};
+
+/// C: includes, macros, definitions, the members of a struct and the constants of an enum
+/// may stand in any order; declarations too, at the top of a file (or inside an `#if`),
+/// not among the statements of a function.
+pub(crate) const C: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "preproc_include",
+        "preproc_def",
+        "preproc_function_def",
+        "function_definition",
+        "type_definition",
+        "struct_specifier",
+        "enum_specifier",
+        "union_specifier",
+        "field_declaration",
+        "enumerator",
+        "translation_unit/declaration",
+        "preproc_if/declaration",
+        "preproc_ifdef/declaration",
+        "preproc_else/declaration",
+        "declaration_list/declaration",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["preproc_include"],
+    keys: &[],
+    separators: &[
+        ("translation_unit", "\n\n"),
+        ("field_declaration_list", "\n\t"),
+        ("enumerator_list", ",\n\t"),
+        ("argument_list", ", "),
+        ("parameter_list", ", "),
+        ("initializer_list", ", "),
+    ],
+};
+
+/// C++: as C, with namespaces, classes, templates and `using`; a function is known by its
+/// whole declarator, parameters included (overloads).
+pub(crate) const CPP: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "preproc_include",
+        "preproc_def",
+        "preproc_function_def",
+        "function_definition",
+        "type_definition",
+        "struct_specifier",
+        "enum_specifier",
+        "union_specifier",
+        "class_specifier",
+        "namespace_definition",
+        "template_declaration",
+        "alias_declaration",
+        "using_declaration",
+        "concept_definition",
+        "field_declaration",
+        "enumerator",
+        "translation_unit/declaration",
+        "preproc_if/declaration",
+        "preproc_ifdef/declaration",
+        "preproc_else/declaration",
+        "declaration_list/declaration",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["preproc_include", "using_declaration"],
+    keys: &[
+        ("function_definition", &["declarator"]),
+        ("field_declaration", &["declarator"]),
+    ],
+    separators: &[
+        ("translation_unit", "\n\n"),
+        ("declaration_list", "\n\n"),
+        ("field_declaration_list", "\n\t"),
+        ("enumerator_list", ",\n\t"),
+        ("argument_list", ", "),
+        ("parameter_list", ", "),
+        ("initializer_list", ", "),
+    ],
+};
+
+/// C#: `using`s, namespaces, types, methods, properties and the members of an enum may
+/// stand in any order (fields keep theirs). A method is known by its name and its
+/// parameters (overloads).
+pub(crate) const CSHARP: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "using_directive",
+        "namespace_declaration",
+        "class_declaration",
+        "struct_declaration",
+        "interface_declaration",
+        "enum_declaration",
+        "record_declaration",
+        "delegate_declaration",
+        "method_declaration",
+        "constructor_declaration",
+        "property_declaration",
+        "event_declaration",
+        "indexer_declaration",
+        "operator_declaration",
+        "enum_member_declaration",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["using_directive"],
+    keys: &[
+        ("method_declaration", &["name", "parameters"]),
+        ("constructor_declaration", &["name", "parameters"]),
+    ],
+    separators: &[
+        ("compilation_unit", "\n\n"),
+        ("declaration_list", "\n\n"),
+        ("enum_member_declaration_list", ",\n"),
+        ("argument_list", ", "),
+        ("parameter_list", ", "),
+    ],
+};
+
+/// Ruby: methods, classes and modules may stand in any order, and so may `require`s and
+/// mixins, which are calls; the pairs of a hash may stand in any order.
+pub(crate) const RUBY: Table<'static> = Table {
+    unordered: &["hash"],
+    free: &["method", "singleton_method", "class", "module"],
+    atomic: &[],
+    free_by_text: &[(
+        "call",
+        &[
+            "require *",
+            "require(*",
+            "require_relative*",
+            "include *",
+            "extend *",
+            "prepend *",
+        ],
+    )],
+    keyed_by_text: &[],
+    keys: &[],
+    separators: &[
+        ("program", "\n\n"),
+        ("body_statement", "\n\n"),
+        ("hash", ", "),
+        ("argument_list", ", "),
+    ],
+};
+
+/// PHP: `use`s, functions, classes, interfaces, traits, enums and methods may stand in
+/// any order.
+pub(crate) const PHP: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "namespace_use_declaration",
+        "function_definition",
+        "class_declaration",
+        "interface_declaration",
+        "trait_declaration",
+        "enum_declaration",
+        "method_declaration",
+        "use_declaration",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["namespace_use_declaration", "use_declaration"],
+    keys: &[],
+    separators: &[
+        ("program", "\n\n"),
+        ("declaration_list", "\n\n"),
+        ("arguments", ", "),
+        ("formal_parameters", ", "),
+    ],
+};
+
+/// Scala: imports, classes, objects, traits, functions, enums, givens and extensions may
+/// stand in any order (values keep theirs: they initialise in order). A function is known
+/// by its name and its parameters (overloads).
+pub(crate) const SCALA: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "import_declaration",
+        "class_definition",
+        "object_definition",
+        "trait_definition",
+        "function_definition",
+        "function_declaration",
+        "enum_definition",
+        "given_definition",
+        "extension_definition",
+        "type_definition",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["import_declaration"],
+    keys: &[
+        ("function_definition", &["name", "parameters"]),
+        ("function_declaration", &["name", "parameters"]),
+    ],
+    separators: &[
+        ("compilation_unit", "\n\n"),
+        ("template_body", "\n\n"),
+        ("arguments", ", "),
+        ("parameters", ", "),
+    ],
+};
+
+/// Haskell: imports and exports may stand in any order; so may signatures, functions,
+/// types, classes and instances. The equations of one function keep their order: both
+/// sides adding equations to one name is a conflict, for they share a key.
+pub(crate) const HASKELL: Table<'static> = Table {
+    unordered: &["imports", "exports"],
+    free: &[
+        "signature",
+        "function",
+        "bind",
+        "data_type",
+        "newtype",
+        "class",
+        "instance",
+        "type_synonym",
+        "type_family",
+        "deriving_instance",
+        "foreign_import",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["import"],
+    keys: &[],
+    separators: &[
+        ("imports", "\n"),
+        ("declarations", "\n\n"),
+        ("exports", ", "),
+    ],
+};
+
+/// OCaml: `open`s and definitions may stand in any order where both sides add them (each
+/// side's own definitions keep their order, so one may use another); a definition is
+/// known by what it binds, so both sides binding one name conflict.
+pub(crate) const OCAML: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "open_module",
+        "value_definition",
+        "type_definition",
+        "module_definition",
+        "module_type_definition",
+        "exception_definition",
+        "external",
+        "class_definition",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["open_module"],
+    keys: &[
+        ("value_definition", &["@first.pattern"]),
+        ("type_definition", &["@first.name"]),
+        ("module_definition", &["@first.name"]),
+    ],
+    separators: &[("compilation_unit", "\n\n")],
+};
+
+/// OCaml interfaces: as OCaml.
+pub(crate) const OCAML_INTERFACE: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "open_module_signature",
+        "value_specification",
+        "type_definition",
+        "module_definition",
+        "module_type_definition",
+        "exception_definition",
+        "external",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["open_module_signature"],
+    keys: &[
+        ("value_specification", &[":value_name"]),
+        ("type_definition", &["@first.name"]),
+        ("module_definition", &["@first.name"]),
+    ],
+    separators: &[("compilation_unit", "\n\n")],
+};
+
+/// Elixir: `alias`, `import`, `require` and `use`, which are calls, may stand in any
+/// order, and so may functions, known by their names: both sides adding clauses to one
+/// function conflict, for the order of clauses matters.
+pub(crate) const ELIXIR: Table<'static> = Table {
+    unordered: &[],
+    free: &[],
+    atomic: &[],
+    free_by_text: &[(
+        "call",
+        &[
+            "alias *",
+            "import *",
+            "require *",
+            "use *",
+            "def *(",
+            "def *,",
+            "def * do",
+            "defp *(",
+            "defp *,",
+            "defp * do",
+            "defmacro *(",
+            "defmacro * do",
+        ],
+    )],
+    keyed_by_text: &[],
+    keys: &[],
+    separators: &[
+        ("source", "\n\n"),
+        ("do_block", "\n\n"),
+        ("arguments", ", "),
+    ],
+};
+
+/// Lua: function declarations and `local x = require(...)` may stand in any order.
+pub(crate) const LUA: Table<'static> = Table {
+    unordered: &[],
+    free: &["function_declaration"],
+    atomic: &[],
+    free_by_text: &[("variable_declaration", &["local * = require*"])],
+    keyed_by_text: &[],
+    keys: &[],
+    separators: &[
+        ("chunk", "\n\n"),
+        ("arguments", ", "),
+        ("table_constructor", ", "),
+    ],
+};
+
+/// Zig: the declarations of a file or a container may stand in any order, and so may
+/// tests and fields (not the statements of a function).
+pub(crate) const ZIG: Table<'static> = Table {
+    unordered: &[],
+    free: &[
+        "function_declaration",
+        "test_declaration",
+        "container_field",
+        "source_file/variable_declaration",
+        "struct_declaration/variable_declaration",
+        "enum_declaration/variable_declaration",
+        "union_declaration/variable_declaration",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &[],
+    keys: &[
+        ("variable_declaration", &[":identifier"]),
+        ("test_declaration", &["@first"]),
+    ],
+    separators: &[
+        ("source_file", "\n\n"),
+        ("arguments", ", "),
+        ("parameters", ", "),
+    ],
+};
+
+/// Shell scripts: functions, and `source` or `.` commands, may stand in any order.
+pub(crate) const BASH: Table<'static> = Table {
+    unordered: &[],
+    free: &["function_definition"],
+    atomic: &[],
+    free_by_text: &[("command", &["source *", ". *"])],
+    keyed_by_text: &[],
+    keys: &[],
+    separators: &[("program", "\n\n")],
+};
+
+/// JSON: the members of an object may stand in any order, known by their keys.
+pub(crate) const JSON: Table<'static> = Table {
+    unordered: &["object"],
+    free: &[],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &[],
+    keys: &[],
+    separators: &[("object", ", "), ("array", ", ")],
+};
+
+/// YAML: the pairs of a mapping may stand in any order, known by their keys.
+pub(crate) const YAML: Table<'static> = Table {
+    unordered: &["block_mapping", "flow_mapping"],
+    free: &[],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &[],
+    keys: &[],
+    separators: &[("flow_mapping", ", "), ("flow_sequence", ", ")],
+};
+
+/// TOML: the pairs of a table may stand in any order, and so may tables; a pair and a
+/// table are known by their keys. Arrays of tables keep their order.
+pub(crate) const TOML: Table<'static> = Table {
+    unordered: &["table", "inline_table"],
+    free: &["table"],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &[],
+    keys: &[("pair", &["@first"]), ("table", &["@first"])],
+    separators: &[
+        ("document", "\n\n"),
+        ("table", "\n"),
+        ("inline_table", ", "),
+        ("array", ", "),
+    ],
+};
+
+/// HTML: the attributes of a tag may stand in any order, known by their names.
+pub(crate) const HTML: Table<'static> = Table {
+    unordered: &["start_tag", "self_closing_tag"],
+    free: &[],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &[],
+    keys: &[("attribute", &["@first"])],
+    separators: &[("start_tag", " "), ("self_closing_tag", " ")],
+};
+
+/// CSS: the declarations of a block may stand in any order, known by their property;
+/// rules and imports may stand in any order, a rule known by its selectors.
+pub(crate) const CSS: Table<'static> = Table {
+    unordered: &["block"],
+    free: &[
+        "rule_set",
+        "import_statement",
+        "keyframes_statement",
+        "media_statement",
+    ],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &["import_statement"],
+    keys: &[("declaration", &["@first"]), ("rule_set", &["@first"])],
+    separators: &[("stylesheet", "\n\n"), ("block", "\n  ")],
+};
+
+/// SQL: the columns of a table may stand in any order (statements keep theirs).
+pub(crate) const SQL: Table<'static> = Table {
+    unordered: &[],
+    free: &["column_definition"],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &[],
+    keys: &[],
+    separators: &[("column_definitions", ",\n  ")],
+};
+
+/// Markdown: everything keeps its order; a section is known by its heading.
+pub(crate) const MARKDOWN: Table<'static> = Table {
+    unordered: &[],
+    free: &[],
+    atomic: &[],
+    free_by_text: &[],
+    keyed_by_text: &[],
+    keys: &[("section", &["@first"])],
+    separators: &[],
 };

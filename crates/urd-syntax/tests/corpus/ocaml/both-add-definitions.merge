@@ -1,0 +1,16 @@
+@@@ base
+let parse text = int_of_string text
+@@@ ours
+let parse text = int_of_string text
+
+let render value = string_of_int value
+@@@ theirs
+let parse text = int_of_string text
+
+let double value = value * 2
+@@@ merged
+let parse text = int_of_string text
+
+let render value = string_of_int value
+
+let double value = value * 2

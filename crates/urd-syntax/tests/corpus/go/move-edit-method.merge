@@ -1,0 +1,40 @@
+@@@ base
+package shapes
+
+func (r Rect) Area() int {
+	return r.W * r.H
+}
+
+func (r Rect) Perimeter() int {
+	return 2 * (r.W + r.H)
+}
+@@@ ours
+package shapes
+
+func (r Rect) Perimeter() int {
+	return 2 * (r.W + r.H)
+}
+
+func (r Rect) Area() int {
+	return r.W * r.H
+}
+@@@ theirs
+package shapes
+
+func (r Rect) Area() int {
+	return r.W * r.H * 1
+}
+
+func (r Rect) Perimeter() int {
+	return 2 * (r.W + r.H)
+}
+@@@ merged
+package shapes
+
+func (r Rect) Perimeter() int {
+	return 2 * (r.W + r.H)
+}
+
+func (r Rect) Area() int {
+	return r.W * r.H * 1
+}

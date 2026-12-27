@@ -1,0 +1,23 @@
+@@@ base
+<?php
+
+function limit(): int
+{
+    return 10;
+}
+@@@ ours
+<?php
+
+function limit(): int
+{
+    return 20;
+}
+@@@ theirs
+<?php
+
+function limit(): int
+{
+    return 30;
+}
+@@@ conflicts
+BothChanged | return_statement > integer
