@@ -17,6 +17,11 @@ it, never anything else, and the same stream given again changes nothing.
 `urd-fuse` (Linux only): a request it takes hands over only what lies inside its bytes, and
 one it refuses keeps its header.
 
+`nfs_request` fuzzes the parser of the calls of ONC RPC to NFS version 3 and MOUNT version 3
+that a client sends over TCP, in `urd-nfs`: a call it takes hands over only what lies inside
+its record, within the bounds of the protocol, and one it refuses answers a reply with its
+xid.
+
 This directory is a cargo workspace of its own, because it builds only with a nightly
 toolchain. The CI job in `.github/workflows/fuzz.yml` pins the nightly it uses.
 
@@ -69,3 +74,6 @@ before the edits: the comment at the top of its file gives the format.
 `fuse_request` reads one byte that chooses the connection (bit 0 agrees on `SETXATTR_EXT`,
 bit 1 makes good the length in the header, the bits above the minor version from 7.31), then
 one request as the kernel lays it out.
+`nfs_request` reads one byte that chooses the input (bit 0 puts a good header of a call
+first, bit 1 makes it a call of MOUNT rather than NFS), then the number of the procedure and
+its arguments as XDR lays them out; without bit 0, the record itself.
