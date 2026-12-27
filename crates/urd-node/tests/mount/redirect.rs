@@ -11,12 +11,15 @@ use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
-use urd_node::mount::{Redirections, ServeOptions};
+use urd_env::RealEnv;
+use urd_meta::MemMeta;
+use urd_node::mount::{Redirections, ServeOptions, Served};
 use urd_proto::node::v1 as pn;
 use urd_types::path::RepoPath;
-use urd_vfs::MemSource;
+use urd_vfs::{MemSource, StoreOverlay};
 
 use crate::daemon::Upstream;
 use crate::support::{
@@ -645,6 +648,116 @@ fn a_redirected_path_shows_in_long_listings_below_a_folder_made_later_and_not_af
     assert_eq!(fs::read_link(&link).unwrap(), local.join("out"));
     rt.block_on(served.unmount()).unwrap();
     assert!(!mounted_at(&top));
+}
+
+/// A workspace of [`project`] with a link `latest` to `src/lib.rs`, served at `top` with
+/// the redirection of `target` to the folder `local/target`: as the daemon serves one.
+fn served_with_a_link(
+    rt: &tokio::runtime::Runtime,
+    scratch: &Scratch,
+) -> (
+    Served<RealEnv, MemSource, StoreOverlay<RealEnv, MemMeta>>,
+    PathBuf,
+    PathBuf,
+) {
+    let source = MemSource::new();
+    let mut kept = project();
+    kept.insert("latest".to_owned(), BaseItem::Link(b"src/lib.rs".to_vec()));
+    let base = build(&source, &kept);
+    let place = Place::new(&scratch.path("state"), source, base);
+    let top = scratch.path("mount");
+    let local = scratch.path("local");
+    let redirections = Arc::new(Redirections::new(&local.join("trash"), SystemTime::now()));
+    let folder = local.join("target");
+    assert!(redirections.add(RepoPath::new("target").unwrap(), folder.clone()));
+    let options = ServeOptions {
+        urd: Some(b"{}".to_vec()),
+        redirections: Some(redirections),
+        ..ServeOptions::default()
+    };
+    (rt.block_on(place.serve(&top, options)), top, folder)
+}
+
+/// The calls the adapter of `served` answered so far.
+fn asked(served: &Served<RealEnv, MemSource, StoreOverlay<RealEnv, MemMeta>>) -> u64 {
+    let stats = served.stats();
+    stats.inline.load(Ordering::Relaxed) + stats.later.load(Ordering::Relaxed)
+}
+
+#[test]
+fn the_kernel_keeps_the_target_of_a_link_and_a_redirection_s_folder_is_made_again_at_each_walk() {
+    if !can_mount() {
+        return;
+    }
+    let _one = one_at_a_time();
+    let scratch = Scratch::new("redirect-links");
+    let rt = runtime();
+    let (served, top, folder) = served_with_a_link(&rt, &scratch);
+
+    // A link of the working copy is read once: then the kernel follows it from what it
+    // keeps, in a mount with redirections too.
+    let link = top.join("latest");
+    assert_eq!(fs::read(&link).unwrap(), b"pub fn one() {}\n");
+    let before = asked(&served);
+    for _ in 0..100 {
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("src/lib.rs"));
+        assert!(fs::metadata(&link).unwrap().is_file());
+    }
+    let calls = asked(&served) - before;
+    assert!(calls < 10, "{calls} calls for 200 follows of a link");
+
+    // The link of a redirection: its folder, removed behind the mount after each follow,
+    // is there again at the next walk through it.
+    let target = top.join("target");
+    for run in 0..20 {
+        let made = target.join(format!("run{run}"));
+        fs::create_dir_all(&made).unwrap();
+        assert!(folder.join(format!("run{run}")).is_dir(), "run {run}");
+        fs::remove_dir_all(&folder).unwrap();
+        assert!(fs::metadata(&target).unwrap().is_dir(), "run {run}");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0, "run {run}");
+    }
+    assert_eq!(fs::read_link(&target).unwrap(), folder);
+    rt.block_on(served.unmount()).unwrap();
+    assert!(!mounted_at(&top));
+}
+
+/// The time of one `stat` of `path`, which follows the link there: the median of 5 runs of
+/// `count`.
+fn follow_time(path: &Path, count: u32) -> Duration {
+    let mut times: Vec<Duration> = (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..count {
+                fs::metadata(path).unwrap();
+            }
+            start.elapsed() / count
+        })
+        .collect();
+    times.sort();
+    times[2]
+}
+
+#[test]
+#[ignore = "a measurement: run it in a release build, with --nocapture"]
+fn speed_of_following_a_link_of_the_working_copy_and_the_link_of_a_redirection() {
+    if !can_mount() {
+        return;
+    }
+    let _one = one_at_a_time();
+    let scratch = Scratch::new("redirect-link-speed");
+    let rt = runtime();
+    let (served, top, _) = served_with_a_link(&rt, &scratch);
+    fs::create_dir_all(top.join("target").join("debug")).unwrap();
+    let count = 20_000;
+    let link = follow_time(&top.join("latest"), count);
+    let redirected = follow_time(&top.join("target").join("debug"), count);
+    let file = follow_time(&top.join("src").join("lib.rs"), count);
+    println!(
+        "a stat, median of 5 runs of {count}: through a link of the working copy {link:?}, \
+         through the link of a redirection {redirected:?}, of a file without a link {file:?}"
+    );
+    rt.block_on(served.unmount()).unwrap();
 }
 
 /// The rate of writing `bytes` in pieces of 1 MiB to a new file at `path`, then syncing it:
