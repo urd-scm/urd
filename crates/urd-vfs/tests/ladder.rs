@@ -467,14 +467,19 @@ fn the_store_of_resolutions_keeps_them_across_opens_within_its_bound() {
     assert!(store.is_empty());
     store.keep("f", &[learned("b\n", "o\n", "t\n", "o\nt\n")]);
     assert_eq!(
-        store.get("other/path", sides("b\n", "o\n", "t\n")),
+        store.get("f", sides("b\n", "o\n", "t\n")),
         Some(b"o\nt\n".to_vec())
     );
-    // Met from the other side.
+    // Met from the other side, in the same file.
     assert_eq!(
         store.get("f", sides("b\n", "t\n", "o\n")),
         Some(b"o\nt\n".to_vec())
     );
+    // The same sides in another file are another conflict: a file of translations, or
+    // of other code, may settle them otherwise.
+    assert_eq!(store.get("other/path", sides("b\n", "o\n", "t\n")), None);
+    assert_eq!(store.get("other/path", sides("b\n", "t\n", "o\n")), None);
+    assert_eq!(store.get("f/g", sides("b\n", "o\n", "t\n")), None);
     assert_eq!(store.get("f", sides("b\n", "o\n", "x\n")), None);
     // Kept again, a resolution replaces the one before.
     store.keep("f", &[learned("b\n", "o\n", "t\n", "t\n")]);
@@ -530,5 +535,60 @@ fn a_store_whose_file_does_not_read_starts_empty() {
     store.keep("f", &[learned("b\n", "o\n", "t\n", "r\n")]);
     let again = ResolutionStore::open(env.clone(), &dir).unwrap();
     assert_eq!(again.len(), 1);
+    remove_tree(&env, &dir);
+}
+
+#[test]
+fn a_store_of_an_older_format_starts_empty_and_is_written_again_in_the_new_one() {
+    use urd_env::{Env as _, File as _, Fs as _, OpenOptions};
+
+    let env = RealEnv::new();
+    let dir = scratch_dir(&env, "resolutions-older");
+    // The first format: its magic line, then each resolution under the hash of its
+    // conflict's three sides alone, each after its length, the resolution after its own.
+    let mut hasher = blake3::Hasher::new();
+    for side in [&b"b\n"[..], b"o\n", b"t\n"] {
+        hasher.update(&(side.len() as u64).to_le_bytes());
+        hasher.update(side);
+    }
+    let mut older = b"urd.resolutions.v1\n".to_vec();
+    older.extend_from_slice(hasher.finalize().as_bytes());
+    older.extend_from_slice(&2u32.to_le_bytes());
+    older.extend_from_slice(b"r\n");
+    let at = dir.join(urd_vfs::RESOLUTIONS_FILE);
+    let write = |bytes: &[u8]| {
+        let file = env
+            .fs()
+            .open(
+                &at,
+                &OpenOptions {
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..OpenOptions::read_only()
+                },
+            )
+            .unwrap();
+        file.write_all_at(bytes, 0).unwrap();
+    };
+    write(&older);
+    let store = ResolutionStore::open(env.clone(), &dir).unwrap();
+    assert!(store.is_empty());
+    assert_eq!(store.get("f", sides("b\n", "o\n", "t\n")), None);
+    // The next resolution kept writes the file again, in the new format, alone.
+    store.keep("f", &[learned("b\n", "o\n", "t\n", "o\nt\n")]);
+    let read = || {
+        let file = env.fs().open(&at, &OpenOptions::read_only()).unwrap();
+        let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    };
+    assert!(!read().starts_with(b"urd.resolutions.v1\n"));
+    let again = ResolutionStore::open(env.clone(), &dir).unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(
+        again.get("f", sides("b\n", "o\n", "t\n")),
+        Some(b"o\nt\n".to_vec())
+    );
     remove_tree(&env, &dir);
 }
