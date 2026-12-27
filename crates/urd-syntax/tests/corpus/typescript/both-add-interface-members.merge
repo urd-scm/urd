@@ -1,0 +1,24 @@
+@@@ base
+interface Config {
+  name: string;
+  port: number;
+}
+@@@ ours
+interface Config {
+  name: string;
+  port: number;
+  host?: string;
+}
+@@@ theirs
+interface Config {
+  name: string;
+  port: number;
+  secure: boolean;
+}
+@@@ merged
+interface Config {
+  name: string;
+  port: number;
+  host?: string;
+  secure: boolean;
+}

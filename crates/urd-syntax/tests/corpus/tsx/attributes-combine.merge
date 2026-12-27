@@ -1,0 +1,8 @@
+@@@ base
+const button = <button type="button" disabled={false}>Go</button>;
+@@@ ours
+const button = <button type="submit" disabled={false}>Go</button>;
+@@@ theirs
+const button = <button type="button" disabled={busy}>Go</button>;
+@@@ merged
+const button = <button type="submit" disabled={busy}>Go</button>;

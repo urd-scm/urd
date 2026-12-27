@@ -1,0 +1,56 @@
+@@@ base
+use std::fmt;
+
+fn alpha() -> u32 {
+    1
+}
+
+fn omega() -> u32 {
+    9
+}
+@@@ ours
+use std::fmt;
+
+fn alpha() -> u32 {
+    1
+}
+
+fn beta() -> u32 {
+    2
+}
+
+fn omega() -> u32 {
+    9
+}
+@@@ theirs
+use std::fmt;
+
+fn alpha() -> u32 {
+    1
+}
+
+fn gamma() -> u32 {
+    3
+}
+
+fn omega() -> u32 {
+    9
+}
+@@@ merged
+use std::fmt;
+
+fn alpha() -> u32 {
+    1
+}
+
+fn beta() -> u32 {
+    2
+}
+
+fn gamma() -> u32 {
+    3
+}
+
+fn omega() -> u32 {
+    9
+}

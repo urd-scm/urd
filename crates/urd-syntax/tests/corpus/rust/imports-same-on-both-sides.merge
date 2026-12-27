@@ -1,0 +1,21 @@
+@@@ base
+use std::fmt;
+
+fn main() {}
+@@@ ours
+use std::fmt;
+use std::fs;
+use std::io;
+
+fn main() {}
+@@@ theirs
+use std::fs;
+use std::fmt;
+
+fn main() {}
+@@@ merged
+use std::fmt;
+use std::fs;
+use std::io;
+
+fn main() {}

@@ -1,0 +1,24 @@
+@@@ base
+enum Color {
+    Red,
+    Green
+}
+@@@ ours
+enum Color {
+    Red,
+    Green,
+    Blue
+}
+@@@ theirs
+enum Color {
+    Red,
+    Green,
+    Black
+}
+@@@ merged
+enum Color {
+    Red,
+    Green,
+    Blue,
+    Black
+}

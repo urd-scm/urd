@@ -1,0 +1,24 @@
+@@@ base
+pub struct Options {
+    pub verbose: bool,
+    pub depth: usize,
+}
+@@@ ours
+pub struct Options {
+    pub verbose: bool,
+    pub depth: usize,
+    pub color: bool,
+}
+@@@ theirs
+pub struct Options {
+    pub verbose: bool,
+    pub depth: usize,
+    pub width: Option<u16>,
+}
+@@@ merged
+pub struct Options {
+    pub verbose: bool,
+    pub depth: usize,
+    pub color: bool,
+    pub width: Option<u16>,
+}

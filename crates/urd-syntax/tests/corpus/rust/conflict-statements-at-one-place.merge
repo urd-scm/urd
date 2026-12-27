@@ -1,0 +1,19 @@
+@@@ base
+fn start() {
+    open();
+    close();
+}
+@@@ ours
+fn start() {
+    open();
+    read();
+    close();
+}
+@@@ theirs
+fn start() {
+    open();
+    write();
+    close();
+}
+@@@ conflicts
+BothAdded | function_item start

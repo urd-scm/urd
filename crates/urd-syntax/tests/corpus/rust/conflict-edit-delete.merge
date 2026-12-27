@@ -1,0 +1,17 @@
+@@@ base
+fn keep() {}
+
+fn obsolete() {
+    old();
+}
+@@@ ours
+fn keep() {}
+@@@ theirs
+fn keep() {}
+
+fn obsolete() {
+    old();
+    older();
+}
+@@@ conflicts
+DeletedChanged | function_item obsolete

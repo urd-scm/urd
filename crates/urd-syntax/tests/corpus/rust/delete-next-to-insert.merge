@@ -1,0 +1,24 @@
+@@@ base
+fn a() {}
+
+fn b() {}
+
+fn c() {}
+@@@ ours
+fn a() {}
+
+fn c() {}
+@@@ theirs
+fn a() {}
+
+fn b() {}
+
+fn d() {}
+
+fn c() {}
+@@@ merged
+fn a() {}
+
+fn d() {}
+
+fn c() {}

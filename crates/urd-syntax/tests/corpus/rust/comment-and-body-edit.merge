@@ -1,0 +1,18 @@
+@@@ base
+fn area(w: u32, h: u32) -> u32 {
+    w * h
+}
+@@@ ours
+/// The area of a rectangle.
+fn area(w: u32, h: u32) -> u32 {
+    w * h
+}
+@@@ theirs
+fn area(w: u32, h: u32) -> u32 {
+    w.saturating_mul(h)
+}
+@@@ merged
+/// The area of a rectangle.
+fn area(w: u32, h: u32) -> u32 {
+    w.saturating_mul(h)
+}

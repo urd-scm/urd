@@ -1,0 +1,16 @@
+@@@ base
+fn main() {}
+@@@ ours
+fn helper() -> u32 {
+    1
+}
+
+fn main() {}
+@@@ theirs
+fn main() {}
+
+fn helper() -> u32 {
+    2
+}
+@@@ conflicts
+SameKey | source_file

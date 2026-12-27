@@ -1,0 +1,25 @@
+@@@ base
+fn name(code: u8) -> &'static str {
+    match code {
+        0 => "zero",
+        _ => "many",
+    }
+}
+@@@ ours
+fn name(code: u8) -> &'static str {
+    match code {
+        0 => "zero",
+        1 => "one",
+        _ => "many",
+    }
+}
+@@@ theirs
+fn name(code: u8) -> &'static str {
+    match code {
+        0 => "zero",
+        2 => "two",
+        _ => "many",
+    }
+}
+@@@ conflicts
+BothAdded | match_block

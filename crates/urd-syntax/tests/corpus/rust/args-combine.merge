@@ -1,0 +1,20 @@
+@@@ base
+fn run() {
+    let total = compute(first, second, third);
+    report(total);
+}
+@@@ ours
+fn run() {
+    let total = compute(first_value, second, third);
+    report(total);
+}
+@@@ theirs
+fn run() {
+    let total = compute(first, second, third_value);
+    report(total);
+}
+@@@ merged
+fn run() {
+    let total = compute(first_value, second, third_value);
+    report(total);
+}

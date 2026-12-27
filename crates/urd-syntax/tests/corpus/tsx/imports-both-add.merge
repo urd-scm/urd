@@ -1,0 +1,20 @@
+@@@ base
+import React from "react";
+
+export const App = () => <div />;
+@@@ ours
+import React from "react";
+import { useState } from "react";
+
+export const App = () => <div />;
+@@@ theirs
+import React from "react";
+import styles from "./app.css";
+
+export const App = () => <div />;
+@@@ merged
+import React from "react";
+import { useState } from "react";
+import styles from "./app.css";
+
+export const App = () => <div />;

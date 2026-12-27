@@ -1,0 +1,42 @@
+@@@ base
+impl Shape {
+    fn area(&self) -> f64 {
+        self.w * self.h
+    }
+
+    fn new(w: f64, h: f64) -> Self {
+        Self { w, h }
+    }
+}
+@@@ ours
+impl Shape {
+    fn new(w: f64, h: f64) -> Self {
+        Self { w, h }
+    }
+
+    fn area(&self) -> f64 {
+        self.w * self.h
+    }
+}
+@@@ theirs
+impl Shape {
+    fn area(&self) -> f64 {
+        self.w * self.h
+    }
+
+    fn new(w: f64, h: f64) -> Self {
+        assert!(w >= 0.0 && h >= 0.0);
+        Self { w, h }
+    }
+}
+@@@ merged
+impl Shape {
+    fn new(w: f64, h: f64) -> Self {
+        assert!(w >= 0.0 && h >= 0.0);
+        Self { w, h }
+    }
+
+    fn area(&self) -> f64 {
+        self.w * self.h
+    }
+}

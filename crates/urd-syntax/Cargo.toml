@@ -1,0 +1,28 @@
+[package]
+name = "urd-syntax"
+description = "Three-way merge of source files by their syntax trees, with tree-sitter grammars."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# One feature per grammar, all on by default. A language whose feature is off is still
+# known by name and by path; its merges answer `NotHandled::LanguageNotBuilt`.
+[features]
+default = ["rust", "typescript"]
+rust = ["dep:tree-sitter-rust"]
+# TypeScript and TSX come from one grammar crate.
+typescript = ["dep:tree-sitter-typescript"]
+
+[dependencies]
+tree-sitter.workspace = true
+tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

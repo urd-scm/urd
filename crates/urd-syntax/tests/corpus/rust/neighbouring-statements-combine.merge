@@ -1,0 +1,24 @@
+@@@ base
+fn setup() {
+    let width = 10;
+    let height = 20;
+    draw(width, height);
+}
+@@@ ours
+fn setup() {
+    let width = 12;
+    let height = 20;
+    draw(width, height);
+}
+@@@ theirs
+fn setup() {
+    let width = 10;
+    let height = 24;
+    draw(width, height);
+}
+@@@ merged
+fn setup() {
+    let width = 12;
+    let height = 24;
+    draw(width, height);
+}

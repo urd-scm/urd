@@ -1,0 +1,8 @@
+@@@ base
+const server = createServer(handler, 8080, "localhost");
+@@@ ours
+const server = createServer(loggedHandler, 8080, "localhost");
+@@@ theirs
+const server = createServer(handler, 8080, "0.0.0.0");
+@@@ merged
+const server = createServer(loggedHandler, 8080, "0.0.0.0");

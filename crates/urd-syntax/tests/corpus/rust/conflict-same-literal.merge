@@ -1,0 +1,17 @@
+@@@ base
+fn limit() -> u32 {
+    let base = 10;
+    base * 2
+}
+@@@ ours
+fn limit() -> u32 {
+    let base = 16;
+    base * 2
+}
+@@@ theirs
+fn limit() -> u32 {
+    let base = 32;
+    base * 2
+}
+@@@ conflicts
+BothChanged | function_item limit
