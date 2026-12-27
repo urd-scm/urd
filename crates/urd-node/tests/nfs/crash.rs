@@ -17,7 +17,7 @@ use urd_proto::node::v1 as pn;
 
 use crate::support::{
     BaseItem, Daemon, Scratch, Upstream, can_mount, file, mounted_at, nfs_port_at, one_at_a_time,
-    runtime,
+    runtime, with_folders,
 };
 
 /// What the child prints once its daemon serves.
@@ -124,6 +124,7 @@ fn a_daemon_killed_under_its_hard_nfs_mount_loses_nothing_it_answered() {
             data: b"#!/bin/sh\n".to_vec(),
         },
     );
+    let kept = with_folders(kept);
     let up = rt.block_on(Upstream::start(&kept));
     let node = scratch.path("node");
     let child = ChildDaemon::start(&node);
