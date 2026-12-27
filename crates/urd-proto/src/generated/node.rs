@@ -172,6 +172,18 @@ pub enum Refusal {
     REFUSAL_DENIED = 3i32,
     /// The working copy moved since the call was asked: worth a second call.
     REFUSAL_MOVED = 4i32,
+    /// A redirection of a path the changeset of the working copy holds, a file or a folder
+    /// of files: they would be out of reach.
+    REFUSAL_TRACKED = 5i32,
+    /// A redirection of a path where the working copy holds what its changeset doesn't:
+    /// it would stay in its status, out of reach. Removed first, the path can be redirected.
+    REFUSAL_UNTRACKED = 6i32,
+    /// A redirection of a path inside or above another: `path` names the other.
+    REFUSAL_OVERLAPS = 7i32,
+    /// A redirection of `.urd`, or of a path in it: the mount's own.
+    REFUSAL_RESERVED = 8i32,
+    /// A path that is not redirected, for a call that stops serving one.
+    REFUSAL_NOT_REDIRECTED = 9i32,
 }
 impl Refusal {
     ///Idiomatic alias for [`Self::REFUSAL_UNSPECIFIED`]; `Debug` prints the variant name.
@@ -189,6 +201,21 @@ impl Refusal {
     ///Idiomatic alias for [`Self::REFUSAL_MOVED`]; `Debug` prints the variant name.
     #[allow(non_upper_case_globals)]
     pub const Moved: Self = Self::REFUSAL_MOVED;
+    ///Idiomatic alias for [`Self::REFUSAL_TRACKED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Tracked: Self = Self::REFUSAL_TRACKED;
+    ///Idiomatic alias for [`Self::REFUSAL_UNTRACKED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Untracked: Self = Self::REFUSAL_UNTRACKED;
+    ///Idiomatic alias for [`Self::REFUSAL_OVERLAPS`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Overlaps: Self = Self::REFUSAL_OVERLAPS;
+    ///Idiomatic alias for [`Self::REFUSAL_RESERVED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Reserved: Self = Self::REFUSAL_RESERVED;
+    ///Idiomatic alias for [`Self::REFUSAL_NOT_REDIRECTED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const NotRedirected: Self = Self::REFUSAL_NOT_REDIRECTED;
 }
 impl ::core::default::Default for Refusal {
     fn default() -> Self {
@@ -289,6 +316,11 @@ impl ::buffa::Enumeration for Refusal {
             2i32 => ::core::option::Option::Some(Self::REFUSAL_CHANGED_DURING_READ),
             3i32 => ::core::option::Option::Some(Self::REFUSAL_DENIED),
             4i32 => ::core::option::Option::Some(Self::REFUSAL_MOVED),
+            5i32 => ::core::option::Option::Some(Self::REFUSAL_TRACKED),
+            6i32 => ::core::option::Option::Some(Self::REFUSAL_UNTRACKED),
+            7i32 => ::core::option::Option::Some(Self::REFUSAL_OVERLAPS),
+            8i32 => ::core::option::Option::Some(Self::REFUSAL_RESERVED),
+            9i32 => ::core::option::Option::Some(Self::REFUSAL_NOT_REDIRECTED),
             _ => ::core::option::Option::None,
         }
     }
@@ -302,6 +334,11 @@ impl ::buffa::Enumeration for Refusal {
             Self::REFUSAL_CHANGED_DURING_READ => "REFUSAL_CHANGED_DURING_READ",
             Self::REFUSAL_DENIED => "REFUSAL_DENIED",
             Self::REFUSAL_MOVED => "REFUSAL_MOVED",
+            Self::REFUSAL_TRACKED => "REFUSAL_TRACKED",
+            Self::REFUSAL_UNTRACKED => "REFUSAL_UNTRACKED",
+            Self::REFUSAL_OVERLAPS => "REFUSAL_OVERLAPS",
+            Self::REFUSAL_RESERVED => "REFUSAL_RESERVED",
+            Self::REFUSAL_NOT_REDIRECTED => "REFUSAL_NOT_REDIRECTED",
         }
     }
     fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
@@ -317,6 +354,13 @@ impl ::buffa::Enumeration for Refusal {
             }
             "REFUSAL_DENIED" => ::core::option::Option::Some(Self::REFUSAL_DENIED),
             "REFUSAL_MOVED" => ::core::option::Option::Some(Self::REFUSAL_MOVED),
+            "REFUSAL_TRACKED" => ::core::option::Option::Some(Self::REFUSAL_TRACKED),
+            "REFUSAL_UNTRACKED" => ::core::option::Option::Some(Self::REFUSAL_UNTRACKED),
+            "REFUSAL_OVERLAPS" => ::core::option::Option::Some(Self::REFUSAL_OVERLAPS),
+            "REFUSAL_RESERVED" => ::core::option::Option::Some(Self::REFUSAL_RESERVED),
+            "REFUSAL_NOT_REDIRECTED" => {
+                ::core::option::Option::Some(Self::REFUSAL_NOT_REDIRECTED)
+            }
             _ => ::core::option::Option::None,
         }
     }
@@ -327,6 +371,11 @@ impl ::buffa::Enumeration for Refusal {
             Self::REFUSAL_CHANGED_DURING_READ,
             Self::REFUSAL_DENIED,
             Self::REFUSAL_MOVED,
+            Self::REFUSAL_TRACKED,
+            Self::REFUSAL_UNTRACKED,
+            Self::REFUSAL_OVERLAPS,
+            Self::REFUSAL_RESERVED,
+            Self::REFUSAL_NOT_REDIRECTED,
         ]
     }
 }
@@ -678,6 +727,15 @@ pub struct Workspace {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
     )]
     pub next_try: u64,
+    /// The paths it serves from folders of the daemon's, in the order of the paths.
+    ///
+    /// Field 12: `redirections`
+    #[serde(
+        rename = "redirections",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub redirections: ::buffa::alloc::vec::Vec<Redirection>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -696,6 +754,7 @@ impl ::core::fmt::Debug for Workspace {
             .field("hidden", &self.hidden)
             .field("version", &self.version)
             .field("next_try", &self.next_try)
+            .field("redirections", &self.redirections)
             .finish()
     }
 }
@@ -722,7 +781,7 @@ impl ::buffa::Message for Workspace {
     /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
     /// points reject, never a silently wrapped size.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u64;
@@ -759,12 +818,20 @@ impl ::buffa::Message for Workspace {
         if self.next_try != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.next_try) as u64;
         }
+        for v in &self.redirections {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::EncodeSink,
     ) {
         #[allow(unused_imports)]
@@ -801,6 +868,14 @@ impl ::buffa::Message for Workspace {
         }
         if self.next_try != 0u64 {
             ::buffa::types::put_uint64_field(11u32, self.next_try, buf);
+        }
+        for v in &self.redirections {
+            ::buffa::types::put_len_delimited_header(
+                12u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -896,6 +971,18 @@ impl ::buffa::Message for Workspace {
                 )?;
                 self.next_try = ::buffa::types::decode_uint64(buf)?;
             }
+            12u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.redirections.push(elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -915,6 +1002,7 @@ impl ::buffa::Message for Workspace {
         self.hidden.clear();
         self.version = 0u64;
         self.next_try = 0u64;
+        self.redirections.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -945,6 +1033,162 @@ pub const __WORKSPACE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::
     type_url: "type.googleapis.com/urd.node.v1.Workspace",
     to_json: ::buffa::type_registry::any_to_json::<Workspace>,
     from_json: ::buffa::type_registry::any_from_json::<Workspace>,
+    is_wkt: false,
+};
+/// A path of a working copy that the mount shows as a symbolic link to a folder of the
+/// daemon's on the local disk.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct Redirection {
+    /// The path, from the top of the working copy.
+    ///
+    /// Field 1: `path`
+    #[serde(
+        rename = "path",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub path: ::buffa::alloc::string::String,
+    /// The folder, absolute: the target of the link. The daemon makes it when the path is
+    /// redirected, when it mounts the working copy, and when the link is read and it is
+    /// missing.
+    ///
+    /// Field 2: `folder`
+    #[serde(
+        rename = "folder",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub folder: ::buffa::alloc::string::String,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for Redirection {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("Redirection")
+            .field("path", &self.path)
+            .field("folder", &self.folder)
+            .finish()
+    }
+}
+impl Redirection {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.Redirection";
+}
+::buffa::impl_default_instance!(Redirection);
+impl ::buffa::MessageName for Redirection {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "Redirection";
+    const FULL_NAME: &'static str = "urd.node.v1.Redirection";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.Redirection";
+}
+impl ::buffa::Message for Redirection {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.path.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+        }
+        if !self.folder.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.folder) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.path.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.path, buf);
+        }
+        if !self.folder.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.folder, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.path, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.folder, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.path.clear();
+        self.folder.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for Redirection {
+    const PROTO_FQN: &'static str = "urd.node.v1.Redirection";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for Redirection {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __REDIRECTION_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.Redirection",
+    to_json: ::buffa::type_registry::any_to_json::<Redirection>,
+    from_json: ::buffa::type_registry::any_from_json::<Redirection>,
     is_wkt: false,
 };
 #[derive(Clone, PartialEq, Default)]
@@ -4298,6 +4542,813 @@ pub const __MOVE_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buf
     from_json: ::buffa::type_registry::any_from_json::<MoveResponse>,
     is_wkt: false,
 };
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct RedirectRequest {
+    /// The working copy's id.
+    ///
+    /// Field 1: `workspace`
+    #[serde(
+        rename = "workspace",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub workspace: ::buffa::alloc::string::String,
+    /// The path, from the top of the working copy.
+    ///
+    /// Field 2: `path`
+    #[serde(
+        rename = "path",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub path: ::buffa::alloc::string::String,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for RedirectRequest {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("RedirectRequest")
+            .field("workspace", &self.workspace)
+            .field("path", &self.path)
+            .finish()
+    }
+}
+impl RedirectRequest {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.RedirectRequest";
+}
+::buffa::impl_default_instance!(RedirectRequest);
+impl ::buffa::MessageName for RedirectRequest {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "RedirectRequest";
+    const FULL_NAME: &'static str = "urd.node.v1.RedirectRequest";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.RedirectRequest";
+}
+impl ::buffa::Message for RedirectRequest {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.workspace.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+        }
+        if !self.path.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.workspace.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+        }
+        if !self.path.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.path, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.workspace, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.path, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.workspace.clear();
+        self.path.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for RedirectRequest {
+    const PROTO_FQN: &'static str = "urd.node.v1.RedirectRequest";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for RedirectRequest {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __REDIRECT_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.RedirectRequest",
+    to_json: ::buffa::type_registry::any_to_json::<RedirectRequest>,
+    from_json: ::buffa::type_registry::any_from_json::<RedirectRequest>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct RedirectResponse {
+    /// The redirection, made or kept; none if it was refused.
+    ///
+    /// Field 1: `redirection`
+    #[serde(
+        rename = "redirection",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub redirection: ::buffa::MessageField<Redirection, ::buffa::Inline<Redirection>>,
+    /// Whether the path was redirected already: nothing changed.
+    ///
+    /// Field 2: `kept`
+    #[serde(
+        rename = "kept",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub kept: bool,
+    /// Why the daemon refused it, if it did: nothing changed.
+    ///
+    /// Field 3: `refused`
+    #[serde(
+        rename = "refused",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub refused: ::buffa::MessageField<Refused, ::buffa::Inline<Refused>>,
+    /// The working copy, with its redirections.
+    ///
+    /// Field 4: `workspace`
+    #[serde(
+        rename = "workspace",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub workspace: ::buffa::MessageField<Workspace, ::buffa::Inline<Workspace>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for RedirectResponse {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("RedirectResponse")
+            .field("redirection", &self.redirection)
+            .field("kept", &self.kept)
+            .field("refused", &self.refused)
+            .field("workspace", &self.workspace)
+            .finish()
+    }
+}
+impl RedirectResponse {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.RedirectResponse";
+}
+::buffa::impl_default_instance!(RedirectResponse);
+impl ::buffa::MessageName for RedirectResponse {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "RedirectResponse";
+    const FULL_NAME: &'static str = "urd.node.v1.RedirectResponse";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.RedirectResponse";
+}
+impl ::buffa::Message for RedirectResponse {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.redirection.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.redirection.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.kept {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.refused.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.refused.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.workspace.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.workspace.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.redirection.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                1u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.redirection.write_to(__cache, buf);
+        }
+        if self.kept {
+            ::buffa::types::put_bool_field(2u32, self.kept, buf);
+        }
+        if self.refused.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.refused.write_to(__cache, buf);
+        }
+        if self.workspace.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                4u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.workspace.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.redirection.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.kept = ::buffa::types::decode_bool(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.refused.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.workspace.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.redirection = ::buffa::MessageField::none();
+        self.kept = false;
+        self.refused = ::buffa::MessageField::none();
+        self.workspace = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for RedirectResponse {
+    const PROTO_FQN: &'static str = "urd.node.v1.RedirectResponse";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for RedirectResponse {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __REDIRECT_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.RedirectResponse",
+    to_json: ::buffa::type_registry::any_to_json::<RedirectResponse>,
+    from_json: ::buffa::type_registry::any_from_json::<RedirectResponse>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct UnredirectRequest {
+    /// The working copy's id.
+    ///
+    /// Field 1: `workspace`
+    #[serde(
+        rename = "workspace",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub workspace: ::buffa::alloc::string::String,
+    /// The path, from the top of the working copy.
+    ///
+    /// Field 2: `path`
+    #[serde(
+        rename = "path",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub path: ::buffa::alloc::string::String,
+    /// Whether the folder goes too, with what it holds: else it is kept, and serves the path
+    /// again if it is redirected again.
+    ///
+    /// Field 3: `discard`
+    #[serde(
+        rename = "discard",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub discard: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for UnredirectRequest {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("UnredirectRequest")
+            .field("workspace", &self.workspace)
+            .field("path", &self.path)
+            .field("discard", &self.discard)
+            .finish()
+    }
+}
+impl UnredirectRequest {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.UnredirectRequest";
+}
+::buffa::impl_default_instance!(UnredirectRequest);
+impl ::buffa::MessageName for UnredirectRequest {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "UnredirectRequest";
+    const FULL_NAME: &'static str = "urd.node.v1.UnredirectRequest";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.UnredirectRequest";
+}
+impl ::buffa::Message for UnredirectRequest {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if !self.workspace.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+        }
+        if !self.path.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+        }
+        if self.discard {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.workspace.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+        }
+        if !self.path.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.path, buf);
+        }
+        if self.discard {
+            ::buffa::types::put_bool_field(3u32, self.discard, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.workspace, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.path, buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.discard = ::buffa::types::decode_bool(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.workspace.clear();
+        self.path.clear();
+        self.discard = false;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for UnredirectRequest {
+    const PROTO_FQN: &'static str = "urd.node.v1.UnredirectRequest";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for UnredirectRequest {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __UNREDIRECT_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.UnredirectRequest",
+    to_json: ::buffa::type_registry::any_to_json::<UnredirectRequest>,
+    from_json: ::buffa::type_registry::any_from_json::<UnredirectRequest>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct UnredirectResponse {
+    /// The redirection that was; none if the call was refused.
+    ///
+    /// Field 1: `redirection`
+    #[serde(
+        rename = "redirection",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub redirection: ::buffa::MessageField<Redirection, ::buffa::Inline<Redirection>>,
+    /// Whether its folder was removed.
+    ///
+    /// Field 2: `discarded`
+    #[serde(
+        rename = "discarded",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub discarded: bool,
+    /// Why the daemon refused it, if it did: nothing changed.
+    ///
+    /// Field 3: `refused`
+    #[serde(
+        rename = "refused",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub refused: ::buffa::MessageField<Refused, ::buffa::Inline<Refused>>,
+    /// The working copy, with its redirections.
+    ///
+    /// Field 4: `workspace`
+    #[serde(
+        rename = "workspace",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
+    )]
+    pub workspace: ::buffa::MessageField<Workspace, ::buffa::Inline<Workspace>>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for UnredirectResponse {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("UnredirectResponse")
+            .field("redirection", &self.redirection)
+            .field("discarded", &self.discarded)
+            .field("refused", &self.refused)
+            .field("workspace", &self.workspace)
+            .finish()
+    }
+}
+impl UnredirectResponse {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.UnredirectResponse";
+}
+::buffa::impl_default_instance!(UnredirectResponse);
+impl ::buffa::MessageName for UnredirectResponse {
+    const PACKAGE: &'static str = "urd.node.v1";
+    const NAME: &'static str = "UnredirectResponse";
+    const FULL_NAME: &'static str = "urd.node.v1.UnredirectResponse";
+    const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.UnredirectResponse";
+}
+impl ::buffa::Message for UnredirectResponse {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.redirection.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.redirection.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.discarded {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.refused.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.refused.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        if self.workspace.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.workspace.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        __cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.redirection.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                1u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.redirection.write_to(__cache, buf);
+        }
+        if self.discarded {
+            ::buffa::types::put_bool_field(2u32, self.discarded, buf);
+        }
+        if self.refused.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                3u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.refused.write_to(__cache, buf);
+        }
+        if self.workspace.is_set() {
+            ::buffa::types::put_len_delimited_header(
+                4u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            self.workspace.write_to(__cache, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.redirection.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.discarded = ::buffa::types::decode_bool(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.refused.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.workspace.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.redirection = ::buffa::MessageField::none();
+        self.discarded = false;
+        self.refused = ::buffa::MessageField::none();
+        self.workspace = ::buffa::MessageField::none();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for UnredirectResponse {
+    const PROTO_FQN: &'static str = "urd.node.v1.UnredirectResponse";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for UnredirectResponse {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __UNREDIRECT_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/urd.node.v1.UnredirectResponse",
+    to_json: ::buffa::type_registry::any_to_json::<UnredirectResponse>,
+    from_json: ::buffa::type_registry::any_from_json::<UnredirectResponse>,
+    is_wkt: false,
+};
 #[allow(
     non_camel_case_types,
     dead_code,
@@ -4365,6 +5416,13 @@ pub mod __buffa {
             ///
             /// Field 11: `next_try`
             pub next_try: u64,
+            /// The paths it serves from folders of the daemon's, in the order of the paths.
+            ///
+            /// Field 12: `redirections`
+            pub redirections: ::buffa::RepeatedView<
+                'a,
+                super::super::__buffa::view::RedirectionView<'a>,
+            >,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for WorkspaceView<'a> {
@@ -4484,6 +5542,26 @@ pub mod __buffa {
                         )?;
                         view.hidden.push(__elem);
                     }
+                    12u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        ctx.register_element_memory(
+                            ::core::mem::size_of::<
+                                super::super::__buffa::view::RedirectionView,
+                            >(),
+                        )?;
+                        view.redirections
+                            .push(
+                                <super::super::__buffa::view::RedirectionView as ::buffa::MessageView>::decode_view_ctx(
+                                    sub,
+                                    __sub_ctx,
+                                )?,
+                            );
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -4518,6 +5596,11 @@ pub mod __buffa {
                     hidden: self.hidden.iter().map(|s| s.to_string()).collect(),
                     version: self.version,
                     next_try: self.next_try,
+                    redirections: self
+                        .redirections
+                        .iter()
+                        .map(|v| v.to_owned_from_source(__buffa_src))
+                        .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -4528,7 +5611,7 @@ pub mod __buffa {
         }
         impl<'a> ::buffa::ViewEncode<'a> for WorkspaceView<'a> {
             #[allow(clippy::needless_borrow, clippy::let_and_return)]
-            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
                 #[allow(unused_imports)]
                 use ::buffa::Enumeration as _;
                 let mut size = 0u64;
@@ -4576,13 +5659,21 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::uint64_encoded_len(self.next_try) as u64;
                 }
+                for v in &self.redirections {
+                    let __slot = __cache.reserve();
+                    let inner_size = v.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
             #[allow(clippy::needless_borrow)]
             fn write_to(
                 &self,
-                _cache: &mut ::buffa::SizeCache,
+                __cache: &mut ::buffa::SizeCache,
                 buf: &mut impl ::buffa::EncodeSink,
             ) {
                 #[allow(unused_imports)]
@@ -4619,6 +5710,14 @@ pub mod __buffa {
                 }
                 if self.next_try != 0u64 {
                     ::buffa::types::put_uint64_field(11u32, self.next_try, buf);
+                }
+                for v in &self.redirections {
+                    ::buffa::types::put_len_delimited_header(
+                        12u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    v.write_to(__cache, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -4689,6 +5788,9 @@ pub mod __buffa {
                             "nextTry",
                             &::buffa::json_helpers::ProtoJson(&self.next_try),
                         )?;
+                }
+                if !self.redirections.is_empty() {
+                    __map.serialize_entry("redirections", &*self.redirections)?;
                 }
                 __map.end()
             }
@@ -4863,6 +5965,18 @@ pub mod __buffa {
             pub fn next_try(&self) -> u64 {
                 self.0.reborrow().next_try
             }
+            /// The paths it serves from folders of the daemon's, in the order of the paths.
+            ///
+            /// Field 12: `redirections`
+            #[must_use]
+            pub fn redirections(
+                &self,
+            ) -> &::buffa::RepeatedView<
+                '_,
+                super::super::__buffa::view::RedirectionView<'_>,
+            > {
+                &self.0.reborrow().redirections
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<WorkspaceView<'static>>>
         for WorkspaceOwnedView {
@@ -4887,6 +6001,309 @@ pub mod __buffa {
             type ViewHandle = WorkspaceOwnedView;
         }
         impl ::serde::Serialize for WorkspaceOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        /// A path of a working copy that the mount shows as a symbolic link to a folder of the
+        /// daemon's on the local disk.
+        #[derive(Clone, Debug, Default)]
+        pub struct RedirectionView<'a> {
+            /// The path, from the top of the working copy.
+            ///
+            /// Field 1: `path`
+            pub path: &'a str,
+            /// The folder, absolute: the target of the link. The daemon makes it when the path is
+            /// redirected, when it mounts the working copy, and when the link is read and it is
+            /// missing.
+            ///
+            /// Field 2: `folder`
+            pub folder: &'a str,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for RedirectionView<'a> {
+            type Owned = super::super::Redirection;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.path = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.folder = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::Redirection,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::Redirection,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::Redirection {
+                    path: self.path.to_string(),
+                    folder: self.folder.to_string(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for RedirectionView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.path.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+                }
+                if !self.folder.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.folder) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.path.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.path, buf);
+                }
+                if !self.folder.is_empty() {
+                    ::buffa::types::put_string_field(2u32, &self.folder, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for RedirectionView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.path) {
+                    __map.serialize_entry("path", self.path)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.folder) {
+                    __map.serialize_entry("folder", self.folder)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for RedirectionView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "Redirection";
+            const FULL_NAME: &'static str = "urd.node.v1.Redirection";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.Redirection";
+        }
+        ::buffa::impl_default_view_instance!(RedirectionView);
+        ::buffa::impl_view_reborrow!(RedirectionView);
+        /** Self-contained, `'static` owned view of a `Redirection` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`RedirectionView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`RedirectionView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct RedirectionOwnedView(::buffa::OwnedView<RedirectionView<'static>>);
+        impl RedirectionOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RedirectionOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RedirectionOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::Redirection,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RedirectionOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`RedirectionView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &RedirectionView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::Redirection {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The path, from the top of the working copy.
+            ///
+            /// Field 1: `path`
+            #[must_use]
+            pub fn path(&self) -> &'_ str {
+                self.0.reborrow().path
+            }
+            /// The folder, absolute: the target of the link. The daemon makes it when the path is
+            /// redirected, when it mounts the working copy, and when the link is read and it is
+            /// missing.
+            ///
+            /// Field 2: `folder`
+            #[must_use]
+            pub fn folder(&self) -> &'_ str {
+                self.0.reborrow().folder
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<RedirectionView<'static>>>
+        for RedirectionOwnedView {
+            fn from(inner: ::buffa::OwnedView<RedirectionView<'static>>) -> Self {
+                RedirectionOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<RedirectionOwnedView>
+        for ::buffa::OwnedView<RedirectionView<'static>> {
+            fn from(wrapper: RedirectionOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<RedirectionView<'static>>>
+        for RedirectionOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<RedirectionView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::Redirection {
+            type View<'a> = RedirectionView<'a>;
+            type ViewHandle = RedirectionOwnedView;
+        }
+        impl ::serde::Serialize for RedirectionOwnedView {
             fn serialize<__S: ::serde::Serializer>(
                 &self,
                 __s: __S,
@@ -11156,12 +12573,1622 @@ pub mod __buffa {
                 ::serde::Serialize::serialize(&self.0, __s)
             }
         }
+        #[derive(Clone, Debug, Default)]
+        pub struct RedirectRequestView<'a> {
+            /// The working copy's id.
+            ///
+            /// Field 1: `workspace`
+            pub workspace: &'a str,
+            /// The path, from the top of the working copy.
+            ///
+            /// Field 2: `path`
+            pub path: &'a str,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for RedirectRequestView<'a> {
+            type Owned = super::super::RedirectRequest;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.workspace = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.path = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::RedirectRequest,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::RedirectRequest,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::RedirectRequest {
+                    workspace: self.workspace.to_string(),
+                    path: self.path.to_string(),
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for RedirectRequestView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.workspace.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+                }
+                if !self.path.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.workspace.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+                }
+                if !self.path.is_empty() {
+                    ::buffa::types::put_string_field(2u32, &self.path, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for RedirectRequestView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.workspace) {
+                    __map.serialize_entry("workspace", self.workspace)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.path) {
+                    __map.serialize_entry("path", self.path)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for RedirectRequestView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "RedirectRequest";
+            const FULL_NAME: &'static str = "urd.node.v1.RedirectRequest";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.RedirectRequest";
+        }
+        ::buffa::impl_default_view_instance!(RedirectRequestView);
+        ::buffa::impl_view_reborrow!(RedirectRequestView);
+        /** Self-contained, `'static` owned view of a `RedirectRequest` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`RedirectRequestView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`RedirectRequestView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct RedirectRequestOwnedView(
+            ::buffa::OwnedView<RedirectRequestView<'static>>,
+        );
+        impl RedirectRequestOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RedirectRequestOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RedirectRequestOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::RedirectRequest,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RedirectRequestOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`RedirectRequestView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &RedirectRequestView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::RedirectRequest {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The working copy's id.
+            ///
+            /// Field 1: `workspace`
+            #[must_use]
+            pub fn workspace(&self) -> &'_ str {
+                self.0.reborrow().workspace
+            }
+            /// The path, from the top of the working copy.
+            ///
+            /// Field 2: `path`
+            #[must_use]
+            pub fn path(&self) -> &'_ str {
+                self.0.reborrow().path
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<RedirectRequestView<'static>>>
+        for RedirectRequestOwnedView {
+            fn from(inner: ::buffa::OwnedView<RedirectRequestView<'static>>) -> Self {
+                RedirectRequestOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<RedirectRequestOwnedView>
+        for ::buffa::OwnedView<RedirectRequestView<'static>> {
+            fn from(wrapper: RedirectRequestOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<RedirectRequestView<'static>>>
+        for RedirectRequestOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<RedirectRequestView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::RedirectRequest {
+            type View<'a> = RedirectRequestView<'a>;
+            type ViewHandle = RedirectRequestOwnedView;
+        }
+        impl ::serde::Serialize for RedirectRequestOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        #[derive(Clone, Debug, Default)]
+        pub struct RedirectResponseView<'a> {
+            /// The redirection, made or kept; none if it was refused.
+            ///
+            /// Field 1: `redirection`
+            pub redirection: ::buffa::MessageFieldView<
+                super::super::__buffa::view::RedirectionView<'a>,
+            >,
+            /// Whether the path was redirected already: nothing changed.
+            ///
+            /// Field 2: `kept`
+            pub kept: bool,
+            /// Why the daemon refused it, if it did: nothing changed.
+            ///
+            /// Field 3: `refused`
+            pub refused: ::buffa::MessageFieldView<
+                super::super::__buffa::view::RefusedView<'a>,
+            >,
+            /// The working copy, with its redirections.
+            ///
+            /// Field 4: `workspace`
+            pub workspace: ::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'a>,
+            >,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for RedirectResponseView<'a> {
+            type Owned = super::super::RedirectResponse;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.redirection.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.redirection = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::RedirectionView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.kept = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.refused.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.refused = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::RefusedView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.workspace.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.workspace = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::WorkspaceView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::RedirectResponse,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::RedirectResponse,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::RedirectResponse {
+                    redirection: match self.redirection.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Redirection,
+                                ::buffa::Inline<super::super::Redirection>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    kept: self.kept,
+                    refused: match self.refused.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Refused,
+                                ::buffa::Inline<super::super::Refused>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    workspace: match self.workspace.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Workspace,
+                                ::buffa::Inline<super::super::Workspace>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for RedirectResponseView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if self.redirection.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.redirection.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.kept {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                if self.refused.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.refused.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.workspace.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.workspace.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                __cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if self.redirection.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.redirection.write_to(__cache, buf);
+                }
+                if self.kept {
+                    ::buffa::types::put_bool_field(2u32, self.kept, buf);
+                }
+                if self.refused.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.refused.write_to(__cache, buf);
+                }
+                if self.workspace.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        4u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.workspace.write_to(__cache, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for RedirectResponseView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                {
+                    if let ::core::option::Option::Some(__v) = self
+                        .redirection
+                        .as_option()
+                    {
+                        __map.serialize_entry("redirection", __v)?;
+                    }
+                }
+                if self.kept {
+                    __map.serialize_entry("kept", &self.kept)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.refused.as_option() {
+                        __map.serialize_entry("refused", __v)?;
+                    }
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.workspace.as_option()
+                    {
+                        __map.serialize_entry("workspace", __v)?;
+                    }
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for RedirectResponseView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "RedirectResponse";
+            const FULL_NAME: &'static str = "urd.node.v1.RedirectResponse";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.RedirectResponse";
+        }
+        ::buffa::impl_default_view_instance!(RedirectResponseView);
+        ::buffa::impl_view_reborrow!(RedirectResponseView);
+        /** Self-contained, `'static` owned view of a `RedirectResponse` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`RedirectResponseView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`RedirectResponseView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct RedirectResponseOwnedView(
+            ::buffa::OwnedView<RedirectResponseView<'static>>,
+        );
+        impl RedirectResponseOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RedirectResponseOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RedirectResponseOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::RedirectResponse,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    RedirectResponseOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`RedirectResponseView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &RedirectResponseView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::RedirectResponse {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The redirection, made or kept; none if it was refused.
+            ///
+            /// Field 1: `redirection`
+            #[must_use]
+            pub fn redirection(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::RedirectionView<'_>,
+            > {
+                &self.0.reborrow().redirection
+            }
+            /// Whether the path was redirected already: nothing changed.
+            ///
+            /// Field 2: `kept`
+            #[must_use]
+            pub fn kept(&self) -> bool {
+                self.0.reborrow().kept
+            }
+            /// Why the daemon refused it, if it did: nothing changed.
+            ///
+            /// Field 3: `refused`
+            #[must_use]
+            pub fn refused(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::RefusedView<'_>,
+            > {
+                &self.0.reborrow().refused
+            }
+            /// The working copy, with its redirections.
+            ///
+            /// Field 4: `workspace`
+            #[must_use]
+            pub fn workspace(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'_>,
+            > {
+                &self.0.reborrow().workspace
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<RedirectResponseView<'static>>>
+        for RedirectResponseOwnedView {
+            fn from(inner: ::buffa::OwnedView<RedirectResponseView<'static>>) -> Self {
+                RedirectResponseOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<RedirectResponseOwnedView>
+        for ::buffa::OwnedView<RedirectResponseView<'static>> {
+            fn from(wrapper: RedirectResponseOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<RedirectResponseView<'static>>>
+        for RedirectResponseOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<RedirectResponseView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::RedirectResponse {
+            type View<'a> = RedirectResponseView<'a>;
+            type ViewHandle = RedirectResponseOwnedView;
+        }
+        impl ::serde::Serialize for RedirectResponseOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        #[derive(Clone, Debug, Default)]
+        pub struct UnredirectRequestView<'a> {
+            /// The working copy's id.
+            ///
+            /// Field 1: `workspace`
+            pub workspace: &'a str,
+            /// The path, from the top of the working copy.
+            ///
+            /// Field 2: `path`
+            pub path: &'a str,
+            /// Whether the folder goes too, with what it holds: else it is kept, and serves the path
+            /// again if it is redirected again.
+            ///
+            /// Field 3: `discard`
+            pub discard: bool,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for UnredirectRequestView<'a> {
+            type Owned = super::super::UnredirectRequest;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.workspace = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.path = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.discard = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::UnredirectRequest,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::UnredirectRequest,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::UnredirectRequest {
+                    workspace: self.workspace.to_string(),
+                    path: self.path.to_string(),
+                    discard: self.discard,
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for UnredirectRequestView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if !self.workspace.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.workspace) as u64;
+                }
+                if !self.path.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
+                }
+                if self.discard {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                _cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if !self.workspace.is_empty() {
+                    ::buffa::types::put_string_field(1u32, &self.workspace, buf);
+                }
+                if !self.path.is_empty() {
+                    ::buffa::types::put_string_field(2u32, &self.path, buf);
+                }
+                if self.discard {
+                    ::buffa::types::put_bool_field(3u32, self.discard, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for UnredirectRequestView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.workspace) {
+                    __map.serialize_entry("workspace", self.workspace)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.path) {
+                    __map.serialize_entry("path", self.path)?;
+                }
+                if self.discard {
+                    __map.serialize_entry("discard", &self.discard)?;
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for UnredirectRequestView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "UnredirectRequest";
+            const FULL_NAME: &'static str = "urd.node.v1.UnredirectRequest";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.UnredirectRequest";
+        }
+        ::buffa::impl_default_view_instance!(UnredirectRequestView);
+        ::buffa::impl_view_reborrow!(UnredirectRequestView);
+        /** Self-contained, `'static` owned view of a `UnredirectRequest` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`UnredirectRequestView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`UnredirectRequestView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct UnredirectRequestOwnedView(
+            ::buffa::OwnedView<UnredirectRequestView<'static>>,
+        );
+        impl UnredirectRequestOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    UnredirectRequestOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    UnredirectRequestOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::UnredirectRequest,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    UnredirectRequestOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`UnredirectRequestView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &UnredirectRequestView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::UnredirectRequest {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The working copy's id.
+            ///
+            /// Field 1: `workspace`
+            #[must_use]
+            pub fn workspace(&self) -> &'_ str {
+                self.0.reborrow().workspace
+            }
+            /// The path, from the top of the working copy.
+            ///
+            /// Field 2: `path`
+            #[must_use]
+            pub fn path(&self) -> &'_ str {
+                self.0.reborrow().path
+            }
+            /// Whether the folder goes too, with what it holds: else it is kept, and serves the path
+            /// again if it is redirected again.
+            ///
+            /// Field 3: `discard`
+            #[must_use]
+            pub fn discard(&self) -> bool {
+                self.0.reborrow().discard
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<UnredirectRequestView<'static>>>
+        for UnredirectRequestOwnedView {
+            fn from(inner: ::buffa::OwnedView<UnredirectRequestView<'static>>) -> Self {
+                UnredirectRequestOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<UnredirectRequestOwnedView>
+        for ::buffa::OwnedView<UnredirectRequestView<'static>> {
+            fn from(wrapper: UnredirectRequestOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<UnredirectRequestView<'static>>>
+        for UnredirectRequestOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<UnredirectRequestView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::UnredirectRequest {
+            type View<'a> = UnredirectRequestView<'a>;
+            type ViewHandle = UnredirectRequestOwnedView;
+        }
+        impl ::serde::Serialize for UnredirectRequestOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
+        #[derive(Clone, Debug, Default)]
+        pub struct UnredirectResponseView<'a> {
+            /// The redirection that was; none if the call was refused.
+            ///
+            /// Field 1: `redirection`
+            pub redirection: ::buffa::MessageFieldView<
+                super::super::__buffa::view::RedirectionView<'a>,
+            >,
+            /// Whether its folder was removed.
+            ///
+            /// Field 2: `discarded`
+            pub discarded: bool,
+            /// Why the daemon refused it, if it did: nothing changed.
+            ///
+            /// Field 3: `refused`
+            pub refused: ::buffa::MessageFieldView<
+                super::super::__buffa::view::RefusedView<'a>,
+            >,
+            /// The working copy, with its redirections.
+            ///
+            /// Field 4: `workspace`
+            pub workspace: ::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'a>,
+            >,
+            pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+        }
+        impl<'a> ::buffa::MessageView<'a> for UnredirectResponseView<'a> {
+            type Owned = super::super::UnredirectResponse;
+            fn decode_view(
+                buf: &'a [u8],
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                let __limit = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT,
+                );
+                let __elem = ::core::cell::Cell::new(
+                    ::buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+                );
+                <Self as ::buffa::MessageView>::decode_view_ctx(
+                    buf,
+                    ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit)
+                        .with_element_memory(&__elem),
+                )
+            }
+            fn decode_view_with_ctx(
+                buf: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+            }
+            #[inline]
+            fn merge_view_field(
+                &mut self,
+                tag: ::buffa::encoding::Tag,
+                cur: &'a [u8],
+                before_tag: &'a [u8],
+                ctx: ::buffa::DecodeContext<'_>,
+            ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+                let _ = ctx;
+                #[allow(unused_variables)]
+                let view = self;
+                let mut cur = cur;
+                match tag.field_number() {
+                    1u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.redirection.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.redirection = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::RedirectionView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    2u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.discarded = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.refused.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.refused = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::RefusedView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        let __sub_ctx = ctx.descend()?;
+                        let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                        match view.workspace.as_mut() {
+                            Some(existing) => {
+                                ::buffa::MessageView::merge_into_view(
+                                    existing,
+                                    sub,
+                                    __sub_ctx,
+                                )?
+                            }
+                            None => {
+                                view.workspace = ::buffa::MessageFieldView::set(
+                                    <super::super::__buffa::view::WorkspaceView as ::buffa::MessageView>::decode_view_ctx(
+                                        sub,
+                                        __sub_ctx,
+                                    )?,
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                        let span_len = before_tag.len() - cur.len();
+                        view.__buffa_unknown_fields
+                            .push_record(before_tag, span_len, ctx)?;
+                    }
+                }
+                ::core::result::Result::Ok(cur)
+            }
+            fn to_owned_message(
+                &self,
+            ) -> ::core::result::Result<
+                super::super::UnredirectResponse,
+                ::buffa::DecodeError,
+            > {
+                self.to_owned_from_source(None)
+            }
+            #[allow(clippy::useless_conversion, clippy::needless_update)]
+            fn to_owned_from_source(
+                &self,
+                __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+            ) -> ::core::result::Result<
+                super::super::UnredirectResponse,
+                ::buffa::DecodeError,
+            > {
+                #[allow(unused_imports)]
+                use ::buffa::alloc::string::ToString as _;
+                let _ = __buffa_src;
+                ::core::result::Result::Ok(super::super::UnredirectResponse {
+                    redirection: match self.redirection.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Redirection,
+                                ::buffa::Inline<super::super::Redirection>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    discarded: self.discarded,
+                    refused: match self.refused.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Refused,
+                                ::buffa::Inline<super::super::Refused>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    workspace: match self.workspace.as_option() {
+                        Some(v) => {
+                            ::buffa::MessageField::<
+                                super::super::Workspace,
+                                ::buffa::Inline<super::super::Workspace>,
+                            >::some(v.to_owned_from_source(__buffa_src)?)
+                        }
+                        None => ::buffa::MessageField::none(),
+                    },
+                    __buffa_unknown_fields: self
+                        .__buffa_unknown_fields
+                        .to_owned()?
+                        .into(),
+                    ..::core::default::Default::default()
+                })
+            }
+        }
+        impl<'a> ::buffa::ViewEncode<'a> for UnredirectResponseView<'a> {
+            #[allow(clippy::needless_borrow, clippy::let_and_return)]
+            fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                let mut size = 0u64;
+                if self.redirection.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.redirection.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.discarded {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                if self.refused.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.refused.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                if self.workspace.is_set() {
+                    let __slot = __cache.reserve();
+                    let inner_size = self.workspace.compute_size(__cache);
+                    __cache.set(__slot, inner_size);
+                    size
+                        += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                            + inner_size as u64;
+                }
+                size += self.__buffa_unknown_fields.encoded_len() as u64;
+                ::buffa::saturate_size(size)
+            }
+            #[allow(clippy::needless_borrow)]
+            fn write_to(
+                &self,
+                __cache: &mut ::buffa::SizeCache,
+                buf: &mut impl ::buffa::EncodeSink,
+            ) {
+                #[allow(unused_imports)]
+                use ::buffa::Enumeration as _;
+                if self.redirection.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        1u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.redirection.write_to(__cache, buf);
+                }
+                if self.discarded {
+                    ::buffa::types::put_bool_field(2u32, self.discarded, buf);
+                }
+                if self.refused.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.refused.write_to(__cache, buf);
+                }
+                if self.workspace.is_set() {
+                    ::buffa::types::put_len_delimited_header(
+                        4u32,
+                        u64::from(__cache.consume_next()),
+                        buf,
+                    );
+                    self.workspace.write_to(__cache, buf);
+                }
+                self.__buffa_unknown_fields.write_to(buf);
+            }
+        }
+        /// Serializes this view as protobuf JSON.
+        ///
+        /// Implicit-presence fields with default values are omitted, `required`
+        /// fields are always emitted, explicit-presence (`optional`) fields are
+        /// emitted only when set, bytes fields are base64-encoded, and enum
+        /// values are their proto name strings.
+        ///
+        /// This impl uses `serialize_map(None)` because the number of emitted
+        /// fields depends on default-omission rules; serializers that require
+        /// known map lengths (e.g. `bincode`) will return a runtime error.
+        /// Use the owned message type for those formats.
+        impl<'__a> ::serde::Serialize for UnredirectResponseView<'__a> {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                use ::serde::ser::SerializeMap as _;
+                let mut __map = __s.serialize_map(::core::option::Option::None)?;
+                {
+                    if let ::core::option::Option::Some(__v) = self
+                        .redirection
+                        .as_option()
+                    {
+                        __map.serialize_entry("redirection", __v)?;
+                    }
+                }
+                if self.discarded {
+                    __map.serialize_entry("discarded", &self.discarded)?;
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.refused.as_option() {
+                        __map.serialize_entry("refused", __v)?;
+                    }
+                }
+                {
+                    if let ::core::option::Option::Some(__v) = self.workspace.as_option()
+                    {
+                        __map.serialize_entry("workspace", __v)?;
+                    }
+                }
+                __map.end()
+            }
+        }
+        impl<'a> ::buffa::MessageName for UnredirectResponseView<'a> {
+            const PACKAGE: &'static str = "urd.node.v1";
+            const NAME: &'static str = "UnredirectResponse";
+            const FULL_NAME: &'static str = "urd.node.v1.UnredirectResponse";
+            const TYPE_URL: &'static str = "type.googleapis.com/urd.node.v1.UnredirectResponse";
+        }
+        ::buffa::impl_default_view_instance!(UnredirectResponseView);
+        ::buffa::impl_view_reborrow!(UnredirectResponseView);
+        /** Self-contained, `'static` owned view of a `UnredirectResponse` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`UnredirectResponseView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`UnredirectResponseView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+        #[derive(Clone, Debug)]
+        pub struct UnredirectResponseOwnedView(
+            ::buffa::OwnedView<UnredirectResponseView<'static>>,
+        );
+        impl UnredirectResponseOwnedView {
+            /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+            ///
+            /// The view borrows directly from the buffer's data; the buffer is
+            /// retained inside the returned handle.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+            /// protobuf data.
+            pub fn decode(
+                bytes: ::buffa::bytes::Bytes,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    UnredirectResponseOwnedView(::buffa::OwnedView::decode(bytes)?),
+                )
+            }
+            /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+            /// max message size).
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+            /// exceeds the configured limits.
+            pub fn decode_with_options(
+                bytes: ::buffa::bytes::Bytes,
+                opts: &::buffa::DecodeOptions,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    UnredirectResponseOwnedView(
+                        ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+                    ),
+                )
+            }
+            /// Build from an owned message via an encode → decode round-trip.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`::buffa::DecodeError::MessageTooLarge`] if the
+            /// message's encoded size exceeds the 2 GiB protobuf limit, or
+            /// another [`::buffa::DecodeError`] if the re-encoded bytes are
+            /// somehow invalid (should not happen for well-formed messages).
+            pub fn from_owned(
+                msg: &super::super::UnredirectResponse,
+            ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+                ::core::result::Result::Ok(
+                    UnredirectResponseOwnedView(::buffa::OwnedView::from_owned(msg)?),
+                )
+            }
+            /// Borrow the full [`UnredirectResponseView`] with its lifetime tied to `&self`.
+            #[must_use]
+            pub fn view(&self) -> &UnredirectResponseView<'_> {
+                self.0.reborrow()
+            }
+            /// Convert to the owned message type.
+            ///
+            /// Infallible: this type's constructors wire-decode their
+            /// buffer, and a view produced by wire decoding always
+            /// converts. Delegates to [`::buffa::OwnedView::to_owned_message`],
+            /// whose contract also governs handles converted from a raw
+            /// [`::buffa::OwnedView`].
+            #[must_use]
+            pub fn to_owned_message(&self) -> super::super::UnredirectResponse {
+                self.0.to_owned_message()
+            }
+            /// The underlying bytes buffer.
+            #[must_use]
+            pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+                self.0.bytes()
+            }
+            /// Consume the handle, returning the underlying bytes buffer.
+            #[must_use]
+            pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+                self.0.into_bytes()
+            }
+            /// The redirection that was; none if the call was refused.
+            ///
+            /// Field 1: `redirection`
+            #[must_use]
+            pub fn redirection(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::RedirectionView<'_>,
+            > {
+                &self.0.reborrow().redirection
+            }
+            /// Whether its folder was removed.
+            ///
+            /// Field 2: `discarded`
+            #[must_use]
+            pub fn discarded(&self) -> bool {
+                self.0.reborrow().discarded
+            }
+            /// Why the daemon refused it, if it did: nothing changed.
+            ///
+            /// Field 3: `refused`
+            #[must_use]
+            pub fn refused(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::RefusedView<'_>,
+            > {
+                &self.0.reborrow().refused
+            }
+            /// The working copy, with its redirections.
+            ///
+            /// Field 4: `workspace`
+            #[must_use]
+            pub fn workspace(
+                &self,
+            ) -> &::buffa::MessageFieldView<
+                super::super::__buffa::view::WorkspaceView<'_>,
+            > {
+                &self.0.reborrow().workspace
+            }
+        }
+        impl ::core::convert::From<::buffa::OwnedView<UnredirectResponseView<'static>>>
+        for UnredirectResponseOwnedView {
+            fn from(inner: ::buffa::OwnedView<UnredirectResponseView<'static>>) -> Self {
+                UnredirectResponseOwnedView(inner)
+            }
+        }
+        impl ::core::convert::From<UnredirectResponseOwnedView>
+        for ::buffa::OwnedView<UnredirectResponseView<'static>> {
+            fn from(wrapper: UnredirectResponseOwnedView) -> Self {
+                wrapper.0
+            }
+        }
+        impl ::core::convert::AsRef<::buffa::OwnedView<UnredirectResponseView<'static>>>
+        for UnredirectResponseOwnedView {
+            fn as_ref(&self) -> &::buffa::OwnedView<UnredirectResponseView<'static>> {
+                &self.0
+            }
+        }
+        impl ::buffa::HasMessageView for super::super::UnredirectResponse {
+            type View<'a> = UnredirectResponseView<'a>;
+            type ViewHandle = UnredirectResponseOwnedView;
+        }
+        impl ::serde::Serialize for UnredirectResponseOwnedView {
+            fn serialize<__S: ::serde::Serializer>(
+                &self,
+                __s: __S,
+            ) -> ::core::result::Result<__S::Ok, __S::Error> {
+                ::serde::Serialize::serialize(&self.0, __s)
+            }
+        }
     }
 }
 #[doc(inline)]
 pub use self::__buffa::view::WorkspaceView;
 #[doc(inline)]
 pub use self::__buffa::view::WorkspaceOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::RedirectionView;
+#[doc(inline)]
+pub use self::__buffa::view::RedirectionOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::MountRequestView;
 #[doc(inline)]
@@ -11226,6 +14253,22 @@ pub use self::__buffa::view::ConflictOwnedView;
 pub use self::__buffa::view::MoveResponseView;
 #[doc(inline)]
 pub use self::__buffa::view::MoveResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::RedirectRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::RedirectRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::RedirectResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::RedirectResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::UnredirectRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::UnredirectRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::UnredirectResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::UnredirectResponseOwnedView;
 
 ///Shorthand for `OwnedView<MountRequestView<'static>>`.
 pub type OwnedMountRequestView = ::buffa::view::OwnedView<
@@ -11274,6 +14317,22 @@ pub type OwnedMoveRequestView = ::buffa::view::OwnedView<
 ///Shorthand for `OwnedView<MoveResponseView<'static>>`.
 pub type OwnedMoveResponseView = ::buffa::view::OwnedView<
     __buffa::view::MoveResponseView<'static>,
+>;
+///Shorthand for `OwnedView<RedirectRequestView<'static>>`.
+pub type OwnedRedirectRequestView = ::buffa::view::OwnedView<
+    __buffa::view::RedirectRequestView<'static>,
+>;
+///Shorthand for `OwnedView<RedirectResponseView<'static>>`.
+pub type OwnedRedirectResponseView = ::buffa::view::OwnedView<
+    __buffa::view::RedirectResponseView<'static>,
+>;
+///Shorthand for `OwnedView<UnredirectRequestView<'static>>`.
+pub type OwnedUnredirectRequestView = ::buffa::view::OwnedView<
+    __buffa::view::UnredirectRequestView<'static>,
+>;
+///Shorthand for `OwnedView<UnredirectResponseView<'static>>`.
+pub type OwnedUnredirectResponseView = ::buffa::view::OwnedView<
+    __buffa::view::UnredirectResponseView<'static>,
 >;
 impl ::connectrpc::Encodable<MountResponse> for __buffa::view::MountResponseView<'_> {
     fn encode(
@@ -11462,6 +14521,70 @@ for ::buffa::view::OwnedView<__buffa::view::MoveResponseView<'static>> {
         )
     }
 }
+impl ::connectrpc::Encodable<RedirectResponse>
+for __buffa::view::RedirectResponseView<'_> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self, codec)
+    }
+}
+impl ::connectrpc::Encodable<RedirectResponse>
+for ::buffa::view::OwnedView<__buffa::view::RedirectResponseView<'static>> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self.reborrow(), codec)
+    }
+    /// An `OwnedView` still holds the buffer it was decoded from, so
+    /// its large fields can be handed to the response body by
+    /// reference count instead of copied. The bare view impl above
+    /// cannot do this: it has borrows but no buffer to name.
+    fn encode_segments(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::connectrpc::EncodedBody, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body_segments(
+            self.reborrow(),
+            self.bytes(),
+            codec,
+        )
+    }
+}
+impl ::connectrpc::Encodable<UnredirectResponse>
+for __buffa::view::UnredirectResponseView<'_> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self, codec)
+    }
+}
+impl ::connectrpc::Encodable<UnredirectResponse>
+for ::buffa::view::OwnedView<__buffa::view::UnredirectResponseView<'static>> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self.reborrow(), codec)
+    }
+    /// An `OwnedView` still holds the buffer it was decoded from, so
+    /// its large fields can be handed to the response body by
+    /// reference count instead of copied. The bare view impl above
+    /// cannot do this: it has borrows but no buffer to name.
+    fn encode_segments(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::connectrpc::EncodedBody, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body_segments(
+            self.reborrow(),
+            self.bytes(),
+            codec,
+        )
+    }
+}
 /// Full service name for this service.
 pub const WORKSPACES_SERVICE_NAME: &str = "urd.node.v1.Workspaces";
 /// Static [`Spec`](::connectrpc::Spec) for the `Mount` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
@@ -11497,6 +14620,18 @@ pub const WORKSPACES_COMMIT_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::serve
 /// Static [`Spec`](::connectrpc::Spec) for the `Move` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
 pub const WORKSPACES_MOVE_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
         "/urd.node.v1.Workspaces/Move",
+        ::connectrpc::StreamType::Unary,
+    )
+    .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
+/// Static [`Spec`](::connectrpc::Spec) for the `Redirect` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
+pub const WORKSPACES_REDIRECT_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
+        "/urd.node.v1.Workspaces/Redirect",
+        ::connectrpc::StreamType::Unary,
+    )
+    .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
+/// Static [`Spec`](::connectrpc::Spec) for the `Unredirect` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
+pub const WORKSPACES_UNREDIRECT_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
+        "/urd.node.v1.Workspaces/Unredirect",
         ::connectrpc::StreamType::Unary,
     )
     .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
@@ -11677,6 +14812,52 @@ pub trait Workspaces: ::std::marker::Send + ::std::marker::Sync + 'static {
             > + ::std::marker::Send + use<'a, Self>,
         >,
     > + ::std::marker::Send;
+    /// Serves a path of a working copy from a folder of the daemon's on the local disk: the
+    /// mount shows a symbolic link there, to the folder, so that what a program writes under
+    /// it, as the output of a build, never goes through the mount. The path is no part of
+    /// the working copy: never in its status, nor committed. Refused for a path where the
+    /// working copy holds anything, tracked or not, for `.urd` and what is in it, and for a
+    /// path inside or above another redirection; a path redirected already is kept as it is.
+    ///
+    /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
+    ///
+    /// `request` is borrowed from the request body and is valid for the
+    /// duration of the call; message fields are read directly on it
+    /// (zero-copy). The response cannot borrow from `request` — use
+    /// `.to_owned_message()` (or copy the specific fields) for anything
+    /// returned, stored, or moved into `tokio::spawn`.
+    fn redirect<'a>(
+        &'a self,
+        ctx: ::connectrpc::RequestContext,
+        request: ::connectrpc::ServiceRequest<'_, RedirectRequest>,
+    ) -> impl ::std::future::Future<
+        Output = ::connectrpc::ServiceResult<
+            impl ::connectrpc::Encodable<
+                RedirectResponse,
+            > + ::std::marker::Send + use<'a, Self>,
+        >,
+    > + ::std::marker::Send;
+    /// Stops serving a path of a working copy from a folder of the daemon's: the link goes,
+    /// and the folder with what it holds if asked.
+    ///
+    /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
+    ///
+    /// `request` is borrowed from the request body and is valid for the
+    /// duration of the call; message fields are read directly on it
+    /// (zero-copy). The response cannot borrow from `request` — use
+    /// `.to_owned_message()` (or copy the specific fields) for anything
+    /// returned, stored, or moved into `tokio::spawn`.
+    fn unredirect<'a>(
+        &'a self,
+        ctx: ::connectrpc::RequestContext,
+        request: ::connectrpc::ServiceRequest<'_, UnredirectRequest>,
+    ) -> impl ::std::future::Future<
+        Output = ::connectrpc::ServiceResult<
+            impl ::connectrpc::Encodable<
+                UnredirectResponse,
+            > + ::std::marker::Send + use<'a, Self>,
+        >,
+    > + ::std::marker::Send;
 }
 /// Extension trait for registering a service implementation with a Router.
 ///
@@ -11849,6 +15030,56 @@ impl<S: Workspaces> WorkspacesExt for S {
                 },
             )
             .with_spec(WORKSPACES_MOVE_SPEC)
+            .route_view(
+                WORKSPACES_SERVICE_NAME,
+                "Redirect",
+                {
+                    let svc = ::std::sync::Arc::clone(&self);
+                    ::connectrpc::view_handler_fn(move |
+                        ctx,
+                        req: ::buffa::view::OwnedView<
+                            __buffa::view::RedirectRequestView<'static>,
+                        >,
+                        format|
+                    {
+                        let svc = ::std::sync::Arc::clone(&svc);
+                        async move {
+                            let sreq = ::connectrpc::ServiceRequest::<
+                                RedirectRequest,
+                            >::from_parts(req.reborrow(), req.bytes());
+                            svc.redirect(ctx, sreq)
+                                .await?
+                                .encode::<RedirectResponse>(format)
+                        }
+                    })
+                },
+            )
+            .with_spec(WORKSPACES_REDIRECT_SPEC)
+            .route_view(
+                WORKSPACES_SERVICE_NAME,
+                "Unredirect",
+                {
+                    let svc = ::std::sync::Arc::clone(&self);
+                    ::connectrpc::view_handler_fn(move |
+                        ctx,
+                        req: ::buffa::view::OwnedView<
+                            __buffa::view::UnredirectRequestView<'static>,
+                        >,
+                        format|
+                    {
+                        let svc = ::std::sync::Arc::clone(&svc);
+                        async move {
+                            let sreq = ::connectrpc::ServiceRequest::<
+                                UnredirectRequest,
+                            >::from_parts(req.reborrow(), req.bytes());
+                            svc.unredirect(ctx, sreq)
+                                .await?
+                                .encode::<UnredirectResponse>(format)
+                        }
+                    })
+                },
+            )
+            .with_spec(WORKSPACES_UNREDIRECT_SPEC)
     }
 }
 /// Type-inference marker used by [`Router::add_service`](::connectrpc::Router::add_service).
@@ -11937,6 +15168,18 @@ impl<T: Workspaces> ::connectrpc::Dispatcher for WorkspacesServer<T> {
                 ::std::option::Option::Some(
                     ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
                         .with_spec(WORKSPACES_MOVE_SPEC),
+                )
+            }
+            "Redirect" => {
+                ::std::option::Option::Some(
+                    ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
+                        .with_spec(WORKSPACES_REDIRECT_SPEC),
+                )
+            }
+            "Unredirect" => {
+                ::std::option::Option::Some(
+                    ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
+                        .with_spec(WORKSPACES_UNREDIRECT_SPEC),
                 )
             }
             _ => ::std::option::Option::None,
@@ -12049,6 +15292,38 @@ impl<T: Workspaces> ::connectrpc::Dispatcher for WorkspacesServer<T> {
                         MoveRequest,
                     >::from_parts(&req, &body);
                     svc.r#move(ctx, req).await?.encode::<MoveResponse>(format)
+                })
+            }
+            "Redirect" => {
+                let svc = ::std::sync::Arc::clone(&self.inner);
+                ::std::boxed::Box::pin(async move {
+                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
+                        RedirectRequest,
+                    >(request.encoded()?, format)?;
+                    let req: __buffa::view::RedirectRequestView<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
+                        &body,
+                        ctx.decode_options(),
+                    )?;
+                    let req = ::connectrpc::ServiceRequest::<
+                        RedirectRequest,
+                    >::from_parts(&req, &body);
+                    svc.redirect(ctx, req).await?.encode::<RedirectResponse>(format)
+                })
+            }
+            "Unredirect" => {
+                let svc = ::std::sync::Arc::clone(&self.inner);
+                ::std::boxed::Box::pin(async move {
+                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
+                        UnredirectRequest,
+                    >(request.encoded()?, format)?;
+                    let req: __buffa::view::UnredirectRequestView<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
+                        &body,
+                        ctx.decode_options(),
+                    )?;
+                    let req = ::connectrpc::ServiceRequest::<
+                        UnredirectRequest,
+                    >::from_parts(&req, &body);
+                    svc.unredirect(ctx, req).await?.encode::<UnredirectResponse>(format)
                 })
             }
             _ => ::connectrpc::dispatcher::codegen::unimplemented_unary(path),
@@ -12385,6 +15660,75 @@ where
                 &self.transport,
                 &self.config,
                 WORKSPACES_MOVE_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
+                request,
+                options,
+            )
+            .await
+    }
+    /// Call the Redirect RPC. Sends a request to /urd.node.v1.Workspaces/Redirect.
+    pub async fn redirect(
+        &self,
+        request: RedirectRequest,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::RedirectResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        self.redirect_with_options(request, ::connectrpc::client::CallOptions::default())
+            .await
+    }
+    /// Call the Redirect RPC with explicit per-call options. Options override [`ClientConfig`](::connectrpc::client::ClientConfig) defaults.
+    pub async fn redirect_with_options(
+        &self,
+        request: RedirectRequest,
+        options: ::connectrpc::client::CallOptions,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::RedirectResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        ::connectrpc::client::call_unary(
+                &self.transport,
+                &self.config,
+                WORKSPACES_REDIRECT_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
+                request,
+                options,
+            )
+            .await
+    }
+    /// Call the Unredirect RPC. Sends a request to /urd.node.v1.Workspaces/Unredirect.
+    pub async fn unredirect(
+        &self,
+        request: UnredirectRequest,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::UnredirectResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        self.unredirect_with_options(
+                request,
+                ::connectrpc::client::CallOptions::default(),
+            )
+            .await
+    }
+    /// Call the Unredirect RPC with explicit per-call options. Options override [`ClientConfig`](::connectrpc::client::ClientConfig) defaults.
+    pub async fn unredirect_with_options(
+        &self,
+        request: UnredirectRequest,
+        options: ::connectrpc::client::CallOptions,
+    ) -> ::std::result::Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<__buffa::view::UnredirectResponseView<'static>>,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        ::connectrpc::client::call_unary(
+                &self.transport,
+                &self.config,
+                WORKSPACES_UNREDIRECT_SPEC.with_origin(::connectrpc::SpecOrigin::Client),
                 request,
                 options,
             )
