@@ -2655,6 +2655,7 @@ dependencies = [
  "urd-fuse",
  "urd-local",
  "urd-meta",
+ "urd-nfs",
  "urd-proto",
  "urd-rpc",
  "urd-store",

@@ -22,6 +22,20 @@ use urd_types::shard::NewObject;
 use urd_types::tree::{Entry, Tree};
 use urd_vfs::{FileCache, MemSource, Options, StoreOverlay, Vfs};
 
+/// Whether a mount takes the flags of `renameat2(2)`: FUSE does.
+pub(crate) const RENAME_FLAGS: bool = true;
+
+/// Whether a file removed while open leaves its folder at once: on FUSE, it does.
+pub(crate) const REMOVES_OPEN_FILES: bool = true;
+
+/// What a name that is no text is refused with.
+pub(crate) const NOT_TEXT: rustix::io::Errno = rustix::io::Errno::ILSEQ;
+
+/// Whether a name a listing gives is one the tests compare: on FUSE, every one.
+pub(crate) fn shown(_name: &[u8]) -> bool {
+    true
+}
+
 /// Whether mounts can be made here: skips (printing why) or fails, as
 /// `URD_FUSE_MOUNT_TESTS=required` asks (as in CI).
 pub(crate) fn can_mount() -> bool {

@@ -74,6 +74,8 @@ message Workspace {
   uint64 next_try = 11;
   // The paths it serves from folders of the daemon's, in the order of the paths.
   repeated Redirection redirections = 12;
+  // How the system mounts it: `fuse`, or `nfs`.
+  string backend = 13;
 }
 
 // A path of a working copy that the mount shows as a symbolic link to a folder of the
@@ -108,6 +110,8 @@ message MountRequest {
   repeated string regions = 8;
   // The version of what it follows at the changeset, as the server gave it: 0 for a ref.
   uint64 version = 9;
+  // How the system mounts it: `fuse` (or empty), or `nfs`, NFS version 3 on the loopback.
+  string backend = 10;
 }
 
 message MountResponse {

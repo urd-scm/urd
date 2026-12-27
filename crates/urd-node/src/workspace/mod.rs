@@ -116,6 +116,7 @@ pub use crate::place::{FILES_DIR, REDIRECTIONS_DIR};
 use crate::Shared;
 use crate::gate::split_url;
 use crate::mount::{Notifier, Redirections, ServeOptions, Served, URD_DIR_NAME};
+use crate::nfs::NfsRecord;
 use crate::place::{REDIRECTIONS_TRASH, remove_tree};
 use commit::{Followed, Prepared};
 use source::CacheSource;
@@ -182,6 +183,9 @@ struct Record {
     /// paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     redirections: Vec<String>,
+    /// How it is served over NFS, if it is: else by FUSE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nfs: Option<NfsRecord>,
 }
 
 /// Where a working copy is going, written in its record before it goes, durably: a commit
@@ -718,6 +722,7 @@ impl<E: Env> Workspaces<E> {
             version: request.version,
             pending: None,
             redirections: Vec::new(),
+            nfs: None,
         };
         let (fs, folder, written) = (env.fs().clone(), self.folder(&id), record.clone());
         env.blocking(move || write_record(&fs, &folder, &written))
@@ -2135,5 +2140,24 @@ mod tests {
         let again: Record = serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
         assert_eq!(again.pending, record.pending);
         assert_eq!(again.version, 3);
+    }
+
+    #[test]
+    fn a_record_served_over_nfs_keeps_its_port_and_salt_and_one_of_fuse_names_none() {
+        let text = r#"{"schema":"urd.workspace.v1","id":"0123456789abcdef","top":"/w",
+            "url":"http://127.0.0.1:1/mono","changeset":"aa","root_tree":"bb",
+            "follows":"ref main","hidden":[],"regions":[]}"#;
+        let mut record: Record = serde_json::from_str(text).unwrap();
+        assert_eq!(record.nfs, None, "a record of before is served by FUSE");
+        let written = serde_json::to_value(&record).unwrap();
+        assert!(written.get("nfs").is_none(), "{written}");
+        record.nfs = Some(NfsRecord {
+            port: 20_490,
+            salt: u64::MAX - 7,
+        });
+        let written = serde_json::to_value(&record).unwrap();
+        assert_eq!(written["nfs"]["port"], 20_490);
+        let again: Record = serde_json::from_value(written).unwrap();
+        assert_eq!(again.nfs, record.nfs, "the salt whole, past 2^53");
     }
 }
