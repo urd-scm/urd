@@ -105,8 +105,11 @@ pub(crate) fn one_at_a_time() -> OneAtATime {
 }
 
 /// Ends the process, the test `test` having taken too long: prints where it was, the NFS
-/// mounts, the processes and the kernel's stacks of this one's threads and its children's,
-/// then unmounts each NFS mount at once, which fails the calls that wait on it.
+/// mounts, and what each thread of this process and of its children waits on, read from
+/// `/proc`; then the kernel's stacks and an unmount at once of each NFS mount, through
+/// `sudo`, which fails the calls that wait on it. Those last start processes, which may
+/// wait for good themselves: a process started closes the files it was handed, and the
+/// client sends what it holds of a file of a mount whose server is gone first.
 fn end(test: &str) -> ! {
     let step = STEP.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -118,16 +121,34 @@ fn end(test: &str) -> ! {
         "{test} took longer than {LIMIT:?}, at: {step}\nThe NFS mounts:\n{}",
         nfs.join("\n")
     );
-    if let Ok(ps) = Command::new("ps")
-        .args(["-eo", "pid,ppid,stat,wchan:32,args"])
-        .output()
-    {
-        eprintln!("{}", String::from_utf8_lossy(&ps.stdout));
+    let me = std::process::id().to_string();
+    let mut processes = vec![me.clone()];
+    for task in tasks(&me) {
+        let children = fs::read_to_string(format!("/proc/{me}/task/{task}/children"));
+        processes.extend(
+            children
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_owned),
+        );
     }
-    let me = std::process::id();
+    for process in &processes {
+        for task in tasks(process) {
+            let at = format!("/proc/{process}/task/{task}");
+            let read = |name: &str| fs::read_to_string(format!("{at}/{name}")).unwrap_or_default();
+            let stat = read("stat");
+            // The state follows the name, which is in parentheses.
+            let state = stat.rsplit_once(") ").map_or("?", |(_, rest)| &rest[..1]);
+            eprintln!(
+                "{at} {} state {state} waits in {}",
+                read("comm").trim(),
+                read("wchan")
+            );
+        }
+    }
     let stacks = format!(
-        "for t in /proc/{me}/task/* $(for c in $(cat /proc/{me}/task/*/children); do \
-         echo /proc/$c/task/*; done); do echo \"== $t $(cat $t/comm)\"; cat $t/stack; done"
+        "for p in {}; do for t in /proc/$p/task/*; do echo \"== $t\"; cat $t/stack; done; done",
+        processes.join(" ")
     );
     if let Ok(out) = Command::new("sudo")
         .args(["-n", "sh", "-c", &stacks])
@@ -143,6 +164,16 @@ fn end(test: &str) -> ! {
         }
     }
     std::process::exit(101);
+}
+
+/// The threads of the process `process`, by their ids.
+fn tasks(process: &str) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(format!("/proc/{process}/task")) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+        .collect()
 }
 
 /// The mounts below `dir`, NFS or not, as `/proc/self/mountinfo` lists them.
