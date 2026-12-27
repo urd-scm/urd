@@ -534,7 +534,9 @@ fn a_listing_by_cookie_in_pages_of_a_hundred_entries() {
         let place = Place::new("speed-list", source, base, options);
         runtime().block_on(async {
             let vfs = place.open().await;
-            let dir = vfs.lookup(ROOT, b"d000").await.unwrap().attr.ino;
+            // The base's one directory.
+            let name = format!("d{:03}", 0);
+            let dir = vfs.lookup(ROOT, name.as_bytes()).await.unwrap().attr.ino;
             let mut wholes = Vec::new();
             let mut pages = Vec::new();
             for _ in 0..3 {

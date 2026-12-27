@@ -208,6 +208,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             return Ok(());
         }
         let ops = std::mem::take(&mut state.ops);
+        state.forget_cookies(&ops);
         if state.broken {
             return Err(Errno::Io);
         }

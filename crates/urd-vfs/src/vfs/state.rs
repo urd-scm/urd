@@ -251,6 +251,27 @@ pub(crate) struct State<F> {
     /// Lookups are not counted: an inode out of the tree answers `ESTALE`
     /// ([`Lookups::Uncounted`](crate::Lookups::Uncounted)).
     pub(crate) uncounted: bool,
+    /// The entries of directories in the order of their cookies, for listings by cookie:
+    /// each while its directory's tree is the same, and no group changed its entries.
+    pub(crate) cookies: BTreeMap<u64, CookieOrder>,
+}
+
+/// The most directories whose entries in the order of their cookies are kept.
+pub(crate) const MAX_COOKIE_ORDERS: usize = 16;
+
+/// The entries of a directory in the order of their cookies, and the entries of the tree
+/// they were made with.
+pub(crate) struct CookieOrder {
+    pub(crate) listing: Option<Arc<Listing>>,
+    pub(crate) entries: Arc<[Cookied]>,
+}
+
+/// An entry of a directory, with its cookie.
+pub(crate) struct Cookied {
+    pub(crate) cookie: u64,
+    pub(crate) name: Name,
+    pub(crate) ino: u64,
+    pub(crate) kind: Kind,
 }
 
 /// How many numbers past the ones given the high mark is raised at a time.
@@ -730,6 +751,74 @@ impl<F: urd_env::File> State<F> {
             }
         }
         children
+    }
+
+    /// The entries of the directory `dir` in the order of their cookies, given by `cookie`,
+    /// and of their names where their cookies are the same: kept while its tree is the same
+    /// and no group changes its entries (see [`forget_cookies`](Self::forget_cookies)).
+    pub(crate) fn cookie_order(
+        &mut self,
+        dir: u64,
+        cookie: impl Fn(&str) -> u64,
+    ) -> Result<Arc<[Cookied]>, Stop> {
+        self.load_dir(dir)?;
+        let listing = self.dir(dir)?.listing.clone();
+        if let Some(kept) = self.cookies.get(&dir) {
+            let same = match (&kept.listing, &listing) {
+                (Some(kept), Some(now)) => Arc::ptr_eq(kept, now),
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                return Ok(Arc::clone(&kept.entries));
+            }
+        }
+        let mut entries: Vec<Cookied> = self
+            .entries(dir)?
+            .into_iter()
+            .map(|(name, ino, kind)| Cookied {
+                cookie: cookie(name.as_str()),
+                name,
+                ino,
+                kind,
+            })
+            .collect();
+        // Sorted by name already: a stable sort keeps names in order within a cookie.
+        entries.sort_by_key(|entry| entry.cookie);
+        let entries: Arc<[Cookied]> = entries.into();
+        if self.cookies.len() >= MAX_COOKIE_ORDERS && !self.cookies.contains_key(&dir) {
+            self.cookies.pop_first();
+        }
+        self.cookies.insert(
+            dir,
+            CookieOrder {
+                listing,
+                entries: Arc::clone(&entries),
+            },
+        );
+        Ok(entries)
+    }
+
+    /// Forgets the entries in the order of their cookies of each directory whose entries
+    /// the group `ops` changes.
+    pub(crate) fn forget_cookies(&mut self, ops: &[StateOp]) {
+        if self.cookies.is_empty() {
+            return;
+        }
+        for op in ops {
+            match op {
+                StateOp::Delta { dir, .. }
+                | StateOp::RemoveDelta { dir, .. }
+                | StateOp::Pin { dir, .. }
+                | StateOp::RemovePin { dir, .. }
+                | StateOp::Block { dir, .. }
+                | StateOp::RemoveBlock(dir)
+                | StateOp::RemoveNode(dir) => {
+                    self.cookies.remove(dir);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Whether the directory `dir` has no entry.
