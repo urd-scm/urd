@@ -85,12 +85,19 @@ jobs:
       # mount.nfs, for the kernel's NFS client; fusermount3, for the FUSE mounts beside.
       - name: Install nfs-common and fuse3
         run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3
-      - run: cargo test --release -p urd-node --test nfs -- --nocapture --test-threads=1
+      - name: Mounts over NFS
+        run: cargo test --release -p urd-node --test nfs -- --nocapture --test-threads=1 --skip crash::
         env:
           # The tests fail, rather than skip, if they can't mount.
           URD_NFS_MOUNT_TESTS: required
           URD_FUSE_MOUNT_TESTS: required
           URD_NFS_SPEED: "1"
+      # Apart, after the others, whatever they gave: a daemon killed under its mount.
+      - name: A daemon killed under its NFS mount
+        if: success() || failure()
+        run: cargo test --release -p urd-node --test nfs crash:: -- --nocapture --test-threads=1
+        env:
+          URD_NFS_MOUNT_TESTS: required
 
   msrv:
     name: msrv (1.99)
