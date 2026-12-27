@@ -28,7 +28,7 @@ fuzz_target!(|input: &[u8]| {
         );
         assert!(input.len() <= MAX_FRAME);
         let path = match request {
-            Request::MountFuse { mountpoint } | Request::MountNfs { mountpoint, .. } => {
+            Request::MountFuse { mountpoint, .. } | Request::MountNfs { mountpoint, .. } => {
                 Some(mountpoint)
             }
             Request::Bind { source } => Some(source),

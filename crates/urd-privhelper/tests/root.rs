@@ -313,6 +313,36 @@ fn fuse_mounts_have_the_fixed_options_and_unmount() {
 }
 
 #[test]
+fn allow_root_is_the_administrator_s_to_allow() {
+    let Some(mut c) = client() else { return };
+    let dir = scratch("allow-root");
+    let mnt = dir.join("mnt");
+    fs::create_dir_all(&mnt).unwrap();
+    // The job runs these tests without `/etc/urd/privhelper.toml`, and says so; the daemon's
+    // tests run again after it allows root.
+    if std::env::var_os("URD_PRIVHELPER_ALLOW_ROOT").is_some_and(|v| v == "1") {
+        let mount = c.mount_fuse_allow_root(&mnt).unwrap();
+        let running = Session::new(mount.device, &Config::default())
+            .unwrap()
+            .spawn(TestFs {
+                shared: Arc::new(Mutex::new(Shared::default())),
+            })
+            .unwrap();
+        let m = mount_at(&mnt).unwrap();
+        let super_options = String::from_utf8(m.super_options.clone()).unwrap();
+        assert!(
+            super_options.split(',').any(|o| o == "allow_other"),
+            "{super_options}"
+        );
+        c.unmount(&mnt).unwrap();
+        running.join().unwrap();
+    } else {
+        assert_eq!(refusal(c.mount_fuse_allow_root(&mnt)), Refusal::AllowRoot);
+        assert!(mount_at(&mnt).is_none());
+    }
+}
+
+#[test]
 fn passthrough_reads_come_from_the_backing_file() {
     let Some(mut c) = client() else { return };
     let dir = scratch("passthrough");
