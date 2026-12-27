@@ -1376,12 +1376,13 @@ impl<E: Env> Workspaces<E> {
         self.save(&record)
             .await
             .map_err(ConnectError::unavailable)?;
-        let allowed = Allowed::new(
-            request
-                .commands
-                .iter()
-                .map(|command| (command.program.clone(), PathBuf::from(&command.path))),
-        );
+        let allowed = Allowed::new(request.commands.iter().map(|command| {
+            let line = urd_text::Command {
+                program: command.program.clone(),
+                args: command.args.clone(),
+            };
+            (line, PathBuf::from(&command.path))
+        }));
         let report = self
             .go(&mut record, &held.vfs, &target, allowed)
             .await

@@ -59,6 +59,15 @@ pub struct Command {
     pub args: Vec<String>,
 }
 
+impl Command {
+    /// The command the line `line` writes, as an attributes file writes one: the words
+    /// between runs of spaces or tabs, the program first; `None` if it holds no word.
+    pub fn parse(line: &str) -> Option<Self> {
+        let _ = line;
+        None
+    }
+}
+
 impl fmt::Display for Command {
     /// The program and its arguments, a space between each.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

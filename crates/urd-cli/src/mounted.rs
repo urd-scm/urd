@@ -677,7 +677,11 @@ pub fn allowed<E: Env>(env: &E, names: &[String], search: Option<&OsStr>) -> All
             let path = dir.join(&file);
             // Opened, a link is followed, and a folder refused.
             if env.fs().open(&path, &OpenOptions::read_only()).is_ok() {
-                found.push((name.clone(), path));
+                let line = urd_text::Command {
+                    program: name.clone(),
+                    args: Vec::new(),
+                };
+                found.push((line, path));
                 break;
             }
         }
@@ -715,10 +719,11 @@ pub async fn move_to<E: Env>(
         version,
         follows: follows.map_or_else(String::new, ToString::to_string),
         commands: allowed
-            .programs()
-            .map(|(program, path)| pn::AllowedCommand {
-                program: program.to_owned(),
+            .commands()
+            .map(|(command, path)| pn::AllowedCommand {
+                program: command.program.clone(),
                 path: path.to_string_lossy().into_owned(),
+                args: command.args.clone(),
                 ..Default::default()
             })
             .collect(),

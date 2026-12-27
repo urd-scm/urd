@@ -93,6 +93,23 @@ fn each_line_names_a_pattern_and_a_rule() {
 }
 
 #[test]
+fn a_command_is_read_from_a_line_as_an_attributes_file_writes_it() {
+    // The words between runs of spaces or tabs: the program, then its arguments.
+    assert_eq!(
+        Command::parse(" rustfmt\t--edition  2024 "),
+        Some(command("rustfmt", &["--edition", "2024"]))
+    );
+    assert_eq!(Command::parse("cp a b"), Some(command("cp", &["a", "b"])));
+    assert_eq!(Command::parse(" \t "), None);
+    assert_eq!(Command::parse(""), None);
+    // As the rule would read it, and as it is written back.
+    let rules = parse("f format  rustfmt --edition\t2024");
+    let declared = rules.rules("f").format.cloned();
+    assert_eq!(declared, Command::parse("rustfmt --edition 2024"));
+    assert_eq!(declared.unwrap().to_string(), "rustfmt --edition 2024");
+}
+
+#[test]
 fn lines_that_do_not_read_are_reported_and_skipped() {
     let text = "a union\n\
                 b frobnicate\n\
@@ -308,12 +325,13 @@ fn a_binary_path_is_never_merged_by_lines() {
     assert_eq!(one_side.content(), Some(b"b\n".to_vec()));
 }
 
-/// Commands that allow one program and format nothing.
+/// Commands that allow one command, its program and arguments written as one line, and
+/// format nothing.
 struct Allow(&'static str);
 
 impl Commands for Allow {
     fn allows(&self, command: &Command) -> bool {
-        command.program == self.0
+        command.to_string() == self.0
     }
 
     fn format(&self, _path: &str, _command: &Command, _input: &[u8]) -> Option<Vec<u8>> {
@@ -339,22 +357,24 @@ fn regenerate(
 #[test]
 fn regenerate_leaves_the_conflicts_to_its_command() {
     let rules = "Cargo.lock regenerate cargo generate-lockfile";
-    let resolution = regenerate(rules, "cargo", (b"a\nb\n", b"a\nb1\n", b"a\nb2\n")).unwrap();
+    let allowed = "cargo generate-lockfile";
+    let resolution = regenerate(rules, allowed, (b"a\nb\n", b"a\nb1\n", b"a\nb2\n")).unwrap();
     assert_eq!(
         resolution.regenerate(),
         Some(&command("cargo", &["generate-lockfile"]))
     );
     assert_eq!(resolution.conflicts(), 1);
     assert_eq!(resolution.settled(), []);
+    assert_eq!(resolution.refused(), []);
     // A clean merge needs no command.
-    let clean = regenerate(rules, "cargo", (b"a\nb\n", b"a\nb1\n", b"a\nb\n")).unwrap();
+    let clean = regenerate(rules, allowed, (b"a\nb\n", b"a\nb1\n", b"a\nb\n")).unwrap();
     assert_eq!(clean.regenerate(), None);
     // Nor a conflict that step 1 settles.
-    let realigned = regenerate(rules, "cargo", (b"a\n", b"n\na\n", b"n\na2\n")).unwrap();
+    let realigned = regenerate(rules, allowed, (b"a\n", b"n\na\n", b"n\na2\n")).unwrap();
     assert_eq!(realigned.regenerate(), None);
     assert_eq!(content(&realigned), "n\na2\n");
     // A binary file is left to the command too.
-    let binary = regenerate(rules, "cargo", (b"b\0", b"o\0", b"t\0")).unwrap();
+    let binary = regenerate(rules, allowed, (b"b\0", b"o\0", b"t\0")).unwrap();
     assert!(binary.regenerate().is_some());
     assert_eq!(binary.conflicts(), 1);
 }
@@ -364,17 +384,51 @@ fn regenerate_applies_only_where_the_commands_allow_its_command() {
     let rules = "Cargo.lock regenerate cargo generate-lockfile";
     // Not allowed, the file merges as if it had no rule: its conflicts are left, and the
     // steps after the rules still run.
-    let denied = regenerate(rules, "other", (b"a\nb\n", b"a\nb1\n", b"a\nb2\n")).unwrap();
-    assert_eq!(denied.regenerate(), None);
-    assert_eq!(denied.conflicts(), 1);
+    // The resolution names the command refused, for the user to allow it: the same
+    // program with other arguments, or one more, is another command.
+    let wanted = command("cargo", &["generate-lockfile"]);
+    for other in [
+        "other",
+        "cargo",
+        "cargo update",
+        "cargo generate-lockfile --offline",
+    ] {
+        let denied = regenerate(rules, other, (b"a\nb\n", b"a\nb1\n", b"a\nb2\n")).unwrap();
+        assert_eq!(denied.regenerate(), None, "{other}");
+        assert_eq!(denied.conflicts(), 1);
+        assert_eq!(denied.refused(), [wanted.clone()], "{other}");
+    }
+    // A clean merge refuses nothing.
+    let clean = regenerate(rules, "other", (b"a\nb\n", b"a\nb1\n", b"a\nb\n")).unwrap();
+    assert_eq!(clean.refused(), []);
+    // A binary file is refused as without a rule; the ladder names the command refused.
     assert_eq!(
         regenerate(rules, "other", (b"b\0", b"o\0", b"t\0")),
         Err(TextError::NotText)
     );
-    // Without commands, none may run.
+    let attributes = parse(rules);
+    let (other, cargo) = (Allow("other"), Allow("cargo generate-lockfile"));
+    let ladder = |commands: &'static str| Ladder {
+        attributes: Some(&attributes),
+        commands: Some(if commands == "other" { &other } else { &cargo }),
+        ..Ladder::default()
+    };
+    assert_eq!(
+        ladder("other").refused_regenerate("Cargo.lock"),
+        Some(&wanted)
+    );
+    assert_eq!(ladder("cargo").refused_regenerate("Cargo.lock"), None);
+    assert_eq!(ladder("other").refused_regenerate("other.lock"), None);
+    // Without commands, none may run, and none is refused: a server runs none.
     let none = resolve(rules, "Cargo.lock", "a\nb\n", "a\nb1\n", "a\nb2\n");
     assert_eq!(none.regenerate(), None);
     assert_eq!(none.conflicts(), 1);
+    assert_eq!(none.refused(), []);
+    let server = Ladder {
+        attributes: Some(&attributes),
+        ..Ladder::default()
+    };
+    assert_eq!(server.refused_regenerate("Cargo.lock"), None);
 }
 
 #[test]

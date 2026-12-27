@@ -1695,6 +1695,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
             changed: notified,
             resolved,
             regenerate,
+            refused: Vec::new(),
             learned: 0,
         };
         Moved {

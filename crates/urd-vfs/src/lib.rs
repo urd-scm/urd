@@ -130,7 +130,7 @@ mod store;
 mod vfs;
 
 pub use cache::FileCache;
-pub use conflict::{Conflict, ConflictKind, MoveLabels, MoveReport, Regenerate, Resolved};
+pub use conflict::{Conflict, ConflictKind, MoveLabels, MoveReport, Refused, Regenerate, Resolved};
 pub use error::{Errno, VfsError};
 pub use journal::{JournalEntry, JournalKind, JournalToken, ParseTokenError, Since};
 pub use log::LOG_FILES;
