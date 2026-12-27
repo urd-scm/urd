@@ -233,7 +233,7 @@ const LOGOUT_NODE: &str = r#"{"name":"logout","about":"Forget the token kept for
 
 const PUBLISH_NODE: &str = r#"{"name":"publish","about":"Send the repository to a server, check it there, then work through the server","options":[{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this ref on the server instead of a workspace, made at the head if the repository has no ref of that name"},{"long":"workspace","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this workspace on the server, made at the head if it is not there, instead of one of the user's own"}],"arguments":[{"name":"REMOTE","required":false,"repeats":false,"help":"The remote to publish to: the only one if none is named"}],"commands":[]}"#;
 
-const CLONE_NODE: &str = r#"{"name":"clone","about":"Make a working copy of a repository on a server, in a workspace of its own","options":[{"long":"materialized","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Write the files of the head in the working copy, instead of a virtual working copy that the machine's daemon mounts, its files fetched as they are read (Linux)"},{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this ref instead of a workspace"},{"long":"workspace","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this workspace, which must be there, instead of one of the user's own made at the head of `main`"}],"arguments":[{"name":"URL","required":true,"repeats":false,"help":"The repository's URL, as in `https://host/name`"},{"name":"DIR","required":false,"repeats":false,"help":"The top of the working copy: the last name of the URL if none is given"}],"commands":[]}"#;
+const CLONE_NODE: &str = r#"{"name":"clone","about":"Make a working copy of a repository on a server, in a workspace of its own","options":[{"long":"materialized","short":null,"value":null,"required":false,"repeats":false,"global":false,"help":"Write the files of the head in the working copy, instead of a virtual working copy that the machine's daemon mounts, its files fetched as they are read (Linux)"},{"long":"ref","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this ref instead of a workspace"},{"long":"workspace","short":null,"value":"NAME","required":false,"repeats":false,"global":false,"help":"Follow this workspace, which must be there, instead of one of the user's own made at the head of `main`"},{"long":"backend","short":null,"value":"BACKEND","required":false,"repeats":false,"global":false,"help":"How the daemon serves the virtual working copy: `fuse`, the default, or `nfs` (NFS version 3 on the loopback, which mounting takes root for)"}],"arguments":[{"name":"URL","required":true,"repeats":false,"help":"The repository's URL, as in `https://host/name`"},{"name":"DIR","required":false,"repeats":false,"help":"The top of the working copy: the last name of the URL if none is given"}],"commands":[]}"#;
 
 const SYNC_NODE: &str = r#"{"name":"sync","about":"Move the working copy to the head of the workspace or the ref it follows on the server","options":[],"arguments":[],"commands":[]}"#;
 
@@ -336,6 +336,32 @@ fn an_unknown_option() {
         run(&["--jsno", "--json"]),
         failed_json(
             r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"unexpected argument '--jsno' found","hint":"a similar argument exists: '--json'","details":{"problem":"unknown-argument","argument":"--jsno","value":null,"suggestions":["--json"]}}"#,
+            err
+        )
+    );
+}
+
+#[test]
+fn a_backend_is_fuse_or_nfs_and_for_a_virtual_working_copy_alone() {
+    let err =
+        "urd: invalid value 'zfs' for '--backend <BACKEND>'\nhint: a similar value exists: 'nfs'\n";
+    assert_eq!(
+        run(&["clone", "https://host/mono", "--backend", "zfs"]),
+        failed(err)
+    );
+    // A materialized working copy is served by no daemon.
+    let err = "urd: the argument '--materialized' cannot be used with '--backend <BACKEND>'\nhint: `urd help clone` tells what it accepts\n";
+    assert_eq!(
+        run(&[
+            "clone",
+            "https://host/mono",
+            "--materialized",
+            "--backend",
+            "nfs",
+            "--json"
+        ]),
+        failed_json(
+            r#"{"schema":"urd.error.v1","code":"usage","exit":1,"message":"the argument '--materialized' cannot be used with '--backend <BACKEND>'","hint":"`urd help clone` tells what it accepts","details":{"problem":"conflict","argument":"--materialized","value":null,"suggestions":[]}}"#,
             err
         )
     );
