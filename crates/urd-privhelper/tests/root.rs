@@ -410,7 +410,8 @@ fn as_user(user: Option<&str>, action: &str) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout
         .lines()
-        .find_map(|l| l.strip_prefix("OUTCOME: "))
+        // The harness writes the test's name on the same line, before what it prints.
+        .find_map(|l| l.split_once("OUTCOME: ").map(|(_, outcome)| outcome.trim()))
         .unwrap_or_else(|| {
             panic!(
                 "the child said nothing ({}): {stdout} {}",
