@@ -95,10 +95,18 @@ mod linux {
         }
         rustix::process::umask(Mode::from_raw_mode(0o077));
         let listener = match &args.socket {
-            Some((path, gid)) => make_socket(path, *gid)?,
-            None => systemd_socket()?,
+            Some((path, gid)) => make_socket(path, *gid)
+                .map_err(|e| context(&e, &format!("making the socket {}", path.display())))?,
+            None => {
+                systemd_socket().map_err(|e| context(&e, "taking the socket systemd passed"))?
+            }
         };
-        let system = LinuxSystem::new(Some(&args.state_dir))?;
+        let system = LinuxSystem::new(Some(&args.state_dir)).map_err(|e| {
+            context(
+                &e,
+                &format!("opening the state folder {}", args.state_dir.display()),
+            )
+        })?;
         let helper = Helper::new(system, Limits::default());
         let log = stderr_log();
         for note in helper.take_notes() {
@@ -109,7 +117,14 @@ mod linux {
             helper.records().len()
         ));
         let server = Server::new(helper, ServerLimits::default(), log);
-        server.serve(&listener)
+        server
+            .serve(&listener)
+            .map_err(|e| context(&e, "taking connections"))
+    }
+
+    /// `e`, saying what failed.
+    fn context(e: &io::Error, what: &str) -> io::Error {
+        io::Error::new(e.kind(), format!("{what}: {e}"))
     }
 
     /// Makes the socket at `path`, root's and `gid`'s, mode 0660; refuses a path that

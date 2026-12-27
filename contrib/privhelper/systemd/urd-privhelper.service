@@ -13,7 +13,9 @@
 # in the system's namespace, where its users see them: in a namespace of its own, every
 # mount it made would be seen by no one. PrivateNetwork and PrivateUsers are left out too:
 # the kernel's NFS client reaches the user's server in the helper's network namespace, and
-# mounting needs CAP_SYS_ADMIN in the system's user namespace.
+# mounting needs CAP_SYS_ADMIN in the system's user namespace. RestrictSUIDSGID is left out
+# because its filter can't read openat2's flags, so it makes openat2 fail (ENOSYS), and
+# the helper opens every path with openat2; the helper sets no set-id bit anywhere.
 
 [Unit]
 Description=Urd's privileged helper
@@ -44,7 +46,6 @@ DeviceAllow=/dev/fuse rw
 RestrictAddressFamilies=AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
