@@ -386,10 +386,12 @@ impl System for Fake {
             return Err(Errno::BADF);
         };
         let fstype = s.mount_of(p).fstype.clone();
-        Ok(match LOCAL_FILESYSTEMS.iter().find(|local| **local == fstype) {
-            Some(local) => Filesystem::Local(local),
-            None => Filesystem::Other(fstype),
-        })
+        Ok(
+            match LOCAL_FILESYSTEMS.iter().find(|local| **local == fstype) {
+                Some(local) => Filesystem::Local(local),
+                None => Filesystem::Other(fstype),
+            },
+        )
     }
 
     fn listeners(&self, port: u16) -> Result<Vec<Listener>, Errno> {
@@ -937,13 +939,22 @@ fn a_backing_file_is_checked_without_reading_the_mount_table() {
     let mut conn = h.connect(ME).unwrap();
     let (handle, _) = mount(&h, &mut conn, "/home/me/wc");
     let read = fake.s().mounts_read;
+    // On a block device's filesystem: its superblock says.
     h.backing_open(&mut conn, handle, &Fake::fd("/home/me/file"))
         .unwrap();
+    assert_eq!(
+        fake.s().mounts_read,
+        read,
+        "one statfs, not the whole table"
+    );
+    // On an anonymous device, which a user's server may stand behind: the table says.
     assert_eq!(
         refused(h.backing_open(&mut conn, handle, &Fake::fd("/net/x/f"))),
         Refusal::FileSystem
     );
-    assert_eq!(fake.s().mounts_read, read, "one statfs, not the whole table");
+    h.backing_open(&mut conn, handle, &Fake::fd("/dev/shm/mine/f"))
+        .unwrap();
+    assert_eq!(fake.s().mounts_read, read + 2);
 }
 
 #[test]
