@@ -474,7 +474,17 @@ impl Ladder<'_> {
         let Some(known) = self.known else {
             return;
         };
-        let _ = (path, known, resolution);
+        let mut settled = 0;
+        for piece in &mut resolution.pieces {
+            if let Piece::Conflict(hunk) = piece
+                && let Some(lines) = known.get(path, hunk.sides())
+            {
+                *piece = Piece::Clean(lines);
+                settled += 1;
+            }
+        }
+        resolution.pieces = joined(std::mem::take(&mut resolution.pieces));
+        resolution.note(Step::Known, settled);
     }
 }
 

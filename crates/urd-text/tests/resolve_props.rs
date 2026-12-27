@@ -209,3 +209,84 @@ proptest! {
         prop_assert_eq!(resolution.is_clean(), resolution.conflicts() == 0);
     }
 }
+
+/// The file a person commits after `resolution`: each conflict left replaced by the lines
+/// `choice` picks for it (our side, their side, both, or none), the settled lines as they
+/// are; and what took each conflict's place.
+fn committed(resolution: &Resolution, choices: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let labels = Labels {
+        left: "",
+        base: "",
+        right: "",
+    };
+    // The rendering, cut at its markers, gives the settled lines between the conflicts.
+    let rendered = resolution.render(&labels).unwrap();
+    let mut out = Vec::new();
+    let mut picked = Vec::new();
+    let mut hunks = resolution.hunks();
+    let mut state = 0; // 0: settled lines, 1: ours, 2: base, 3: theirs
+    for line in lines(&rendered) {
+        let marker = |c: u8| line.len() >= 7 && line.iter().take(7).all(|&b| b == c);
+        match state {
+            0 if marker(b'<') => {
+                let hunk = hunks.next().unwrap();
+                let choice = choices.get(picked.len()).copied().unwrap_or(0) % 4;
+                let lines = match choice {
+                    0 => hunk.ours.to_vec(),
+                    1 => hunk.theirs.to_vec(),
+                    2 => [hunk.ours, hunk.theirs].concat(),
+                    _ => Vec::new(),
+                };
+                out.extend_from_slice(&lines);
+                picked.push(lines);
+                state = 1;
+            }
+            1 if marker(b'|') => state = 2,
+            2 if marker(b'=') => state = 3,
+            3 if marker(b'>') => state = 0,
+            0 => out.extend_from_slice(line),
+            _ => {}
+        }
+    }
+    (out, picked)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// What is learned from a committed file is what took each conflict's place, never
+    /// lines read at another place; where no line repeats, every conflict is learned.
+    #[test]
+    fn learning_reads_what_took_each_place(
+        (base, ours, theirs) in distinct_files(),
+        choices in vec(any::<u8>(), 0..8),
+    ) {
+        let plain = Resolution::of_merge(&merge(&base, &ours, &theirs).unwrap());
+        let (file, picked) = committed(&plain, &choices);
+        let learned = plain.learn(&file);
+        prop_assert_eq!(learned.len(), plain.conflicts());
+        for (learned, (hunk, picked)) in learned.iter().zip(plain.hunks().zip(&picked)) {
+            prop_assert_eq!(&learned.base[..], hunk.base);
+            prop_assert_eq!(&learned.ours[..], hunk.ours);
+            prop_assert_eq!(&learned.theirs[..], hunk.theirs);
+            prop_assert_eq!(&learned.resolution, picked);
+        }
+    }
+
+    /// Wherever lines repeat, a learned resolution is still lines of the committed file,
+    /// and is learned only for a conflict of the resolution.
+    #[test]
+    fn learning_reads_lines_of_the_committed_file(
+        (base, ours, theirs) in three_files(),
+        choices in vec(any::<u8>(), 0..8),
+    ) {
+        let plain = Resolution::of_merge(&merge(&base, &ours, &theirs).unwrap());
+        let (file, _) = committed(&plain, &choices);
+        let learned = plain.learn(&file);
+        prop_assert!(learned.len() <= plain.conflicts());
+        for learned in &learned {
+            prop_assert!(file.windows(learned.resolution.len().max(1)).any(|w| w == &learned.resolution[..]) || learned.resolution.is_empty());
+            prop_assert!(plain.hunks().any(|h| h.base == &learned.base[..] && h.ours == &learned.ours[..] && h.theirs == &learned.theirs[..]));
+        }
+    }
+}
