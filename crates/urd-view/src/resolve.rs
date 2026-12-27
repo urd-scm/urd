@@ -246,6 +246,16 @@ impl<'a, A: RepoApi> Resolver<'a, A> {
         }
     }
 
+    /// A resolver of the revisions of the repository behind `api`, whose head is `head`
+    /// rather than what `api` says of the workspace `default`: for a working copy whose
+    /// head another keeps, as the daemon keeps that of a virtual working copy.
+    pub fn with_head(api: &'a A, head: Option<ChangesetId>) -> Self {
+        Self {
+            api,
+            head: Head::Read(head),
+        }
+    }
+
     /// The head of the workspace `default`: `None` in a repository without history.
     ///
     /// # Errors
