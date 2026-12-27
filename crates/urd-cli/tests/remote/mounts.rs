@@ -4,7 +4,8 @@
 //! an earlier one; the commands that don't work in one yet refuse; a region the user doesn't
 //! read is left out; a crash of the daemon leaves a dead mount that its next start mounts
 //! again with its changes; one that is not mounted refuses, rather than leave the commands
-//! to a working copy around it; an unmount leaves nothing mounted, and the folder empty;
+//! to a working copy around it, and a command run as its daemon starts waits until it
+//! mounted it again; an unmount leaves nothing mounted, and the folder empty;
 //! and the daemon fetches with the token its user keeps now, so that a logout ends its
 //! access, a token an older daemon kept in a record serving only until the user's own is
 //! seen.
@@ -154,12 +155,17 @@ where
 /// A daemon in the test's process that mounts, its folder `dir`, whose working copies fetch
 /// with the tokens the person of `vars` keeps, as `urd node` run by them does.
 pub(crate) async fn mounting(env: &RealEnv, dir: &Path, vars: &Vars) -> Daemon {
+    Daemon::start_with(env, dir, mount_options(vars)).await
+}
+
+/// The options of a daemon that mounts, whose working copies fetch with the tokens the
+/// person of `vars` keeps.
+pub(crate) fn mount_options(vars: &Vars) -> NodeOptions {
     let config = Path::new(&vars["URD_CONFIG"]);
     let tokens = config.parent().unwrap().join(urd_auth::kept::TOKENS_FILE);
-    let options = NodeOptions::default()
+    NodeOptions::default()
         .with_mounts(true)
-        .with_tokens_file(tokens);
-    Daemon::start_with(env, dir, options).await
+        .with_tokens_file(tokens)
 }
 
 /// Runs `work` on a thread that may block, as a look through the kernel at a mount does:
@@ -775,6 +781,39 @@ fn a_virtual_working_copy_that_is_not_mounted_refuses_and_leaves_the_working_cop
         assert_eq!(unmounted["workspace"], id.as_str(), "{unmounted}");
         // Forgotten, it leaves the folder empty, as an unmount does.
         assert_eq!(names_in(&v).await, Vec::<String>::new());
+        daemon.stop().await;
+    });
+}
+
+#[test]
+fn a_command_as_the_daemon_starts_waits_until_it_mounted_the_working_copy_again() {
+    on_mounts("remount", |env, root, server| async move {
+        let vars = person(&root.join("home"), false);
+        published(&env, &root.join("a"), &vars, &server, 3).await;
+        let node = root.join("node");
+        let daemon = mounting(&env, &node, &vars).await;
+        let vars = with(&vars, &[("URD_NODE_DIR", &node)]);
+        ok(&env, &root, &vars, &["clone", &server.url(), "v"]).await;
+        let v = root.join("v");
+        let at = v.clone();
+        blocking(move || fs::write(at.join("dir1").join("file1.txt"), b"changed\n").unwrap()).await;
+        let before = doc(&ok(&env, &v, &vars, &["status", "--json"]).await);
+        assert_eq!(before["changes"].as_array().unwrap().len(), 1, "{before}");
+        daemon.stop().await;
+        assert!(!is_mounted(&v));
+
+        // A daemon that mounts what it keeps only once a call waits for it: the command
+        // finds the folder not mounted, its marker there, asks the daemon, which mounts it
+        // meanwhile, and reads the mount's own file once it answers.
+        let options = mount_options(&vars).with_mounts_after_a_call(true);
+        let daemon = Daemon::start_with(&env, &node, options).await;
+        assert!(!is_mounted(&v), "mounted before a call waited for it");
+        let after = doc(&ok(&env, &v, &vars, &["status", "--json"]).await);
+        assert_eq!(changes(&after), changes(&before), "{after}");
+        assert!(is_mounted(&v));
+
+        ok(&env, &root, &vars, &["unmount", "v", "--discard"]).await;
+        assert!(!is_mounted(&v));
         daemon.stop().await;
     });
 }
