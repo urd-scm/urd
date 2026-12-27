@@ -114,7 +114,7 @@ fn small_files_and_files_without_a_backing_file_are_the_daemon_s() {
         pt.opened(7, 3, false, Some(&small.0), None),
         Decision::Plain
     );
-    assert!(asked(&fake).is_empty());
+    assert_eq!(asked(&fake), Vec::<String>::new());
 }
 
 #[test]
@@ -310,6 +310,6 @@ fn a_file_that_does_not_open_is_the_daemon_s() {
         pt.opened(5, 1, false, Some(&gone), Some(4000)),
         Decision::Plain
     );
-    assert!(asked(&fake).is_empty());
+    assert_eq!(asked(&fake), Vec::<String>::new());
     assert!(pt.is_on());
 }

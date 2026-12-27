@@ -473,7 +473,9 @@ async fn dispatch_remote<E: Env>(
         Command::Sync => reply(commands::sync::run(context, err).await),
         Command::Unmount(args) => reply(commands::unmount::run(&args, context).await),
         Command::Redirect(args) => match args.command {
-            RedirectCommand::Add { path } => reply(commands::redirect::add(&path, context).await),
+            RedirectCommand::Add { path, kind } => {
+                reply(commands::redirect::add(&path, kind.as_deref(), context).await)
+            }
             RedirectCommand::Remove { path, discard } => {
                 reply(commands::redirect::remove(&path, discard, context).await)
             }

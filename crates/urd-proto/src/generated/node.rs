@@ -757,6 +757,37 @@ pub struct Workspace {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub backend: ::buffa::alloc::string::String,
+    /// Who made its mount: `helper` (Urd's privileged helper), `fusermount3`, `root`, or
+    /// `sudo`; empty while it is not mounted.
+    ///
+    /// Field 14: `mounted_by`
+    #[serde(
+        rename = "mountedBy",
+        alias = "mounted_by",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub mounted_by: ::buffa::alloc::string::String,
+    /// Whether the reads of its large files are passed through to the files of the caches,
+    /// which the kernel reads itself (a FUSE mount the helper made).
+    ///
+    /// Field 15: `passthrough`
+    #[serde(
+        rename = "passthrough",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub passthrough: bool,
+    /// Whether root may enter its mount, as a rootful container runtime needs.
+    ///
+    /// Field 16: `allow_root`
+    #[serde(
+        rename = "allowRoot",
+        alias = "allow_root",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub allow_root: bool,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -777,6 +808,9 @@ impl ::core::fmt::Debug for Workspace {
             .field("next_try", &self.next_try)
             .field("redirections", &self.redirections)
             .field("backend", &self.backend)
+            .field("mounted_by", &self.mounted_by)
+            .field("passthrough", &self.passthrough)
+            .field("allow_root", &self.allow_root)
             .finish()
     }
 }
@@ -851,6 +885,15 @@ impl ::buffa::Message for Workspace {
         if !self.backend.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.backend) as u64;
         }
+        if !self.mounted_by.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.mounted_by) as u64;
+        }
+        if self.passthrough {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
+        if self.allow_root {
+            size += 2u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -904,6 +947,15 @@ impl ::buffa::Message for Workspace {
         }
         if !self.backend.is_empty() {
             ::buffa::types::put_string_field(13u32, &self.backend, buf);
+        }
+        if !self.mounted_by.is_empty() {
+            ::buffa::types::put_string_field(14u32, &self.mounted_by, buf);
+        }
+        if self.passthrough {
+            ::buffa::types::put_bool_field(15u32, self.passthrough, buf);
+        }
+        if self.allow_root {
+            ::buffa::types::put_bool_field(16u32, self.allow_root, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1018,6 +1070,27 @@ impl ::buffa::Message for Workspace {
                 )?;
                 ::buffa::types::merge_string(&mut self.backend, buf)?;
             }
+            14u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.mounted_by, buf)?;
+            }
+            15u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.passthrough = ::buffa::types::decode_bool(buf)?;
+            }
+            16u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.allow_root = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1039,6 +1112,9 @@ impl ::buffa::Message for Workspace {
         self.next_try = 0u64;
         self.redirections.clear();
         self.backend.clear();
+        self.mounted_by.clear();
+        self.passthrough = false;
+        self.allow_root = false;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -1097,6 +1173,26 @@ pub struct Redirection {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub folder: ::buffa::alloc::string::String,
+    /// How the mount shows it: `link` (or empty), or `bind`, an empty folder on which Urd's
+    /// privileged helper binds the folder.
+    ///
+    /// Field 3: `kind`
+    #[serde(
+        rename = "kind",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub kind: ::buffa::alloc::string::String,
+    /// Whether the working copy holds files at the path, which the redirection hides: they
+    /// stay in the working copy, and come back when the path is no longer redirected.
+    ///
+    /// Field 4: `shadows`
+    #[serde(
+        rename = "shadows",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub shadows: bool,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -1106,6 +1202,8 @@ impl ::core::fmt::Debug for Redirection {
         f.debug_struct("Redirection")
             .field("path", &self.path)
             .field("folder", &self.folder)
+            .field("kind", &self.kind)
+            .field("shadows", &self.shadows)
             .finish()
     }
 }
@@ -1142,6 +1240,12 @@ impl ::buffa::Message for Redirection {
         if !self.folder.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.folder) as u64;
         }
+        if !self.kind.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.kind) as u64;
+        }
+        if self.shadows {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -1157,6 +1261,12 @@ impl ::buffa::Message for Redirection {
         }
         if !self.folder.is_empty() {
             ::buffa::types::put_string_field(2u32, &self.folder, buf);
+        }
+        if !self.kind.is_empty() {
+            ::buffa::types::put_string_field(3u32, &self.kind, buf);
+        }
+        if self.shadows {
+            ::buffa::types::put_bool_field(4u32, self.shadows, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1185,6 +1295,20 @@ impl ::buffa::Message for Redirection {
                 )?;
                 ::buffa::types::merge_string(&mut self.folder, buf)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.kind, buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.shadows = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1195,6 +1319,8 @@ impl ::buffa::Message for Redirection {
     fn clear(&mut self) {
         self.path.clear();
         self.folder.clear();
+        self.kind.clear();
+        self.shadows = false;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -1313,6 +1439,18 @@ pub struct MountRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub backend: ::buffa::alloc::string::String,
+    /// Whether root may enter the mount, as a rootful container runtime that bind-mounts it
+    /// needs: FUSE only, mounted by Urd's privileged helper if its administrator allows it.
+    /// Every other user's request is refused.
+    ///
+    /// Field 11: `allow_root`
+    #[serde(
+        rename = "allowRoot",
+        alias = "allow_root",
+        with = "::buffa::json_helpers::proto_bool",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_false"
+    )]
+    pub allow_root: bool,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -1329,6 +1467,7 @@ impl ::core::fmt::Debug for MountRequest {
             .field("regions", &self.regions)
             .field("version", &self.version)
             .field("backend", &self.backend)
+            .field("allow_root", &self.allow_root)
             .finish()
     }
 }
@@ -1386,6 +1525,9 @@ impl ::buffa::Message for MountRequest {
         if !self.backend.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.backend) as u64;
         }
+        if self.allow_root {
+            size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -1422,6 +1564,9 @@ impl ::buffa::Message for MountRequest {
         }
         if !self.backend.is_empty() {
             ::buffa::types::put_string_field(10u32, &self.backend, buf);
+        }
+        if self.allow_root {
+            ::buffa::types::put_bool_field(11u32, self.allow_root, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1507,6 +1652,13 @@ impl ::buffa::Message for MountRequest {
                 )?;
                 ::buffa::types::merge_string(&mut self.backend, buf)?;
             }
+            11u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.allow_root = ::buffa::types::decode_bool(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1524,6 +1676,7 @@ impl ::buffa::Message for MountRequest {
         self.regions.clear();
         self.version = 0u64;
         self.backend.clear();
+        self.allow_root = false;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -5628,6 +5781,16 @@ pub struct RedirectRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub path: ::buffa::alloc::string::String,
+    /// How the mount shows it: `link` (or empty), or `bind`, through Urd's privileged
+    /// helper (a link, with a warning, where there is none).
+    ///
+    /// Field 3: `kind`
+    #[serde(
+        rename = "kind",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub kind: ::buffa::alloc::string::String,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -5637,6 +5800,7 @@ impl ::core::fmt::Debug for RedirectRequest {
         f.debug_struct("RedirectRequest")
             .field("workspace", &self.workspace)
             .field("path", &self.path)
+            .field("kind", &self.kind)
             .finish()
     }
 }
@@ -5673,6 +5837,9 @@ impl ::buffa::Message for RedirectRequest {
         if !self.path.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
         }
+        if !self.kind.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.kind) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -5688,6 +5855,9 @@ impl ::buffa::Message for RedirectRequest {
         }
         if !self.path.is_empty() {
             ::buffa::types::put_string_field(2u32, &self.path, buf);
+        }
+        if !self.kind.is_empty() {
+            ::buffa::types::put_string_field(3u32, &self.kind, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -5716,6 +5886,13 @@ impl ::buffa::Message for RedirectRequest {
                 )?;
                 ::buffa::types::merge_string(&mut self.path, buf)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.kind, buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -5726,6 +5903,7 @@ impl ::buffa::Message for RedirectRequest {
     fn clear(&mut self) {
         self.workspace.clear();
         self.path.clear();
+        self.kind.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -5795,6 +5973,16 @@ pub struct RedirectResponse {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_unset_message_field"
     )]
     pub workspace: ::buffa::MessageField<Workspace, ::buffa::Inline<Workspace>>,
+    /// What the daemon did otherwise than asked, for a person: a bind made a link, as no
+    /// privileged helper answers.
+    ///
+    /// Field 5: `warning`
+    #[serde(
+        rename = "warning",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub warning: ::buffa::alloc::string::String,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -5806,6 +5994,7 @@ impl ::core::fmt::Debug for RedirectResponse {
             .field("kept", &self.kept)
             .field("refused", &self.refused)
             .field("workspace", &self.workspace)
+            .field("warning", &self.warning)
             .finish()
     }
 }
@@ -5863,6 +6052,9 @@ impl ::buffa::Message for RedirectResponse {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if !self.warning.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.warning) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -5899,6 +6091,9 @@ impl ::buffa::Message for RedirectResponse {
                 buf,
             );
             self.workspace.write_to(__cache, buf);
+        }
+        if !self.warning.is_empty() {
+            ::buffa::types::put_string_field(5u32, &self.warning, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -5953,6 +6148,13 @@ impl ::buffa::Message for RedirectResponse {
                     ctx,
                 )?;
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.warning, buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -5965,6 +6167,7 @@ impl ::buffa::Message for RedirectResponse {
         self.kept = false;
         self.refused = ::buffa::MessageField::none();
         self.workspace = ::buffa::MessageField::none();
+        self.warning.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -6491,6 +6694,20 @@ pub mod __buffa {
             ///
             /// Field 13: `backend`
             pub backend: &'a str,
+            /// Who made its mount: `helper` (Urd's privileged helper), `fusermount3`, `root`, or
+            /// `sudo`; empty while it is not mounted.
+            ///
+            /// Field 14: `mounted_by`
+            pub mounted_by: &'a str,
+            /// Whether the reads of its large files are passed through to the files of the caches,
+            /// which the kernel reads itself (a FUSE mount the helper made).
+            ///
+            /// Field 15: `passthrough`
+            pub passthrough: bool,
+            /// Whether root may enter its mount, as a rootful container runtime needs.
+            ///
+            /// Field 16: `allow_root`
+            pub allow_root: bool,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for WorkspaceView<'a> {
@@ -6606,6 +6823,27 @@ pub mod __buffa {
                         )?;
                         view.backend = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    14u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.mounted_by = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    15u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.passthrough = ::buffa::types::decode_bool(&mut cur)?;
+                    }
+                    16u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.allow_root = ::buffa::types::decode_bool(&mut cur)?;
+                    }
                     9u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -6677,6 +6915,9 @@ pub mod __buffa {
                         .map(|v| v.to_owned_from_source(__buffa_src))
                         .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
                     backend: self.backend.to_string(),
+                    mounted_by: self.mounted_by.to_string(),
+                    passthrough: self.passthrough,
+                    allow_root: self.allow_root,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -6748,6 +6989,18 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::string_encoded_len(&self.backend) as u64;
                 }
+                if !self.mounted_by.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.mounted_by)
+                                as u64;
+                }
+                if self.passthrough {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
+                if self.allow_root {
+                    size += 2u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -6802,6 +7055,15 @@ pub mod __buffa {
                 }
                 if !self.backend.is_empty() {
                     ::buffa::types::put_string_field(13u32, &self.backend, buf);
+                }
+                if !self.mounted_by.is_empty() {
+                    ::buffa::types::put_string_field(14u32, &self.mounted_by, buf);
+                }
+                if self.passthrough {
+                    ::buffa::types::put_bool_field(15u32, self.passthrough, buf);
+                }
+                if self.allow_root {
+                    ::buffa::types::put_bool_field(16u32, self.allow_root, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -6878,6 +7140,15 @@ pub mod __buffa {
                 }
                 if !::buffa::json_helpers::skip_if::is_empty_str(self.backend) {
                     __map.serialize_entry("backend", self.backend)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.mounted_by) {
+                    __map.serialize_entry("mountedBy", self.mounted_by)?;
+                }
+                if self.passthrough {
+                    __map.serialize_entry("passthrough", &self.passthrough)?;
+                }
+                if self.allow_root {
+                    __map.serialize_entry("allowRoot", &self.allow_root)?;
                 }
                 __map.end()
             }
@@ -7071,6 +7342,29 @@ pub mod __buffa {
             pub fn backend(&self) -> &'_ str {
                 self.0.reborrow().backend
             }
+            /// Who made its mount: `helper` (Urd's privileged helper), `fusermount3`, `root`, or
+            /// `sudo`; empty while it is not mounted.
+            ///
+            /// Field 14: `mounted_by`
+            #[must_use]
+            pub fn mounted_by(&self) -> &'_ str {
+                self.0.reborrow().mounted_by
+            }
+            /// Whether the reads of its large files are passed through to the files of the caches,
+            /// which the kernel reads itself (a FUSE mount the helper made).
+            ///
+            /// Field 15: `passthrough`
+            #[must_use]
+            pub fn passthrough(&self) -> bool {
+                self.0.reborrow().passthrough
+            }
+            /// Whether root may enter its mount, as a rootful container runtime needs.
+            ///
+            /// Field 16: `allow_root`
+            #[must_use]
+            pub fn allow_root(&self) -> bool {
+                self.0.reborrow().allow_root
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<WorkspaceView<'static>>>
         for WorkspaceOwnedView {
@@ -7116,6 +7410,16 @@ pub mod __buffa {
             ///
             /// Field 2: `folder`
             pub folder: &'a str,
+            /// How the mount shows it: `link` (or empty), or `bind`, an empty folder on which Urd's
+            /// privileged helper binds the folder.
+            ///
+            /// Field 3: `kind`
+            pub kind: &'a str,
+            /// Whether the working copy holds files at the path, which the redirection hides: they
+            /// stay in the working copy, and come back when the path is no longer redirected.
+            ///
+            /// Field 4: `shadows`
+            pub shadows: bool,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for RedirectionView<'a> {
@@ -7168,6 +7472,20 @@ pub mod __buffa {
                         )?;
                         view.folder = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.kind = ::buffa::types::borrow_str(&mut cur)?;
+                    }
+                    4u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.shadows = ::buffa::types::decode_bool(&mut cur)?;
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -7199,6 +7517,8 @@ pub mod __buffa {
                 ::core::result::Result::Ok(super::super::Redirection {
                     path: self.path.to_string(),
                     folder: self.folder.to_string(),
+                    kind: self.kind.to_string(),
+                    shadows: self.shadows,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -7221,6 +7541,12 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::string_encoded_len(&self.folder) as u64;
                 }
+                if !self.kind.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.kind) as u64;
+                }
+                if self.shadows {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -7237,6 +7563,12 @@ pub mod __buffa {
                 }
                 if !self.folder.is_empty() {
                     ::buffa::types::put_string_field(2u32, &self.folder, buf);
+                }
+                if !self.kind.is_empty() {
+                    ::buffa::types::put_string_field(3u32, &self.kind, buf);
+                }
+                if self.shadows {
+                    ::buffa::types::put_bool_field(4u32, self.shadows, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -7264,6 +7596,12 @@ pub mod __buffa {
                 }
                 if !::buffa::json_helpers::skip_if::is_empty_str(self.folder) {
                     __map.serialize_entry("folder", self.folder)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.kind) {
+                    __map.serialize_entry("kind", self.kind)?;
+                }
+                if self.shadows {
+                    __map.serialize_entry("shadows", &self.shadows)?;
                 }
                 __map.end()
             }
@@ -7374,6 +7712,22 @@ pub mod __buffa {
             pub fn folder(&self) -> &'_ str {
                 self.0.reborrow().folder
             }
+            /// How the mount shows it: `link` (or empty), or `bind`, an empty folder on which Urd's
+            /// privileged helper binds the folder.
+            ///
+            /// Field 3: `kind`
+            #[must_use]
+            pub fn kind(&self) -> &'_ str {
+                self.0.reborrow().kind
+            }
+            /// Whether the working copy holds files at the path, which the redirection hides: they
+            /// stay in the working copy, and come back when the path is no longer redirected.
+            ///
+            /// Field 4: `shadows`
+            #[must_use]
+            pub fn shadows(&self) -> bool {
+                self.0.reborrow().shadows
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<RedirectionView<'static>>>
         for RedirectionOwnedView {
@@ -7443,6 +7797,12 @@ pub mod __buffa {
             ///
             /// Field 10: `backend`
             pub backend: &'a str,
+            /// Whether root may enter the mount, as a rootful container runtime that bind-mounts it
+            /// needs: FUSE only, mounted by Urd's privileged helper if its administrator allows it.
+            /// Every other user's request is refused.
+            ///
+            /// Field 11: `allow_root`
+            pub allow_root: bool,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for MountRequestView<'a> {
@@ -7530,6 +7890,13 @@ pub mod __buffa {
                         )?;
                         view.backend = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    11u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::Varint,
+                        )?;
+                        view.allow_root = ::buffa::types::decode_bool(&mut cur)?;
+                    }
                     7u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -7590,6 +7957,7 @@ pub mod __buffa {
                     regions: self.regions.iter().map(|s| s.to_string()).collect(),
                     version: self.version,
                     backend: self.backend.to_string(),
+                    allow_root: self.allow_root,
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -7641,6 +8009,9 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::string_encoded_len(&self.backend) as u64;
                 }
+                if self.allow_root {
+                    size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -7678,6 +8049,9 @@ pub mod __buffa {
                 }
                 if !self.backend.is_empty() {
                     ::buffa::types::put_string_field(10u32, &self.backend, buf);
+                }
+                if self.allow_root {
+                    ::buffa::types::put_bool_field(11u32, self.allow_root, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -7738,6 +8112,9 @@ pub mod __buffa {
                 }
                 if !::buffa::json_helpers::skip_if::is_empty_str(self.backend) {
                     __map.serialize_entry("backend", self.backend)?;
+                }
+                if self.allow_root {
+                    __map.serialize_entry("allowRoot", &self.allow_root)?;
                 }
                 __map.end()
             }
@@ -7894,6 +8271,15 @@ pub mod __buffa {
             #[must_use]
             pub fn backend(&self) -> &'_ str {
                 self.0.reborrow().backend
+            }
+            /// Whether root may enter the mount, as a rootful container runtime that bind-mounts it
+            /// needs: FUSE only, mounted by Urd's privileged helper if its administrator allows it.
+            /// Every other user's request is refused.
+            ///
+            /// Field 11: `allow_root`
+            #[must_use]
+            pub fn allow_root(&self) -> bool {
+                self.0.reborrow().allow_root
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<MountRequestView<'static>>>
@@ -15528,6 +15914,11 @@ pub mod __buffa {
             ///
             /// Field 2: `path`
             pub path: &'a str,
+            /// How the mount shows it: `link` (or empty), or `bind`, through Urd's privileged
+            /// helper (a link, with a warning, where there is none).
+            ///
+            /// Field 3: `kind`
+            pub kind: &'a str,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for RedirectRequestView<'a> {
@@ -15580,6 +15971,13 @@ pub mod __buffa {
                         )?;
                         view.path = ::buffa::types::borrow_str(&mut cur)?;
                     }
+                    3u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.kind = ::buffa::types::borrow_str(&mut cur)?;
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -15611,6 +16009,7 @@ pub mod __buffa {
                 ::core::result::Result::Ok(super::super::RedirectRequest {
                     workspace: self.workspace.to_string(),
                     path: self.path.to_string(),
+                    kind: self.kind.to_string(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -15633,6 +16032,9 @@ pub mod __buffa {
                 if !self.path.is_empty() {
                     size += 1u64 + ::buffa::types::string_encoded_len(&self.path) as u64;
                 }
+                if !self.kind.is_empty() {
+                    size += 1u64 + ::buffa::types::string_encoded_len(&self.kind) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -15649,6 +16051,9 @@ pub mod __buffa {
                 }
                 if !self.path.is_empty() {
                     ::buffa::types::put_string_field(2u32, &self.path, buf);
+                }
+                if !self.kind.is_empty() {
+                    ::buffa::types::put_string_field(3u32, &self.kind, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -15676,6 +16081,9 @@ pub mod __buffa {
                 }
                 if !::buffa::json_helpers::skip_if::is_empty_str(self.path) {
                     __map.serialize_entry("path", self.path)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.kind) {
+                    __map.serialize_entry("kind", self.kind)?;
                 }
                 __map.end()
             }
@@ -15786,6 +16194,14 @@ pub mod __buffa {
             pub fn path(&self) -> &'_ str {
                 self.0.reborrow().path
             }
+            /// How the mount shows it: `link` (or empty), or `bind`, through Urd's privileged
+            /// helper (a link, with a warning, where there is none).
+            ///
+            /// Field 3: `kind`
+            #[must_use]
+            pub fn kind(&self) -> &'_ str {
+                self.0.reborrow().kind
+            }
         }
         impl ::core::convert::From<::buffa::OwnedView<RedirectRequestView<'static>>>
         for RedirectRequestOwnedView {
@@ -15841,6 +16257,11 @@ pub mod __buffa {
             pub workspace: ::buffa::MessageFieldView<
                 super::super::__buffa::view::WorkspaceView<'a>,
             >,
+            /// What the daemon did otherwise than asked, for a person: a bind made a link, as no
+            /// privileged helper answers.
+            ///
+            /// Field 5: `warning`
+            pub warning: &'a str,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for RedirectResponseView<'a> {
@@ -15961,6 +16382,13 @@ pub mod __buffa {
                             }
                         }
                     }
+                    5u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.warning = ::buffa::types::borrow_str(&mut cur)?;
+                    }
                     _ => {
                         ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                         let span_len = before_tag.len() - cur.len();
@@ -16018,6 +16446,7 @@ pub mod __buffa {
                         }
                         None => ::buffa::MessageField::none(),
                     },
+                    warning: self.warning.to_string(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -16059,6 +16488,11 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if !self.warning.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.warning) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -16096,6 +16530,9 @@ pub mod __buffa {
                         buf,
                     );
                     self.workspace.write_to(__cache, buf);
+                }
+                if !self.warning.is_empty() {
+                    ::buffa::types::put_string_field(5u32, &self.warning, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -16139,6 +16576,9 @@ pub mod __buffa {
                     {
                         __map.serialize_entry("workspace", __v)?;
                     }
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.warning) {
+                    __map.serialize_entry("warning", self.warning)?;
                 }
                 __map.end()
             }
@@ -16274,6 +16714,14 @@ pub mod __buffa {
                 super::super::__buffa::view::WorkspaceView<'_>,
             > {
                 &self.0.reborrow().workspace
+            }
+            /// What the daemon did otherwise than asked, for a person: a bind made a link, as no
+            /// privileged helper answers.
+            ///
+            /// Field 5: `warning`
+            #[must_use]
+            pub fn warning(&self) -> &'_ str {
+                self.0.reborrow().warning
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<RedirectResponseView<'static>>>

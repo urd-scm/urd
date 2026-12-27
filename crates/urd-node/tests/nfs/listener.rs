@@ -36,9 +36,9 @@ fn the_listener_outlives_every_request_until_the_unmount() {
     let served = rt.block_on(place.serve(&top, ServeOptions::default()));
     let port = served.port();
     if helper {
-        assert_eq!(served.mounted_by(), MountedBy::Helper);
+        assert_eq!(served.mounted_by(), Some(MountedBy::Helper));
     } else {
-        assert_ne!(served.mounted_by(), MountedBy::Helper);
+        assert_ne!(served.mounted_by(), Some(MountedBy::Helper));
     }
     for round in 0..200 {
         let path = top.join(format!("f{round}"));

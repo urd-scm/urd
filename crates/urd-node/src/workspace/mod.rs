@@ -99,8 +99,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use connectrpc::ConnectError;
@@ -130,7 +130,8 @@ use crate::Shared;
 use crate::backend::{Notifier, Served};
 use crate::commands::Allowed;
 use crate::gate::split_url;
-use crate::mount::{Redirections, ServeOptions, URD_DIR_NAME};
+use crate::helper::HelperLink;
+use crate::mount::{HelperUse, Redirections, ServeOptions, URD_DIR_NAME};
 use crate::nfs::NfsRecord;
 use crate::place::{REDIRECTIONS_TRASH, remove_tree};
 use commit::{Followed, Prepared};
@@ -201,9 +202,17 @@ struct Record {
     /// paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     redirections: Vec<String>,
+    /// The paths of `redirections` asked as binds, which the privileged helper binds into
+    /// its mount (links where it can't), in the order of the paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    binds: Vec<String>,
     /// How it is served over NFS, if it is: else by FUSE.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nfs: Option<NfsRecord>,
+    /// Whether root may enter its mount, as a rootful container runtime needs (through the
+    /// privileged helper only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_root: bool,
 }
 
 /// Where a working copy is going, written in its record before it goes, durably: a commit
@@ -355,6 +364,29 @@ pub(crate) struct Workspaces<E: Env> {
     tokens: Arc<UserTokens<E>>,
     /// The resolutions learned, by the key of their folder, opened once.
     resolutions: std::sync::Mutex<BTreeMap<String, Arc<ResolutionStore<E>>>>,
+    /// How the working copies are mounted.
+    settings: MountSettings,
+    /// The connection to the privileged helper the mounts share, once one was made: made
+    /// again for the next mount once it ended.
+    helper: std::sync::Mutex<Option<Arc<HelperLink>>>,
+}
+
+/// How a daemon mounts its working copies.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MountSettings {
+    /// Whether through the privileged helper, when one answers.
+    pub(crate) helper: bool,
+    /// The size from which opens to read are passed through: the default if `None`.
+    pub(crate) passthrough_min: Option<u64>,
+}
+
+impl Default for MountSettings {
+    fn default() -> Self {
+        Self {
+            helper: true,
+            passthrough_min: None,
+        }
+    }
 }
 
 /// What a failure of the disk is, as a call's error.
@@ -374,7 +406,29 @@ impl<E: Env> Workspaces<E> {
             waited: tokio::sync::Notify::new(),
             tokens: Arc::new(tokens),
             resolutions: std::sync::Mutex::new(BTreeMap::new()),
+            settings: MountSettings::default(),
+            helper: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The same, mounting as `settings` say.
+    pub(crate) fn mounting_with(mut self, settings: MountSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// The connection to the helper for a new mount: the one the mounts share while it is
+    /// open, else a new one, if the helper answers (and the daemon uses it).
+    fn helper_link(&self) -> Option<Arc<HelperLink>> {
+        if !self.settings.helper {
+            return None;
+        }
+        let mut held = self.helper.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(link) = held.as_ref().filter(|link| link.is_open()) {
+            return Some(Arc::clone(link));
+        }
+        *held = HelperLink::connect();
+        held.clone()
     }
 
     /// The same, mounting those kept at the daemon's start only once a call waits for them
@@ -540,7 +594,11 @@ impl<E: Env> Workspaces<E> {
             match RepoPath::new(path.as_str()) {
                 Ok(path) => {
                     let at = folder.join(path.as_str());
-                    redirections.add(path, at);
+                    if record.binds.contains(&path.as_str().to_owned()) {
+                        redirections.add_bound(path, at);
+                    } else {
+                        redirections.add(path, at);
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(id = %record.id, %path, %error, "a redirected path is none");
@@ -703,11 +761,25 @@ impl<E: Env> Workspaces<E> {
         }
         let mounting = |error: io::Error| format!("mounting {}: {error}", record.top.display());
         let served = match record.nfs {
-            None => Served::Fuse(
-                crate::mount::Served::new(env, Arc::new(vfs), &record.top, options)
-                    .await
-                    .map_err(mounting)?,
-            ),
+            None => {
+                let vfs = Arc::new(vfs);
+                // A redirection hides what the working copy holds at its path, which a move
+                // of the base may have brought there: said, not hidden silently.
+                if let Some(redirections) = &options.redirections {
+                    for (path, _) in redirections.list() {
+                        let shadows = matches!(occupied(&vfs, &path).await, Ok(Some(_)));
+                        if shadows {
+                            tracing::warn!(id = %record.id, %path, "the working copy holds files under a redirected path: hidden while it is redirected, reachable again once it is not");
+                        }
+                        redirections.set_shadows(&path, shadows);
+                    }
+                }
+                Served::Fuse(
+                    crate::mount::Served::new(env, vfs, &record.top, options)
+                        .await
+                        .map_err(mounting)?,
+                )
+            }
             Some(nfs) => {
                 let started = crate::nfs::Served::start(env, Arc::new(vfs), nfs, adopt, options)
                     .await
@@ -754,6 +826,12 @@ impl<E: Env> Workspaces<E> {
             threads: None,
             held: Some(Arc::clone(&self.shared.origins.room.held)),
             redirections: Some(Arc::clone(redirections)),
+            helper: match self.helper_link() {
+                Some(link) => HelperUse::Link(link),
+                None => HelperUse::Off,
+            },
+            passthrough_min: self.settings.passthrough_min,
+            allow_root: record.allow_root,
         }
     }
 
@@ -787,6 +865,11 @@ impl<E: Env> Workspaces<E> {
                 )));
             }
         };
+        if request.allow_root && nfs.is_some() {
+            return Err(ConnectError::invalid_argument(
+                "root may enter FUSE mounts only (made by the privileged helper)",
+            ));
+        }
         let mut kept = self.kept.lock().await;
         if kept.values().any(|kept| kept.record.top == top) {
             return Err(ConnectError::already_exists(format!(
@@ -814,7 +897,9 @@ impl<E: Env> Workspaces<E> {
             version: request.version,
             pending: None,
             redirections: Vec::new(),
+            binds: Vec::new(),
             nfs,
+            allow_root: request.allow_root,
         };
         let (fs, folder, written) = (env.fs().clone(), self.folder(&id), record.clone());
         env.blocking(move || write_record(&fs, &folder, &written))
@@ -938,10 +1023,19 @@ impl<E: Env> Workspaces<E> {
                 &path,
             )));
         }
+        let bind = match request.kind.as_str() {
+            "" | "link" => false,
+            "bind" => true,
+            other => {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{other} is no kind of redirection: link or bind"
+                )));
+            }
+        };
         let redirections = holding.redirections();
         if let Some(folder) = redirections.folder(&path) {
             return Ok(pn::RedirectResponse {
-                redirection: buffa::MessageField::some(redirection(&path, &folder)),
+                redirection: buffa::MessageField::some(redirection(redirections, &path, &folder)),
                 kept: true,
                 workspace: buffa::MessageField::some(self.message(&id).await?),
                 ..Default::default()
@@ -955,15 +1049,19 @@ impl<E: Env> Workspaces<E> {
             )));
         }
         let folder = self.redirected_folder(&id).join(path.as_str());
-        redirections.add(path.clone(), folder.clone());
+        if bind {
+            redirections.add_bound(path.clone(), folder.clone());
+        } else {
+            redirections.add(path.clone(), folder.clone());
+        }
         let Holding::Mounted(held) = &holding else {
             if let Err(error) = self.keep_redirections(&id, redirections).await {
                 redirections.remove(&path);
                 return Err(error);
             }
-            tracing::info!(%id, %path, "a path of a working copy that is not mounted is redirected");
+            tracing::info!(%id, %path, bind, "a path of a working copy that is not mounted is redirected");
             return Ok(pn::RedirectResponse {
-                redirection: buffa::MessageField::some(redirection(&path, &folder)),
+                redirection: buffa::MessageField::some(redirection(redirections, &path, &folder)),
                 workspace: buffa::MessageField::some(self.message(&id).await?),
                 ..Default::default()
             });
@@ -994,11 +1092,12 @@ impl<E: Env> Workspaces<E> {
             // Made when the link is read.
             tracing::warn!(id = %held.id, folder = %folder.display(), %error, "the folder of a redirected path was not made");
         }
-        forget(held, &path).await;
-        tracing::info!(id = %held.id, %path, "a path is redirected");
+        let warning = shown(held, &path, bind).await;
+        tracing::info!(id = %held.id, %path, bind, "a path is redirected");
         Ok(pn::RedirectResponse {
-            redirection: buffa::MessageField::some(redirection(&path, &folder)),
+            redirection: buffa::MessageField::some(redirection(&held.redirections, &path, &folder)),
             workspace: buffa::MessageField::some(self.message(&held.id).await?),
+            warning,
             ..Default::default()
         })
     }
@@ -1015,6 +1114,16 @@ impl<E: Env> Workspaces<E> {
         let holding = self.holding(&id).await?;
         let path = repo_path(&request.path)?;
         let redirections = holding.redirections();
+        // A bind goes first, as the folder under it is about to show the working copy again.
+        if let Holding::Mounted(held) = &holding
+            && redirections.folder(&path).is_some()
+        {
+            held.notifier
+                .unbind_redirection(&path)
+                .await
+                .map_err(|error| ConnectError::unavailable(format!("undoing its bind: {error}")))?;
+        }
+        let bound = redirections.asked_bound(&path);
         let Some(folder) = redirections.remove(&path) else {
             return Ok(pn::UnredirectResponse {
                 refused: buffa::MessageField::some(refusal(
@@ -1026,7 +1135,11 @@ impl<E: Env> Workspaces<E> {
             });
         };
         if let Err(error) = self.keep_redirections(&id, redirections).await {
-            redirections.add(path, folder);
+            if bound {
+                redirections.add_bound(path, folder);
+            } else {
+                redirections.add(path, folder);
+            }
             return Err(error);
         }
         if let Holding::Mounted(held) = &holding {
@@ -1036,8 +1149,14 @@ impl<E: Env> Workspaces<E> {
             self.throw_away(folder.clone()).await;
         }
         tracing::info!(id = %holding.id(), %path, discarded = request.discard, "a path is no longer redirected");
+        let gone = pn::Redirection {
+            path: path.as_str().to_owned(),
+            folder: folder.to_string_lossy().into_owned(),
+            kind: if bound { "bind" } else { "link" }.to_owned(),
+            ..Default::default()
+        };
         Ok(pn::UnredirectResponse {
-            redirection: buffa::MessageField::some(redirection(&path, &folder)),
+            redirection: buffa::MessageField::some(gone),
             discarded: request.discard,
             workspace: buffa::MessageField::some(self.message(&id).await?),
             ..Default::default()
@@ -1054,6 +1173,11 @@ impl<E: Env> Workspaces<E> {
         let mut record = self.record(id).await?;
         record.redirections = redirections
             .list()
+            .into_iter()
+            .map(|(path, _)| path.as_str().to_owned())
+            .collect();
+        record.binds = redirections
+            .binds()
             .into_iter()
             .map(|(path, _)| path.as_str().to_owned())
             .collect();
@@ -1431,7 +1555,7 @@ impl<E: Env> Workspaces<E> {
         if let Some(store) = self
             .resolutions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
         {
             return Some(Arc::clone(store));
@@ -1450,7 +1574,7 @@ impl<E: Env> Workspaces<E> {
                 let mut stores = self
                     .resolutions
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .unwrap_or_else(PoisonError::into_inner);
                 Some(Arc::clone(stores.entry(key).or_insert(Arc::new(store))))
             }
             Err(error) => {
@@ -1834,10 +1958,12 @@ async fn clean<E: Env>(env: &E, top: &Path) {
         .await;
     if left {
         let at = top.to_path_buf();
-        match env
-            .blocking(move || urd_fuse::mount::unmount(&at, true))
-            .await
-        {
+        // Through the helper, if it made it; else as this user's.
+        let unmounted = move || match HelperLink::connect().map(|link| link.unmount(&at)) {
+            Some(Ok(())) => Ok(()),
+            _ => urd_fuse::mount::unmount(&at, true),
+        };
+        match env.blocking(unmounted).await {
             Ok(()) => {
                 tracing::info!(top = %top.display(), "what a daemon that died left mounted is unmounted");
             }
@@ -1870,18 +1996,32 @@ fn workspace<E: Env>(kept: &Kept<E>) -> pn::Workspace {
             .redirections
             .list()
             .iter()
-            .map(|(path, folder)| redirection(path, folder))
+            .map(|(path, folder)| redirection(&kept.redirections, path, folder))
             .collect(),
         backend: if record.nfs.is_some() { "nfs" } else { "fuse" }.to_owned(),
+        mounted_by: kept
+            .served
+            .as_ref()
+            .and_then(Served::mounted_by)
+            .map_or_else(String::new, |by| by.name().to_owned()),
+        passthrough: kept.served.as_ref().is_some_and(Served::passthrough),
+        allow_root: record.allow_root,
         ..Default::default()
     }
 }
 
-/// The message of the redirection of `path` to `folder`.
-fn redirection(path: &RepoPath, folder: &Path) -> pn::Redirection {
+/// The message of the redirection of `path` to `folder`, of `redirections`.
+fn redirection(redirections: &Redirections, path: &RepoPath, folder: &Path) -> pn::Redirection {
     pn::Redirection {
         path: path.as_str().to_owned(),
         folder: folder.to_string_lossy().into_owned(),
+        kind: if redirections.is_bound(path) {
+            "bind"
+        } else {
+            "link"
+        }
+        .to_owned(),
+        shadows: redirections.shadows(path),
         ..Default::default()
     }
 }
@@ -1900,6 +2040,26 @@ fn refusal(refusal: pn::Refusal, message: String, path: &RepoPath) -> pn::Refuse
         message,
         path: path.as_str().to_owned(),
         ..Default::default()
+    }
+}
+
+/// Shows the new redirection `path` in the mount of `held`: binds it if `bind`, else has
+/// the kernel look it up again. What to tell the user if a bind made a link.
+async fn shown<E: Env>(held: &Held<E>, path: &RepoPath, bind: bool) -> String {
+    if !bind {
+        forget(held, path).await;
+        return String::new();
+    }
+    match held.notifier.bind_redirection(path).await {
+        Ok(true) => String::new(),
+        Ok(false) => format!(
+            "{path} is a link: binds are made by Urd's privileged helper, which didn't make \
+             this mount or refused (it is tried again at each mount)"
+        ),
+        Err(error) => {
+            tracing::warn!(id = %held.id, %path, %error, "the kernel was not told of a redirection");
+            String::new()
+        }
     }
 }
 

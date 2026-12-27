@@ -48,6 +48,9 @@ urd-fuse = { path = "../urd-fuse" }
 urd-meta.workspace = true
 # Working copies served over NFS version 3 on the loopback, rather than FUSE, when asked.
 urd-nfs = { path = "../urd-nfs" }
+# The privileged helper, when one runs: FUSE mounts whose reads are passed through to the
+# files of the caches, binds of redirected folders, NFS mounts.
+urd-privhelper = { path = "../urd-privhelper" }
 # The merge by syntax trees of a move's files, in every language it builds.
 urd-syntax = { path = "../urd-syntax" }
 urd-vfs = { path = "../urd-vfs" }

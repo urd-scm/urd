@@ -81,6 +81,8 @@ mod control;
 mod flight;
 mod gate;
 #[cfg(target_os = "linux")]
+pub mod helper;
+#[cfg(target_os = "linux")]
 pub mod mount;
 #[cfg(target_os = "linux")]
 pub mod nfs;
@@ -133,6 +135,8 @@ pub struct NodeOptions {
     mounts_after_a_call: bool,
     tokens_file: Option<PathBuf>,
     token: Option<Token>,
+    helper: bool,
+    passthrough_min: Option<u64>,
 }
 
 impl Default for NodeOptions {
@@ -144,6 +148,8 @@ impl Default for NodeOptions {
             mounts_after_a_call: false,
             tokens_file: None,
             token: None,
+            helper: true,
+            passthrough_min: None,
         }
     }
 }
@@ -222,6 +228,23 @@ impl NodeOptions {
     #[must_use]
     pub fn with_token(mut self, token: Token) -> Self {
         self.token = Some(token);
+        self
+    }
+
+    /// The same options, the working copies mounted through Urd's privileged helper when
+    /// one answers if `helper` (on by default), else always as this user can, without it.
+    #[must_use]
+    pub fn with_helper(mut self, helper: bool) -> Self {
+        self.helper = helper;
+        self
+    }
+
+    /// The same options, the opens to read of files at least `min` bytes long passed
+    /// through to the files that hold their content, on the mounts the helper made:
+    /// 64 KiB by default; `u64::MAX` passes none through.
+    #[must_use]
+    pub fn with_passthrough_min(mut self, min: u64) -> Self {
+        self.passthrough_min = Some(min);
         self
     }
 }
@@ -364,7 +387,14 @@ impl<E: Env> Node<E> {
             let tokens =
                 workspace::UserTokens::new(shared.env.clone(), options.tokens_file, options.token);
             let workspaces = workspace::Workspaces::new(Arc::clone(&shared), dir, tokens);
-            Arc::new(workspaces.mounting_after_a_call(options.mounts_after_a_call))
+            Arc::new(
+                workspaces
+                    .mounting_after_a_call(options.mounts_after_a_call)
+                    .mounting_with(workspace::MountSettings {
+                        helper: options.helper,
+                        passthrough_min: options.passthrough_min,
+                    }),
+            )
         });
         #[cfg(not(target_os = "linux"))]
         let _ = (
@@ -372,6 +402,8 @@ impl<E: Env> Node<E> {
             options.mounts_after_a_call,
             options.tokens_file,
             options.token,
+            options.helper,
+            options.passthrough_min,
         );
         Ok(Self {
             dir: dir.to_path_buf(),

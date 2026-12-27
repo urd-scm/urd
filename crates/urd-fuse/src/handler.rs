@@ -51,6 +51,14 @@ pub trait Filesystem: Send + Sync + 'static {
     /// plain mount ends when it is unmounted, which ends the session).
     fn destroy(&self) {}
 
+    /// Whether the request of `ctx` is served: one refused is answered `EACCES` before its
+    /// method is called. `FORGET`, `BATCH_FORGET`, `INTERRUPT`, `RELEASE` and `RELEASEDIR` are always
+    /// served: they give back what the kernel holds. All are served by default; a mount
+    /// every user may enter (`allow_other`) narrows it to the users it serves.
+    fn admits(&self, ctx: &Context<'_>) -> bool {
+        true
+    }
+
     /// Looks `name` up in the directory `parent`. An entry answered gives the kernel a
     /// reference to the node, which FORGET gives back.
     fn lookup(&self, ctx: &Context<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {

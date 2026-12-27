@@ -40,3 +40,4 @@ mod model;
 mod redirect;
 mod sandbox;
 mod shown;
+mod speed;

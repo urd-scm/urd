@@ -45,6 +45,9 @@ pub struct Redirections {
     trash: PathBuf,
     /// The time the links show.
     made: SystemTime,
+    /// The redirected paths under which the working copy holds files, as the mount found
+    /// them: hidden by the redirection, not lost.
+    shadows: RwLock<std::collections::BTreeSet<RepoPath>>,
 }
 
 /// A redirected path, as the mount shows it.
@@ -56,6 +59,11 @@ pub(crate) struct Link {
     pub(crate) ino: u64,
     /// The folder it points at.
     pub(crate) folder: PathBuf,
+    /// Whether it was asked as a bind: the helper binds the folder on it.
+    pub(crate) bind: bool,
+    /// Whether the mount shows it as a folder, on which the helper binds (or is about to
+    /// bind) the folder: a link otherwise.
+    pub(crate) bound: bool,
 }
 
 impl Link {
@@ -84,7 +92,28 @@ impl Redirections {
             next: AtomicU64::new(FIRST_LINK_INO),
             trash: trash.to_path_buf(),
             made,
+            shadows: RwLock::default(),
         }
+    }
+
+    /// Notes that the working copy holds files at `path`, which its redirection hides, if
+    /// `shadows`.
+    pub fn set_shadows(&self, path: &RepoPath, shadows: bool) {
+        let mut set = self.shadows.write().unwrap_or_else(PoisonError::into_inner);
+        if shadows {
+            set.insert(path.clone());
+        } else {
+            set.remove(path);
+        }
+    }
+
+    /// Whether the working copy holds files at the redirected path `path`, as the mount
+    /// found them.
+    pub fn shadows(&self, path: &RepoPath) -> bool {
+        self.shadows
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(path)
     }
 
     fn read(&self) -> RwLockReadGuard<'_, BTreeMap<RepoPath, Link>> {
@@ -109,8 +138,73 @@ impl Redirections {
             return false;
         }
         let ino = self.next_ino();
-        links.insert(path.clone(), Link { path, ino, folder });
+        links.insert(
+            path.clone(),
+            Link {
+                path,
+                ino,
+                folder,
+                bind: false,
+                bound: false,
+            },
+        );
         true
+    }
+
+    /// Shows `path` as an empty folder, on which the privileged helper binds `folder` once
+    /// the mount is made (see [`unbind`](Self::unbind) for where it can't): whether it was
+    /// not shown yet.
+    pub fn add_bound(&self, path: RepoPath, folder: PathBuf) -> bool {
+        let mut links = self.write();
+        if links.contains_key(&path) {
+            return false;
+        }
+        let ino = self.next_ino();
+        links.insert(
+            path.clone(),
+            Link {
+                path,
+                ino,
+                folder,
+                bind: true,
+                bound: true,
+            },
+        );
+        true
+    }
+
+    /// Shows `path`, asked as a bind, as a link: the bind could not be made. Whether it was
+    /// shown as a folder.
+    pub fn unbind(&self, path: &RepoPath) -> bool {
+        self.write()
+            .get_mut(path)
+            .is_some_and(|link| std::mem::replace(&mut link.bound, false))
+    }
+
+    /// Shows `path`, asked as a bind, as a folder again, for a new mount to bind.
+    pub fn rebind(&self, path: &RepoPath) {
+        if let Some(link) = self.write().get_mut(path).filter(|link| link.bind) {
+            link.bound = true;
+        }
+    }
+
+    /// Whether the mount shows `path` as a folder the helper binds.
+    pub fn is_bound(&self, path: &RepoPath) -> bool {
+        self.read().get(path).is_some_and(|link| link.bound)
+    }
+
+    /// Whether `path` was asked as a bind, whether or not it could be made.
+    pub fn asked_bound(&self, path: &RepoPath) -> bool {
+        self.read().get(path).is_some_and(|link| link.bind)
+    }
+
+    /// The paths asked as binds, with their folders, in the order of the paths.
+    pub fn binds(&self) -> Vec<(RepoPath, PathBuf)> {
+        self.read()
+            .values()
+            .filter(|link| link.bind)
+            .map(|link| (link.path.clone(), link.folder.clone()))
+            .collect()
     }
 
     /// Shows `path` as the core has it again: the folder it was a link to, if it was one.

@@ -371,7 +371,12 @@ fn a_backend_is_fuse_or_nfs_and_for_a_virtual_working_copy_alone() {
 fn root_may_enter_a_fuse_mount_alone() {
     let err = "urd: the argument '--allow-root' cannot be used with '--materialized'\nhint: `urd help clone` tells what it accepts\n";
     assert_eq!(
-        run(&["clone", "https://host/mono", "--allow-root", "--materialized"]),
+        run(&[
+            "clone",
+            "https://host/mono",
+            "--allow-root",
+            "--materialized"
+        ]),
         failed(err)
     );
     let err = "urd: the argument '--allow-root' cannot be used with '--backend <BACKEND>'\nhint: `urd help clone` tells what it accepts\n";

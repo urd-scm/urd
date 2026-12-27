@@ -27,9 +27,8 @@ test "$(id -u)" = 0
 echo done
 "#;
 
-/// The sandboxes this machine runs: each a program and the arguments that bind the folder
-/// `{top}` at `/work` and run `sh -c` in it.
-fn sandboxes() -> Vec<(&'static str, Vec<String>)> {
+/// The sandboxes this machine runs.
+fn sandboxes() -> Vec<&'static str> {
     let mut found = Vec::new();
     let runs = |program: &str, args: &[&str]| {
         Command::new(program)
@@ -49,10 +48,10 @@ fn sandboxes() -> Vec<(&'static str, Vec<String>)> {
             "true",
         ],
     ) {
-        found.push(("bwrap", Vec::new()));
+        found.push("bwrap");
     }
     if runs("unshare", &["-r", "-m", "true"]) {
-        found.push(("unshare", Vec::new()));
+        found.push("unshare");
     }
     found
 }
@@ -72,7 +71,7 @@ fn a_build_runs_in_a_user_namespace_sandbox_with_the_working_copy_bound_in() {
         return;
     }
     let _one = one_at_a_time();
-    for (sandbox, _) in sandboxes {
+    for sandbox in sandboxes {
         let scratch = Scratch::new("sandbox");
         let kept = kept(&[
             (
@@ -105,10 +104,10 @@ fn a_build_runs_in_a_user_namespace_sandbox_with_the_working_copy_bound_in() {
                 .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
                 .arg("--bind")
                 .arg(&top)
-                .arg("/work")
+                .arg(&work)
                 .args(["--unshare-user", "--uid", "0", "--gid", "0", "--", "sh"])
                 .arg(&script)
-                .arg("/work")
+                .arg(&work)
                 .output()
                 .unwrap(),
             _ => Command::new("unshare")

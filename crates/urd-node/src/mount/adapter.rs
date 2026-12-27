@@ -40,7 +40,23 @@
 //!   and no entry may be outcome in their place.
 //! - The redirected paths are links to folders on the local disk, whatever the core holds
 //!   there (see [`super::redirect`]): listed first after `.` and `..` (and `.urd`), in the
-//!   order of their names, in place of any entry of the core of the same name.
+//!   order of their names, in place of any entry of the core of the same name. A path
+//!   redirected as a bind is an empty folder instead, read-only, on which the helper binds
+//!   the folder.
+//!
+//! # Passthrough
+//!
+//! On a mount the privileged helper made, the opens to read of large files are passed
+//! through to the files that hold their content (see [`super::passthrough`]): the kernel
+//! reads those itself, and the daemon sees no READ. Opens to write, and truncations, of a
+//! file while opens of it are passed through are refused with `ETXTBSY`.
+//!
+//! # Root in the mount
+//!
+//! A mount root may enter (`allow_root`) is one every user's process may reach: the adapter
+//! refuses each request of a user who is neither the daemon's nor root with `EACCES`, and
+//! shows no permission to the group or to others, so that the kernel refuses them too
+//! what it kept of the mount.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -65,12 +81,13 @@ use urd_fuse::request::{
     Create, Flush, Forgets, Fsync, Mkdir, Mknod, Open, Read, Release, Rename, SetAttr as FuseSet,
     TimeOrNow, Timestamp, Write,
 };
-use urd_fuse::{Connection, Context, Errno as FuseErrno, Filesystem};
+use urd_fuse::{BackingId, Connection, Context, Errno as FuseErrno, Filesystem};
 use urd_vfs::{
     Attr, DirEntry, Entry, Errno, Invalidation, Kind, OpenFlags, Opened, Overlay, ROOT,
     RenameFlags, RequestFs, SetAttr, Source, TimeSet, Vfs,
 };
 
+use super::passthrough::{Decision, Passthrough};
 use super::redirect::{self, Link, Redirections, is_link_ino};
 
 /// How long the kernel keeps the entry and the attributes of an inode that holds no
@@ -109,6 +126,10 @@ pub struct Stats {
     pub lost: AtomicU64,
     /// The notifications sent to drop what the kernel kept.
     pub invalidations: AtomicU64,
+    /// The READs the daemon served: none for an open passed through.
+    pub reads: AtomicU64,
+    /// The requests refused for their user, on a mount root may enter.
+    pub refused_users: AtomicU64,
 }
 
 /// The folders left out of a mount: for each directory, by inode number, the names of its
@@ -133,7 +154,14 @@ pub struct Adapter<E: Env, S: Source, O: Overlay<File = FileOf<E>>> {
     holds: Arc<Holds>,
     /// The paths shown as links to folders on the local disk.
     redirections: Arc<Redirections>,
+    /// The opens passed through, on a mount the helper made.
+    passthrough: Option<Arc<Passthrough>>,
+    /// Whether root may enter the mount: every other user but the daemon's is refused.
+    allow_root: bool,
 }
+
+/// The `ETXTBSY` of Linux: an open to write of a file whose opens are passed through.
+const ETXTBSY: FuseErrno = FuseErrno::from_raw(26);
 
 /// The files of the base that handles hold open, each as the path of its content in the
 /// workspace's cache, told to whom keeps them: none told if no one does.
@@ -205,7 +233,24 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
             outcome,
             holds: Arc::default(),
             redirections: Arc::new(Redirections::new(Path::new(""), outcome)),
+            passthrough: None,
+            allow_root: false,
         }
+    }
+
+    /// The adapter, passing opens through as `passthrough` decides.
+    #[must_use]
+    pub fn with_passthrough(mut self, passthrough: Option<Arc<Passthrough>>) -> Self {
+        self.passthrough = passthrough;
+        self
+    }
+
+    /// The adapter of a mount root may enter if `allow_root`: it refuses every other user
+    /// but the daemon's.
+    #[must_use]
+    pub fn allowing_root(mut self, allow_root: bool) -> Self {
+        self.allow_root = allow_root;
+        self
     }
 
     /// The adapter, showing the paths of `redirections` as links to their folders.
@@ -277,7 +322,18 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
             gid: self.gid,
             stats: Arc::clone(&self.stats),
             made: self.redirections.made(),
+            mask: self.mask(),
         }
+    }
+
+    /// Whether the link of node id `ino` is shown as a folder the helper binds.
+    fn bound(&self, ino: u64) -> bool {
+        self.redirections.by_ino(ino).is_some_and(|link| link.bound)
+    }
+
+    /// The permissions shown: none to the group or to others on a mount root may enter.
+    fn mask(&self) -> u32 {
+        if self.allow_root { !0o077 } else { !0 }
     }
 
     /// Whether `parent`'s entry `name` is a redirected path: `Ok` with its link if it is
@@ -306,7 +362,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Adapter<E, S, O> {
             atime: time,
             mtime: time,
             ctime: time,
-            mode,
+            mode: mode & self.mask(),
             nlink,
             uid: self.uid,
             gid: self.gid,
@@ -367,6 +423,8 @@ struct Tools {
     stats: Arc<Stats>,
     /// The time the links of redirected paths show.
     made: SystemTime,
+    /// The permission bits shown (see [`Adapter::mask`]).
+    mask: u32,
 }
 
 impl Tools {
@@ -378,7 +436,7 @@ impl Tools {
             atime: timestamp(attr.atime),
             mtime: timestamp(attr.mtime),
             ctime: timestamp(attr.ctime),
-            mode: libc_mode(attr.kind) | u32::from(attr.perm),
+            mode: (libc_mode(attr.kind) | u32::from(attr.perm)) & self.mask,
             nlink: attr.nlink,
             uid: self.uid,
             gid: self.gid,
@@ -402,7 +460,12 @@ impl Tools {
     /// The attributes of the link of a redirected path: the daemon's user's, as every
     /// node's.
     fn link_attr(&self, link: &Link) -> FuseAttr {
-        let size = link.target().len() as u64;
+        // A bound one is an empty folder, on which the helper binds the folder.
+        let size = if link.bound {
+            0
+        } else {
+            link.target().len() as u64
+        };
         let time = timestamp(self.made);
         FuseAttr {
             ino: link.ino,
@@ -411,8 +474,12 @@ impl Tools {
             atime: time,
             mtime: time,
             ctime: time,
-            mode: libc_mode(Kind::Symlink) | 0o777,
-            nlink: 1,
+            mode: if link.bound {
+                (libc_mode(Kind::Dir) | 0o755) & self.mask
+            } else {
+                libc_mode(Kind::Symlink) | 0o777
+            },
+            nlink: if link.bound { 2 } else { 1 },
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
@@ -426,12 +493,17 @@ impl Tools {
     /// Its attributes are kept long at the top, where it goes only when the daemon says;
     /// below, briefly, as a move of a folder above takes it away.
     fn link_entry(&self, link: &Link) -> FuseEntry {
+        // A bound one is kept: the kernel would detach a bind from an entry it dropped.
         FuseEntry {
             ino: link.ino,
             generation: 0,
             attr: self.link_attr(link),
-            entry_ttl: Duration::ZERO,
-            attr_ttl: if link.at_top() { LONG_TTL } else { SHORT_TTL },
+            entry_ttl: if link.bound { LONG_TTL } else { Duration::ZERO },
+            attr_ttl: if link.at_top() || link.bound {
+                LONG_TTL
+            } else {
+                SHORT_TTL
+            },
         }
     }
 
@@ -620,6 +692,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
     fn forget(&self, _ctx: &Context<'_>, ino: u64, nlookup: u64) {
         if !Self::is_synthetic(ino) {
             self.vfs.forget(ino, nlookup);
+            if let Some(passthrough) = &self.passthrough {
+                passthrough.forgotten(ino);
+            }
         }
     }
 
@@ -627,8 +702,19 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         for (ino, nlookup) in nodes {
             if !Self::is_synthetic(ino) {
                 self.vfs.forget(ino, nlookup);
+                if let Some(passthrough) = &self.passthrough {
+                    passthrough.forgotten(ino);
+                }
             }
         }
+    }
+
+    fn admits(&self, ctx: &Context<'_>) -> bool {
+        if !self.allow_root || ctx.uid == self.uid || ctx.uid == 0 {
+            return true;
+        }
+        self.stats.refused_users.fetch_add(1, Ordering::Relaxed);
+        false
     }
 
     fn getattr(&self, _ctx: &Context<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
@@ -676,6 +762,17 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             atime: set.atime.map(time_set),
             mtime: set.mtime.map(time_set),
         };
+        // A truncation changes the content in place: not under opens passed through.
+        let through = self
+            .passthrough
+            .as_ref()
+            .filter(|_| set.size.is_some())
+            .cloned();
+        if let Some(passthrough) = &through
+            && !passthrough.begin_write(ino)
+        {
+            return reply.error(ETXTBSY);
+        }
         let vfs = Arc::clone(&self.vfs);
         let tools = self.tools();
         let fh = set.fh;
@@ -684,17 +781,22 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
                 let attr = vfs.setattr(ino, fh, change).await;
                 (vfs, attr)
             },
-            move |(vfs, attr)| match attr {
-                Ok(attr) => reply.attr(&tools.attr(&attr), ttl(vfs.is_changed(ino))),
-                Err(error) => reply.error(errno(error)),
+            move |(vfs, attr)| {
+                if let Some(passthrough) = through {
+                    passthrough.write_ended(ino);
+                }
+                match attr {
+                    Ok(attr) => reply.attr(&tools.attr(&attr), ttl(vfs.is_changed(ino))),
+                    Err(error) => reply.error(errno(error)),
+                }
             },
         );
     }
 
     fn readlink(&self, _ctx: &Context<'_>, ino: u64, reply: ReplyData) {
         if is_link_ino(ino) {
-            let Some(link) = self.redirections.by_ino(ino) else {
-                return reply.error(FuseErrno::ENOENT);
+            let Some(link) = self.redirections.by_ino(ino).filter(|link| !link.bound) else {
+                return reply.error(FuseErrno::EINVAL);
             };
             made_again(self.env.fs(), &link);
             return reply.data(link.target());
@@ -908,15 +1010,65 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             return reply.error(FuseErrno::ELOOP);
         }
         let flags = open_flags(args.flags, false);
+        let Some(passthrough) = self.passthrough.clone() else {
+            let (vfs, holds) = (Arc::clone(&self.vfs), Arc::clone(&self.holds));
+            return self.drive(
+                async move { vfs.open(ino, flags).await },
+                move |opened| match opened {
+                    Ok(opened) => {
+                        holds.opened(&opened);
+                        reply.opened(opened.fh, fopen(&opened));
+                    }
+                    Err(error) => reply.error(errno(error)),
+                },
+            );
+        };
+        let write = flags.write || flags.truncate;
+        if write && !passthrough.begin_write(ino) {
+            return reply.error(ETXTBSY);
+        }
         let (vfs, holds) = (Arc::clone(&self.vfs), Arc::clone(&self.holds));
+        let on = passthrough.is_on();
         self.drive(
-            async move { vfs.open(ino, flags).await },
-            move |opened| match opened {
+            async move {
+                let opened = vfs.open(ino, flags).await;
+                // The size decides, for an open to read of a file with a backing file.
+                let size = match &opened {
+                    Ok(opened) if on && !write && opened.backing.is_some() => {
+                        vfs.getattr(ino).await.ok().map(|attr| attr.size)
+                    }
+                    _ => None,
+                };
+                (vfs, opened, size)
+            },
+            move |(vfs, opened, size)| match opened {
                 Ok(opened) => {
-                    holds.opened(&opened);
-                    reply.opened(opened.fh, fopen(&opened));
+                    let decision =
+                        passthrough.opened(ino, opened.fh, write, opened.backing.as_deref(), size);
+                    match decision {
+                        Decision::Plain => {
+                            holds.opened(&opened);
+                            reply.opened(opened.fh, fopen(&opened));
+                        }
+                        Decision::Through(id) => {
+                            holds.opened(&opened);
+                            reply.passthrough(opened.fh, 0, &BackingId::from_raw(id));
+                        }
+                        Decision::Busy => {
+                            reply.error(ETXTBSY);
+                            let fh = opened.fh;
+                            tokio::spawn(async move {
+                                let _ = vfs.release(ino, fh).await;
+                            });
+                        }
+                    }
                 }
-                Err(error) => reply.error(errno(error)),
+                Err(error) => {
+                    if write {
+                        passthrough.write_ended(ino);
+                    }
+                    reply.error(errno(error));
+                }
             },
         );
     }
@@ -935,6 +1087,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         if is_link_ino(ino) {
             return reply.error(FuseErrno::EBADF);
         }
+        self.stats.reads.fetch_add(1, Ordering::Relaxed);
         let vfs = Arc::clone(&self.vfs);
         let (fh, offset, size) = (args.fh, args.offset, args.size);
         self.drive(
@@ -979,6 +1132,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         let vfs = Arc::clone(&self.vfs);
         let fh = args.fh;
         self.holds.released(fh);
+        if let Some(passthrough) = &self.passthrough {
+            passthrough.released(fh);
+        }
         self.drive(async move { vfs.release(ino, fh).await }, move |done| {
             answer_empty(reply, done);
         });
@@ -998,6 +1154,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
 
     fn opendir(&self, _ctx: &Context<'_>, ino: u64, _args: &Open, reply: ReplyOpen) {
         if ino == URD_DIR_INO {
+            return reply.opened(0, 0);
+        }
+        if is_link_ino(ino) && self.bound(ino) {
             return reply.opened(0, 0);
         }
         if ino == URD_FILE_INO || is_link_ino(ino) {
@@ -1027,6 +1186,15 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             }
             return reply.ok();
         }
+        if is_link_ino(ino) && self.bound(ino) {
+            // Empty: `.` and `..`.
+            for (index, name) in [".", ".."].iter().enumerate().skip(offset(args)) {
+                if !reply.push(ino, index as u64 + 1, FileType::Directory, OsStr::new(name)) {
+                    break;
+                }
+            }
+            return reply.ok();
+        }
         if is_link_ino(ino) {
             return reply.error(FuseErrno::ENOTDIR);
         }
@@ -1051,7 +1219,12 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
                         }
                         n => {
                             let link = &links[usize::try_from(n - fixed).unwrap_or(usize::MAX)];
-                            (link.ino, FileType::Symlink, link.name())
+                            let kind = if link.bound {
+                                FileType::Directory
+                            } else {
+                                FileType::Symlink
+                            };
+                            (link.ino, kind, link.name())
                         }
                     };
                     if !reply.push(number, start + 1, kind, OsStr::from_bytes(name)) {
@@ -1101,6 +1274,10 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
     ) {
         if ino == URD_DIR_INO {
             return self.list_urd_plus(args, reply);
+        }
+        if is_link_ino(ino) && self.bound(ino) {
+            let _ = reply.ok();
+            return;
         }
         if is_link_ino(ino) {
             return reply.error(FuseErrno::ENOTDIR);
@@ -1258,6 +1435,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
         let tools = self.tools();
         let name = name.to_vec();
         let mode = args.mode;
+        let passthrough = self.passthrough.clone();
         self.drive(
             async move {
                 if redirect::the_one_in(&vfs, parent, below).await.is_some() {
@@ -1269,10 +1447,16 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             move |(vfs, outcome)| match outcome {
                 Ok((entry, opened)) => {
                     let ino = entry.attr.ino;
+                    if let Some(passthrough) = &passthrough {
+                        passthrough.created(ino, opened.fh);
+                    }
                     let fuse = tools.entry(&entry, vfs.is_changed(ino));
                     let delivery = reply.created(&fuse, opened.fh, fopen(&opened));
                     if tools.lost(delivery) {
                         // No reference, and no open file either: no RELEASE will come.
+                        if let Some(passthrough) = &passthrough {
+                            passthrough.released(opened.fh);
+                        }
                         vfs.forget(ino, 1);
                         let release = Arc::clone(&vfs);
                         tokio::spawn(async move {
@@ -1359,7 +1543,7 @@ fn left_out(hidden: &Hidden, urd: bool, dir: u64, name: &[u8], links: &[Link]) -
 }
 
 /// Makes the folder `folder` if it is missing.
-fn made<F: urd_env::Fs>(fs: &F, folder: &Path) -> io::Result<()> {
+pub(super) fn made<F: urd_env::Fs>(fs: &F, folder: &Path) -> io::Result<()> {
     match fs.metadata(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => fs.create_dir_all(folder),
         Err(error) => Err(error),
