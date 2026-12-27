@@ -1,0 +1,20 @@
+@@@ base
+program app;
+
+begin
+  writeln(10);
+end.
+@@@ ours
+program app;
+
+begin
+  writeln(20);
+end.
+@@@ theirs
+program app;
+
+begin
+  writeln(30);
+end.
+@@@ conflicts
+BothChanged | exprArgs > literalNumber

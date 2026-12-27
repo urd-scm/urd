@@ -1,0 +1,14 @@
+@@@ base
+module Limits
+
+let limit = 10
+@@@ ours
+module Limits
+
+let limit = 20
+@@@ theirs
+module Limits
+
+let limit = 30
+@@@ conflicts
+BothChanged | const > int

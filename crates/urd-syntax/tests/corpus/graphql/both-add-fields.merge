@@ -1,0 +1,24 @@
+@@@ base
+type User {
+  id: ID!
+  name: String
+}
+@@@ ours
+type User {
+  id: ID!
+  name: String
+  email: String
+}
+@@@ theirs
+type User {
+  id: ID!
+  name: String
+  age: Int
+}
+@@@ merged
+type User {
+  id: ID!
+  name: String
+  email: String
+  age: Int
+}

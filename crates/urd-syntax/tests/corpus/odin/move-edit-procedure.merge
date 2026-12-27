@@ -1,0 +1,40 @@
+@@@ base
+package shapes
+
+area :: proc(w, h: int) -> int {
+	return w * h
+}
+
+perimeter :: proc(w, h: int) -> int {
+	return 2 * (w + h)
+}
+@@@ ours
+package shapes
+
+perimeter :: proc(w, h: int) -> int {
+	return 2 * (w + h)
+}
+
+area :: proc(w, h: int) -> int {
+	return w * h
+}
+@@@ theirs
+package shapes
+
+area :: proc(w, h: int) -> int {
+	return w * h * 1
+}
+
+perimeter :: proc(w, h: int) -> int {
+	return 2 * (w + h)
+}
+@@@ merged
+package shapes
+
+perimeter :: proc(w, h: int) -> int {
+	return 2 * (w + h)
+}
+
+area :: proc(w, h: int) -> int {
+	return w * h * 1
+}

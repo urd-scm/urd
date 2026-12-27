@@ -1,0 +1,32 @@
+@@@ base
+function(first)
+  message("one")
+endfunction()
+
+function(second)
+  message("two")
+endfunction()
+@@@ ours
+function(second)
+  message("two")
+endfunction()
+
+function(first)
+  message("one")
+endfunction()
+@@@ theirs
+function(first)
+  message("uno")
+endfunction()
+
+function(second)
+  message("two")
+endfunction()
+@@@ merged
+function(second)
+  message("two")
+endfunction()
+
+function(first)
+  message("uno")
+endfunction()

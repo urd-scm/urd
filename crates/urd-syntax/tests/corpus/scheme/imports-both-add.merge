@@ -1,0 +1,20 @@
+@@@ base
+(import (scheme base))
+
+(display 1)
+@@@ ours
+(import (scheme base))
+(import (scheme write))
+
+(display 1)
+@@@ theirs
+(import (scheme base))
+(import (srfi 1))
+
+(display 1)
+@@@ merged
+(import (scheme base))
+(import (scheme write))
+(import (srfi 1))
+
+(display 1)

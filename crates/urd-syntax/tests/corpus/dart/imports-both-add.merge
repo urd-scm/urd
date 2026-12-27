@@ -1,0 +1,20 @@
+@@@ base
+import 'dart:io';
+
+void main() {}
+@@@ ours
+import 'dart:io';
+import 'dart:async';
+
+void main() {}
+@@@ theirs
+import 'dart:io';
+import 'dart:math';
+
+void main() {}
+@@@ merged
+import 'dart:io';
+import 'dart:async';
+import 'dart:math';
+
+void main() {}

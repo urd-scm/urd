@@ -1,0 +1,32 @@
+@@@ base
+#lang racket
+
+(define (parse text)
+  (string->number text))
+@@@ ours
+#lang racket
+
+(define (parse text)
+  (string->number text))
+
+(define (render value)
+  (number->string value))
+@@@ theirs
+#lang racket
+
+(define (parse text)
+  (string->number text))
+
+(define (twice value)
+  (* 2 value))
+@@@ merged
+#lang racket
+
+(define (parse text)
+  (string->number text))
+
+(define (render value)
+  (number->string value))
+
+(define (twice value)
+  (* 2 value))

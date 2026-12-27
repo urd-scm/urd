@@ -1,0 +1,20 @@
+@@@ base
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+cc_library(name = "a")
+@@@ ours
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_test")
+
+cc_library(name = "a")
+@@@ theirs
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("//tools:defs.bzl", "lint")
+
+cc_library(name = "a")
+@@@ merged
+load("@rules_cc//cc:defs.bzl", "cc_library")
+load("@rules_cc//cc:defs.bzl", "cc_test")
+load("//tools:defs.bzl", "lint")
+
+cc_library(name = "a")

@@ -1,0 +1,20 @@
+@@@ base
+(defvar *limit* 10)
+
+(print *limit*)
+@@@ ours
+(defvar *limit* 10)
+(defvar *depth* 3)
+
+(print *limit*)
+@@@ theirs
+(defvar *limit* 10)
+(defparameter *name* "app")
+
+(print *limit*)
+@@@ merged
+(defvar *limit* 10)
+(defvar *depth* 3)
+(defparameter *name* "app")
+
+(print *limit*)

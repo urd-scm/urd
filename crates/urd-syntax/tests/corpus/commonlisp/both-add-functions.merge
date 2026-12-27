@@ -1,0 +1,24 @@
+@@@ base
+(defun parse (text)
+  (parse-integer text))
+@@@ ours
+(defun parse (text)
+  (parse-integer text))
+
+(defun render (value)
+  (format nil "~a" value))
+@@@ theirs
+(defun parse (text)
+  (parse-integer text))
+
+(defun twice (value)
+  (* 2 value))
+@@@ merged
+(defun parse (text)
+  (parse-integer text))
+
+(defun render (value)
+  (format nil "~a" value))
+
+(defun twice (value)
+  (* 2 value))

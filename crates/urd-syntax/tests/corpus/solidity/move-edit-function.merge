@@ -1,0 +1,40 @@
+@@@ base
+contract Shapes {
+    function area(uint256 w, uint256 h) public pure returns (uint256) {
+        return w * h;
+    }
+
+    function perimeter(uint256 w, uint256 h) public pure returns (uint256) {
+        return 2 * (w + h);
+    }
+}
+@@@ ours
+contract Shapes {
+    function perimeter(uint256 w, uint256 h) public pure returns (uint256) {
+        return 2 * (w + h);
+    }
+
+    function area(uint256 w, uint256 h) public pure returns (uint256) {
+        return w * h;
+    }
+}
+@@@ theirs
+contract Shapes {
+    function area(uint256 w, uint256 h) public pure returns (uint256) {
+        return w * h * 1;
+    }
+
+    function perimeter(uint256 w, uint256 h) public pure returns (uint256) {
+        return 2 * (w + h);
+    }
+}
+@@@ merged
+contract Shapes {
+    function perimeter(uint256 w, uint256 h) public pure returns (uint256) {
+        return 2 * (w + h);
+    }
+
+    function area(uint256 w, uint256 h) public pure returns (uint256) {
+        return w * h * 1;
+    }
+}

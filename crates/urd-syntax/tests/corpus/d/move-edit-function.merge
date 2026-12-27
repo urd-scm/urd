@@ -1,0 +1,40 @@
+@@@ base
+int first(int x)
+{
+    return x * 2;
+}
+
+int second(int x)
+{
+    return x + 1;
+}
+@@@ ours
+int second(int x)
+{
+    return x + 1;
+}
+
+int first(int x)
+{
+    return x * 2;
+}
+@@@ theirs
+int first(int x)
+{
+    return x * 3;
+}
+
+int second(int x)
+{
+    return x + 1;
+}
+@@@ merged
+int second(int x)
+{
+    return x + 1;
+}
+
+int first(int x)
+{
+    return x * 3;
+}

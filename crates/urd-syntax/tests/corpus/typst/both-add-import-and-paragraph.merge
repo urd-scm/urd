@@ -1,0 +1,30 @@
+@@@ base
+#import "a.typ": x
+
+= Title
+
+First paragraph.
+@@@ ours
+#import "a.typ": x
+#import "b.typ": y
+
+= Title
+
+First paragraph.
+@@@ theirs
+#import "a.typ": x
+
+= Title
+
+First paragraph.
+
+Second paragraph.
+@@@ merged
+#import "a.typ": x
+#import "b.typ": y
+
+= Title
+
+First paragraph.
+
+Second paragraph.

@@ -1,0 +1,8 @@
+@@@ base
+(define limit 10)
+@@@ ours
+(define limit 20)
+@@@ theirs
+(define limit 30)
+@@@ conflicts
+BothChanged | list > number

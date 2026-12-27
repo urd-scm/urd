@@ -1,0 +1,28 @@
+@@@ base
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity top is
+end entity top;
+@@@ ours
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity top is
+end entity top;
+@@@ theirs
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.math_real.all;
+
+entity top is
+end entity top;
+@@@ merged
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+use ieee.math_real.all;
+
+entity top is
+end entity top;

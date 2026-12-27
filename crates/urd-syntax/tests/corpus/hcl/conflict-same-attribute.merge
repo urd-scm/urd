@@ -1,0 +1,14 @@
+@@@ base
+variable "region" {
+  default = "eu-west-1"
+}
+@@@ ours
+variable "region" {
+  default = "eu-west-2"
+}
+@@@ theirs
+variable "region" {
+  default = "eu-west-3"
+}
+@@@ conflicts
+BothChanged | literal_value > string_lit

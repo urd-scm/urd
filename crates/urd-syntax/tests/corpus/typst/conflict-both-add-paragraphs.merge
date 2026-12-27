@@ -1,0 +1,18 @@
+@@@ base
+= Title
+
+First paragraph.
+@@@ ours
+= Title
+
+First paragraph.
+
+Second paragraph.
+@@@ theirs
+= Title
+
+First paragraph.
+
+Another paragraph.
+@@@ conflicts
+BothAdded | source_file

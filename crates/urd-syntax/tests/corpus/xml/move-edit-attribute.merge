@@ -1,0 +1,8 @@
+@@@ base
+<item id="1" name="first" kind="a"/>
+@@@ ours
+<item kind="a" id="1" name="first"/>
+@@@ theirs
+<item id="1" name="one" kind="a"/>
+@@@ merged
+<item kind="a" id="1" name="one"/>

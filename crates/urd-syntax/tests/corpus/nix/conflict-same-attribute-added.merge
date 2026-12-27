@@ -1,0 +1,16 @@
+@@@ base
+{
+  name = "app";
+}
+@@@ ours
+{
+  name = "app";
+  license = "MIT";
+}
+@@@ theirs
+{
+  name = "app";
+  license = "GPL";
+}
+@@@ conflicts
+SameKey | attrset_expression > binding_set

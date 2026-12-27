@@ -1,0 +1,24 @@
+@@@ base
+include config.mk
+
+all:
+	make build
+@@@ ours
+include config.mk
+include rules.mk
+
+all:
+	make build
+@@@ theirs
+include config.mk
+include local.mk
+
+all:
+	make build
+@@@ merged
+include config.mk
+include rules.mk
+include local.mk
+
+all:
+	make build

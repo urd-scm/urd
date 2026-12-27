@@ -1,0 +1,32 @@
+@@@ base
+parse <- function(text) {
+  as.integer(text)
+}
+@@@ ours
+parse <- function(text) {
+  as.integer(text)
+}
+
+render <- function(value) {
+  as.character(value)
+}
+@@@ theirs
+parse <- function(text) {
+  as.integer(text)
+}
+
+twice <- function(value) {
+  value * 2
+}
+@@@ merged
+parse <- function(text) {
+  as.integer(text)
+}
+
+render <- function(value) {
+  as.character(value)
+}
+
+twice <- function(value) {
+  value * 2
+}

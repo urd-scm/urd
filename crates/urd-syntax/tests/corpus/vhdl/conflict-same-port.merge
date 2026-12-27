@@ -1,0 +1,14 @@
+@@@ base
+entity top is
+  port (a : in bit);
+end entity top;
+@@@ ours
+entity top is
+  port (a : out bit);
+end entity top;
+@@@ theirs
+entity top is
+  port (a : inout bit);
+end entity top;
+@@@ conflicts
+BothChanged | simple_mode_indication > mode

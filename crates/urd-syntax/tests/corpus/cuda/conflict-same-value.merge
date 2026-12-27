@@ -1,0 +1,14 @@
+@@@ base
+__global__ void fill(float *a) {
+    a[0] = 1.0f;
+}
+@@@ ours
+__global__ void fill(float *a) {
+    a[0] = 2.0f;
+}
+@@@ theirs
+__global__ void fill(float *a) {
+    a[0] = 3.0f;
+}
+@@@ conflicts
+BothChanged | assignment_expression > number_literal

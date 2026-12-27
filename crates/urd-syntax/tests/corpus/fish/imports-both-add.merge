@@ -1,0 +1,20 @@
+@@@ base
+source ./lib/common.fish
+
+build
+@@@ ours
+source ./lib/common.fish
+source ./lib/log.fish
+
+build
+@@@ theirs
+source ./lib/common.fish
+source ./lib/net.fish
+
+build
+@@@ merged
+source ./lib/common.fish
+source ./lib/log.fish
+source ./lib/net.fish
+
+build

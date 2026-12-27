@@ -1,0 +1,32 @@
+@@@ base
+entity first is
+  port (a : in bit);
+end entity first;
+
+entity second is
+  port (c : in bit);
+end entity second;
+@@@ ours
+entity second is
+  port (c : in bit);
+end entity second;
+
+entity first is
+  port (a : in bit);
+end entity first;
+@@@ theirs
+entity first is
+  port (a : in bit_vector(1 downto 0));
+end entity first;
+
+entity second is
+  port (c : in bit);
+end entity second;
+@@@ merged
+entity second is
+  port (c : in bit);
+end entity second;
+
+entity first is
+  port (a : in bit_vector(1 downto 0));
+end entity first;

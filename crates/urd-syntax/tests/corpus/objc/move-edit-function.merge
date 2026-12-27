@@ -1,0 +1,32 @@
+@@@ base
+static int parse(const char *text) {
+    return atoi(text);
+}
+
+static int twice(int value) {
+    return value * 2;
+}
+@@@ ours
+static int twice(int value) {
+    return value * 2;
+}
+
+static int parse(const char *text) {
+    return atoi(text);
+}
+@@@ theirs
+static int parse(const char *text) {
+    return (int)strtol(text, NULL, 10);
+}
+
+static int twice(int value) {
+    return value * 2;
+}
+@@@ merged
+static int twice(int value) {
+    return value * 2;
+}
+
+static int parse(const char *text) {
+    return (int)strtol(text, NULL, 10);
+}

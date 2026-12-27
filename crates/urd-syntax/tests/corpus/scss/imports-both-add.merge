@@ -1,0 +1,28 @@
+@@@ base
+@use "base";
+
+body {
+  margin: 0;
+}
+@@@ ours
+@use "base";
+@use "theme";
+
+body {
+  margin: 0;
+}
+@@@ theirs
+@use "base";
+@use "print";
+
+body {
+  margin: 0;
+}
+@@@ merged
+@use "base";
+@use "theme";
+@use "print";
+
+body {
+  margin: 0;
+}

@@ -1,0 +1,32 @@
+@@@ base
+__global__ void add(float *a, const float *b) {
+    a[threadIdx.x] += b[threadIdx.x];
+}
+@@@ ours
+__global__ void add(float *a, const float *b) {
+    a[threadIdx.x] += b[threadIdx.x];
+}
+
+__global__ void scale(float *a, float k) {
+    a[threadIdx.x] *= k;
+}
+@@@ theirs
+__global__ void add(float *a, const float *b) {
+    a[threadIdx.x] += b[threadIdx.x];
+}
+
+__global__ void zero(float *a) {
+    a[threadIdx.x] = 0.0f;
+}
+@@@ merged
+__global__ void add(float *a, const float *b) {
+    a[threadIdx.x] += b[threadIdx.x];
+}
+
+__global__ void scale(float *a, float k) {
+    a[threadIdx.x] *= k;
+}
+
+__global__ void zero(float *a) {
+    a[threadIdx.x] = 0.0f;
+}

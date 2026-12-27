@@ -1,0 +1,16 @@
+@@@ base
+<list>
+  <item>one</item>
+</list>
+@@@ ours
+<list>
+  <item>one</item>
+  <item>two</item>
+</list>
+@@@ theirs
+<list>
+  <item>one</item>
+  <item>three</item>
+</list>
+@@@ conflicts
+BothAdded | element > content

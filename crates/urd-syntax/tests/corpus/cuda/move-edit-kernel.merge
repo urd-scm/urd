@@ -1,0 +1,32 @@
+@@@ base
+__global__ void first(float *a) {
+    a[0] = 1.0f;
+}
+
+__global__ void second(float *a) {
+    a[1] = 2.0f;
+}
+@@@ ours
+__global__ void second(float *a) {
+    a[1] = 2.0f;
+}
+
+__global__ void first(float *a) {
+    a[0] = 1.0f;
+}
+@@@ theirs
+__global__ void first(float *a) {
+    a[0] = 10.0f;
+}
+
+__global__ void second(float *a) {
+    a[1] = 2.0f;
+}
+@@@ merged
+__global__ void second(float *a) {
+    a[1] = 2.0f;
+}
+
+__global__ void first(float *a) {
+    a[0] = 10.0f;
+}

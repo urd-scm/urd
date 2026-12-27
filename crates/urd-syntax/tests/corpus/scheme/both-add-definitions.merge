@@ -1,0 +1,24 @@
+@@@ base
+(define (parse text)
+  (string->number text))
+@@@ ours
+(define (parse text)
+  (string->number text))
+
+(define (render value)
+  (number->string value))
+@@@ theirs
+(define (parse text)
+  (string->number text))
+
+(define (twice value)
+  (* 2 value))
+@@@ merged
+(define (parse text)
+  (string->number text))
+
+(define (render value)
+  (number->string value))
+
+(define (twice value)
+  (* 2 value))

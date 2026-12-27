@@ -1,0 +1,32 @@
+@@@ base
+namespace Shapes
+
+module Area =
+    val area : int -> int -> int
+
+module Perimeter =
+    val perimeter : int -> int -> int
+@@@ ours
+namespace Shapes
+
+module Perimeter =
+    val perimeter : int -> int -> int
+
+module Area =
+    val area : int -> int -> int
+@@@ theirs
+namespace Shapes
+
+module Area =
+    val area : int64 -> int64 -> int64
+
+module Perimeter =
+    val perimeter : int -> int -> int
+@@@ merged
+namespace Shapes
+
+module Perimeter =
+    val perimeter : int -> int -> int
+
+module Area =
+    val area : int64 -> int64 -> int64

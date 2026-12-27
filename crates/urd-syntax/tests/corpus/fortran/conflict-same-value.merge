@@ -1,0 +1,14 @@
+@@@ base
+program main
+  print *, 10
+end program main
+@@@ ours
+program main
+  print *, 20
+end program main
+@@@ theirs
+program main
+  print *, 30
+end program main
+@@@ conflicts
+BothChanged | output_item_list > number_literal

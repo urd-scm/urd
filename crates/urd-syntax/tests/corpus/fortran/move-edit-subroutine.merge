@@ -1,0 +1,52 @@
+@@@ base
+module shapes
+contains
+  subroutine area(w, h)
+    integer :: w, h
+    print *, w * h
+  end subroutine area
+
+  subroutine perimeter(w, h)
+    integer :: w, h
+    print *, 2 * (w + h)
+  end subroutine perimeter
+end module shapes
+@@@ ours
+module shapes
+contains
+  subroutine perimeter(w, h)
+    integer :: w, h
+    print *, 2 * (w + h)
+  end subroutine perimeter
+
+  subroutine area(w, h)
+    integer :: w, h
+    print *, w * h
+  end subroutine area
+end module shapes
+@@@ theirs
+module shapes
+contains
+  subroutine area(w, h)
+    integer :: w, h
+    print *, w * h * 1
+  end subroutine area
+
+  subroutine perimeter(w, h)
+    integer :: w, h
+    print *, 2 * (w + h)
+  end subroutine perimeter
+end module shapes
+@@@ merged
+module shapes
+contains
+  subroutine perimeter(w, h)
+    integer :: w, h
+    print *, 2 * (w + h)
+  end subroutine perimeter
+
+  subroutine area(w, h)
+    integer :: w, h
+    print *, w * h * 1
+  end subroutine area
+end module shapes

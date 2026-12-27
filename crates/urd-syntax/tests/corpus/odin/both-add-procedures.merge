@@ -1,0 +1,36 @@
+@@@ base
+package store
+
+get :: proc(key: string) -> int {
+	return 0
+}
+@@@ ours
+package store
+
+get :: proc(key: string) -> int {
+	return 0
+}
+
+put :: proc(key: string, value: int) {
+}
+@@@ theirs
+package store
+
+get :: proc(key: string) -> int {
+	return 0
+}
+
+clear :: proc() {
+}
+@@@ merged
+package store
+
+get :: proc(key: string) -> int {
+	return 0
+}
+
+put :: proc(key: string, value: int) {
+}
+
+clear :: proc() {
+}

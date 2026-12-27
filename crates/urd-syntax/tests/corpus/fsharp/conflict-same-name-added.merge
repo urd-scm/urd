@@ -1,0 +1,18 @@
+@@@ base
+module Limits
+
+let parse text = int text
+@@@ ours
+module Limits
+
+let parse text = int text
+
+let limit = 10
+@@@ theirs
+module Limits
+
+let parse text = int text
+
+let limit = 20
+@@@ conflicts
+SameKey | file > named_module Limits

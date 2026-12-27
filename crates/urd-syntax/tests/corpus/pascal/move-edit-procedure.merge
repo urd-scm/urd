@@ -1,0 +1,60 @@
+@@@ base
+program app;
+
+procedure First;
+begin
+  writeln('one');
+end;
+
+procedure Second;
+begin
+  writeln('two');
+end;
+
+begin
+end.
+@@@ ours
+program app;
+
+procedure Second;
+begin
+  writeln('two');
+end;
+
+procedure First;
+begin
+  writeln('one');
+end;
+
+begin
+end.
+@@@ theirs
+program app;
+
+procedure First;
+begin
+  writeln('uno');
+end;
+
+procedure Second;
+begin
+  writeln('two');
+end;
+
+begin
+end.
+@@@ merged
+program app;
+
+procedure Second;
+begin
+  writeln('two');
+end;
+
+procedure First;
+begin
+  writeln('uno');
+end;
+
+begin
+end.

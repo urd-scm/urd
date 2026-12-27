@@ -1,0 +1,22 @@
+@@@ base
+syntax = "proto3";
+
+message User {
+  string name = 1;
+}
+@@@ ours
+syntax = "proto3";
+
+message User {
+  string name = 1;
+  string email = 2;
+}
+@@@ theirs
+syntax = "proto3";
+
+message User {
+  string name = 1;
+  int64 created = 2;
+}
+@@@ conflicts
+SameKey | message User > message_body

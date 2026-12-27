@@ -1,0 +1,20 @@
+@@@ base
+using LinearAlgebra
+
+x = 1
+@@@ ours
+using LinearAlgebra
+using Statistics
+
+x = 1
+@@@ theirs
+using LinearAlgebra
+import Random
+
+x = 1
+@@@ merged
+using LinearAlgebra
+using Statistics
+import Random
+
+x = 1

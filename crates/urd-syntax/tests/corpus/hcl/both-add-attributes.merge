@@ -1,0 +1,20 @@
+@@@ base
+resource "aws_instance" "web" {
+  ami = "ami-1"
+}
+@@@ ours
+resource "aws_instance" "web" {
+  ami           = "ami-1"
+  instance_type = "t3.micro"
+}
+@@@ theirs
+resource "aws_instance" "web" {
+  ami  = "ami-1"
+  tags = {}
+}
+@@@ merged
+resource "aws_instance" "web" {
+  ami           = "ami-1"
+  instance_type = "t3.micro"
+  tags = {}
+}

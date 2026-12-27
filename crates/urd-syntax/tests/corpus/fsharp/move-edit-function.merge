@@ -1,0 +1,24 @@
+@@@ base
+module Main
+
+let parse (text: string) = int text
+
+let render (value: int) = string value
+@@@ ours
+module Main
+
+let render (value: int) = string value
+
+let parse (text: string) = int text
+@@@ theirs
+module Main
+
+let parse (text: string) = int (text.Trim())
+
+let render (value: int) = string value
+@@@ merged
+module Main
+
+let render (value: int) = string value
+
+let parse (text: string) = int (text.Trim())

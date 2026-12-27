@@ -1,0 +1,28 @@
+@@@ base
+package main
+
+import "core:fmt"
+
+main :: proc() {}
+@@@ ours
+package main
+
+import "core:fmt"
+import "core:os"
+
+main :: proc() {}
+@@@ theirs
+package main
+
+import "core:fmt"
+import "core:strings"
+
+main :: proc() {}
+@@@ merged
+package main
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+
+main :: proc() {}

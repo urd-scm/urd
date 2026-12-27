@@ -1,0 +1,14 @@
+@@@ base
+pub fn limit() {
+  10
+}
+@@@ ours
+pub fn limit() {
+  20
+}
+@@@ theirs
+pub fn limit() {
+  30
+}
+@@@ conflicts
+BothChanged | function_body > integer

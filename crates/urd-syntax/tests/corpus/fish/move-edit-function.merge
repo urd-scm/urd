@@ -1,0 +1,32 @@
+@@@ base
+function build
+    make all
+end
+
+function check
+    make test
+end
+@@@ ours
+function check
+    make test
+end
+
+function build
+    make all
+end
+@@@ theirs
+function build
+    make -j4 all
+end
+
+function check
+    make test
+end
+@@@ merged
+function check
+    make test
+end
+
+function build
+    make -j4 all
+end

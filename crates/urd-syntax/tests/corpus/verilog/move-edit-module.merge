@@ -1,0 +1,32 @@
+@@@ base
+module first(input a, output b);
+  assign b = a;
+endmodule
+
+module second(input c, output d);
+  assign d = c;
+endmodule
+@@@ ours
+module second(input c, output d);
+  assign d = c;
+endmodule
+
+module first(input a, output b);
+  assign b = a;
+endmodule
+@@@ theirs
+module first(input a, output b);
+  assign b = ~a;
+endmodule
+
+module second(input c, output d);
+  assign d = c;
+endmodule
+@@@ merged
+module second(input c, output d);
+  assign d = c;
+endmodule
+
+module first(input a, output b);
+  assign b = ~a;
+endmodule

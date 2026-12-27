@@ -1,0 +1,20 @@
+@@@ base
+contract Limits {
+    function max() public pure returns (uint256) {
+        return 10;
+    }
+}
+@@@ ours
+contract Limits {
+    function max() public pure returns (uint256) {
+        return 20;
+    }
+}
+@@@ theirs
+contract Limits {
+    function max() public pure returns (uint256) {
+        return 30;
+    }
+}
+@@@ conflicts
+BothChanged | expression > number_literal

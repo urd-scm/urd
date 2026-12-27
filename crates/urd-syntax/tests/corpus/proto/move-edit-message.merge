@@ -1,0 +1,40 @@
+@@@ base
+syntax = "proto3";
+
+message User {
+  string name = 1;
+}
+
+message Post {
+  string title = 1;
+}
+@@@ ours
+syntax = "proto3";
+
+message Post {
+  string title = 1;
+}
+
+message User {
+  string name = 1;
+}
+@@@ theirs
+syntax = "proto3";
+
+message User {
+  string full_name = 1;
+}
+
+message Post {
+  string title = 1;
+}
+@@@ merged
+syntax = "proto3";
+
+message Post {
+  string title = 1;
+}
+
+message User {
+  string full_name = 1;
+}

@@ -1,0 +1,12 @@
+@@@ base
+(defvar start 1)
+@@@ ours
+(defvar start 1)
+
+(defvar *limit* 10)
+@@@ theirs
+(defvar start 1)
+
+(defvar *limit* 20)
+@@@ conflicts
+SameKey | source

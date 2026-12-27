@@ -1,0 +1,48 @@
+@@@ base
+function main()
+    disp(1);
+end
+
+function a = parse(t)
+    a = str2double(t);
+end
+
+function r = render(v)
+    r = num2str(v);
+end
+@@@ ours
+function main()
+    disp(1);
+end
+
+function r = render(v)
+    r = num2str(v);
+end
+
+function a = parse(t)
+    a = str2double(t);
+end
+@@@ theirs
+function main()
+    disp(1);
+end
+
+function a = parse(t)
+    a = str2double(strtrim(t));
+end
+
+function r = render(v)
+    r = num2str(v);
+end
+@@@ merged
+function main()
+    disp(1);
+end
+
+function r = render(v)
+    r = num2str(v);
+end
+
+function a = parse(t)
+    a = str2double(strtrim(t));
+end

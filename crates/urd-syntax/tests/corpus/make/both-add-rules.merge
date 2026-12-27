@@ -1,0 +1,32 @@
+@@@ base
+all: build
+
+build:
+	cargo build
+@@@ ours
+all: build
+
+build:
+	cargo build
+
+test:
+	cargo test
+@@@ theirs
+all: build
+
+build:
+	cargo build
+
+clean:
+	cargo clean
+@@@ merged
+all: build
+
+build:
+	cargo build
+
+test:
+	cargo test
+
+clean:
+	cargo clean

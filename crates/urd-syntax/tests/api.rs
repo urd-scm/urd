@@ -49,10 +49,15 @@ fn languages_by_name() {
     assert_eq!(Language::from_name("C++"), Some(Language::Cpp));
     assert_eq!(Language::from_name("c#"), Some(Language::CSharp));
     assert_eq!(Language::from_name("klingon"), None);
-    // A header may be C or C++: both are candidates, C first.
+    // A header may be C, C++ or Objective-C: all are candidates, C first; a `.m` file
+    // Objective-C or MATLAB.
     assert_eq!(
         Language::candidates_for_path("include/store.h"),
-        &[Language::C, Language::Cpp]
+        &[Language::C, Language::Cpp, Language::ObjectiveC]
+    );
+    assert_eq!(
+        Language::candidates_for_path("src/View.m"),
+        &[Language::ObjectiveC, Language::Matlab]
     );
     for &language in Language::ALL {
         assert_eq!(Language::from_name(language.name()), Some(language));

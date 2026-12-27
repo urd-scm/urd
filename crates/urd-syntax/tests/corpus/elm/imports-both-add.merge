@@ -1,0 +1,32 @@
+@@@ base
+module Main exposing (main)
+
+import Html
+
+main =
+    Html.text "hello"
+@@@ ours
+module Main exposing (main)
+
+import Html
+import Dict
+
+main =
+    Html.text "hello"
+@@@ theirs
+module Main exposing (main)
+
+import Html
+import Set
+
+main =
+    Html.text "hello"
+@@@ merged
+module Main exposing (main)
+
+import Html
+import Dict
+import Set
+
+main =
+    Html.text "hello"

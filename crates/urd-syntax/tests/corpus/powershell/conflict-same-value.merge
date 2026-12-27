@@ -1,0 +1,8 @@
+@@@ base
+$limit = 10
+@@@ ours
+$limit = 20
+@@@ theirs
+$limit = 30
+@@@ conflicts
+BothChanged | integer_literal > decimal_integer_literal

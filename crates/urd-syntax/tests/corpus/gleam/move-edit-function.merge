@@ -1,0 +1,32 @@
+@@@ base
+pub fn parse(text) {
+  int.parse(text)
+}
+
+pub fn render(value) {
+  int.to_string(value)
+}
+@@@ ours
+pub fn render(value) {
+  int.to_string(value)
+}
+
+pub fn parse(text) {
+  int.parse(text)
+}
+@@@ theirs
+pub fn parse(text) {
+  int.parse(string.trim(text))
+}
+
+pub fn render(value) {
+  int.to_string(value)
+}
+@@@ merged
+pub fn render(value) {
+  int.to_string(value)
+}
+
+pub fn parse(text) {
+  int.parse(string.trim(text))
+}

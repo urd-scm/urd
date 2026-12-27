@@ -1,0 +1,20 @@
+@@@ base
+import "./Token.sol";
+
+contract App {}
+@@@ ours
+import "./Token.sol";
+import "./Vault.sol";
+
+contract App {}
+@@@ theirs
+import "./Token.sol";
+import "./Oracle.sol";
+
+contract App {}
+@@@ merged
+import "./Token.sol";
+import "./Vault.sol";
+import "./Oracle.sol";
+
+contract App {}

@@ -1,0 +1,32 @@
+@@@ base
+variable "region" {
+  default = "eu-west-1"
+}
+
+variable "zone" {
+  default = "a"
+}
+@@@ ours
+variable "zone" {
+  default = "a"
+}
+
+variable "region" {
+  default = "eu-west-1"
+}
+@@@ theirs
+variable "region" {
+  default = "eu-west-3"
+}
+
+variable "zone" {
+  default = "a"
+}
+@@@ merged
+variable "zone" {
+  default = "a"
+}
+
+variable "region" {
+  default = "eu-west-3"
+}

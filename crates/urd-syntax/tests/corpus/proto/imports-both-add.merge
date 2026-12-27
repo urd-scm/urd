@@ -1,0 +1,20 @@
+@@@ base
+syntax = "proto3";
+
+import "user.proto";
+@@@ ours
+syntax = "proto3";
+
+import "user.proto";
+import "post.proto";
+@@@ theirs
+syntax = "proto3";
+
+import "user.proto";
+import "tag.proto";
+@@@ merged
+syntax = "proto3";
+
+import "user.proto";
+import "post.proto";
+import "tag.proto";

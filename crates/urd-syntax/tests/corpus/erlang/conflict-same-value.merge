@@ -1,0 +1,14 @@
+@@@ base
+-module(limits).
+
+max() -> 10.
+@@@ ours
+-module(limits).
+
+max() -> 20.
+@@@ theirs
+-module(limits).
+
+max() -> 30.
+@@@ conflicts
+BothChanged | clause_body > integer
