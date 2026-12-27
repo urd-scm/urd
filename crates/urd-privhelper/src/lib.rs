@@ -23,7 +23,10 @@
 //! - `bind <source> <target>`: a folder the caller owns, bound onto a folder inside a mount
 //!   the helper made for the caller, `nosuid` and `nodev`.
 //! - `mount-nfs <port> <mount point>`: the NFS server the caller runs on an unprivileged
-//!   port of 127.0.0.1, with fixed options, on a folder as for `mount-fuse`.
+//!   port of 127.0.0.1, with fixed options, on a folder as for `mount-fuse`. Every socket
+//!   that listens on the port must be the caller's, before the mount and again after it.
+//!   The kernel connects from a reserved port (below 1024), so that the caller's server can
+//!   refuse any other user's process, which can't bind one.
 //! - `unmount <mount root>`: a lazy unmount of a mount the helper made for the caller.
 //!
 //! Paths the helper walks (mount points, bind sources) are given as paths; places inside
@@ -115,9 +118,13 @@
 //! and modes its server (run by `U`) claims, inside a folder of `U` (`nosuid` and `nodev`
 //! keep any privilege out of it). A FUSE mount without `allow_other` hides `U`'s folder
 //! from root and other users, as any FUSE mount of `U`'s does. The listeners on an NFS
-//! port are checked before the mount, not during it: if `U`'s server stops and another
-//! user's starts on that port in between, the other user's server is mounted in `U`'s
-//! folder (`nosuid`, `nodev`). A record is live only while the kernel's table holds a
+//! port are checked before the mount and after it, not during it: if `U`'s server stops,
+//! another user's takes the port and leaves it again, and `U`'s comes back, all while the
+//! kernel mounts, the other user's server is mounted in `U`'s folder unseen (`nosuid`,
+//! `nodev`). After the mount, the kernel's client connects again to whatever listens on
+//! the port whenever its connection drops: while `U`'s server is stopped, another user's
+//! may take the port and answer for `U`'s mount, so `U`'s daemon keeps its port while the
+//! mount lives. A record is live only while the kernel's table holds a
 //! mount with its id, device, type and mount point, so a mount whose folder `U` renames
 //! is forgotten, and only root can unmount it then (or `U`, with `fusermount3 -u`, for a
 //! FUSE mount). Folders are checked to be empty when the mount is made; `U` may fill its

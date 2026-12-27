@@ -370,7 +370,10 @@ impl System for LinuxSystem {
         ] {
             fsconfig_set_string(&fs, key, value).map_err(errno)?;
         }
-        for flag in ["hard", "nolock", "noresvport", "nosharecache"] {
+        // Not `noresvport`: the kernel connects from a reserved port (below 1024, which only
+        // root binds), so that the user's server can refuse every connection that isn't the
+        // kernel's or root's, as Urd's does.
+        for flag in ["hard", "nolock", "nosharecache"] {
             fsconfig_set_flag(&fs, flag).map_err(errno)?;
         }
         // The kernel asks the server for its root here.
