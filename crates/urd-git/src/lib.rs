@@ -16,8 +16,9 @@
 //!   or warns of in them, and trees built as git builds them.
 //! - [`stream`]: the stream that `git fast-export` writes and `git fast-import` reads, as
 //!   commands, read and written in bounded memory.
-//! - [`pack`]: objects written one after the other into a pack, each whole and compressed
-//!   with zlib, as `git index-pack` reads it.
+//! - [`pack`]: objects written one after the other into a pack, each whole or as a delta
+//!   of another, compressed with zlib, as `git index-pack` reads it.
+//! - [`delta`]: an object as the instructions that make it of another, as packs hold it.
 //!
 //! # The law
 //!
@@ -38,6 +39,7 @@
 //! warns of. Each module says what that is.
 
 pub mod commit;
+pub mod delta;
 pub mod headed;
 pub mod oid;
 pub mod pack;
