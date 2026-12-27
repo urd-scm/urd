@@ -2292,6 +2292,42 @@ proptest! {
     }
 }
 
+/// A file opened to read, then opened to write before a move to the same tree: the copy
+/// into the overlay names the file's inode, as one a handle reads through, and the move
+/// names nothing.
+#[test]
+fn a_copy_named_before_a_move_is_not_the_moves() {
+    let empty = || BaseItem::File {
+        exec: false,
+        data: Vec::new(),
+    };
+    let items = vec![("a".to_owned(), empty()), ("c".to_owned(), empty())];
+    let edits = vec![vec![Edit::Put("a".to_owned(), empty())]];
+    let ops = vec![
+        Op::Open {
+            path: "c".to_owned(),
+            read: true,
+            write: false,
+            truncate: false,
+            append: false,
+        },
+        Op::Create {
+            path: "c".to_owned(),
+            perm: 0o644,
+            exclusive: false,
+            truncate: false,
+        },
+        Op::Read {
+            h: 0,
+            offset: 0,
+            size: 0,
+        },
+        Op::Move(0),
+    ];
+    check(&items, &edits, &ops, false, 1 << 20, MERGE);
+    check(&items, &edits, &ops, false, 2, MERGE);
+}
+
 /// A fixed long run, the same every time.
 #[test]
 fn a_long_fixed_run_answers_as_the_model() {
