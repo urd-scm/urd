@@ -119,7 +119,7 @@ pub(crate) struct FileBody<F> {
 }
 
 pub(crate) enum Content<F> {
-    /// The base's content, and the file of the cache once opened.
+    /// The base's content, and the file of the cache while a handle is open.
     Base {
         id: ContentId,
         size: u64,

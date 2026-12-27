@@ -471,7 +471,10 @@ fn a_copy_of_a_content_evicted_in_the_same_instant_fetches_it_again() {
         .await
         .unwrap();
         let ino = walk(&vfs, "f").await.unwrap();
+        // Read and closed: in the cache, and no handle holds it, so the janitor may take it.
         let reading = vfs.open(ino, OpenFlags::read_only()).await.unwrap();
+        assert_eq!(vfs.read(ino, reading.fh, 0, 16).await.unwrap(), b"base");
+        vfs.release(ino, reading.fh).await.unwrap();
         assert_eq!(source.content_reads(), 1);
 
         let writing = vfs.open(ino, OpenFlags::read_write()).await.unwrap();
@@ -483,9 +486,8 @@ fn a_copy_of_a_content_evicted_in_the_same_instant_fetches_it_again() {
         );
         assert_eq!(vfs.read(ino, writing.fh, 0, 16).await.unwrap(), b"base");
         vfs.write(ino, writing.fh, 0, b"B").await.unwrap();
-        assert_eq!(vfs.read(ino, reading.fh, 0, 16).await.unwrap(), b"Base");
+        assert_eq!(vfs.read(ino, writing.fh, 0, 16).await.unwrap(), b"Base");
         vfs.release(ino, writing.fh).await.unwrap();
-        vfs.release(ino, reading.fh).await.unwrap();
         let status = vfs.status().await.unwrap();
         let after = status.changes[0].after.as_ref().unwrap();
         assert_eq!((after.content, after.size), (content(b"Base"), 4));

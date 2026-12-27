@@ -86,9 +86,17 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         let file = if empty {
             self.overlay.create_file(key).map_err(|e| io(&e))?
         } else {
-            self.overlay
-                .copy_file(key, &self.cache.path(id))
-                .map_err(|e| io(&e))?
+            match self.overlay.copy_file(key, &self.cache.path(id)) {
+                Ok(file) => file,
+                // Evicted from the cache since the look above: fetched again.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && self.cache.open_content(id).map_err(|e| io(&e))?.is_none() =>
+                {
+                    return Err(Stop::Content(id));
+                }
+                Err(error) => return Err(io(&error)),
+            }
         };
         let node = state.node_mut(ino)?;
         let Body::File(body) = &mut node.body else {
@@ -804,6 +812,16 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> RequestFs for Vfs<E, S, O>
             Self::settle(state, ino)?;
             let node = state.node_mut(ino)?;
             node.opens = node.opens.saturating_sub(1);
+            if node.opens == 0
+                && let Body::File(FileBody {
+                    content: Content::Base { file, .. },
+                    ..
+                }) = &mut node.body
+            {
+                // The last handle let go of the cache's file, and so does the core: evicted,
+                // its space is free, and the next open fetches it again.
+                *file = None;
+            }
             state.maybe_drop(ino, &self.overlay);
             Ok(())
         })
