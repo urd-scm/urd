@@ -444,8 +444,8 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Vfs<E, S, O> {
         plus: bool,
         add: &mut (dyn FnMut(DirEntry<'_>) -> bool + Send),
     ) -> Result<(), Stop> {
-        state.live(ino)?;
         let handle = Self::handle(state, ino, fh)?;
+        state.live(ino)?;
         let listing = match (&handle.listing, offset) {
             (Some(listing), 1..) => Arc::clone(listing),
             (Some(_), 0) => {
