@@ -3320,6 +3320,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "urd-privhelper"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "rustix",
+ "urd-fuse",
+]
+
+[[package]]
 name = "urd-proto"
 version = "0.0.0"
 dependencies = [
