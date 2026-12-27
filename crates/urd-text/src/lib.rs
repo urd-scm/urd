@@ -198,11 +198,12 @@
 //!    the command is noted as refused); `binary` never merges the path by lines.
 //! 4. **Syntax-tree merge** ([`Step::Syntax`]): a [`SyntaxMerge`], if the caller gives one,
 //!    gets the whole files, and its answer is taken if it settles every conflict.
-//! 5. **Known resolutions** ([`Step::Known`]): each conflict left is looked up, by its
-//!    three sides, in the resolutions the caller keeps ([`Known`]); one found settles it.
-//!    The caller learns them from the files people commit after a merge with conflicts:
-//!    [`Resolution::learn`] reads back what took each conflict's place, where that place
-//!    is certain. A conflict may be met from the other side ([`Sides::swapped`]).
+//! 5. **Known resolutions** ([`Step::Known`]): each conflict left is looked up, by the
+//!    path of its file and its three sides, in the resolutions the caller keeps
+//!    ([`Known`]); one found settles it. The caller learns them from the files people
+//!    commit after a merge with conflicts: [`Resolution::learn`] reads back what took each
+//!    conflict's place, where that place is certain. A conflict may be met from the other
+//!    side ([`Sides::swapped`]).
 //!
 //! A binary file, or a path the rule `binary` names, both sides having changed it, is
 //! refused with [`TextError::NotText`] unless `ours` or `theirs` settles it or
