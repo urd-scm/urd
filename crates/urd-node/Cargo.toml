@@ -44,6 +44,8 @@ serde.workspace = true
 serde_json.workspace = true
 urd-fuse = { path = "../urd-fuse" }
 urd-meta.workspace = true
+# Working copies served over NFS version 3 on the loopback, rather than FUSE, when asked.
+urd-nfs = { path = "../urd-nfs" }
 urd-vfs = { path = "../urd-vfs" }
 # The changeset of a working copy's changes, built as a materialized working copy builds it.
 urd-wc = { path = "../urd-wc" }

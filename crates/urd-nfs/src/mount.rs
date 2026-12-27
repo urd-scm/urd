@@ -252,6 +252,16 @@ mod tests {
     }
 
     #[test]
+    fn a_touch_opens_each_folder_above_a_path_once() {
+        let paths: Vec<RepoPath> = ["a/b/c", "a/b/d", "e"]
+            .into_iter()
+            .map(|path| RepoPath::new(path).unwrap())
+            .collect();
+        // The top, then a, a/b, a/b/c, a/b/d and e: none of them is there, which is no matter.
+        assert_eq!(touch(Path::new("/nonexistent-urd-top"), &paths), 6);
+    }
+
+    #[test]
     fn the_options_name_the_port_for_both_protocols() {
         let options = options(4711);
         assert!(options.contains("port=4711"), "{options}");

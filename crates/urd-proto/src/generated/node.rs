@@ -736,6 +736,15 @@ pub struct Workspace {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub redirections: ::buffa::alloc::vec::Vec<Redirection>,
+    /// How the system mounts it: `fuse`, or `nfs`.
+    ///
+    /// Field 13: `backend`
+    #[serde(
+        rename = "backend",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub backend: ::buffa::alloc::string::String,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -755,6 +764,7 @@ impl ::core::fmt::Debug for Workspace {
             .field("version", &self.version)
             .field("next_try", &self.next_try)
             .field("redirections", &self.redirections)
+            .field("backend", &self.backend)
             .finish()
     }
 }
@@ -826,6 +836,9 @@ impl ::buffa::Message for Workspace {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if !self.backend.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.backend) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -876,6 +889,9 @@ impl ::buffa::Message for Workspace {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        if !self.backend.is_empty() {
+            ::buffa::types::put_string_field(13u32, &self.backend, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -983,6 +999,13 @@ impl ::buffa::Message for Workspace {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.redirections.push(elem);
             }
+            13u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.backend, buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1003,6 +1026,7 @@ impl ::buffa::Message for Workspace {
         self.version = 0u64;
         self.next_try = 0u64;
         self.redirections.clear();
+        self.backend.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -1268,6 +1292,15 @@ pub struct MountRequest {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
     )]
     pub version: u64,
+    /// How the system mounts it: `fuse` (or empty), or `nfs`, NFS version 3 on the loopback.
+    ///
+    /// Field 10: `backend`
+    #[serde(
+        rename = "backend",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub backend: ::buffa::alloc::string::String,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -1283,6 +1316,7 @@ impl ::core::fmt::Debug for MountRequest {
             .field("hidden", &self.hidden)
             .field("regions", &self.regions)
             .field("version", &self.version)
+            .field("backend", &self.backend)
             .finish()
     }
 }
@@ -1337,6 +1371,9 @@ impl ::buffa::Message for MountRequest {
         if self.version != 0u64 {
             size += 1u64 + ::buffa::types::uint64_encoded_len(self.version) as u64;
         }
+        if !self.backend.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.backend) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -1370,6 +1407,9 @@ impl ::buffa::Message for MountRequest {
         }
         if self.version != 0u64 {
             ::buffa::types::put_uint64_field(9u32, self.version, buf);
+        }
+        if !self.backend.is_empty() {
+            ::buffa::types::put_string_field(10u32, &self.backend, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1448,6 +1488,13 @@ impl ::buffa::Message for MountRequest {
                 )?;
                 self.version = ::buffa::types::decode_uint64(buf)?;
             }
+            10u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.backend, buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1464,6 +1511,7 @@ impl ::buffa::Message for MountRequest {
         self.hidden.clear();
         self.regions.clear();
         self.version = 0u64;
+        self.backend.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -5423,6 +5471,10 @@ pub mod __buffa {
                 'a,
                 super::super::__buffa::view::RedirectionView<'a>,
             >,
+            /// How the system mounts it: `fuse`, or `nfs`.
+            ///
+            /// Field 13: `backend`
+            pub backend: &'a str,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for WorkspaceView<'a> {
@@ -5531,6 +5583,13 @@ pub mod __buffa {
                         )?;
                         view.next_try = ::buffa::types::decode_uint64(&mut cur)?;
                     }
+                    13u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.backend = ::buffa::types::borrow_str(&mut cur)?;
+                    }
                     9u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -5601,6 +5660,7 @@ pub mod __buffa {
                         .iter()
                         .map(|v| v.to_owned_from_source(__buffa_src))
                         .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
+                    backend: self.backend.to_string(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -5667,6 +5727,11 @@ pub mod __buffa {
                         += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                             + inner_size as u64;
                 }
+                if !self.backend.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.backend) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -5718,6 +5783,9 @@ pub mod __buffa {
                         buf,
                     );
                     v.write_to(__cache, buf);
+                }
+                if !self.backend.is_empty() {
+                    ::buffa::types::put_string_field(13u32, &self.backend, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -5791,6 +5859,9 @@ pub mod __buffa {
                 }
                 if !self.redirections.is_empty() {
                     __map.serialize_entry("redirections", &*self.redirections)?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.backend) {
+                    __map.serialize_entry("backend", self.backend)?;
                 }
                 __map.end()
             }
@@ -5976,6 +6047,13 @@ pub mod __buffa {
                 super::super::__buffa::view::RedirectionView<'_>,
             > {
                 &self.0.reborrow().redirections
+            }
+            /// How the system mounts it: `fuse`, or `nfs`.
+            ///
+            /// Field 13: `backend`
+            #[must_use]
+            pub fn backend(&self) -> &'_ str {
+                self.0.reborrow().backend
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<WorkspaceView<'static>>>
@@ -6345,6 +6423,10 @@ pub mod __buffa {
             ///
             /// Field 9: `version`
             pub version: u64,
+            /// How the system mounts it: `fuse` (or empty), or `nfs`, NFS version 3 on the loopback.
+            ///
+            /// Field 10: `backend`
+            pub backend: &'a str,
             pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
         }
         impl<'a> ::buffa::MessageView<'a> for MountRequestView<'a> {
@@ -6425,6 +6507,13 @@ pub mod __buffa {
                         )?;
                         view.version = ::buffa::types::decode_uint64(&mut cur)?;
                     }
+                    10u32 => {
+                        ::buffa::encoding::check_wire_type(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        )?;
+                        view.backend = ::buffa::types::borrow_str(&mut cur)?;
+                    }
                     7u32 => {
                         ::buffa::encoding::check_wire_type(
                             tag,
@@ -6484,6 +6573,7 @@ pub mod __buffa {
                     hidden: self.hidden.iter().map(|s| s.to_string()).collect(),
                     regions: self.regions.iter().map(|s| s.to_string()).collect(),
                     version: self.version,
+                    backend: self.backend.to_string(),
                     __buffa_unknown_fields: self
                         .__buffa_unknown_fields
                         .to_owned()?
@@ -6530,6 +6620,11 @@ pub mod __buffa {
                         += 1u64
                             + ::buffa::types::uint64_encoded_len(self.version) as u64;
                 }
+                if !self.backend.is_empty() {
+                    size
+                        += 1u64
+                            + ::buffa::types::string_encoded_len(&self.backend) as u64;
+                }
                 size += self.__buffa_unknown_fields.encoded_len() as u64;
                 ::buffa::saturate_size(size)
             }
@@ -6564,6 +6659,9 @@ pub mod __buffa {
                 }
                 if self.version != 0u64 {
                     ::buffa::types::put_uint64_field(9u32, self.version, buf);
+                }
+                if !self.backend.is_empty() {
+                    ::buffa::types::put_string_field(10u32, &self.backend, buf);
                 }
                 self.__buffa_unknown_fields.write_to(buf);
             }
@@ -6621,6 +6719,9 @@ pub mod __buffa {
                             "version",
                             &::buffa::json_helpers::ProtoJson(&self.version),
                         )?;
+                }
+                if !::buffa::json_helpers::skip_if::is_empty_str(self.backend) {
+                    __map.serialize_entry("backend", self.backend)?;
                 }
                 __map.end()
             }
@@ -6770,6 +6871,13 @@ pub mod __buffa {
             #[must_use]
             pub fn version(&self) -> u64 {
                 self.0.reborrow().version
+            }
+            /// How the system mounts it: `fuse` (or empty), or `nfs`, NFS version 3 on the loopback.
+            ///
+            /// Field 10: `backend`
+            #[must_use]
+            pub fn backend(&self) -> &'_ str {
+                self.0.reborrow().backend
             }
         }
         impl ::core::convert::From<::buffa::OwnedView<MountRequestView<'static>>>

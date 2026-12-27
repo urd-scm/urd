@@ -23,7 +23,8 @@ use urd_types::id::ContentId;
 use urd_vfs::{FileInfo, MemSource};
 
 use crate::support::{
-    BaseItem, Place, Scratch, build, can_mount, kept, materialize, one_at_a_time, runtime,
+    BaseItem, NOT_TEXT, Place, REMOVES_OPEN_FILES, RENAME_FLAGS, Scratch, build, can_mount, kept,
+    materialize, one_at_a_time, runtime, shown,
 };
 
 const NAMES: [&str; 4] = ["a", "b", "c", "d"];
@@ -454,6 +455,8 @@ impl Side {
             }
             Op::Rename { from, to, flags } => {
                 let flags = match flags {
+                    // A mount that takes no flags renames as `rename(2)` does, on both sides.
+                    _ if !RENAME_FLAGS => RenameFlags::empty(),
                     0 => RenameFlags::empty(),
                     1 => RenameFlags::NOREPLACE,
                     _ => RenameFlags::EXCHANGE,
@@ -489,6 +492,7 @@ impl Side {
                     .and_then(|entries| {
                         let mut names = entries
                             .map(|entry| entry.map(|entry| entry.file_name().as_bytes().to_vec()))
+                            .filter(|name| name.as_ref().map_or(true, |name| shown(name)))
                             .collect::<io::Result<Vec<_>>>()?;
                         names.sort();
                         Ok(Answer::Names(names))
@@ -524,6 +528,9 @@ fn tree(root: &Path) -> BTreeMap<String, Node> {
     while let Some((dir, prefix)) = stack.pop() {
         for entry in fs::read_dir(&dir).unwrap() {
             let entry = entry.unwrap();
+            if !shown(entry.file_name().as_bytes()) {
+                continue;
+            }
             let name = entry.file_name().to_str().unwrap().to_owned();
             let path = if prefix.is_empty() {
                 name
@@ -611,6 +618,12 @@ fn check(items: &[(String, BaseItem)], ops: &[Op]) -> Result<(), TestCaseError> 
     let mut mount = Side::new(mount_root.clone());
     prop_assert_eq!(tree(&mount_root), tree(&model_root), "the base, mounted");
     for (step, op) in ops.iter().enumerate() {
+        if !REMOVES_OPEN_FILES && matches!(op, Op::Rmdir { .. } | Op::Rename { .. }) {
+            // A file removed while open stays in its folder under another name until it is
+            // closed: closed on both sides first, its folder can go.
+            model.handles.clear();
+            mount.handles.clear();
+        }
         let expected = model.apply(op);
         let got = mount.apply(op);
         prop_assert_eq!(&got, &expected, "step {}: {:?}", step, op);
@@ -768,9 +781,6 @@ fn a_name_that_is_no_text_is_refused() {
     let served = rt.block_on(place.serve(&top, ServeOptions::default()));
     let bad = top.join(OsStr::from_bytes(b"caf\xe9"));
     let error = fs::write(&bad, b"x").unwrap_err();
-    assert_eq!(
-        error.raw_os_error(),
-        Some(rustix::io::Errno::ILSEQ.raw_os_error())
-    );
+    assert_eq!(error.raw_os_error(), Some(NOT_TEXT.raw_os_error()));
     rt.block_on(served.unmount()).unwrap();
 }
