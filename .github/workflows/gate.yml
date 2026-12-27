@@ -92,8 +92,9 @@ jobs:
       matrix:
         slice: ${{ fromJSON(needs.slices.outputs.mutants) }}
     env:
-      # Tests run several times faster with a little optimization, for a little more to build.
-      CARGO_PROFILE_DEV_OPT_LEVEL: 1
+      # The optimization level and incremental build of the package (slices.py).
+      CARGO_PROFILE_DEV_OPT_LEVEL: ${{ matrix.slice.opt }}
+      CARGO_INCREMENTAL: ${{ matrix.slice.incremental }}
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
@@ -103,6 +104,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: mutants-${{ matrix.slice.package }}
+          # A slice that finds a missed mutant fails: the dependencies it built are kept all
+          # the same, so that the next slices of the package start from them.
+          cache-on-failure: true
       # fusermount3, so that the tests that mount a filesystem run, as in CI, rather than
       # skip: else every mutant only they would catch is missed.
       - name: Install fuse3
@@ -141,6 +145,7 @@ jobs:
             for kind in caught missed timeout unviable; do
               echo "- $kind: $(wc -l < "$out/$kind.txt" 2>/dev/null || echo 0)"
             done
+            echo "- disk: $(df -h --output=used,avail / | tail -1) used, free"
             for kind in missed timeout; do
               if [ -s "$out/$kind.txt" ]; then
                 echo; echo "$kind:"; echo '```'; cat "$out/$kind.txt"; echo '```'
