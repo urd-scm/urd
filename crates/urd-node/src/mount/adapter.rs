@@ -1028,6 +1028,7 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
             return reply.error(ETXTBSY);
         }
         let (vfs, holds) = (Arc::clone(&self.vfs), Arc::clone(&self.holds));
+        let runtime = self.runtime.clone();
         let on = passthrough.is_on();
         self.drive(
             async move {
@@ -1056,8 +1057,9 @@ impl<E: Env, S: Source, O: Overlay<File = FileOf<E>>> Filesystem for Adapter<E, 
                         }
                         Decision::Busy => {
                             reply.error(ETXTBSY);
+                            // The core's handle goes: no RELEASE comes for a refused open.
                             let fh = opened.fh;
-                            tokio::spawn(async move {
+                            runtime.spawn(async move {
                                 let _ = vfs.release(ino, fh).await;
                             });
                         }
