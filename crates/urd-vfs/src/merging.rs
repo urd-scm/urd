@@ -227,17 +227,22 @@ pub const MAX_RESOLUTION_BYTES: usize = 64 << 10;
 /// oldest go.
 pub const MAX_STORE_BYTES: usize = 8 << 20;
 
-/// The first bytes of the file of a [`ResolutionStore`].
-const MAGIC: &[u8] = b"urd.resolutions.v1\n";
+/// The first bytes of the file of a [`ResolutionStore`], which name its format: a file of
+/// another format, as the first one keyed resolutions by their conflict's sides alone, is
+/// taken for none.
+const MAGIC: &[u8] = b"urd.resolutions.v2\n";
 
 /// Known resolutions in a file of their own: one folder per repository, and per set of
 /// regions read, so that a resolution is read only by who could read its lines.
 ///
-/// A resolution is kept by the hash of its conflict's three sides, and asked for the sides
-/// as they come, then swapped. The file holds them all, oldest first, written again whole,
-/// to a new file renamed over the old, each time resolutions are kept: it is small, as
-/// they are few and bounded ([`MAX_RESOLUTIONS`], [`MAX_STORE_BYTES`]). Keeping is done
-/// as well as it can be: a disk that fails loses resolutions, never a merge.
+/// A resolution is kept by the hash of the path of its file and of its conflict's three
+/// sides, and asked for the sides as they come, then swapped, in the same file: the same
+/// sides in another file are another conflict, which a person may settle otherwise there
+/// (a file of translations, or a copy of the code that took another way). The file holds
+/// them all, oldest first, written again whole, to a new file renamed over the old, each
+/// time resolutions are kept: it is small, as they are few and bounded
+/// ([`MAX_RESOLUTIONS`], [`MAX_STORE_BYTES`]). Keeping is done as well as it can be: a disk
+/// that fails loses resolutions, never a merge.
 pub struct ResolutionStore<E: Env> {
     env: E,
     dir: PathBuf,
@@ -304,10 +309,11 @@ impl Kept {
     }
 }
 
-/// The key of the conflict `sides`: the hash of its three sides, each after its length.
-fn key(sides: Sides<'_>) -> [u8; 32] {
+/// The key of the conflict `sides` of the file at `path`: the hash of the path and of the
+/// three sides, each after its length.
+fn key(path: &str, sides: Sides<'_>) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    for side in [sides.base, sides.ours, sides.theirs] {
+    for side in [path.as_bytes(), sides.base, sides.ours, sides.theirs] {
         hasher.update(&(side.len() as u64).to_le_bytes());
         hasher.update(side);
     }
@@ -396,17 +402,17 @@ impl<E: Env> ResolutionStore<E> {
 }
 
 impl<E: Env> Known for ResolutionStore<E> {
-    fn get(&self, _path: &str, sides: Sides<'_>) -> Option<Vec<u8>> {
+    fn get(&self, path: &str, sides: Sides<'_>) -> Option<Vec<u8>> {
         let kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         kept.by_key
-            .get(&key(sides))
-            .or_else(|| kept.by_key.get(&key(sides.swapped())))
+            .get(&key(path, sides))
+            .or_else(|| kept.by_key.get(&key(path, sides.swapped())))
             .cloned()
     }
 }
 
 impl<E: Env> Resolutions for ResolutionStore<E> {
-    fn keep(&self, _path: &str, learned: &[Learned]) {
+    fn keep(&self, path: &str, learned: &[Learned]) {
         let bytes = {
             let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
             let mut changed = false;
@@ -422,7 +428,7 @@ impl<E: Env> Resolutions for ResolutionStore<E> {
                 if large {
                     continue;
                 }
-                kept.insert(key(sides), one.resolution.clone(), self.limit);
+                kept.insert(key(path, sides), one.resolution.clone(), self.limit);
                 changed = true;
             }
             if !changed {
