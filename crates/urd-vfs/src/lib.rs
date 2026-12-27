@@ -86,7 +86,9 @@
 //! the new tree's, for the caller to run after: [`ConflictKind::Regenerate`]), a
 //! syntax-tree merge, and the known resolutions ([`Resolutions`]). Each file whose
 //! conflicts the ladder settled, in part or all, is in [`MoveReport::resolved`], with
-//! what each step settled. Given known resolutions, the workspace keeps, in memory, the
+//! what each step settled; a command the attributes declare for a file whose conflicts
+//! reached its step, which the caller's commands do not allow, is skipped, and named in
+//! [`MoveReport::refused`]. Given known resolutions, the workspace keeps, in memory, the
 //! conflicts each move left in files ([`MAX_RECORDS`] files at most); a later move to a
 //! tree that holds such a file as the workspace does, as after its commit, learns what
 //! took each conflict's place, and keeps it ([`MoveReport::learned`]).

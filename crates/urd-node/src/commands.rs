@@ -4,11 +4,15 @@
 //!
 //! # What may run
 //!
-//! A command runs only if the user allows its program, by name, in their own file of
-//! configuration (`merge.commands`): the command line finds each name on the user's path,
-//! and gives the daemon the file it found ([`Allowed`]). A program the repository's
-//! attributes file names that the user did not allow never runs, nor a program named by a
-//! path, which a repository could point at a file of its own.
+//! A command runs only if the user allows it whole in their own file of configuration
+//! (`merge.commands`): its program, by name, and every argument, each equal to those of a
+//! command the user's file writes. The command line finds each program on the user's path,
+//! and gives the daemon the file it found ([`Allowed`]). A command the repository's
+//! attributes file writes that the user did not allow never runs: not the same program with
+//! other arguments, nor with one more, as the arguments of a common program can make it do
+//! anything (an interpreter runs the code it is given, a copy reads any file); nor a
+//! program named by a path, which a repository could point at a file of its own. Nothing
+//! is matched by a pattern or a prefix.
 //!
 //! # How it runs
 //!
@@ -86,11 +90,12 @@ impl Allowed {
         self
     }
 
-    /// The file that runs the program of `command`, if it is allowed.
+    /// The file that runs the program of `command`, if `command` is allowed: its program
+    /// and each of its arguments equal to those of a command allowed, and as many.
     pub fn path(&self, command: &urd_text::Command) -> Option<&Path> {
         self.commands
             .iter()
-            .find(|(allowed, _)| allowed.program == command.program)
+            .find(|(allowed, _)| allowed == command)
             .map(|(_, path)| path.as_path())
     }
 
@@ -106,18 +111,17 @@ impl Allowed {
         self.commands.is_empty()
     }
 
-    /// Runs `command`, if its program is allowed, without input, in the folder given, with
-    /// the time limit `limit`.
+    /// Runs `command`, if it is allowed, without input, in the folder given, with the time
+    /// limit `limit`.
     ///
     /// # Errors
     ///
-    /// [`io::ErrorKind::PermissionDenied`] if its program is not allowed; if it can't be
-    /// started.
+    /// [`io::ErrorKind::PermissionDenied`] if it is not allowed; if it can't be started.
     pub fn run(&self, command: &urd_text::Command, limit: Duration) -> io::Result<Ran> {
         let program = self.path(command).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("{} is not a program the user allows", command.program),
+                format!("`{command}` is not a command the user allows"),
             )
         })?;
         run(program, &command.args, self.dir.as_deref(), None, limit)

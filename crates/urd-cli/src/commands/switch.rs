@@ -23,7 +23,8 @@
 //!
 //! The answer is the document `urd.switch.v1`: the workspace or the ref followed, the
 //! changesets the working copy was and is at, the files written and removed, and, in a
-//! virtual working copy, the files merged and the conflicts, as `urd.sync.v1` gives them.
+//! virtual working copy, the files merged, the conflicts, what the merge settled, the
+//! files commands made again and the commands not run, as `urd.sync.v1` gives them.
 
 use std::io;
 
@@ -43,7 +44,7 @@ use crate::failure::{Details, Failure};
 use crate::follow;
 use crate::git::IgnoreRules;
 use crate::materialize::{Moved, StoreTrees, materialize, record_links_as_files};
-use crate::mounted::{self, ConflictEntry, Mounted, RegeneratedEntry, ResolvedEntry};
+use crate::mounted::{self, ConflictEntry, Mounted, RefusedEntry, RegeneratedEntry, ResolvedEntry};
 use crate::output::{Answer, Document};
 use crate::progress::Line;
 use crate::repo::{self, Access, Opened, engine_failure};
@@ -76,6 +77,8 @@ pub struct Switched {
     pub resolved: Vec<ResolvedEntry>,
     /// The files a command made again after that merge.
     pub regenerated: Vec<RegeneratedEntry>,
+    /// The commands that merge did not run, as the user's file does not allow them.
+    pub refused: Vec<RefusedEntry>,
     /// Whether the working copy is virtual, whose files no switch writes.
     #[serde(skip)]
     pub mounted: bool,
@@ -104,7 +107,7 @@ impl Answer for Switched {
                 self.removed
             )?;
         }
-        write_settled(&self.resolved, &self.regenerated, out)?;
+        write_settled(&self.resolved, &self.regenerated, &self.refused, out)?;
         write_conflicts(&self.conflicts, out)
     }
 }
@@ -289,6 +292,7 @@ async fn of_mounted<E: Env>(
         conflicts: moved.conflicts,
         resolved: moved.resolved,
         regenerated: moved.regenerated,
+        refused: moved.refused,
         mounted: true,
     })
 }
@@ -398,6 +402,7 @@ async fn switch<E: Env, M: MetaBackend>(
         conflicts: Vec::new(),
         resolved: Vec::new(),
         regenerated: Vec::new(),
+        refused: Vec::new(),
         mounted: false,
     })
 }

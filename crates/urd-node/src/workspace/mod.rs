@@ -111,8 +111,8 @@ use urd_types::Hash;
 use urd_types::id::{ChangesetId, TreeId};
 use urd_types::path::RepoPath;
 use urd_vfs::{
-    FileCache, JournalToken, Lookups, Merging, MoveLabels, MoveReport, Options, Overlay as _,
-    ROOT, RequestFs as _, ResolutionStore, Status, StoreOverlay, Vfs, VfsError,
+    FileCache, JournalToken, Lookups, Merging, MoveLabels, MoveReport, Options, Overlay as _, ROOT,
+    RequestFs as _, ResolutionStore, Status, StoreOverlay, Vfs, VfsError,
 };
 
 pub(crate) use service::WorkspaceService;
@@ -1306,9 +1306,7 @@ impl<E: Env> Workspaces<E> {
         self.save(&record)
             .await
             .map_err(ConnectError::unavailable)?;
-        let report = self
-            .go(&mut record, &held.vfs, &target, Allowed::default())
-            .await;
+        let report = self.go(&mut record, &held.vfs, &target, None).await;
         tell(&held, &report.map_err(ConnectError::unavailable)?).await;
         Ok(pn::CommitResponse {
             changeset: made.id.hash().as_bytes().to_vec(),
@@ -1384,7 +1382,7 @@ impl<E: Env> Workspaces<E> {
             (line, PathBuf::from(&command.path))
         }));
         let report = self
-            .go(&mut record, &held.vfs, &target, allowed)
+            .go(&mut record, &held.vfs, &target, Some(allowed))
             .await
             .map_err(ConnectError::unavailable)?;
         tell(&held, &report).await;
@@ -1398,15 +1396,18 @@ impl<E: Env> Workspaces<E> {
             conflicts: report.conflicts.iter().map(service::conflict).collect(),
             resolved: report.resolved.iter().map(service::resolved).collect(),
             regenerate: report.regenerate.iter().map(service::regenerate).collect(),
+            refused_commands: report.refused.iter().map(service::refused).collect(),
             ..Default::default()
         })
     }
 
     /// What the merges of a move of the working copy of `record` use: the commands
     /// `allowed`, run in its folder, and the resolutions of its repository, if they open.
-    async fn merging(&self, record: &Record, allowed: Allowed) -> Merging {
-        let commands = (!allowed.is_empty())
-            .then(|| Arc::new(allowed.in_dir(&record.top)) as Arc<dyn urd_text::Commands>);
+    /// Without commands, as for a move no command line asked for, none runs, and none is
+    /// said to be refused; with commands, even none, a command not allowed is reported.
+    async fn merging(&self, record: &Record, allowed: Option<Allowed>) -> Merging {
+        let commands = allowed
+            .map(|allowed| Arc::new(allowed.in_dir(&record.top)) as Arc<dyn urd_text::Commands>);
         Merging {
             commands,
             resolutions: self
@@ -1629,19 +1630,17 @@ impl<E: Env> Workspaces<E> {
             }
         };
         tracing::info!(id = %record.id, changeset = %target.changeset, "a move under way is finished");
-        self.go(record, vfs, &target, Allowed::default())
-            .await
-            .map(Some)
+        self.go(record, vfs, &target, None).await.map(Some)
     }
 
     /// Moves `vfs` to `target`, then its record, durably. Its merges run the commands
-    /// `allowed`, and take and learn the resolutions of its repository.
+    /// `allowed`, if given, and take and learn the resolutions of its repository.
     async fn go(
         &self,
         record: &mut Record,
         vfs: &WorkspaceVfs<E>,
         target: &Target,
-        allowed: Allowed,
+        allowed: Option<Allowed>,
     ) -> Result<MoveReport, String> {
         let merging = self.merging(record, allowed).await;
         let report = vfs

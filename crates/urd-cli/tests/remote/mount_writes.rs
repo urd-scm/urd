@@ -521,6 +521,10 @@ fn write_all(top: &Path, files: &[(&str, &str)]) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one working copy's merges, from the rules to what the daemon learned"
+)]
 fn a_sync_settles_conflicts_by_the_attributes_file_the_user_s_commands_and_what_it_learned() {
     on_mounts("ladder", |env, root, server| async move {
         let home = root.join("home");

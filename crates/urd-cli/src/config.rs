@@ -12,7 +12,7 @@
 //! | `remote.<name>.url` | string | the base URL of a repository on a server, under a name of the repository's (`urd remote add` writes it); read from the repository's file only |
 //! | `server.remote` | string | the remote that is the repository's server: every command then works through it, and `.urd/store` keeps a cache of what it read (`urd publish` and `urd clone` write it); read from the repository's file only |
 //! | `node.cache-limit` | integer or string | the most the caches of the daemon of the machine (`urd node`) take on the disk: bytes, or a number and a unit, `"10 GiB"` (see [`crate::node::parse_size`]); 10 GiB if absent. The variable `URD_NODE_CACHE_LIMIT` wins over it. Read from the user's file only |
-//! | `merge.commands` | array of strings | the programs, by name, that the merges of a sync or a switch may run where the repository's attributes file declares them: a formatter (`format`), a command that makes a file again (`regenerate`). Each is found on the user's path when the command runs; one the list doesn't name never runs, nor a name with a separator of paths. None if absent (see [`crate::mounted::allowed`]). Read from the user's file only |
+//! | `merge.commands` | array of strings | the commands that the merges of a sync or a switch may run where the repository's attributes file declares them: a formatter (`format`), a command that makes a file again (`regenerate`). Each is a whole command on one line, its program by name then its arguments, between spaces or tabs, as the attributes file writes it: `["rustfmt --edition 2024", "cp src.txt gen.txt"]`. A command of the attributes file runs only if its program and every argument equal those of one of these, and as many: the same program with other arguments, or one more, does not run, and the sync or the switch names it (`refused`), for the user to allow it. Each program is found on the user's path when the command runs; one with a separator of paths never runs. None if absent (see [`crate::mounted::allowed`]). Read from the user's file only |
 //!
 //! A key that this version does not know is a warning, not a failure, as a newer version may
 //! have written it. Nothing is ever guessed from the system: no login, no host name. A wrong
@@ -599,7 +599,16 @@ fn parse_node(
 ///
 /// # Errors
 ///
-/// `invalid-config` if it is not a table, its commands not an array of names of programs.
+/// `invalid-config` if it is not a table, its commands not an array of commands, each on
+/// one line, its program a name without a separator of paths.
+/// Whether `line` writes a command the user may allow: on one line, its program a name
+/// without a separator of paths.
+fn is_command(line: &str) -> bool {
+    !line.contains('\n')
+        && urd_text::Command::parse(line)
+            .is_some_and(|command| urd_node::commands::is_name(&command.program))
+}
+
 fn parse_merge(
     file: &Path,
     text: &str,
@@ -615,7 +624,8 @@ fn parse_merge(
             value.span().start,
         ));
     };
-    let names = "an array of names of programs, each without a separator of paths";
+    let names = "an array of commands, each on one line, its program named without a \
+                 separator of paths, then its arguments";
     let mut commands = None;
     for (name, value) in fields {
         if name.get_ref() != "commands" {
@@ -634,9 +644,7 @@ fn parse_merge(
         let mut programs = Vec::with_capacity(items.len());
         for item in items {
             match item.get_ref() {
-                DeValue::String(program) if urd_node::commands::is_name(program) => {
-                    programs.push(program.to_string());
-                }
+                DeValue::String(line) if is_command(line) => programs.push(line.to_string()),
                 _ => {
                     return Err(wrong_type(
                         file,
