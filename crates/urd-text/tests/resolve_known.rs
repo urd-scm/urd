@@ -9,8 +9,7 @@ use std::sync::Mutex;
 
 use urd_text::{Known, Ladder, Learned, Resolution, Settled, Sides, Step, merge};
 
-/// A known resolution, as the tests keep them: by the three sides, ours and theirs in
-/// either order.
+/// A known resolution, as the tests keep them: by the three sides.
 type Key = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// Known resolutions in memory, and the paths and sides they were asked for.
@@ -21,7 +20,6 @@ struct Memory {
 }
 
 fn key(sides: Sides<'_>) -> Key {
-    let sides = sides.unordered();
     (
         sides.base.to_vec(),
         sides.ours.to_vec(),
@@ -41,12 +39,16 @@ impl Memory {
 }
 
 impl Known for Memory {
+    /// The resolution kept for the sides as they come, else for the sides swapped.
     fn get(&self, path: &str, sides: Sides<'_>) -> Option<Vec<u8>> {
         self.asked
             .lock()
             .unwrap()
             .push((path.to_owned(), key(sides)));
-        self.kept.get(&key(sides)).cloned()
+        self.kept
+            .get(&key(sides))
+            .or_else(|| self.kept.get(&key(sides.swapped())))
+            .cloned()
     }
 }
 
@@ -259,7 +261,7 @@ fn only_the_conflicts_left_are_looked_up() {
 }
 
 #[test]
-fn sides_in_either_order_give_one_key() {
+fn swapped_sides_exchange_ours_and_theirs() {
     let one = Sides {
         base: b"b",
         ours: b"x",
@@ -270,6 +272,19 @@ fn sides_in_either_order_give_one_key() {
         ours: b"a",
         theirs: b"x",
     };
-    assert_eq!(one.unordered(), other.unordered());
-    assert_eq!(other.unordered(), other);
+    assert_eq!(one.swapped(), other);
+    assert_eq!(one.swapped().swapped(), one);
+}
+
+#[test]
+fn the_resolution_kept_for_the_sides_as_they_come_wins() {
+    let mut memory = Memory::default();
+    memory.keep(&learned("", "x\n", "y\n", "x\ny\n"));
+    memory.keep(&learned("", "y\n", "x\n", "y\nx\n"));
+    let ladder = Ladder {
+        known: Some(&memory),
+        ..Ladder::default()
+    };
+    let resolution = ladder.resolve("f", b"a\n", b"a\ny\n", b"a\nx\n").unwrap();
+    assert_eq!(resolution.content(), Some(b"a\ny\nx\n".to_vec()));
 }
