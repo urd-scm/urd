@@ -424,8 +424,8 @@ impl<E: Env> RepoCache<E> {
     }
 
     /// Keeps the object `id`, of type `ty`, whose bytes are `bytes` and which came in
-    /// `frame`, checked, in the namespace `ns`; a failure is logged, and leaves the cache
-    /// without it.
+    /// `frame`, checked, in the namespace `ns`: whether it was kept. A failure is logged,
+    /// and leaves the cache without it.
     pub(crate) async fn keep(
         &self,
         ns: &Namespace,
@@ -433,12 +433,13 @@ impl<E: Env> RepoCache<E> {
         id: Hash,
         bytes: Vec<u8>,
         frame: Vec<u8>,
-    ) {
+    ) -> bool {
         let kept = self.cache.put_frame_in(ns, ty, id, bytes, frame).await;
         self.wrote();
-        if let Err(error) = kept {
+        if let Err(error) = &kept {
             tracing::warn!(origin = %self.origin, repo = %self.repo, %id, %error, "the cache did not keep an object");
         }
+        kept.is_ok()
     }
 
     /// Whether the cache holds `id` in the public namespace.
