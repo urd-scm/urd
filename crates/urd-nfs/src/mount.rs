@@ -201,16 +201,14 @@ fn unescape(field: &str) -> String {
 }
 
 /// Opens and closes each of `paths`, and each folder above it, through the mount at `top`,
-/// links not followed: the client asks the server again for what it kept of them. Gives
-/// how many were opened, or tried.
+/// from the top down and links not followed: the client asks the server again for what it
+/// kept of each, a folder before what is in it, so that a folder whose entries changed
+/// drops the names it kept. Gives how many were opened, or tried.
 pub fn touch(top: &Path, paths: &[RepoPath]) -> usize {
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut all: BTreeSet<&str> = BTreeSet::new();
     for path in paths {
         let mut at = path.as_str();
-        loop {
-            if seen.insert(at) {
-                open_close(&top.join(at));
-            }
+        while all.insert(at) {
             match at.rsplit_once('/') {
                 Some((up, _)) => at = up,
                 None => break,
@@ -218,7 +216,11 @@ pub fn touch(top: &Path, paths: &[RepoPath]) -> usize {
         }
     }
     open_close(top);
-    seen.len() + 1
+    // A folder's path sorts before the paths in it.
+    for path in &all {
+        open_close(&top.join(path));
+    }
+    all.len() + 1
 }
 
 /// Opens `path` to read and closes it, without following a link, waiting on nothing, and
