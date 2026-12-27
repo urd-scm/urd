@@ -12,9 +12,10 @@
 //!
 //! Fixed verbs, no shell, no options from the caller ([`protocol::Request`]):
 //!
-//! - `mount-fuse <mount point>`: opens `/dev/fuse` and mounts it on an empty folder the
-//!   caller owns, with `user_id` and `group_id` the caller's, `rootmode=40000`,
-//!   `default_permissions`, never `allow_other`, `nosuid` and `nodev`; hands the device's
+//! - `mount-fuse <mount point> <allow-root>`: opens `/dev/fuse` and mounts it on a folder
+//!   the caller owns, with `user_id` and `group_id` the caller's, `rootmode=40000`,
+//!   `default_permissions`, `nosuid` and `nodev`, and `allow_other` only for the flag
+//!   `allow-root`, which the administrator must allow ([`config`]); hands the device's
 //!   descriptor over and keeps a copy for the connection's life, named by a handle.
 //! - `backing-open <handle> <file>`: `FUSE_DEV_IOC_BACKING_OPEN`, on the helper's copy of the
 //!   device of a mount that connection made, for a regular file the caller owns; gives the
@@ -40,8 +41,9 @@
 //! the system's own trees (`/etc`, `/usr`, `/boot`, ...); the helper's service to other
 //! users.
 //!
-//! **What is trusted:** the kernel, root, the administrator who installs the units and
-//! chooses the members of `urd`, systemd, and the kernel's tables the helper reads
+//! **What is trusted:** the kernel, root, the administrator who installs the units, chooses
+//! the members of `urd` and writes the settings (`/etc/urd/privhelper.toml`, which must be
+//! root's alone to write), systemd, and the kernel's tables the helper reads
 //! (`/proc/self/mountinfo`, `/proc/net/tcp` and `tcp6`, under a `/proc` that must be
 //! procfs).
 //!
@@ -98,6 +100,13 @@
 //!   by a descriptor, identified by mount id and device, and must match a live record of
 //!   the caller. A record whose mount is gone is forgotten, so that a mount id the kernel
 //!   gives again doesn't name a mount the helper didn't make.
+//! - *Root in a user's FUSE mount* (`allow-root`, for a rootful container runtime). Off
+//!   unless the administrator's settings turn it on, as `user_allow_other` in
+//!   `/etc/fuse.conf` is for `fusermount3`. With it, the kernel lets every process into the
+//!   mount, and the caller's daemon must refuse every request whose user is neither the
+//!   caller nor root (Urd's daemon answers them `EACCES`). The mount stays `nosuid` and
+//!   `nodev`, with `default_permissions`, so a file it shows grants nothing a file of the
+//!   caller's on disk wouldn't; what root reads there is what the caller serves.
 //! - *Exhaustion.* Limits per user (mounts, binds), per connection (FUSE handles, backing
 //!   files), on connections per user and in all, on a request's size, and on the time to
 //!   send a request once begun and to take a response.
@@ -124,24 +133,32 @@
 //! `nodev`). After the mount, the kernel's client connects again to whatever listens on
 //! the port whenever its connection drops: while `U`'s server is stopped, another user's
 //! may take the port and answer for `U`'s mount, so `U`'s daemon keeps its port while the
-//! mount lives. A record is live only while the kernel's table holds a
+//! mount lives. With `allow-root`, a daemon that doesn't narrow its mount to its user and
+//! root shows its user's files to every user, as `fusermount3 -o allow_other` would: the
+//! administrator who allows it trusts the members of `urd` to run Urd's daemon, which does.
+//! A record is live only while the kernel's table holds a
 //! mount with its id, device, type and mount point, so a mount whose folder `U` renames
 //! is forgotten, and only root can unmount it then (or `U`, with `fusermount3 -u`, for a
-//! FUSE mount). Folders are checked to be empty when the mount is made; `U` may fill its
-//! own folder meanwhile, and hides those files from itself.
+//! FUSE mount). A mount point may hold files, as with `fusermount3`: `U`'s own, which the
+//! mount hides from `U` (and, for an NFS mount or one root may enter, from everyone), as
+//! `U` could hide them by moving them.
 //!
 //! # Layout
 //!
 //! - [`protocol`]: the messages and their framing (every system).
-//! - [`client`]: the client (Unix).
+//! - [`client`]: the client (Unix); [`fake`], a helper that answers as a test says.
+//! - [`config`]: the administrator's settings (every system).
 //! - [`policy`], [`server`], [`linux`]: the checks, the service, the system calls (Linux).
 //! - [`mountinfo`], [`netstat`], [`state`]: the kernel's tables and the state file, read
 //!   strictly (Linux).
 
+pub mod config;
 pub mod protocol;
 
 #[cfg(unix)]
 pub mod client;
+#[cfg(unix)]
+pub mod fake;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

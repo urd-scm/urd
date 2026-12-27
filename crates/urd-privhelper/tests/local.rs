@@ -125,10 +125,7 @@ fn mount_points_are_checked_on_the_real_system() {
     // needs root.
     assert_eq!(errno(c.mount_fuse(&full)), EPERM);
     // allow-root is the administrator's to allow, and isn't here.
-    assert_eq!(
-        refusal(c.mount_fuse_allow_root(&empty)),
-        Refusal::AllowRoot
-    );
+    assert_eq!(refusal(c.mount_fuse_allow_root(&empty)), Refusal::AllowRoot);
     assert_eq!(refusal(c.mount_fuse(&file)), Refusal::NotDirectory);
     assert_eq!(
         refusal(c.mount_fuse(&file.join("x"))),

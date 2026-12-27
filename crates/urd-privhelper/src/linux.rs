@@ -19,7 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use rustix::fs::{
-    AtFlags, CWD, Dir, FileType as RawType, Mode, OFlags, ResolveFlags, StatxFlags, fstat, fstatfs,
+    AtFlags, CWD, FileType as RawType, Mode, OFlags, ResolveFlags, StatxFlags, fstat, fstatfs,
     fstatvfs, openat, openat2, renameat, statx,
 };
 use rustix::io::Errno as Raw;
@@ -279,27 +279,6 @@ impl System for LinuxSystem {
         })
     }
 
-    fn is_empty(&self, fd: &OwnedFd) -> Result<bool, Errno> {
-        let listed = retry(|| {
-            openat2(
-                fd,
-                ".",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                Mode::empty(),
-                strict(),
-            )
-        })?;
-        let dir = Dir::new(listed).map_err(errno)?;
-        for entry in dir {
-            let entry = entry.map_err(errno)?;
-            let name = entry.file_name().to_bytes();
-            if name != b"." && name != b".." {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     fn mounts(&self) -> Result<Vec<MountEntry>, Errno> {
         let text = self.read_proc("proc/self/mountinfo")?.ok_or(Errno::IO)?;
         mountinfo::parse(&text).map_err(|_| Errno::IO)
@@ -316,7 +295,13 @@ impl System for LinuxSystem {
         Ok(netstat::listeners(&sockets, port))
     }
 
-    fn mount_fuse(&self, at: &OwnedFd, uid: u32, gid: u32) -> Result<(OwnedFd, OwnedFd), Errno> {
+    fn mount_fuse(
+        &self,
+        at: &OwnedFd,
+        uid: u32,
+        gid: u32,
+        allow_other: bool,
+    ) -> Result<(OwnedFd, OwnedFd), Errno> {
         let device = retry(|| {
             openat2(
                 &self.root,
@@ -346,6 +331,9 @@ impl System for LinuxSystem {
             fsconfig_set_string(&fs, key, value).map_err(errno)?;
         }
         fsconfig_set_flag(&fs, "default_permissions").map_err(errno)?;
+        if allow_other {
+            fsconfig_set_flag(&fs, "allow_other").map_err(errno)?;
+        }
         fsconfig_create(&fs).map_err(errno)?;
         let root = attach(&fs, at)?;
         Ok((device, root))

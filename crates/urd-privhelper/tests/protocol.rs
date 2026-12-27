@@ -242,7 +242,10 @@ fn bodies_that_are_not_one_request() {
         // `mount-fuse` ends with its flag, 0 or 1.
         (vec![VERSION, 1, 2, 0, b'/', b'a'], DecodeError::Short),
         (vec![VERSION, 1, 2, 0, b'/', b'a', 2], DecodeError::Flag(2)),
-        (vec![VERSION, 1, 2, 0, b'/', b'a', 0, 0], DecodeError::Trailing),
+        (
+            vec![VERSION, 1, 2, 0, b'/', b'a', 0, 0],
+            DecodeError::Trailing,
+        ),
         (
             vec![VERSION, 1, 2, 0, b'a', b'/'],
             DecodeError::Path(PathError::Relative),
@@ -317,11 +320,10 @@ fn any_path() -> impl Strategy<Value = CheckedPath> {
 
 fn any_request() -> impl Strategy<Value = Request> {
     prop_oneof![
-        (any_path(), any::<bool>())
-            .prop_map(|(mountpoint, allow_root)| Request::MountFuse {
-                mountpoint,
-                allow_root
-            }),
+        (any_path(), any::<bool>()).prop_map(|(mountpoint, allow_root)| Request::MountFuse {
+            mountpoint,
+            allow_root
+        }),
         any::<u32>().prop_map(|handle| Request::BackingOpen { handle }),
         (any::<u32>(), any::<u32>()).prop_map(|(handle, id)| Request::BackingClose { handle, id }),
         any_path().prop_map(|source| Request::Bind { source }),

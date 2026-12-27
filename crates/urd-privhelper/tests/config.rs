@@ -104,8 +104,7 @@ fn a_file_of_root_s_is_read() {
     let Ok(meta) = fs::metadata(hostname) else {
         return;
     };
-    if std::os::unix::fs::MetadataExt::uid(&meta) != 0 || meta.permissions().mode() & 0o022 != 0
-    {
+    if std::os::unix::fs::MetadataExt::uid(&meta) != 0 || meta.permissions().mode() & 0o022 != 0 {
         return;
     }
     assert!(matches!(read(hostname), Err(ConfigError::Line { .. })));

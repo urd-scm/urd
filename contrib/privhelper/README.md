@@ -16,10 +16,10 @@ that it is unsupported, and the daemon serves reads itself.
 Only the members of the group `urd` can reach its socket. For each of them it does, on
 request, a fixed set of things, with no options from the caller:
 
-- `mount-fuse`: mounts FUSE on an empty folder the caller owns, outside the system's
-  trees (`/etc`, `/usr`, `/var/lib`, `/proc`, ...), on a local filesystem, with the
-  caller's user and group ids, `default_permissions`, `nosuid`, `nodev`, never
-  `allow_other`.
+- `mount-fuse`: mounts FUSE on a folder the caller owns, outside the system's trees
+  (`/etc`, `/usr`, `/var/lib`, `/proc`, ...), on a local filesystem, with the caller's
+  user and group ids, `default_permissions`, `nosuid`, `nodev`, and never `allow_other`
+  unless the administrator allows it (see "Letting root in", below).
 - `backing-open` / `backing-close`: registers a regular file the caller owns (not
   set-user-id or set-group-id, on a local filesystem) as a backing file of a FUSE mount
   the helper made on the same connection.
@@ -37,6 +37,9 @@ Making someone a member of `urd` lets them mount on their own folders: grant it 
 would `fusermount3`.
 
 ## Installing it with systemd
+
+`install.sh` does the steps below, printing each before it runs it, and `uninstall.sh`
+undoes them; both ask for `sudo` where a step needs root. By hand:
 
 ```sh
 cargo build --release -p urd-privhelper
@@ -57,6 +60,36 @@ knows them.
 To remove it: `sudo systemctl disable --now urd-privhelper.socket urd-privhelper.service`,
 then remove the two units and the binary. The mounts it made stay until unmounted or
 until the machine stops.
+
+## Letting root in
+
+A rootful container runtime (Docker, rootful Podman) bind-mounts a working copy into a
+container as root, and root can't enter a FUSE mount made without `allow_other`. For it,
+the administrator can let the helper make mounts root may enter, in
+`/etc/urd/privhelper.toml`:
+
+```toml
+# Lets mount-fuse take its allow-root flag: the mount gets allow_other.
+allow_root = true
+```
+
+```sh
+sudo install -d -m 0755 /etc/urd
+printf 'allow_root = true\n' | sudo tee /etc/urd/privhelper.toml
+sudo systemctl restart urd-privhelper.service
+urd clone --allow-root <url> <folder>
+```
+
+The file must belong to root and be writable by root alone (else the helper doesn't
+start, and says why in the journal); it is read once, when the helper starts. It is off
+by default.
+
+What it grants: a mount made with `allow_other` takes requests from every user's
+processes, and the kernel no longer refuses other users before the daemon sees them. Urd's
+daemon then refuses every request of a user who is neither the mount's owner nor root
+(`EACCES`), and shows no permission to the group or to others; root reads and writes the
+working copy as its owner does. Turn it on only where root (and so any container run as
+root) may read your working copies, which it can anyway on the disk.
 
 ### Why the service has no `ProtectSystem` or `PrivateTmp`
 

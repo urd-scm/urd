@@ -609,7 +609,9 @@ fn a_mount_point_that_holds_files_is_taken() {
     let (_, id) = mount(&h, &mut conn, "/home/me/full");
     assert_eq!(
         fake.calls(),
-        vec![format!("mount-fuse /home/me/full uid=1000 gid=1000 id={id}")]
+        vec![format!(
+            "mount-fuse /home/me/full uid=1000 gid=1000 id={id}"
+        )]
     );
 }
 
@@ -625,13 +627,10 @@ fn allow_root_is_refused_unless_the_administrator_allows_it() {
     assert!(h.records().is_empty());
 
     let fake = Fake::new();
-    let h = Helper::new(fake.clone(), Limits::default()).with_settings(Settings {
-        allow_root: true,
-    });
+    let h =
+        Helper::new(fake.clone(), Limits::default()).with_settings(Settings { allow_root: true });
     let mut conn = h.connect(ME).unwrap();
-    let (_, device) = h
-        .mount_fuse(&mut conn, &path("/home/me/wc"), true)
-        .unwrap();
+    let (_, device) = h.mount_fuse(&mut conn, &path("/home/me/wc"), true).unwrap();
     let FakeFd::Device(id) = device else {
         panic!("{device:?}")
     };
