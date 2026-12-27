@@ -248,6 +248,9 @@ pub(crate) struct State<F> {
     pub(crate) ops: Vec<StateOp>,
     /// The overlay refused a group: nothing changes any more.
     pub(crate) broken: bool,
+    /// Lookups are not counted: an inode out of the tree answers `ESTALE`
+    /// ([`Lookups::Uncounted`](crate::Lookups::Uncounted)).
+    pub(crate) uncounted: bool,
 }
 
 /// How many numbers past the ones given the high mark is raised at a time.
@@ -539,6 +542,30 @@ impl<F: urd_env::File> State<F> {
         Ok(())
     }
 
+    /// Makes sure the inode `ino` is in memory, as [`ensure`](Self::ensure), and, when
+    /// lookups are not counted, that it is in the tree: `ESTALE` if it, or a directory above
+    /// it, was taken out.
+    pub(crate) fn ensure_live(&mut self, ino: u64) -> Result<(), Stop> {
+        self.ensure(ino)?;
+        self.live(ino)
+    }
+
+    /// When lookups are not counted, `ESTALE` if the inode `ino`, in memory, or a directory
+    /// above it, was taken out of the tree.
+    pub(crate) fn live(&self, ino: u64) -> Result<(), Stop> {
+        if !self.uncounted {
+            return Ok(());
+        }
+        let mut at = ino;
+        while at != ROOT {
+            match self.nodes.get(&at) {
+                Some(node) if node.parent != 0 => at = node.parent,
+                _ => return Err(Errno::Stale.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the tree of the directory `ino` if it isn't yet, and the tree its block
     /// numbers, and numbers its entries if they aren't yet.
     pub(crate) fn load_dir(&mut self, ino: u64) -> Result<(), Stop> {
@@ -662,6 +689,47 @@ impl<F: urd_env::File> State<F> {
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(entries)
+    }
+
+    /// The inodes in memory whose parent is the directory `dir`, through its entries in
+    /// memory: none if it holds none.
+    pub(crate) fn loaded_children(&self, dir: u64) -> Vec<u64> {
+        let Some(node) = self.nodes.get(&dir) else {
+            return Vec::new();
+        };
+        let Body::Dir(body) = &node.body else {
+            return Vec::new();
+        };
+        if node.children == 0 {
+            return Vec::new();
+        }
+        let mut children = Vec::new();
+        let mut keep = |ino: u64| {
+            if self
+                .nodes
+                .get(&ino)
+                .is_some_and(|child| child.parent == dir)
+            {
+                children.push(ino);
+            }
+        };
+        if let Some(deltas) = &body.deltas {
+            for ino in deltas.values().flatten() {
+                keep(*ino);
+            }
+        }
+        if let Some(listing) = &body.listing {
+            for (name, _) in listing.iter() {
+                let hidden = body
+                    .deltas
+                    .as_ref()
+                    .is_some_and(|deltas| deltas.contains_key(name));
+                if !hidden && let Ok(ino) = self.listed_number(dir, name.as_str()) {
+                    keep(ino);
+                }
+            }
+        }
+        children
     }
 
     /// Whether the directory `dir` has no entry.

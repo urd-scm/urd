@@ -12,8 +12,8 @@ use crate::error::VfsError;
 use crate::journal::Journal;
 use crate::overlay::{NodeRecord, NodeWhat, Overlay, Snapshot, StateOp, WorkspaceRecord};
 use crate::request::ROOT;
-use crate::vfs::Options;
 use crate::vfs::state::{Body, Content, DirBody, FileBody, LinkBody, Node, State};
+use crate::vfs::{Lookups, Options};
 
 /// The first number given to an inode after the root.
 const FIRST_INO: u64 = 2;
@@ -106,6 +106,7 @@ pub(crate) fn build<E: Env, O: Overlay<File = urd_env::FileOf<E>>>(
         clean: 0,
         ops: Vec::new(),
         broken: false,
+        uncounted: options.lookups == Lookups::Uncounted,
     };
     // The numbers given before a crash and never recorded are never given again.
     ops.push(StateOp::HighWater(state.high_water));
