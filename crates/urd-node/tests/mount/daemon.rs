@@ -448,9 +448,10 @@ fn the_files_mounts_read_are_evicted_past_the_bound_but_those_open_and_the_chang
     whole.extend_from_slice(b"and a line more\n");
     assert_eq!(fs::read(&changed).unwrap(), whole);
     // The first read, used least lately, is gone, and still reads whole: the working copy
-    // holds what it read until the kernel forgets the file.
+    // let it go when it was closed, and fetches it again.
     assert!(content_file(&files, &large(2)).is_none());
     assert_eq!(fs::read(one.join("f02")).unwrap(), large(2));
+    assert!(content_file(&files, &large(2)).is_some());
     drop(open);
     let unmount = |id: &str| {
         rt.block_on(control.unmount(pn::UnmountRequest {
